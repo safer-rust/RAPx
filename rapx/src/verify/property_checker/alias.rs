@@ -16,6 +16,24 @@ use rustc_middle::{
 use super::PropertyChecker;
 
 impl PropertyChecker {
+    /// Reject a write through a pointer derived from a shared reference.
+    pub(super) fn check_write_access<'z3, 'tcx>(
+        &self,
+        vm_state: &VmExecutor<'z3, 'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+        property: &Property<'tcx>,
+    ) -> CheckResult {
+        let Some(value) = self.target_value(vm_state, checkpoint, property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let count = property.args().get(1).and_then(|arg| self.resolve_arg_term(vm_state, checkpoint, arg));
+        if vm_state.permits_write(&value, count.as_ref(), checkpoint.caller) {
+            CheckResult::ProvedByRule
+        } else {
+            CheckResult::Failed
+        }
+    }
+
     /// Prove that a raw pointer came from an owner of the declared type on this path.
     pub(super) fn check_ptr_from<'z3, 'tcx>(
         &self,

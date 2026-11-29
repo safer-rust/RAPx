@@ -194,6 +194,8 @@ type_predicates! {
     is_std_nonnull => NonNull,
     /// Whether this is `core::mem::MaybeUninit`.
     is_maybe_uninit_type => MaybeUninit,
+    /// Whether this is `core::cell::UnsafeCell`.
+    is_unsafe_cell_type => UnsafeCell,
     /// Whether this is `core::cmp::Ordering`.
     is_std_ordering => Ordering,
     /// Whether this is `core::slice::Iter` or `IterMut`.

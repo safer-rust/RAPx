@@ -6,13 +6,18 @@
 
 use crate::compat::MirTerminatorExt as _;
 use crate::analysis::Analysis;
+use crate::analysis::dataflow::{
+    call_write,
+    call_summary::{CallEffect, VerifierCallSemantics, effects},
+    pointer_copy,
+};
 use crate::analysis::safety_flow::root::{
     function_has_trait_ensurance, hir_contains_unsafe,
 };
 use crate::verify::config::VerifyMode;
 use crate::compat::FxHashMap;
 use crate::contract::{
-    ContractExpr, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
+    ContractExpr, ContractKind, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
     ensures::get_trait_method_ensures, type_invariants::build_type_invariants_from_params,
 };
 use crate::def_ids::{
@@ -31,8 +36,8 @@ use rustc_hir::{
 };
 use rustc_middle::{
     hir::nested_filter,
-    mir::{Body, NonDivergingIntrinsic, StatementKind, TerminatorKind},
-    ty::{Const, EarlyBinder, GenericArgs, GenericParamDefKind, Instance, InstanceKind, TyCtxt},
+    mir::{Body, NonDivergingIntrinsic, Operand, StatementKind, TerminatorKind},
+    ty::{Const, EarlyBinder, GenericArgs, GenericParamDefKind, Instance, InstanceKind, TyCtxt, TyKind},
 };
 use rustc_span::Span;
 use std::collections::{HashMap, HashSet};
@@ -467,6 +472,53 @@ fn resolve_chain_contracts<'tcx>(
     contracts
 }
 
+/// Internal write check derived from MIR/call effects, not a user contract.
+fn write_access_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> Property<'tcx> {
+    let arg = |index| PropertyArg::Expr(ContractExpr::Place(ContractPlace {
+        base: PlaceBase::Arg(index),
+        projections: Vec::new(),
+    }));
+    let mut args = vec![arg(pointer_arg)];
+    if let Some(index) = count_arg {
+        args.push(arg(index));
+    }
+    let mut property = Property::new_atom(PropertyKind::WriteAccess, args);
+    property.set_contract_kind(ContractKind::Hazard);
+    property
+}
+
+/// Determine pointer arguments written by a call, including MIR wrappers.
+fn call_write_access_properties<'tcx>(
+    tcx: TyCtxt<'tcx>, caller: DefId, callee: DefId, func: &Operand<'tcx>, arg_count: usize,
+) -> Vec<Property<'tcx>> {
+    let effects = effects::lookup_effect(tcx, caller, Some(callee), func).unwrap_or_default();
+    let mut writes: HashSet<usize> = effects.iter().flat_map(CallEffect::written_args).collect();
+    if let Some(index) = call_write::write_target_arg(tcx, Some(callee)) {
+        writes.insert(index);
+    }
+    if writes.is_empty() {
+        writes.extend(call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func).unwrap_or_default());
+    }
+    let input_tys = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
+    let mut writes: Vec<_> = writes.into_iter().filter(|index| {
+        *index < arg_count && input_tys.get(*index).is_some_and(|ty| {
+            // The VM checks pointer permissions; a scalar count is not a write target.
+            !matches!(ty.kind(), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_))
+        })
+    }).collect();
+    writes.sort_unstable();
+    writes.into_iter().map(|pointer_arg| {
+        let count_arg = effects.iter().find_map(|effect| match effect {
+            CallEffect::CopyMemory { destination_arg, count_arg, .. } if *destination_arg == pointer_arg => Some(*count_arg),
+            CallEffect::FillBytes { pointer_arg: target_arg, count_arg, .. } if *target_arg == pointer_arg => Some(*count_arg),
+            _ => None,
+        }).or_else(|| pointer_copy::copy_flow(tcx, callee)
+                .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
+                .map(|_| 2));
+        write_access_property(pointer_arg, count_arg)
+    }).collect()
+}
+
 /// Visitor that collects targets annotated with `#[rapx::verify]`.
 pub(crate) struct VerifyTargetCollector<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -693,13 +745,39 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             .filter(|checkpoint| checkpoint.requires.is_empty())
             .filter_map(|checkpoint| checkpoint.callee)
             .collect();
-        let callee_requires = unsafe_callees
+        let callee_requires: HashMap<_, _> = unsafe_callees
             .iter()
             .map(|callee_def_id| {
                 let contracts = self.get_fn_contracts(*callee_def_id, true);
                 (*callee_def_id, contracts)
             })
             .collect();
+
+        let mir = self.tcx.optimized_mir(def_id);
+        for checkpoint in &mut checkpoints {
+            let data = &mir.basic_blocks[checkpoint.block];
+            let write_checks = match data.statements.get(checkpoint.stmt_index).map(|stmt| &stmt.kind) {
+                Some(StatementKind::Intrinsic(intrinsic)) => match &**intrinsic {
+                    NonDivergingIntrinsic::CopyNonOverlapping(_) => vec![write_access_property(1, Some(2))],
+                    _ => Vec::new(),
+                },
+                _ => match (&data.rapx_terminator().kind, checkpoint.callee) {
+                    (TerminatorKind::Call { func, args, .. } | TerminatorKind::TailCall { func, args, .. }, Some(callee)) => {
+                        call_write_access_properties(self.tcx, def_id, callee, func, args.len())
+                    }
+                    _ => Vec::new(),
+                },
+            };
+            if write_checks.is_empty() {
+                continue;
+            }
+            if checkpoint.requires.is_empty() {
+                checkpoint.requires = checkpoint.callee
+                    .and_then(|callee| callee_requires.get(&callee).cloned())
+                    .unwrap_or_default();
+            }
+            checkpoint.requires.extend(write_checks);
+        }
 
         let mut caller_requires = self.get_fn_contracts(def_id, false);
         // Bind entry lifetimes here; callee lifetimes bind at the call site.

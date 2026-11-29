@@ -10,7 +10,7 @@ use z3::ast::{Ast, Bool, Int};
 use super::super::integer::{AddSubMul, BitwiseOp, overflowing_binary, signed_div_rem};
 
 use super::super::state::{
-    AllocId, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue,
+    AllocId, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
 };
 
 use crate::def_ids::type_ids;
@@ -109,6 +109,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
             provenance: addr.provenance,
             facts: ValueFacts {
                 non_null: true,
+                read_only: addr.facts.read_only || shared_ref_is_read_only(dest_ty),
                 init: true,
                 in_bounds: src_in_bounds,
                 index_bounds: None,
@@ -173,6 +174,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
             facts: ValueFacts {
                 non_null: true,
                 init: true,
+                read_only: shared_ref_is_read_only(dest_ty),
                 ..Default::default()
             },
             source: ValueSource::None,
@@ -197,6 +199,7 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
             provenance: addr.provenance,
             facts: ValueFacts {
                 non_null: true,
+                read_only: addr.facts.read_only,
                 in_bounds: source_in_bounds,
                 align_n: alloc_align,
                 ..Default::default()
@@ -211,6 +214,7 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
             provenance: None,
             facts: ValueFacts {
                 non_null: true,
+                read_only: state.local_value(place.local).is_some_and(|value| value.facts.read_only),
                 ..Default::default()
             },
             source: ValueSource::None,
@@ -489,11 +493,16 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
     } else {
         state.eval_unary_op(op, &val.z3_term, is_bool)
     };
+    let mut facts = val.facts;
+    if matches!(op, UnOp::PtrMetadata) {
+        // A slice length is metadata, not a pointer carrying write permissions.
+        facts.read_only = false;
+    }
     VmValue {
         z3_term: term,
         ty: result_ty,
         provenance: val.provenance,
-        facts: val.facts,
+        facts,
         source: ValueSource::None,
     }
 }
@@ -612,6 +621,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
         provenance: src_val.provenance.clone(),
         facts: ValueFacts {
             non_null: src_val.facts.non_null || nonnull_to_raw,
+            read_only: src_val.facts.read_only,
             dangling: src_val.facts.dangling || numeric_transmute,
             init: src_val.facts.init,
             in_bounds: src_val.facts.in_bounds,

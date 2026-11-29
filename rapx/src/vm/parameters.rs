@@ -262,6 +262,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 ty
             }
         });
+        invariants.read_only = super::state::shared_ref_is_read_only(ty);
         // `&MaybeUninit<T>` / `&[MaybeUninit<T>]` carry no validity invariant —
         // the content need not be initialized — so do not claim `Init` for them
         // (the content property reduces to `Typed`).

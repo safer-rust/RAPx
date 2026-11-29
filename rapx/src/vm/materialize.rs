@@ -614,6 +614,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         });
                         val.facts = ValueFacts {
                             non_null: true,
+                            read_only: false,
                             init: true,
                             in_bounds: false,
                             index_bounds: None,

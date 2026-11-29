@@ -740,6 +740,12 @@ sound_tests! {
     alias_sound_14: "verify_units/alias_sound_14" => "as_bytes_sound",
     alias_sound_15: "verify_units/alias_sound_15" => "sound_split_shared_dead_then_mut",
     alias_sound_16: "verify_units/alias_sound_16" => "sound_two_independent_fields",
+    alias_sound_23_mut_write: "verify_units/alias_unsound_23" => "sound_write_through_mut",
+    alias_sound_23_unsafe_cell_write: "verify_units/alias_unsound_23" => "sound_write_through_unsafe_cell",
+    alias_sound_23_cell_write: "verify_units/alias_unsound_23" => "sound_write_through_cell",
+    alias_sound_23_zst_write: "verify_units/alias_unsound_23" => "sound_zero_sized_write_through_shared",
+    alias_sound_23_zero_count_copy: "verify_units/alias_unsound_23" => "sound_zero_count_copy_through_shared",
+    alias_sound_23_swap_mut_slices: "verify_units/alias_unsound_23" => "sound_swap_two_mut_slices",
     // A shared view re-borrowed from `x: &'a str` and returned as `&'a str`
     // keeps the same region, so the escape is lifetime-safe.
     lifetime_escape_sound_01: "verify_units/lifetime_escape_sound_01" => "return_longer",
@@ -762,6 +768,11 @@ unsound_hazard_tests! {
     alias_unsound_18: "verify_units/alias_unsound_18" => "as_bytes_mut_unsound" => "Alias",
     alias_unsound_19: "verify_units/alias_unsound_19" => "as_bytes_mut_ptr_missing_alias" => "Alias",
     alias_unsound_23: "verify_units/alias_unsound_23" => "unsound_const_slice_then_cast_write" => "Alias",
+    alias_unsound_23_shared_swap: "verify_units/alias_unsound_23" => "unsound_swap_through_shared" => "WriteAccess",
+    alias_unsound_23_shared_write: "verify_units/alias_unsound_23" => "unsound_write_through_shared" => "WriteAccess",
+    alias_unsound_23_shared_direct_write: "verify_units/alias_unsound_23" => "unsound_direct_write_through_shared" => "WriteAccess",
+    alias_unsound_23_local_shared_write: "verify_units/alias_unsound_23" => "unsound_local_shared_write" => "WriteAccess",
+    alias_unsound_23_nonzero_copy: "verify_units/alias_unsound_23" => "unsound_nonzero_copy_through_shared" => "WriteAccess",
     alias_unsound_27: "verify_units/alias_unsound_27" => "Outer::get" => "Alias",
     alias_unsound_29: "verify_units/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
     // Re-borrowing `y: &'b str` and returning it as `&'a str` (`'a: 'b`)

@@ -227,6 +227,8 @@ pub(crate) enum PropertyKind {
     Owning,
     PtrFrom,
     Alias,
+    /// VM write check synthesized from MIR and call effects, not a contract tag.
+    WriteAccess,
     Alive,
     Pinned,
     NonVolatile,

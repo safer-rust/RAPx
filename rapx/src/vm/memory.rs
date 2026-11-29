@@ -3,6 +3,7 @@
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, ProjectionElem},
     ty::{Ty, TyKind, TypingEnv},
@@ -13,6 +14,20 @@ use super::state::{AllocId, AllocKind, Allocation, AllocBoundFact, ElementTy, Me
 use super::integer;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Whether a pointer permits a write on this path; zero-byte writes do not access memory.
+    pub(crate) fn permits_write(&self, pointer: &VmValue<'z3, 'tcx>, count: Option<&Int<'z3>>, caller: DefId) -> bool {
+        if count.is_some_and(|count| self.path_implies(&count._eq(&Int::from_u64(self.z3_ctx, 0)))) {
+            return true;
+        }
+        if mir_utils::pointee_ty(pointer.ty)
+            .and_then(|ty| mir_utils::layout_of_ty(self.tcx, caller, ty))
+            .is_some_and(|layout| layout.size.bytes() == 0)
+        {
+            return true;
+        }
+        !pointer.facts.read_only
+    }
+
     /// The key of a bounded span. Unsized slices and strings also need their length.
     pub(crate) fn bounded_span(&self, value: &VmValue<'z3, 'tcx>, ty: Ty<'tcx>) -> Option<AllocBoundFact<'z3, 'tcx>> {
         let len = if matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str) {
@@ -615,12 +630,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 z3_term: base_addr,
                 ty,
                 provenance,
-                facts: ValueFacts::default(),
+                facts: ValueFacts {
+                    read_only: self.local_value(place.local).is_some_and(|value| value.facts.read_only),
+                    ..Default::default()
+                },
                 source: ValueSource::None,
             });
         }
 
         let mut term = self.local_address(place.local);
+        let mut read_only = self.local_value(place.local).is_some_and(|value| value.facts.read_only);
         let mut provenance: Option<Provenance<'z3>> = self.path_state
             .current_frame.local_alloc
             .get(&place.local)
@@ -675,6 +694,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             match proj.kind() {
                 ProjectionElem::Field(field_idx, _) => {
+                    if matches!(current_ty.kind(), TyKind::Adt(adt, _)
+                        if type_ids::is_unsafe_cell_type(adt.did())) {
+                        read_only = false;
+                    }
                     let fidx = field_idx.as_usize();
                     field_path.push(fidx);
                     let field_offset = self.field_offset_in_bytes(current_ty, fidx);
@@ -690,6 +713,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         }
                         _ => current_ty,
                     };
+                    if matches!(field_ty.kind(), TyKind::Adt(adt, _)
+                        if type_ids::is_unsafe_cell_type(adt.did())) {
+                        read_only = false;
+                    }
                     // A DST slice field (e.g. `CStr { inner: [u8] }`) carries its
                     // own allocation so its length stays symbolic.  Prefer that
                     // allocation over the parent struct's byte-offset address,
@@ -733,6 +760,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 ProjectionElem::Deref => {
                     field_path.clear();
                     let pointed = self.local_value(place.local)?;
+                    read_only = pointed.facts.read_only;
                     term = pointed.z3_term.clone();
                     provenance = pointed.provenance.clone();
                     if provenance.is_none() && matches!(pointed.ty.kind(), TyKind::RawPtr(..))
@@ -757,7 +785,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             z3_term: term,
             ty,
             provenance,
-            facts: ValueFacts::default(),
+            facts: ValueFacts { read_only, ..Default::default() },
             source: ValueSource::None,
         })
     }

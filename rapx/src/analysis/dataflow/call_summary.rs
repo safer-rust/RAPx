@@ -133,7 +133,7 @@ pub(crate) enum CallEffect {
 }
 
 impl CallEffect {
-    pub(super) fn written_args(&self) -> Vec<usize> {
+    pub(crate) fn written_args(&self) -> Vec<usize> {
         match self {
             Self::StoreMemory { pointer_arg, .. }
             | Self::ReturnNullableReallocation { pointer_arg, .. }

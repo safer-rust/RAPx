@@ -23,3 +23,80 @@ pub unsafe fn unsound_const_slice_then_cast_write(ptr: *const u32, len: usize) -
         0
     }
 }
+
+#[rapx::verify]
+#[rapx::requires(ValidNum(a, "[0,s.len())"))]
+#[rapx::requires(ValidNum(b, "[0,s.len())"))]
+pub unsafe fn unsound_swap_through_shared<T>(s: &[T], a: usize, b: usize) {
+    let p = s.as_ptr() as *mut T;
+    unsafe { std::ptr::swap(p.add(a), p.add(b)) }
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidNum(i, "[0,s.len())"))]
+pub unsafe fn unsound_write_through_shared(s: &[u32], i: usize) {
+    let p = s.as_ptr() as *mut u32;
+    unsafe { std::ptr::write(p.add(i), 1) }
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidNum(i, "[0,s.len())"))]
+pub unsafe fn unsound_direct_write_through_shared(s: &[u32], i: usize) {
+    let p = s.as_ptr() as *mut u32;
+    unsafe { *p.add(i) = 1 }
+}
+
+#[rapx::verify]
+pub fn unsound_local_shared_write() -> u32 {
+    let data = [1_u32];
+    let s = &data[..];
+    let p = s.as_ptr() as *mut u32;
+    unsafe { *p = 2; }
+    s[0]
+}
+
+#[rapx::verify]
+pub fn sound_write_through_mut(s: &mut [u32]) {
+    if !s.is_empty() {
+        unsafe { std::ptr::write(s.as_mut_ptr(), 1) }
+    }
+}
+
+#[rapx::verify]
+pub fn sound_write_through_unsafe_cell(cell: &std::cell::UnsafeCell<u32>) {
+    unsafe { std::ptr::write(cell.get(), 1) }
+}
+
+#[rapx::verify]
+pub fn sound_write_through_cell(cell: &std::cell::Cell<u32>) {
+    unsafe { std::ptr::write(cell.as_ptr(), 1) }
+}
+
+#[rapx::verify]
+pub fn sound_zero_sized_write_through_shared(s: &[()]) {
+    if !s.is_empty() {
+        unsafe { std::ptr::write(s.as_ptr() as *mut (), ()) }
+    }
+}
+
+#[rapx::verify]
+pub fn sound_zero_count_copy_through_shared() {
+    let data = [1_u32];
+    let s = &data[..];
+    let p = s.as_ptr() as *mut u32;
+    unsafe { std::ptr::copy(p, p, 0) }
+}
+
+#[rapx::verify]
+pub fn sound_swap_two_mut_slices<T>(left: &mut [T], right: &mut [T]) {
+    assert!(left.len() == right.len(), "slices have different lengths");
+    unsafe { std::ptr::swap_nonoverlapping(left.as_mut_ptr(), right.as_mut_ptr(), left.len()) }
+}
+
+#[rapx::verify]
+pub fn unsound_nonzero_copy_through_shared() {
+    let data = [1_u32];
+    let s = &data[..];
+    let p = s.as_ptr() as *mut u32;
+    unsafe { std::ptr::copy(p, p, 1) }
+}

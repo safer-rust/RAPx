@@ -95,6 +95,8 @@ pub(crate) struct Provenance<'z3> {
 pub(crate) struct ValueFacts<'z3> {
     /// The pointer value is known to be non-null.
     pub non_null: bool,
+    /// A shared-reference origin forbids writes through this pointer.
+    pub read_only: bool,
     /// The pointer is known to be dangling.
     pub dangling: bool,
     /// The value is known to be initialized.
@@ -107,6 +109,19 @@ pub(crate) struct ValueFacts<'z3> {
     pub align_n: Option<Int<'z3>>,
     /// ID of the raw owner share carried by this pointer and its copies.
     pub into_raw_id: Option<usize>,
+}
+
+/// Shared references restrict writes except within an `UnsafeCell` element.
+pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
+    let TyKind::Ref(_, pointee, rustc_middle::ty::Mutability::Not) = ty.kind() else {
+        return false;
+    };
+    let element = match pointee.kind() {
+        TyKind::Slice(element) | TyKind::Array(element, _) => *element,
+        _ => *pointee,
+    };
+    !matches!(element.kind(), TyKind::Adt(adt, _)
+        if type_ids::is_unsafe_cell_type(adt.did()))
 }
 
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.

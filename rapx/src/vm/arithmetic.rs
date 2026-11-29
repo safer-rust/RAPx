@@ -524,6 +524,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             provenance: adjusted_provenance,
             facts: ValueFacts {
                 non_null: base.facts.non_null,
+                read_only: base.facts.read_only,
                 dangling: base.facts.dangling,
                 in_bounds: dereferenceable,
                 index_bounds: None,

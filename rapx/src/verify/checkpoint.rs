@@ -388,6 +388,11 @@ fn raw_ptr_deref_requirements<'tcx>(
         Property::new_atom(PropertyKind::InBound, range_args()),
         Property::new_atom(PropertyKind::Align, vec![target.clone(), ty.clone()]),
     ]);
+    if access == RawPtrAccess::Write {
+        let mut write_access = Property::new_atom(PropertyKind::WriteAccess, vec![target.clone()]);
+        write_access.set_contract_kind(ContractKind::Hazard);
+        properties.push(write_access);
+    }
     if is_ref {
         let mut alias = Property::new_atom(PropertyKind::Alias, vec![target.clone()]);
         alias.set_contract_kind(ContractKind::Hazard);

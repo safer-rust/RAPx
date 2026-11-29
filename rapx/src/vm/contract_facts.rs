@@ -422,6 +422,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }),
             facts: ValueFacts {
                 non_null: true,
+                read_only: false,
                 dangling: false,
                 init: true,
                 in_bounds: true,

@@ -80,6 +80,11 @@ pub(crate) const PROPERTY_RULES: &[PropertyRule] = &[
         apply: PropertyChecker::check_alias,
     },
     PropertyRule {
+        name: "write_access",
+        kind: PropertyKind::WriteAccess,
+        apply: PropertyChecker::check_write_access,
+    },
+    PropertyRule {
         name: "owning",
         kind: PropertyKind::Owning,
         apply: PropertyChecker::check_owning,

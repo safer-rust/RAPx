@@ -270,6 +270,7 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
                 None => format!("{p1} aliases another live place (hazard)"),
             }
         }
+        PropertyKind::WriteAccess => format!("{} cannot be written through this pointer", args.first().map(String::as_str).unwrap_or("pointer")),
         _ => fmt_meaning_template(crate::contract::spec::kind_meaning(kind), &args),
     };
     (call, meaning)
