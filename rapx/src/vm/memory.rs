@@ -159,7 +159,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             content.facts.written_pointee_ty = None;
             content.clear_byte_writes();
             content.facts.cstr_trusted = false;
-            content.facts.utf8_trusted = false;
+            content.facts.utf8_trusted.clear();
             content.facts.split_transmute_to = None;
         }
     }
@@ -221,6 +221,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.path_state.mem_units[id.0].content.typed_facts.clear();
             self.path_state.mem_units[id.0].content.copied_prefix = None;
             self.path_state.mem_units[id.0].content.facts.written_pointee_ty = None;
+            self.path_state.mem_units[id.0].content.facts.utf8_trusted.clear();
         }
     }
 
@@ -1323,15 +1324,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.mem_units[alloc_id.0].content.values.insert((view_ty, path), value);
     }
 
-    /// Encode the UTF-8 validity DFA over this allocation's tracked bytes.
-    /// Returns `None` when no bytes are tracked (validity is trivially
-    /// satisfied), so callers can short-circuit to "proved".
-    pub(crate) fn utf8_validity(&self, alloc_id: AllocId) -> Option<Bool<'z3>> {
-        let byte_pairs = self.alloc_byte_values(alloc_id);
-        if byte_pairs.is_empty() {
+    /// Encode UTF-8 validity for a contiguous byte range. Return `None` if any
+    /// requested byte is untracked; the checker then reports `UNKNOWN`.
+    pub(crate) fn utf8_validity(&self, alloc_id: AllocId, start: usize, len: usize) -> Option<Bool<'z3>> {
+        let end = start.checked_add(len)?;
+        let content = self.content(alloc_id);
+        if len > content.byte_written.len() || !(start..end).all(|i| content.byte_written.contains(&i)) {
             return None;
         }
-        let bytes: Vec<Int<'z3>> = byte_pairs.into_iter().map(|(_, t)| t).collect();
+        let bytes: Vec<Int<'z3>> = (start..end)
+            .map(|i| self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, i as u64)))
+            .collect();
         Some(utf8_validity_dfa(self.z3_ctx, &bytes))
     }
 }

@@ -13,7 +13,7 @@ use crate::compat::MirTerminatorExt as _;
 use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::{BasicBlock, Body, Local}, ty::TyCtxt};
+use rustc_middle::{mir::{BasicBlock, Body, Local}, ty::{Mutability, TyCtxt, TyKind}};
 
 use crate::analysis::dataflow::{graph::build_dataflow_graph_from_body, types::DataflowGraph};
 use crate::analysis::path::{CallArg, PathNode, PathTree};
@@ -284,12 +284,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
             for (mut child_path, child_items, child_relevant, mut frames) in child_results {
                 let mut relevant = child_relevant;
                 let mut items = child_items;
-                // Entering an inlined callee (its first block in backward order,
-                // i.e. the return block): the caller's destination local becomes
-                // the callee's `_0`, and the rest of the caller's relevance is
-                // parked on a per-level frame stack. A single `Option` cannot
-                // express nested callees (get_ext → NonZero::get), whose bodies
-                // are split around the inner callee.
+                // Entering an inlined callee in backward order: map its return
+                // and mutable parameters to callee locals, then park caller
+                // relevance until the callee entry is reached.
                 if def_id != caller
                     && frames.last().map(|f| f.0) != Some(def_id)
                     && let Some(binding) = tree.call_binding(node.block - local_index)
@@ -300,6 +297,16 @@ impl<'tcx> BackwardSlicer<'tcx> {
                         relevant.locals.remove(&dest);
                         relevant.places.retain(|p| p.local() != Some(dest));
                         callee_relevant.insert_local(Local::from_usize(0));
+                    }
+                    for (i, arg) in binding.args.iter().enumerate() {
+                        let param = Local::from_usize(i + 1);
+                        let may_write = body.local_decls.get(param).is_some_and(|decl| matches!(decl.ty.kind(),
+                            TyKind::Ref(_, _, Mutability::Mut) | TyKind::RawPtr(_, Mutability::Mut)));
+                        if may_write || matches!(arg, CallArg::Local(arg_local)
+                            if relevant.locals.contains(&Local::from_usize(*arg_local)))
+                        {
+                            callee_relevant.insert_local(param);
+                        }
                     }
                     frames.push((
                         def_id,

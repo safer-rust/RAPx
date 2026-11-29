@@ -940,11 +940,25 @@ unsound_weak_tests! {
 // ValidString
 sound_tests! {
     validstring_std_sound_01: "verify_units/validstring_std_sound_01" => "sound_valid_utf8_literal",
+    validstring_std_sound_02: "verify_units/validstring_std_sound_01" => "sound_utf8_suffix",
+    validstring_std_sound_03: "verify_units/validstring_std_sound_01" => "sound_utf8_iter",
+    validstring_std_sound_04: "verify_units/validstring_std_sound_01" => "sound_path_constrained_utf8_len",
     string_as_ptr_sound_01: "verify_units/string_as_ptr_sound_01" => "sound_string_as_ptr",
 }
 
 unsound_tests! {
     validstring_std_unsound_01: "verify_units/validstring_std_unsound_01" => "unsound_invalid_utf8_literal" => "ValidString",
+    validstring_std_unsound_02: "verify_units/validstring_std_unsound_01" => "unsound_truncated_utf8" => "ValidString",
+    validstring_std_unsound_03: "verify_units/validstring_std_unsound_01" => "unsound_truncated_utf8_iter" => "ValidString",
+    validstring_std_unsound_04: "verify_units/validstring_std_unsound_01" => "unsound_path_constrained_utf8_len" => "ValidString",
+}
+
+#[test]
+fn validstring_contract_range() {
+    let output = run_with_args("verify_units/validstring_std_unsound_01", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "unproved_utf8_extension", "UNKNOWN");
+    assert_property_failed(extract_block_after(&output, "function: unproved_utf8_extension"), "ValidString", "unproved_utf8_extension");
+    assert_function_result(&output, "ambiguous_utf8_len", "UNKNOWN");
 }
 
 // Unannotated Callee (Unknown) Cases

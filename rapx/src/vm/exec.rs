@@ -129,6 +129,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .map(|arg| {
                 let arg_local = (*arg)?;
                 self.local_value(arg_local).and_then(|value| {
+                    // A field reborrow writes through its base local on return.
+                    if let ValueSource::FieldBorrow { base, .. } = &value.source {
+                        return Some(*base);
+                    }
                     let address_referent = self.find_local_by_address(&value.z3_term);
                     let borrow_referent = self.find_whole_borrow_referent(arg_local);
                     let referent = if address_referent == Some(arg_local) {

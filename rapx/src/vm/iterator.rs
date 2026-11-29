@@ -260,10 +260,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The byte buffer walked by an iterator at `local`, possibly wrapped in
     /// adapter types (`Cloned`/`Rev`/…).  `Rvalue::Aggregate` flattens nested
     /// adapters, so the innermost `Iter`/`IterMut` `end` pointer is any tracked
-    /// field whose path ends in `[1]`.  Return its allocation and end offset
-    /// (the end offset doubles as the byte length when the element is `u8`).
-    pub(crate) fn iter_utf8_buffer(&self, local: Local) -> Option<(AllocId, Int<'z3>)> {
-        let mut best: Option<(usize, AllocId, Int<'z3>)> = None;
+    /// field whose path ends in `[1]`. Return its allocation and the current
+    /// start and end offsets; only the remaining byte range belongs to the iterator.
+    pub(crate) fn iter_utf8_buffer(&self, local: Local) -> Option<(AllocId, Int<'z3>, Int<'z3>)> {
+        let mut best: Option<(usize, AllocId, Int<'z3>, Int<'z3>)> = None;
         for path in self.field_paths(local) {
             if path.last() != Some(&1) {
                 continue;
@@ -274,14 +274,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let Some(prov) = v.provenance.as_ref() else {
                 continue;
             };
+            let mut start_path = path.clone();
+            *start_path.last_mut()? = 0;
+            let Some(start) = self.field_value(local, &start_path).and_then(|v| v.provenance.as_ref()) else {
+                continue;
+            };
+            if start.alloc_id != prov.alloc_id {
+                continue;
+            }
             if best
                 .as_ref()
-                .is_none_or(|(depth, _, _)| path.len() < *depth)
+                .is_none_or(|(depth, _, _, _)| path.len() < *depth)
             {
-                best = Some((path.len(), prov.alloc_id, prov.offset.clone()));
+                best = Some((path.len(), prov.alloc_id, start.offset.clone(), prov.offset.clone()));
             }
         }
-        best.map(|(_, id, off)| (id, off))
+        best.map(|(_, id, start, end)| (id, start, end))
     }
 
     pub(crate) fn is_iter_ref(&self, val: &VmValue<'z3, 'tcx>) -> bool {

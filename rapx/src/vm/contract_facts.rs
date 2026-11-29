@@ -274,17 +274,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.assert_valid_cstr_fact(property);
             }
             PropertyKind::ValidString => {
-                let id = self.contract_alloc_id_field_aware(property).or_else(|| {
-                    // Iterator form (`ValidString(bytes)` with `bytes: &mut I`):
-                    // trace the iterator to its backing byte buffer.
-                    let local = self.contract_target_local(property)?;
-                    let val = self.local_value(local)?.clone();
-                    let iter_local = self.find_local_by_address(&val.z3_term)?;
-                    self.iter_utf8_buffer(iter_local).map(|(id, _)| id)
-                });
-                if let Some(id) = id {
-                    self.content_mut(id).facts.initialized = true;
-                    self.content_mut(id).facts.utf8_trusted = true;
+                let range = if property.args().len() == 3 {
+                    self.contract_target_value(property).and_then(|value| {
+                        let prov = value.provenance?;
+                        let len = self.resolve_contract_count(&property.args()[2])?;
+                        Some((prov.alloc_id, prov.offset, len))
+                    })
+                } else {
+                    let iter_range = || {
+                        let local = self.contract_target_local(property)?;
+                        let value = self.local_value(local)?;
+                        let iter_local = self.find_local_by_address(&value.z3_term)?;
+                        self.iter_utf8_buffer(iter_local)
+                            .map(|(id, start, end)| (id, start.clone(), end - start))
+                    };
+                    iter_range()
+                };
+                if let Some((id, start, len)) = range {
+                    self.content_mut(id).facts.utf8_trusted.push((start, len));
                 }
             }
             PropertyKind::ValidNum => {

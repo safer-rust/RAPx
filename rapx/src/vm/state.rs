@@ -273,7 +273,7 @@ pub(crate) enum AllocBoundFact<'z3, 'tcx> {
 /// These describe the stored bytes/values, so they live on [`MemoryContent`]
 /// next to that data, rather than on [`Allocation`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ContentFacts<'tcx> {
+pub(crate) struct ContentFacts<'z3, 'tcx> {
     /// Whether the allocation contains a readable value.
     pub initialized: bool,
     /// Whether some explored branch may leave this allocation uninitialized.
@@ -284,8 +284,8 @@ pub(crate) struct ContentFacts<'tcx> {
     pub written_pointee_ty: Option<Ty<'tcx>>,
     /// Trusted `ValidCStr` contract or invariant evidence.
     pub cstr_trusted: bool,
-    /// Trusted `ValidString` contract evidence.
-    pub utf8_trusted: bool,
+    /// Byte ranges trusted as UTF-8 by `ValidString` contracts.
+    pub utf8_trusted: Vec<(Int<'z3>, Int<'z3>)>,
     /// Destination element type licensed by `SplitTransmute`; `None` grants none.
     pub split_transmute_to: Option<Ty<'tcx>>,
 }
@@ -542,7 +542,7 @@ pub(crate) struct MemoryContent<'z3, 'tcx> {
     /// Initialized prefix copied into this allocation, with its element type.
     pub(crate) copied_prefix: Option<(Ty<'tcx>, Int<'z3>)>,
     /// Initialization and validity facts about the stored contents.
-    pub(crate) facts: ContentFacts<'tcx>,
+    pub(crate) facts: ContentFacts<'z3, 'tcx>,
     /// Properties of every pointer element stored here.
     pub(crate) element_facts: ElementPointerFacts<'z3, 'tcx>,
 }
@@ -1009,9 +1009,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.content(id).facts.cstr_trusted
     }
 
-    /// Whether `id` was asserted valid UTF-8 via a `ValidString` contract fact.
-    pub(crate) fn is_utf8_trusted(&self, id: AllocId) -> bool {
-        self.content(id).facts.utf8_trusted
+    /// Whether a contract established UTF-8 validity for this exact byte range.
+    pub(crate) fn is_utf8_trusted(&self, id: AllocId, start: &Int<'z3>, len: &Int<'z3>) -> bool {
+        self.content(id).facts.utf8_trusted.iter().any(|(trusted_start, trusted_len)| {
+            self.path_implies(&start._eq(trusted_start)) && self.path_implies(&len._eq(trusted_len))
+        })
     }
 
     /// The ultimate root allocation, following `parent` chains (sub-allocations
