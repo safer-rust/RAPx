@@ -27,7 +27,7 @@ pub(crate) use self::target::PrepareTargets;
 use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{GenericParamDefKind, TyCtxt};
 
 use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
@@ -132,7 +132,11 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 && target.static_mut_checks.is_empty()
                 && target.invariants.is_empty();
 
-            limits.mono_limited |= target.body.is_some() && !target.array_length_limited;
+            let type_limited = target.array_length_limited
+                && std::iter::successors(Some(target.def_id), |id| self.tcx.generics_of(*id).parent)
+                    .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
+                    .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
+            limits.mono_limited |= target.body.is_some() && (!target.array_length_limited || type_limited);
             limits.array_length_limited |= target.array_length_limited;
             let entry = function_verdicts.entry(target.def_id).or_default();
             entry.results.extend(all_results);

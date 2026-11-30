@@ -841,27 +841,34 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             let has_type_params = params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
             let const_params: Vec<_> = params.iter().copied()
                 .filter(|param| matches!(param.kind, GenericParamDefKind::Const { .. })).collect();
-            if !has_type_params && let [param] = const_params.as_slice()
+            if let [param] = const_params.as_slice()
                 && self.tcx.type_of(param.def_id).instantiate_identity().skip_norm_wip() == self.tcx.types.usize
                 && self.tcx.optimized_mir(def_id).local_decls.iter().any(|decl| has_symbolic_array_length(decl.ty))
             {
                 let mut targets = Vec::new();
-                let mut needs_generic = false;
-                for length in 0..=self.config.array_length_limit() {
-                    let args = GenericArgs::for_item(self.tcx, def_id, |candidate, _| {
-                        if candidate.def_id == param.def_id {
-                            Const::from_target_usize(self.tcx, length as u64).into()
+                let type_instances = if has_type_params {
+                    crate::util::mir_utils::enumerate_mono_instances(self.tcx, def_id, self.config.trait_impl_limit())
+                } else {
+                    vec![Instance::new_raw(def_id, GenericArgs::identity_for_item(self.tcx, def_id))]
+                };
+                let mut needs_generic = type_instances.is_empty();
+                for type_instance in type_instances {
+                    for length in 0..=self.config.array_length_limit() {
+                        let args = GenericArgs::for_item(self.tcx, def_id, |candidate, _| {
+                            if candidate.def_id == param.def_id {
+                                Const::from_target_usize(self.tcx, length as u64).into()
+                            } else {
+                                type_instance.args[candidate.index as usize]
+                            }
+                        });
+                        let instance = Instance::new_raw(def_id, args);
+                        let mut target = self.build_function_target(def_id, Some(instance));
+                        if target.body.is_some() {
+                            target.array_length_limited = true;
+                            targets.push(target);
                         } else {
-                            self.tcx.mk_param_from_def(candidate)
+                            needs_generic = true;
                         }
-                    });
-                    let instance = Instance::new_raw(def_id, args);
-                    let mut target = self.build_function_target(def_id, Some(instance));
-                    if target.body.is_some() {
-                        target.array_length_limited = true;
-                        targets.push(target);
-                    } else {
-                        needs_generic = true;
                     }
                 }
                 if needs_generic {

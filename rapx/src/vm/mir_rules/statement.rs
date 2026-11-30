@@ -374,6 +374,22 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
 
     if place.projection.is_empty() {
         state.set_local(place.local, value);
+        if let Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) = rvalue
+            && source.projection.is_empty()
+            && source.local != place.local
+            && let TyKind::Adt(def, _) = state.body().local_decls[place.local].ty.kind()
+            && type_ids::is_maybe_uninit_type(def.did())
+            && let (Some(&src), Some(&dest)) = (
+                state.path_state.current_frame.local_alloc.get(&source.local),
+                state.path_state.current_frame.local_alloc.get(&place.local),
+            )
+        {
+            let bytes = state.content(src).byte_array.clone();
+            let written = state.content(src).byte_written.clone();
+            let dest_content = state.content_mut(dest);
+            dest_content.byte_array = bytes;
+            dest_content.byte_written = written;
+        }
         if !uninit_source
             && !inner_uninit_source
             && !inner_uninit_aggregate

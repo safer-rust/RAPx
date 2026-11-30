@@ -1506,6 +1506,31 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         }
+        if path.is_empty() && value.facts.init
+            && let Some(prov) = &pointer.provenance
+            && let Some(root_ty) = self.alloc(prov.alloc_id).element_ty.as_ty()
+            && let TyKind::Adt(def, args) = root_ty.kind()
+            && type_ids::is_maybe_uninit_type(def.did())
+            && let Some(inner_ty) = args.first().and_then(|arg| arg.as_type())
+            && let TyKind::Array(element, length) = inner_ty.kind()
+            && *element == value.ty
+            && mir_utils::pointee_ty(pointer.ty) == Some(value.ty)
+            && let Some(count) = length.try_to_target_usize(self.tcx)
+            && let Some(offset) = prov.offset.simplify().as_u64()
+        {
+            let size = self.size_of_ty(value.ty);
+            if size > 0 && size <= 4096 && offset % size == 0
+                && let (Some(total), Some(end)) = (count.checked_mul(size), offset.checked_add(size))
+                && end <= total
+                && let (Ok(start), Ok(end)) = (usize::try_from(offset), usize::try_from(end))
+            {
+                for byte in start..end {
+                    self.mark_byte_init(prov.alloc_id, byte);
+                }
+                self.store_value(prov.alloc_id, root_ty, vec![0, start / size as usize], value);
+                return true;
+            }
+        }
         if path.is_empty()
             && let Some(prov) = &pointer.provenance
             && self.path_state

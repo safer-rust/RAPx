@@ -57,7 +57,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Typed machine division uses the integer kernel instead: signed Rust
     /// division cannot inherit Euclidean or nonnegative remainder assumptions.
     ///
-    /// `term` must be the *same* Z3 term returned by `eval_binary_op` (the
+    /// `term` must be the *same* Z3 term returned by `eval_binary_term` (the
     /// quotient), not a separate `lhs.div(rhs)` call, so the axiom constrains
     /// the term used in subsequent operations.
     pub(crate) fn emit_div_rem_axioms(
@@ -114,7 +114,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Int::sub(self.z3_ctx, &[&zero, val])
     }
 
-    pub(crate) fn eval_binary_op(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+    pub(crate) fn eval_binary_term(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
         match op {
             BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked => {
                 Int::add(self.z3_ctx, &[lhs, rhs])
@@ -274,7 +274,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn eval_unary_op(&mut self, op: UnOp, val: &Int<'z3>, is_bool: bool) -> Int<'z3> {
+    pub(crate) fn eval_unary_term(&mut self, op: UnOp, val: &Int<'z3>, is_bool: bool) -> Int<'z3> {
         match op {
             UnOp::Not => {
                 if is_bool {

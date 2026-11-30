@@ -382,9 +382,9 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
         let shifted = (value << shift) & (u128::MAX >> (128 - width));
         state
             .scalar_bits_term(lhs.ty, shifted)
-            .unwrap_or_else(|| state.eval_binary_op(op, &lhs.z3_term, &rhs.z3_term))
+            .unwrap_or_else(|| state.eval_binary_term(op, &lhs.z3_term, &rhs.z3_term))
     } else {
-        state.eval_binary_op(op, &lhs.z3_term, &rhs.z3_term)
+        state.eval_binary_term(op, &lhs.z3_term, &rhs.z3_term)
     };
     if matches!(op, BinOp::Shl | BinOp::ShlUnchecked)
         && lhs.z3_term.simplify().as_u64() == Some(1)
@@ -489,7 +489,7 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
             state.fresh_int("ptr_metadata")
         }
     } else {
-        state.eval_unary_op(op, &val.z3_term, is_bool)
+        state.eval_unary_term(op, &val.z3_term, is_bool)
     };
     let mut facts = val.facts;
     if matches!(op, UnOp::PtrMetadata) {

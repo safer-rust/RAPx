@@ -783,6 +783,11 @@ impl PropertyChecker {
             if !matches!(ty.kind(), TyKind::Param(_)) {
                 return Some(ty);
             }
+            if let TyKind::Adt(def, args) = value.ty.kind()
+                && type_ids::is_maybe_uninit_type(def.did())
+            {
+                return args.first().and_then(|arg| arg.as_type());
+            }
             mir_utils::pointee_ty(value.ty).and_then(|pointee| {
                 match pointee.kind() {
                     TyKind::Adt(def, args)
@@ -796,6 +801,18 @@ impl PropertyChecker {
 
         if Self::ty_is_maybe_uninit(value.ty)
             && let Some(Operand::Copy(place) | Operand::Move(place)) = checkpoint.args.first()
+            && let Some(id) = vm_state.local_alloc_id(place.local)
+            && let TyKind::Adt(_, args) = value.ty.kind()
+            && let Some(inner_ty) = args.first().and_then(|arg| arg.as_type())
+            && requested_ty == Some(inner_ty)
+        {
+            let size = vm_state.size_of_ty(inner_ty) as usize;
+            if size > 0 && size <= 4096 && (0..size).all(|offset| vm_state.is_byte_init(id, offset)) {
+                return CheckResult::ProvedByRule;
+            }
+        }
+        if Self::ty_is_maybe_uninit(value.ty)
+            && let Some(Operand::Copy(place) | Operand::Move(place)) = checkpoint.args.first()
             && self.trace_alloc_ids(vm_state, place.local).iter().any(|id| {
                 vm_state.content(*id).facts.inner_uninit
                     && vm_state.content(*id).facts.written_pointee_ty.is_none()
@@ -803,7 +820,6 @@ impl PropertyChecker {
         {
             return CheckResult::Failed;
         }
-
         if let Some(id) = value.provenance_alloc_id() {
             rap_debug!(
                 "check_init: alloc={} init_set={} access={:?}",
