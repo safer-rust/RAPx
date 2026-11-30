@@ -246,20 +246,10 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
     // with the same stride/provenance/align precision as pointer addition
     // effect, so inlined pointer arithmetic keeps `ValidPtr`/`Align` dischargeable.
     if op == BinOp::Offset {
-        // The *base* operand carries the monomorphized pointee type (e.g. the
-        // caller's `*const u32`), whereas `dest_ty` is the callee's declared
-        // generic `*const T`.  Derive the stride from the base's value type so
-        // a generic `T` doesn't turn the stride into an unrelated `size_sym(T)`
-        // symbol that breaks `Allocated`'s byte-coverage query.
+        // Use the base pointer's pointee type. Its allocation may contain a
+        // different type after a pointer cast, so that type cannot supply the stride.
         let pointee = mir_utils::pointee_ty(lhs.ty);
         let stride = pointee.and_then(|p| {
-            if mir_utils::ty_has_type_param(p)
-                && let Some(alloc_id) = lhs.provenance_alloc_id()
-                && let Some(element) = state.alloc(alloc_id).element_ty.as_ty()
-                && !mir_utils::ty_has_type_param(element)
-            {
-                return Some(state.size_of_ty(element));
-            }
             let (_, s) = mir_utils::type_layout(state.tcx, state.path_state.current_frame.current_def_id, p)?;
             if s == 0 && mir_utils::ty_has_type_param(p) {
                 None
@@ -632,7 +622,12 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
             read_only: src_val.facts.read_only,
             dangling: src_val.facts.dangling || numeric_transmute,
             init: src_val.facts.init,
-            in_bounds: src_val.facts.in_bounds,
+            // A cast to a different pointee type may need more bytes than the
+            // source element, so its element-bound fact does not transfer.
+            in_bounds: src_val.facts.in_bounds
+                && mir_utils::pointee_ty(src_ty).is_some_and(|src| {
+                    mir_utils::pointee_ty(cast_ty) == Some(src)
+                }),
             index_bounds: None,
             into_raw_id: src_val.facts.into_raw_id,
             align_n: if mir_utils::pointee_ty(src_ty).is_some_and(|t| t.is_unit()) {

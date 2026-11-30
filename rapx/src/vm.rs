@@ -1,6 +1,6 @@
 //! Symbolic VM state and execution rules.
 
-mod arithmetic;
+mod integer_arithmetic;
 mod call_contracts;
 pub(crate) mod constructor_policy;
 pub(crate) mod container;
@@ -19,6 +19,7 @@ pub(crate) mod memory;
 pub(crate) mod method_cache;
 mod mir_rules;
 pub(crate) mod parameters;
+mod pointer_arithmetic;
 pub(crate) mod range;
 pub(crate) mod region;
 pub(crate) mod state;
