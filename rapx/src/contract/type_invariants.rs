@@ -11,57 +11,32 @@
 //! by `FunctionVerifier::verify_invariants`.
 
 use crate::def_ids::type_ids;
-use crate::util::fn_info;
-use crate::util::mir_utils;
+use crate::util::{fn_info, mir_utils, name::{parse_signature, public_def_path}};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
 
 use crate::contract::{
+    annotation::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
     json::{get_std_type_invariants, AnyItem, JsonProperty}, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase,
     Property, PropertyArg, PropertyKind,
 };
 
-/// For each function parameter (and the return type), look up the type's
-/// invariants from `std-type-invariants.json` and create preconditions.
-pub(crate) fn build_type_invariants_from_params<'tcx>(
+/// Instantiate built-in type invariants for a function's inputs and return type.
+pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
 ) -> Vec<Property<'tcx>> {
-    let db = get_std_type_invariants();
-    if db.is_empty() {
-        return Vec::new();
-    }
-
     let fn_sig = tcx.fn_sig(def_id).skip_binder();
     let inputs = fn_sig.inputs().skip_binder();
     let output = fn_sig.output().skip_binder();
-
     let mut results = Vec::new();
-
-    let (param_names, _param_tys) = crate::util::name::parse_signature(tcx, def_id);
-
+    let (param_names, _param_tys) = parse_signature(tcx, def_id);
     for (index, &param_ty) in inputs.iter().enumerate() {
-        if param_ty.is_primitive() {
-            continue;
-        }
         let param_name = param_names.get(index).cloned().unwrap_or_default();
-        results.extend(collect_type_invariants(tcx, def_id, param_ty, &param_name));
+        results.extend(build_type_invariants_for_fn_param(tcx, def_id, param_ty, &param_name));
     }
-
-    results.extend(build_type_invariants_for_ty(tcx, def_id, output));
-
+    results.extend(build_type_invariants_for_fn_param(tcx, def_id, output, "return"));
     results
-}
-
-pub(crate) fn build_type_invariants_for_ty<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    ty: Ty<'tcx>,
-) -> Vec<Property<'tcx>> {
-    if ty.is_unit() || ty.is_primitive() {
-        return Vec::new();
-    }
-    collect_type_invariants(tcx, def_id, ty, "return")
 }
 
 pub(crate) fn has_json_type_invariants<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -77,16 +52,16 @@ pub(crate) fn constructor_result_has_invariant(tcx: TyCtxt<'_>, callee: DefId) -
     };
     let output = tcx.fn_sig(callee).skip_binder().output().skip_binder();
     Some(owner) == output.ty_adt_def().map(|adt| adt.did())
-        && (crate::contract::annotation::has_rapx_struct_invariant(tcx, owner)
+        && (has_rapx_struct_invariant(tcx, owner)
             || has_json_type_invariants(tcx, output))
 }
 
 /// Whether the container's pointer field has an `Allocated` or `Owning` invariant.
 pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, path: &[usize], kind: PropertyKind) -> bool {
-    let ty::Adt(adt, _) = ty.kind() else {
+    let TyKind::Adt(adt, _) = ty.kind() else {
         return false;
     };
-    let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(tcx, adt.did());
+    let invariants = get_struct_invariants_from_annotation(tcx, adt.did());
     let annotated = invariants.iter().any(|property| {
         property.kind() == Some(kind)
             && (kind != PropertyKind::Allocated
@@ -108,7 +83,7 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, pat
         PropertyKind::Owning => "Owning",
         _ => return false,
     };
-    let key = crate::util::name::public_def_path(tcx, adt.did());
+    let key = public_def_path(tcx, adt.did());
     let Some(entries) = get_std_type_invariants().get(&key) else {
         return false;
     };
@@ -119,7 +94,7 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, pat
             && entry.args.first().and_then(|arg| {
                 let mut field_ty = ty;
                 arg.strip_prefix("$self.")?.split('.').map(|name| {
-                    let ty::Adt(adt, substs) = field_ty.kind() else {
+                    let TyKind::Adt(adt, substs) = field_ty.kind() else {
                         return None;
                     };
                     if adt.is_enum() {
@@ -136,12 +111,15 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, pat
 }
 
 /// Look up and instantiate the invariants for one parameter or return type.
-fn collect_type_invariants<'tcx>(
+pub(crate) fn build_type_invariants_for_fn_param<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     ty: Ty<'tcx>,
     param_name: &str,
 ) -> Vec<Property<'tcx>> {
+    if ty.is_unit() || ty.is_primitive() {
+        return Vec::new();
+    }
     let db = get_std_type_invariants();
     let (type_path, elem_ty) = type_path_key(tcx, ty);
     let mut results = Vec::new();
@@ -287,7 +265,7 @@ fn transparent_nonnull_path<'tcx>(
     ty: Ty<'tcx>,
     depth: usize,
 ) -> Option<Vec<usize>> {
-    let ty::Adt(adt, args) = ty.kind() else { return None };
+    let TyKind::Adt(adt, args) = ty.kind() else { return None };
     if type_ids::is_std_nonnull(adt.did()) {
         return Some(Vec::new());
     }
@@ -296,7 +274,7 @@ fn transparent_nonnull_path<'tcx>(
     }
     let mut path = None;
     for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
-        let field_ty = crate::util::mir_utils::field_ty(tcx, field, args);
+        let field_ty = mir_utils::field_ty(tcx, field, args);
         let Some(mut suffix) = transparent_nonnull_path(tcx, field_ty, depth - 1) else {
             continue;
         };
@@ -385,21 +363,21 @@ fn replace_expr_ty<'tcx>(expr: &mut ContractExpr<'tcx>, ty: Ty<'tcx>) {
 /// their `Debug` representation.
 fn type_path_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (String, Option<Ty<'tcx>>) {
     match ty.kind() {
-        rustc_middle::ty::TyKind::Adt(adt_def, substs) => {
-            let key = crate::util::name::public_def_path(tcx, adt_def.did());
+        TyKind::Adt(adt_def, substs) => {
+            let key = public_def_path(tcx, adt_def.did());
             // The first type argument is the element type for containers such
             // as `Vec<T>`; `$elem` in their invariants resolves to it.
             let elem_ty = substs.first().and_then(|s| s.as_type());
             (key, elem_ty)
         }
-        rustc_middle::ty::TyKind::Ref(_, inner, mutability) => match inner.kind() {
-            rustc_middle::ty::TyKind::Slice(elem) => ("[T]".to_string(), Some(*elem)),
-            rustc_middle::ty::TyKind::Adt(..)
-                if *mutability == rustc_middle::ty::Mutability::Mut =>
+        TyKind::Ref(_, inner, mutability) => match inner.kind() {
+            TyKind::Slice(elem) => ("[T]".to_string(), Some(*elem)),
+            TyKind::Adt(..)
+                if *mutability == Mutability::Mut =>
             {
                 type_path_key(tcx, *inner)
             }
-            rustc_middle::ty::TyKind::Adt(adt, _)
+            TyKind::Adt(adt, _)
                 if type_ids::is_std_cstr(adt.did()) =>
             {
                 ("core::ffi::CStr".to_string(), None)

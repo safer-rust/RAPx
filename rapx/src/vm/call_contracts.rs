@@ -7,7 +7,7 @@ use crate::contract::annotation::{get_call_requires_from_annotation, get_struct_
 use crate::contract::ensures::get_call_ensures;
 use crate::contract::json::query_json_contracts;
 use crate::contract::place::{CallArgBinding, bind_call_property, index_access_locals, rebind_property_place, slice_offset_locals};
-use crate::contract::type_invariants::build_type_invariants_for_ty;
+use crate::contract::type_invariants::build_type_invariants_for_fn_param;
 use crate::util::mir_utils::is_std_crate_def_id;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
@@ -40,7 +40,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let ty = result.ty;
-        let invariants = build_type_invariants_for_ty(self.tcx, callee, ty);
+        let invariants = build_type_invariants_for_fn_param(self.tcx, callee, ty, "return");
         for mut invariant in invariants {
             rebind_property_place(&mut invariant, destination);
             self.assert_contract_fact(&invariant);
