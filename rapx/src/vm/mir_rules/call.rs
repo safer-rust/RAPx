@@ -1,30 +1,23 @@
-mod function_var;
 mod comparison;
 mod constructor;
 mod effect;
+mod function_var;
 mod index;
 
+use self::{comparison::ComparisonPlan, index::BuiltinIndexPlan};
+use super::{RuleFlow, super::state::{VmExecutor, VmValue}};
+use crate::analysis::dataflow::call_summary::{self, CallEffect};
+use crate::compat::Spanned;
+use crate::contract::type_invariants::constructor_result_has_invariant;
+use crate::def_ids::{self, diagnostic_api, lang_api};
+use crate::util::{fn_info::{self, FnKind}, mir_utils, resolve};
+use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Instance, InstanceKind, TyKind},
 };
 use z3::ast::Int;
-
-use super::super::state::{VmExecutor, VmValue};
-use super::RuleFlow;
-use self::comparison::ComparisonPlan;
-use self::index::BuiltinIndexPlan;
-use crate::vm::constructor_policy::ConstructorMirMode;
-use crate::compat::Spanned;
-use crate::def_ids::{diagnostic_api, lang_api};
-use crate::util::fn_info::{self, FnKind};
-use crate::util::{mir_utils, resolve};
-use crate::analysis::dataflow::call_summary::{self, CallEffect};
-use crate::def_ids;
-use crate::contract::type_invariants::constructor_result_has_invariant;
-use crate::vm::constructor_policy::effective_constructor_mir_mode;
-
 
 #[derive(Clone, Copy)]
 struct CallSite<'a, 'z3, 'tcx> {
@@ -221,7 +214,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ctor_mode = callee
             .filter(|id| fn_info::get_type(self.tcx, *id) == FnKind::Constructor)
             .map(|id| effective_constructor_mir_mode(self.tcx, id, self.constructor_mir_mode));
-        let force_constructor_mir = matches!(ctor_mode, Some(ConstructorMirMode::True))
+        let force_constructor_mir = matches!(ctor_mode, Some(ConstructorMirMode::Expand))
             && callee.is_some_and(|id| self.tcx.is_mir_available(id));
         if !force_constructor_mir {
             if let Some(plan) = self.prepare_builtin_index(callee, args, arg_locals, destination) {
@@ -251,7 +244,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return CallModel::Unknown;
         }
         if let Some(callee) = callee
-            && matches!(ctor_mode, Some(ConstructorMirMode::False))
+            && matches!(ctor_mode, Some(ConstructorMirMode::Skip))
         {
             CallModel::Constructor(callee)
         } else if let Some(callee) = callee

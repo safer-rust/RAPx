@@ -39,9 +39,17 @@ pub(crate) fn eval_use<'z3, 'tcx>(
     {
         val.source = ValueSource::ConstBytes(bytes);
     }
-    state.inject_layout_constraints(operand, &val);
+    constrain_layout_constant(state, operand, &val);
     state.try_emit_gcd_divisibility(operand, &val);
     val
+}
+
+/// Constrain symbolic MIR alignment to at least 1 and size to at least 0.
+fn constrain_layout_constant<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, operand: &Operand<'tcx>, val: &VmValue<'z3, 'tcx>) {
+    let Operand::Constant(constant) = operand else { return; };
+    let text = format!("{:?}", constant.const_);
+    let minimum = if text.starts_with("AlignOf(") { 1 } else if text.starts_with("SizeOf(") { 0 } else { return; };
+    state.path_state.constraints.assertions.push(val.z3_term.ge(&Int::from_u64(state.z3_ctx, minimum)));
 }
 
 pub(crate) fn eval_ref<'z3, 'tcx>(

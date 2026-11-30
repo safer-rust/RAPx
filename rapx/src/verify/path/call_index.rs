@@ -1,22 +1,19 @@
-use crate::compat::MirTerminatorExt as _;
 use super::CalleeBodies;
 use crate::analysis::path::{CallArg, CallBinding, PathTree};
-use crate::vm::constructor_policy::ConstructorMirMode;
-use crate::compat::{FxHashMap, FxHashSet};
-use crate::def_ids::lang_api::{self, LangItem};
-use crate::util::fn_info::{self, FnKind};
-use crate::util::{mir_utils, name::get_adt_self_ty, resolve};
-use crate::limit::{HINTED_CALLEE_BLOCK_LIMIT, LOCAL_CALLEE_BLOCK_LIMIT};
+use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::contract::ensures::has_slice_offset_ensures;
+use crate::def_ids::lang_api::{self, LangItem};
+use crate::limit::{HINTED_CALLEE_BLOCK_LIMIT, LOCAL_CALLEE_BLOCK_LIMIT};
+use crate::util::{fn_info::{self, FnKind}, mir_utils, name::get_adt_self_ty, resolve};
 use crate::verify::config::VerifyConfig;
-use crate::vm::constructor_policy::effective_constructor_mir_mode;
-use std::rc::Rc;
+use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use rustc_attr_ir::InlineAttr;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Body, Operand, Terminator, TerminatorKind},
     ty::{EarlyBinder, Instance, InstanceKind, TyCtxt, TyKind},
 };
+use std::rc::Rc;
 
 pub(crate) type EntryBodies<'tcx> = FxHashMap<usize, &'tcx Body<'tcx>>;
 
@@ -226,7 +223,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 if fn_info::get_type(self.tcx, callee) == FnKind::Constructor
                     && matches!(
                         effective_constructor_mir_mode(self.tcx, callee, ConstructorMirMode::Default),
-                        ConstructorMirMode::False
+                        ConstructorMirMode::Skip
                     )
                 {
                     continue;
@@ -362,7 +359,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     || !self.tcx.is_mir_available(callee)
                     || expanded.contains(&callee)
                     || (crate::verify::call_summary::effects::has_registered_effect(self.tcx, Some(callee))
-                        && !matches!(ctor_mode, Some(ConstructorMirMode::True)))
+                        && !matches!(ctor_mode, Some(ConstructorMirMode::Expand)))
                     || has_slice_offset_ensures(self.tcx, callee)
                     || crate::def_ids::other_api::is_ub_check(self.tcx, callee)
                     || (range_next

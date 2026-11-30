@@ -1,41 +1,19 @@
-use crate::compat::MirTerminatorExt as _;
+//! Symbolic numeric operations and pointer arithmetic for the VM.
+
+use super::state::{OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use crate::compat::MirTerminatorExt;
+use crate::util::mir_utils;
 use rustc_middle::{
     mir::{BinOp, Local, Operand, UnOp},
     ty::{Ty, TyKind},
 };
 use z3::ast::{Ast, Bool, Int};
 
-use crate::util::mir_utils;
-
-use super::state::{OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
-
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Inject layout constraints (>= 1) for generic AlignOf/SizeOf constants.
-    pub(crate) fn inject_layout_constraints(
-        &mut self,
-        operand: &Operand<'tcx>,
-        val: &VmValue<'z3, 'tcx>,
-    ) {
-        if let Operand::Constant(constant) = operand {
-            let text = format!("{:?}", constant.const_);
-            if mir_utils::const_int_from_debug(&text).is_none() {
-                let is_align_or_size = text.starts_with("AlignOf(") || text.starts_with("SizeOf(");
-                if is_align_or_size {
-                    let one = Int::from_u64(self.z3_ctx, 1);
-                    self.path_state.constraints.assertions.push(val.z3_term.ge(&one));
-                }
-            }
-        }
-    }
-
     /// Preserve the divisibility relation of the recursive gcd const
     /// expression used by slice::align_to_offsets. CTFE leaves its result
     /// symbolic for generic element sizes.
-    pub(crate) fn try_emit_gcd_divisibility(
-        &mut self,
-        operand: &Operand<'tcx>,
-        val: &VmValue<'z3, 'tcx>,
-    ) {
+    pub(crate) fn try_emit_gcd_divisibility(&mut self, operand: &Operand<'tcx>, val: &VmValue<'z3, 'tcx>) {
         let Operand::Constant(constant) = operand else {
             return;
         };
@@ -75,8 +53,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.constraints.assertions.push(lhs._eq(&rhs));
     }
 
-    /// `Some(align)` when `align` is non-trivial (≠ 1); `None` for a byte
-    /// alignment, which carries no alignment guarantee.
+    /// Return `None` for byte alignment, which adds no alignment guarantee.
     pub(crate) fn non_trivial_align(align: Int<'z3>) -> Option<Int<'z3>> {
         (align.simplify().as_u64() != Some(1)).then_some(align)
     }
@@ -103,11 +80,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         lhs: &Int<'z3>,
         rhs: &Int<'z3>,
     ) {
-        let quot = if matches!(op, BinOp::Div) {
-            term
-        } else {
-            &lhs.div(rhs)
-        };
+        let quot = if matches!(op, BinOp::Div) { term } else { &lhs.div(rhs) };
         let rem = lhs.rem(rhs);
         let mul_term = Int::mul(self.z3_ctx, &[quot, rhs]);
         let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
@@ -140,20 +113,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Bool::and(self.z3_ctx, &[&nonnegative_division, &lhs.ge(&one)])
                     .implies(&qp1.le(lhs)),
             );
-        } else {
-            if rhs.as_u64().is_some_and(|r| r >= 1) {
-                self.path_state.constraints
-                    .assertions
-                    .push(nonnegative_division.implies(&quot.le(lhs)));
-            }
+        } else if rhs.as_u64().is_some_and(|r| r >= 1) {
+            self.path_state.constraints.assertions.push(nonnegative_division.implies(&quot.le(lhs)));
         }
     }
 
     fn bool_as_int(&self, cond: &Bool<'z3>) -> Int<'z3> {
-        cond.ite(
-            &Int::from_u64(self.z3_ctx, 1),
-            &Int::from_u64(self.z3_ctx, 0),
-        )
+        cond.ite(&Int::from_u64(self.z3_ctx, 1), &Int::from_u64(self.z3_ctx, 0))
     }
 
     fn negate(&self, val: &Int<'z3>) -> Int<'z3> {
@@ -343,10 +309,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn integer_limits(
-        &self,
-        ty: Ty<'tcx>,
-    ) -> Option<(Int<'z3>, Int<'z3>, Int<'z3>, bool)> {
+    pub(crate) fn integer_limits(&self, ty: Ty<'tcx>) -> Option<(Int<'z3>, Int<'z3>, Int<'z3>, bool)> {
         let layout = self.integer_layout(ty)?;
         Some((
             layout.min(self.z3_ctx),
@@ -430,9 +393,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Model `dest = base.offset(offset)` with element/byte stride and tracked
-    /// provenance (`offset_kind`), shared by call effects
-    /// and the inlined `Offset` MIR statement.
+    /// Apply pointer arithmetic with an element or byte stride and preserve provenance.
     pub(crate) fn apply_pointer_add(
         &mut self,
         dest: Local,

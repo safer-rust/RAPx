@@ -1,9 +1,8 @@
 //! VM-backed leak checks for allocations whose ownership is intentionally
 //! converted to a raw pointer or reference.
 
-use crate::compat::MirTerminatorExt as _;
 use crate::analysis::path::default::PathAnalyzer;
-use crate::compat::{FxHashMap, FxHashSet};
+use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::def_ids::{diagnostic_api, type_ids};
 use crate::util::mir_scan::collect_global_local_pairs;
 use crate::util::resolve::resolve_callee_def_id;
@@ -78,7 +77,7 @@ pub(super) fn detect(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Span>> {
                 continue;
             }
             // Constructor MIR distinguishes an empty Vec from a real heap buffer.
-            let vm = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::True);
+            let vm = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::Expand);
             let mut states: Vec<_> = vm
                 .execute_items(&[])
                 .into_iter()
