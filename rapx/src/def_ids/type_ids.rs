@@ -69,6 +69,7 @@ pub(crate) enum StdAdtType {
     Arc,
     Box,
     Cell,
+    CStr,
     CString,
     IndexRange,
     Iter,
@@ -118,6 +119,7 @@ fn classify_type(
     };
     let name = path.as_str();
     Some(match name {
+        "core::ffi::c_str::CStr" | "core::ffi::CStr" | "std::ffi::CStr" => StdAdtType::CStr,
         "alloc::string::String" | "std::string::String" => StdAdtType::String,
         "core::slice::iter::Iter"
         | "core::slice::iter::IterMut"
@@ -180,6 +182,8 @@ macro_rules! type_predicates {
 }
 
 type_predicates! {
+    /// Whether this is `core::ffi::CStr`.
+    is_std_cstr => CStr,
     /// Whether this is `alloc::sync::Arc`.
     is_std_arc => Arc,
     /// Whether this is `alloc::boxed::Box`.

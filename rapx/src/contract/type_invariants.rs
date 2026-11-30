@@ -17,7 +17,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 
 use crate::contract::{
-    json::AnyItem, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase,
+    json::{get_std_type_invariants, AnyItem, JsonProperty}, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase,
     Property, PropertyArg, PropertyKind,
 };
 
@@ -27,7 +27,7 @@ pub(crate) fn build_type_invariants_from_params<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
 ) -> Vec<Property<'tcx>> {
-    let db = crate::contract::json::get_std_type_invariants();
+    let db = get_std_type_invariants();
     if db.is_empty() {
         return Vec::new();
     }
@@ -45,16 +45,7 @@ pub(crate) fn build_type_invariants_from_params<'tcx>(
             continue;
         }
         let param_name = param_names.get(index).cloned().unwrap_or_default();
-        let (type_path, elem_ty) = type_path_key(tcx, param_ty);
-        collect_type_invariants(
-            tcx,
-            def_id,
-            db,
-            &type_path,
-            &param_name,
-            elem_ty,
-            &mut results,
-        );
+        results.extend(collect_type_invariants(tcx, def_id, param_ty, &param_name));
     }
 
     results.extend(build_type_invariants_for_ty(tcx, def_id, output));
@@ -70,20 +61,13 @@ pub(crate) fn build_type_invariants_for_ty<'tcx>(
     if ty.is_unit() || ty.is_primitive() {
         return Vec::new();
     }
-    let db = crate::contract::json::get_std_type_invariants();
-    let (type_path, elem_ty) = type_path_key(tcx, ty);
-    let mut results = Vec::new();
-    collect_type_invariants(tcx, def_id, db, &type_path, "return", elem_ty, &mut results);
-    results
+    collect_type_invariants(tcx, def_id, ty, "return")
 }
 
 pub(crate) fn has_json_type_invariants<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let db = crate::contract::json::get_std_type_invariants();
+    let db = get_std_type_invariants();
     let (key, _) = type_path_key(tcx, ty);
     db.contains_key(&key)
-        || ["alloc::", "std::"]
-            .iter()
-            .any(|prefix| db.contains_key(&format!("{prefix}{key}")))
 }
 
 /// Whether a constructor directly returns its owning ADT with a declared invariant.
@@ -125,7 +109,7 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, pat
         _ => return false,
     };
     let key = crate::util::name::public_def_path(tcx, adt.did());
-    let Some(entries) = crate::contract::json::get_std_type_invariants().get(&key) else {
+    let Some(entries) = get_std_type_invariants().get(&key) else {
         return false;
     };
     entries.iter().any(|entry| {
@@ -151,48 +135,30 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, pat
     })
 }
 
-/// Look up the type path in the DB and add instantiated invariants to `results`.
+/// Look up and instantiate the invariants for one parameter or return type.
 fn collect_type_invariants<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
-    db: &std::collections::HashMap<String, Vec<crate::contract::json::JsonProperty>>,
-    type_path: &str,
+    ty: Ty<'tcx>,
     param_name: &str,
-    elem_ty: Option<Ty<'tcx>>,
-    results: &mut Vec<Property<'tcx>>,
-) {
-    let zst_vec = matches!(type_path, "alloc::vec::Vec" | "std::vec::Vec" | "vec::Vec")
+) -> Vec<Property<'tcx>> {
+    let db = get_std_type_invariants();
+    let (type_path, elem_ty) = type_path_key(tcx, ty);
+    let mut results = Vec::new();
+    let zst_vec = ty.peel_refs().ty_adt_def().is_some_and(|adt| type_ids::is_std_vec(adt.did()))
         && elem_ty
             .and_then(|ty| mir_utils::layout_of_ty(tcx, def_id, ty))
             .is_some_and(|layout| layout.size.bytes() == 0);
-    if let Some(entries) = db.get(type_path) {
-        for prop_entry in entries {
-            if zst_vec && is_vec_capacity_bound(prop_entry) {
-                continue;
-            }
-            results.extend(instantiate_type_invariant(
-                tcx, def_id, prop_entry, param_name, elem_ty,
-            ));
+    if let Some(entries) = db.get(&type_path) {
+        for entry in entries {
+            if zst_vec && is_vec_capacity_bound(entry) { continue; }
+            results.extend(instantiate_type_invariant(tcx, def_id, entry, param_name, elem_ty));
         }
     }
-    for prefix in ["alloc::", "std::"] {
-        let prefixed = format!("{prefix}{type_path}");
-        if prefixed != type_path
-            && let Some(entries) = db.get(&prefixed)
-        {
-            for prop_entry in entries {
-                if zst_vec && is_vec_capacity_bound(prop_entry) {
-                    continue;
-                }
-                results.extend(instantiate_type_invariant(
-                    tcx, def_id, prop_entry, param_name, elem_ty,
-                ));
-            }
-        }
-    }
+    results
 }
 
-fn is_vec_capacity_bound(entry: &crate::contract::json::JsonProperty) -> bool {
+fn is_vec_capacity_bound(entry: &JsonProperty) -> bool {
     entry.tag == "ValidNum"
         && entry.args == ["$self.len <= $self.buf.inner.cap.0"]
 }
@@ -204,7 +170,7 @@ fn is_vec_capacity_bound(entry: &crate::contract::json::JsonProperty) -> bool {
 fn instantiate_type_invariant<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
-    entry: &crate::contract::json::JsonProperty,
+    entry: &JsonProperty,
     param_name: &str,
     elem_ty: Option<Ty<'tcx>>,
 ) -> Vec<Property<'tcx>> {
@@ -247,7 +213,7 @@ const SLICE_ELEM_PLACEHOLDER: &str = "u8";
 fn instantiate_entry<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
-    entry: &crate::contract::json::JsonProperty,
+    entry: &JsonProperty,
     param_name: &str,
     elem_ty: Option<Ty<'tcx>>,
 ) -> Vec<Property<'tcx>> {
@@ -414,16 +380,15 @@ fn replace_expr_ty<'tcx>(expr: &mut ContractExpr<'tcx>, ty: Ty<'tcx>) {
 /// together with the element type for the built-in slice entry.
 ///
 /// ADTs and mutable references to ADTs map to the ADT's def path (e.g.
-/// `core::num::NonZero`). Slice references map to the built-in `[T]` key and
-/// carry their element type; anything else falls back to the type's `Debug`
-/// representation.
+/// `core::num::NonZero`); shared `CStr` references use the `core::ffi::CStr` key.
+/// Slice references use `[T]` and carry their element type. Other types use
+/// their `Debug` representation.
 fn type_path_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (String, Option<Ty<'tcx>>) {
     match ty.kind() {
         rustc_middle::ty::TyKind::Adt(adt_def, substs) => {
             let key = crate::util::name::public_def_path(tcx, adt_def.did());
-            // The first type argument is the element type for containers
-            // (`Vec<T>`/`String`); `$elem` in a container invariant resolves to
-            // it (unused by non-container entries like `NonNull`).
+            // The first type argument is the element type for containers such
+            // as `Vec<T>`; `$elem` in their invariants resolves to it.
             let elem_ty = substs.first().and_then(|s| s.as_type());
             (key, elem_ty)
         }
@@ -435,7 +400,7 @@ fn type_path_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (String, Option<Ty<'t
                 type_path_key(tcx, *inner)
             }
             rustc_middle::ty::TyKind::Adt(adt, _)
-                if crate::util::name::public_def_path(tcx, adt.did()) == "core::ffi::CStr" =>
+                if type_ids::is_std_cstr(adt.did()) =>
             {
                 ("core::ffi::CStr".to_string(), None)
             }

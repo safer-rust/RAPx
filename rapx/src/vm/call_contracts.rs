@@ -1,9 +1,14 @@
-use rustc_hir::Safety;
-use rustc_middle::mir::Local;
+use rustc_hir::{Safety, def_id::DefId};
+use rustc_middle::{mir::Local, ty::TyKind};
 
 use super::state::{VmExecutor, VmValue};
 use crate::contract::{ContractKind, PropertyKind};
+use crate::contract::annotation::{get_call_requires_from_annotation, get_struct_invariants_from_annotation};
+use crate::contract::ensures::get_call_ensures;
+use crate::contract::json::query_json_contracts;
 use crate::contract::place::{CallArgBinding, bind_call_property, index_access_locals, rebind_property_place, slice_offset_locals};
+use crate::contract::type_invariants::build_type_invariants_for_ty;
+use crate::util::mir_utils::is_std_crate_def_id;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Assert declared struct invariants for the value returned by a call.
@@ -15,10 +20,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let ty = result.ty;
-        let rustc_middle::ty::TyKind::Adt(adt_def, _) = ty.kind() else {
+        let TyKind::Adt(adt_def, _) = ty.kind() else {
             return;
         };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt_def.did());
+        let invariants = get_struct_invariants_from_annotation(self.tcx, adt_def.did());
         for invariant in invariants {
             let mut bound = invariant;
             rebind_property_place(&mut bound, destination);
@@ -27,7 +32,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Assert built-in type invariants for a result produced by a call summary.
-    pub(crate) fn assert_summary_result_type_invariants(&mut self, callee: rustc_hir::def_id::DefId, destination: Local) {
+    pub(crate) fn assert_summary_result_type_invariants(&mut self, callee: DefId, destination: Local) {
         let Some(result) = self.local_value(destination) else {
             return;
         };
@@ -35,7 +40,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let ty = result.ty;
-        let invariants = crate::contract::type_invariants::build_type_invariants_for_ty(self.tcx, callee, ty);
+        let invariants = build_type_invariants_for_ty(self.tcx, callee, ty);
         for mut invariant in invariants {
             rebind_property_place(&mut invariant, destination);
             self.assert_contract_fact(&invariant);
@@ -43,8 +48,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Bind and assert trait or foreign-call postconditions in the caller state.
-    pub(crate) fn assert_call_postconditions(&mut self, callee: rustc_hir::def_id::DefId, args: &[CallArgBinding], destination: Local) {
-        let ensures = crate::contract::ensures::get_call_ensures(self.tcx, callee);
+    pub(crate) fn assert_call_postconditions(&mut self, callee: DefId, args: &[CallArgBinding], destination: Local) {
+        let ensures = get_call_ensures(self.tcx, callee);
         if ensures.is_empty() {
             return;
         }
@@ -58,9 +63,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let required_index_bounds: Vec<(Local, Local)> = if self.tcx.fn_sig(callee).skip_binder().safety() == Safety::Unsafe
             && ensures.iter().any(|property| property.kind() == Some(PropertyKind::SliceOffset))
         {
-            let mut requires = crate::contract::annotation::get_call_requires_from_annotation(self.tcx, callee);
-            if requires.is_empty() && crate::util::mir_utils::is_std_crate_def_id(self.tcx, callee) {
-                requires = crate::contract::json::query_json_contracts(self.tcx, callee);
+            let mut requires = get_call_requires_from_annotation(self.tcx, callee);
+            if requires.is_empty() && is_std_crate_def_id(self.tcx, callee) {
+                requires = query_json_contracts(self.tcx, callee);
             }
             requires.into_iter().filter_map(|mut requirement| {
                 bind_call_property(&mut requirement, args, destination).then(|| index_access_locals(&requirement)).flatten()
