@@ -4,7 +4,7 @@ use crate::compat::MirTerminatorExt as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
 use rustc_middle::ty::TyKind;
-use z3::ast::Int;
+use z3::ast::{Ast, Int};
 
 use crate::{analysis::path::CallArg, compat::FxHashSet, vm::RelevantItem};
 
@@ -278,7 +278,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         self.path_state.caller_frames.push(super::state::SavedCallerFrame {
             frame,
-            postcondition_args: param_sources,
+            postcondition_args: args.iter().enumerate().map(|(index, arg)| match arg {
+                CallArg::Local(local) => crate::contract::place::CallArgBinding::Local(Local::from_usize(*local)),
+                CallArg::Literal(_) => self.local_value(Local::from_usize(index + 1))
+                    .and_then(|value| value.z3_term.simplify().to_string().parse::<u128>().ok())
+                    .map(crate::contract::place::CallArgBinding::Literal)
+                    .unwrap_or(crate::contract::place::CallArgBinding::Unknown),
+                _ => crate::contract::place::CallArgBinding::Unknown,
+            }).collect(),
             arg_referents: saved_referents,
             deferred_writes: saved_writes,
         });

@@ -11,7 +11,7 @@ use crate::{
         },
 };
 
-use crate::contract::place::{index_access_locals, rebind_property_place, slice_offset_locals};
+use crate::contract::place::{index_access_locals, rebind_property_place, slice_offset_literal, slice_offset_locals};
 use super::state::{
     AllocId, AllocBoundFact, ElementTy, IndexBoundFact, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
@@ -118,11 +118,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let kind = atom.kind;
         match kind {
             PropertyKind::SliceOffset => {
-                if let Some((dest, base_local, index_local)) = slice_offset_locals(property)
-                    && let (Some(base), Some(index)) = (
-                        self.local_value(base_local).cloned(),
-                        self.local_value(index_local).cloned(),
-                    )
+                let offset = slice_offset_locals(property)
+                    .and_then(|(dest, base, index)| self.local_value(index).cloned().map(|value| (dest, base, index, value)))
+                    .or_else(|| slice_offset_literal(property).and_then(|(dest, base, index)| {
+                        let index = u64::try_from(index).ok()?;
+                        Some((dest, base, dest, VmValue::new(Int::from_u64(self.z3_ctx, index), self.tcx.types.usize)))
+                    }));
+                if let Some((dest, base_local, index_local, index)) = offset
+                    && let Some(base) = self.local_value(base_local).cloned()
                 {
                     let previous = self.local_value(dest).cloned();
                     if self.apply_slice_offset(dest, &base, &index, index_local) {
@@ -787,11 +790,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             rustc_middle::ty::TyKind::Adt(adt_def, _) => *adt_def,
             _ => return,
         };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(
-            self.tcx,
-            adt_def.did(),
-            adt_def.did(),
-        );
+        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt_def.did());
         for inv in &invariants {
             let mut rebound = inv.clone();
             rebind_property_place(&mut rebound, dest_local);
@@ -814,11 +813,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let rustc_middle::ty::TyKind::Adt(adt_def, _) = pointee_ty.kind() else {
             return;
         };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(
-            self.tcx,
-            adt_def.did(),
-            adt_def.did(),
-        );
+        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt_def.did());
         for inv in &invariants {
             let Property::Atom(atom) = inv else {
                 continue;

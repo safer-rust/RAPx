@@ -632,8 +632,8 @@ pub(crate) struct FrameState<'tcx> {
 pub(crate) struct SavedCallerFrame<'z3, 'tcx> {
     /// Caller MIR frame restored when the inlined callee returns.
     pub(crate) frame: FrameState<'tcx>,
-    /// Caller locals used to bind trait-method `ensures` after inlining.
-    pub(crate) postcondition_args: Vec<Option<Local>>,
+    /// Caller arguments used to bind trait-method `ensures` after inlining.
+    pub(crate) postcondition_args: Vec<crate::contract::place::CallArgBinding>,
     /// Caller frame's argument referents restored on return.
     pub(crate) arg_referents: Vec<Option<Local>>,
     /// Caller frame's pending field writes restored on return.

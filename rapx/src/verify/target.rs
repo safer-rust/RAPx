@@ -58,7 +58,7 @@ use crate::util::mir_utils::{
 };
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, collect_unsafe_callsites};
 
-use crate::contract::annotation::{bind_alive_regions, function_has_rapx_struct_invariant, get_contract_from_annotation, get_struct_invariants_from_annotation, get_trait_method_requires};
+use crate::contract::annotation::{bind_alive_regions, function_has_rapx_struct_invariant, get_call_requires_from_annotation, get_struct_invariants_from_annotation};
 
 /// Preconditions associated with a function or unsafe callee.
 pub(crate) type FnContracts<'tcx> = Vec<Property<'tcx>>;
@@ -440,11 +440,7 @@ fn resolve_chain_contracts<'tcx>(
                 continue;
             }
 
-            let mut reqs = get_contract_from_annotation(tcx, sub_def_id);
-
-            if reqs.is_empty() {
-                reqs = get_trait_method_requires(tcx, sub_def_id);
-            }
+            let mut reqs = get_call_requires_from_annotation(tcx, sub_def_id);
 
             if reqs.is_empty() && is_std_crate_def_id(tcx, sub_def_id) {
                 reqs = crate::contract::json::query_json_contracts(tcx, sub_def_id);
@@ -556,26 +552,20 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
 
     /// Resolve and cache preconditions for a callee.
     ///
-    /// Resolution order: callee annotations, trait-method annotations, bundled
-    /// standard-library JSON, then inherited call-chain contracts when
-    /// `follow_chain` is enabled. If none applies, an `Unknown` property records
-    /// the missing contract unless an empty contract is explicitly allowed.
+    /// Trait methods use declaration annotations; other callees use their own.
+    /// Fall back to bundled standard-library JSON, then call-chain contracts when
+    /// `follow_chain` is enabled. Unresolved callees normally receive `Unknown`;
+    /// empty JSON entries and some verified targets need no requirements.
     ///
     /// Call-site obligations use `follow_chain = true`. A function's own entry
     /// assumptions use `false` so its internal calls cannot add assumptions.
     fn get_fn_contracts(&mut self, callee_def_id: DefId, follow_chain: bool) -> FnContracts<'tcx> {
         let is_std = is_std_crate_def_id(self.tcx, callee_def_id);
 
-        let trait_requires = get_trait_method_requires(self.tcx, callee_def_id);
-
         self.fn_contract_cache
             .entry((callee_def_id, follow_chain))
             .or_insert_with(|| {
-                let mut requires = get_contract_from_annotation(self.tcx, callee_def_id);
-
-                if requires.is_empty() && !trait_requires.is_empty() {
-                    requires = trait_requires.clone();
-                }
+                let mut requires = get_call_requires_from_annotation(self.tcx, callee_def_id);
 
                 if requires.is_empty() && is_std {
                     requires = crate::contract::json::query_json_contracts(self.tcx, callee_def_id);
@@ -789,11 +779,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         let static_mut_checks = collect_static_mut_checkpoints(self.tcx, def_id);
 
         let owner_struct_def_id = get_adt_def_id_by_adt_method(self.tcx, def_id);
-        let mut struct_invariants = owner_struct_def_id
-            .map(|struct_def_id| {
-                get_struct_invariants_from_annotation(self.tcx, struct_def_id, def_id)
-            })
-            .unwrap_or_default();
+        let mut struct_invariants = get_struct_invariants_from_annotation(self.tcx, def_id);
 
         // Hazard atoms belong at pointer use sites, not among entry facts.
         struct_invariants = struct_invariants
@@ -910,11 +896,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 .entry(struct_def_id)
                 .or_insert_with(|| StructTarget {
                     def_id: struct_def_id,
-                    invariants: get_struct_invariants_from_annotation(
-                        self.tcx,
-                        struct_def_id,
-                        function_target.def_id,
-                    ),
+                    invariants: get_struct_invariants_from_annotation(self.tcx, struct_def_id),
                     function_targets: Vec::new(),
                 })
                 .function_targets

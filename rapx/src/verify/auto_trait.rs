@@ -170,7 +170,7 @@ pub(crate) fn field_invariant_check<'tcx>(
     };
     let adt_def_id = adt_def.did();
 
-    let invariants = get_struct_invariants_from_annotation(tcx, adt_def_id, adt_def_id);
+    let invariants = get_struct_invariants_from_annotation(tcx, adt_def_id);
     let matched = invariants.iter().any(|p| p.kind() == Some(kind) && field.is_none_or(|f| {
         p.args().first().and_then(|a| crate::contract::place::field_name_from_arg(tcx, adt_def_id, a)).as_deref() == Some(f)
     }));

@@ -7,7 +7,7 @@ use crate::contract::{
 };
 use crate::util::fn_info::get_adt_def_id_by_adt_method;
 use crate::util::mir_utils::has_rapx_attr;
-use rustc_hir::{ItemKind, def_id::DefId};
+use rustc_hir::{ItemKind, def::DefKind, def_id::DefId};
 use rustc_middle::ty::{self, EarlyParamRegion, GenericParamDefKind, Region, Ty, TyCtxt};
 use rustc_span::Symbol;
 
@@ -23,42 +23,39 @@ pub(crate) fn function_has_rapx_struct_invariant(tcx: TyCtxt<'_>, def_id: DefId)
         .is_some_and(|struct_def_id| has_rapx_struct_invariant(tcx, struct_def_id))
 }
 
-pub(crate) fn get_trait_method_requires<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    callee_def_id: DefId,
-) -> Vec<Property<'tcx>> {
-    let Some(assoc_item) = tcx.opt_associated_item(callee_def_id) else {
-        return Vec::new();
-    };
-    let Some(trait_item_def_id) = assoc_item.trait_item_def_id() else {
-        return Vec::new();
-    };
-    get_contract_from_annotation(tcx, trait_item_def_id)
+/// Trait calls use the declaration's requirements; other calls use their own.
+pub(crate) fn get_call_requires_from_annotation<'tcx>(tcx: TyCtxt<'tcx>, callee: DefId) -> Vec<Property<'tcx>> {
+    let source = tcx.opt_associated_item(callee).and_then(|item| item.trait_item_def_id()).unwrap_or(callee);
+    get_contract_from_annotation(tcx, source, callee)
 }
 
-/// Parses `requires` contracts from source-level RAPx annotations attached to a definition.
-pub(crate) fn get_contract_from_annotation<'tcx>(
+/// Parse attributes from `source` using the callee's signature.
+fn get_contract_from_annotation<'tcx>(
     tcx: TyCtxt<'tcx>,
-    def_id: DefId,
+    source: DefId,
+    callee: DefId,
 ) -> Vec<Property<'tcx>> {
     // Prefer HIR-level attrs for local defs (tool attributes visible),
     // fall back to get_all_attrs for external defs.
-    if let Some(local_def_id) = def_id.as_local() {
+    if let Some(local_def_id) = source.as_local() {
         let hir_id = tcx.local_def_id_to_hir_id(local_def_id);
         let hir_attrs = tcx.hir_attrs(hir_id);
-        return collect_properties_from_named_attrs(tcx, hir_attrs, def_id, "requires", "requires");
+        return collect_properties_from_named_attrs(tcx, hir_attrs, callee, "requires", "requires");
     }
 
-    let attrs = crate::compat::get_all_attrs(tcx, def_id);
-    collect_properties_from_named_attrs(tcx, attrs, def_id, "requires", "requires")
+    let attrs = crate::compat::get_all_attrs(tcx, source);
+    collect_properties_from_named_attrs(tcx, attrs, callee, "requires", "requires")
 }
 
-/// Parses struct invariants from source-level RAPx annotations attached to a struct definition.
-pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    struct_def_id: DefId,
-    context_def_id: DefId,
-) -> Vec<Property<'tcx>> {
+/// Read a struct's invariants for the struct or one of its associated functions.
+pub(crate) fn get_struct_invariants_from_annotation<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<Property<'tcx>> {
+    let struct_def_id = if tcx.def_kind(def_id) == DefKind::Struct {
+        def_id
+    } else if let Some(struct_def_id) = get_adt_def_id_by_adt_method(tcx, def_id) {
+        struct_def_id
+    } else {
+        return Vec::new();
+    };
     let Some(local_def_id) = struct_def_id.as_local() else {
         return Vec::new();
     };
@@ -71,20 +68,12 @@ pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
     let mut invariants = collect_properties_from_named_attrs(
         tcx,
         crate::compat::get_all_attrs(tcx, struct_def_id),
-        context_def_id,
+        def_id,
         "invariant",
-        "requires",
+        "invariant",
     );
-    invariants.extend(collect_properties_from_named_attrs(
-        tcx,
-        crate::compat::get_all_attrs(tcx, struct_def_id),
-        context_def_id,
-        "invariant",
-        "invariant",
-    ));
-    // A lifetime in a struct invariant (`Alive(ptr, 'a)`) names a lifetime on
-    // the *struct*, so bind it here against the struct's own generics. Parsing
-    // used `context_def_id` (the method), whose generics lack `'a`.
+    // A lifetime in a struct invariant names the struct's generics, even when
+    // the parsing context is an associated function without that lifetime.
     for inv in &mut invariants {
         bind_alive_regions(tcx, struct_def_id, inv);
     }

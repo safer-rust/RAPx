@@ -12,28 +12,42 @@ use std::simd::Simd;
 use std::slice::{from_raw_parts, from_raw_parts_mut, SliceIndex};
 
 pub trait SliceExt<T> {
+    #[rapx::requires(InBound(self, index))]
     unsafe fn get_unchecked_ext<I>(&self, index: I) -> &I::Output
     where
         I: SliceIndex<[T]>;
 
+    #[rapx::requires(InBound(self, index))]
     unsafe fn get_unchecked_mut_ext<I>(&mut self, index: I) -> &mut I::Output
     where
         I: SliceIndex<[T]>;
 
+    #[rapx::requires(ValidNum(mid, "[0,self.len()]"))]
     unsafe fn split_at_unchecked_ext(&self, mid: usize) -> (&[T], &[T]);
 
+    #[rapx::requires(ValidNum(mid, "[0,self.len()]"))]
     unsafe fn split_at_mut_unchecked_ext(&mut self, mid: usize) -> (&mut [T], &mut [T]);
 
+    #[rapx::requires(ValidNum(a, "[0,self.len())"))]
+    #[rapx::requires(ValidNum(b, "[0,self.len())"))]
     unsafe fn swap_unchecked_ext(&mut self, a: usize, b: usize);
 
+    #[rapx::requires(ValidNum(N, "[1,)"))]
+    #[rapx::requires(ValidNum(self.len() % N == 0))]
     unsafe fn as_chunks_unchecked_ext<const N: usize>(&self) -> &[[T; N]];
 
+    #[rapx::requires(ValidNum(N, "[1,)"))]
+    #[rapx::requires(ValidNum(self.len() % N == 0))]
     unsafe fn as_chunks_unchecked_mut_ext<const N: usize>(&mut self) -> &mut [[T; N]];
 
+    #[rapx::requires(SplitTransmute([T], [U]))]
     unsafe fn align_to_ext<U>(&self) -> (&[T], &[U], &[T]);
 
+    #[rapx::requires(SplitTransmute([T], [U]))]
     unsafe fn align_to_mut_ext<U>(&mut self) -> (&mut [T], &mut [U], &mut [T]);
 
+    #[rapx::requires(InBound(self, indices))]
+    #[rapx::requires(NonOverlap(indices))]
     unsafe fn get_disjoint_unchecked_mut_ext<I, const N: usize>(
         &mut self,
         indices: [I; N],
@@ -44,16 +58,14 @@ pub trait SliceExt<T> {
 
 impl<T> SliceExt<T> for [T] {
     #[rapx::verify]
-    #[rapx::requires(InBound(self, index))]
-    unsafe fn get_unchecked_ext<I>(&self, index: I) -> &I::Output
+    unsafe fn get_unchecked_ext<I>(&self, idx: I) -> &I::Output
     where
         I: SliceIndex<[T]>,
     {
-        &*index.get_unchecked(self)
+        &*idx.get_unchecked(self)
     }
 
     #[rapx::verify]
-    #[rapx::requires(InBound(self, index))]
     unsafe fn get_unchecked_mut_ext<I>(&mut self, index: I) -> &mut I::Output
     where
         I: SliceIndex<[T]>,
@@ -62,7 +74,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(ValidNum(mid, "[0,self.len()]"))]
     unsafe fn split_at_unchecked_ext(&self, mid: usize) -> (&[T], &[T]) {
         let len = self.len();
         let ptr = self.as_ptr();
@@ -76,7 +87,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(ValidNum(mid, "[0,self.len()]"))]
     unsafe fn split_at_mut_unchecked_ext(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
         let len = self.len();
         let ptr = self.as_mut_ptr();
@@ -90,8 +100,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(ValidNum(a, "[0,self.len())"))]
-    #[rapx::requires(ValidNum(b, "[0,self.len())"))]
     unsafe fn swap_unchecked_ext(&mut self, a: usize, b: usize) {
         let len = self.len();
         debug_assert!(a < len && b < len);
@@ -101,8 +109,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(ValidNum(N, "[1,)"))]
-    #[rapx::requires(ValidNum(self.len() % N == 0))]
     unsafe fn as_chunks_unchecked_ext<const N: usize>(&self) -> &[[T; N]] {
         debug_assert!(N != 0);
         debug_assert!(self.len() % N == 0);
@@ -112,8 +118,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(ValidNum(N, "[1,)"))]
-    #[rapx::requires(ValidNum(self.len() % N == 0))]
     unsafe fn as_chunks_unchecked_mut_ext<const N: usize>(&mut self) -> &mut [[T; N]] {
         debug_assert!(N != 0);
         debug_assert!(self.len() % N == 0);
@@ -123,7 +127,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(SplitTransmute([T], [U]))]
     unsafe fn align_to_ext<U>(&self) -> (&[T], &[U], &[T]) {
         if std::mem::size_of::<T>() == 0 || std::mem::size_of::<U>() == 0 {
             return (self, &[], &[]);
@@ -150,7 +153,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(SplitTransmute([T], [U]))]
     unsafe fn align_to_mut_ext<U>(&mut self) -> (&mut [T], &mut [U], &mut [T]) {
         if std::mem::size_of::<T>() == 0 || std::mem::size_of::<U>() == 0 {
             return (self, &mut [], &mut []);
@@ -182,8 +184,6 @@ impl<T> SliceExt<T> for [T] {
     }
 
     #[rapx::verify]
-    #[rapx::requires(InBound(self, indices))]
-    #[rapx::requires(NonOverlap(indices))]
     unsafe fn get_disjoint_unchecked_mut_ext<I, const N: usize>(
         &mut self,
         indices: [I; N],

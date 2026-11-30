@@ -1525,6 +1525,7 @@ fn trait_method_postcond_verify() {
     let output = run_with_args("verify_units/trait_method_postcond_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "call_bad_index", "SOUND");
     assert_function_result(&output, "call_generic_index", "SOUND");
+    assert_function_result(&output, "call_constant_offset", "SOUND");
     let good = output
         .split("impl for: GoodIndex")
         .nth(1)

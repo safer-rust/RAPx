@@ -40,6 +40,7 @@ pub unsafe fn call_generic_index<I: SliceIndexLike>(index: I, slice: *const [u8]
 }
 
 unsafe trait OffsetIndex {
+    #[rapx::requires(NonNull(slice))]
     #[rapx::ensures(SliceOffset(return, slice, index))]
     unsafe fn offset(index: usize, slice: *const [u8]) -> *const u8;
 }
@@ -48,9 +49,18 @@ pub struct GoodOffset;
 pub struct BadOffset;
 
 #[rapx::verify]
+#[rapx::requires(NonNull(slice))]
+pub unsafe fn call_constant_offset(slice: *const [u8]) {
+    let ptr = unsafe { GoodOffset::offset(0, slice) };
+    let _ = unsafe { core::ptr::NonNull::new_unchecked(ptr as *mut u8) };
+}
+
+#[rapx::verify]
 unsafe impl OffsetIndex for GoodOffset {
-    unsafe fn offset(index: usize, slice: *const [u8]) -> *const u8 {
-        unsafe { slice.cast::<u8>().add(index) }
+    // Impl annotations must not replace the trait's call preconditions.
+    #[rapx::requires(Null(slice))]
+    unsafe fn offset(slice: usize, index: *const [u8]) -> *const u8 {
+        unsafe { index.cast::<u8>().add(slice) }
     }
 }
 

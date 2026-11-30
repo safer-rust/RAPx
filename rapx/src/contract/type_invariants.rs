@@ -102,7 +102,7 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, pat
     let ty::Adt(adt, _) = ty.kind() else {
         return false;
     };
-    let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(tcx, adt.did(), adt.did());
+    let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(tcx, adt.did());
     let annotated = invariants.iter().any(|property| {
         property.kind() == Some(kind)
             && (kind != PropertyKind::Allocated

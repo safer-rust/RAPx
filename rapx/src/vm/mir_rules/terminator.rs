@@ -218,13 +218,14 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
         let is_param = place.local.as_usize() <= state.body().arg_count;
         let owner = if is_param {
             state.path_state.caller_frames.last().and_then(|saved| {
-                let source = saved
+                let crate::contract::place::CallArgBinding::Local(source) = saved
                     .postcondition_args
                     .get(place.local.as_usize().checked_sub(1)?)?
-                    .as_ref()?;
-                let header = *saved.frame.local_alloc.get(source)?;
-                let ty = state.frame_local_ty(&saved.frame, *source);
-                Some((header, ty, *source))
+                else { return None };
+                let source = *source;
+                let header = *saved.frame.local_alloc.get(&source)?;
+                let ty = state.frame_local_ty(&saved.frame, source);
+                Some((header, ty, source))
             })
         } else {
             Some((alloc_id, state.body().local_decls[place.local].ty, place.local))

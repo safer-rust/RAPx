@@ -17,6 +17,13 @@ use super::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property
 
 type PlacePath<'tcx> = (usize, Vec<usize>, Ty<'tcx>);
 
+#[derive(Clone)]
+pub(crate) enum CallArgBinding {
+    Local(Local),
+    Literal(u128),
+    Unknown,
+}
+
 /// Extract the bound slice and index locals from an `InBound` property.
 pub(crate) fn index_access_locals(property: &Property<'_>) -> Option<(Local, Local)> {
     let Property::Atom(atom) = property else { return None };
@@ -42,22 +49,75 @@ pub(crate) fn slice_offset_locals(property: &Property<'_>) -> Option<(Local, Loc
     Some((*dest, *base, *index))
 }
 
+/// Extract a `SliceOffset` whose index is a constant call argument.
+pub(crate) fn slice_offset_literal(property: &Property<'_>) -> Option<(Local, Local, u128)> {
+    let Property::Atom(atom) = property else { return None };
+    if atom.kind != PropertyKind::SliceOffset { return None }
+    let [dest, base, index] = atom.args.as_slice() else { return None };
+    let local = |arg: &PropertyArg<'_>| {
+        let ContractExpr::Place(place) = arg.expr()? else { return None };
+        place.projections.is_empty().then(|| place.base.to_local())
+    };
+    let ContractExpr::Const(index) = index.expr()? else { return None };
+    Some((local(dest)?, local(base)?, *index))
+}
+
 /// Bind a callee property to the caller's argument and return locals.
-pub(crate) fn bind_call_property<'tcx>(property: &mut Property<'tcx>, args: &[Option<Local>], destination: Local) -> bool {
-    let mut bound = true;
-    map_property_places(property, &mut |base| {
-        let local = match *base {
-            PlaceBase::Return | PlaceBase::Local(0) => Some(destination),
-            PlaceBase::Arg(index) => args.get(index).copied().flatten(),
-            PlaceBase::Local(index) => args.get(index - 1).copied().flatten(),
-        };
-        if let Some(local) = local {
-            *base = PlaceBase::Local(local.as_usize());
-        } else {
-            bound = false;
+pub(crate) fn bind_call_property<'tcx>(property: &mut Property<'tcx>, args: &[CallArgBinding], destination: Local) -> bool {
+    fn bind_expr<'tcx>(expr: &mut ContractExpr<'tcx>, args: &[CallArgBinding], destination: Local) -> bool {
+        match expr {
+            ContractExpr::Place(place) => {
+                let return_arg = CallArgBinding::Local(destination);
+                let arg = match place.base {
+                    PlaceBase::Return | PlaceBase::Local(0) => Some(&return_arg),
+                    PlaceBase::Arg(index) => args.get(index),
+                    PlaceBase::Local(index) => args.get(index - 1),
+                };
+                match arg {
+                    Some(CallArgBinding::Local(local)) => { place.base = PlaceBase::Local(local.as_usize()); true }
+                    Some(CallArgBinding::Literal(value)) if place.projections.is_empty() => {
+                        *expr = ContractExpr::Const(*value);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            ContractExpr::Len(inner, _) | ContractExpr::IsEmpty(inner, _) | ContractExpr::Unary { expr: inner, .. } => bind_expr(inner, args, destination),
+            ContractExpr::StrongRefCount { ptr, .. } | ContractExpr::RcOwnerCount { ptr, .. } => bind_expr(ptr, args, destination),
+            ContractExpr::IndexAccess { slice, index } | ContractExpr::Binary { lhs: slice, rhs: index, .. } =>
+                bind_expr(slice, args, destination) & bind_expr(index, args, destination),
+            ContractExpr::MethodCall { receiver, args: method_args, .. } => {
+                let mut bound = bind_expr(receiver, args, destination);
+                for arg in method_args { bound &= bind_expr(arg, args, destination); }
+                bound
+            }
+            ContractExpr::If { cond, then_expr, else_expr } => {
+                bind_expr(&mut cond.lhs, args, destination)
+                    & bind_expr(&mut cond.rhs, args, destination)
+                    & bind_expr(then_expr, args, destination)
+                    & bind_expr(else_expr, args, destination)
+            }
+            _ => true,
         }
-    });
-    bound
+    }
+    match property {
+        Property::Atom(atom) => {
+            let mut bound = true;
+            for arg in &mut atom.args {
+                match arg {
+                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => bound &= bind_expr(expr, args, destination),
+                    PropertyArg::Predicates(predicates) => for pred in predicates {
+                        bound &= bind_expr(&mut pred.lhs, args, destination);
+                        bound &= bind_expr(&mut pred.rhs, args, destination);
+                    },
+                    _ => {}
+                }
+            }
+            bound
+        }
+        Property::And(and) => and.conjuncts.iter_mut().fold(true, |bound, part| bind_call_property(part, args, destination) & bound),
+        Property::Or(or) => or.disjuncts.iter_mut().fold(true, |bound, part| bind_call_property(part, args, destination) & bound),
+    }
 }
 
 /// Rebind every place in a struct invariant to a MIR local.
@@ -242,15 +302,20 @@ pub(crate) fn resolve_place_from_ident<'tcx>(
     fields: &[String],
 ) -> Option<PlacePath<'tcx>> {
     let (param_names, param_tys) = parse_signature(tcx, def_id);
-    if param_names.first().is_some_and(|name| name != "0")
-        && let Some(param_index) = param_names.iter().position(|name| name == base_ident) {
-            return resolve_projection_from_base_ident(
-                tcx,
-                fields.to_vec(),
-                param_index + 1,
-                param_tys[param_index],
-            );
-        }
+    // Trait contracts use declaration names even when the impl renames them.
+    let trait_index = tcx.opt_associated_item(def_id)
+        .and_then(|item| item.trait_item_def_id())
+        .and_then(|trait_item| {
+            let (trait_names, _) = parse_signature(tcx, trait_item);
+            trait_names.iter().position(|name| name == base_ident)
+        });
+    let param_index = trait_index.or_else(|| {
+        param_names.first().filter(|name| *name != "0")
+            .and_then(|_| param_names.iter().position(|name| name == base_ident))
+    });
+    if let Some(param_index) = param_index && let Some(&ty) = param_tys.get(param_index) {
+        return resolve_projection_from_base_ident(tcx, fields.to_vec(), param_index + 1, ty);
+    }
 
     if let Some(struct_ty) = get_adt_self_ty(tcx, def_id) {
         return resolve_projection_from_struct_ident(

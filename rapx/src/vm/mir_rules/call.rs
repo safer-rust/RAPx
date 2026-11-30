@@ -8,6 +8,7 @@ use self::{comparison::ComparisonPlan, index::BuiltinIndexPlan};
 use super::{RuleFlow, super::state::{VmExecutor, VmValue}};
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
 use crate::compat::Spanned;
+use crate::contract::place::CallArgBinding;
 use crate::contract::type_invariants::constructor_result_has_invariant;
 use crate::def_ids::{self, diagnostic_api, lang_api};
 use crate::util::{fn_info::{self, FnKind}, mir_utils, resolve};
@@ -17,7 +18,7 @@ use rustc_middle::{
     mir::{Local, Operand},
     ty::{Instance, InstanceKind, TyKind},
 };
-use z3::ast::Int;
+use z3::ast::{Ast, Int};
 
 #[derive(Clone, Copy)]
 struct CallSite<'a, 'z3, 'tcx> {
@@ -421,10 +422,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             self.begin_ownership_transfer(site.destination, owner);
         }
-        let arg_locals = site.arg_locals;
         let destination = site.destination;
         if let Some(callee) = callee {
-            self.assert_call_postconditions(callee, arg_locals, destination);
+            let contract_args: Vec<CallArgBinding> = site.args.iter().zip(site.arg_values).map(|(arg, value)| {
+                match &arg.node {
+                    Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() =>
+                        CallArgBinding::Local(place.local),
+                    Operand::Constant(_) if matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) =>
+                        value.z3_term.simplify().to_string().parse::<u128>()
+                            .map(CallArgBinding::Literal).unwrap_or(CallArgBinding::Unknown),
+                    _ => CallArgBinding::Unknown,
+                }
+            }).collect();
+            self.assert_call_postconditions(callee, &contract_args, destination);
             if self
                 .local_value(destination)
                 .is_some_and(|value| prior_result != Some(&value.z3_term))

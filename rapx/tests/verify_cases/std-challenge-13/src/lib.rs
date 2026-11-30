@@ -197,12 +197,12 @@ pub unsafe trait CloneToUninit {
     ///
     /// `dest` must be valid for writes for `size_of_val(self)` bytes, and
     /// aligned to `align_of_val(self)`.
+    #[rapx::requires(NonNull(dest))]
     unsafe fn clone_to_uninit(&self, dest: *mut u8);
 }
 
 unsafe impl CloneToUninit for [u8] {
     #[rapx::verify]
-    #[rapx::requires(NonNull(dest))]
     unsafe fn clone_to_uninit(&self, dest: *mut u8) {
         // SAFETY: `dest` is valid for `self.len()` writes; the ranges are disjoint.
         unsafe { std::ptr::copy_nonoverlapping(self.as_ptr(), dest, self.len()) };
@@ -211,7 +211,6 @@ unsafe impl CloneToUninit for [u8] {
 
 unsafe impl CloneToUninit for CStr {
     #[rapx::verify]
-    #[rapx::requires(NonNull(dest))]
     unsafe fn clone_to_uninit(&self, dest: *mut u8) {
         // SAFETY: the metadata preserves the length, so the nul is copied too.
         unsafe { self.to_bytes_with_nul().clone_to_uninit(dest) }

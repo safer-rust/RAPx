@@ -20,7 +20,7 @@ pub(crate) fn get_trait_method_ensures<'tcx>(
         collect_properties_from_named_attrs(
             tcx,
             crate::compat::get_all_attrs(tcx, trait_item_def_id),
-            trait_item_def_id,
+            def_id,
             "trait ensures",
             "ensures",
         )

@@ -158,7 +158,7 @@ fn build_type_atom<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, entry: &JsonProperty,
 /// or `#[rapx::invariant(Owning(field))]`, used to bind a `TamedRawPtr` compound's
 /// `Ptr` parameter.
 fn extract_tamed_field<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<String> {
-    let invariants = get_struct_invariants_from_annotation(tcx, def_id, def_id);
+    let invariants = get_struct_invariants_from_annotation(tcx, def_id);
     invariants.iter()
         .find(|p| matches!(p.kind(), Some(PropertyKind::Allocated | PropertyKind::Owning)))
         .and_then(|p| p.args().first())

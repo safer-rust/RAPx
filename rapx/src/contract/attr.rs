@@ -270,10 +270,11 @@ pub(crate) fn is_rapx_named_attr(attr: &Attribute, name: &str) -> bool {
         || crate::compat::attribute_path_matches(attr, &[name])
 }
 
+/// Read matching attributes and resolve their arguments in `context_def_id`.
 pub(crate) fn collect_properties_from_named_attrs<'tcx>(
     tcx: TyCtxt<'tcx>,
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
-    property_def_id: DefId,
+    context_def_id: DefId,
     parse_error_label: &str,
     attr_name: &str,
 ) -> Vec<Property<'tcx>> {
@@ -300,7 +301,7 @@ pub(crate) fn collect_properties_from_named_attrs<'tcx>(
 
         let Some(property) = parsed else { continue };
         results.extend(
-            Property::parse_list(tcx, property_def_id, property.tag.as_str(), &property.args)
+            Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args)
                 .into_iter()
                 .map(move |mut p| {
                     p.apply_kind(property.kind.as_deref());
