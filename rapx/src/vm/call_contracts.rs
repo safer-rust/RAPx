@@ -11,8 +11,8 @@ use crate::contract::type_invariants::build_type_invariants_for_fn_param;
 use crate::util::mir_utils::is_std_crate_def_id;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Assert declared struct invariants for the value returned by a call.
-    pub(crate) fn assert_call_result_invariants(&mut self, destination: Local) {
+    /// Assert declared return invariants, plus built-in type invariants for modeled calls.
+    pub(crate) fn assert_return_invariants(&mut self, callee: DefId, destination: Local, modeled: bool) {
         let Some(result) = self.local_value(destination) else {
             return;
         };
@@ -20,26 +20,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let ty = result.ty;
-        let TyKind::Adt(adt_def, _) = ty.kind() else {
-            return;
+        let mut invariants = match ty.kind() {
+            TyKind::Adt(adt_def, _) => get_struct_invariants_from_annotation(self.tcx, adt_def.did()),
+            _ => Vec::new(),
         };
-        let invariants = get_struct_invariants_from_annotation(self.tcx, adt_def.did());
-        for mut invariant in invariants {
-            rebind_property_place(&mut invariant, destination);
-            self.assert_contract_fact(&invariant);
+        if modeled {
+            invariants.extend(build_type_invariants_for_fn_param(self.tcx, callee, ty, "return"));
         }
-    }
-
-    /// Assert built-in type invariants for a result produced by a call summary.
-    pub(crate) fn assert_summary_result_type_invariants(&mut self, callee: DefId, destination: Local) {
-        let Some(result) = self.local_value(destination) else {
-            return;
-        };
-        if self.path_state.inline.inline_truncated {
-            return;
-        }
-        let ty = result.ty;
-        let invariants = build_type_invariants_for_fn_param(self.tcx, callee, ty, "return");
         for mut invariant in invariants {
             rebind_property_place(&mut invariant, destination);
             self.assert_contract_fact(&invariant);
