@@ -16,7 +16,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(result) = self.local_value(destination) else {
             return;
         };
-        if self.path_state.inline.inline_truncated_terms.contains(&result.z3_term) {
+        if self.path_state.inline.inline_truncated {
             return;
         }
         let ty = result.ty;
@@ -36,7 +36,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(result) = self.local_value(destination) else {
             return;
         };
-        if self.path_state.inline.inline_truncated_terms.contains(&result.z3_term) {
+        if self.path_state.inline.inline_truncated {
             return;
         }
         let ty = result.ty;

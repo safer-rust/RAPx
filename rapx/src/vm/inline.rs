@@ -211,14 +211,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         dest: Local,
     ) -> bool {
         if self.path_state.inline.inline_depth >= MAX_INLINE_DEPTH {
-            // Leave a distinguishable symbolic value in `dest` so the checker
-            // can detect that this result depends on a truncated inline and
-            // report `Unknown` instead of failing on an unconstrained term.
+            // Keep an unknown return value and stop replaying this path after
+            // the call; reachable checks report incomplete inlining.
             let dest_ty = self.body().local_decls[dest].ty;
             let truncated_term = self.fresh_int("inline_truncated");
-            self.path_state.inline
-                .inline_truncated_terms
-                .insert(truncated_term.clone());
+            self.path_state.inline.inline_truncated = true;
             self.set_local(dest, VmValue::new(truncated_term, dest_ty));
             return true;
         }
@@ -416,9 +413,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let dest_ty = self.body().local_decls[dest].ty;
             let unknown_term = self.fresh_int("inline_branch_unknown");
             if may_recurse {
-                self.path_state.inline
-                    .inline_truncated_terms
-                    .insert(unknown_term.clone());
+                self.path_state.inline.inline_truncated = true;
             }
             self.set_local(dest, VmValue::new(unknown_term, dest_ty));
             let mut unknown_effect = matches!(
@@ -839,13 +834,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                     if callee.is_some_and(|def_id| state.tcx.is_mir_available(def_id)) {
                         let incomplete = state.path_state.diagnostics.has_incomplete_inline_branch();
-                        let truncated = state.path_state.inline.inline_truncated_terms.len();
                         let viable =
                             crate::vm::mir_rules::exec_terminator(&mut state, terminator, None).continues();
                         if viable
                             && !state.path_state.diagnostics.is_unsupported()
                             && state.path_state.diagnostics.has_incomplete_inline_branch() == incomplete
-                            && state.path_state.inline.inline_truncated_terms.len() == truncated
+                            && !state.path_state.inline.inline_truncated
                         {
                             stack.push((state, *target, visited));
                         }

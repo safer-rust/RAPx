@@ -38,7 +38,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         for item in items {
             let mut next = Vec::new();
             for mut state in states {
-                let viable = if state.path_state.diagnostics.is_unsupported() {
+                let viable = if state.path_state.diagnostics.is_unsupported()
+                    || state.path_state.inline.inline_truncated
+                {
                     true
                 } else {
                     let viable = state.execute_item(item, retain_cleanup);

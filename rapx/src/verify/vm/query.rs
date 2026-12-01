@@ -4,7 +4,7 @@ use crate::contract::{ContractExpr, ContractPlace, ContractProjection, PlaceBase
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::vm::state::{AllocId, AllocBoundFact, OffsetKind, VmExecutor, VmValue};
+use crate::vm::state::{AllocId, AllocBoundFact, VmExecutor, VmValue};
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Ty, TyKind},
@@ -341,43 +341,4 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Int::mul(self.z3_ctx, &[&elem_size, &count])
     }
 
-    /// Whether this atom's target or a checkpoint argument depends on any given term.
-    pub(crate) fn atom_depends_on_terms(
-        &self,
-        checkpoint: &Checkpoint<'tcx>,
-        property: &Property<'tcx>,
-        terms: &rustc_hash::FxHashSet<Int<'z3>>,
-    ) -> bool {
-        if terms.is_empty() {
-            return false;
-        }
-        for operand in &checkpoint.args {
-            if self.value_involves_terms(terms, &self.value_of_operand(operand)) {
-                return true;
-            }
-        }
-        if let Some(value) = self.callsite_contract_target_value(&checkpoint.args, property)
-            && self.value_involves_terms(terms, &value)
-        {
-            return true;
-        }
-        false
-    }
-
-    fn value_involves_terms(
-        &self,
-        terms: &rustc_hash::FxHashSet<Int<'z3>>,
-        value: &VmValue<'z3, 'tcx>,
-    ) -> bool {
-        if VmExecutor::term_involves(terms, &value.z3_term) {
-            return true;
-        }
-        value.provenance.as_ref().is_some_and(|p| {
-            VmExecutor::term_involves(terms, &p.offset)
-                || matches!(
-                    &p.offset_kind,
-                    Some(OffsetKind::Element { index, .. }) if VmExecutor::term_involves(terms, index)
-                )
-        })
-    }
 }

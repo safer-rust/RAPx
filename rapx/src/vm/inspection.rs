@@ -6,7 +6,6 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Local, ty::Ty};
 use z3::ast::Int;
 
-use crate::compat::FxHashSet;
 use crate::vm::{VmExecutor, diagnostics::Diagnostics, state::{AllocId, MemoryEvent, VmValue}};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
@@ -38,8 +37,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.constraints.term_caches.sizes.get(&ty)
     }
 
-    pub(crate) fn inline_truncated_terms(&self) -> &FxHashSet<Int<'z3>> {
-        &self.path_state.inline.inline_truncated_terms
+    pub(crate) fn inline_truncated(&self) -> bool {
+        self.path_state.inline.inline_truncated
     }
 
     pub(crate) fn has_matching_index_access_fact(&self, slice_val: &VmValue<'z3, 'tcx>, index_val: &VmValue<'z3, 'tcx>) -> bool {

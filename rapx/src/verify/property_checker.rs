@@ -216,7 +216,11 @@ impl PropertyChecker {
                 UnknownReason::Multiple(reasons)
             });
         }
-        let result = self.check_inner(vm_state, checkpoint, property);
+        let result = if vm_state.inline_truncated() {
+            CheckResult::Unknown(UnknownReason::IncompleteInline)
+        } else {
+            self.check_inner(vm_state, checkpoint, property)
+        };
         // Rule and SMT proofs stand as-is; only Failed or Unknown need a path-feasibility check.
         if result.is_proved() {
             return result;
@@ -326,10 +330,6 @@ impl PropertyChecker {
                             .is_some_and(|id| vm_state.content(id).facts.may_be_uninit))
                 {
                     return CheckResult::Failed;
-                }
-                // A depth-limited inline leaves a placeholder result; dependent properties cannot be decided.
-                if vm_state.atom_depends_on_terms(checkpoint, property, vm_state.inline_truncated_terms()) {
-                    return CheckResult::Unknown(UnknownReason::IncompleteInline);
                 }
                 if vm_state.diagnostics().has_incomplete_inline_branch()
                     && (checkpoint.callee.is_some() || !checkpoint.args.is_empty())

@@ -13,7 +13,7 @@ use rustc_middle::{
 };
 use z3::{
     SatResult, Solver,
-    ast::{Array, Ast, Bool, Dynamic, Int},
+    ast::{Array, Ast, Bool, Int},
 };
 
 use crate::compat::{FxHashMap, FxHashSet};
@@ -441,8 +441,8 @@ pub(crate) struct InlineCtx<'z3, 'tcx> {
     pub inline_depth: usize,
     /// The inlined callee has a generic-dependent constant call operand and an unresolved type argument.
     pub symbolic_generic_const_inline: bool,
-    /// Terms from depth-limited calls; dependent checks become `Unknown`.
-    pub inline_truncated_terms: FxHashSet<Int<'z3>>,
+    /// Whether a truncated inline stopped this path's MIR replay.
+    pub inline_truncated: bool,
     /// Caller referent local for each inlined callee argument.
     pub arg_referents: Vec<Option<Local>>,
     /// `(caller local, field path, value)` writes replayed after frame restoration.
@@ -849,21 +849,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let alloc_id = *self.path_state.current_frame.local_alloc.get(&local)?;
         let view_ty = self.body().local_decls[local].ty;
         self.load_value(alloc_id, view_ty, &[])
-    }
-
-    pub(crate) fn term_involves(terms: &FxHashSet<Int<'z3>>, term: &Int<'z3>) -> bool {
-        let mut pending = vec![Dynamic::from_ast(term)];
-        let mut seen = FxHashSet::default();
-        while let Some(ast) = pending.pop() {
-            if !seen.insert(ast.clone()) {
-                continue;
-            }
-            if ast.as_int().is_some_and(|value| terms.contains(&value)) {
-                return true;
-            }
-            pending.extend(ast.children());
-        }
-        false
     }
 
     /// Bind a whole value to a MIR local (store it at `path == []` in the
