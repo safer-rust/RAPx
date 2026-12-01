@@ -541,12 +541,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         true
     }
 
-    fn set_opaque_return(&mut self, dest: Local) {
-        let ty = self.body().local_decls[dest].ty;
-        let term = self.fresh_integer_input("opaque_return", ty);
-        self.set_local(dest, VmValue::new(term, ty));
-    }
-
     fn set_external_container_result(
         &mut self,
         dest: Local,

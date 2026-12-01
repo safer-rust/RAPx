@@ -1,7 +1,7 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Local, ty::TyKind};
 
-use super::state::{VmExecutor, VmValue};
+use super::state::VmExecutor;
 use crate::contract::{ContractKind, PlaceBase};
 use crate::contract::annotation::get_struct_invariants_from_annotation;
 use crate::contract::ensures::get_call_ensures;
@@ -29,11 +29,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ensures = get_call_ensures(self.tcx, callee);
         if ensures.is_empty() {
             return;
-        }
-        if self.tcx.is_foreign_item(callee) && self.local_value(destination).is_none() {
-            let ty = self.body().local_decls[destination].ty;
-            let term = self.fresh_int("ffi_return");
-            self.set_local(destination, VmValue::new(term, ty));
         }
         for mut property in ensures {
             if bind_call_property(&mut property, args, destination) {

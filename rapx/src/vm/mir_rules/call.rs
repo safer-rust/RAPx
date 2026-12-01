@@ -186,6 +186,14 @@ pub(super) fn exec_call<'z3, 'tcx>(
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Give an unmodeled call a fresh return value without assuming its semantics.
+    fn set_opaque_return(&mut self, destination: Local) {
+        let ty = self.body().local_decls[destination].ty;
+        if ty.is_unit() { return; }
+        let term = self.fresh_integer_input("opaque_return", ty);
+        self.set_local(destination, VmValue::new(term, ty));
+    }
+
     fn select_call_model(
         &self,
         site: &CallSite<'_, 'z3, 'tcx>,
@@ -309,6 +317,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .map(|id| self.tcx.def_path_str(id))
                     .unwrap_or_else(|| "<unresolved>".to_string());
                 self.record_unsupported(&format!("intrinsic {name}"));
+                self.set_opaque_return(destination);
                 RuleFlow::Continue
             }
             CallModel::BuiltinIndex(plan) => {
@@ -383,12 +392,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(callee) = callee {
                     if crate::analysis::dataflow::closure::is_fn_trait_method(self.tcx, callee) {
                         self.apply_function_var_effect(arg_values, arg_locals, destination, callee);
-                    } else if self.tcx.trait_of_assoc(callee).is_some() {
+                        return RuleFlow::Continue;
+                    }
+                    if self.tcx.trait_of_assoc(callee).is_some() {
                         self.record_unsupported_effect(&format!("unresolved trait dispatch: {}", self.tcx.def_path_str(callee)));
                     } else if !crate::def_ids::lang_api::is_panic_exit(self.tcx, callee) {
                         self.record_missing_mir(callee);
                     }
                 }
+                self.set_opaque_return(destination);
                 RuleFlow::Continue
             }
         }
