@@ -66,7 +66,7 @@ impl CallModel<'_, '_> {
         }
     }
 
-    fn uses_summary_invariants(&self) -> bool {
+    fn should_assert_result_invariants(&self) -> bool {
         match self {
             Self::Summary(effects) => !effects.is_empty(),
             Self::Constructor(_) => true,
@@ -169,7 +169,7 @@ pub(super) fn exec_call<'z3, 'tcx>(
         }
     }
     let finish_policy = model.finish_policy();
-    let summary_used = model.uses_summary_invariants();
+    let assert_result_invariants = model.should_assert_result_invariants();
     if state.execute_call_model(model, &site) == RuleFlow::Pruned {
         return RuleFlow::Pruned;
     }
@@ -181,7 +181,7 @@ pub(super) fn exec_call<'z3, 'tcx>(
         state.finish_method_call(method_call, result.as_ref());
         return RuleFlow::Continue;
     }
-    state.finish_call(&site, prior_result.as_ref(), summary_used, method_call);
+    state.finish_call(&site, prior_result.as_ref(), assert_result_invariants, method_call);
     RuleFlow::Continue
 }
 
@@ -398,13 +398,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &mut self,
         site: &CallSite<'_, 'z3, 'tcx>,
         prior_result: Option<&Int<'z3>>,
-        summary_used: bool,
+        assert_result_invariants: bool,
         method_call: Option<super::super::method_cache::MethodSnapshot<'z3, 'tcx>>,
     ) {
-        self.finish_call_state(site, prior_result, summary_used, method_call.clone());
+        self.finish_call_state(site, prior_result, assert_result_invariants, method_call.clone());
         let mut alternatives = std::mem::take(&mut self.path_state.inline.pending_states);
         for state in &mut alternatives {
-            state.finish_call_state(site, prior_result, summary_used, method_call.clone());
+            state.finish_call_state(site, prior_result, assert_result_invariants, method_call.clone());
         }
         self.path_state.inline.pending_states = alternatives;
     }
@@ -413,7 +413,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &mut self,
         site: &CallSite<'_, 'z3, 'tcx>,
         prior_result: Option<&Int<'z3>>,
-        summary_used: bool,
+        assert_result_invariants: bool,
         method_call: Option<super::super::method_cache::MethodSnapshot<'z3, 'tcx>>,
     ) {
         let callee = site.callee;
@@ -439,9 +439,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .local_value(destination)
                 .is_some_and(|value| prior_result != Some(&value.z3_term))
             {
-                self.assert_return_invariants(destination);
-                if summary_used {
-                    self.assert_modeled_return_type_invariants(destination);
+                if assert_result_invariants {
+                    self.assert_result_invariants(destination);
                 }
             }
         }
