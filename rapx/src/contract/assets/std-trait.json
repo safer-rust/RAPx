@@ -300,7 +300,8 @@
           }
         ],
         "ensures": [
-          { "tag": "SliceOffset", "args": ["return", "slice", "self"] }
+          { "tag": "SliceOffset", "args": ["return", "slice", "self"] },
+          { "tag": "InBound", "args": ["return", "Self::Output"] }
         ]
       },
       "get_unchecked_mut": {
@@ -314,7 +315,8 @@
           }
         ],
         "ensures": [
-          { "tag": "SliceOffset", "args": ["return", "slice", "self"] }
+          { "tag": "SliceOffset", "args": ["return", "slice", "self"] },
+          { "tag": "InBound", "args": ["return", "Self::Output"] }
         ]
       }
     }
