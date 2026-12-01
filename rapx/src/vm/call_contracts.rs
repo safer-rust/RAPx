@@ -24,10 +24,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         let invariants = get_struct_invariants_from_annotation(self.tcx, adt_def.did());
-        for invariant in invariants {
-            let mut bound = invariant;
-            rebind_property_place(&mut bound, destination);
-            self.assert_contract_fact(&bound);
+        for mut invariant in invariants {
+            rebind_property_place(&mut invariant, destination);
+            self.assert_contract_fact(&invariant);
         }
     }
 
