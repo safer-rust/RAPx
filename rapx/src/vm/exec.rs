@@ -365,7 +365,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && self.local_value(Local::from_usize(dest)).is_some()
         {
             self.assert_call_postconditions(callee, &args, Local::from_usize(dest));
-            self.assert_return_invariants(callee, Local::from_usize(dest), false);
+            self.assert_return_invariants(Local::from_usize(dest));
         }
     }
 

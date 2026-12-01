@@ -2,31 +2,35 @@ use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::{mir::Local, ty::TyKind};
 
 use super::state::{VmExecutor, VmValue};
-use crate::contract::{ContractKind, PropertyKind};
+use crate::contract::{ContractKind, PlaceBase, Property, PropertyKind};
 use crate::contract::annotation::{get_call_requires_from_annotation, get_struct_invariants_from_annotation};
 use crate::contract::ensures::get_call_ensures;
 use crate::contract::json::query_json_contracts;
 use crate::contract::place::{CallArgBinding, bind_call_property, index_access_locals, rebind_property_place, slice_offset_locals};
-use crate::contract::type_invariants::build_type_invariants_for_fn_param;
+use crate::contract::type_invariants::get_type_invariants_from_json;
 use crate::util::mir_utils::is_std_crate_def_id;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Assert declared return invariants, plus built-in type invariants for modeled calls.
-    pub(crate) fn assert_return_invariants(&mut self, callee: DefId, destination: Local, modeled: bool) {
+    /// Assert declared struct invariants for the value at a call destination.
+    pub(crate) fn assert_return_invariants(&mut self, destination: Local) {
+        if self.path_state.inline.inline_truncated { return; }
         let Some(result) = self.local_value(destination) else {
             return;
         };
-        if self.path_state.inline.inline_truncated {
+        let TyKind::Adt(adt_def, _) = result.ty.kind() else {
             return;
-        }
-        let ty = result.ty;
-        let mut invariants = match ty.kind() {
-            TyKind::Adt(adt_def, _) => get_struct_invariants_from_annotation(self.tcx, adt_def.did()),
-            _ => Vec::new(),
         };
-        if modeled {
-            invariants.extend(build_type_invariants_for_fn_param(self.tcx, callee, ty, "return"));
-        }
+        self.assert_invariants_at(destination, get_struct_invariants_from_annotation(self.tcx, adt_def.did()));
+    }
+
+    /// Assert JSON type invariants when a call model establishes the result.
+    pub(crate) fn assert_modeled_return_type_invariants(&mut self, destination: Local) {
+        if self.path_state.inline.inline_truncated { return; }
+        let Some(result) = self.local_value(destination) else { return };
+        self.assert_invariants_at(destination, get_type_invariants_from_json(self.tcx, result.ty, PlaceBase::Local(destination.as_usize())));
+    }
+
+    fn assert_invariants_at(&mut self, destination: Local, invariants: Vec<Property<'tcx>>) {
         for mut invariant in invariants {
             rebind_property_place(&mut invariant, destination);
             self.assert_contract_fact(&invariant);

@@ -8,7 +8,7 @@ use crate::util::mir_utils;
 use crate::analysis::dataflow::call_summary::VerifierCallSemantics;
 use crate::analysis::dataflow::call_summary::pointer_semantics;
 use crate::contract::PropertyKind;
-use crate::contract::type_invariants::build_type_invariants_for_fn_param;
+use crate::contract::type_invariants::get_type_invariants_from_json;
 use std::collections::{HashMap, HashSet};
 
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
@@ -147,7 +147,7 @@ fn ownership_transfer_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize
     let ty::Adt(adt, _) = output.kind() else {
         return None;
     };
-    let invariants = build_type_invariants_for_fn_param(tcx, callee, output, "return");
+    let invariants = get_type_invariants_from_json(tcx, output, crate::contract::PlaceBase::Return);
     let mut paths: Vec<_> = invariants
         .iter()
         .filter(|invariant| invariant.kind() == Some(PropertyKind::Owning))

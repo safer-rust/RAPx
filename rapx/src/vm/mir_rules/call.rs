@@ -439,7 +439,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .local_value(destination)
                 .is_some_and(|value| prior_result != Some(&value.z3_term))
             {
-                self.assert_return_invariants(callee, destination, summary_used);
+                self.assert_return_invariants(destination);
+                if summary_used {
+                    self.assert_modeled_return_type_invariants(destination);
+                }
             }
         }
         let result = self.local_value(destination).cloned();
