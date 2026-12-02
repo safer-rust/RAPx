@@ -10,7 +10,7 @@ use rustc_middle::mir::Local;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 use syn::Expr;
 
-use crate::util::fn_info::{FnKind, get_type};
+use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
 use crate::util::name::{access_ident_recursive, get_adt_self_ty, parse_signature};
 
 use super::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg, PropertyKind};
@@ -193,35 +193,35 @@ pub(crate) fn parse_contract_place<'tcx>(
         }
 
     if let Expr::MethodCall(expr_method) = expr
-        && expr_method.method == "unwrap_some" && expr_method.args.is_empty()
-            && let Some((base, fields, recv_ty)) =
-                parse_expr_into_local_and_ty(tcx, def_id, &expr_method.receiver)
-            {
-                let peeled_ty = recv_ty.peel_refs();
-                if let TyKind::Adt(adt_def, _) = peeled_ty.kind()
-                    && adt_def.is_enum() {
-                        let some_variant =
-                            adt_def.variants().iter_enumerated().find_map(|(vidx, v)| {
-                                if v.name.to_string() == "Some" {
-                                    Some(vidx.as_usize())
-                                } else {
-                                    None
-                                }
-                            });
-                        if let Some(variant_index) = some_variant {
-                            let mut place = ContractPlace::local(base, fields);
-                            place
-                                .projections
-                                .push(ContractProjection::Downcast { variant_index });
-                            return Some(place);
-                        }
-                    }
-            }
+        && expr_method.method == "unwrap_some"
+        && expr_method.args.is_empty()
+        && let Some((base, fields, recv_ty)) = parse_expr_into_local_and_ty(tcx, def_id, &expr_method.receiver)
+        && let TyKind::Adt(adt, _) = recv_ty.peel_refs().kind()
+        && tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did())
+        && let Some((variant_index, variant)) = adt.variants().iter_enumerated()
+            .find(|(_, variant)| variant.name.as_str() == "Some" && variant.fields.len() == 1)
+    {
+        let mut place = resolved_contract_place(tcx, def_id, base, fields);
+        place.projections.push(ContractProjection::Downcast { variant_index: variant_index.as_usize(), variant_name: variant.name.to_string() });
+        return Some(place);
+    }
 
     if let Some((base, fields, _ty)) = parse_expr_into_local_and_ty(tcx, def_id, expr) {
-        return Some(ContractPlace::local(base, fields));
+        return Some(resolved_contract_place(tcx, def_id, base, fields));
     }
     parse_return_field_place(tcx, def_id, expr).or_else(|| parse_named_place(expr))
+}
+
+/// Attach a wrapped constructor's `Self` variant to a resolved field path.
+fn resolved_contract_place(tcx: TyCtxt<'_>, def_id: DefId, base: usize, fields: Vec<usize>) -> ContractPlace {
+    if base != 0 { return ContractPlace::local(base, fields); }
+    let Some((variant_index, variant_name)) = wrapped_self_variant(tcx, def_id) else {
+        return ContractPlace::local(base, fields);
+    };
+    let mut place = ContractPlace::local(base, Vec::new());
+    place.projections.push(ContractProjection::Downcast { variant_index, variant_name: variant_name.to_string() });
+    place.projections.extend(fields.into_iter().skip(1).map(|index| ContractProjection::Field { index }));
+    place
 }
 
 /// Resolve a place rooted at the function's return value with field projections
@@ -370,11 +370,8 @@ fn resolve_projection_from_struct_ident<'tcx>(
         1
     };
 
-    // For a "wrapped" constructor (`Result<Self>` / `Option<Self>`), the struct
-    // lives inside the `Ok`/`Some` variant (field 0 of the enum). Prepend that
-    // field access so the invariant's place resolves through the variant's data
-    // (e.g. `ptr` -> `Return.Field(0).Field(0)`).
-    if base_local == 0 && crate::util::fn_info::returns_wrapped_self(tcx, def_id) {
+    // The wrapped `Self` payload is field 0 of its selected enum variant.
+    if base_local == 0 && wrapped_self_variant(tcx, def_id).is_some() {
         field_indices.insert(0, 0);
     }
 

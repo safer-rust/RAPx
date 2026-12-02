@@ -245,6 +245,10 @@ impl PropertyChecker {
                 return CheckResult::ProvedByRule;
             }
 
+            // Without a backing allocation, a wrapper's size cannot disprove the pointee type.
+            if value.provenance_alloc_id().is_none() {
+                return CheckResult::Unknown(UnknownReason::Unimplemented);
+            }
             if vs > 0 && es > 0 && vs != es {
                 return CheckResult::Failed;
             }

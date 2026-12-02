@@ -249,12 +249,9 @@ impl PropertyChecker {
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        // Vacuous truth (implicit): a property whose target place carries an
-        // `unwrap_some()` / `iter()` projection is trivially satisfied when the
-        // container resolves to no allocation (e.g. `Option::None`).  This is
-        // distinct from the explicit `Null(p)` guard in `any(Null(p), …)`,
-        // which is a `PropertyKind::Null` disjunct handled by `check_null`.
-        if self.is_vacuously_true_for_nullable(vm_state, checkpoint, property) {
+        // A variant payload is vacuous when another variant is proved; `iter()`
+        // uses its existing no-allocation rule.
+        if self.is_vacuous_projected_property(vm_state, checkpoint, property) {
             return CheckResult::ProvedByRule;
         }
         if let Property::Atom(atom) = property

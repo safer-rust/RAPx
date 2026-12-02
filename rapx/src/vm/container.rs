@@ -97,11 +97,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Resolve range length or slice length from metadata and backing storage.
     pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        if let Some(len) = self.try_index_range_len(val) {
-            return Some(len);
-        }
         if let ValueSource::SliceLen(len) = &val.source {
             return Some(len.clone());
+        }
+        if let Some(len) = self.try_index_range_len(val) {
+            return Some(len);
         }
         let mut ty = val.ty;
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
@@ -114,33 +114,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Resolve the type of a local plus its field-index path.
-    pub(crate) fn field_type_at(&self, local: Local, field_path: &[usize]) -> Option<Ty<'tcx>> {
-        mir_utils::projected_field_ty(self.tcx, self.body().local_decls[local].ty, field_path)
+    /// Extract the pointee type of a transparent raw-pointer wrapper.
+    pub(crate) fn transparent_raw_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let TyKind::Adt(adt, args) = ty.kind() else { return None };
+        self.transparent_ptr_pointee(adt, *args)
     }
 
-    /// Extract the pointee of a transparent raw-pointer wrapper or its `Option`.
-    ///
-    /// Detected structurally (via `#[repr(transparent)]` + a raw-pointer field)
-    /// rather than by name, so re-implemented std types in the challenge
-    /// suites are modelled identically to their std counterparts.
-    pub(crate) fn find_nn_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        match ty.kind() {
-            TyKind::Adt(adt_def, substs) => {
-                if let Some(pointee) = self.transparent_ptr_pointee(adt_def, *substs) {
-                    return Some(pointee);
-                }
-                if self
-                    .tcx
-                    .is_diagnostic_item(rustc_span::sym::Option, adt_def.did())
-                    && let Some(inner) = substs.first().and_then(|s| s.as_type())
-                        && let TyKind::Adt(ia, is_) = inner.kind() {
-                            return self.transparent_ptr_pointee(ia, *is_);
-                        }
-                None
-            }
-            _ => None,
-        }
+    /// Find an enum's unique transparent-pointer payload variant.
+    pub(crate) fn enum_ptr_payload_pointee(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
+        let TyKind::Adt(adt, args) = ty.kind() else { return None };
+        if !adt.is_enum() { return None; }
+        let mut candidates = adt.variants().iter_enumerated().filter_map(|(index, variant)| {
+            if variant.fields.len() != 1 { return None; }
+            let field_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
+            self.transparent_raw_ptr_pointee(field_ty).map(|pointee| (index.as_usize(), pointee))
+        });
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
     }
 
     /// Find the raw-pointer field of a transparent wrapper, ignoring ZST fields.
@@ -219,7 +209,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
-            if matches!(field_ty.kind(), TyKind::RawPtr(..)) || self.find_nn_pointee(field_ty).is_some() {
+            if matches!(field_ty.kind(), TyKind::RawPtr(..))
+                || self.transparent_raw_ptr_pointee(field_ty).is_some()
+                || self.enum_ptr_payload_pointee(field_ty).is_some()
+            {
                 paths.push(path);
             } else {
                 self.collect_container_ptr_fields(field_ty, path, depth + 1, paths);

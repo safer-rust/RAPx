@@ -83,8 +83,12 @@ impl ContractPlace {
                         result.push_str(&format!(".{}", field_name));
                     }
                 }
-                ContractProjection::Downcast { .. } => {
-                    result.push_str(".unwrap_some()");
+                ContractProjection::Downcast { variant_name, .. } => {
+                    if variant_name == "Some" {
+                        result.push_str(".unwrap_some()");
+                    } else {
+                        result.push_str(&format!(".{variant_name}"));
+                    }
                 }
                 ContractProjection::ForEach => {
                     result.push_str(".iter()");

@@ -26,7 +26,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.callsite_contract_place_value(args, &place)
     }
 
-    fn callsite_contract_place_value(&self, args: &[Operand<'tcx>], place: &ContractPlace) -> Option<VmValue<'z3, 'tcx>> {
+    /// Resolve a bound place, including its enum payload, at a call site.
+    pub(crate) fn callsite_contract_place_value(&self, args: &[Operand<'tcx>], place: &ContractPlace) -> Option<VmValue<'z3, 'tcx>> {
         if place.projections.is_empty() {
             return match place.base {
                 PlaceBase::Return => self.local_value(Local::from_usize(0)).cloned(),
@@ -43,41 +44,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             PlaceBase::Local(index) => Local::from_usize(index),
         };
         let mut fields = Vec::new();
-        for projection in &place.projections {
+        for (position, projection) in place.projections.iter().enumerate() {
             match projection {
                 ContractProjection::Field { index } => fields.push(*index),
-                ContractProjection::Downcast { variant_index } => {
-                    let base_value = self.field_value(local, &fields).cloned().or_else(|| self.local_value(local).cloned())?;
-                    let enum_ty = if fields.is_empty() {
-                        base_value.ty
-                    } else {
-                        let root_ty = match place.base {
-                            PlaceBase::Arg(index) => match args.get(index)? {
-                                Operand::Copy(operand_place) | Operand::Move(operand_place) => operand_place.ty(self.body(), self.tcx).ty,
-                                _ => return None,
-                            },
-                            _ => self.body().local_decls[local].ty,
-                        };
-                        mir_utils::projected_field_ty(self.tcx, root_ty, &fields).unwrap_or(base_value.ty)
-                    };
-                    let inner_ty = match enum_ty.kind() {
-                        TyKind::Adt(adt, substs) if adt.is_enum() => {
-                            let variant = &adt.variants()[rustc_abi::VariantIdx::from_usize(*variant_index)];
-                            if variant.fields.is_empty() {
-                                None
-                            } else {
-                                Some(mir_utils::field_ty(self.tcx, &variant.fields[rustc_abi::FieldIdx::from_usize(0)], substs))
-                            }
-                        }
-                        _ => None,
-                    }.unwrap_or(base_value.ty);
-                    return Some(VmValue {
-                        z3_term: base_value.z3_term,
-                        ty: inner_ty,
-                        provenance: base_value.provenance,
-                        facts: base_value.facts,
-                        source: base_value.source.field_offset_only(),
-                    });
+                ContractProjection::Downcast { variant_index, .. } => {
+                    let payload = self.enum_payload_value(local, &fields, *variant_index)?;
+                    if position + 1 == place.projections.len() { return Some(payload); }
+                    fields.push(0);
                 }
                 ContractProjection::ForEach => {
                     if let Some(value) = self.field_value(local, &fields) {

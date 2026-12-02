@@ -1,7 +1,8 @@
+use crate::util::mir_utils;
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::ty::{self, AssocKind, Mutability, TyCtxt, TyKind};
 use rustc_public::{CrateDef, rustc_internal};
-use rustc_span::{kw, sym};
+use rustc_span::Symbol;
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
 use syn::Expr;
 
@@ -76,36 +77,19 @@ pub fn get_type(tcx: TyCtxt<'_>, def_id: DefId) -> FnKind {
     if is_self_ty(tcx, &assoc_item, output) {
         return FnKind::Constructor;
     }
-    match output.kind() {
-        TyKind::Ref(_, ref_ty, _) => {
-            if is_self_ty(tcx, &assoc_item, *ref_ty) {
-                return FnKind::Constructor;
-            }
-        }
-        TyKind::Adt(adt_def, substs)
-            if adt_def.is_enum()
-                && (tcx.is_diagnostic_item(sym::Option, adt_def.did())
-                    || tcx.is_diagnostic_item(sym::Result, adt_def.did())
-                    || tcx.is_diagnostic_item(kw::Box, adt_def.did()))
-            && is_self_ty(tcx, &assoc_item, substs.type_at(0)) => {
-                return FnKind::Constructor;
-            }
-        _ => {}
+    if matches!(output.kind(), TyKind::Ref(_, inner, _) if is_self_ty(tcx, &assoc_item, *inner))
+        || wrapped_self_variant(tcx, def_id).is_some()
+    {
+        FnKind::Constructor
+    } else {
+        FnKind::Fn
     }
-    FnKind::Fn
 }
 
-/// Returns true when the function is a "wrapped" constructor that returns
-/// `Option<Self>` / `Result<Self, _>` rather than a bare `Self`.
-///
-/// `get_type` classifies these as [`FnKind::Constructor`], but for the wrapped
-/// forms the `None`/`Err` paths do not produce a `Self`. Contract place
-/// resolution uses this to select the `Some`/`Ok` field of the return value.
-/// (`Box<Self>` is intentionally *not* included: every path still produces a
-/// `Self` behind the pointer.)
-pub fn returns_wrapped_self(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+/// Find the unique single-field return variant that contains `Self`.
+pub fn wrapped_self_variant(tcx: TyCtxt<'_>, def_id: DefId) -> Option<(usize, Symbol)> {
     let Some(assoc_item) = tcx.opt_associated_item(def_id) else {
-        return false;
+        return None;
     };
     if !matches!(
         assoc_item.kind,
@@ -114,20 +98,19 @@ pub fn returns_wrapped_self(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
             ..
         }
     ) {
-        return false;
+        return None;
     }
     let fn_sig = tcx.fn_sig(def_id).skip_binder();
     let output = fn_sig.output().skip_binder();
-    let TyKind::Adt(adt_def, substs) = output.kind() else {
-        return false;
-    };
-    if !(adt_def.is_enum()
-        && (tcx.is_diagnostic_item(sym::Option, adt_def.did())
-            || tcx.is_diagnostic_item(sym::Result, adt_def.did())))
-    {
-        return false;
-    }
-    is_self_ty(tcx, &assoc_item, substs.type_at(0))
+    let TyKind::Adt(adt, args) = output.kind() else { return None };
+    if !adt.is_enum() { return None; }
+    let mut matches = adt.variants().iter_enumerated().filter_map(|(index, variant)| {
+        if variant.fields.len() != 1 { return None; }
+        let field_ty = mir_utils::field_ty(tcx, variant.fields.iter().next()?, args);
+        is_self_ty(tcx, &assoc_item, field_ty).then_some((index.as_usize(), variant.name))
+    });
+    let matched = matches.next();
+    matched.filter(|_| matches.next().is_none())
 }
 
 /// The `AdtDef` that `def_id`'s impl block is implemented for, if any.

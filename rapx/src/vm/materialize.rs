@@ -4,7 +4,7 @@ use rustc_middle::{
     mir::{ConstValue, Local, Operand, Place, Rvalue, StatementKind},
     ty::{Mutability, Region, Ty, TyKind},
 };
-use z3::ast::Int;
+use z3::ast::{Ast, Bool, Int};
 
 use crate::compat::{FxHashMap, FxHashSet, typing_env_post_analysis};
 use crate::util::mir_utils;
@@ -12,6 +12,22 @@ use crate::util::mir_utils;
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Give a symbolic enum pointer field a discriminant independent of its payload.
+    fn symbolic_enum_pointer_field_source(&mut self, ty: Ty<'tcx>) -> ValueSource<'z3> {
+        if self.enum_ptr_payload_pointee(ty).is_none() {
+            return ValueSource::None;
+        }
+        let TyKind::Adt(adt, _) = ty.kind() else { return ValueSource::None };
+        let discr = self.fresh_int("enum_field_discriminant");
+        let alternatives: Option<Vec<Bool<'z3>>> = adt.variants().iter_enumerated()
+            .map(|(index, _)| self.enum_discriminant_term(ty, index).map(|term| discr._eq(&term)))
+            .collect();
+        let Some(alternatives) = alternatives else { return ValueSource::None };
+        let alternatives: Vec<_> = alternatives.iter().collect();
+        self.path_state.constraints.assertions.push(Bool::or(self.z3_ctx, &alternatives));
+        ValueSource::KnownDiscriminant(discr)
+    }
+
     /// Pre-warm a shared symbolic `sizeof_T` / `align_T` for every generic type
     /// parameter of the caller, so the read-only `*_sym_read` fallback is dead.
     pub(crate) fn prewarm_generic_size_align(&mut self) {
@@ -126,7 +142,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let source = if is_raw_ptr {
             self.raw_slice_len_source(pointee, &format!("slice_len_{}_{}", local_idx, idx))
         } else {
-            ValueSource::None
+            self.symbolic_enum_pointer_field_source(field_ty)
         };
         // A `NonNull<T>` guarantees its inner pointer is aligned to `T`; a raw
         // pointer carries no such guarantee.
@@ -314,7 +330,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
                 continue;
             }
-            if let Some(pointee) = self.find_nn_pointee(field_ty) {
+            if let Some(pointee) = self.transparent_raw_ptr_pointee(field_ty)
+                .or_else(|| self.enum_ptr_payload_pointee(field_ty).map(|(_, pointee)| pointee)) {
                 self.init_ptr_field(
                     local, path, field_ty, pointee, local_idx, idx, elem_alloc, false, "field_nn",
                 );
@@ -416,7 +433,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if self.load_value(alloc_id, root_ty, &path).is_some() {
                 continue;
             }
-            if let Some(pointee) = self.find_nn_pointee(field_ty) {
+            if let Some(pointee) = self.transparent_raw_ptr_pointee(field_ty)
+                .or_else(|| self.enum_ptr_payload_pointee(field_ty).map(|(_, pointee)| pointee)) {
+                let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let field_align = self.align_sym(pointee);
                 let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
                 let (fa, _fb) = self.allocate_external(max_size, field_align, Some(pointee));
@@ -436,7 +455,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             init: true,
                             ..Default::default()
                         },
-                        source: ValueSource::None,
+                        source,
                     },
                 );
                 self.decompose_pointee_fields(

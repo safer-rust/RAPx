@@ -80,8 +80,8 @@ impl PlaceBase {
 pub(crate) enum ContractProjection {
     /// Select a struct/tuple field by index; its type is derived when needed.
     Field { index: usize },
-    /// Unwrap the `Some` variant of an enum.
-    Downcast { variant_index: usize },
+    /// Select the single payload field of an enum variant.
+    Downcast { variant_index: usize, variant_name: String },
     /// Treat `iter()` or `each_element()` syntax as a per-element projection.
     ForEach,
 }
@@ -92,7 +92,7 @@ pub(crate) enum ContractProjection {
 pub(crate) struct ContractPlace {
     /// The root: return value, an argument, or a MIR local.
     pub base: PlaceBase,
-    /// Field / `Some`-unwrap / element steps from the base down.
+    /// Field, enum-payload, or element steps from the base down.
     pub projections: Vec<ContractProjection>,
 }
 

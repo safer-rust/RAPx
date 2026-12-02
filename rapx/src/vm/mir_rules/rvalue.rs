@@ -733,21 +733,6 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
         }
     }
 
-    // For an enum aggregate, remember whether this is the data-carrying variant
-    // of `Option`/`Result` (`Some`/`Ok`), so the nested-field flattening below
-    // only fires on paths that actually carry a `Self`.
-    let data_variant = match kind {
-        rustc_middle::mir::AggregateKind::Adt(did, variant_idx, ..) => {
-            if state.tcx.is_diagnostic_item(rustc_span::sym::Result, *did) {
-                Some(variant_idx.as_usize() == 0)
-            } else if state.tcx.is_diagnostic_item(rustc_span::sym::Option, *did) {
-                Some(variant_idx.as_usize() == 1)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
     // `NonNull::new_unchecked(ptr)` / `NonNull::from(&T)` construct a
     // repr(transparent) single-field newtype whose value *is* the underlying
     // pointer.  Model the wrapper as the pointer field itself (term + provenance
@@ -757,7 +742,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
     // applies to value newtypes (`MaybeUninit<T>`, `ManuallyDrop<T>`) so that
     // `MaybeUninit::new(x).assume_init()` round-trips back to `x`.
     if operands.len() == 1
-        && (state.find_nn_pointee(dest_ty).is_some() || state.is_transparent_newtype(dest_ty))
+        && (state.transparent_raw_ptr_pointee(dest_ty).is_some() || state.is_transparent_newtype(dest_ty))
     {
         let operand = operands.iter().next().unwrap();
         let field_val = state.value_of_operand(operand);
@@ -844,15 +829,8 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
         if let Operand::Constant(constant) = operand {
             state.materialize_const_fields(dest_local, field_path.clone(), &constant.const_);
         }
-        // Flatten a nested aggregate: if the operand is a local whose own fields
-        // are tracked (e.g. `_0 = Result::Ok(_24)` where `_24 = RawVecInner { ptr:
-        // _25, .. }`), expose the nested fields under the destination's field
-        // path so a contract place like `Return.Field(0).Field(0)` can resolve to
-        // `_25`.  Only flatten the data-carrying variant (`Ok`/`Some`); on
-        // `Err`/`None` paths there is no `Self` and the nested place should
-        // resolve to `Unknown`.
-        if data_variant != Some(false)
-            && let Some(op_place) = operand.place()
+        // Preserve fields of the payload carried by the constructed variant.
+        if let Some(op_place) = operand.place()
             && op_place.projection.is_empty()
         {
             let nested: Vec<(Vec<usize>, VmValue<'z3, 'tcx>)> = state

@@ -12,6 +12,7 @@ use crate::contract::{
 };
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::{VmExecutor, VmValue};
+use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{GenericArg, GenericArgKind, Ty, TyKind},
@@ -23,6 +24,38 @@ use z3::{
 
 use super::PropertyChecker;
 
+fn place_has_absent_variant<'z3, 'tcx>(vm: &VmExecutor<'z3, 'tcx>, checkpoint: &Checkpoint<'tcx>, place: &ContractPlace) -> bool {
+    for (index, projection) in place.projections.iter().enumerate() {
+        let ContractProjection::Downcast { variant_index, .. } = projection else { continue };
+        let mut container = place.clone();
+        container.projections.truncate(index);
+        let Some(value) = vm.callsite_contract_place_value(&checkpoint.args, &container) else { continue };
+        let TyKind::Adt(adt, _) = value.ty.kind() else { continue };
+        if !adt.is_enum() { continue; }
+        let Some(discr) = value.discriminant() else { continue };
+        let Some(target) = vm.enum_discriminant_term(value.ty, VariantIdx::from_usize(*variant_index)) else { continue };
+        if vm.path_implies(&discr._eq(&target).not()) { return true; }
+    }
+    false
+}
+
+fn expr_has_absent_variant<'z3, 'tcx>(vm: &VmExecutor<'z3, 'tcx>, checkpoint: &Checkpoint<'tcx>, expr: &ContractExpr<'tcx>) -> bool {
+    match expr {
+        ContractExpr::Place(place) => place_has_absent_variant(vm, checkpoint, place),
+        ContractExpr::Len(inner, _) | ContractExpr::IsEmpty(inner, _) | ContractExpr::Unary { expr: inner, .. }
+        | ContractExpr::StrongRefCount { ptr: inner, .. } | ContractExpr::RcOwnerCount { ptr: inner, .. } =>
+            expr_has_absent_variant(vm, checkpoint, inner),
+        ContractExpr::IndexAccess { slice, index } | ContractExpr::Binary { lhs: slice, rhs: index, .. } =>
+            expr_has_absent_variant(vm, checkpoint, slice) || expr_has_absent_variant(vm, checkpoint, index),
+        ContractExpr::MethodCall { receiver, args, .. } =>
+            expr_has_absent_variant(vm, checkpoint, receiver) || args.iter().any(|arg| expr_has_absent_variant(vm, checkpoint, arg)),
+        // Conditional expressions select one branch; an absent variant in an
+        // unselected branch does not make the whole expression vacuous.
+        ContractExpr::If { .. } => false,
+        _ => false,
+    }
+}
+
 impl PropertyChecker {
     pub(super) fn target_value<'z3, 'tcx>(
         &self,
@@ -33,46 +66,38 @@ impl PropertyChecker {
         vm_state.callsite_contract_target_value(&checkpoint.args, property)
     }
 
-    /// Implicit vacuous truth for projected targets.
-    ///
-    /// A property over `x.unwrap_some()` / `x.iter()` talks about the contents
-    /// of an `Option`/container; when that container resolves to no allocation
-    /// (e.g. `Option::None`, an empty or unmodeled container) there is no
-    /// element to check, so the property holds vacuously.  The explicit
-    /// counterpart is the `Null(p)` guard ([`Self::is_null`]), which the user
-    /// writes via `any(Null(p), …)`.
-    pub(super) fn is_vacuously_true_for_nullable<'z3, 'tcx>(
+    /// An enum payload is vacuous for another variant; `iter()` keeps its element rule.
+    pub(super) fn is_vacuous_projected_property<'z3, 'tcx>(
         &self,
         vm_state: &VmExecutor<'z3, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
     ) -> bool {
-        let cp = match property.args().first() {
-            Some(PropertyArg::Expr(crate::contract::ContractExpr::Place(cp)))
-            | Some(PropertyArg::ForEach(crate::contract::ContractExpr::Place(cp))) => cp,
-            _ => return false,
-        };
-        let has_nullable_proj = cp.projections.iter().any(|p| {
-            matches!(
-                p,
-                ContractProjection::Downcast { .. } | ContractProjection::ForEach
-            )
-        });
-        if !has_nullable_proj {
+        if property.args().iter().any(|arg| match arg {
+            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => expr_has_absent_variant(vm_state, checkpoint, expr),
+            PropertyArg::Predicates(predicates) => predicates.iter().any(|pred| {
+                expr_has_absent_variant(vm_state, checkpoint, &pred.lhs)
+                    || expr_has_absent_variant(vm_state, checkpoint, &pred.rhs)
+            }),
+            _ => false,
+        }) {
+            return true;
+        }
+        let Some(PropertyArg::Expr(ContractExpr::Place(cp)) | PropertyArg::ForEach(ContractExpr::Place(cp))) = property.args().first() else {
             return false;
+        };
+        if cp.projections.iter().any(|p| matches!(p, ContractProjection::ForEach)) {
+            return self.target_value(vm_state, checkpoint, property)
+                .is_none_or(|value| value.provenance.is_none());
         }
-        match self.target_value(vm_state, checkpoint, property) {
-            Some(val) => val.provenance.is_none(),
-            None => true,
-        }
+        false
     }
 
     /// Whether `place` is null, in the vacuity sense of the `Null(p)` guard:
     /// true when the value provably equals 0, or carries no provenance and is
     /// not known non-null (e.g. an `Option::None` or an unmodeled value).  The
-    /// implicit counterpart is [`Self::is_vacuously_true_for_nullable`], which
-    /// handles `unwrap_some()` / `iter()` projections without an explicit
-    /// guard.
+    /// implicit counterpart is [`Self::is_vacuous_projected_property`], which
+    /// handles enum payloads and `iter()` projections without an explicit guard.
     pub(super) fn is_null<'z3, 'tcx>(
         &self,
         vm_state: &VmExecutor<'z3, 'tcx>,

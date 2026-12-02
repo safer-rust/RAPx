@@ -23,7 +23,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if other_api::is_nonnull_dangling(self.tcx, callee)
             && let TyKind::Adt(_, substs) = ty.kind()
             && let Some(pointee) = substs.first().and_then(|arg| arg.as_type())
-            && let Some(field_ty) = self.field_type_at(destination, &[0])
+            && let Some(field_ty) = mir_utils::projected_field_ty(self.tcx, ty, &[0])
         {
             // A NonNull type invariant cannot imply alignment or absence of
             // allocation provenance for every NonNull value. The dangling()
@@ -56,8 +56,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let Some(provenance) = pointer.provenance.as_ref()
             && let TyKind::RawPtr(data_ty, _) = pointer.ty.kind()
             && let Some(path) = self.container_ptr_field(ty)
-            && let Some(field_ty) = self.field_type_at(destination, &path)
-            && let Some(inner_ty) = self.find_nn_pointee(field_ty)
+            && let Some(field_ty) = mir_utils::projected_field_ty(self.tcx, ty, &path)
+            && let Some(inner_ty) = self.transparent_raw_ptr_pointee(field_ty)
             && let TyKind::Adt(inner, inner_args) = inner_ty.kind()
             && !inner.is_enum()
             && let Some((value_field, field)) = inner

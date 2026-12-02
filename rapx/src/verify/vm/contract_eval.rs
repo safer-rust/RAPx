@@ -3,7 +3,7 @@
 use crate::compat::MirTerminatorExt as _;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{ContractExpr, PlaceBase};
+use crate::contract::{ContractExpr, ContractProjection, PlaceBase};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, TerminatorKind},
@@ -258,6 +258,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> Option<VmValue<'z3, 'tcx>> {
         match expr {
             ContractExpr::Place(cp) => {
+                if cp.projections.iter().any(|projection| matches!(projection, ContractProjection::Downcast { .. })) {
+                    let args = checkpoint.map_or(&[][..], |ck| ck.args.as_slice());
+                    return self.callsite_contract_place_value(args, cp);
+                }
                 if cp.projections.is_empty() {
                     return match cp.base {
                         PlaceBase::Return => self.local_value(Local::from_usize(0)).cloned(),
@@ -296,6 +300,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         checkpoint: Option<&Checkpoint<'tcx>>,
         cp: &crate::contract::ContractPlace,
     ) -> Option<Int<'z3>> {
+        if cp.projections.iter().any(|projection| matches!(projection, ContractProjection::Downcast { .. })) {
+            let args = checkpoint.map_or(&[][..], |ck| ck.args.as_slice());
+            return self.callsite_contract_place_value(args, cp).map(|value| value.z3_term);
+        }
         let field_path = cp.plain_field_path()?;
 
         let base_local: Option<Local> = match cp.base {
