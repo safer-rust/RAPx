@@ -179,6 +179,28 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
+    /// A possibly uninitialized `value_ty` written through `pointer` may leave
+    /// the pointee uninitialized, unless that location is declared
+    /// `MaybeUninit`: the storage element type is, or a `MaybeUninit` field is
+    /// written through a pointer of the storage element type.
+    pub(crate) fn mark_uninit_write(&mut self, pointer: &VmValue<'z3, 'tcx>, value_ty: Ty<'tcx>) {
+        let Some(alloc_id) = pointer.provenance_alloc_id() else {
+            return;
+        };
+        let mut storage_ty = self.alloc(alloc_id).element_ty.as_ty();
+        while let Some(TyKind::Array(inner, _)) = storage_ty.map(|ty| ty.kind()) {
+            storage_ty = Some(*inner);
+        }
+        let declared_maybe_uninit = storage_ty.is_some_and(|ty| {
+            crate::def_ids::strips_to_maybe_uninit(ty)
+                || (crate::def_ids::strips_to_maybe_uninit(value_ty)
+                    && mir_utils::pointee_ty(pointer.ty) == Some(ty))
+        });
+        if !declared_maybe_uninit {
+            self.content_mut(alloc_id).facts.may_be_uninit = true;
+        }
+    }
+
     pub(crate) fn swap_memory_values(&mut self, left: &VmValue<'z3, 'tcx>, right: &VmValue<'z3, 'tcx>) -> bool {
         if let Some((left_local, right_local)) = self
             .find_local_by_address(&left.z3_term)

@@ -555,6 +555,11 @@ sound_tests_multi! {
         "sound_context_sensitive_conditional_init",
         "maybe_init_slot",
     ],
+    init_std_sound_08: "verify_units/init_std_sound_08" => [
+        "sound_write_uninit_into_maybe_uninit_slice",
+        "sound_write_init_maybe_uninit_into_slice",
+        "sound_write_uninit_into_maybe_uninit_field",
+    ],
 }
 
 #[test]
@@ -573,6 +578,13 @@ unsound_tests! {
     init_std_unsound_06: "verify_units/init_std_unsound_06" => "unsound_from_raw_parts_uninitialized" => "Init",
     init_std_unsound_08: "verify_units/init_std_unsound_08" => "unsound_len_bound_loop_skips_even_indices" => "Init",
     init_std_unsound_09: "verify_units/init_std_unsound_09" => "unsound_write_past_path_limit" => "Init",
+}
+
+unsound_tests_multi! {
+    init_std_unsound_19: "verify_units/init_std_unsound_19" => [
+        "unsound_write_uninit_into_slice" => "Init",
+        "unsound_assign_uninit_into_slice" => "Init",
+    ],
 }
 
 // Regression for #335: aggregate validity does not initialize every byte.
