@@ -2,11 +2,11 @@
 
 use rustc_middle::{
     mir::{ConstValue, Local, Operand, Place, Rvalue, StatementKind},
-    ty::{Mutability, Region, Ty, TyKind, TypingEnv},
+    ty::{Mutability, Region, Ty, TyKind},
 };
 use z3::ast::Int;
 
-use crate::compat::{FxHashMap, FxHashSet};
+use crate::compat::{FxHashMap, FxHashSet, typing_env_post_analysis};
 use crate::util::mir_utils;
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
@@ -697,7 +697,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// A shared borrow may reuse a field snapshot only if no field on its path has interior mutability.
     fn shared_field_is_stable(&self, local: Local, path: &[usize]) -> bool {
         let root_ty = self.body().local_decls[local].ty;
-        let env = TypingEnv::post_analysis(self.tcx, self.path_state.current_frame.current_def_id);
+        let env = typing_env_post_analysis(self.tcx, self.path_state.current_frame.current_def_id);
         (1..=path.len()).all(|depth| {
             mir_utils::projected_field_ty(self.tcx, root_ty, &path[..depth])
                 .is_some_and(|ty| ty.is_freeze(self.tcx, env))
