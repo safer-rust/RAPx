@@ -302,8 +302,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             BinOp::Sub => Some(Int::sub(self.z3_ctx, &[left, right])),
             BinOp::Mul => Some(Int::mul(self.z3_ctx, &[left, right])),
             BinOp::Div | BinOp::Rem => {
-                if right.as_u64() == Some(0) {
-                    return Some(Int::from_u64(self.z3_ctx, 0));
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                if !self.path_implies(&right._eq(&zero).not()) {
+                    return None;
                 }
                 let quotient = left.div(right);
                 if matches!(op, BinOp::Div) {

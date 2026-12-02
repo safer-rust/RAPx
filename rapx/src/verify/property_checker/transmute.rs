@@ -153,8 +153,12 @@ impl PropertyChecker {
                             return CheckResult::ProvedByRule;
                         }
 
-                let src_sz = Self::ty_size(vm_state, s);
-                let dst_sz = Self::ty_size(vm_state, d);
+                if !Self::all_bit_patterns_valid(d) {
+                    return CheckResult::Failed;
+                }
+                let (Some(src_sz), Some(dst_sz)) = (Self::ty_size(vm_state, s), Self::ty_size(vm_state, d)) else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
                 if src_sz == 0 || dst_sz == 0 {
                     return CheckResult::Failed;
                 }
@@ -164,10 +168,7 @@ impl PropertyChecker {
                 // then a valid destination value. This holds for both narrowing
                 // (`[usize]` -> `[u8]`, src_sz >= dst_sz) and widening
                 // (`[u8]` -> `[usize]`, src_sz < dst_sz) transmutes.
-                if Self::all_bit_patterns_valid(d) {
-                    return CheckResult::ProvedByRule;
-                }
-                CheckResult::Failed
+                CheckResult::ProvedByRule
             }
             _ => CheckResult::Failed,
         }
@@ -182,15 +183,15 @@ impl PropertyChecker {
         false
     }
 
-    /// Compute type size, trying different typing environments.
-    fn ty_size<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>) -> u64 {
+    /// Return an exact type size when its layout is available.
+    fn ty_size<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>) -> Option<u64> {
         let sz = vm_state.size_of_ty(ty);
         if sz > 0 {
-            return sz;
+            return Some(sz);
         }
         let typing_env =
             crate::compat::typing_env_post_analysis(vm_state.tcx, vm_state.current_def_id());
-        let sz = mir_utils::catch_panic(|| {
+        mir_utils::catch_panic(|| {
             vm_state
                 .tcx
                 .layout_of(rustc_middle::ty::PseudoCanonicalInput {
@@ -201,19 +202,6 @@ impl PropertyChecker {
         .ok()
         .and_then(|r| r.ok())
         .map(|l| l.size.bytes())
-        .unwrap_or(0);
-        if sz > 0 {
-            return sz;
-        }
-        let generic_sz = mir_utils::size_of_generic_param(
-            vm_state.tcx,
-            vm_state.current_def_id(),
-            ty,
-        );
-        if generic_sz > 0 {
-            return generic_sz;
-        }
-        0
     }
 
     /// Returns true for integer and float types that accept all possible bit patterns

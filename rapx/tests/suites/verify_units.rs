@@ -626,7 +626,6 @@ sound_tests! {
     validnum_sound_01: "verify_units/validnum_sound_01" => "sound_guarded_less_than",
     validnum_sound_02: "verify_units/validnum_sound_02" => "sound_guarded_nonzero",
     validnum_sound_03: "verify_units/validnum_sound_03" => "sound_constant_sum_below_cap",
-    validnum_sound_04: "verify_units/validnum_sound_04" => "sound_trait_bound_size_limit",
     validnum_sound_05: "verify_units/validnum_sound_05" => "sound_scc_validnum_index_guard",
     validnum_sound_06: "verify_units/validnum_sound_06" => "sound_guarded_variable_sum",
     validnum_sound_07: "verify_units/validnum_sound_07" => "sound_interval_guard",
@@ -642,8 +641,16 @@ unsound_tests! {
     validnum_unsound_02: "verify_units/validnum_unsound_02" => "unsound_missing_nonzero_guard" => "ValidNum",
     validnum_unsound_03: "verify_units/validnum_unsound_03" => "unsound_partial_sum_guard" => "ValidNum",
     validnum_unsound_04: "verify_units/validnum_unsound_04" => "unsound_trait_bound_missing_size_limit" => "ValidNum",
+    validnum_unsound_07: "verify_units/validnum_unsound_07" => "unsound_trait_bound_size_limit" => "ValidNum",
     validnum_unsound_05: "verify_units/validnum_unsound_05" => "unsound_interval_inclusive_guard" => "ValidNum",
     validnum_ifelse_unsound_01: "verify_units/validnum_ifelse_unsound_01" => "unsound_sized_ifelse" => "ValidNum",
+}
+
+#[test]
+fn validnum_invalid_divisor_unknown() {
+    let output = run_with_args("verify_units/validnum_unsound_07", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "invalid_division_unknown", "UNKNOWN");
+    assert_function_result(&output, "invalid_remainder_unknown", "UNKNOWN");
 }
 
 // Element sizes and slice lengths in contracts (#363).

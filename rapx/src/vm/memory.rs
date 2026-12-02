@@ -913,17 +913,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.constraints.term_caches.sizes.insert(ty, s.clone());
         let zero = Int::from_u64(self.z3_ctx, 0);
         self.path_state.constraints.assertions.push(s.ge(&zero));
-        // A bounded `T` is no larger than its largest visible implementor.
-        let max_impl_size = mir_utils::size_of_generic_param(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            ty,
-        );
-        if max_impl_size > 0 {
-            self.path_state.constraints
-                .assertions
-                .push(s.le(&Int::from_u64(self.z3_ctx, max_impl_size)));
-        }
         if let TyKind::Adt(def, args) = ty.kind()
             && (def.is_struct() || def.is_union())
         {

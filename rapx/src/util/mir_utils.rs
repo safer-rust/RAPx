@@ -1165,16 +1165,6 @@ fn generic_param_impl_layouts<'tcx>(
     Vec::new()
 }
 
-/// Max `size_of` over all implementors of a generic type parameter's trait
-/// bounds (0 for non-param types).
-pub fn size_of_generic_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty<'tcx>) -> u64 {
-    generic_param_impl_layouts(tcx, caller, ty)
-        .into_iter()
-        .map(|l| l.size.bytes())
-        .max()
-        .unwrap_or(0)
-}
-
 /// Min `align_of` over all implementors of a generic type parameter's trait
 /// bounds (0 for non-param types).
 pub fn min_align_of_generic_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty<'tcx>) -> u64 {
