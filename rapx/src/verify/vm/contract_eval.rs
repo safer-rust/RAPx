@@ -201,41 +201,30 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             ContractExpr::Place(cp) => self.eval_contract_place(checkpoint, cp),
             ContractExpr::Len(inner, method) => {
-                if let Some(method) = method
-                    && let Some(receiver) = self.eval_contract_expr_to_value(checkpoint, inner)
-                    && let Some(result) = self.cached_method_result(*method, &receiver)
-                {
-                    return Some(result);
+                let val = self.eval_contract_expr_to_value(checkpoint, inner)?;
+                if let Some(method) = method {
+                    let local = match &**inner {
+                        ContractExpr::Place(cp) if cp.projections.is_empty() => match cp.base {
+                            PlaceBase::Return => Some(Local::from_usize(0)),
+                            PlaceBase::Local(n) => Some(Local::from_usize(n)),
+                            PlaceBase::Arg(n) => checkpoint.and_then(|ck| ck.args.get(n))
+                                .and_then(|op| op.place()).map(|place| place.local),
+                        },
+                        _ => None,
+                    };
+                    if let Some(result) = self.cached_method_result(*method, &val)
+                        .or_else(|| self.eval_contract_method(*method, val.clone(), local, Vec::new()))
+                    {
+                        return Some(result);
+                    }
                 }
                 if let Some(ck) = checkpoint
                     && let Some(term) = self.try_iter_len_from_fields(ck, inner)
                 {
                     return Some(term);
                 }
-                let val = self.eval_contract_expr_to_value(checkpoint, inner)?;
                 if self.is_local_adt_receiver(&val) {
                     return None;
-                }
-                if let crate::contract::ContractExpr::Place(cp) = &**inner
-                    && let Some(field_path) = cp.plain_field_path()
-                {
-                    let base_local = match cp.base {
-                        PlaceBase::Return => Some(Local::from_usize(0)),
-                        PlaceBase::Local(n) => Some(Local::from_usize(n)),
-                        PlaceBase::Arg(n) => {
-                            checkpoint
-                                .and_then(|ck| ck.args.get(n))
-                                .and_then(|op| match op {
-                                    Operand::Copy(p) | Operand::Move(p) => Some(p.local),
-                                    _ => None,
-                                })
-                        }
-                    };
-                    if let Some(local) = base_local
-                        && let Some(len) = self.try_struct_nn_len_field(local, &field_path, val.ty)
-                    {
-                        return Some(len);
-                    }
                 }
                 self.len_from_value(&val)
             }

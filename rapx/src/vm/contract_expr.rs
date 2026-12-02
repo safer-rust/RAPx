@@ -224,23 +224,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .get(&(view_ty, path))
                     .map(|value| value.z3_term.clone())
             }
-            ContractExpr::Len(inner, _) => {
+            ContractExpr::Len(inner, method) => {
                 let val = self.eval_contract_expr_simple_value(inner)?;
+                if let Some(method) = method {
+                    let local = match &**inner {
+                        ContractExpr::Place(cp) if cp.projections.is_empty() => Some(cp.base.to_local()),
+                        _ => None,
+                    };
+                    if let Some(result) = self.eval_contract_method(*method, val.clone(), local, Vec::new()) {
+                        return Some(result);
+                    }
+                }
                 if self.is_local_adt_receiver(&val) {
                     return None;
                 }
                 if let Some(term) = self.try_simple_iter_len(&val) {
                     return Some(term);
-                }
-                if let ContractExpr::Place(cp) = &**inner
-                    && let Some(path) = cp.plain_field_path()
-                {
-                    let local = cp.base.to_local();
-                    if let Some(ty) = self.field_type_at(local, &path)
-                        && let Some(term) = self.try_struct_nn_len_field(local, &path, ty)
-                    {
-                        return Some(term);
-                    }
                 }
                 self.len_from_value(&val)
             }

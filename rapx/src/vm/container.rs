@@ -162,48 +162,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(alloc.size.div(&self.size_sym_read(elem_ty)))
     }
 
-    /// Resolve `x.len()` for a struct `x` (e.g. `NodeRef`) whose `len()` method
-    /// reads `(*x.field).len` through a `NonNull`/raw-pointer field.  Follows
-    /// that field to its pointee allocation and reads the pointee's `len` field.
-    pub(crate) fn try_struct_nn_len_field(
-        &self,
-        local: Local,
-        field_path: &[usize],
-        ty: Ty<'tcx>,
-    ) -> Option<Int<'z3>> {
-        let rustc_middle::ty::TyKind::Adt(adt_def, substs) = ty.kind() else {
-            return None;
-        };
-        if !adt_def.is_struct() {
-            return None;
-        }
-        let variant = adt_def.non_enum_variant();
-        let mut found: Option<(usize, Ty<'tcx>)> = None;
-        for (idx, field_def) in variant.fields.iter().enumerate() {
-            let fty = mir_utils::field_ty(self.tcx, field_def, substs);
-            if let Some(pointee) = self.find_nn_pointee(fty) {
-                found = Some((idx, pointee));
-                break;
-            }
-        }
-        let (nn_idx, pointee) = found?;
-        let mut path = field_path.to_vec();
-        path.push(nn_idx);
-        let nn_val = self.field_value(local, &path)?;
-        let alloc_id = nn_val.provenance_alloc_id()?;
-        let rustc_middle::ty::TyKind::Adt(pointee_adt, _) = pointee.kind() else {
-            return None;
-        };
-        let pvariant = pointee_adt.non_enum_variant();
-        let len_idx = pvariant
-            .fields
-            .iter()
-            .position(|f| f.ident(self.tcx).name.to_string() == "len")?;
-        self.path_state.mem_units[alloc_id.0].content.values
-            .get(&(pointee, vec![len_idx]))
-            .map(|v| v.z3_term.clone())
-    }
-
     /// Resolve the type of a local plus its field-index path.
     pub(crate) fn field_type_at(&self, local: Local, field_path: &[usize]) -> Option<Ty<'tcx>> {
         mir_utils::projected_field_ty(self.tcx, self.body().local_decls[local].ty, field_path)
