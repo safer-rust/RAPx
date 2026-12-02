@@ -3,7 +3,7 @@ use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
 use rustc_middle::{
     mir::{AggregateKind, BinOp, CastKind, Operand, Place, ProjectionElem, UnOp},
-    ty::{Ty, TyKind},
+    ty::{Ty, TyKind, adjustment::PointerCoercion},
 };
 use z3::ast::{Ast, Bool, Int};
 
@@ -462,11 +462,8 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
     let is_bool = matches!(val.ty.kind(), rustc_middle::ty::TyKind::Bool);
     let mut result_ty = dest_ty;
     let term = if matches!(op, UnOp::PtrMetadata) {
-        // `PtrMetadata` on a `&[T]` gives the slice length, which is the
-        // allocation size divided by the element size. Reuse the same symbolic
-        // term as the allocation size so downstream InBound checks
-        // (`offset <= len`) agree with the `len` used in loop guards
-        // (`offset <= len - 16`).
+        // `PtrMetadata` reads a slice's element count, preferring explicit
+        // metadata over a length inferred from its allocation.
         let is_dst = mir_utils::pointee_ty(val.ty).is_some_and(|p| {
             !p.is_sized(
                 state.tcx,
@@ -586,6 +583,16 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     {
         state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0, 0);
     }
+    // Array-to-slice coercion preserves the array length, including for ZSTs.
+    let unsized_array_len = if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _))
+        && let (Some(src), Some(dst)) = (mir_utils::pointee_ty(src_ty), mir_utils::pointee_ty(cast_ty))
+        && let (TyKind::Array(src_elem, count), TyKind::Slice(dst_elem)) = (src.kind(), dst.kind())
+        && src_elem == dst_elem
+    {
+        Some(state.const_len_term(count))
+    } else {
+        None
+    };
     // Transmute-like casts of single-field newtypes (e.g. NonZero::get's
     // `_0 = copy _1 as T`) yield the underlying field value, not the wrapper's
     // own term.
@@ -636,7 +643,8 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
                 src_val.facts.align_n
             },
         },
-        source: match &src_val.source {
+        source: match (&unsized_array_len, &src_val.source) {
+            (Some(len), _) => ValueSource::SliceLen(len.clone()),
             _ if src_is_ptr && dest_is_int => src_val
                 .provenance
                 .as_ref()
@@ -645,21 +653,21 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
                     provenance: provenance.clone(),
                 })
                 .unwrap_or(ValueSource::None),
-            ValueSource::ExposedAddress { .. }
+            (_, ValueSource::ExposedAddress { .. })
                 if matches!(src_ty.kind(), TyKind::Uint(_) | TyKind::Int(_))
                     && matches!(cast_ty.kind(), TyKind::RawPtr(..)) =>
             {
                 src_val.source.clone()
             }
-            ValueSource::SliceLen(len)
+            (_, ValueSource::SliceLen(len))
                 if src_is_ptr
                     && mir_utils::pointee_ty(cast_ty)
                         .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str)) =>
             {
                 ValueSource::SliceLen(len.clone())
             }
-            ValueSource::FieldBorrow { .. }
-                if matches!(kind, CastKind::PointerCoercion(rustc_middle::ty::adjustment::PointerCoercion::Unsize, _)) =>
+            (_, ValueSource::FieldBorrow { .. })
+                if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _)) =>
             {
                 src_val.source.clone()
             }

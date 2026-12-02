@@ -695,18 +695,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => None,
         };
         let slice_val = slice_local.and_then(|loc| self.local_value(loc));
-        let slice_alloc_id = slice_val.and_then(|sl_val| sl_val.provenance_alloc_id());
-        let data_size = slice_alloc_id.map(|da_id| self.alloc(da_id).size.clone());
-        let elem_sz = slice_alloc_id
-            .and_then(|da_id| self.alloc(da_id).element_ty.as_ty())
-            .map(|ty| self.size_of_ty(ty))
-            .unwrap_or(1)
-            .max(1);
-        let Some(data_size) = data_size else { return };
-        let elem_sz_term = Int::from_u64(self.z3_ctx, elem_sz);
-        let len = slice_val
-            .and_then(|sl_val| self.slice_len_from_value(sl_val))
-            .unwrap_or_else(|| data_size.div(&elem_sz_term));
+        let Some(len) = slice_val.and_then(|val| self.slice_len_from_value(val)) else { return };
         let zero = Int::from_u64(self.z3_ctx, 0);
         for (_, term) in &byte_vals {
             self.path_state.constraints.assertions.push(term.ge(&zero));
@@ -741,15 +730,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(slice_local) = slice_local else {
             return;
         };
-        let Some(da_id) = self
-            .local_value(slice_local)
-            .and_then(|v| v.provenance_alloc_id())
-        else {
+        let Some(len) = self.local_value(slice_local).and_then(|val| self.slice_len_from_value(val)) else {
             return;
         };
-        let len = self
-            .slice_len_of_alloc(da_id)
-            .unwrap_or_else(|| self.alloc(da_id).size.clone());
         let Some(index_term) = self.eval_contract_expr_simple(index) else {
             return;
         };

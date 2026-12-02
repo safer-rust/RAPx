@@ -13,21 +13,25 @@ use crate::util::mir_utils;
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Give a returned slice reference its own bounds while sharing its parent's storage.
     pub(crate) fn materialize_slice_ref_return(&mut self, dest: Local) {
-        let Some(mut value) = self.local_value(dest).cloned() else {
+        // Read the returned slice, its length, and its parent allocation.
+        let Some(mut result) = self.local_value(dest).cloned() else {
             return;
         };
-        let TyKind::Ref(_, slice, _) = value.ty.kind() else {
+        let TyKind::Ref(_, slice_ty, _) = result.ty.kind() else {
             return;
         };
-        let ValueSource::SliceLen(len) = &value.source else {
+        // Only explicit slice metadata can distinguish a subslice from its parent.
+        let ValueSource::SliceLen(slice_len) = &result.source else {
             return;
         };
-        let Some(parent) = value.provenance.as_ref() else {
+        let Some(parent) = result.provenance.as_ref() else {
             return;
         };
         let parent_id = parent.alloc_id;
-        let elem = match slice.kind() {
+        let parent_offset = parent.offset.simplify().as_u64();
+        let elem_ty = match slice_ty.kind() {
             TyKind::Slice(elem) => *elem,
             TyKind::Alias(..) => match self.alloc(parent_id).element_ty.as_ty() {
                 Some(elem) => elem,
@@ -35,50 +39,45 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             },
             _ => return,
         };
-        let parent_offset = parent.offset.simplify().as_u64();
-        let len = len.clone();
-        let align = self.align_sym(elem);
-        let size = self.size_sym(elem);
-        let (view_id, _) = self.allocate_slice(len, size, align.clone(), Some(elem));
-        self.alloc_mut(view_id).base = value.z3_term.clone();
-        self.alloc_mut(view_id).parent = Some(parent_id);
-        if !self.alloc(parent_id).dead {
-            self.content_mut(view_id).facts.initialized = true;
-        }
+
+        // Create a view of the parent storage with the returned slice's extent.
+        let align = self.align_sym(elem_ty);
+        let size = self.size_sym(elem_ty);
+        let (view_id, _) =
+            self.allocate_slice(slice_len.clone(), size, align.clone(), Some(elem_ty));
+        let view = self.alloc_mut(view_id);
+        view.base = result.z3_term.clone();
+        view.parent = Some(parent_id);
+
+        // Carry the parent's initialization and byte facts into the view.
+        // A live parent may still contain uninitialized elements.
+        let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.initialized;
+        self.content_mut(view_id).facts.initialized = initialized;
         if let Some(offset) = parent_offset {
             self.copy_byte_tracking(parent_id, offset as usize, view_id);
         }
-        value.provenance = Some(Provenance {
+
+        // Bind the returned reference to the view.
+        result.provenance = Some(Provenance {
             alloc_id: view_id,
             offset: Int::from_u64(self.z3_ctx, 0),
             offset_kind: None,
         });
-        value.facts.non_null = true;
-        value.facts.in_bounds = true;
-        value.facts.align_n = Some(align);
-        self.set_local(dest, value);
+        result.facts.non_null = true;
+        result.facts.in_bounds = true;
+        result.facts.align_n = Some(align);
+        self.set_local(dest, result);
     }
 
-    /// The slice/array element count for an allocation: the materialized
-    /// `slice_len`, or `size / elem_size` as a fallback for allocations created
-    /// before materialization (e.g. some call effects).  Uses the symbolic
-    /// element size (`size_sym_read`) so `len = (len·S) / S` cancels to `len`
-    /// for a generic element type — mirroring `set_len_from_alloc`.  Returns
-    /// `None` when the element type is unknown.
+    /// Return a recorded slice length or an array type's declared length.
     pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int<'z3>> {
         let alloc = self.alloc(alloc_id);
         if let Some(len) = alloc.slice_len() {
             return Some(len.clone());
         }
-        if alloc.has_unbounded_size() {
-            return None;
-        }
         let elem_ty = alloc.element_ty.as_ty()?;
-        let elem_term = self.size_sym_read(elem_ty);
-        if elem_term.simplify().as_u64() == Some(1) {
-            return Some(alloc.size.clone());
-        }
-        Some(alloc.size.div(&elem_term))
+        let TyKind::Array(_, count) = elem_ty.kind() else { return None };
+        Some(self.const_len_term(count))
     }
 
     /// The slice length of a `&[T]` / `&mut [T]` value, from pointer metadata
