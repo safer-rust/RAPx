@@ -544,14 +544,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let Some(val) = self.field_value(local, &field_path).cloned() else {
                     return;
                 };
-                if let rustc_middle::ty::TyKind::Adt(adt, _) =
-                    self.body().local_decls[local].ty.kind()
-                    && (type_ids::is_std_vec(adt.did())
-                        || type_ids::is_std_string(adt.did()))
-                    && val.provenance_alloc_id().is_some_and(|id| {
-                        self.alloc(id).slice_len().is_some()
-                            && self.alloc(id).element_ty.as_ty() == Some(elem_ty)
-                    })
+                if val.provenance_alloc_id().is_some_and(|id| {
+                    self.alloc(id).slice_len().is_some()
+                        && self.alloc(id).element_ty.as_ty() == Some(elem_ty)
+                })
                 {
                     return;
                 }

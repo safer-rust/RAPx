@@ -2,7 +2,7 @@
 
 use rustc_middle::{
     mir::{ConstValue, Local, Operand, Place, Rvalue, StatementKind},
-    ty::{Region, Ty, TyKind},
+    ty::{Mutability, Region, Ty, TyKind, TypingEnv},
 };
 use z3::ast::Int;
 
@@ -48,23 +48,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         elem_ty: Ty<'tcx>,
         alive_region: Option<Region<'tcx>>,
     ) {
-        self.materialize_external_field_at(local, vec![idx], field_ty, elem_ty, alive_region);
-    }
-
-    /// Materialize an external allocation and bind it as the value at `path`,
-    /// carrying data provenance and an optional liveness region. Slice fields
-    /// receive symbolic length metadata; other fields retain an unknown extent.
-    /// Shared by
-    /// the whole-field (`materialize_external_field`) and pointer-subfield
-    /// (`materialize_vec_ptr_field`) materialization paths.
-    fn materialize_external_field_at(
-        &mut self,
-        local: Local,
-        path: Vec<usize>,
-        field_ty: Ty<'tcx>,
-        elem_ty: Ty<'tcx>,
-        alive_region: Option<Region<'tcx>>,
-    ) {
         let align = self.align_sym(elem_ty);
         let (alloc_id, base) = if matches!(field_ty.kind(), TyKind::Slice(_)) {
             // A DST slice field has real length metadata. Give it a stable
@@ -94,7 +77,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         self.set_field_value(
             local,
-            path,
+            vec![idx],
             VmValue {
                 z3_term: base,
                 ty: field_ty,
@@ -360,42 +343,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 },
             );
         }
-    }
-
-    /// Materialize only the owning pointer field of a non-generic `Vec`-like ADT
-    /// field (e.g. `struct Vec { ptr: NonNull<u8>, len, cap }`), so an inlined
-    /// `Vec::as_ptr`'s `_2 = copy (*self).ptr` resolves to the data provenance.
-    /// The scalar `len`/`cap` fields are deliberately left unmaterialized — their
-    /// `ValidNum` invariants are established separately by the struct-invariant
-    /// assertion, not by fresh unconstrained symbols (which would fail `ValidNum`).
-    /// The caller has already ensured `field_ty` is a non-enum `Vec`.
-    pub(crate) fn materialize_vec_ptr_field(
-        &mut self,
-        local: Local,
-        prefix: Vec<usize>,
-        field_ty: Ty<'tcx>,
-    ) -> bool {
-        let TyKind::Adt(adt_def, substs) = field_ty.kind() else {
-            return false;
-        };
-        let variant = adt_def.non_enum_variant();
-        for (i, field_def) in variant.fields.iter().enumerate() {
-            let ft = mir_utils::field_ty(self.tcx, field_def, substs);
-            let Some(pointee) = self.find_nn_pointee(ft) else {
-                continue;
-            };
-            let mut path = prefix.clone();
-            path.push(i);
-            self.materialize_external_field_at(
-                local,
-                path,
-                ft,
-                pointee,
-                Some(self.tcx.lifetimes.re_static),
-            );
-            return true;
-        }
-        false
     }
 
     /// Read a scalar field's value back out of the byte layer over
@@ -713,11 +660,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 _ => None,
             })
             .collect();
-        // A mutable ADT borrow exposes scalar fields to inlined methods; other
-        // bare borrows copy only fields carrying pointer provenance.
+        // ADT borrows expose stable scalar fields to inlined methods.
         let empty_proj = source_place.projection.is_empty();
-        let mutable_adt = matches!(self.body().local_decls[dest].ty.kind(),
-            TyKind::Ref(_, inner, rustc_middle::ty::Mutability::Mut) if matches!(inner.kind(), TyKind::Adt(..)));
+        let (mutable_adt, shared_adt) = match self.body().local_decls[dest].ty.kind() {
+            TyKind::Ref(_, inner, mutability) if matches!(inner.kind(), TyKind::Adt(..)) =>
+                (*mutability == Mutability::Mut, *mutability == Mutability::Not),
+            _ => (false, false),
+        };
         let keys: Vec<Vec<usize>> = self.field_paths(source_place.local);
         for path in keys {
             let matches_prefix = field_prefix.is_empty()
@@ -733,13 +682,26 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     continue;
                 }
                 if let Some(v) = self.field_value(source_place.local, &path).cloned() {
-                    if empty_proj && !mutable_adt && v.provenance.is_none() {
+                    if v.provenance.is_none()
+                        && ((empty_proj && !mutable_adt && !shared_adt)
+                            || (shared_adt && !self.shared_field_is_stable(source_place.local, &path)))
+                    {
                         continue;
                     }
                     self.set_field_value(dest, rest, v);
                 }
             }
         }
+    }
+
+    /// A shared borrow may reuse a field snapshot only if no field on its path has interior mutability.
+    fn shared_field_is_stable(&self, local: Local, path: &[usize]) -> bool {
+        let root_ty = self.body().local_decls[local].ty;
+        let env = TypingEnv::post_analysis(self.tcx, self.path_state.current_frame.current_def_id);
+        (1..=path.len()).all(|depth| {
+            mir_utils::projected_field_ty(self.tcx, root_ty, &path[..depth])
+                .is_some_and(|ty| ty.is_freeze(self.tcx, env))
+        })
     }
 
     pub(crate) fn propagate_byte_values_to_ref(
@@ -784,8 +746,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize the `{ptr, cap, len}` field values of a `Vec<T>` aggregate
     /// at `local`. The backing-buffer pointer is written to the owning raw
     /// pointer field (located generically via [`Self::container_ptr_field`]);
-    /// the `len`/`cap` are no longer materialized as fields — they are asserted
-    /// as path conditions and tracked by the backing allocation's slice length.
+    /// the `len` is stored in its struct field and the backing allocation;
+    /// capacity is constrained by the backing allocation's size.
     ///
     /// The symbolic invariant `0 <= len <= cap` and `cap * elem_size <=
     /// isize::MAX` is asserted as a path condition so downstream `len()` /
@@ -803,7 +765,30 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .container_ptr_field(ty)
             .expect("materialize_vec_fields: container has no owning pointer field");
         self.set_field_value(local, ptr_path, ptr);
+        self.materialize_scalar_field_by_name(local, "len", VmValue::new(len.clone(), self.tcx.types.usize));
         self.materialize_vec_len_cap(cap, len, elem_size);
+    }
+
+    /// Store a modeled scalar in its actual ADT field, descending through single-field wrappers.
+    pub(crate) fn materialize_scalar_field_by_name(&mut self, local: Local, name: &str, value: VmValue<'z3, 'tcx>) {
+        let mut ty = self.body().local_decls[local].ty;
+        let mut path = Vec::new();
+        for _ in 0..8 {
+            let TyKind::Adt(adt, args) = ty.kind() else { return };
+            if !adt.is_struct() { return; }
+            let fields = &adt.non_enum_variant().fields;
+            if let Some((index, field)) = fields.iter().enumerate().find(|(_, field)| field.name.as_str() == name) {
+                if mir_utils::field_ty(self.tcx, field, args) == value.ty {
+                    path.push(index);
+                    self.set_field_value(local, path, value);
+                }
+                return;
+            }
+            if fields.len() != 1 { return; }
+            let field = fields.iter().next().unwrap();
+            ty = mir_utils::field_ty(self.tcx, field, args);
+            path.push(0);
+        }
     }
 
     /// Assert the Vec length/capacity invariants `0 <= len <= cap` and

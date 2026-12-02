@@ -763,15 +763,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     read_only = pointed.facts.read_only;
                     term = pointed.z3_term.clone();
                     provenance = pointed.provenance.clone();
+                    if provenance.is_none()
+                        && current_ty.boxed_ty().is_some()
+                        && let Some(path) = self.container_ptr_field(current_ty)
+                        && let Some(field) = self.field_value(place.local, &path)
+                    {
+                        term = field.z3_term.clone();
+                        provenance = field.provenance.clone();
+                    }
                     if provenance.is_none() && matches!(pointed.ty.kind(), TyKind::RawPtr(..))
                         && let Some(field0) = self.field_value(place.local, &[0]) {
                             provenance = field0.provenance.clone();
                         }
-                    if let TyKind::Ref(_, deref_ty, _) = current_ty.kind() {
-                        current_ty = *deref_ty;
-                    } else if let TyKind::RawPtr(deref_ty, _) = current_ty.kind() {
-                        current_ty = *deref_ty;
-                    }
+                    current_ty = current_ty.builtin_deref(true).unwrap_or(current_ty);
                     view_ty = current_ty;
                 }
                 _ => {
@@ -2165,12 +2169,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 return Some(VmValue::new(len, place_ty));
             }
-            if let Some(base_val) = self.local_value(place.local)
-                && self.is_cap_field_read(base_val.ty, &field_path)
-                && let Some(cap) = self.capacity_from_value(base_val)
-            {
-                return Some(VmValue::new(cap, place_ty));
-            }
             if !has_downcast {
                 // Fallback: when the base local has provenance, propagate it
                 // to field accesses. This handles pointer-wrapper types (Box,
@@ -2234,12 +2232,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     && let Some(len) = self.len_from_value(base_val)
                 {
                     return Some(VmValue::new(len, place_ty));
-                }
-                if let Some(base_val) = self.local_value(place.local)
-                    && self.is_cap_field_read(base_val.ty, &field_path)
-                    && let Some(cap) = self.capacity_from_value(base_val)
-                {
-                    return Some(VmValue::new(cap, place_ty));
                 }
             }
         }
@@ -2432,11 +2424,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             rustc_middle::ty::TyKind::Adt(..) => ty,
             _ => return false,
         };
-        if field_path.len() > 1
-            && !matches!(view_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_string(adt.did()))
-        {
-            return false;
-        }
         for (index, &field_idx) in field_path.iter().enumerate() {
             let TyKind::Adt(adt, substs) = view_ty.kind() else {
                 return false;
@@ -2453,37 +2440,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             };
             if index + 1 == field_path.len() {
                 return field.name.as_str() == "len";
-            }
-            view_ty = mir_utils::field_ty(self.tcx, field, substs);
-        }
-        false
-    }
-
-    pub(super) fn is_cap_field_read(&self, ty: Ty<'tcx>, field_path: &[usize]) -> bool {
-        if field_path.is_empty() {
-            return false;
-        }
-        let mut view_ty = match ty.kind() {
-            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => *inner,
-            _ => ty,
-        };
-        if !matches!(view_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_vec(adt.did()) || type_ids::is_std_string(adt.did()))
-        {
-            return false;
-        }
-        for (index, &field_idx) in field_path.iter().enumerate() {
-            let TyKind::Adt(adt, substs) = view_ty.kind() else {
-                return false;
-            };
-            let Some(field) = adt
-                .non_enum_variant()
-                .fields
-                .get(rustc_abi::FieldIdx::from_usize(field_idx))
-            else {
-                return false;
-            };
-            if index + 1 == field_path.len() {
-                return field.name.as_str() == "cap";
             }
             view_ty = mir_utils::field_ty(self.tcx, field, substs);
         }

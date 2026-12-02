@@ -95,7 +95,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(Int::sub(self.z3_ctx, &[&end, &start]))
     }
 
-    /// Resolve length from range semantics, slice metadata, or backing storage.
+    /// Resolve range length or slice length from metadata and backing storage.
     pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
         if let Some(len) = self.try_index_range_len(val) {
             return Some(len);
@@ -107,52 +107,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
             ty = *inner;
         }
-        if let TyKind::Adt(adt, _) = ty.kind()
-            && (type_ids::is_std_vec(adt.did()) || type_ids::is_std_string(adt.did()))
-        {
-            if let Some(data_id) = val.provenance_alloc_id().and_then(|id| self.container_data_alloc(id, val.ty)) {
-                return self.slice_len_of_alloc(data_id);
-            }
-            return self.slice_len_of_alloc(val.provenance_alloc_id()?);
-        }
         if matches!(ty.kind(), TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)) {
             self.slice_len_of_alloc(val.provenance_alloc_id()?)
         } else {
             None
         }
-    }
-
-    pub(crate) fn capacity_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        let mut ty = val.ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
-            ty = *inner;
-        }
-        let TyKind::Adt(adt, args) = ty.kind() else {
-            return None;
-        };
-        if !type_ids::is_std_vec(adt.did()) && !type_ids::is_std_string(adt.did()) {
-            return None;
-        }
-        let root_id = val.provenance_alloc_id()?;
-        let expected_elem = if type_ids::is_std_vec(adt.did()) {
-            args.first().and_then(|arg| arg.as_type())?
-        } else {
-            self.tcx.types.u8
-        };
-        // A parameter Vec may point directly to its modeled slice allocation.
-        let data_id = self.container_data_alloc(root_id, val.ty).or_else(|| {
-            let root = self.alloc(root_id);
-            (root.slice_len().is_some() && root.element_ty.as_ty() == Some(expected_elem)).then_some(root_id)
-        })?;
-        let alloc = self.alloc(data_id);
-        let elem_ty = alloc.element_ty.as_ty()?;
-        if self.size_of_ty(elem_ty) == 0 && !mir_utils::ty_has_type_param(elem_ty) {
-            return Some(Int::from_u64(self.z3_ctx, usize::MAX as u64));
-        }
-        if alloc.has_unbounded_size() {
-            return None;
-        }
-        Some(alloc.size.div(&self.size_sym_read(elem_ty)))
     }
 
     /// Resolve the type of a local plus its field-index path.

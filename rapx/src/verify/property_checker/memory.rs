@@ -1110,17 +1110,12 @@ impl PropertyChecker {
                     }
                     return CheckResult::ProvedByRule;
                 }
-            // A raw pointer derived from a live reference or owned (Box/Vec)
-            // parameter is alive: the reference / ownership guarantees liveness.
+            // A raw pointer derived from a live reference or owner is alive.
             let body = vm_state.body();
-            let matches_live_param = (1..=body.arg_count).any(|i| {
+            let matches_live_reference = (1..=body.arg_count).any(|i| {
                 let param_local = Local::from_usize(i);
                 let param_ty = body.local_decls[param_local].ty;
-                let guarantees = matches!(param_ty.kind(), TyKind::Ref(..))
-                    || matches!(param_ty.kind(), TyKind::Adt(adt_def, _)
-                        if type_ids::is_std_box(adt_def.did())
-                            || type_ids::is_std_vec(adt_def.did()));
-                if !guarantees {
+                if !matches!(param_ty.kind(), TyKind::Ref(..)) {
                     return false;
                 }
                 vm_state
@@ -1128,7 +1123,12 @@ impl PropertyChecker {
                     .and_then(|v| v.provenance_alloc_id())
                     .is_some_and(|pid| pid == root_id)
             });
-            if matches_live_param {
+            let matches_live_owner = vm_state.alloc(root_id).owning.is_some()
+                && vm_state.local_allocations().any(|(local, header)| {
+                    !vm_state.alloc(header).dead
+                        && vm_state.container_data_alloc(header, body.local_decls[local].ty) == Some(root_id)
+                });
+            if matches_live_reference || matches_live_owner {
                 return CheckResult::ProvedByRule;
             }
             if vm_state.resolve_origin(&value).is_none() {

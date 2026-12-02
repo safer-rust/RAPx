@@ -308,10 +308,24 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             }) {
                 return Vec::new();
             }
-            state
-                .field_paths(source.local)
-                .into_iter()
-                .filter_map(|path| {
+            // A dereferenced source keeps its fields in the pointee allocation.
+            let pointee_view = source.projection.first().is_some_and(|proj| matches!(proj, ProjectionElem::Deref))
+                .then(|| state.local_value(source.local))
+                .flatten()
+                .and_then(|pointer| {
+                    let provenance = pointer.provenance.as_ref()?;
+                    if provenance.offset.simplify().as_u64() != Some(0) { return None; }
+                    Some((provenance.alloc_id, mir_utils::pointee_ty(pointer.ty)?))
+                });
+            if let Some((alloc_id, view_ty)) = pointee_view {
+                state.content(alloc_id).values.iter().filter_map(|((ty, path), value)| {
+                    if *ty != view_ty || path.len() <= prefix.len() || !path.starts_with(&prefix) {
+                        return None;
+                    }
+                    Some((path[prefix.len()..].to_vec(), value.clone()))
+                }).collect::<Vec<_>>()
+            } else {
+                state.field_paths(source.local).into_iter().filter_map(|path| {
                     let rest = if prefix.is_empty() {
                         Some(path.clone())
                     } else if path.len() > prefix.len() && path.starts_with(&prefix) {
@@ -319,12 +333,9 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                     } else {
                         None
                     }?;
-                    state
-                        .field_value(source.local, &path)
-                        .cloned()
-                        .map(|value| (rest, value))
-                })
-                .collect::<Vec<_>>()
+                    state.field_value(source.local, &path).cloned().map(|value| (rest, value))
+                }).collect::<Vec<_>>()
+            }
         })
         .unwrap_or_default();
     if place.projection.is_empty() && source_place.is_none_or(|source| source.local != place.local)
@@ -373,6 +384,18 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
     value.facts.init = true;
 
     if place.projection.is_empty() {
+        // A container aggregate lives in the destination slot; its pointer field tracks the data allocation.
+        if matches!(rvalue, Rvalue::Aggregate(..))
+            && matches!(value.ty.kind(), TyKind::Adt(def, _) if def.is_struct() && !mir_utils::is_raw_ptr_wrapper(state.tcx, def.did()))
+            && state.container_ptr_field(value.ty).is_some()
+            && value.provenance.is_none()
+        {
+            value.provenance = Some(Provenance {
+                alloc_id: state.path_state.current_frame.local_alloc[&place.local],
+                offset: Int::from_u64(state.z3_ctx, 0),
+                offset_kind: None,
+            });
+        }
         state.set_local(place.local, value);
         if let Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) = rvalue
             && source.projection.is_empty()

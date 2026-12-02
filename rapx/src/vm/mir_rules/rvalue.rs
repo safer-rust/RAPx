@@ -532,8 +532,16 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     let mut src_val = state.value_of_operand(operand);
     state.try_materialize_const_bytes(&mut src_val, operand);
     let src_val = if matches!(kind, CastKind::BoxDerefTransmute) {
-        mir_utils::extract_local(operand)
-            .and_then(|local| state.field_value(local, &[0]).cloned())
+        mir_utils::operand_mir_place(operand)
+            .and_then(|place| {
+                let mut path = place.projection.iter().map(|projection| match projection.kind() {
+                    ProjectionElem::Field(field, _) => Some(field.as_usize()),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>()?;
+                let ty = place.ty(state.body(), state.tcx).ty;
+                path.extend(state.container_ptr_field(ty)?);
+                state.field_value(place.local, &path).cloned()
+            })
             .unwrap_or(src_val)
     } else {
         src_val

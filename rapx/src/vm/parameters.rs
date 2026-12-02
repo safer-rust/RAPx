@@ -11,8 +11,7 @@ use crate::util::mir_utils;
 use super::state::{AllocId, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Initialize a struct/tuple/enum parameter (a non-`Box`/`Vec` ADT):
-    /// decompose it into per-field symbolic values for field-level checking.
+    /// Initialize an ADT parameter as symbolic fields for field-level checking.
     pub(super) fn init_struct_param(
         &mut self,
         local: Local,
@@ -78,10 +77,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         true
     }
 
-    /// Initialize a `Box`/`Vec`/`CString` parameter: allocate its heap pointee,
-    /// expose the owning pointer field, and (for `Vec`) bind symbolic
-    /// `len`/`cap`.
-    pub(crate) fn init_box_vec_param(
+    /// Materialize an invariant-backed container result when call MIR is not executed.
+    pub(crate) fn materialize_container_without_mir(
         &mut self,
         local: Local,
         ty: Ty<'tcx>,
@@ -110,6 +107,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let heap_size = self.size_of_ty(heap_ty);
         let heap_align = self.align_sym(slice_elem.unwrap_or(heap_ty));
         let heap_size_term = Int::from_u64(self.z3_ctx, heap_size.max(1));
+        let mut modeled_len = None;
         // Vec/CString can hold many elements — use an external allocation so
         // Allocated checks can pass for arbitrary capacity queries.
         let (heap_alloc_id, heap_base) = if let Some(elem) = slice_elem {
@@ -130,6 +128,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 &format!("vec_len_{}", local_idx),
                 self.tcx.types.usize,
             );
+            modeled_len = Some(len.clone());
             self.materialize_vec_len_cap(cap.clone(), len.clone(), heap_size);
             let elem_size = self.size_sym(heap_ty);
             let bytes = Int::mul(self.z3_ctx, &[&cap, &elem_size]);
@@ -186,6 +185,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 source: ValueSource::None,
             },
         );
+        if let Some(len) = modeled_len {
+            self.materialize_scalar_field_by_name(local, "len", VmValue::new(len, self.tcx.types.usize));
+        }
         true
     }
 
@@ -450,8 +452,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                                     _ => pointee,
                                 };
                                 self.materialize_external_field(local, idx, field_ty, elem_ty, None);
-                            } else if !adt.is_enum() && type_ids::is_std_vec(adt.did()) {
-                                self.materialize_vec_ptr_field(local, vec![idx], field_ty);
                             }
                     } else if matches!(
                         field_ty.kind(),
@@ -572,9 +572,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
             let mut invariants = ValueFacts::default();
             if local_idx <= arg_count {
-                if self.init_box_vec_param(local, ty, local_idx, &mut invariants) {
-                    continue;
-                }
                 if self.init_struct_param(local, ty, local_idx, &mut invariants) {
                     continue;
                 }
