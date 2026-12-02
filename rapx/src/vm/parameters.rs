@@ -56,7 +56,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             init: true,
                             ..Default::default()
                         },
-                        source: ValueSource::None,
+                        source: f0.source,
                     },
                 );
                 return true;
@@ -287,20 +287,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let zero = Int::from_u64(self.z3_ctx, 0);
             self.path_state.constraints.assertions.push(len.ge(&zero));
             let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
-            let elem_sz = if elem_size > 0 {
-                elem_size
-            } else {
-                mir_utils::size_of_generic_param(
-                    self.tcx,
-                    self.path_state.current_frame.current_def_id,
-                    *elem_ty,
-                )
-                .max(1)
-            };
-            let elem_sz_term = Int::from_u64(self.z3_ctx, elem_sz);
+            // Rust bounds the total size, not the length: a ZST slice can have
+            // `usize::MAX` elements.
+            let elem_size_sym = self.size_sym(*elem_ty);
             self.path_state.constraints
                 .assertions
-                .push(Int::mul(self.z3_ctx, &[&len, &elem_sz_term]).le(&isize_max));
+                .push(Int::mul(self.z3_ctx, &[&len, &elem_size_sym]).le(&isize_max));
             if let TyKind::Array(inner_ty, count) = elem_ty.kind() {
                 let inner_size = self.size_sym(*inner_ty);
                 let count = self.const_len_term(count);
@@ -318,7 +310,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // element type, with the layout constraint `sizeof_T % align_T == 0`
             // established by `align_sym`.
             let elem_align = self.align_sym(*elem_ty);
-            let elem_size_sym = self.size_sym(*elem_ty);
             let (data_alloc_id, data_base) =
                 self.allocate_slice(len, elem_size_sym, elem_align, Some(*elem_ty));
             if !pointee_is_maybe_uninit {
@@ -559,6 +550,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let Some((term, ty)) = self.const_param_input(index as u32) {
                 self.constrain_integer_input(&term, ty);
             }
+            // Create the layout terms of every type parameter now, so entry
+            // facts and checks read the same `sizeof_T`, not a fallback.
+            let param = generics.param_at(index, self.tcx);
+            if matches!(param.kind, rustc_middle::ty::GenericParamDefKind::Type { .. }) {
+                let ty = Ty::new_param(self.tcx, param.index, param.name);
+                self.size_sym(ty);
+                self.align_sym(ty);
+            }
         }
 
         for local_idx in 1..local_count {
@@ -609,6 +608,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let pointee_align = self.align_sym(*pointee);
                     let (alloc_id, base) =
                         self.allocate_external(max_size, pointee_align, Some(*pointee));
+                    let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
                     self.set_local(
                         local,
                         VmValue {
@@ -620,7 +620,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                                 offset_kind: None,
                             }),
                             facts: invariants,
-                            source: ValueSource::None,
+                            source,
                         },
                     );
                     continue;

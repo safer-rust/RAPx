@@ -903,6 +903,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if size > 0 || !mir_utils::ty_has_type_param(ty) {
             return Int::from_u64(self.z3_ctx, size);
         }
+        if let Some(field_ty) = self.transparent_field_ty(ty) {
+            return self.size_sym(field_ty);
+        }
         if let Some(s) = self.path_state.constraints.term_caches.sizes.get(&ty) {
             return s.clone();
         }
@@ -910,6 +913,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.constraints.term_caches.sizes.insert(ty, s.clone());
         let zero = Int::from_u64(self.z3_ctx, 0);
         self.path_state.constraints.assertions.push(s.ge(&zero));
+        // A bounded `T` is no larger than its largest visible implementor.
+        let max_impl_size = mir_utils::size_of_generic_param(
+            self.tcx,
+            self.path_state.current_frame.current_def_id,
+            ty,
+        );
+        if max_impl_size > 0 {
+            self.path_state.constraints
+                .assertions
+                .push(s.le(&Int::from_u64(self.z3_ctx, max_impl_size)));
+        }
         if let TyKind::Adt(def, args) = ty.kind()
             && (def.is_struct() || def.is_union())
         {
@@ -959,10 +973,45 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if size > 0 {
             return Int::from_u64(self.z3_ctx, size);
         }
+        if let Some(field_ty) = self.transparent_field_ty(ty) {
+            return self.size_sym_read(field_ty);
+        }
         self.path_state.constraints.term_caches.sizes
             .get(&ty)
             .cloned()
             .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1))
+    }
+
+    /// `sizeof_T <= isize::MAX` for each symbolic size: no value is larger.
+    /// Only size bounds (`ValidNum`) need it, and adding it to every path
+    /// condition slows down unrelated nonlinear queries.
+    pub(crate) fn size_upper_bounds(&self) -> Vec<Bool<'z3>> {
+        let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
+        self.path_state.constraints.term_caches.sizes.values().map(|s| s.le(&isize_max)).collect()
+    }
+
+    /// `size_of::<ty>()` as a contract term: the exact size when the layout is
+    /// known (0 for a ZST), otherwise the shared symbolic size from `size_sym`.
+    pub(crate) fn contract_size_of(&self, ty: Ty<'tcx>) -> Int<'z3> {
+        if mir_utils::ty_has_type_param(ty) {
+            self.size_sym_read(ty)
+        } else {
+            Int::from_u64(self.z3_ctx, self.size_of_ty(ty))
+        }
+    }
+
+    /// The field whose layout a generic `repr(transparent)` type has, such as
+    /// `T` in `ManuallyDrop<T>`: its only field that is not a known ZST.
+    fn transparent_field_ty(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let TyKind::Adt(def, args) = ty.kind() else { return None };
+        if def.is_enum() || !def.repr().transparent() {
+            return None;
+        }
+        let mut fields = def.non_enum_variant().fields.iter()
+            .map(|field| mir_utils::field_ty(self.tcx, field, args))
+            .filter(|field_ty| mir_utils::ty_has_type_param(*field_ty) || self.size_of_ty(*field_ty) > 0);
+        let field_ty = fields.next()?;
+        fields.next().is_none().then_some(field_ty)
     }
 
     /// The *symbolic* element-size term of `alloc_id`'s element type, when it is
@@ -997,6 +1046,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let align = self.align_of_ty(ty);
         if align > 1 || !mir_utils::ty_has_type_param(ty) {
             return Int::from_u64(self.z3_ctx, align);
+        }
+        if let Some(field_ty) = self.transparent_field_ty(ty) {
+            return self.align_sym(field_ty);
         }
         if let Some(a) = self.path_state.constraints.term_caches.aligns.get(&ty) {
             return a.clone();
@@ -1069,6 +1121,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let align = self.align_of_ty(ty);
         if align > 1 {
             return Int::from_u64(self.z3_ctx, align);
+        }
+        if let Some(field_ty) = self.transparent_field_ty(ty) {
+            return self.align_sym_read(field_ty);
         }
         if let Some(a) = self.path_state.constraints.term_caches.aligns.get(&ty) {
             return a.clone();

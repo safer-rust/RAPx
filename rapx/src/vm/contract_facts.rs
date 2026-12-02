@@ -6,7 +6,7 @@ use crate::{
     compat::FxHashSet,
     util::mir_utils,
     contract::{
-            ContractExpr, ContractKind, ContractPlace, ContractProjection, BinOp, PlaceBase,
+            ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase,
             Property, PropertyArg, PropertyKind,
         },
 };
@@ -460,11 +460,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(count) => count,
                 None => return,
             },
+            // One `[E]` object covers as many elements as its length.
+            None if matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Slice(_)) => match self.slice_len_from_value(&value) {
+                Some(len) => len,
+                None => return,
+            },
             None => Int::from_u64(self.z3_ctx, 1),
         };
         // Preserve only the range supplied by the contract. It does not
         // establish the size of the entire allocation.
         let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);
+        // The range lies in one allocation, which is at most `isize::MAX` bytes.
+        let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
+        self.path_state.constraints.assertions.push(bytes.le(&isize_max));
         let range = AllocBoundFact::Bytes { address: value.z3_term, size: bytes };
         self.alloc_mut(alloc_id).record_bound(range);
     }
@@ -496,7 +504,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let Some(alloc_id) = val.provenance_alloc_id() {
                 self.alloc_mut(alloc_id).dead = false;
             }
-            let v = self.materialize_external_alloc(elem_ty, count_term, val.ty, false);
+            let mut v = self.materialize_external_alloc(elem_ty, count_term, val.ty, false);
+            // A new allocation does not change the pointer's metadata.
+            v.source = val.source;
             self.set_local(local, v);
         } else {
             let Some((local, field_path)) = self.contract_field_path(property) else {
@@ -509,7 +519,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if self.mark_alloc_live_keep(&val, elem_ty) {
                     return;
                 }
-                let v = self.materialize_external_alloc(elem_ty, count_term, val.ty, false);
+                let mut v = self.materialize_external_alloc(elem_ty, count_term, val.ty, false);
+                v.source = val.source;
                 self.set_local(local, v);
             } else {
                 // Field target. Only a *direct* pointer field (`NonNull<T>` /
@@ -567,6 +578,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if v.facts.align_n.is_none() {
                     v.facts.align_n = val.facts.align_n.clone();
                 }
+                v.source = val.source;
                 self.set_field_value(local, field_path, v);
             }
         }
@@ -638,19 +650,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let lhs = self.eval_contract_expr_simple(&pred.lhs)?;
         let rhs = self.eval_contract_expr_simple(&pred.rhs)?;
         Some(self.contract_relop_bool(pred.op, &lhs, &rhs))
-    }
-
-    fn eval_numeric_binary(
-        &self,
-        left: &Int<'z3>,
-        right: &Int<'z3>,
-        op: crate::contract::BinOp,
-    ) -> Option<Int<'z3>> {
-        match op {
-            BinOp::Div => Some(left.div(right)),
-            BinOp::Rem => Some(left.rem(right)),
-            _ => self.contract_binary_term(op, left, right),
-        }
     }
 
     /// Set non_null invariant on the target value.
@@ -856,7 +855,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> Option<Int<'z3>> {
         match expr {
             ContractExpr::Const(v) => Some(Int::from_u64(self.z3_ctx, *v as u64)),
-            ContractExpr::SizeOf(ty) => Some(self.size_sym_read(*ty)),
+            ContractExpr::SizeOf(ty) => Some(self.contract_size_of(*ty)),
             ContractExpr::AlignOf(ty) => Some(self.align_sym_read(*ty)),
             ContractExpr::Place(cp) => {
                 let path = cp.plain_field_path()?;
@@ -869,7 +868,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ContractExpr::Binary { op, lhs, rhs } => {
                 let l = self.eval_pointee_expr(alloc_id, view_ty, lhs)?;
                 let r = self.eval_pointee_expr(alloc_id, view_ty, rhs)?;
-                self.eval_numeric_binary(&l, &r, *op)
+                self.contract_binary_term(*op, &l, &r)
             }
             ContractExpr::Len(inner, _) => {
                 let val = self.eval_pointee_expr_value(alloc_id, view_ty, inner)?;

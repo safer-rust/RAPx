@@ -178,12 +178,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ContractExpr::Binary { op, lhs, rhs } => {
                 let left = self.eval_contract_fact_tree(lhs)?;
                 let right = self.eval_contract_fact_tree(rhs)?;
-                match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => self.contract_binary_term(*op, &left, &right),
-                    BinOp::Div => Some(left.div(&right)),
-                    BinOp::Rem => Some(left.rem(&right)),
-                    _ => None,
-                }
+                self.contract_binary_term(*op, &left, &right)
             }
             ContractExpr::Unary { op, expr } => {
                 let value = self.eval_contract_fact_tree(expr)?;
@@ -210,7 +205,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let pointer = self.bound_contract_place_value(place)?;
                 self.rc_owner_count(&pointer, *owner)
             }
-            ContractExpr::SizeOf(ty) => Some(self.size_sym_read(*ty)),
+            ContractExpr::SizeOf(ty) => Some(self.contract_size_of(*ty)),
             ContractExpr::Place(cp) => {
                 let path = cp.plain_field_path()?;
                 if let Some(value) = self.bound_contract_place_value(cp)
@@ -272,7 +267,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn eval_contract_expr_simple_value(&self, expr: &ContractExpr<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
         match expr {
             ContractExpr::Place(cp) => match cp.base {
-                PlaceBase::Local(n) => self.local_value(Local::from_usize(n)).cloned(),
+                PlaceBase::Local(_) => self.bound_contract_place_value(cp),
                 _ => None,
             },
             _ => None,
@@ -294,6 +289,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         matches!(ty.kind(), TyKind::Adt(adt, _) if adt.did().as_local().is_some())
     }
 
+    /// A binary contract operator. Assumed facts and checked obligations both
+    /// use it, so the same expression gives the same term on both sides.
     pub(crate) fn contract_binary_term(
         &self,
         op: BinOp,
@@ -304,6 +301,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             BinOp::Add => Some(Int::add(self.z3_ctx, &[left, right])),
             BinOp::Sub => Some(Int::sub(self.z3_ctx, &[left, right])),
             BinOp::Mul => Some(Int::mul(self.z3_ctx, &[left, right])),
+            BinOp::Div | BinOp::Rem => {
+                if right.as_u64() == Some(0) {
+                    return Some(Int::from_u64(self.z3_ctx, 0));
+                }
+                let quotient = left.div(right);
+                if matches!(op, BinOp::Div) {
+                    return Some(quotient);
+                }
+                Some(Int::sub(self.z3_ctx, &[left, &Int::mul(self.z3_ctx, &[&quotient, right])]))
+            }
+            BinOp::Min => Some(left.le(right).ite(left, right)),
+            BinOp::Max => Some(left.ge(right).ite(left, right)),
             _ => None,
         }
     }
