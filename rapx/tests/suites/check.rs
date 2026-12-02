@@ -8,7 +8,7 @@ fn check_uaf_02() {
     assert_contain(&output, "warning: Double free detected during unwinding.");
 }
 check_contain_test!(check_uaf_03, "check/uaf_3", CMD_CHECK_UAF, "warning: Double free detected during unwinding.");
-check_contain_test!(check_uaf_04, "check/uaf_4",  CMD_CHECK_UAF, "Dangling pointer detected in function \"call\"");
+check_contain_test!(check_uaf_04, "check/uaf_4", CMD_CHECK_UAF, "Use-after-free detected in function \"main\"");
 check_contain_test!(check_uaf_05, "check/uaf_5",  CMD_CHECK_UAF, "Use-after-free detected in function \"main\"");
 #[test]
 fn check_uaf_06() {

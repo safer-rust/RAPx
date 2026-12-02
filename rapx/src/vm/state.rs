@@ -723,7 +723,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             events.borrow_mut().push(MemoryEvent {
                 alloc_id,
                 kind,
-                was_dead: self.alloc(alloc_id).dead,
+                was_dead: self.allocation_is_dead(alloc_id),
                 site: self.path_state.diagnostics.active_mir,
                 local: local.as_usize(),
             });
@@ -1034,6 +1034,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         cur
     }
 
+    /// A view is dead when its own storage or any backing allocation is dead.
+    pub(crate) fn allocation_is_dead(&self, id: AllocId) -> bool {
+        let mut current = id;
+        for _ in 0..self.path_state.mem_units.len() {
+            let alloc = self.alloc(current);
+            if alloc.dead { return true; }
+            let Some(parent) = alloc.parent else { return false };
+            current = parent;
+        }
+        false
+    }
+
     /// Create a fresh symbolic Z3 int constant (globally unique, even across
     /// calls with the same prefix — `Z3_mk_fresh_const` auto-suffixes the name).
     pub(crate) fn fresh_int(&self, prefix: &str) -> Int<'z3> {
@@ -1178,21 +1190,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The field carrying an owned value's heap pointer (`Box`/`Vec`/`String`'s
     /// owning pointer field), located generically via
     /// [`Self::container_ptr_field`] (e.g. `Box` → `[0, 0]`, `Vec` → `[0, 0, 0]`).
-    /// Falls back to the first materialized field with heap provenance for
+    /// Falls back to a unique materialized field with heap provenance for
     /// owners whose deep `NonNull` leaf was not explicitly materialized (e.g. a
     /// `Box` produced by `into_boxed_slice`, which only records the whole value).
     pub(crate) fn owner_ptr_field(&self, local: Local) -> Option<&VmValue<'z3, 'tcx>> {
         let ty = self.body().local_decls[local].ty;
-        if let Some(path) = self.container_ptr_field(ty)
-            && let Some(v) = self.field_value(local, &path)
-            && v.provenance_alloc_id().is_some()
-        {
+        let path = self.container_ptr_field(ty)?;
+        self.pointer_ownership_at_path(ty, &path)?;
+        if let Some(v) = self.field_value(local, &path).filter(|v| v.provenance_alloc_id().is_some()) {
             return Some(v);
         }
-        self.field_paths(local).iter().find_map(|path| {
-            self.field_value(local, path)
-                .filter(|v| v.provenance_alloc_id().is_some())
-        })
+        let mut fields = self.field_paths(local).into_iter().filter_map(|path| self.field_value(local, &path))
+            .filter(|value| value.provenance_alloc_id().is_some());
+        let field = fields.next()?;
+        fields.next().is_none().then_some(field)
     }
 
     /// Invalidate `local`'s owner-field provenance (mark it moved-out after a
@@ -1200,15 +1211,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// second owner of the heap allocation it no longer owns.
     pub(crate) fn invalidate_owner_field(&mut self, local: Local) {
         let ty = self.body().local_decls[local].ty;
-        let Some(path) = self.container_ptr_field(ty) else {
-            return;
-        };
-        let Some(mut fv) = self.field_value(local, &path).cloned() else {
-            return;
-        };
-        if fv.provenance_alloc_id().is_some() {
-            fv.provenance = None;
-            self.set_field_value(local, path, fv);
+        for path in self.container_ptr_fields(ty) {
+            if self.pointer_ownership_at_path(ty, &path).is_none() { continue; }
+            if let Some(mut field) = self.field_value(local, &path).cloned() {
+                field.provenance = None;
+                self.set_field_value(local, path, field);
+            }
         }
     }
 

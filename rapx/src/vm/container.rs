@@ -6,6 +6,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Int};
 
+use crate::contract::{PropertyKind, type_invariants::has_owner_ptr_invariant};
 use crate::def_ids::type_ids;
 use crate::compat::GenericArgsRef;
 use crate::util::mir_utils;
@@ -90,24 +91,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Resolve `core::ops::IndexRange::len()` as `end - start`.
     pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        let rustc_middle::ty::TyKind::Adt(adt_def, _) = val.ty.kind() else {
-            return None;
-        };
+        let TyKind::Adt(adt_def, _) = val.ty.kind() else { return None };
         if !type_ids::is_index_range(adt_def.did()) {
             return None;
         }
         let alloc_id = val.provenance_alloc_id()?;
-        let view_ty = mir_utils::pointee_ty(val.ty).unwrap_or(val.ty);
-        let start = self.path_state
-            .mem_units[alloc_id.0].content.values
-            .get(&(view_ty, vec![0]))?
-            .z3_term
-            .clone();
-        let end = self.path_state
-            .mem_units[alloc_id.0].content.values
-            .get(&(view_ty, vec![1]))?
-            .z3_term
-            .clone();
+        let field_index = |name| adt_def.non_enum_variant().fields.iter().position(|field| field.name.as_str() == name);
+        let values = &self.content(alloc_id).values;
+        let start = values.get(&(val.ty, vec![field_index("start")?]))?.z3_term.clone();
+        let end = values.get(&(val.ty, vec![field_index("end")?]))?.z3_term.clone();
         Some(Int::sub(self.z3_ctx, &[&end, &start]))
     }
 
@@ -122,11 +114,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         if let TyKind::Adt(adt, _) = ty.kind()
             && (type_ids::is_std_vec(adt.did()) || type_ids::is_std_string(adt.did()))
-            && let Some(data_id) = self.container_data_alloc(val.provenance_alloc_id()?, val.ty)
         {
-            return self.slice_len_of_alloc(data_id);
+            if let Some(data_id) = val.provenance_alloc_id().and_then(|id| self.container_data_alloc(id, val.ty)) {
+                return self.slice_len_of_alloc(data_id);
+            }
+            return self.slice_len_from_value(val);
         }
-        self.slice_len_from_value(val)
+        if matches!(ty.kind(), TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)) {
+            self.slice_len_from_value(val)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn capacity_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
@@ -167,9 +165,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         mir_utils::projected_field_ty(self.tcx, self.body().local_decls[local].ty, field_path)
     }
 
-    /// Extract the pointee type if `ty` is a `#[repr(transparent)]`
-    /// single-field raw-pointer wrapper (`NonNull<P>`) or wrapped in
-    /// `Option<NonNull<P>>`. Returns `Some(P)`.
+    /// Extract the pointee of a transparent raw-pointer wrapper or its `Option`.
     ///
     /// Detected structurally (via `#[repr(transparent)]` + a raw-pointer field)
     /// rather than by name, so re-implemented std types in the challenge
@@ -193,8 +189,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Pointee type of a `#[repr(transparent)]` single-field raw-pointer
-    /// wrapper such as `NonNull<T>` (`struct NonNull<T> { pointer: *const T }`).
+    /// Find the raw-pointer field of a transparent wrapper, ignoring ZST fields.
     fn transparent_ptr_pointee(
         &self,
         adt_def: &rustc_middle::ty::AdtDef,
@@ -203,18 +198,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !adt_def.repr().transparent() {
             return None;
         }
-        let field = adt_def.non_enum_variant().fields.iter().next()?;
-        let field_ty = mir_utils::field_ty(self.tcx, field, substs);
-        match field_ty.kind() {
-            rustc_middle::ty::TyKind::RawPtr(pointee, _) => Some(*pointee),
-            // NonNull's field is a pattern type `*const T is !null` on newer
-            // toolchains; unwrap it to the underlying raw pointer.
-            rustc_middle::ty::TyKind::Pat(inner, _) => match inner.kind() {
-                rustc_middle::ty::TyKind::RawPtr(pointee, _) => Some(*pointee),
+        adt_def.non_enum_variant().fields.iter().find_map(|field| {
+            let field_ty = mir_utils::field_ty(self.tcx, field, substs);
+            match field_ty.kind() {
+                TyKind::RawPtr(pointee, _) => Some(*pointee),
+                // Newer toolchains represent NonNull's pointer as a pattern type.
+                TyKind::Pat(inner, _) => match inner.kind() {
+                    TyKind::RawPtr(pointee, _) => Some(*pointee),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        }
+            }
+        })
     }
 
     /// Whether `ty` is a `#[repr(transparent)]` newtype (a single non-zero-sized
@@ -228,44 +223,53 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
+    /// Select a unique declared ownership pointer, or a unique pointer field.
     pub(crate) fn container_ptr_field(&self, ty: Ty<'tcx>) -> Option<Vec<usize>> {
-        self.container_ptr_field_inner(ty, Vec::new(), 0)
+        let mut paths = self.container_ptr_fields(ty);
+        let mut owned = paths.iter().filter(|path| self.pointer_ownership_at_path(ty, path).is_some());
+        if let Some(path) = owned.next() {
+            return owned.next().is_none().then(|| path.clone());
+        }
+        (paths.len() == 1).then(|| paths.pop().unwrap())
     }
 
-    fn container_ptr_field_inner(
-        &self,
-        ty: Ty<'tcx>,
-        prefix: Vec<usize>,
-        depth: usize,
-    ) -> Option<Vec<usize>> {
-        if depth > 4 {
-            return None;
-        }
-        match ty.kind() {
-            TyKind::Adt(adt, substs) => {
-                if adt.is_enum() {
-                    return None;
-                }
-                for (idx, field_def) in adt.non_enum_variant().fields.iter().enumerate() {
-                    let field_ty =
-                        mir_utils::field_ty(self.tcx, field_def, substs);
-                    let mut path = prefix.clone();
-                    path.push(idx);
-                    if let TyKind::RawPtr(..) = field_ty.kind() {
-                        return Some(path);
-                    }
-                    if self.find_nn_pointee(field_ty).is_some() {
-                        return Some(path);
-                    }
-                    if let Some(found) =
-                        self.container_ptr_field_inner(field_ty, path, depth + 1)
-                    {
-                        return Some(found);
-                    }
-                }
-                None
+    /// Enumerate pointer fields so callers can choose by ownership or provenance.
+    pub(crate) fn container_ptr_fields(&self, ty: Ty<'tcx>) -> Vec<Vec<usize>> {
+        let mut paths = Vec::new();
+        self.collect_container_ptr_fields(ty, Vec::new(), 0, &mut paths);
+        paths
+    }
+
+    /// Find the nested owner declared by `Owning`, or a shared Rc/Arc owner.
+    pub(crate) fn pointer_ownership_at_path(&self, ty: Ty<'tcx>, path: &[usize]) -> Option<(Ty<'tcx>, bool)> {
+        for prefix_len in (0..path.len()).rev() {
+            let owner_ty = mir_utils::projected_field_ty(self.tcx, ty, &path[..prefix_len])?;
+            let field = &path[prefix_len..];
+            if has_owner_ptr_invariant(self.tcx, owner_ty, field, PropertyKind::Owning) {
+                return Some((owner_ty, true));
             }
-            _ => None,
+            if matches!(owner_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_rc(adt.did()) || type_ids::is_std_arc(adt.did()))
+                && has_owner_ptr_invariant(self.tcx, owner_ty, field, PropertyKind::Allocated)
+            {
+                return Some((owner_ty, false));
+            }
+        }
+        None
+    }
+
+    fn collect_container_ptr_fields(&self, ty: Ty<'tcx>, prefix: Vec<usize>, depth: usize, paths: &mut Vec<Vec<usize>>) {
+        if depth > 4 { return; }
+        let TyKind::Adt(adt, substs) = ty.kind() else { return };
+        if adt.is_enum() { return; }
+        for (idx, field_def) in adt.non_enum_variant().fields.iter().enumerate() {
+            let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
+            let mut path = prefix.clone();
+            path.push(idx);
+            if matches!(field_ty.kind(), TyKind::RawPtr(..)) || self.find_nn_pointee(field_ty).is_some() {
+                paths.push(path);
+            } else {
+                self.collect_container_ptr_fields(field_ty, path, depth + 1, paths);
+            }
         }
     }
 
@@ -286,9 +290,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// The data allocation behind a container header or a slice view's header.
-    /// Tries the type-driven owning field first, then falls back to scanning the
-    /// header's materialized fields for the first owning pointer (covers slice
-    /// views whose header `AllocId` no longer carries a type key).
+    /// Tries the type-driven pointer field first, then scans materialized fields
+    /// for a slice view whose header `AllocId` no longer carries a type key.
     pub(crate) fn data_alloc_of(&self, header: AllocId, ty: Ty<'tcx>) -> Option<AllocId> {
         let mut data_ty = ty;
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = data_ty.kind() {
@@ -312,14 +315,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         })
     }
 
-    /// Scan a header allocation's materialized fields for the owning pointer
-    /// (its provenance names the data allocation). This is the header → data
+    /// Scan a header allocation's materialized fields for a provenance-bearing
+    /// pointer. This is the header → data
     /// fallback for slice views (whose provenance names the container header,
     /// not the data), replacing the old `slice_data` edge.
     ///
-    /// Returns the provenance only when the header has *exactly one* owning
-    /// pointer field. A multi-owning-pointer header (e.g. a linked list's
-    /// `head`/`tail`) is ambiguous, so fall back to `None` rather than guess.
+    /// Returns the provenance only when exactly one field has it. Multiple
+    /// pointer fields are ambiguous, so return `None` rather than guess.
     fn header_data_alloc(&self, header: AllocId) -> Option<AllocId> {
         let mut result = None;
         for ((_, p), v) in self.path_state.mem_units[header.0].content.values.iter() {
