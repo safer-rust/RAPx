@@ -80,8 +80,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(self.const_len_term(count))
     }
 
-    /// The slice length of a `&[T]` / `&mut [T]` value, from pointer metadata
-    /// when available or its provenance allocation otherwise.
+    /// Return slice length from value metadata or its provenance allocation.
     pub(crate) fn slice_len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
         if let ValueSource::SliceLen(len) = &val.source {
             return Some(len.clone());
@@ -89,61 +88,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.slice_len_of_alloc(val.provenance_alloc_id()?)
     }
 
-    /// Resolve `x.len()` for a pointer whose pointee ADT carries a `len` field
-    /// (e.g. `NodeRef<LeafNode>`: `len()` reads `(*ptr).len`).  Returns the
-    /// pointee's `len` field term, or `None` when the pointee has no such field.
-    pub(crate) fn try_adt_len_field(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        let alloc_id = val.provenance_alloc_id()?;
-        let elem_ty = self.alloc(alloc_id).element_ty.as_ty()?;
-        self.try_adt_len_field_at(alloc_id, elem_ty, elem_ty, &[])
-    }
-
-    /// Resolve a `len` field on `ty`, recursing into ADT sub-fields when there is
-    /// no direct `len` (e.g. `String { vec: Vec { ptr, len, cap } }` resolves
-    /// `String.len()` to `vec.len`).  `root_ty` stays fixed as the allocation's
-    /// element type, which is how `decompose_pointee_fields` keys `MemoryContent::values`.
-    fn try_adt_len_field_at(
-        &self,
-        alloc_id: AllocId,
-        ty: Ty<'tcx>,
-        root_ty: Ty<'tcx>,
-        prefix: &[usize],
-    ) -> Option<Int<'z3>> {
-        let rustc_middle::ty::TyKind::Adt(adt_def, substs) = ty.kind() else {
-            return None;
-        };
-        if !adt_def.is_struct() {
-            return None;
-        }
-        let variant = adt_def.non_enum_variant();
-        if let Some(len_idx) = variant
-            .fields
-            .iter()
-            .position(|f| f.ident(self.tcx).name.to_string() == "len")
-        {
-            let mut path = prefix.to_vec();
-            path.push(len_idx);
-            return self.path_state.mem_units[alloc_id.0].content.values
-                .get(&(root_ty, path))
-                .map(|v| v.z3_term.clone());
-        }
-        for (idx, field_def) in variant.fields.iter().enumerate() {
-            let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
-            if matches!(field_ty.kind(), rustc_middle::ty::TyKind::Adt(_, _)) {
-                let mut path = prefix.to_vec();
-                path.push(idx);
-                if let Some(len) = self.try_adt_len_field_at(alloc_id, field_ty, root_ty, &path) {
-                    return Some(len);
-                }
-            }
-        }
-        None
-    }
-
-    /// Resolve `len()` for `core::ops::IndexRange` (a private `{ start, end }`
-    /// struct): `len() = end - start`.  The `len` field lookup above misses it
-    /// because `IndexRange` has no `len` field — its `len()` computes the
-    /// difference of its two private fields.
+    /// Resolve `core::ops::IndexRange::len()` as `end - start`.
     pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
         let rustc_middle::ty::TyKind::Adt(adt_def, _) = val.ty.kind() else {
             return None;
@@ -166,14 +111,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(Int::sub(self.z3_ctx, &[&end, &start]))
     }
 
-    /// Resolve `len()` of a slice/ADT value: the pointee ADT's `len` field, then
-    /// the materialized slice length, then `size / elem_size`.  Shared by the
-    /// exec- and checker-side `Len` evaluators so the fallback chain is defined
-    /// once.
+    /// Resolve length from known container semantics or slice metadata.
     pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        if let Some(len) = self.try_adt_len_field(val) {
-            return Some(len);
-        }
         if let Some(len) = self.try_index_range_len(val) {
             return Some(len);
         }
