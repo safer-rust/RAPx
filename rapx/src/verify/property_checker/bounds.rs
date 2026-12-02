@@ -219,6 +219,11 @@ impl PropertyChecker {
                     vm_state.z3_ctx,
                     &[&covered.gt(&len), &k.lt(&zero)],
                 ));
+                // A zero-sized element covers no bytes, like `zst_guard`. Its
+                // index can exceed `isize::MAX` and look negative here.
+                if let Some(size) = vm_state.generic_elem_size(alloc_id) {
+                    solver.assert(&size.gt(&zero));
+                }
                 let r = match solver.check() {
                     SatResult::Unsat => CheckResult::ProvedBySmt,
                     SatResult::Sat => CheckResult::Failed,
@@ -854,19 +859,27 @@ impl PropertyChecker {
         if !cp.projections.is_empty() {
             return false;
         }
-        let Some(local) = cp.local_base() else {
-            return false;
-        };
-        if local == 0 {
-            return false;
-        }
-        let Some(callee) = checkpoint.callee else {
-            return false;
-        };
-        let Some(arg_idx) =
-            mir_utils::callee_param_index_for_local(vm_state.tcx, callee, local)
-        else {
-            return false;
+        // A bound contract names the argument directly; an unbound one names
+        // the callee's parameter local.
+        let arg_idx = match cp.base {
+            PlaceBase::Arg(index) => index,
+            _ => {
+                let Some(local) = cp.local_base() else {
+                    return false;
+                };
+                if local == 0 {
+                    return false;
+                }
+                let Some(callee) = checkpoint.callee else {
+                    return false;
+                };
+                let Some(arg_idx) =
+                    mir_utils::callee_param_index_for_local(vm_state.tcx, callee, local)
+                else {
+                    return false;
+                };
+                arg_idx
+            }
         };
         if matches!(checkpoint.args.get(arg_idx), Some(Operand::Constant(_))) {
             return false;

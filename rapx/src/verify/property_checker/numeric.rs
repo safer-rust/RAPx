@@ -102,6 +102,9 @@ impl PropertyChecker {
         }
         let solver = Solver::new(vm_state.z3_ctx);
         vm_state.assert_all(&solver);
+        for bound in vm_state.size_upper_bounds() {
+            solver.assert(&bound);
+        }
         if let Some(PropertyArg::Predicates(predicates)) = property.args().first() {
             if self.all_predicates_are_slice_size_invariant(vm_state, checkpoint, predicates) {
                 return CheckResult::ProvedByRule;

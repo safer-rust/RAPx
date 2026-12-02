@@ -427,6 +427,7 @@ impl<T> NonNull<[T]> {
     #[rapx::requires(ValidPtr(self.pointer, T, 1))]
     #[rapx::requires(Align(self.pointer, T))]
     #[rapx::requires(Alive(self.pointer, 'a))]
+    #[rapx::requires(ValidNum(size_of(T) * self.pointer.len() <= isize::MAX))]
     pub const unsafe fn as_uninit_slice<'a>(self) -> &'a [MaybeUninit<T>] {
         // SAFETY: the caller must uphold the safety contract for `as_uninit_slice`.
         unsafe { slice::from_raw_parts(self.pointer as *const MaybeUninit<T>, self.len()) }
@@ -437,6 +438,7 @@ impl<T> NonNull<[T]> {
     #[rapx::requires(ValidPtr(self.pointer, T, 1))]
     #[rapx::requires(Align(self.pointer, T))]
     #[rapx::requires(Alive(self.pointer, 'a))]
+    #[rapx::requires(ValidNum(size_of(T) * self.pointer.len() <= isize::MAX))]
     pub const unsafe fn as_uninit_slice_mut<'a>(self) -> &'a mut [MaybeUninit<T>] {
         // SAFETY: the caller must uphold the safety contract for `as_uninit_slice_mut`.
         unsafe { slice::from_raw_parts_mut(self.pointer as *mut MaybeUninit<T>, self.len()) }

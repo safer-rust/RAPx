@@ -3,7 +3,7 @@
 use crate::compat::MirTerminatorExt as _;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{BinOp, ContractExpr, PlaceBase};
+use crate::contract::{ContractExpr, PlaceBase};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, TerminatorKind},
@@ -24,27 +24,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ContractExpr::Binary { op, lhs, rhs } => {
                 let left = self.eval_contract_tree(lhs, checkpoint)?;
                 let right = self.eval_contract_tree(rhs, checkpoint)?;
-                match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                        self.contract_binary_term(*op, &left, &right)
-                    }
-                    BinOp::Div | BinOp::Rem => {
-                        if right.as_u64() == Some(0) {
-                            Some(Int::from_u64(self.z3_ctx, 0))
-                        } else if matches!(op, BinOp::Div) {
-                            Some(left.div(&right))
-                        } else {
-                            let quotient = left.div(&right);
-                            Some(Int::sub(
-                                self.z3_ctx,
-                                &[&left, &Int::mul(self.z3_ctx, &[&quotient, &right])],
-                            ))
-                        }
-                    }
-                    BinOp::Min => Some(left.le(&right).ite(&left, &right)),
-                    BinOp::Max => Some(left.ge(&right).ite(&left, &right)),
-                    _ => None,
-                }
+                self.contract_binary_term(*op, &left, &right)
             }
             ContractExpr::Unary { op, expr } => {
                 let value = self.eval_contract_tree(expr, checkpoint)?;
@@ -185,29 +165,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> Option<Int<'z3>> {
         match expr {
             ContractExpr::SizeOf(ty) => {
-                let mut size = self.size_of_ty(*ty);
-                if size == 0 && matches!(ty.kind(), rustc_middle::ty::TyKind::Param(_)) {
-                    size = mir_utils::size_of_generic_param(
-                        self.tcx,
-                        self.current_def_id(),
-                        *ty,
-                    );
-                    if size == 0
-                        && let Some(ck) = checkpoint
-                        && let Some(_callee) = ck.callee
-                        && !self.is_caller_type_param(*ty)
+                // A callee's type parameter takes the caller's type at this call.
+                let ty = match checkpoint {
+                    Some(ck)
+                        if ck.callee.is_some()
+                            && matches!(ty.kind(), rustc_middle::ty::TyKind::Param(_))
+                            && !self.is_caller_type_param(*ty) =>
                     {
-                        let resolved = self.instantiate_callsite_ty(ck, *ty);
-                        if resolved != *ty {
-                            size = self.size_of_ty(resolved);
-                        }
+                        self.instantiate_callsite_ty(ck, *ty)
                     }
-                }
-                if size > 0 {
-                    Some(Int::from_u64(self.z3_ctx, size))
-                } else {
-                    Some(Int::from_u64(self.z3_ctx, 0))
-                }
+                    _ => *ty,
+                };
+                Some(self.contract_size_of(ty))
             }
             ContractExpr::AlignOf(ty) => {
                 let align = self.align_of_ty(*ty);

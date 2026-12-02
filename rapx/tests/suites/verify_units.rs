@@ -646,6 +646,24 @@ unsound_tests! {
     validnum_ifelse_unsound_01: "verify_units/validnum_ifelse_unsound_01" => "unsound_sized_ifelse" => "ValidNum",
 }
 
+// Element sizes and slice lengths in contracts (#363).
+sound_tests_multi! {
+    validnum_sound_09: "verify_units/validnum_sound_09" => [
+        "sound_u8_len_plus_one",
+        "sound_sized_generic_len_plus_one",
+        "sound_raw_slice_len",
+        "sound_field_raw_slice_len",
+    ],
+}
+
+unsound_tests_multi! {
+    validnum_unsound_06: "verify_units/validnum_unsound_06" => [
+        "unsound_generic_len_plus_one" => "ValidNum",
+        "unsound_zst_len_plus_one" => "ValidNum",
+        "unsound_bounded_len_times_4" => "ValidNum",
+    ],
+}
+
 #[test]
 fn call_summary_cases() {
     let output = run_with_args("verify_units/call_summary_unsound", CMD_VERIFY_TARGETED);

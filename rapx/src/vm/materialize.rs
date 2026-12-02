@@ -113,6 +113,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         );
     }
 
+    /// The length metadata of a raw slice pointer input. A raw pointer may
+    /// carry any `usize` length, so it gets a fresh `usize` term.
+    pub(crate) fn raw_slice_len_source(&mut self, pointee: Ty<'tcx>, prefix: &str) -> ValueSource<'z3> {
+        match pointee.kind() {
+            TyKind::Slice(_) => ValueSource::SliceLen(self.fresh_integer_input(prefix, self.tcx.types.usize)),
+            _ => ValueSource::None,
+        }
+    }
+
     /// Initialize one pointer-like field (raw pointer or `NonNull<T>`) of a
     /// decomposed struct/ref parameter. The first field with a given pointee
     /// type creates a shared external allocation; later fields with the same
@@ -131,6 +140,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         is_raw_ptr: bool,
         nn_fresh_prefix: &str,
     ) {
+        let source = if is_raw_ptr {
+            self.raw_slice_len_source(pointee, &format!("slice_len_{}_{}", local_idx, idx))
+        } else {
+            ValueSource::None
+        };
         // A `NonNull<T>` guarantees its inner pointer is aligned to `T`; a raw
         // pointer carries no such guarantee.
         let mut invariants = if is_raw_ptr {
@@ -181,7 +195,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         }),
                     }),
                     facts: invariants,
-                    source: ValueSource::None,
+                    source,
                 },
             );
         } else {
@@ -251,7 +265,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         offset_kind: None,
                     }),
                     facts: invariants,
-                    source: ValueSource::None,
+                    source,
                 },
             );
         }
