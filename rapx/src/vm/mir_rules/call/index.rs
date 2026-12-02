@@ -55,7 +55,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(start) = self.slice_index_start(index, index_local) else {
             return None;
         };
-        let Some(base_len) = self.slice_len_from_value(base) else {
+        let Some(base_len) = self.len_from_value(base) else {
             return None;
         };
         let output_len = if is_scalar {

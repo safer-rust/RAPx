@@ -303,7 +303,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         Some(
-            self.slice_len_from_value(value)
+            self.len_from_value(value)
                 .unwrap_or_else(|| self.fresh_int("slice_access_len")),
         )
     }

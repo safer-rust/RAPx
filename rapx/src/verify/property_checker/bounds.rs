@@ -474,7 +474,7 @@ impl PropertyChecker {
         };
 
         let len = vm_state
-            .slice_len_from_value(&slice_val)
+            .len_from_value(&slice_val)
             .unwrap_or_else(|| {
                 let size = vm_state.allocation_size(data_alloc_id).clone();
                 let elem_sz = vm_state

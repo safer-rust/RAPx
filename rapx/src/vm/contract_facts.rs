@@ -136,7 +136,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                                 .push(previous.z3_term._eq(&expected.z3_term));
                         }
                         let indexed_in_bounds = self.has_matching_index_access_fact(&base, &index)
-                            || self.slice_len_from_value(&base)
+                            || self.len_from_value(&base)
                                 .is_some_and(|len| self.path_implies(&index.z3_term.lt(&len)));
                         if indexed_in_bounds {
                             self.record_bounded_result_span(dest);
@@ -461,7 +461,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 None => return,
             },
             // One `[E]` object covers as many elements as its length.
-            None if matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Slice(_)) => match self.slice_len_from_value(&value) {
+            None if matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Slice(_)) => match self.len_from_value(&value) {
                 Some(len) => len,
                 None => return,
             },
@@ -695,7 +695,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => None,
         };
         let slice_val = slice_local.and_then(|loc| self.local_value(loc));
-        let Some(len) = slice_val.and_then(|val| self.slice_len_from_value(val)) else { return };
+        let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else { return };
         let zero = Int::from_u64(self.z3_ctx, 0);
         for (_, term) in &byte_vals {
             self.path_state.constraints.assertions.push(term.ge(&zero));
@@ -730,7 +730,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(slice_local) = slice_local else {
             return;
         };
-        let Some(len) = self.local_value(slice_local).and_then(|val| self.slice_len_from_value(val)) else {
+        let Some(len) = self.local_value(slice_local).and_then(|val| self.len_from_value(val)) else {
             return;
         };
         let Some(index_term) = self.eval_contract_expr_simple(index) else {
@@ -742,7 +742,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
         let Some((slice_local, index_local)) = index_access_locals(property) else { return };
         let Some(slice) = self.local_value(slice_local) else { return };
-        let Some(slice_len) = self.slice_len_from_value(slice) else { return };
+        let Some(slice_len) = self.len_from_value(slice) else { return };
         let slice_term = slice.z3_term.clone();
         let slice_alloc = slice.provenance_alloc_id();
         let Some(mut index) = self.local_value(index_local).cloned() else { return };
@@ -855,7 +855,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             ContractExpr::Len(inner, _) => {
                 let val = self.eval_pointee_expr_value(alloc_id, view_ty, inner)?;
-                self.slice_len_from_value(&val)
+                self.len_from_value(&val)
             }
             _ => None,
         }

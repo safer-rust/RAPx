@@ -81,14 +81,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(self.const_len_term(count))
     }
 
-    /// Return slice length from value metadata or its provenance allocation.
-    pub(crate) fn slice_len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        if let ValueSource::SliceLen(len) = &val.source {
-            return Some(len.clone());
-        }
-        self.slice_len_of_alloc(val.provenance_alloc_id()?)
-    }
-
     /// Resolve `core::ops::IndexRange::len()` as `end - start`.
     pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
         let TyKind::Adt(adt_def, _) = val.ty.kind() else { return None };
@@ -103,10 +95,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(Int::sub(self.z3_ctx, &[&end, &start]))
     }
 
-    /// Resolve length from known container semantics or slice metadata.
+    /// Resolve length from range semantics, slice metadata, or backing storage.
     pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
         if let Some(len) = self.try_index_range_len(val) {
             return Some(len);
+        }
+        if let ValueSource::SliceLen(len) = &val.source {
+            return Some(len.clone());
         }
         let mut ty = val.ty;
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
@@ -118,10 +113,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let Some(data_id) = val.provenance_alloc_id().and_then(|id| self.container_data_alloc(id, val.ty)) {
                 return self.slice_len_of_alloc(data_id);
             }
-            return self.slice_len_from_value(val);
+            return self.slice_len_of_alloc(val.provenance_alloc_id()?);
         }
         if matches!(ty.kind(), TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)) {
-            self.slice_len_from_value(val)
+            self.slice_len_of_alloc(val.provenance_alloc_id()?)
         } else {
             None
         }

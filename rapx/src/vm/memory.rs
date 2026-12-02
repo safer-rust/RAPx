@@ -31,7 +31,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The key of a bounded span. Unsized slices and strings also need their length.
     pub(crate) fn bounded_span(&self, value: &VmValue<'z3, 'tcx>, ty: Ty<'tcx>) -> Option<AllocBoundFact<'z3, 'tcx>> {
         let len = if matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str) {
-            Some(self.slice_len_from_value(value)?)
+            Some(self.len_from_value(value)?)
         } else {
             None
         };

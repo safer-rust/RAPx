@@ -475,7 +475,7 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
         });
         if is_dst {
             state
-                .slice_len_from_value(&val)
+                .len_from_value(&val)
                 .unwrap_or_else(|| state.fresh_int("ptr_metadata"))
         } else {
             // A *sized* pointee has `()` metadata.  Re-type the value as unit

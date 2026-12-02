@@ -79,7 +79,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let pointee = mir_utils::pointee_ty(value.ty)?;
                     match pointee.kind() {
                         TyKind::Slice(elem) => {
-                            let len = self.slice_len_from_value(value)?;
+                            let len = self.len_from_value(value)?;
                             Some(Int::mul(self.z3_ctx, &[&len, &self.size_sym(*elem)]))
                         }
                         TyKind::Dynamic(..) => None,

@@ -21,7 +21,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let start = if let Some(start) = self.slice_index_start(index, index_local) {
             start
         } else {
-            let Some(len) = self.slice_len_from_value(base) else {
+            let Some(len) = self.len_from_value(base) else {
                 return false;
             };
             let start = self.fresh_int("slice_offset_index");
@@ -95,7 +95,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.field_value(index_local, &[1])?.z3_term.clone() + &one
             }
             mir_utils::RangeKind::RangeTo => self.field_value(index_local, &[0])?.z3_term.clone(),
-            mir_utils::RangeKind::RangeFrom => self.slice_len_from_value(base)?,
+            mir_utils::RangeKind::RangeFrom => self.len_from_value(base)?,
             mir_utils::RangeKind::Other if type_ids::is_index_range(def.did()) => {
                 self.field_value(index_local, &[1])?.z3_term.clone()
             }
@@ -103,7 +103,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive) {
                     self.field_value(index_local, &[0])?.z3_term.clone() + &one
                 } else if lang_api::matches(self.tcx, def.did(), LangItem::RangeFull) {
-                    self.slice_len_from_value(base)?
+                    self.len_from_value(base)?
                 } else {
                     return None;
                 }

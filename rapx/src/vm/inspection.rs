@@ -42,7 +42,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn has_matching_index_access_fact(&self, slice_val: &VmValue<'z3, 'tcx>, index_val: &VmValue<'z3, 'tcx>) -> bool {
-        let Some(slice_len) = self.slice_len_from_value(slice_val) else { return false };
+        let Some(slice_len) = self.len_from_value(slice_val) else { return false };
         index_val.facts.index_bounds.as_deref().is_some_and(|facts| facts.iter().any(|fact| {
             fact.slice_term == slice_val.z3_term
                 && fact.slice_len == slice_len
