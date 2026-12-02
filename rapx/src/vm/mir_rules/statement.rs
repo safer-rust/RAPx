@@ -486,6 +486,12 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         // pointer variable.
         let mut proj = place.projection.iter();
         if matches!(proj.next().map(|p| p.kind()), Some(ProjectionElem::Deref)) {
+            if (uninit_source || inner_uninit_source || inner_uninit_aggregate)
+                && let Some(pointer) = state.local_value(place.local).cloned()
+            {
+                let value_ty = place.ty(state.body(), state.tcx).ty;
+                state.mark_uninit_write(&pointer, value_ty);
+            }
             let field_indices: Vec<usize> = proj
                 .filter_map(|p| match p.kind() {
                     ProjectionElem::Field(idx, _) => Some(idx.as_usize()),
