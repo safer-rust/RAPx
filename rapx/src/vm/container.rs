@@ -248,9 +248,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.load_value(header, view_ty, &path)?.provenance_alloc_id()
     }
 
-    /// The data allocation behind a container header or a slice view's header.
-    /// Tries the type-driven pointer field first, then scans materialized fields
-    /// for a slice view whose header `AllocId` no longer carries a type key.
+    /// Find a container's data allocation through its typed pointer field.
     pub(crate) fn data_alloc_of(&self, header: AllocId, ty: Ty<'tcx>) -> Option<AllocId> {
         let mut data_ty = ty;
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = data_ty.kind() {
@@ -263,38 +261,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if element_ty.is_some_and(|element| self.alloc(header).element_ty.as_ty() == Some(element)) {
             return None;
         }
-        self.container_data_alloc(header, ty).or_else(|| {
-            // The header → data fallback is only for local slice views.
-            // External parameter headers retain their own contract range facts.
-            if self.alloc(header).is_raw_storage() {
-                None
-            } else {
-                self.header_data_alloc(header)
-            }
-        })
-    }
-
-    /// Scan a header allocation's materialized fields for a provenance-bearing
-    /// pointer. This is the header → data
-    /// fallback for slice views (whose provenance names the container header,
-    /// not the data), replacing the old `slice_data` edge.
-    ///
-    /// Returns the provenance only when exactly one field has it. Multiple
-    /// pointer fields are ambiguous, so return `None` rather than guess.
-    fn header_data_alloc(&self, header: AllocId) -> Option<AllocId> {
-        let mut result = None;
-        for ((_, p), v) in self.path_state.mem_units[header.0].content.values.iter() {
-            if p.is_empty() {
-                continue;
-            }
-            let Some(prov) = v.provenance_alloc_id() else {
-                continue;
-            };
-            if result.is_some() {
-                return None;
-            }
-            result = Some(prov);
-        }
-        result
+        self.container_data_alloc(header, ty)
     }
 }
