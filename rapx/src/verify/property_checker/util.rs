@@ -260,7 +260,9 @@ impl PropertyChecker {
         checkpoint: &Checkpoint<'tcx>,
         value: &VmValue<'z3, 'tcx>,
     ) -> Int<'z3> {
-        let required_ty = property.try_type_arg_at(ty_arg);
+        let required_ty = property
+            .try_type_arg_at(ty_arg)
+            .map(|ty| vm_state.instantiate_callsite_ty(checkpoint, ty));
         let count = property
             .args()
             .get(count_arg)

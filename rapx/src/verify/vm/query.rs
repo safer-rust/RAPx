@@ -304,8 +304,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         required_ty: Option<Ty<'tcx>>,
         count: Int<'z3>,
     ) -> Int<'z3> {
+        // An array's size is its length times its element size, even when the
+        // layout is unknown (`[T; N]`).
         let elem_ty = required_ty
-            .filter(|ty| self.size_of_ty(*ty) > 0)
+            .filter(|ty| self.size_of_ty(*ty) > 0 || matches!(ty.kind(), TyKind::Array(..)))
             .or_else(|| {
                 mir_utils::pointee_ty(value.ty).map(|ty| match ty.kind() {
                     TyKind::Slice(elem) | TyKind::Array(elem, _) => *elem,
