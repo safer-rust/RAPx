@@ -232,6 +232,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
+    /// Return the allocation referenced by a container's unique pointer field.
     pub(crate) fn container_data_alloc(
         &self,
         header: AllocId,
@@ -241,26 +242,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = view_ty.kind() {
             view_ty = *inner;
         }
-        if !matches!(view_ty.kind(), TyKind::Adt(..)) {
-            return None;
-        }
         let path = self.container_ptr_field(view_ty)?;
         self.load_value(header, view_ty, &path)?.provenance_alloc_id()
-    }
-
-    /// Find a container's data allocation through its typed pointer field.
-    pub(crate) fn data_alloc_of(&self, header: AllocId, ty: Ty<'tcx>) -> Option<AllocId> {
-        let mut data_ty = ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = data_ty.kind() {
-            data_ty = *inner;
-        }
-        let element_ty = match data_ty.kind() {
-            TyKind::Slice(element) | TyKind::Array(element, _) => Some(*element),
-            _ => None,
-        };
-        if element_ty.is_some_and(|element| self.alloc(header).element_ty.as_ty() == Some(element)) {
-            return None;
-        }
-        self.container_data_alloc(header, ty)
     }
 }

@@ -99,10 +99,9 @@ impl PropertyChecker {
         };
 
         if let Some(alloc_id) = value.provenance_alloc_id() {
-            // A `Vec`/boxed buffer exposes its byte data through the container's
-            // owning pointer field (or a slice view's parent chain); track the
-            // heap buffer rather than the container struct's stack allocation.
-            let alloc_id = vm_state.data_alloc_of(alloc_id, value.ty).unwrap_or(alloc_id);
+            // A container exposes its byte buffer through a pointer field; use
+            // that allocation rather than the container's own allocation.
+            let alloc_id = vm_state.container_data_alloc(alloc_id, value.ty).unwrap_or(alloc_id);
             if vm_state.alloc(alloc_id).dead {
                 return CheckResult::Failed;
             }
