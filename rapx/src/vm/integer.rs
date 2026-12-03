@@ -1,11 +1,15 @@
-//! Pure finite-width integer semantics at the boundary of the Int-based VM.
+//! Machine integer semantics, symbolic VM operations, and solver helpers.
 //!
 //! Stored integer terms are the mathematical interpretation of machine values,
 //! including negative signed values. Bit vectors are local to bitwise operations.
 
+use super::state::{VmExecutor, VmValue};
+use crate::compat::{FxHashSet, MirTerminatorExt};
+use crate::util::mir_utils;
+use rustc_middle::{mir::{BinOp, Operand, UnOp}, ty::Ty};
 use z3::{
-    Context, DeclKind,
-    ast::{Ast, BV, Bool, Int},
+    AstKind, Config, Context, DeclKind, Params, SatResult, Solver, Tactic,
+    ast::{Ast, BV, Bool, Dynamic, Int},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -363,4 +367,441 @@ pub(crate) fn u128_term<'z3>(ctx: &'z3 Context, value: u128) -> Int<'z3> {
         &[&Int::from_u64(ctx, u64::MAX), &Int::from_u64(ctx, 1)],
     );
     Int::add(ctx, &[&Int::mul(ctx, &[&high, &two_64]), &low])
+}
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Preserve the divisibility relation of the recursive gcd const
+    /// expression used by slice::align_to_offsets. CTFE leaves its result
+    /// symbolic for generic element sizes.
+    pub(crate) fn try_emit_gcd_divisibility(&mut self, operand: &Operand<'tcx>, val: &VmValue<'z3, 'tcx>) {
+        let Operand::Constant(constant) = operand else {
+            return;
+        };
+        let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_ else {
+            return;
+        };
+        let def_name = self.tcx.def_path_str(uneval.def);
+        if !def_name.contains("align_to_offsets::{constant")
+            || !mir_utils::ctfe_mir_available(self.tcx, uneval.def)
+        {
+            return;
+        }
+        let body = self.tcx.mir_for_ctfe(uneval.def);
+        let calls_gcd = body.basic_blocks.iter().any(|bb| {
+            if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.rapx_terminator().kind
+                && let Some(did) = mir_utils::dep_callee_def_id(func)
+            {
+                return crate::def_ids::other_api::is_gcd(self.tcx, did);
+            }
+            false
+        });
+        if !calls_gcd || uneval.args.len() < 2 {
+            return;
+        }
+        let a = self.size_sym(uneval.args.type_at(0));
+        let b = self.size_sym(uneval.args.type_at(1));
+        let g = &val.z3_term;
+        let zero = Int::from_u64(self.z3_ctx, 0);
+        self.path_state.constraints.assertions.push(a.rem(g)._eq(&zero));
+        self.path_state.constraints.assertions.push(b.rem(g)._eq(&zero));
+        // State the lcm identity directly because Z3 may not infer it from
+        // divisibility in nonlinear integer arithmetic.
+        let a_div_g = a.div(g);
+        let b_div_g = b.div(g);
+        let lhs = Int::mul(self.z3_ctx, &[&a_div_g, &b]);
+        let rhs = Int::mul(self.z3_ctx, &[&b_div_g, &a]);
+        self.path_state.constraints.assertions.push(lhs._eq(&rhs));
+    }
+
+    /// Conditional facts for the legacy nonnegative mathematical division path.
+    /// Typed machine division uses the integer kernel instead: signed Rust
+    /// division cannot inherit Euclidean or nonnegative remainder assumptions.
+    ///
+    /// `term` must be the *same* Z3 term returned by `eval_binary_term` (the
+    /// quotient), not a separate `lhs.div(rhs)` call, so the axiom constrains
+    /// the term used in subsequent operations.
+    pub(crate) fn emit_div_rem_axioms(
+        &mut self,
+        op: BinOp,
+        term: &Int<'z3>,
+        lhs: &Int<'z3>,
+        rhs: &Int<'z3>,
+    ) {
+        let quot = if matches!(op, BinOp::Div) { term } else { &lhs.div(rhs) };
+        let rem = lhs.rem(rhs);
+        let mul_term = Int::mul(self.z3_ctx, &[quot, rhs]);
+        let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
+        let zero = Int::from_u64(self.z3_ctx, 0);
+        let positive_divisor = rhs.gt(&zero);
+        let nonnegative_division = Bool::and(self.z3_ctx, &[&lhs.ge(&zero), &positive_divisor]);
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&lhs._eq(&sum_term)));
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&rem.ge(&zero)));
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&rem.lt(rhs)));
+        self.path_state.constraints
+            .assertions
+            .push(nonnegative_division.implies(&rem.le(lhs)));
+        self.path_state.constraints
+            .assertions
+            .push(nonnegative_division.implies(&quot.ge(&zero)));
+        // Direct inequality: (lhs/rhs)*rhs <= lhs
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&mul_term.le(lhs)));
+        if rhs.as_u64().is_some_and(|r| r >= 2) {
+            let one = Int::from_u64(self.z3_ctx, 1);
+            let qp1 = Int::add(self.z3_ctx, &[quot, &one]);
+            self.path_state.constraints.assertions.push(
+                Bool::and(self.z3_ctx, &[&nonnegative_division, &lhs.ge(&one)])
+                    .implies(&qp1.le(lhs)),
+            );
+        } else if rhs.as_u64().is_some_and(|r| r >= 1) {
+            self.path_state.constraints.assertions.push(nonnegative_division.implies(&quot.le(lhs)));
+        }
+    }
+
+    fn bool_as_int(&self, cond: &Bool<'z3>) -> Int<'z3> {
+        cond.ite(&Int::from_u64(self.z3_ctx, 1), &Int::from_u64(self.z3_ctx, 0))
+    }
+
+    fn negate(&self, val: &Int<'z3>) -> Int<'z3> {
+        let zero = Int::from_u64(self.z3_ctx, 0);
+        Int::sub(self.z3_ctx, &[&zero, val])
+    }
+
+    pub(crate) fn eval_binary_term(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+        match op {
+            BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked => {
+                Int::add(self.z3_ctx, &[lhs, rhs])
+            }
+            BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked => {
+                // `intrinsics::unchecked_sub(0, n)` lowers to `0 - n`; normalize it
+                // to a unary negation `-n` so `apply_pointer_add`'s single-child
+                // detection recovers the positive count (`ptr.sub(n)`).
+                if lhs.as_u64() == Some(0) {
+                    -rhs.clone()
+                } else {
+                    Int::sub(self.z3_ctx, &[lhs, rhs])
+                }
+            }
+            BinOp::Mul | BinOp::MulWithOverflow | BinOp::MulUnchecked => {
+                // `us_len = (len / ts) * us`: a non-exact division result times
+                // an exact gcd quotient.  Model the product as a fresh symbol
+                // and emit its byte bound `us_len * sizeof_U <= len * sizeof_T`
+                // directly, so the later `from_raw_parts_mut` InBound check
+                // (`us_len * sizeof_U`) stays degree-2 rather than the
+                // degree-3 `div * us * sizeof_U` that Z3's NIA cannot rewrite.
+                if let Some((div_lhs, div_rhs)) = self.path_state.constraints.term_caches.div_roots.get(lhs)
+                    && let Some(us_dividend) = self.path_state.constraints.term_caches.exact_div_roots.get(rhs)
+                    && let Some(ts_dividend) =
+                        self.path_state.constraints.term_caches.exact_div_roots.get(div_rhs)
+                {
+                    let us_len = Int::fresh_const(self.z3_ctx, "us_len");
+                    self.path_state.constraints
+                        .assertions
+                        .push(us_len._eq(&Int::mul(self.z3_ctx, &[lhs, rhs])));
+                    let byte_len = Int::mul(self.z3_ctx, &[&us_len, ts_dividend]);
+                    let byte_bound = Int::mul(self.z3_ctx, &[div_lhs, us_dividend]);
+                    self.path_state.constraints.assertions.push(byte_len.le(&byte_bound));
+                    return us_len;
+                }
+                Int::mul(self.z3_ctx, &[lhs, rhs])
+            }
+            BinOp::Div => {
+                // An *exact* division (`lhs % rhs == 0` known) is represented as
+                // a fresh variable rather than the `lhs / rhs` term. The caller
+                // still emits the Euclidean identity `lhs == quot*rhs + rem`
+                // (with `rem == 0` from the divisibility), so the fresh variable
+                // satisfies `quot*rhs == lhs` linearly. This avoids the *nested*
+                // division (`x / (b/gcd)`) that Z3's nonlinear solver can't
+                // handle, leaving only degree-2 products that `nlsat` handles
+                // far more reliably. General (any exact division), not a
+                // per-function effect.
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                let exact = self.path_state
+                    .constraints
+                    .assertions
+                    .iter()
+                    .any(|c| *c == lhs.rem(rhs)._eq(&zero));
+                if exact {
+                    let q = Int::fresh_const(self.z3_ctx, "exact_div");
+                    self.path_state.constraints
+                        .term_caches
+                        .exact_div_roots
+                        .insert(q.clone(), lhs.clone());
+                    q
+                } else {
+                    // A *non-exact* division is likewise a fresh variable (the
+                    // caller's Euclidean identity `lhs == q*rhs + rem` links it
+                    // back), so a later `(len/ts) * us` product stays a degree-2
+                    // product of two symbols instead of a `div` term that Z3's
+                    // nonlinear solver cannot combine with a multiplier.
+                    let q = Int::fresh_const(self.z3_ctx, "div");
+                    self.path_state.constraints
+                        .term_caches
+                        .div_roots
+                        .insert(q.clone(), (lhs.clone(), rhs.clone()));
+                    q
+                }
+            }
+            BinOp::Rem => lhs.rem(rhs),
+            BinOp::Eq => self.bool_as_int(&lhs._eq(rhs)),
+            BinOp::Ne => self.bool_as_int(&lhs._eq(rhs).not()),
+            BinOp::Lt => self.bool_as_int(&lhs.lt(rhs)),
+            BinOp::Le => self.bool_as_int(&lhs.le(rhs)),
+            BinOp::Gt => self.bool_as_int(&lhs.gt(rhs)),
+            BinOp::Ge => self.bool_as_int(&lhs.ge(rhs)),
+            BinOp::Offset => Int::add(self.z3_ctx, &[lhs, rhs]),
+            BinOp::BitAnd => {
+                let left = lhs.simplify();
+                let right = rhs.simplify();
+                let all_bits = Int::from_i64(self.z3_ctx, -1);
+                if left == all_bits {
+                    return rhs.clone();
+                }
+                if right == all_bits {
+                    return lhs.clone();
+                }
+                if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
+                    return Int::from_u64(self.z3_ctx, left & right);
+                }
+                let result = Int::fresh_const(self.z3_ctx, "binop");
+                if let Some(mask) = rhs.simplify().as_u64() {
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    if mask == 0 {
+                        self.path_state.constraints.assertions.push(result._eq(&zero));
+                    } else if mask.trailing_zeros() > 0 {
+                        // AND preserves the zero low bits of a constant mask.
+                        let divisor = Int::from_u64(self.z3_ctx, 1_u64 << mask.trailing_zeros());
+                        self.path_state.constraints.assertions.push(result.rem(&divisor)._eq(&zero));
+                    }
+                }
+                // `x & y` lies in `[0, x]` only when `x >= 0`. For example,
+                // `-1 & 1 == 1`; asserting `result <= x` would make a reachable
+                // branch unsatisfiable and could hide an unsafe call.
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                self.path_state.constraints.assertions.push(
+                    lhs.ge(&zero)
+                        .implies(&Bool::and(self.z3_ctx, &[&result.ge(&zero), &result.le(lhs)])),
+                );
+                // A non-negative constant mask also bounds the result in
+                // `[0, mask]`, even when `lhs` is negative.
+                // This lets `(rhs & (BITS - 1)) < BITS` be discharged. The
+                // mask may be a folded expression (`SubWithOverflow(BITS, 1)`),
+                // so `simplify()` is used to recover its constant value.
+                if rhs.simplify().as_u64().is_some() {
+                    self.path_state.constraints.assertions.push(result.ge(&zero));
+                    self.path_state.constraints.assertions.push(result.le(rhs));
+                }
+                if self.path_state.constraints.term_caches.not_mask_terms.contains(rhs) {
+                    // rhs is a two's-complement mask `!(align-1) == -align`,
+                    // so `align = -rhs`. The result of `x & !(align-1)` is
+                    // `x` rounded down to a multiple of `align` (i.e. align_up
+                    // of the pre-incremented value).
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    let align = Int::sub(self.z3_ctx, &[&zero, rhs]);
+                    self.path_state.constraints
+                        .assertions
+                        .push(result.rem(&align)._eq(&zero));
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    let addr = Int::add(self.z3_ctx, &[lhs, rhs, &one]);
+                    self.path_state.constraints.assertions.push(result.ge(&addr));
+                }
+                result
+            }
+            BinOp::BitOr => {
+                let result = Int::fresh_const(self.z3_ctx, "binop");
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                // Bitwise OR only sets bits, so the result is non-zero whenever
+                // either operand is non-zero.  Emit an implication (rather than
+                // `result >= lhs`, which is only valid for non-negative values)
+                // so `NonZero` bit-or methods discharge their `!= 0` obligation
+                // for both signed and unsigned instantiations.
+                self.path_state.constraints
+                    .assertions
+                    .push(lhs._eq(&zero).not().implies(&result._eq(&zero).not()));
+                self.path_state.constraints
+                    .assertions
+                    .push(rhs._eq(&zero).not().implies(&result._eq(&zero).not()));
+                result
+            }
+            _ => Int::fresh_const(self.z3_ctx, "binop"),
+        }
+    }
+
+    pub(crate) fn eval_unary_term(&mut self, op: UnOp, val: &Int<'z3>, is_bool: bool) -> Int<'z3> {
+        match op {
+            UnOp::Not => {
+                if is_bool {
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    val._eq(&zero).ite(&one, &zero)
+                } else {
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    let result = Int::sub(self.z3_ctx, &[&self.negate(val), &one]);
+                    self.path_state.constraints
+                        .term_caches
+                        .not_mask_terms
+                        .insert(result.clone());
+                    result
+                }
+            }
+            UnOp::Neg => self.negate(val),
+            UnOp::PtrMetadata => Int::fresh_const(self.z3_ctx, "ptr_metadata"),
+        }
+    }
+
+    pub(crate) fn integer_limits(&self, ty: Ty<'tcx>) -> Option<(Int<'z3>, Int<'z3>, Int<'z3>, bool)> {
+        let layout = self.integer_layout(ty)?;
+        Some((
+            layout.min(self.z3_ctx),
+            layout.max(self.z3_ctx),
+            layout.modulus(self.z3_ctx),
+            layout.signed,
+        ))
+    }
+
+    pub(crate) fn wrap_integer_term(&self, ty: Ty<'tcx>, raw: &Int<'z3>) -> Int<'z3> {
+        let Some(layout) = self.integer_layout(ty) else {
+            return raw.clone();
+        };
+        let min = layout.min(self.z3_ctx);
+        let max = layout.max(self.z3_ctx);
+        if self.path_implies(&raw.ge(&min)) && self.path_implies(&raw.le(&max)) {
+            return raw.clone();
+        }
+        layout.normalize(self.z3_ctx, raw)
+    }
+}
+
+/// First try a weaker formula for a proof and a stronger, specialized
+/// formula for a witness. All inconclusive attempts fall through to the
+/// original solver with its usual timeout and diagnostics.
+/// Callers must use only the returned status, as a fast result does not
+/// populate the original solver's model or unsat core.
+pub(crate) fn check<'z3>(solver: &Solver<'z3>) -> SatResult {
+    let assertions = solver.get_assertions();
+    let mut visited = FxHashSet::default();
+    let mut pending: Vec<_> = assertions
+        .iter()
+        .map(|term| Dynamic::from_ast(term))
+        .collect();
+    let mut conversions = Vec::new();
+    while let Some(term) = pending.pop() {
+        match term.kind() {
+            AstKind::Quantifier | AstKind::Var => return solver.check(),
+            AstKind::App if visited.insert(term.clone()) => {
+                if matches!(term.decl().kind(), DeclKind::BV2INT | DeclKind::INT2BV) {
+                    conversions.push(term.clone());
+                }
+                pending.extend(term.children());
+            }
+            _ => {}
+        }
+    }
+    if conversions.is_empty() {
+        return solver.check();
+    }
+
+    let ctx = solver.get_context();
+    let mut params = Params::new(ctx);
+    // Use a deterministic work budget for each speculative solve. This also
+    // avoids arming a short timeout alongside the context's existing timeout.
+    params.set_u32("rlimit", 50_000);
+    let relaxed = Solver::new(ctx);
+    relaxed.set_params(&params);
+    let replacements: Vec<_> = conversions
+        .iter()
+        .map(|term| Dynamic::fresh_const(ctx, "word_value", &term.get_sort()))
+        .collect();
+    let substitutions: Vec<_> = conversions.iter().zip(&replacements).collect();
+    for assertion in &assertions {
+        relaxed.assert(&assertion.substitute(&substitutions));
+    }
+    match relaxed.check() {
+        // Every model of the original ground formula interprets each fresh
+        // value as the concrete result of its corresponding conversion.
+        SatResult::Unsat => return SatResult::Unsat,
+        SatResult::Unknown => return solver.check(),
+        SatResult::Sat => {}
+    }
+    let Some(model) = relaxed.get_model() else {
+        return solver.check();
+    };
+
+    // Fix only inputs to the bitwise computation using the candidate model.
+    // Simplification can then evaluate the bitwise computation before solving
+    // the rest of the original formula. A failed candidate proves nothing.
+    let mut visited = FxHashSet::default();
+    let mut values = Vec::new();
+    let mut pending = conversions;
+    while let Some(term) = pending.pop() {
+        if term.kind() != AstKind::App || !visited.insert(term.clone()) {
+            continue;
+        }
+        if term.decl().kind() == DeclKind::UNINTERPRETED && term.num_children() == 0 {
+            if let Some(value) = model.eval(&term, true)
+                && (value.kind() == AstKind::Numeral
+                    || value
+                        .as_bool()
+                        .is_some_and(|value| value.as_bool().is_some()))
+            {
+                values.push((term, value));
+            }
+        } else {
+            pending.extend(term.children());
+        }
+    }
+    if !values.is_empty() {
+        let substitutions: Vec<_> = values.iter().map(|(term, value)| (term, value)).collect();
+        let specialized = Solver::new(ctx);
+        specialized.set_params(&params);
+        for assertion in &assertions {
+            specialized.assert(&assertion.substitute(&substitutions).simplify());
+        }
+        if specialized.check() == SatResult::Sat {
+            return SatResult::Sat;
+        }
+    }
+    solver.check()
+}
+
+/// Try another arithmetic strategy on a byte bound with a symbolic divisor.
+/// Only a proof discharges the bound. The original assertions are unchanged.
+pub(crate) fn prove_symbolic_division_bound<'z3>(
+    solver: &Solver<'z3>,
+    negated_bound: &Bool<'z3>,
+) -> bool {
+    let mut pending = vec![Dynamic::from_ast(negated_bound)];
+    let mut visited = FxHashSet::default();
+    while let Some(term) = pending.pop() {
+        if term.kind() != AstKind::App || !visited.insert(term.clone()) {
+            continue;
+        }
+        if term.decl().kind() == DeclKind::IDIV
+            && term
+                .nth_child(1)
+                .is_some_and(|divisor| divisor.kind() != AstKind::Numeral)
+        {
+            // Keep the alternate strategy's search independent of earlier
+            // queries in the VM context.
+            let ctx = Context::new(&Config::new());
+            let arithmetic = Tactic::new(&ctx, "smt").solver();
+            let mut params = Params::new(&ctx);
+            params.set_u32("arith.solver", 2);
+            params.set_u32("rlimit", 3_000_000);
+            arithmetic.set_params(&params);
+            for assertion in solver.get_assertions() {
+                arithmetic.assert(&assertion.translate(&ctx));
+            }
+            return arithmetic.check() == SatResult::Unsat;
+        }
+        pending.extend(term.children());
+    }
+    false
 }

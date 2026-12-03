@@ -248,7 +248,7 @@ impl PropertyChecker {
         self.inject_int_range_axioms(vm_state, solver, checkpoint, &pred.lhs);
         self.inject_int_range_axioms(vm_state, solver, checkpoint, &pred.rhs);
         solver.assert(&condition.not());
-        let r0 = crate::vm::integer_solver::check(solver);
+        let r0 = crate::vm::integer::check(solver);
         let mut unknown_reason =
             (r0 == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
         let mut r = match r0 {

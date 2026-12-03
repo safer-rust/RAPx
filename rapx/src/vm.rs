@@ -1,17 +1,14 @@
 //! Symbolic VM state and execution rules.
 
-mod integer_arithmetic;
 mod call_contracts;
 pub(crate) mod constructor_policy;
 pub(crate) mod container;
 pub(crate) mod contract_facts;
-mod contract_expr;
 pub(crate) mod diagnostics;
 pub(crate) mod display;
 pub(crate) mod exec;
 pub(crate) mod inline;
 pub(crate) mod integer;
-pub(crate) mod integer_solver;
 mod inspection;
 mod iterator;
 pub(crate) mod materialize;

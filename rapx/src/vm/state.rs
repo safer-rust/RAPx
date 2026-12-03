@@ -1258,7 +1258,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             solver.assert(assertion);
         }
         solver.assert(&condition.not());
-        super::integer_solver::check(&solver) == SatResult::Unsat
+        super::integer::check(&solver) == SatResult::Unsat
     }
 
     /// Assert a single symbolic value's known invariant constraints.
