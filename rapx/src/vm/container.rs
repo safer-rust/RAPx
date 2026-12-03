@@ -8,7 +8,6 @@ use z3::ast::{Ast, Int};
 
 use crate::contract::{PropertyKind, type_invariants::has_owner_ptr_invariant};
 use crate::def_ids::type_ids;
-use crate::compat::GenericArgsRef;
 use crate::util::mir_utils;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
@@ -114,10 +113,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Extract the pointee type of a transparent raw-pointer wrapper.
+    /// Extract the raw-pointer field's pointee from a transparent ADT.
     pub(crate) fn transparent_raw_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let TyKind::Adt(adt, args) = ty.kind() else { return None };
-        self.transparent_ptr_pointee(adt, *args)
+        if !adt.repr().transparent() {
+            return None;
+        }
+        adt.non_enum_variant().fields.iter().find_map(|field| {
+            let field_ty = mir_utils::field_ty(self.tcx, field, *args);
+            match field_ty.kind() {
+                TyKind::RawPtr(pointee, _) => Some(*pointee),
+                // Newer toolchains represent NonNull's pointer as a pattern type.
+                TyKind::Pat(inner, _) => match inner.kind() {
+                    TyKind::RawPtr(pointee, _) => Some(*pointee),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
     }
 
     /// Find an enum's unique transparent-pointer payload variant.
@@ -131,40 +144,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         });
         let candidate = candidates.next()?;
         candidates.next().is_none().then_some(candidate)
-    }
-
-    /// Find the raw-pointer field of a transparent wrapper, ignoring ZST fields.
-    fn transparent_ptr_pointee(
-        &self,
-        adt_def: &rustc_middle::ty::AdtDef,
-        substs: GenericArgsRef<'tcx>,
-    ) -> Option<Ty<'tcx>> {
-        if !adt_def.repr().transparent() {
-            return None;
-        }
-        adt_def.non_enum_variant().fields.iter().find_map(|field| {
-            let field_ty = mir_utils::field_ty(self.tcx, field, substs);
-            match field_ty.kind() {
-                TyKind::RawPtr(pointee, _) => Some(*pointee),
-                // Newer toolchains represent NonNull's pointer as a pattern type.
-                TyKind::Pat(inner, _) => match inner.kind() {
-                    TyKind::RawPtr(pointee, _) => Some(*pointee),
-                    _ => None,
-                },
-                _ => None,
-            }
-        })
-    }
-
-    /// Whether `ty` is a `#[repr(transparent)]` newtype (a single non-zero-sized
-    /// field whose value *is* that field, e.g. `MaybeUninit<T>`, `ManuallyDrop<T>`,
-    /// `Wrapping<T>`, `NonNull<T>`).  Construction and field reads are modelled
-    /// transparently: the wrapper value is the field value itself.
-    pub(crate) fn is_transparent_newtype(&self, ty: Ty<'tcx>) -> bool {
-        match ty.kind() {
-            rustc_middle::ty::TyKind::Adt(adt_def, _) => adt_def.repr().transparent(),
-            _ => false,
-        }
     }
 
     /// Select a unique declared ownership pointer, or a unique pointer field.

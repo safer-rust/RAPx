@@ -733,17 +733,9 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
         }
     }
 
-    // `NonNull::new_unchecked(ptr)` / `NonNull::from(&T)` construct a
-    // repr(transparent) single-field newtype whose value *is* the underlying
-    // pointer.  Model the wrapper as the pointer field itself (term + provenance
-    // + invariants) so downstream checks like `NonNull(node)` / `Align(node, T)`
-    // / `Allocated(node, ..)` can discharge against the real pointer instead of
-    // a fresh unconstrained `aggregate` symbol.  The same transparent modelling
-    // applies to value newtypes (`MaybeUninit<T>`, `ManuallyDrop<T>`) so that
-    // `MaybeUninit::new(x).assume_init()` round-trips back to `x`.
-    if operands.len() == 1
-        && (state.transparent_raw_ptr_pointee(dest_ty).is_some() || state.is_transparent_newtype(dest_ty))
-    {
+    // Preserve the operand's value and provenance when constructing a
+    // transparent ADT from one field, including NonNull and MaybeUninit.
+    if operands.len() == 1 && matches!(dest_ty.kind(), TyKind::Adt(adt, _) if adt.repr().transparent()) {
         let operand = operands.iter().next().unwrap();
         let field_val = state.value_of_operand(operand);
         let dest_local = dest_place.local;
