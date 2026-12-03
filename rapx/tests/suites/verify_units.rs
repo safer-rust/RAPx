@@ -299,6 +299,7 @@ sound_tests! {
     allocated_sound_06: "verify_units/allocated_sound_06" => "sound_loop_slice_element_allocated",
     allocated_sound_07: "verify_units/allocated_sound_07" => "sound_scc_selects_live_array",
     allocated_sound_08: "verify_units/allocated_sound_08" => "sound_intra_returns_slice_pointer",
+    allocated_sound_09: "verify_units/allocated_sound_09" => "sound_chunks_exact",
 }
 
 unsound_tests! {
@@ -312,6 +313,13 @@ unsound_tests! {
     allocated_unsound_09: "verify_units/allocated_unsound_09"  => "unsound_intra_returns_dangling_pointer" => "Allocated",
     allocated_unsound_10: "verify_units/allocated_unsound_10" => "unsound_scc_selects_dead_temporary" => "Allocated",
     allocated_unsound_11: "verify_units/allocated_unsound_11" => "unsound_adjacent_stack_objects_do_not_merge" => "Allocated",
+}
+
+unsound_tests_multi! {
+    allocated_unsound_13: "verify_units/allocated_unsound_13" => [
+        "unsound_chunks_one_too_many" => "ValidPtr",
+        "unsound_chunks_start_late" => "ValidPtr",
+    ],
 }
 
 // A slice pointer with the start of one in-bounds result and the length of
