@@ -18,14 +18,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.transparent_enum_ptr_pointee(ty).is_none() {
             return ValueSource::None;
         }
-        let TyKind::Adt(adt, _) = ty.kind() else { return ValueSource::None };
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return ValueSource::None;
+        };
         let discr = self.fresh_int("enum_field_discriminant");
-        let alternatives: Option<Vec<Bool<'z3>>> = adt.variants().iter_enumerated()
-            .map(|(index, _)| self.enum_discriminant_term(ty, index).map(|term| discr._eq(&term)))
+        let alternatives: Option<Vec<Bool<'z3>>> = adt
+            .variants()
+            .iter_enumerated()
+            .map(|(index, _)| {
+                self.enum_discriminant_term(ty, index)
+                    .map(|term| discr._eq(&term))
+            })
             .collect();
-        let Some(alternatives) = alternatives else { return ValueSource::None };
+        let Some(alternatives) = alternatives else {
+            return ValueSource::None;
+        };
         let alternatives: Vec<_> = alternatives.iter().collect();
-        self.path_state.constraints.assertions.push(Bool::or(self.z3_ctx, &alternatives));
+        self.path_state.constraints.assertions
+            .push(Bool::or(self.z3_ctx, &alternatives));
         ValueSource::KnownDiscriminant(discr)
     }
 
@@ -128,7 +138,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn init_ptr_field(
         &mut self,
         local: Local,
-        path: Vec<usize>,
+        field_path: Vec<usize>,
         field_ty: Ty<'tcx>,
         elem_alloc: &mut FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)>,
     ) -> bool {
@@ -144,32 +154,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.symbolic_enum_pointer_field_source(field_ty)
         };
-        // A transparent wrapper preserves the pointer value, but does not
-        // guarantee that it is aligned to the pointee type.
-        let mut invariants = if is_raw_ptr {
-            // A raw pointer carries no non-null / init / align guarantee; those
-            // facts must come from the struct's own `#[rapx::invariant]`s.
-            ValueFacts::default()
-        } else {
-            ValueFacts {
-                init: true,
-                ..Default::default()
-            }
-        };
-        // Only raw-pointer fields (e.g. `Iter::end_or_len = ptr + len·sizeof_T`)
-        // reuse the shared per-pointee-type allocation. A `NonNull<T>` field
-        // names a *distinct* heap object (e.g. each `NodeRef.node` points at its
-        // own leaf), so it must get its own allocation rather than a symbolic
-        // offset into a sibling's — otherwise `left_child.node` and
-        // `right_child.node` would alias the same `LeafNode`, losing the per-node
-        // `Init`/`Allocated` provenance.
+        let mut invariants = ValueFacts { init: !is_raw_ptr, ..Default::default() };
+        // Wrapped pointers get a new allocation; raw pointers may reuse one.
         let (field_term, provenance) = if is_raw_ptr && let Some(&(existing_alloc, ref base)) = elem_alloc.get(&pointee) {
-            // Byte-accurate element size (`sizeof_T` for a generic `T`) so the
-            // field's offset is a multiple of `align_T` (via the layout
-            // constraint `sizeof_T % align_T == 0` established by `align_sym`).
-            // A raw pointer field that reuses the aligned base allocation is
-            // therefore itself `align_T`-aligned (e.g. `Iter::end_or_len`,
-            // `ptr + len·sizeof_T`).
+            // An element-sized offset preserves the base pointer's alignment.
             let elem_align = self.align_sym(pointee);
             let elem_size = self.size_sym(pointee);
             let len_term = self.fresh_int("field_len");
@@ -185,10 +173,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             };
             (field_term, provenance)
         } else {
-            // Neither a raw pointer nor a transparent wrapper guarantees the
-            // pointee's alignment; a declared invariant may establish it later.
-            let field_align = Int::from_u64(self.z3_ctx, 1);
-            let tail = (!is_raw_ptr).then(|| self.unsized_tail_layout(pointee)).flatten();
+            let tail = if is_raw_ptr { None } else { self.unsized_tail_layout(pointee) };
             let tail_len = tail.map(|_| self.fresh_int("field_len"));
             let max_size = if is_raw_ptr {
                 let s = self.fresh_int("raw_target_size");
@@ -201,16 +186,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             } else {
                 Int::from_u64(self.z3_ctx, i64::MAX as u64)
             };
-            let (field_alloc_id, field_base) =
-                self.allocate_external(max_size, field_align, Some(pointee));
+            let (field_alloc_id, field_base) = self.allocate_external(max_size, Int::from_u64(self.z3_ctx, 1), Some(pointee));
             if let Some(len) = tail_len {
                 self.alloc_mut(field_alloc_id).set_slice_len(len);
             }
             elem_alloc.insert(pointee, (field_alloc_id, field_base.clone()));
-            // Decompose the pointee's own fields into per-allocation tracking
-            // so `(*ptr).field` derefs resolve to the field value (not the raw
-            // pointer term). This is what lets `&*NonNull<LeafNode>` expose
-            // `LeafNode.len`.
             self.decompose_pointee_fields(
                 field_alloc_id,
                 Vec::new(),
@@ -219,9 +199,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 0,
                 0,
             );
-            // The current model assumes non-raw wrapper fields point to a
-            // materialized value and applies its declared numeric invariants.
-            // `NonNull` alone does not establish that assumption.
+            // This model assumes wrapped pointers target a materialized value.
             if !is_raw_ptr {
                 self.assert_alloc_pointee_invariants(field_alloc_id, pointee);
             }
@@ -237,7 +215,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             };
             (field_term, provenance)
         };
-        self.set_field_value(local, path, VmValue { z3_term: field_term, ty: field_ty, provenance: Some(provenance), facts: invariants, source });
+        self.set_field_value(local, field_path, VmValue { z3_term: field_term, ty: field_ty, provenance: Some(provenance), facts: invariants, source });
         true
     }
 
@@ -316,50 +294,32 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Read a scalar field's value back out of the byte layer over
-    /// `[offset, offset + size)` (little-endian).  Returns `None` when the byte
-    /// layer does not cover the whole field (a hole, or no byte written), so
-    /// the caller falls back to a fresh symbol.
-    ///
-    /// This is the byte→field direction of the cast cross-view materialization:
-    /// when bytes are written first (`*buf = 3`) and the buffer is then
-    /// reinterpreted as a `repr(C)` struct, the field value is those bytes, not
-    /// an unrelated fresh symbol.
+    /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
     fn field_term_from_bytes(
         &self,
         alloc_id: AllocId,
         offset: usize,
         size: usize,
     ) -> Option<Int<'z3>> {
-        if size == 0 {
-            return Some(Int::from_u64(self.z3_ctx, 0));
-        }
         let mut term = Int::from_u64(self.z3_ctx, 0);
-        for j in 0..size {
+        let radix = Int::from_u64(self.z3_ctx, 256);
+        for j in (0..size).rev() {
             let off = offset + j;
             if !self.is_byte_init(alloc_id, off) {
                 return None;
             }
             let b = self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, off as u64));
-            let weight = Int::from_u64(self.z3_ctx, 1u64 << (j * 8));
-            term = Int::add(self.z3_ctx, &[&term, &Int::mul(self.z3_ctx, &[&b, &weight])]);
+            term = Int::add(self.z3_ctx, &[&Int::mul(self.z3_ctx, &[&term, &radix]), &b]);
         }
         Some(term)
     }
 
-    /// Recursively decompose a pointee ADT's fields into per-allocation field
-    /// tracking, mirroring [`decompose_adt_fields`](Self::decompose_adt_fields)
-    /// but keyed by allocation instead of local. This is what lets a
-    /// `&*NonNull<LeafNode>` dereference resolve `(*leaf).len` to the actual
-    /// `len` field value rather than the raw pointer term.
-    ///
-    /// `byte_offset` is the running byte offset of the field being decomposed,
-    /// used for the byte→field cross-view materialization (see
-    /// [`Self::field_term_from_bytes`]).
+    /// Materialize pointee fields in an allocation, including nested ADTs.
+    /// `root_ty` distinguishes cast views; `byte_offset` locates prior byte writes.
     pub(crate) fn decompose_pointee_fields(
         &mut self,
         alloc_id: AllocId,
-        prefix: Vec<usize>,
+        field_prefix: Vec<usize>,
         ty: Ty<'tcx>,
         root_ty: Ty<'tcx>,
         depth: usize,
@@ -380,25 +340,25 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         for (idx, field_ty) in fields.into_iter().enumerate() {
             let field_off = byte_offset + self.field_offset_in_bytes(ty, idx) as usize;
-            let mut path = prefix.clone();
-            path.push(idx);
-            if self.load_value(alloc_id, root_ty, &path).is_some() {
+            let mut field_path = field_prefix.clone();
+            field_path.push(idx);
+            if self.load_value(alloc_id, root_ty, &field_path).is_some() {
                 continue;
             }
             if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let field_align = Int::from_u64(self.z3_ctx, 1);
                 let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-                let (fa, _fb) = self.allocate_external(max_size, field_align, Some(pointee));
-                self.content_mut(fa).facts.initialized = true;
+                let (field_alloc, _) = self.allocate_external(max_size, field_align, Some(pointee));
+                self.content_mut(field_alloc).facts.initialized = true;
                 let term = self.fresh_int(&format!("pointee_nn_{idx}"));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
-                    (root_ty, path.clone()),
+                    (root_ty, field_path),
                     VmValue {
                         z3_term: term,
                         ty: field_ty,
                         provenance: Some(Provenance {
-                            alloc_id: fa,
+                            alloc_id: field_alloc,
                             offset: Int::from_u64(self.z3_ctx, 0),
                             offset_kind: None,
                         }),
@@ -410,7 +370,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     },
                 );
                 self.decompose_pointee_fields(
-                    fa,
+                    field_alloc,
                     Vec::new(),
                     pointee,
                     pointee,
@@ -420,7 +380,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             } else if matches!(field_ty.kind(), TyKind::Adt(_, _) | TyKind::Tuple(_)) {
                 self.decompose_pointee_fields(
                     alloc_id,
-                    path,
+                    field_path,
                     field_ty,
                     root_ty,
                     depth + 1,
@@ -430,16 +390,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 field_ty.kind(),
                 TyKind::Uint(_) | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
             ) {
-                // Cross-view materialization: if the backing bytes were already
-                // written (e.g. `*buf = 3` before `buf as *mut Header`), read
-                // the field's value back out of the byte layer instead of a
-                // fresh symbol, so a byte→struct reinterpret round-trips.
+                // Reuse bytes written through another view when available.
                 let field_size = self.size_of_ty(field_ty) as usize;
                 let field_term = self
                     .field_term_from_bytes(alloc_id, field_off, field_size)
                     .unwrap_or_else(|| self.fresh_int(&format!("pointee_field_{idx}")));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
-                    (root_ty, path.clone()),
+                    (root_ty, field_path),
                     VmValue {
                         z3_term: field_term,
                         ty: field_ty,
@@ -452,27 +409,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     },
                 );
             } else if let TyKind::Array(elem_ty, const_len) = field_ty.kind() {
-                let n = mir_utils::eval_array_len(self.tcx, const_len).unwrap_or(0);
                 let arr_align = self.align_sym(*elem_ty);
                 let arr_elem_size = self.size_sym(*elem_ty);
-                // Materialize the array length (via `allocate_slice`) so `len()`
-                // reads the constant `n` directly rather than `size / elem_size`,
-                // which is ill-defined when the element type is a generic ZST
-                // (`elem_size = 0`).
-                let (fa, fb) = self.allocate_slice(
-                    Int::from_u64(self.z3_ctx, n),
+                // Retain the array length even when the element size is zero.
+                let (field_alloc, field_base) = self.allocate_slice(
+                    self.const_len_term(const_len),
                     arr_elem_size,
                     arr_align,
                     Some(*elem_ty),
                 );
-                self.content_mut(fa).facts.initialized = true;
+                self.content_mut(field_alloc).facts.initialized = true;
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
-                    (root_ty, path.clone()),
+                    (root_ty, field_path),
                     VmValue {
-                        z3_term: fb,
+                        z3_term: field_base,
                         ty: field_ty,
                         provenance: Some(Provenance {
-                            alloc_id: fa,
+                            alloc_id: field_alloc,
                             offset: Int::from_u64(self.z3_ctx, 0),
                             offset_kind: None,
                         }),
