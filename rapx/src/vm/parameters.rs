@@ -77,14 +77,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         true
     }
 
-    /// Materialize an invariant-backed container result when call MIR is not executed.
-    pub(crate) fn materialize_container_without_mir(
-        &mut self,
-        local: Local,
-        ty: Ty<'tcx>,
-        local_idx: usize,
-        invariants: &mut ValueFacts<'z3>,
-    ) -> bool {
+    /// Materialize a known owning container when its constructor MIR is not executed.
+    /// The MIR local supplies both the container type and the symbolic value names.
+    pub(crate) fn materialize_container_without_mir(&mut self, local: Local) -> bool {
+        let ty = self.body().local_decls[local].ty;
         let TyKind::Adt(adt_def, substs) = ty.kind() else {
             return false;
         };
@@ -94,6 +90,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !(type_ids::is_std_box(adt_def.did()) || is_vec || is_string || is_cstring) {
             return false;
         }
+        let local_idx = local.as_usize();
         let heap_ty = if is_string {
             self.tcx.types.u8
         } else {
@@ -141,8 +138,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.allocate(heap_size_term, heap_align, Some(heap_ty))
         };
-        invariants.non_null = true;
-        invariants.init = true;
+        let facts = ValueFacts { non_null: true, init: true, ..Default::default() };
         self.content_mut(heap_alloc_id).facts.initialized = true;
         // Also expose the container's owning pointer field (Box's inner
         // `Unique<T>.pointer` → `NonNull<T>`, Vec's `buf.ptr.pointer`) so that
@@ -181,7 +177,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     offset: Int::from_u64(self.z3_ctx, 0),
                     offset_kind: None,
                 }),
-                facts: invariants.clone(),
+                facts,
                 source: ValueSource::None,
             },
         );
@@ -193,16 +189,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Initialize an array parameter (`[T; N]`): give it a real allocation with
     /// provenance so downstream call effects can record the alloc_id.
-    pub(super) fn init_array_param(
-        &mut self,
-        local: Local,
-        ty: Ty<'tcx>,
-        local_idx: usize,
-        invariants: &mut ValueFacts<'z3>,
-    ) -> bool {
+    pub(super) fn init_array_param(&mut self, local: Local) -> bool {
+        let ty = self.body().local_decls[local].ty;
         let TyKind::Array(elem_ty, const_len) = ty.kind() else {
             return false;
         };
+        let local_idx = local.as_usize();
         let n: Option<usize> = mir_utils::eval_array_len(self.tcx, const_len).map(|v| v as usize);
         let elem_size = self.size_of_ty(*elem_ty);
         let step = (elem_size.max(1)) as usize;
@@ -212,7 +204,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let (alloc_id, base) = self.allocate_slice(n_term, elem_sym, align, Some(*elem_ty));
         self.content_mut(alloc_id).facts.initialized = true;
         self.path_state.current_frame.local_alloc.insert(local, alloc_id);
-        invariants.init = true;
         for i in 0..n.unwrap_or(16) {
             let off = i * step;
             let elem_term = self.fresh_int(&format!("array_{}_idx_{}", local_idx, i));
@@ -228,7 +219,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     offset: Int::from_u64(self.z3_ctx, 0),
                     offset_kind: None,
                 }),
-                facts: invariants.clone(),
+                facts: ValueFacts { init: true, ..Default::default() },
                 source: ValueSource::None,
             },
         );
@@ -238,16 +229,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize a reference parameter (`&T`, `&mut T`): create a symbolic
     /// allocation for the pointee, attach provenance, and (for a struct pointee)
     /// materialize its pointer/scalar fields.
-    pub(super) fn init_reference_param(
-        &mut self,
-        local: Local,
-        ty: Ty<'tcx>,
-        local_idx: usize,
-        invariants: &mut ValueFacts<'z3>,
-    ) -> bool {
-        let TyKind::Ref(..) = ty.kind() else {
+    pub(super) fn init_reference_param(&mut self, local: Local) -> bool {
+        let ty = self.body().local_decls[local].ty;
+        let TyKind::Ref(_, fallback_pointee, _) = ty.kind() else {
             return false;
         };
+        let local_idx = local.as_usize();
         let precise_pointee = fn_arg_ty(
             self.tcx,
             self.path_state.current_frame.current_def_id,
@@ -257,28 +244,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             TyKind::Ref(_, inner, _) => Some(*inner),
             _ => None,
         });
-        let pointee_ty = precise_pointee.unwrap_or_else(|| {
-            if let TyKind::Ref(_, inner_ty, _) = ty.kind() {
-                *inner_ty
-            } else {
-                ty
-            }
-        });
-        invariants.read_only = shared_ref_is_read_only(ty);
+        let pointee_ty = precise_pointee.unwrap_or(*fallback_pointee);
         // `&MaybeUninit<T>` / `&[MaybeUninit<T>]` carry no validity invariant —
         // the content need not be initialized — so do not claim `Init` for them
         // (the content property reduces to `Typed`).
         let pointee_is_maybe_uninit = strips_to_maybe_uninit(pointee_ty);
 
-        invariants.non_null = true;
-        if !pointee_is_maybe_uninit {
-            invariants.init = true;
-        }
         // A reference always points within a live allocation, so it carries the
         // pointer-validity facts (`NonNull`, `Allocated`, `InBound`) explicitly —
         // the content property `Init` must not be the only source of pointer
         // validity (see std-subsumption.rs).
-        invariants.in_bounds = true;
+        let facts = ValueFacts {
+            read_only: shared_ref_is_read_only(ty),
+            non_null: true,
+            init: !pointee_is_maybe_uninit,
+            in_bounds: true,
+            ..Default::default()
+        };
 
         if let TyKind::Slice(elem_ty) = pointee_ty.kind() {
             let elem_size = self.size_of_ty(*elem_ty);
@@ -339,7 +321,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         offset: Int::from_u64(self.z3_ctx, 0),
                         offset_kind: None,
                     }),
-                    facts: invariants.clone(),
+                    facts,
                     source: ValueSource::None,
                 },
             );
@@ -371,7 +353,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     offset: Int::from_u64(self.z3_ctx, 0),
                     offset_kind: None,
                 }),
-                facts: invariants.clone(),
+                facts,
                 source: ValueSource::None,
             },
         );
@@ -570,12 +552,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
             self.ensure_local_allocation(local);
 
-            let mut invariants = ValueFacts::default();
+            let invariants = ValueFacts::default();
             if local_idx <= arg_count {
                 if self.init_struct_param(local) {
                     continue;
                 }
-                if self.init_reference_param(local, ty, local_idx, &mut invariants) {
+                if self.init_reference_param(local) {
                     continue;
                 }
                 let is_scalar = matches!(
@@ -622,7 +604,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                     continue;
                 }
-                if self.init_array_param(local, ty, local_idx, &mut invariants) {
+                if self.init_array_param(local) {
                     continue;
                 }
                 let term = self.fresh_int(&format!("param_{}", local_idx));

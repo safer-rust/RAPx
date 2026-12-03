@@ -131,8 +131,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.set_local(destination, value);
             return;
         }
-        let mut facts = ValueFacts::default();
-        if self.materialize_container_without_mir(destination, ty, destination.as_usize(), &mut facts)
+        let facts = ValueFacts::default();
+        if self.materialize_container_without_mir(destination)
             || self.init_struct_param(destination)
         {
             if box_new

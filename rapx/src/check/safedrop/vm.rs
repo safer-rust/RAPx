@@ -6,7 +6,7 @@ use crate::def_ids::type_ids;
 use crate::util::source::{get_filename, get_name};
 use crate::vm::{
     RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode, diagnostics::Diagnostics,
-    state::{AllocId, MemoryEvent, MemoryEventKind, ValueFacts, VmValue},
+    state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::{BasicBlock, Local, TerminatorKind}, ty::{TyCtxt, TyKind}};
@@ -91,13 +91,11 @@ fn recover_opaque_call<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, before: &Di
     if state.diagnostics().only_copy_memory_target_unavailable_since(before)
         && matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_string(def.did()))
     {
-        let mut facts = ValueFacts::default();
-        if state.materialize_container_without_mir(destination, ty, destination.as_usize(), &mut facts) {
+        if state.materialize_container_without_mir(destination) {
             state.recover_copy_memory_target(before);
         }
     } else if scalar_args && state.diagnostics().only_missing_mir_since(before) {
-        let mut facts = ValueFacts::default();
-        if !state.materialize_container_without_mir(destination, ty, destination.as_usize(), &mut facts) {
+        if !state.materialize_container_without_mir(destination) {
             state.set_local(destination, VmValue::new(state.fresh_int("opaque_result"), ty));
         }
         state.recover_missing_mir(before);
