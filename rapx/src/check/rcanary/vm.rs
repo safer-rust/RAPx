@@ -77,16 +77,13 @@ pub(super) fn detect(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Span>> {
                 continue;
             }
             // Constructor MIR distinguishes an empty Vec from a real heap buffer.
-            let vm = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::Expand);
-            let mut states: Vec<_> = vm
-                .execute_items(&[])
-                .into_iter()
-                .map(|vm| LeakPath {
-                    vm,
-                    raw_allocs: FxHashMap::default(),
-                    constant_format_args: FxHashSet::default(),
-                })
-                .collect();
+            let mut vm = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::Expand);
+            vm.init_parameters();
+            let mut states = vec![LeakPath {
+                vm,
+                raw_allocs: FxHashMap::default(),
+                constant_format_args: FxHashSet::default(),
+            }];
             for (position, &bb_idx) in path.iter().enumerate() {
                 let block = BasicBlock::from_usize(bb_idx);
                 for stmt_index in 0..body.basic_blocks[block].statements.len() {
@@ -296,7 +293,7 @@ fn execute<'z3, 'tcx>(
             });
             continue;
         }
-        for vm in VmExecutor::execute_items_after(vec![vm], std::slice::from_ref(&item)) {
+        for vm in VmExecutor::execute_items(vec![vm], std::slice::from_ref(&item), false) {
             let mut raw_allocs = if may_escape {
                 FxHashMap::default()
             } else {

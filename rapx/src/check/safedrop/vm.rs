@@ -63,7 +63,7 @@ fn execute_item<'z3, 'tcx>(states: Vec<VmExecutor<'z3, 'tcx>>, item: &RelevantIt
         } else {
             None
         };
-        for mut state in VmExecutor::execute_items_after_with_cleanup(vec![state], std::slice::from_ref(item)) {
+        for mut state in VmExecutor::execute_items(vec![state], std::slice::from_ref(item), true) {
             if let Some((before, destination, scalar_args)) = &recovery {
                 recover_opaque_call(&mut state, before, *destination, *scalar_args);
             }
@@ -112,7 +112,8 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
     for path in paths.to_vecs() {
         let mut state = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::InvariantFirst);
         state.enable_memory_events();
-        let mut states = state.execute_items(&[]);
+        state.init_parameters();
+        let mut states = vec![state];
         for (position, &bb_idx) in path.iter().enumerate() {
             let block = BasicBlock::from_usize(bb_idx);
             let data = &body.basic_blocks[block];

@@ -99,27 +99,26 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         let mut states = if let Some(state) = prefix_state {
             state
         } else {
-            let mut states = VmExecutor::new(
+            let mut initial = VmExecutor::new(
                 self.context,
                 tcx,
                 caller_def_id,
                 instance_body,
                 ConstructorMirMode::Default,
-            ).execute_items(&[]);
-            for state in &mut states {
-                for property in &goal.entry_facts {
-                    if state.diagnostics().is_unsupported() { break; }
-                    state.assert_contract_fact(property);
-                }
+            );
+            initial.init_parameters();
+            for property in &goal.entry_facts {
+                if initial.diagnostics().is_unsupported() { break; }
+                initial.assert_contract_fact(property);
             }
             prefix_len = 1;
-            Rc::new(states)
+            Rc::new(vec![initial])
         };
         while prefix_len < key.len() {
             let end = ((prefix_len / VM_PREFIX_STRIDE) + 1).saturating_mul(VM_PREFIX_STRIDE).min(key.len());
             if states.iter().any(|state| !state.diagnostics().is_unsupported()) {
                 let owned = Rc::try_unwrap(states).unwrap_or_else(|shared| shared.as_ref().clone());
-                states = Rc::new(VmExecutor::execute_items_after(owned, &goal.items[prefix_len - 1..end - 1]));
+                states = Rc::new(VmExecutor::execute_items(owned, &goal.items[prefix_len - 1..end - 1], false));
             }
             if end < key.len() {
                 // Store the chunk from its stride boundary, as the lookup above reads it.

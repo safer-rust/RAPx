@@ -12,25 +12,10 @@ use super::diagnostics::{ActiveMirItem, ActiveMirLocation};
 use super::state::{ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Execute all retained MIR items in path order.
-    pub(crate) fn execute_items(mut self, items: &[RelevantItem<'tcx>]) -> Vec<Self> {
-        self.init_parameters();
-        Self::execute_items_after(vec![self], items)
-    }
-
-    pub(crate) fn execute_items_after(
-        states: Vec<Self>,
-        items: &[RelevantItem<'tcx>],
-    ) -> Vec<Self> {
-        Self::execute_items_after_inner(states, items, false)
-    }
-
-    /// Replay items while retaining a selected cleanup successor after a call.
-    pub(crate) fn execute_items_after_with_cleanup(states: Vec<Self>, items: &[RelevantItem<'tcx>]) -> Vec<Self> {
-        Self::execute_items_after_inner(states, items, true)
-    }
-
-    fn execute_items_after_inner(
+    /// Execute `items` on initialized VM states, retaining forked branches
+    /// and dropping paths that cannot follow the selected successor.
+    /// `retain_cleanup` also keeps a call's selected unwind cleanup path.
+    pub(crate) fn execute_items(
         mut states: Vec<Self>,
         items: &[RelevantItem<'tcx>],
         retain_cleanup: bool,

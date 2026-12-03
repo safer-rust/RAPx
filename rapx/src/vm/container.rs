@@ -137,6 +137,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Return the variant and pointee when exactly one enum variant contains
     /// a transparent pointer struct.
+    /// Limitation: only a sole field containing a transparent struct with a
+    /// direct raw-pointer field is recognized. Direct pointer payloads, nested
+    /// wrappers, and multiple matching variants are not covered.
     pub(crate) fn transparent_enum_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
         let TyKind::Adt(adt, args) = ty.kind() else {
             return None;
