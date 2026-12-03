@@ -658,12 +658,12 @@ fn escape_region_violation(
     // MIR `local_decls` erases lifetime regions (`ReErased`), so take the
     // precise (late-bound-liberated) regions from the function signature.
     let src_region =
-        crate::vm::region::fn_arg_ty(tcx, caller, local - 1).and_then(|ty| match ty.kind() {
+        crate::vm::liveness::fn_arg_ty(tcx, caller, local - 1).and_then(|ty| match ty.kind() {
             rustc_middle::ty::TyKind::Ref(region, _, _) => Some(*region),
             _ => None,
         })?;
-    let ret_region = crate::vm::region::fn_return_region(tcx, caller)?;
-    if !crate::vm::region::region_outlives(tcx, caller, src_region, ret_region) {
+    let ret_region = crate::vm::liveness::fn_return_region(tcx, caller)?;
+    if !crate::vm::liveness::region_outlives(tcx, caller, src_region, ret_region) {
         return Some(format!(
             "returned region `{ret_region:?}` outlives the source reference's region `{src_region:?}`"
         ));

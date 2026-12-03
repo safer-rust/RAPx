@@ -46,6 +46,10 @@ fn check_inline_return(solver: &Solver<'_>) -> SatResult {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn inline_truncated(&self) -> bool {
+        self.path_state.inline.inline_truncated
+    }
+
     fn concrete_array_length(&self, ty: Ty<'tcx>) -> Option<usize> {
         match ty.kind() {
             TyKind::Array(element, len) => len.try_to_target_usize(self.tcx).and_then(|length| usize::try_from(length).ok())

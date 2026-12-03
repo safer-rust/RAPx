@@ -9,7 +9,7 @@ use crate::compat::FxHashMap;
 use crate::def_ids::{strips_to_maybe_uninit, type_ids};
 use crate::util::mir_utils;
 
-use super::region::fn_arg_ty;
+use super::liveness::fn_arg_ty;
 use super::state::{
     shared_ref_is_read_only, AllocId, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };

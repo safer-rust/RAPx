@@ -1036,7 +1036,7 @@ impl PropertyChecker {
             PropertyArg::Ident(name) if is_static_lifetime_ident(name) => {
                 Some(vm_state.tcx.lifetimes.re_static)
             }
-            PropertyArg::Ident(_) => crate::vm::region::fn_return_region(
+            PropertyArg::Ident(_) => crate::vm::liveness::fn_return_region(
                 vm_state.tcx,
                 checkpoint.caller,
             ),
@@ -1080,19 +1080,19 @@ impl PropertyChecker {
             if !vm_state.alloc(root_id).dead
                 && let Some(src_region) = &vm_state.alloc(root_id).liveness {
                     if let Some(r) = check_region {
-                        let outlives = crate::vm::region::region_outlives(
+                        let outlives = crate::vm::liveness::region_outlives(
                             vm_state.tcx,
                             checkpoint.caller,
                             *src_region,
                             r,
                         );
-                        let implied = crate::vm::region::fn_arg_ty(
+                        let implied = crate::vm::liveness::fn_arg_ty(
                             vm_state.tcx,
                             checkpoint.caller,
                             0,
                         )
                         .is_some_and(|self_ty| {
-                            crate::vm::region::region_outlives_implied(
+                            crate::vm::liveness::region_outlives_implied(
                                 vm_state.tcx,
                                 *src_region,
                                 self_ty,

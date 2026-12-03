@@ -1,120 +1,16 @@
-//! Container layout, length, and backing-allocation queries.
+//! Pointer-bearing ADT fields, wrappers, and their backing allocations.
 
 use rustc_abi::VariantIdx;
-use rustc_middle::{
-    mir::Local,
-    ty::{Ty, TyKind},
-};
-use z3::ast::{Ast, Int};
+use rustc_middle::ty::{Ty, TyKind};
 
 use crate::contract::{PropertyKind, type_invariants::has_owner_ptr_invariant};
 use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
-use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
+use super::state::{AllocId, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Give a returned slice reference its own bounds while sharing its parent's storage.
-    pub(crate) fn materialize_slice_ref_return(&mut self, dest: Local) {
-        // Read the returned slice, its length, and its parent allocation.
-        let Some(mut result) = self.local_value(dest).cloned() else {
-            return;
-        };
-        let TyKind::Ref(_, slice_ty, _) = result.ty.kind() else {
-            return;
-        };
-        // Only explicit slice metadata can distinguish a subslice from its parent.
-        let ValueSource::SliceLen(slice_len) = &result.source else {
-            return;
-        };
-        let Some(parent) = result.provenance.as_ref() else {
-            return;
-        };
-        let parent_id = parent.alloc_id;
-        let parent_offset = parent.offset.simplify().as_u64();
-        let elem_ty = match slice_ty.kind() {
-            TyKind::Slice(elem) => *elem,
-            TyKind::Alias(..) => match self.alloc(parent_id).element_ty.as_ty() {
-                Some(elem) => elem,
-                None => return,
-            },
-            _ => return,
-        };
-
-        // Create a view of the parent storage with the returned slice's extent.
-        let align = self.align_sym(elem_ty);
-        let size = self.size_sym(elem_ty);
-        let (view_id, _) =
-            self.allocate_slice(slice_len.clone(), size, align.clone(), Some(elem_ty));
-        let view = self.alloc_mut(view_id);
-        view.base = result.z3_term.clone();
-        view.parent = Some(parent_id);
-
-        // Carry the parent's initialization and byte facts into the view.
-        // A live parent may still contain uninitialized elements.
-        let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.initialized;
-        self.content_mut(view_id).facts.initialized = initialized;
-        if let Some(offset) = parent_offset {
-            self.copy_byte_tracking(parent_id, offset as usize, view_id);
-        }
-
-        // Bind the returned reference to the view.
-        result.provenance = Some(Provenance {
-            alloc_id: view_id,
-            offset: Int::from_u64(self.z3_ctx, 0),
-            offset_kind: None,
-        });
-        result.facts.non_null = true;
-        result.facts.in_bounds = true;
-        result.facts.align_n = Some(align);
-        self.set_local(dest, result);
-    }
-
-    /// Return a recorded slice length or an array type's declared length.
-    pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int<'z3>> {
-        let alloc = self.alloc(alloc_id);
-        if let Some(len) = alloc.slice_len() {
-            return Some(len.clone());
-        }
-        let elem_ty = alloc.element_ty.as_ty()?;
-        let TyKind::Array(_, count) = elem_ty.kind() else { return None };
-        Some(self.const_len_term(count))
-    }
-
-    /// Resolve `core::ops::IndexRange::len()` as `end - start`.
-    pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        let TyKind::Adt(adt_def, _) = val.ty.kind() else { return None };
-        if !type_ids::is_index_range(adt_def.did()) {
-            return None;
-        }
-        let alloc_id = val.provenance_alloc_id()?;
-        let field_index = |name| adt_def.non_enum_variant().fields.iter().position(|field| field.name.as_str() == name);
-        let values = &self.content(alloc_id).values;
-        let start = values.get(&(val.ty, vec![field_index("start")?]))?.z3_term.clone();
-        let end = values.get(&(val.ty, vec![field_index("end")?]))?.z3_term.clone();
-        Some(Int::sub(self.z3_ctx, &[&end, &start]))
-    }
-
-    /// Resolve range length or slice length from metadata and backing storage.
-    pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        if let ValueSource::SliceLen(len) = &val.source {
-            return Some(len.clone());
-        }
-        if let Some(len) = self.try_index_range_len(val) {
-            return Some(len);
-        }
-        let mut ty = val.ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
-            ty = *inner;
-        }
-        if matches!(ty.kind(), TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)) {
-            self.slice_len_of_alloc(val.provenance_alloc_id()?)
-        } else {
-            None
-        }
-    }
-
     /// Return the pointee of a direct raw-pointer field in a transparent struct.
     pub(crate) fn transparent_struct_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let TyKind::Adt(adt, args) = ty.kind() else { return None };

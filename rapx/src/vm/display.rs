@@ -2,7 +2,17 @@
 
 use std::fmt;
 
-use super::state::ValueFacts;
+use super::{VmExecutor, state::ValueFacts};
+
+impl fmt::Debug for VmExecutor<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VmExecutor")
+            .field("locals_count", &self.path_state.current_frame.local_alloc.len())
+            .field("allocations_count", &self.path_state.mem_units.len())
+            .field("assertions", &self.path_state.constraints.assertions.len())
+            .finish()
+    }
+}
 
 impl fmt::Display for ValueFacts<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

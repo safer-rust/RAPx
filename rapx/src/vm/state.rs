@@ -635,6 +635,22 @@ pub(crate) struct RawOwnerShare {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn current_def_id(&self) -> DefId {
+        self.path_state.current_frame.current_def_id
+    }
+
+    pub(crate) fn local_alloc_id(&self, local: Local) -> Option<AllocId> {
+        self.path_state.current_frame.local_alloc.get(&local).copied()
+    }
+
+    pub(crate) fn local_allocations(&self) -> impl Iterator<Item = (Local, AllocId)> + '_ {
+        self.path_state.current_frame.local_alloc.iter().map(|(&local, &id)| (local, id))
+    }
+
+    pub(crate) fn cached_size(&self, ty: Ty<'tcx>) -> Option<&Int<'z3>> {
+        self.path_state.constraints.term_caches.sizes.get(&ty)
+    }
+
     pub(crate) fn ownership_share(&self, value: &VmValue<'z3, 'tcx>, owner: DefId) -> Option<usize> {
         let transfer = self.path_state.raw_owner_shares.get(value.facts.into_raw_id?)?;
         (transfer.owner == owner
@@ -1299,15 +1315,5 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let max = Int::from_u64(self.z3_ctx, 0x10FFFF);
             solver.assert(&value.z3_term.le(&max));
         }
-    }
-}
-
-impl std::fmt::Debug for VmExecutor<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VmExecutor")
-            .field("locals_count", &self.path_state.current_frame.local_alloc.len())
-            .field("allocations_count", &self.path_state.mem_units.len())
-            .field("assertions", &self.path_state.constraints.assertions.len())
-            .finish()
     }
 }

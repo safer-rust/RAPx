@@ -165,6 +165,10 @@ impl Diagnostics {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn diagnostics(&self) -> &Diagnostics {
+        &self.path_state.diagnostics
+    }
+
     pub(crate) fn recover_copy_memory_target(&mut self, before: &Diagnostics) {
         self.path_state.diagnostics.recover_copy_memory_target(before);
     }

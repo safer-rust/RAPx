@@ -1,0 +1,226 @@
+//! Slice metadata, views, and range-based indexing.
+
+use rustc_middle::{mir::Local, ty::TyKind};
+use z3::ast::{Ast, Int};
+
+use crate::def_ids::{lang_api::{self, LangItem}, type_ids};
+use crate::util::mir_utils;
+
+use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Whether a declared index bound applies to this slice and index value.
+    pub(crate) fn has_matching_index_access_fact(&self, slice_val: &VmValue<'z3, 'tcx>, index_val: &VmValue<'z3, 'tcx>) -> bool {
+        let Some(slice_len) = self.len_from_value(slice_val) else { return false };
+        index_val.facts.index_bounds.as_deref().is_some_and(|facts| facts.iter().any(|fact| {
+            fact.slice_term == slice_val.z3_term
+                && fact.slice_len == slice_len
+                && fact.slice_alloc == slice_val.provenance_alloc_id()
+                && fact.index_term == index_val.z3_term
+        }))
+    }
+
+    /// Give a returned slice reference its own bounds while sharing its parent's storage.
+    pub(crate) fn materialize_slice_ref_return(&mut self, dest: Local) {
+        // Read the returned slice, its length, and its parent allocation.
+        let Some(mut result) = self.local_value(dest).cloned() else {
+            return;
+        };
+        let TyKind::Ref(_, slice_ty, _) = result.ty.kind() else {
+            return;
+        };
+        // Only explicit slice metadata can distinguish a subslice from its parent.
+        let ValueSource::SliceLen(slice_len) = &result.source else {
+            return;
+        };
+        let Some(parent) = result.provenance.as_ref() else {
+            return;
+        };
+        let parent_id = parent.alloc_id;
+        let parent_offset = parent.offset.simplify().as_u64();
+        let elem_ty = match slice_ty.kind() {
+            TyKind::Slice(elem) => *elem,
+            TyKind::Alias(..) => match self.alloc(parent_id).element_ty.as_ty() {
+                Some(elem) => elem,
+                None => return,
+            },
+            _ => return,
+        };
+
+        // Create a view of the parent storage with the returned slice's extent.
+        let align = self.align_sym(elem_ty);
+        let size = self.size_sym(elem_ty);
+        let (view_id, _) =
+            self.allocate_slice(slice_len.clone(), size, align.clone(), Some(elem_ty));
+        let view = self.alloc_mut(view_id);
+        view.base = result.z3_term.clone();
+        view.parent = Some(parent_id);
+
+        // Carry the parent's initialization and byte facts into the view.
+        // A live parent may still contain uninitialized elements.
+        let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.initialized;
+        self.content_mut(view_id).facts.initialized = initialized;
+        if let Some(offset) = parent_offset {
+            self.copy_byte_tracking(parent_id, offset as usize, view_id);
+        }
+
+        // Bind the returned reference to the view.
+        result.provenance = Some(Provenance {
+            alloc_id: view_id,
+            offset: Int::from_u64(self.z3_ctx, 0),
+            offset_kind: None,
+        });
+        result.facts.non_null = true;
+        result.facts.in_bounds = true;
+        result.facts.align_n = Some(align);
+        self.set_local(dest, result);
+    }
+
+    /// Return a recorded slice length or an array type's declared length.
+    pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int<'z3>> {
+        let alloc = self.alloc(alloc_id);
+        if let Some(len) = alloc.slice_len() {
+            return Some(len.clone());
+        }
+        let elem_ty = alloc.element_ty.as_ty()?;
+        let TyKind::Array(_, count) = elem_ty.kind() else { return None };
+        Some(self.const_len_term(count))
+    }
+
+    /// Resolve `core::ops::IndexRange::len()` as `end - start`.
+    pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+        let TyKind::Adt(adt_def, _) = val.ty.kind() else { return None };
+        if !type_ids::is_index_range(adt_def.did()) {
+            return None;
+        }
+        let alloc_id = val.provenance_alloc_id()?;
+        let field_index = |name| adt_def.non_enum_variant().fields.iter().position(|field| field.name.as_str() == name);
+        let values = &self.content(alloc_id).values;
+        let start = values.get(&(val.ty, vec![field_index("start")?]))?.z3_term.clone();
+        let end = values.get(&(val.ty, vec![field_index("end")?]))?.z3_term.clone();
+        Some(Int::sub(self.z3_ctx, &[&end, &start]))
+    }
+
+    /// Resolve range length or slice length from metadata and backing storage.
+    pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+        if let ValueSource::SliceLen(len) = &val.source {
+            return Some(len.clone());
+        }
+        if let Some(len) = self.try_index_range_len(val) {
+            return Some(len);
+        }
+        let mut ty = val.ty;
+        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
+            ty = *inner;
+        }
+        if matches!(ty.kind(), TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)) {
+            self.slice_len_of_alloc(val.provenance_alloc_id()?)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn apply_slice_offset(
+        &mut self,
+        dest: Local,
+        base: &VmValue<'z3, 'tcx>,
+        index: &VmValue<'z3, 'tcx>,
+        index_local: Local,
+    ) -> bool {
+        let dest_ty = self.body().local_decls[dest].ty;
+        let is_slice = mir_utils::pointee_ty(dest_ty)
+            .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
+        let start = if let Some(start) = self.slice_index_start(index, index_local) {
+            start
+        } else {
+            let Some(len) = self.len_from_value(base) else {
+                return false;
+            };
+            let start = Int::fresh_const(self.z3_ctx, "slice_offset_index");
+            let zero = Int::from_u64(self.z3_ctx, 0);
+            self.path_state.constraints.assertions.push(start.ge(&zero));
+            self.path_state.constraints.assertions.push(if is_slice {
+                start.le(&len)
+            } else {
+                start.lt(&len)
+            });
+            start
+        };
+        let offset = VmValue::new(start, self.tcx.types.usize);
+        self.apply_pointer_add(dest, base, &offset, None, base.facts.in_bounds);
+        // A sub-slice has its own length. When it cannot be computed, it is
+        // unknown; it is never the length of the whole base slice.
+        if is_slice && let Some(mut value) = self.local_value(dest).cloned() {
+            let len = self
+                .slice_index_output_len(base, index, index_local)
+                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "slice_offset_len"));
+            value.source = ValueSource::SliceLen(len);
+            self.set_local(dest, value);
+        }
+        true
+    }
+
+    pub(crate) fn slice_index_start(
+        &self,
+        index: &VmValue<'z3, 'tcx>,
+        index_local: Local,
+    ) -> Option<Int<'z3>> {
+        let start_field = || {
+            self.field_value(index_local, &[0])
+                .map(|value| value.z3_term.clone())
+        };
+        match index.ty.kind() {
+            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => Some(index.z3_term.clone()),
+            TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
+                mir_utils::RangeKind::RangeTo => Some(Int::from_u64(self.z3_ctx, 0)),
+                mir_utils::RangeKind::RangeFrom
+                | mir_utils::RangeKind::Range
+                | mir_utils::RangeKind::RangeInclusive => start_field(),
+                mir_utils::RangeKind::Other => {
+                    if type_ids::is_index_range(def.did()) {
+                        start_field()
+                    } else {
+                        (lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive)
+                            || lang_api::matches(self.tcx, def.did(), LangItem::RangeFull))
+                        .then(|| Int::from_u64(self.z3_ctx, 0))
+                    }
+                }
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn slice_index_output_len(
+        &self,
+        base: &VmValue<'z3, 'tcx>,
+        index: &VmValue<'z3, 'tcx>,
+        index_local: Local,
+    ) -> Option<Int<'z3>> {
+        let TyKind::Adt(def, _) = index.ty.kind() else {
+            return None;
+        };
+        let start = self.slice_index_start(index, index_local)?;
+        let one = Int::from_u64(self.z3_ctx, 1);
+        let end = match mir_utils::range_kind(self.tcx, def.did()) {
+            mir_utils::RangeKind::Range => self.field_value(index_local, &[1])?.z3_term.clone(),
+            mir_utils::RangeKind::RangeInclusive => {
+                self.field_value(index_local, &[1])?.z3_term.clone() + &one
+            }
+            mir_utils::RangeKind::RangeTo => self.field_value(index_local, &[0])?.z3_term.clone(),
+            mir_utils::RangeKind::RangeFrom => self.len_from_value(base)?,
+            mir_utils::RangeKind::Other if type_ids::is_index_range(def.did()) => {
+                self.field_value(index_local, &[1])?.z3_term.clone()
+            }
+            mir_utils::RangeKind::Other => {
+                if lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive) {
+                    self.field_value(index_local, &[0])?.z3_term.clone() + &one
+                } else if lang_api::matches(self.tcx, def.did(), LangItem::RangeFull) {
+                    self.len_from_value(base)?
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(end - &start)
+    }
+}

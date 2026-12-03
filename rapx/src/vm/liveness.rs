@@ -1,4 +1,4 @@
-//! Region (lifetime) helpers shared by the VM and the property checker.
+//! Rust lifetime relationships used to establish VM allocation liveness.
 
 use rustc_data_structures::{fx::FxHashSet, smallvec::SmallVec};
 use rustc_hir::{def::DefKind, def_id::DefId};
@@ -7,7 +7,6 @@ use rustc_middle::ty::{
     Region, RegionKind, Ty, TyCtxt, TyKind,
     outlives::{Component, push_outlives_components},
 };
-
 
 /// Whether `src` outlives `ret` (`src: ret`).
 ///

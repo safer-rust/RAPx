@@ -1,4 +1,4 @@
-//! Contract expression evaluation and facts asserted into VM state.
+//! Contract expression evaluation and facts established by calls and invariants.
 
 use rustc_abi::VariantIdx;
 use rustc_hir::def_id::DefId;
@@ -11,7 +11,13 @@ use z3::ast::{Ast, Bool, Int};
 use crate::{
     compat::FxHashSet,
     contract::{
-        place::{index_access_locals, rebind_property_place, slice_offset_literal, slice_offset_locals},
+        annotation::get_struct_invariants_from_annotation,
+        ensures::get_call_ensures,
+        place::{
+            CallArgBinding, bind_call_property, index_access_locals, rebind_property_place,
+            slice_offset_literal, slice_offset_locals,
+        },
+        type_invariants::get_type_invariants_from_json,
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind, RelOp, UnaryOp,
     },
@@ -345,7 +351,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.alloc_mut(id).dead = false;
         let region = self.contract_target_local(property).and_then(|local| {
             let ty = if local.as_usize() > 0 && local.as_usize() <= self.body().arg_count {
-                super::region::fn_arg_ty(
+                super::liveness::fn_arg_ty(
                     self.tcx,
                     self.path_state.current_frame.current_def_id,
                     local.as_usize() - 1,
@@ -1361,6 +1367,37 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             RelOp::Lt => left.lt(right),
             RelOp::Ge => left.ge(right),
             RelOp::Gt => left.gt(right),
+        }
+    }
+
+    /// Assert declared and JSON result invariants established by a call model.
+    pub(crate) fn assert_result_invariants(&mut self, destination: Local) {
+        if self.path_state.inline.inline_truncated { return; }
+        let Some(result) = self.local_value(destination) else { return };
+        let mut invariants = match result.ty.kind() {
+            TyKind::Adt(adt, _) => get_struct_invariants_from_annotation(self.tcx, adt.did()),
+            _ => Vec::new(),
+        };
+        invariants.extend(get_type_invariants_from_json(self.tcx, result.ty, PlaceBase::Local(destination.as_usize())));
+        for mut invariant in invariants {
+            rebind_property_place(&mut invariant, destination);
+            self.assert_contract_fact(&invariant);
+        }
+    }
+
+    /// Bind and assert trait or foreign-call postconditions in the caller state.
+    pub(crate) fn assert_call_postconditions(&mut self, callee: DefId, args: &[CallArgBinding], destination: Local) {
+        let ensures = get_call_ensures(self.tcx, callee);
+        if ensures.is_empty() {
+            return;
+        }
+        for mut property in ensures {
+            if bind_call_property(&mut property, args, destination) {
+                property.set_contract_kind(ContractKind::Precond);
+                self.assert_contract_fact(&property);
+            } else {
+                self.record_unsupported(&format!("postcondition argument binding for {}", self.tcx.def_path_str(callee)));
+            }
         }
     }
 }
