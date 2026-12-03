@@ -13,32 +13,6 @@ use rustc_middle::{mir::Local, ty::{Ty, TyKind}};
 use z3::ast::{Ast, Bool, Int};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Read a variant's single payload, falling back to a unique pointer payload.
-    pub(crate) fn enum_payload_value(&self, local: Local, fields: &[usize], variant_index: usize) -> Option<VmValue<'z3, 'tcx>> {
-        let container = if fields.is_empty() { self.local_value(local) } else { self.field_value(local, fields) }?;
-        let TyKind::Adt(adt, args) = container.ty.kind() else { return None };
-        let variant = adt.variants().get(VariantIdx::from_usize(variant_index))?;
-        if variant.fields.len() != 1 { return None; }
-        let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
-        let mut payload_path = fields.to_vec();
-        payload_path.push(0);
-        if let Some(payload) = self.field_value(local, &payload_path)
-            && payload.ty == payload_ty
-        {
-            return Some(payload.clone());
-        }
-        let (pointer_variant, _) = self.enum_ptr_payload_pointee(container.ty)?;
-        if pointer_variant != variant_index { return None; }
-        container.provenance.as_ref()?;
-        Some(VmValue {
-            z3_term: container.z3_term.clone(),
-            ty: payload_ty,
-            provenance: container.provenance.clone(),
-            facts: container.facts.clone(),
-            source: container.source.field_offset_only(),
-        })
-    }
-
     /// Read the actual strong counter in an `RcInner` or `ArcInner` allocation.
     /// An unmaterialized header is unknown; counting visible owners is not a
     /// substitute because other owners may exist outside this path.
@@ -49,7 +23,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !is_rc && !type_ids::is_std_arc(owner.did()) { return None; }
         let ptr_field = owner.non_enum_variant().fields.iter().next()?;
         let ptr_ty = mir_utils::field_ty(self.tcx, ptr_field, args);
-        let inner_ty = self.transparent_raw_ptr_pointee(ptr_ty)?;
+        let inner_ty = self.transparent_struct_ptr_pointee(ptr_ty)?;
         let inner_adt = inner_ty.ty_adt_def()?;
         let strong_field = inner_adt.non_enum_variant().fields.iter()
             .position(|field| field.name.as_str() == "strong")?;
@@ -98,7 +72,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field = adt.non_enum_variant().fields.iter().nth(index)?;
             ty = mir_utils::field_ty(self.tcx, field, args);
         }
-        self.transparent_raw_ptr_pointee(ty).or_else(|| mir_utils::pointee_ty(ty))
+        self.transparent_struct_ptr_pointee(ty).or_else(|| mir_utils::pointee_ty(ty))
     }
 
     /// Read the explicit count field from the pointer's backing allocation.

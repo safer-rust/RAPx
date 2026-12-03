@@ -1,5 +1,6 @@
 //! Container layout, length, and backing-allocation queries.
 
+use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
@@ -8,7 +9,7 @@ use z3::ast::{Ast, Int};
 
 use crate::contract::{PropertyKind, type_invariants::has_owner_ptr_invariant};
 use crate::def_ids::type_ids;
-use crate::limit::VM_CONTAINER_PTR_MAX_DEPTH;
+use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
@@ -114,10 +115,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Extract the raw-pointer field's pointee from a transparent ADT.
-    pub(crate) fn transparent_raw_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    /// Return the pointee of a direct raw-pointer field in a transparent struct.
+    pub(crate) fn transparent_struct_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let TyKind::Adt(adt, args) = ty.kind() else { return None };
-        if !adt.repr().transparent() {
+        if adt.is_enum() || !adt.repr().transparent() {
             return None;
         }
         adt.non_enum_variant().fields.iter().find_map(|field| {
@@ -134,17 +135,49 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         })
     }
 
-    /// Find an enum's unique transparent-pointer payload variant.
-    pub(crate) fn enum_ptr_payload_pointee(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
+    /// Return the variant and pointee when exactly one enum variant contains a transparent pointer struct.
+    pub(crate) fn transparent_enum_ptr_payload(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
         let TyKind::Adt(adt, args) = ty.kind() else { return None };
         if !adt.is_enum() { return None; }
         let mut candidates = adt.variants().iter_enumerated().filter_map(|(index, variant)| {
             if variant.fields.len() != 1 { return None; }
             let field_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
-            self.transparent_raw_ptr_pointee(field_ty).map(|pointee| (index.as_usize(), pointee))
+            self.transparent_struct_ptr_pointee(field_ty).map(|pointee| (index.as_usize(), pointee))
         });
         let candidate = candidates.next()?;
         candidates.next().is_none().then_some(candidate)
+    }
+
+    /// Return the pointee of a transparent pointer struct or an enum containing one.
+    pub(crate) fn transparent_wrapped_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.transparent_struct_ptr_pointee(ty)
+            .or_else(|| self.transparent_enum_ptr_payload(ty).map(|(_, pointee)| pointee))
+    }
+
+    /// Read a variant's single payload, falling back to a unique pointer payload.
+    pub(crate) fn enum_payload_value(&self, local: Local, fields: &[usize], variant_index: usize) -> Option<VmValue<'z3, 'tcx>> {
+        let container = if fields.is_empty() { self.local_value(local) } else { self.field_value(local, fields) }?;
+        let TyKind::Adt(adt, args) = container.ty.kind() else { return None };
+        let variant = adt.variants().get(VariantIdx::from_usize(variant_index))?;
+        if variant.fields.len() != 1 { return None; }
+        let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
+        let mut payload_path = fields.to_vec();
+        payload_path.push(0);
+        if let Some(payload) = self.field_value(local, &payload_path)
+            && payload.ty == payload_ty
+        {
+            return Some(payload.clone());
+        }
+        let (pointer_variant, _) = self.transparent_enum_ptr_payload(container.ty)?;
+        if pointer_variant != variant_index { return None; }
+        container.provenance.as_ref()?;
+        Some(VmValue {
+            z3_term: container.z3_term.clone(),
+            ty: payload_ty,
+            provenance: container.provenance.clone(),
+            facts: container.facts.clone(),
+            source: container.source.field_offset_only(),
+        })
     }
 
     /// Select a unique declared ownership pointer, or a unique pointer field.
@@ -182,24 +215,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn collect_container_ptr_fields(&self, ty: Ty<'tcx>, prefix: Vec<usize>, depth: usize, paths: &mut Vec<Vec<usize>>) {
-        if depth >= VM_CONTAINER_PTR_MAX_DEPTH { return; }
+        if depth >= MAX_FIELD_DEPTH { return; }
         let TyKind::Adt(adt, substs) = ty.kind() else { return };
         if adt.is_enum() { return; }
         for (idx, field_def) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
-            let holds_pointer = match field_ty.kind() {
-                TyKind::RawPtr(..) => true,
-                TyKind::Adt(adt, _) if adt.is_enum() => self.enum_ptr_payload_pointee(field_ty).is_some(),
-                TyKind::Adt(..) => self.transparent_raw_ptr_pointee(field_ty).is_some(),
-                _ => false,
-            };
+            let holds_pointer = matches!(field_ty.kind(), TyKind::RawPtr(..))
+                || self.transparent_wrapped_ptr_pointee(field_ty).is_some();
             if holds_pointer {
                 paths.push(path);
-            } else {
-                self.collect_container_ptr_fields(field_ty, path, depth + 1, paths);
+                continue;
             }
+            self.collect_container_ptr_fields(field_ty, path, depth + 1, paths);
         }
     }
 

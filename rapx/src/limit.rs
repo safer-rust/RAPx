@@ -100,7 +100,7 @@ pub(crate) const MIN_DATAFLOW_REPEAT: usize = 2;
 /// Hard cap on the number of values a single points-to path may materialize.
 pub(crate) const MAX_VALUES_PER_PATH: usize = 1000;
 
-/// Recursion cap on nested field projection while building a points-to graph.
+/// Maximum nested field depth in points-to analysis and VM pointer-field scans.
 pub(crate) const MAX_FIELD_DEPTH: usize = 5;
 
 /// Recursion cap on nested dereferences while building a points-to graph.
@@ -125,11 +125,8 @@ pub(crate) const MAX_STEP_SET_SIZE: usize = 1000;
 pub(crate) const FUZZABLE_MAX_DEPTH: usize = 64;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Symbolic VM
+// Symbolic VM cache
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Maximum nesting depth when searching an ADT for pointer fields.
-pub(crate) const VM_CONTAINER_PTR_MAX_DEPTH: usize = 5;
 
 /// Maximum number of complete proof goals retained by one VM cache.
 pub(crate) const VM_CACHE_MAX_ENTRIES: usize = 512;

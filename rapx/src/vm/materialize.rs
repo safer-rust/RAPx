@@ -14,7 +14,7 @@ use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmE
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Give a symbolic enum pointer field a discriminant independent of its payload.
     fn symbolic_enum_pointer_field_source(&mut self, ty: Ty<'tcx>) -> ValueSource<'z3> {
-        if self.enum_ptr_payload_pointee(ty).is_none() {
+        if self.transparent_enum_ptr_payload(ty).is_none() {
             return ValueSource::None;
         }
         let TyKind::Adt(adt, _) = ty.kind() else { return ValueSource::None };
@@ -144,8 +144,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.symbolic_enum_pointer_field_source(field_ty)
         };
-        // A `NonNull<T>` guarantees its inner pointer is aligned to `T`; a raw
-        // pointer carries no such guarantee.
+        // A transparent wrapper preserves the pointer value, but does not
+        // guarantee that it is aligned to the pointee type.
         let mut invariants = if is_raw_ptr {
             // A raw pointer carries no non-null / init / align guarantee; those
             // facts must come from the struct's own `#[rapx::invariant]`s.
@@ -153,7 +153,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             ValueFacts {
                 init: true,
-                align_n: Some(self.align_sym(pointee)),
                 ..Default::default()
             }
         };
@@ -198,16 +197,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 },
             );
         } else {
-            // A raw pointer carries no alignment or size guarantee for its
-            // target, so the external allocation is created with alignment 1 and
-            // a *symbolic* (unknown) size.  A `NonNull`/`Box` pointee, by
-            // contrast, is genuinely aligned and keeps the concrete `i64::MAX`
-            // "unbounded" size.
-            let field_align = if is_raw_ptr {
-                Int::from_u64(self.z3_ctx, 1)
-            } else {
-                self.align_sym(pointee)
-            };
+            // Neither a raw pointer nor a transparent wrapper guarantees the
+            // pointee's alignment; a declared invariant may establish it later.
+            let field_align = Int::from_u64(self.z3_ctx, 1);
             let tail = (!is_raw_ptr).then(|| self.unsized_tail_layout(pointee)).flatten();
             let tail_len = tail.map(|_| self.fresh_int(&format!("field_len_{}_{}", local_idx, idx)));
             let max_size = if is_raw_ptr {
@@ -240,10 +232,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 0,
                 0,
             );
-            // A `NonNull`/`Box` pointee is a valid value of `pointee`, so its
-            // struct invariants (`ValidNum(len <= CAPACITY)` on `LeafNode`)
-            // hold for the freshly-decomposed allocation.  Raw pointers carry no
-            // such guarantee and are skipped.
+            // The current model assumes non-raw wrapper fields point to a
+            // materialized value and applies its declared numeric invariants.
+            // `NonNull` alone does not establish that assumption.
             if !is_raw_ptr {
                 self.assert_alloc_pointee_invariants(field_alloc_id, pointee);
             }
@@ -330,8 +321,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
                 continue;
             }
-            if let Some(pointee) = self.transparent_raw_ptr_pointee(field_ty)
-                .or_else(|| self.enum_ptr_payload_pointee(field_ty).map(|(_, pointee)| pointee)) {
+            if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 self.init_ptr_field(
                     local, path, field_ty, pointee, local_idx, idx, elem_alloc, false, "field_nn",
                 );
@@ -433,10 +423,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if self.load_value(alloc_id, root_ty, &path).is_some() {
                 continue;
             }
-            if let Some(pointee) = self.transparent_raw_ptr_pointee(field_ty)
-                .or_else(|| self.enum_ptr_payload_pointee(field_ty).map(|(_, pointee)| pointee)) {
+            if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
-                let field_align = self.align_sym(pointee);
+                let field_align = Int::from_u64(self.z3_ctx, 1);
                 let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
                 let (fa, _fb) = self.allocate_external(max_size, field_align, Some(pointee));
                 self.content_mut(fa).facts.initialized = true;

@@ -2008,6 +2008,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return self.local_value(place.local).cloned();
         }
         let place_ty = place.ty(self.body(), self.tcx).ty;
+        if let [prefix @ .., ProjectionElem::Downcast(_, variant), ProjectionElem::Field(field, _)] = &place.projection[..]
+            && field.as_usize() == 0
+        {
+            let prefix = if matches!(prefix.first(), Some(ProjectionElem::Deref)) { &prefix[1..] } else { prefix };
+            if prefix.iter().all(|projection| matches!(projection, ProjectionElem::Field(..))) {
+                let fields = prefix.iter().filter_map(|projection| match projection {
+                    ProjectionElem::Field(index, _) => Some(index.as_usize()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                if let Some(payload) = self.enum_payload_value(place.local, &fields, variant.as_usize())
+                    && payload.ty == place_ty
+                {
+                    return Some(payload);
+                }
+            }
+        }
         if place.projection.len() == 3
             && matches!(place.projection[0].kind(), ProjectionElem::Deref)
             && matches!(place.projection[1].kind(), ProjectionElem::Downcast(..))
@@ -2210,10 +2226,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 return None;
             }
-            // A Downcast without a materialized field falls through to the
-            // Deref+Field / multi-element fallback below, which returns the
-            // base local (preserving the pre-Downcast behavior instead of
-            // forcing a fresh value).
+            // A Downcast may still resolve through a dereferenced allocation
+            // below; otherwise its payload is unknown.
         }
 
         if !field_path.is_empty()
@@ -2419,8 +2433,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return Some(self.unknown_value_for_place(place));
         }
-        if !field_path.is_empty()
-            && matches!(place_ty.kind(), TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_))
+        if has_downcast
+            || (!field_path.is_empty()
+                && matches!(place_ty.kind(), TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_)))
         {
             return Some(self.unknown_value_for_place(place));
         }

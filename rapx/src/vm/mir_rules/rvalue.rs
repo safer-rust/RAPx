@@ -14,7 +14,7 @@ use super::super::state::{
 };
 
 use crate::def_ids::type_ids;
-use crate::util::mir_utils;
+use crate::util::{mir_scan, mir_utils};
 
 pub(crate) fn eval_use<'z3, 'tcx>(
     state: &mut VmExecutor<'z3, 'tcx>,
@@ -111,6 +111,14 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         } else {
             None
         };
+        // A reference formed without a raw-pointer dereference is aligned to
+        // its pointee type, even when its backing allocation's alignment is unknown.
+        let ref_align = match dest_ty.kind() {
+            TyKind::Ref(_, pointee, _) if !mir_scan::place_has_raw_deref(state.body(), place) => {
+                Some(state.align_sym(*pointee))
+            }
+            _ => None,
+        };
         let val = VmValue {
             z3_term: addr.z3_term,
             ty: dest_ty,
@@ -121,7 +129,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
                 init: true,
                 in_bounds: src_in_bounds,
                 index_bounds: None,
-                align_n: slice_elem_align.or(alloc_align),
+                align_n: slice_elem_align.or(ref_align).or(alloc_align),
                 dangling: false,
                 into_raw_id: addr.facts.into_raw_id,
             },
@@ -198,6 +206,9 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
     let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
         let alloc_align = state.alloc_align_of(&addr);
+        let source_align = (place.projection.len() == 1 && matches!(place.projection[0], ProjectionElem::Deref))
+            .then(|| state.local_value(place.local).and_then(|value| value.facts.align_n.clone()))
+            .flatten();
         let source_in_bounds = state
             .local_value(place.local)
             .is_some_and(|v| v.facts.in_bounds);
@@ -209,7 +220,7 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
                 non_null: true,
                 read_only: addr.facts.read_only,
                 in_bounds: source_in_bounds,
-                align_n: alloc_align,
+                align_n: source_align.or(alloc_align),
                 ..Default::default()
             },
             source: ValueSource::None,

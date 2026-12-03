@@ -418,9 +418,8 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
         }
     };
 
-    // NonNull::as_ref / as_mut fast-path (formerly part of Ptr2Ref checking):
-    // NonNull guarantees non-null + aligned + initialized by construction, so
-    // the only remaining question is whether the produced reference escapes.
+    // NonNull::as_ref / as_mut alias fast-path: other checks handle pointer
+    // validity and alignment; this branch checks whether the reference escapes.
     // An escaping `&mut` (as_mut) is a confirmed shared-XOR-mut violation — the
     // exclusive view is derived from a raw pointer with no borrow information,
     // so it cannot be exclusive while the enclosing `&mut self` is still live.

@@ -412,8 +412,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             true,
                             "field_nn",
                         );
-                    } else if let Some(pointee) = self.transparent_raw_ptr_pointee(field_ty)
-                        .or_else(|| self.enum_ptr_payload_pointee(field_ty).map(|(_, pointee)| pointee)) {
+                    } else if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                         self.init_ptr_field(
                             local,
                             vec![idx],

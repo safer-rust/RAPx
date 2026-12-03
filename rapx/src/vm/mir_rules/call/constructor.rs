@@ -57,7 +57,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let TyKind::RawPtr(data_ty, _) = pointer.ty.kind()
             && let Some(path) = self.container_ptr_field(ty)
             && let Some(field_ty) = mir_utils::projected_field_ty(self.tcx, ty, &path)
-            && let Some(inner_ty) = self.transparent_raw_ptr_pointee(field_ty)
+            && let Some(inner_ty) = self.transparent_struct_ptr_pointee(field_ty)
             && let TyKind::Adt(inner, inner_args) = inner_ty.kind()
             && !inner.is_enum()
             && let Some((value_field, field)) = inner
