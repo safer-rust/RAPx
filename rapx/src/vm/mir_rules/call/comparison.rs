@@ -231,7 +231,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let Rvalue::Use(Operand::Constant(constant), ..) = &assign.1 else {
                         continue;
                     };
-                    if self.symbolic_const_term(&constant.const_) == value.z3_term
+                    if self.symbolic_const_term_text(&format!("{:?}", constant.const_)) == value.z3_term
                         && let Some(bytes) = mir_utils::const_operand_bytes(
                             self.tcx,
                             &Operand::Constant(constant.clone()),

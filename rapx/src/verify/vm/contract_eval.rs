@@ -114,8 +114,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let param_ty = param_ty.skip_norm_wip();
                 Some(match value {
                     Some(value) => Int::from_u64(self.z3_ctx, value),
-                    None => self
-                        .symbolic_const_term(&rustc_middle::mir::Const::Ty(param_ty, actual_const)),
+                    None => self.symbolic_const_term_text(&format!("{:?}", rustc_middle::mir::Const::Ty(param_ty, actual_const))),
                 })
             }
             _ => None,
@@ -123,7 +122,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn is_caller_type_param(&self, ty: Ty<'tcx>) -> bool {
-        let rustc_middle::ty::TyKind::Param(param_ty) = ty.kind() else {
+        let TyKind::Param(param_ty) = ty.kind() else {
             return false;
         };
         let generics = self.tcx.generics_of(self.current_def_id());
@@ -169,7 +168,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let ty = match checkpoint {
                     Some(ck)
                         if ck.callee.is_some()
-                            && matches!(ty.kind(), rustc_middle::ty::TyKind::Param(_))
+                            && matches!(ty.kind(), TyKind::Param(_))
                             && !self.is_caller_type_param(*ty) =>
                     {
                         self.instantiate_callsite_ty(ck, *ty)
@@ -364,7 +363,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(
                     mir_utils::const_int_from_debug(&const_text)
                         .map(|v| Int::from_u64(self.z3_ctx, v))
-                        .unwrap_or_else(|| self.symbolic_const_term(&c.const_)),
+                        .unwrap_or_else(|| self.symbolic_const_term_text(&format!("{:?}", c.const_))),
                 )
             }
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {

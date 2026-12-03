@@ -2,7 +2,7 @@
 
 use rustc_middle::{
     mir::{ConstValue, Local, Operand, Place, Rvalue, StatementKind},
-    ty::{Mutability, Region, Ty, TyKind},
+    ty::{IntTy, Mutability, Region, Ty, TyKind, UintTy},
 };
 use z3::ast::{Ast, Bool, Int};
 
@@ -528,24 +528,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let operand_val = self.value_of_operand(operand);
         let op_ty = operand_val.ty;
         let (pointee_ty, _is_ref) = match op_ty.kind() {
-            rustc_middle::ty::TyKind::Ref(_, inner_ty, _) => (*inner_ty, true),
-            rustc_middle::ty::TyKind::RawPtr(inner_ty, _) => (*inner_ty, false),
+            TyKind::Ref(_, inner_ty, _) => (*inner_ty, true),
+            TyKind::RawPtr(inner_ty, _) => (*inner_ty, false),
             _ => {
                 let val_ty = val.ty;
                 match val_ty.kind() {
-                    rustc_middle::ty::TyKind::Ref(_, inner_ty, _) => (*inner_ty, true),
-                    rustc_middle::ty::TyKind::RawPtr(inner_ty, _) => (*inner_ty, false),
+                    TyKind::Ref(_, inner_ty, _) => (*inner_ty, true),
+                    TyKind::RawPtr(inner_ty, _) => (*inner_ty, false),
                     _ => return,
                 }
             }
         };
         match pointee_ty.kind() {
-            rustc_middle::ty::TyKind::Array(elem_ty, _)
-            | rustc_middle::ty::TyKind::Slice(elem_ty) => {
+            TyKind::Array(elem_ty, _)
+            | TyKind::Slice(elem_ty) => {
                 let is_byte = matches!(
                     elem_ty.kind(),
-                    rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::U8)
-                        | rustc_middle::ty::TyKind::Int(rustc_middle::ty::IntTy::I8)
+                    TyKind::Uint(UintTy::U8)
+                        | TyKind::Int(IntTy::I8)
                 );
                 if is_byte {
                     let bytes_opt =
@@ -722,11 +722,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Return the per-field types for an aggregate's operands.
     pub(crate) fn aggregate_field_tys(&self, ty: Ty<'tcx>) -> Vec<Ty<'tcx>> {
         match ty.kind() {
-            rustc_middle::ty::TyKind::Array(elem_ty, _len) => {
+            TyKind::Array(elem_ty, _len) => {
                 vec![*elem_ty]
             }
-            rustc_middle::ty::TyKind::Tuple(elems) => elems.iter().collect(),
-            rustc_middle::ty::TyKind::Adt(adt_def, substs) => {
+            TyKind::Tuple(elems) => elems.iter().collect(),
+            TyKind::Adt(adt_def, substs) => {
                 if adt_def.is_enum() {
                     return vec![];
                 }
@@ -811,10 +811,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .push(Int::mul(self.z3_ctx, &[&cap, &elem_term]).le(&isize_max));
     }
 
-    pub(crate) fn symbolic_const_term(&self, constant: &rustc_middle::mir::Const<'tcx>) -> Int<'z3> {
-        self.symbolic_const_term_text(&format!("{constant:?}"))
-    }
-
     pub(crate) fn symbolic_const_term_text(&self, text: &str) -> Int<'z3> {
         let name = format!("const_{}", text.replace([':', '#', ' '], "_"));
         Int::new_const(self.z3_ctx, name.as_str())
@@ -832,7 +828,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ty = self.tcx.type_of(param.def_id).instantiate_identity();
         let ty = ty.skip_norm_wip();
         let value = rustc_middle::ty::Const::new_param(self.tcx, rustc_middle::ty::ParamConst::new(index, param.name));
-        let term = self.symbolic_const_term(&rustc_middle::mir::Const::Ty(ty, value));
+        let term = self.symbolic_const_term_text(&format!("{:?}", rustc_middle::mir::Const::Ty(ty, value)));
         Some((term, ty))
     }
 

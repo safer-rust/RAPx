@@ -6,7 +6,7 @@ use rustc_abi::VariantIdx;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, ProjectionElem},
-    ty::{Ty, TyKind, TypingEnv},
+    ty::{IntTy, Ty, TyKind, TypingEnv, UintTy},
 };
 use z3::{Context, Sort, ast::{Array, Ast, Bool, Int}};
 
@@ -368,7 +368,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 && !stored_path.starts_with(&path)
                 && !path.starts_with(stored_path)
         });
-        if matches!(pointee_ty.kind(), TyKind::Uint(rustc_middle::ty::UintTy::U8)) {
+        if matches!(pointee_ty.kind(), TyKind::Uint(UintTy::U8)) {
             self.byte_write(provenance.alloc_id, &provenance.offset, &value.z3_term);
         } else {
             let content = self.content_mut(provenance.alloc_id);
@@ -594,7 +594,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             })
         });
         if element_size == 1
-            && matches!(pointee_ty.kind(), TyKind::Uint(rustc_middle::ty::UintTy::U8))
+            && matches!(pointee_ty.kind(), TyKind::Uint(UintTy::U8))
         {
             self.byte_write(provenance.alloc_id, &provenance.offset, &value.z3_term);
         } else if self.content(provenance.alloc_id).byte_array.is_some() {
@@ -964,10 +964,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn const_len_term(&self, const_len: &rustc_middle::ty::Const<'tcx>) -> Int<'z3> {
         match const_len.try_to_target_usize(self.tcx) {
             Some(v) => Int::from_u64(self.z3_ctx, v),
-            None => self.symbolic_const_term(&rustc_middle::mir::Const::Ty(
-                self.tcx.types.usize,
-                *const_len,
-            )),
+            None => self.symbolic_const_term_text(&format!("{:?}", rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len))),
         }
     }
 
@@ -1213,7 +1210,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let TyKind::Array(element, _) = ty.kind() else {
             return false;
         };
-        if !matches!(element.kind(), TyKind::Uint(rustc_middle::ty::UintTy::U8)) {
+        if !matches!(element.kind(), TyKind::Uint(UintTy::U8)) {
             return false;
         }
         let size = self.size_of_ty(ty) as usize;
@@ -1697,12 +1694,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let element_ty = place.ty(self.body(), self.tcx).ty;
         if !matches!(
             element_ty.kind(),
-            rustc_middle::ty::TyKind::RawPtr(..)
-                | rustc_middle::ty::TyKind::Int(..)
-                | rustc_middle::ty::TyKind::Uint(..)
-                | rustc_middle::ty::TyKind::Bool
-                | rustc_middle::ty::TyKind::Char
-                | rustc_middle::ty::TyKind::Float(..)
+            TyKind::RawPtr(..)
+                | TyKind::Int(..)
+                | TyKind::Uint(..)
+                | TyKind::Bool
+                | TyKind::Char
+                | TyKind::Float(..)
         ) {
             return None;
         }
@@ -1728,16 +1725,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 ProjectionElem::Deref => {
                     current_ty = match current_ty.kind() {
-                        rustc_middle::ty::TyKind::Ref(_, inner, _)
-                        | rustc_middle::ty::TyKind::RawPtr(inner, _) => *inner,
+                        TyKind::Ref(_, inner, _)
+                        | TyKind::RawPtr(inner, _) => *inner,
                         _ => return None,
                     };
                 }
                 ProjectionElem::Downcast(..) => {}
                 ProjectionElem::Index(local) => {
                     let inner = match current_ty.kind() {
-                        rustc_middle::ty::TyKind::Array(inner, _)
-                        | rustc_middle::ty::TyKind::Slice(inner) => *inner,
+                        TyKind::Array(inner, _)
+                        | TyKind::Slice(inner) => *inner,
                         _ => return None,
                     };
                     let inner_size = self.size_of_ty(inner);
@@ -1755,8 +1752,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     offset, from_end, ..
                 } => {
                     let (inner, length) = match current_ty.kind() {
-                        rustc_middle::ty::TyKind::Array(inner, length) => (*inner, Some(length)),
-                        rustc_middle::ty::TyKind::Slice(inner) => (*inner, None),
+                        TyKind::Array(inner, length) => (*inner, Some(length)),
+                        TyKind::Slice(inner) => (*inner, None),
                         _ => return None,
                     };
                     let inner_size = self.size_of_ty(inner);
@@ -1783,7 +1780,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let alloc_id = if fields.is_empty() {
             let local_ty = self.body().local_decls[place.local].ty;
-            if matches!(local_ty.kind(), rustc_middle::ty::TyKind::Array(..)) {
+            if matches!(local_ty.kind(), TyKind::Array(..)) {
                 self.path_state.current_frame.local_alloc.get(&place.local).copied()?
             } else {
                 self.local_value(place.local)
@@ -1796,7 +1793,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let stored_ty = self.alloc(alloc_id).element_ty.as_ty()?;
         let mut stored_leaf_ty = stored_ty;
-        while let rustc_middle::ty::TyKind::Array(inner, _) = stored_leaf_ty.kind() {
+        while let TyKind::Array(inner, _) = stored_leaf_ty.kind() {
             stored_leaf_ty = *inner;
         }
         (stored_leaf_ty == element_ty).then_some((alloc_id, index))
@@ -1932,8 +1929,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let ty = constant.const_.ty();
                 let wide_literal = matches!(
                     ty.kind(),
-                    TyKind::Int(rustc_middle::ty::IntTy::I128)
-                        | TyKind::Uint(rustc_middle::ty::UintTy::U128)
+                    TyKind::Int(IntTy::I128)
+                        | TyKind::Uint(UintTy::U128)
                 )
                 .then(|| {
                     constant.const_.eval(self.tcx, TypingEnv::fully_monomorphized(), rustc_span::DUMMY_SP)
@@ -1944,7 +1941,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .flatten();
                 let term = wide_literal
                     .or_else(|| int_val.and_then(|value| self.scalar_bits_term(ty, value as u128)))
-                    .unwrap_or_else(|| self.symbolic_const_term(&constant.const_));
+                    .unwrap_or_else(|| self.symbolic_const_term_text(&format!("{:?}", constant.const_)));
                 let enum_discriminant = enum_variant
                     .and_then(|variant| self.enum_discriminant_term(ty, VariantIdx::from_usize(variant as usize)));
                 VmValue {
@@ -1973,7 +1970,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// cross-view materialization.  Returns `None` when `offset` does not land
     /// inside a concrete scalar field (so the caller falls back to the base).
     fn byte_from_field(&self, alloc_id: AllocId, ty: Ty<'tcx>, offset: usize) -> Option<Int<'z3>> {
-        let rustc_middle::ty::TyKind::Adt(adt_def, substs) = ty.kind() else {
+        let TyKind::Adt(adt_def, substs) = ty.kind() else {
             return None;
         };
         let variant = adt_def.non_enum_variant();
@@ -2066,7 +2063,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             })
             .count();
         let indexed_value = last_is_index
-            && (matches!(place_ty.kind(), rustc_middle::ty::TyKind::RawPtr(..))
+            && (matches!(place_ty.kind(), TyKind::RawPtr(..))
                 || index_count > 1
                 || indexed_target_modified);
         if indexed_value {
@@ -2145,7 +2142,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .values
                 .iter()
                 .find_map(|((ty, path), value)| {
-                    (matches!(ty.kind(), rustc_middle::ty::TyKind::Array(elem, _) if *elem == place_ty)
+                    (matches!(ty.kind(), TyKind::Array(elem, _) if *elem == place_ty)
                         && path.as_slice() == [offset as usize / size as usize])
                         .then_some(value.clone())
                 });
@@ -2168,11 +2165,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && matches!(place.projection[0], ProjectionElem::Deref)
             && matches!(
                 place_ty.kind(),
-                rustc_middle::ty::TyKind::Int(_)
-                    | rustc_middle::ty::TyKind::Uint(_)
-                    | rustc_middle::ty::TyKind::Bool
-                    | rustc_middle::ty::TyKind::Char
-                    | rustc_middle::ty::TyKind::Float(_)
+                TyKind::Int(_)
+                    | TyKind::Uint(_)
+                    | TyKind::Bool
+                    | TyKind::Char
+                    | TyKind::Float(_)
             )
         {
             let pointer = self.local_value(place.local)?;
@@ -2327,12 +2324,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 && let Some(index_value) = self.local_value(*local)
                 && matches!(
                     place_ty.kind(),
-                    rustc_middle::ty::TyKind::Int(_)
-                        | rustc_middle::ty::TyKind::Uint(_)
-                        | rustc_middle::ty::TyKind::Bool
-                        | rustc_middle::ty::TyKind::Char
+                    TyKind::Int(_)
+                        | TyKind::Uint(_)
+                        | TyKind::Bool
+                        | TyKind::Char
                 )
-                && let rustc_middle::ty::TyKind::Array(_, length) =
+                && let TyKind::Array(_, length) =
                     self.body().local_decls[place.local].ty.kind()
                 && let Some(length) = length.try_to_target_usize(self.tcx)
             {
@@ -2386,12 +2383,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // type (`&[u8]` → `u8`, `&[T; N]` → `T`).
                 let decl_ty = self.body().local_decls[place.local].ty;
                 let inner_ty = match decl_ty.kind() {
-                    rustc_middle::ty::TyKind::Array(inner, _) => *inner,
-                    rustc_middle::ty::TyKind::Ref(_, inner, _) => match inner.kind() {
-                        rustc_middle::ty::TyKind::Slice(e) => *e,
+                    TyKind::Array(inner, _) => *inner,
+                    TyKind::Ref(_, inner, _) => match inner.kind() {
+                        TyKind::Slice(e) => *e,
                         _ => return Some(base.clone()),
                     },
-                    rustc_middle::ty::TyKind::Slice(e) => *e,
+                    TyKind::Slice(e) => *e,
                     _ => return Some(base.clone()),
                 };
                 let elem_sz = self.size_of_ty(inner_ty) as usize;
@@ -2462,15 +2459,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return false;
         }
         let mut view_ty = match ty.kind() {
-            rustc_middle::ty::TyKind::Ref(_, inner, _)
-            | rustc_middle::ty::TyKind::RawPtr(inner, _) => match inner.kind() {
-                rustc_middle::ty::TyKind::Slice(_) | rustc_middle::ty::TyKind::Str => {
+            TyKind::Ref(_, inner, _)
+            | TyKind::RawPtr(inner, _) => match inner.kind() {
+                TyKind::Slice(_) | TyKind::Str => {
                     return field_path == [1];
                 }
-                rustc_middle::ty::TyKind::Adt(..) => *inner,
+                TyKind::Adt(..) => *inner,
                 _ => return false,
             },
-            rustc_middle::ty::TyKind::Adt(..) => ty,
+            TyKind::Adt(..) => ty,
             _ => return false,
         };
         for (index, &field_idx) in field_path.iter().enumerate() {
