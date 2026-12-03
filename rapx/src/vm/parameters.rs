@@ -382,33 +382,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     FxHashMap::default();
                 for (idx, field_def) in variant.fields.iter().enumerate() {
                     let field_ty: Ty<'tcx> = mir_utils::field_ty(self.tcx, field_def, substs);
-                    if let TyKind::RawPtr(inner, _) = field_ty.kind() {
-                        self.init_ptr_field(
-                            local,
-                            vec![idx],
-                            field_ty,
-                            *inner,
-                            local_idx,
-                            idx,
-                            &mut elem_alloc,
-                            true,
-                            "field_nn",
-                        );
-                    } else if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
-                        self.init_ptr_field(
-                            local,
-                            vec![idx],
-                            field_ty,
-                            pointee,
-                            local_idx,
-                            idx,
-                            &mut elem_alloc,
-                            false,
-                            "ref_field",
-                        );
-                    } else if let TyKind::Ref(region, pointee, _) =
-                        field_ty.kind()
-                    {
+                    if self.init_ptr_field(local, vec![idx], field_ty, &mut elem_alloc) {
+                        continue;
+                    }
+                    if let TyKind::Ref(region, pointee, _) = field_ty.kind() {
                         let elem_ty = match pointee.kind() {
                             TyKind::Slice(e) => *e,
                             _ => *pointee,

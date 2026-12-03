@@ -122,26 +122,25 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Initialize one pointer-like field (raw pointer or `NonNull<T>`) of a
-    /// decomposed struct/ref parameter. The first field with a given pointee
-    /// type creates a shared external allocation; later fields with the same
-    /// pointee reuse it with a symbolic offset, preserving relationships like
-    /// `ptr = start, end_or_len = start + len`.
-    #[allow(clippy::too_many_arguments)]
+    /// Initialize a raw or transparent pointer field; return false for other fields.
+    /// Raw fields can reuse a prior allocation with the same pointee type,
+    /// preserving relationships such as `start` and `end_or_len`.
     pub(crate) fn init_ptr_field(
         &mut self,
         local: Local,
         path: Vec<usize>,
         field_ty: Ty<'tcx>,
-        pointee: Ty<'tcx>,
-        local_idx: usize,
-        idx: usize,
         elem_alloc: &mut FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)>,
-        is_raw_ptr: bool,
-        nn_fresh_prefix: &str,
-    ) {
+    ) -> bool {
+        let (pointee, is_raw_ptr) = match field_ty.kind() {
+            TyKind::RawPtr(inner, _) => (*inner, true),
+            _ => match self.transparent_wrapped_ptr_pointee(field_ty) {
+                Some(pointee) => (pointee, false),
+                None => return false,
+            },
+        };
         let source = if is_raw_ptr {
-            self.raw_slice_len_source(pointee, &format!("slice_len_{}_{}", local_idx, idx))
+            self.raw_slice_len_source(pointee, "slice_len")
         } else {
             self.symbolic_enum_pointer_field_source(field_ty)
         };
@@ -164,7 +163,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // offset into a sibling's — otherwise `left_child.node` and
         // `right_child.node` would alias the same `LeafNode`, losing the per-node
         // `Init`/`Allocated` provenance.
-        if is_raw_ptr && let Some(&(existing_alloc, ref base)) = elem_alloc.get(&pointee) {
+        let (field_term, provenance) = if is_raw_ptr && let Some(&(existing_alloc, ref base)) = elem_alloc.get(&pointee) {
             // Byte-accurate element size (`sizeof_T` for a generic `T`) so the
             // field's offset is a multiple of `align_T` (via the layout
             // constraint `sizeof_T % align_T == 0` established by `align_sym`).
@@ -173,36 +172,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // `ptr + len·sizeof_T`).
             let elem_align = self.align_sym(pointee);
             let elem_size = self.size_sym(pointee);
-            let len_term = self.fresh_int(&format!("field_len_{}_{}", local_idx, idx));
+            let len_term = self.fresh_int("field_len");
             self.path_state.constraints.assertions
                 .push(len_term.ge(&Int::from_u64(self.z3_ctx, 0)));
             let prost_offset = Int::mul(self.z3_ctx, &[&len_term, &elem_size]);
             let field_term = Int::add(self.z3_ctx, &[base, &prost_offset]);
             invariants.align_n = Some(elem_align);
-            self.set_field_value(
-                local,
-                path,
-                VmValue {
-                    z3_term: field_term,
-                    ty: field_ty,
-                    provenance: Some(Provenance {
-                        alloc_id: existing_alloc,
-                        offset: prost_offset.clone(),
-                        offset_kind: Some(OffsetKind::Element {
-                            index: len_term.clone(),
-                            stride: elem_size.clone(),
-                        }),
-                    }),
-                    facts: invariants,
-                    source,
-                },
-            );
+            let provenance = Provenance {
+                alloc_id: existing_alloc,
+                offset: prost_offset,
+                offset_kind: Some(OffsetKind::Element { index: len_term, stride: elem_size }),
+            };
+            (field_term, provenance)
         } else {
             // Neither a raw pointer nor a transparent wrapper guarantees the
             // pointee's alignment; a declared invariant may establish it later.
             let field_align = Int::from_u64(self.z3_ctx, 1);
             let tail = (!is_raw_ptr).then(|| self.unsized_tail_layout(pointee)).flatten();
-            let tail_len = tail.map(|_| self.fresh_int(&format!("field_len_{}_{}", local_idx, idx)));
+            let tail_len = tail.map(|_| self.fresh_int("field_len"));
             let max_size = if is_raw_ptr {
                 let s = self.fresh_int("raw_target_size");
                 self.path_state.constraints.assertions.push(s.ge(&Int::from_u64(self.z3_ctx, 0)));
@@ -241,24 +228,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field_term = if is_raw_ptr {
                 field_base
             } else {
-                self.fresh_int(&format!("{}_{}_{}", nn_fresh_prefix, local_idx, idx))
+                self.fresh_int("pointer_field")
             };
-            self.set_field_value(
-                local,
-                path,
-                VmValue {
-                    z3_term: field_term,
-                    ty: field_ty,
-                    provenance: Some(Provenance {
-                        alloc_id: field_alloc_id,
-                        offset: Int::from_u64(self.z3_ctx, 0),
-                        offset_kind: None,
-                    }),
-                    facts: invariants,
-                    source,
-                },
-            );
-        }
+            let provenance = Provenance {
+                alloc_id: field_alloc_id,
+                offset: Int::from_u64(self.z3_ctx, 0),
+                offset_kind: None,
+            };
+            (field_term, provenance)
+        };
+        self.set_field_value(local, path, VmValue { z3_term: field_term, ty: field_ty, provenance: Some(provenance), facts: invariants, source });
+        true
     }
 
     fn unsized_tail_layout(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, u64)> {
@@ -304,23 +284,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if adt_def.is_enum() {
             return;
         }
-        let local_idx = local.as_usize();
         let variant = adt_def.non_enum_variant();
         for (idx, field_def) in variant.fields.iter().enumerate() {
             let field_ty: Ty<'tcx> =
                 mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
-            if let TyKind::RawPtr(inner, _) = field_ty.kind() {
-                self.init_ptr_field(
-                    local, path, field_ty, *inner, local_idx, idx, elem_alloc, true, "field_nn",
-                );
-                continue;
-            }
-            if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
-                self.init_ptr_field(
-                    local, path, field_ty, pointee, local_idx, idx, elem_alloc, false, "field_nn",
-                );
+            if self.init_ptr_field(local, path.clone(), field_ty, elem_alloc) {
                 continue;
             }
             if let TyKind::Adt(inner_adt, _) = field_ty.kind()
@@ -328,7 +298,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.decompose_adt_fields(local, path, field_ty, elem_alloc);
                     continue;
                 }
-            let field_term = self.fresh_int(&format!("field_{}_{}", local_idx, idx));
+            let field_term = self.fresh_int("field");
             self.set_field_value(
                 local,
                 path,
