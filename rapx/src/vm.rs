@@ -23,9 +23,9 @@ mod pointer_arithmetic;
 pub(crate) mod range;
 pub(crate) mod region;
 pub(crate) mod state;
-mod step;
+mod relevant_item;
 pub(crate) use integer::u128_term;
-pub(crate) use step::RelevantItem;
+pub(crate) use relevant_item::RelevantItem;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};

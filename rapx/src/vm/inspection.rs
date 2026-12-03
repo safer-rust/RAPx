@@ -1,24 +1,14 @@
-//! VM observations and optional tracing used by verification and other checkers.
-
-use std::cell::{Ref, RefCell};
+//! VM observations used by verification and other checkers.
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Local, ty::Ty};
 use z3::ast::Int;
 
-use crate::vm::{VmExecutor, diagnostics::Diagnostics, state::{AllocId, MemoryEvent, VmValue}};
+use crate::vm::{VmExecutor, diagnostics::Diagnostics, state::{AllocId, VmValue}};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn diagnostics(&self) -> &Diagnostics {
         &self.path_state.diagnostics
-    }
-
-    pub(crate) fn recover_copy_memory_target(&mut self, before: &Diagnostics) {
-        self.path_state.diagnostics.recover_copy_memory_target(before);
-    }
-
-    pub(crate) fn recover_missing_mir(&mut self, before: &Diagnostics) {
-        self.path_state.diagnostics.recover_missing_mir(before);
     }
 
     pub(crate) fn current_def_id(&self) -> DefId {
@@ -49,13 +39,5 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 && fact.slice_alloc == slice_val.provenance_alloc_id()
                 && fact.index_term == index_val.z3_term
         }))
-    }
-
-    pub(crate) fn enable_memory_events(&mut self) {
-        self.path_state.memory_events = Some(RefCell::default());
-    }
-
-    pub(crate) fn memory_events(&self) -> Option<Ref<'_, Vec<MemoryEvent>>> {
-        self.path_state.memory_events.as_ref().map(RefCell::borrow)
     }
 }

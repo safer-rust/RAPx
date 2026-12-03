@@ -1,5 +1,7 @@
 //! Symbolic memory model for the VM.
 
+use std::cell::{Ref, RefCell};
+
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
@@ -10,10 +12,18 @@ use rustc_middle::{
 };
 use z3::{Context, Sort, ast::{Array, Ast, Bool, Int}};
 
-use super::state::{AllocId, AllocKind, Allocation, AllocBoundFact, ElementTy, MemoryContent, MemoryUnit, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, ARRAY_INDEX_MAX};
+use super::state::{AllocId, AllocKind, Allocation, AllocBoundFact, ElementTy, MemoryContent, MemoryEvent, MemoryUnit, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, ARRAY_INDEX_MAX};
 use super::integer;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn enable_memory_events(&mut self) {
+        self.path_state.memory_events = Some(RefCell::default());
+    }
+
+    pub(crate) fn memory_events(&self) -> Option<Ref<'_, Vec<MemoryEvent>>> {
+        self.path_state.memory_events.as_ref().map(RefCell::borrow)
+    }
+
     /// Whether a pointer permits a write on this path; zero-byte writes do not access memory.
     pub(crate) fn permits_write(&self, pointer: &VmValue<'z3, 'tcx>, count: Option<&Int<'z3>>, caller: DefId) -> bool {
         if count.is_some_and(|count| self.path_implies(&count._eq(&Int::from_u64(self.z3_ctx, 0)))) {

@@ -4,6 +4,7 @@ use crate::compat::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
+use super::VmExecutor;
 
 /// Source location of the MIR item currently being replayed.
 #[derive(Clone, Copy, Debug)]
@@ -160,5 +161,15 @@ impl Diagnostics {
     pub(crate) fn merge_inline_fallback(&mut self, explored: &Self) {
         self.missing_mir.extend(explored.missing_mir.iter().cloned());
         self.incomplete_inline_branch = true;
+    }
+}
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn recover_copy_memory_target(&mut self, before: &Diagnostics) {
+        self.path_state.diagnostics.recover_copy_memory_target(before);
+    }
+
+    pub(crate) fn recover_missing_mir(&mut self, before: &Diagnostics) {
+        self.path_state.diagnostics.recover_missing_mir(before);
     }
 }
