@@ -133,7 +133,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let mut facts = ValueFacts::default();
         if self.materialize_container_without_mir(destination, ty, destination.as_usize(), &mut facts)
-            || self.init_struct_param(destination, ty, destination.as_usize(), &mut facts)
+            || self.init_struct_param(destination)
         {
             if box_new
                 && let Some(operand) = first_operand

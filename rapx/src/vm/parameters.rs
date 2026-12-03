@@ -1,27 +1,27 @@
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
-    ty::{Ty, TyKind},
+    ty::{GenericParamDefKind, Mutability, Ty, TyKind},
 };
 use z3::ast::Int;
 
-use crate::def_ids::type_ids;
 use crate::compat::FxHashMap;
+use crate::def_ids::{strips_to_maybe_uninit, type_ids};
 use crate::util::mir_utils;
 
-use super::state::{AllocId, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::region::fn_arg_ty;
+use super::state::{
+    shared_ref_is_read_only, AllocId, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Initialize an ADT parameter as symbolic fields for field-level checking.
-    pub(super) fn init_struct_param(
-        &mut self,
-        local: Local,
-        ty: Ty<'tcx>,
-        local_idx: usize,
-        invariants: &mut ValueFacts<'z3>,
-    ) -> bool {
-        let rustc_middle::ty::TyKind::Adt(adt_def, _) = ty.kind() else {
+    /// Initialize an ADT local, decomposing struct fields into symbolic values.
+    /// Both function parameters and modeled constructor results use their MIR local's type.
+    pub(super) fn init_struct_param(&mut self, local: Local) -> bool {
+        let ty = self.body().local_decls[local].ty;
+        let TyKind::Adt(adt_def, _) = ty.kind() else {
             return false;
         };
+        let local_idx = local.as_usize();
         if adt_def.is_enum() {
             let term = self.fresh_int(&format!("param_{}", local_idx));
             self.set_local(
@@ -30,7 +30,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     z3_term: term,
                     ty,
                     provenance: None,
-                    facts: invariants.clone(),
+                    facts: ValueFacts::default(),
                     source: ValueSource::None,
                 },
             );
@@ -85,7 +85,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         local_idx: usize,
         invariants: &mut ValueFacts<'z3>,
     ) -> bool {
-        let rustc_middle::ty::TyKind::Adt(adt_def, substs) = ty.kind() else {
+        let TyKind::Adt(adt_def, substs) = ty.kind() else {
             return false;
         };
         let is_vec = type_ids::is_std_vec(adt_def.did());
@@ -200,7 +200,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         local_idx: usize,
         invariants: &mut ValueFacts<'z3>,
     ) -> bool {
-        let rustc_middle::ty::TyKind::Array(elem_ty, const_len) = ty.kind() else {
+        let TyKind::Array(elem_ty, const_len) = ty.kind() else {
             return false;
         };
         let n: Option<usize> = mir_utils::eval_array_len(self.tcx, const_len).map(|v| v as usize);
@@ -245,30 +245,30 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         local_idx: usize,
         invariants: &mut ValueFacts<'z3>,
     ) -> bool {
-        let rustc_middle::ty::TyKind::Ref(..) = ty.kind() else {
+        let TyKind::Ref(..) = ty.kind() else {
             return false;
         };
-        let precise_pointee = crate::vm::region::fn_arg_ty(
+        let precise_pointee = fn_arg_ty(
             self.tcx,
             self.path_state.current_frame.current_def_id,
             local_idx - 1,
         )
         .and_then(|precise_ty| match precise_ty.kind() {
-            rustc_middle::ty::TyKind::Ref(_, inner, _) => Some(*inner),
+            TyKind::Ref(_, inner, _) => Some(*inner),
             _ => None,
         });
         let pointee_ty = precise_pointee.unwrap_or_else(|| {
-            if let rustc_middle::ty::TyKind::Ref(_, inner_ty, _) = ty.kind() {
+            if let TyKind::Ref(_, inner_ty, _) = ty.kind() {
                 *inner_ty
             } else {
                 ty
             }
         });
-        invariants.read_only = super::state::shared_ref_is_read_only(ty);
+        invariants.read_only = shared_ref_is_read_only(ty);
         // `&MaybeUninit<T>` / `&[MaybeUninit<T>]` carry no validity invariant —
         // the content need not be initialized — so do not claim `Init` for them
         // (the content property reduces to `Typed`).
-        let pointee_is_maybe_uninit = crate::def_ids::strips_to_maybe_uninit(pointee_ty);
+        let pointee_is_maybe_uninit = strips_to_maybe_uninit(pointee_ty);
 
         invariants.non_null = true;
         if !pointee_is_maybe_uninit {
@@ -280,7 +280,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // validity (see std-subsumption.rs).
         invariants.in_bounds = true;
 
-        if let rustc_middle::ty::TyKind::Slice(elem_ty) = pointee_ty.kind() {
+        if let TyKind::Slice(elem_ty) = pointee_ty.kind() {
             let elem_size = self.size_of_ty(*elem_ty);
             let len = self.fresh_integer_input(
                 &format!("slice_len_{}", local_idx),
@@ -346,7 +346,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return true;
         }
 
-        let (pointee_alloc_id, pointee_base) = if let rustc_middle::ty::TyKind::Array(elem_ty, const_len) = pointee_ty.kind() {
+        let (pointee_alloc_id, pointee_base) = if let TyKind::Array(elem_ty, const_len) = pointee_ty.kind() {
             let n = self.const_len_term(const_len);
             let elem_size = self.size_sym(*elem_ty);
             let elem_align = self.align_sym(*elem_ty);
@@ -379,7 +379,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // Keep a shared symbolic value for an immutable scalar referent. A
         // dereference and a later comparison trait call must observe the same
         // value; the pointer address itself is not the scalar value.
-        if matches!(ty.kind(), TyKind::Ref(_, _, rustc_middle::ty::Mutability::Not))
+        if matches!(ty.kind(), TyKind::Ref(_, _, Mutability::Not))
             && matches!(pointee_ty.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Char)
         {
             let scalar = self.fresh_integer_input(&format!("ref_arg_{local_idx}_value"), pointee_ty);
@@ -393,14 +393,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             );
         }
 
-        if let rustc_middle::ty::TyKind::Adt(adt_def, substs) = pointee_ty.kind()
+        if let TyKind::Adt(adt_def, substs) = pointee_ty.kind()
             && !adt_def.is_enum() {
                 let variant = adt_def.non_enum_variant();
                 let mut elem_alloc: FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)> =
                     FxHashMap::default();
                 for (idx, field_def) in variant.fields.iter().enumerate() {
                     let field_ty: Ty<'tcx> = mir_utils::field_ty(self.tcx, field_def, substs);
-                    if let rustc_middle::ty::TyKind::RawPtr(inner, _) = field_ty.kind() {
+                    if let TyKind::RawPtr(inner, _) = field_ty.kind() {
                         self.init_ptr_field(
                             local,
                             vec![idx],
@@ -424,21 +424,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             false,
                             "ref_field",
                         );
-                    } else if let rustc_middle::ty::TyKind::Ref(region, pointee, _) =
+                    } else if let TyKind::Ref(region, pointee, _) =
                         field_ty.kind()
                     {
                         let elem_ty = match pointee.kind() {
-                            rustc_middle::ty::TyKind::Slice(e) => *e,
+                            TyKind::Slice(e) => *e,
                             _ => *pointee,
                         };
                         self.materialize_external_field(local, idx, field_ty, elem_ty, Some(*region));
-                    } else if let rustc_middle::ty::TyKind::Slice(elem_ty) = field_ty.kind() {
+                    } else if let TyKind::Slice(elem_ty) = field_ty.kind() {
                         // DST slice field (e.g. `CStr { inner: [u8] }`): model it
                         // as an external allocation so its length stays symbolic
                         // instead of defaulting to a single element (which would
                         // make `inner.len()` == 1).
                         self.materialize_external_field(local, idx, field_ty, *elem_ty, None);
-                    } else if let rustc_middle::ty::TyKind::Adt(adt, substs) = field_ty.kind() {
+                    } else if let TyKind::Adt(adt, substs) = field_ty.kind() {
                         // A heap-backed smart-pointer field (`Box<[T]>`, `Vec<T>`)
                         // inside a referenced struct: materialize the pointee
                         // allocation so field access (e.g. `self.buckets.iter()`)
@@ -448,18 +448,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             && let Some(pointee) = substs.first().and_then(|s| s.as_type())
                             {
                                 let elem_ty = match pointee.kind() {
-                                    rustc_middle::ty::TyKind::Slice(e) => *e,
+                                    TyKind::Slice(e) => *e,
                                     _ => pointee,
                                 };
                                 self.materialize_external_field(local, idx, field_ty, elem_ty, None);
                             }
                     } else if matches!(
                         field_ty.kind(),
-                        rustc_middle::ty::TyKind::Uint(_)
-                            | rustc_middle::ty::TyKind::Int(_)
-                            | rustc_middle::ty::TyKind::Float(_)
-                            | rustc_middle::ty::TyKind::Bool
-                            | rustc_middle::ty::TyKind::Char
+                        TyKind::Uint(_)
+                            | TyKind::Int(_)
+                            | TyKind::Float(_)
+                            | TyKind::Bool
+                            | TyKind::Char
                     ) {
                         // Scalar field (e.g. `size: usize`) inside a referenced
                         // struct. Materialize a fresh symbolic value so that field
@@ -553,7 +553,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // Create the layout terms of every type parameter now, so entry
             // facts and checks read the same `sizeof_T`, not a fallback.
             let param = generics.param_at(index, self.tcx);
-            if matches!(param.kind, rustc_middle::ty::GenericParamDefKind::Type { .. }) {
+            if matches!(param.kind, GenericParamDefKind::Type { .. }) {
                 let ty = Ty::new_param(self.tcx, param.index, param.name);
                 self.size_sym(ty);
                 self.align_sym(ty);
@@ -572,7 +572,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
             let mut invariants = ValueFacts::default();
             if local_idx <= arg_count {
-                if self.init_struct_param(local, ty, local_idx, &mut invariants) {
+                if self.init_struct_param(local) {
                     continue;
                 }
                 if self.init_reference_param(local, ty, local_idx, &mut invariants) {
@@ -580,11 +580,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 let is_scalar = matches!(
                     ty.kind(),
-                    rustc_middle::ty::TyKind::Uint(_)
-                        | rustc_middle::ty::TyKind::Int(_)
-                        | rustc_middle::ty::TyKind::Float(_)
-                        | rustc_middle::ty::TyKind::Bool
-                        | rustc_middle::ty::TyKind::Char
+                    TyKind::Uint(_)
+                        | TyKind::Int(_)
+                        | TyKind::Float(_)
+                        | TyKind::Bool
+                        | TyKind::Char
                 );
                 if is_scalar {
                     let val = self.fresh_int(&format!("arg_{}", local_idx));
@@ -600,7 +600,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                     continue;
                 }
-                if let rustc_middle::ty::TyKind::RawPtr(pointee, _mutbl) = ty.kind() {
+                if let TyKind::RawPtr(pointee, _mutbl) = ty.kind() {
                     let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
                     let pointee_align = self.align_sym(*pointee);
                     let (alloc_id, base) =
@@ -639,7 +639,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             let term = match ty.kind() {
-                rustc_middle::ty::TyKind::Ref(..) | rustc_middle::ty::TyKind::RawPtr(..) => {
+                TyKind::Ref(..) | TyKind::RawPtr(..) => {
                     self.local_address(local)
                 }
                 _ => self.fresh_int(&format!("local_{}", local_idx)),
