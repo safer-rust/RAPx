@@ -1,11 +1,12 @@
 //! Symbolic VM state and execution rules.
 
 pub(crate) mod constructor_policy;
-mod pointer_fields;
+mod constraints;
 mod contract;
 pub(crate) mod diagnostics;
 pub(crate) mod display;
 pub(crate) mod exec;
+mod frame;
 pub(crate) mod inline;
 pub(crate) mod integer;
 mod iterator;
@@ -14,11 +15,12 @@ pub(crate) mod memory;
 pub(crate) mod method_cache;
 mod mir_rules;
 pub(crate) mod parameters;
-mod pointer_arithmetic;
+mod pointer;
 mod slice;
 pub(crate) mod liveness;
 pub(crate) mod state;
 mod relevant_item;
+mod value;
 pub(crate) use integer::u128_term;
 pub(crate) use relevant_item::RelevantItem;
 

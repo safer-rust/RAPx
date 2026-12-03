@@ -6,7 +6,8 @@
 use super::state::{VmExecutor, VmValue};
 use crate::compat::{FxHashSet, MirTerminatorExt};
 use crate::util::mir_utils;
-use rustc_middle::{mir::{BinOp, Operand, UnOp}, ty::Ty};
+use rustc_abi::VariantIdx;
+use rustc_middle::{mir::{BinOp, Operand, UnOp}, ty::{Ty, TyKind}};
 use z3::{
     AstKind, Config, Context, DeclKind, Params, SatResult, Solver, Tactic,
     ast::{Ast, BV, Bool, Dynamic, Int},
@@ -804,4 +805,67 @@ pub(crate) fn prove_symbolic_division_bound<'z3>(
         pending.extend(term.children());
     }
     false
+}
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Resolve integer width from the analysis target, including `isize`/`usize`.
+    pub(crate) fn integer_layout(&self, ty: Ty<'tcx>) -> Option<IntLayout> {
+        let signed = match ty.kind() {
+            TyKind::Int(_) => true,
+            TyKind::Uint(_) => false,
+            _ => return None,
+        };
+        let (_, bytes) = mir_utils::type_layout(self.tcx, self.path_state.current_frame.current_def_id, ty)?;
+        let bits = u16::try_from(bytes.checked_mul(8)?).ok()?;
+        IntLayout::new(bits, signed)
+    }
+
+    pub(crate) fn scalar_bits_term(&self, ty: Ty<'tcx>, bits: u128) -> Option<Int<'z3>> {
+        if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
+            return self
+                .integer_layout(ty)
+                .map(|layout| layout.from_bits(self.z3_ctx, bits));
+        }
+        let bytes = self.size_of_ty(ty);
+        if bytes == 0 || bytes > 16 {
+            return None;
+        }
+        if bytes == 16 {
+            return Some(u128_term(self.z3_ctx, bits));
+        }
+        u64::try_from(bits)
+            .ok()
+            .map(|unsigned| Int::from_u64(self.z3_ctx, unsigned))
+    }
+
+    pub(crate) fn enum_discriminant_term(
+        &self,
+        ty: Ty<'tcx>,
+        variant: VariantIdx,
+    ) -> Option<Int<'z3>> {
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return None;
+        };
+        if !adt.is_enum() {
+            return None;
+        }
+        let discr = adt.discriminant_for_variant(self.tcx, variant);
+        self.scalar_bits_term(discr.ty, discr.val)
+    }
+
+    /// Constrain an incoming machine integer at its introduction. The original
+    /// symbol keeps this domain after its parameter local is overwritten.
+    pub(crate) fn fresh_integer_input(&mut self, prefix: &str, ty: Ty<'tcx>) -> Int<'z3> {
+        let term = Int::fresh_const(self.z3_ctx, prefix);
+        self.constrain_integer_input(&term, ty);
+        term
+    }
+
+    pub(crate) fn constrain_integer_input(&mut self, term: &Int<'z3>, ty: Ty<'tcx>) {
+        if let Some(layout) = self.integer_layout(ty) {
+            self.path_state.constraints
+                .assertions
+                .push(layout.in_domain(self.z3_ctx, term));
+        }
+    }
 }

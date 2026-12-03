@@ -177,3 +177,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.diagnostics.recover_missing_mir(before);
     }
 }
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn record_unsupported(&mut self, operation: &str) {
+        let location = self.path_state.diagnostics.location_label(self.tcx);
+        self.path_state.diagnostics.record_unsupported(location.as_deref(), operation);
+    }
+
+    pub(crate) fn record_unsupported_effect(&mut self, effect: &str) {
+        let location = self.path_state.diagnostics.location_label(self.tcx);
+        self.path_state.diagnostics.record_unsupported_effect(location.as_deref(), effect);
+    }
+
+    pub(crate) fn record_missing_mir(&mut self, callee: DefId) {
+        let location = self.path_state.diagnostics.location_label(self.tcx);
+        self.path_state.diagnostics.record_missing_mir(location.as_deref(), &self.tcx.def_path_str(callee));
+    }
+}

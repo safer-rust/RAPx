@@ -1,0 +1,413 @@
+//! Current and saved MIR frames, with inline-call scratch state.
+
+use rustc_hir::def_id::DefId;
+use rustc_middle::{mir::{Body, Local}, ty::{Ty, TyKind}};
+use z3::ast::Int;
+
+use crate::compat::FxHashMap;
+use crate::def_ids::type_ids;
+use super::{state::{AllocId, ARRAY_INDEX_MAX}, value::VmValue, VmExecutor};
+
+/// Scratch state shared by recursive inlining and path replay.
+/// Recursive inlining saves caller bindings on the Rust call stack; path replay
+/// saves them with the caller frame in [`SavedCallerFrame`].
+///
+/// # Deferring `&mut` writes across the inline frame
+///
+/// While the callee runs, the caller's `local_alloc` (the name → allocation
+/// binding) is parked in the saved [`FrameState`], so a write through a `&mut`
+/// argument cannot resolve the caller referent local by address and land in its
+/// field values immediately.  `arg_referents` pre-resolves (before `enter_frame`)
+/// which caller local each `&mut` argument points at, and `deferred_field_writes`
+/// collects the writes to replay once the caller is restored:
+///
+/// ```text
+/// struct Foo { field: i32 }
+/// fn bar(foo: &mut Foo) { foo.field = 1; }   // inlined callee
+/// fn main() {
+///     let mut x = Foo { field: 0 };
+///     bar(&mut x);                            // inline `bar`
+/// }
+/// ```
+///
+/// 1. Enter `bar`: `enter_frame` parks `main`'s local_alloc; `arg_referents[0] = x`.
+/// 2. Run `bar`: `foo.field = 1` (`(*foo).field`) can no longer resolve `x` by
+///    address (the caller's address map is gone), so it pushes `(x, [0], 1)`.
+/// 3. Exit `bar`: `restore_frame` brings `main`'s local_alloc back, then the deferred
+///    write is replayed, giving `x.field == 1`.
+#[derive(Default, Clone)]
+pub(crate) struct InlineCtx<'z3, 'tcx> {
+    /// Recursive inlining depth, bounded by `MAX_INLINE_DEPTH`.
+    pub inline_depth: usize,
+    /// The inlined callee has a generic-dependent constant call operand and an unresolved type argument.
+    pub symbolic_generic_const_inline: bool,
+    /// Whether a truncated inline stopped this path's MIR replay.
+    pub inline_truncated: bool,
+    /// Caller referent local for each inlined callee argument.
+    pub arg_referents: Vec<Option<Local>>,
+    /// `(caller local, field path, value)` writes replayed after frame restoration.
+    pub deferred_field_writes: Vec<(Local, Vec<usize>, VmValue<'z3, 'tcx>)>,
+    /// Alternative VM states produced by inline branches.
+    pub pending_states: Vec<Box<VmExecutor<'z3, 'tcx>>>,
+}
+
+/// The frame-scoped subset of [`VmExecutor`]: the name → allocation binding keyed
+/// by MIR `Local`, which the callee reuses, so it must be swapped out for the
+/// duration of an inlined callee and swapped back afterwards.
+///
+/// # Agent Rules
+/// Do not add new fields without human approval.
+#[derive(Clone)]
+pub(crate) struct FrameState<'tcx> {
+    /// Function executed by this frame.
+    pub(crate) current_def_id: DefId,
+    /// Optimized MIR with this frame's selected generic arguments substituted, if available.
+    pub(crate) instantiated_body: Option<&'tcx Body<'tcx>>,
+    /// Stack allocation backing each MIR local and its field values.
+    pub(crate) local_alloc: FxHashMap<Local, AllocId>,
+}
+
+/// Caller state parked during a path-replay call.
+#[derive(Clone)]
+pub(crate) struct SavedCallerFrame<'z3, 'tcx> {
+    /// Caller MIR frame restored when the inlined callee returns.
+    pub(crate) frame: FrameState<'tcx>,
+    /// Caller arguments used to bind trait-method `ensures` after inlining.
+    pub(crate) postcondition_args: Vec<crate::contract::place::CallArgBinding>,
+    /// Caller frame's argument referents restored on return.
+    pub(crate) arg_referents: Vec<Option<Local>>,
+    /// Caller frame's pending field writes restored on return.
+    pub(crate) deferred_writes: Vec<(Local, Vec<usize>, VmValue<'z3, 'tcx>)>,
+}
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    pub(crate) fn current_def_id(&self) -> DefId {
+        self.path_state.current_frame.current_def_id
+    }
+
+    pub(crate) fn local_alloc_id(&self, local: Local) -> Option<AllocId> {
+        self.path_state.current_frame.local_alloc.get(&local).copied()
+    }
+
+    pub(crate) fn local_allocations(&self) -> impl Iterator<Item = (Local, AllocId)> + '_ {
+        self.path_state.current_frame.local_alloc.iter().map(|(&local, &id)| (local, id))
+    }
+
+    /// MIR for the current frame, preferring its selected generic instantiation.
+    pub(crate) fn body(&self) -> &'tcx Body<'tcx> {
+        self.body_for(self.path_state.current_frame.current_def_id)
+    }
+
+    pub(crate) fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {
+        if def_id == self.path_state.current_frame.current_def_id
+            && let Some(body) = self.path_state.current_frame.instantiated_body
+        {
+            body
+        } else if def_id == self.target_def_id
+            && let Some(body) = &self.instantiated_target_body
+        {
+            body
+        } else {
+            self.tcx.optimized_mir(def_id)
+        }
+    }
+
+    /// MIR for the verification target, preferring its selected generic instantiation.
+    pub(crate) fn target_body(&self) -> &rustc_middle::mir::Body<'tcx> {
+        self.instantiated_target_body
+            .unwrap_or_else(|| self.tcx.optimized_mir(self.target_def_id))
+    }
+
+    /// Capture the frame-scoped state before switching to an inlined callee.
+    ///
+    /// Both path replay and recursive inlining swap the function identity,
+    /// instantiated body, and local allocation bindings together.
+    pub(crate) fn enter_frame(
+        &mut self,
+        callee: DefId,
+        body: Option<&'tcx Body<'tcx>>,
+    ) -> FrameState<'tcx> {
+        std::mem::replace(
+            &mut self.path_state.current_frame,
+            FrameState {
+                current_def_id: callee,
+                instantiated_body: body,
+                local_alloc: FxHashMap::default(),
+            },
+        )
+    }
+
+    /// Look up the whole value bound to a MIR local (its `path == []` slot in
+    /// the allocation backing the local).
+    pub(crate) fn local_value(&self, local: Local) -> Option<&VmValue<'z3, 'tcx>> {
+        let alloc_id = *self.path_state.current_frame.local_alloc.get(&local)?;
+        let view_ty = self.body().local_decls[local].ty;
+        self.load_value(alloc_id, view_ty, &[])
+    }
+
+    /// Bind a whole value to a MIR local (store it at `path == []` in the
+    /// allocation backing the local, allocating that stack slot on demand).
+    pub(crate) fn set_local(&mut self, local: Local, value: VmValue<'z3, 'tcx>) {
+        self.ensure_local_allocation(local);
+        let alloc_id = self.path_state.current_frame.local_alloc[&local];
+        self.content_mut(alloc_id).facts.may_be_uninit = false;
+        let view_ty = self.body().local_decls[local].ty;
+        if matches!(view_ty.kind(), TyKind::Adt(def, _)
+            if type_ids::is_maybe_uninit_type(def.did()))
+        {
+            self.clear_write_evidence(alloc_id);
+            self.content_mut(alloc_id).facts.inner_uninit = false;
+        }
+        self.store_value(alloc_id, view_ty, vec![], value);
+    }
+
+    pub(crate) fn invalidate_indexed_array(&mut self, local: Local) {
+        let view_ty = self.body().local_decls[local].ty;
+        let mut element_ty = view_ty;
+        let mut is_array = false;
+        while let rustc_middle::ty::TyKind::Array(inner, _) = element_ty.kind() {
+            element_ty = *inner;
+            is_array = true;
+        }
+        if is_array && let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) {
+            let content = self.content_mut(alloc_id);
+            let was_tracked = content.indexed_elements_modified || !content.indexed_elements.is_empty();
+            content.indexed_elements.clear();
+            content.indexed_elements_modified = was_tracked;
+            content.values.retain(|(ty, path), _| *ty != view_ty || path.is_empty());
+        }
+    }
+
+    /// Mark a value and its backing allocation as initialized when both apply.
+    pub(crate) fn mark_initialized(&mut self, value: &mut VmValue<'z3, 'tcx>) {
+        value.facts.init = true;
+        if let Some(prov) = &value.provenance {
+            self.content_mut(prov.alloc_id).facts.initialized = true;
+        }
+    }
+
+    /// Get the symbolic address of a MIR local (its stack allocation's base).
+    pub(crate) fn local_address(&mut self, local: Local) -> Int<'z3> {
+        self.ensure_local_allocation(local);
+        let id = self.path_state.current_frame.local_alloc[&local];
+        self.path_state.mem_units[id.0].allocation.base.clone()
+    }
+
+    /// Get the value of a specific field within an aggregate local.
+    ///
+    /// Field values live in the allocation backing the local (the
+    /// memory-contents layer [`MemoryContent::values`]), keyed by the local's declared
+    /// type as the view type.  Returns `None` if the local has no allocation
+    /// (the field was never materialized).
+    pub(crate) fn field_value(&self, local: Local, path: &[usize]) -> Option<&VmValue<'z3, 'tcx>> {
+        let alloc_id = *self.path_state.current_frame.local_alloc.get(&local)?;
+        let view_ty = self.body().local_decls[local].ty;
+        self.load_value(alloc_id, view_ty, path).or_else(|| {
+            let mut candidates = vec![path.to_vec()];
+            for position in (0..path.len()).rev() {
+                if path[position] == ARRAY_INDEX_MAX {
+                    continue;
+                }
+                let alternatives = candidates.clone();
+                for mut candidate in alternatives {
+                    candidate[position] = ARRAY_INDEX_MAX;
+                    if let Some(value) = self.load_value(alloc_id, view_ty, &candidate) {
+                        return Some(value);
+                    }
+                    candidates.push(candidate);
+                }
+            }
+            None
+        })
+    }
+
+    /// Enumerate the field paths materialized for a local: every non-empty
+    /// `path` for which [`Self::field_value`] currently returns a value (the
+    /// local's allocation's fields under its declared view type).  The whole
+    /// value (`path == []`) is deliberately excluded — it is read via
+    /// [`Self::local_value`], not as a "field", so callers iterating fields do
+    /// not accidentally treat the whole value as a field projection.
+    pub(crate) fn field_paths(&self, local: Local) -> Vec<Vec<usize>> {
+        let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) else {
+            return Vec::new();
+        };
+        let view_ty = self.body().local_decls[local].ty;
+        self.path_state.mem_units[alloc_id.0]
+            .content
+            .values
+            .keys()
+            .filter(|(t, p)| *t == view_ty && !p.is_empty())
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// The declared type of `local` in `frame`'s body.
+    pub(crate) fn frame_local_ty(&self, frame: &FrameState<'tcx>, local: Local) -> Ty<'tcx> {
+        let body = frame
+            .instantiated_body
+            .or_else(|| {
+                (frame.current_def_id == self.target_def_id)
+                    .then_some(self.instantiated_target_body)
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.tcx.optimized_mir(frame.current_def_id));
+        body.local_decls[local].ty
+    }
+
+    /// Enumerate the field paths materialized for `local` in a saved caller
+    /// `frame`. Field values live in the path-scoped [`MemoryContent::values`], so they
+    /// are read via `frame`'s `local_alloc` and declared type.
+    pub(crate) fn frame_field_paths(
+        &self,
+        frame: &FrameState<'tcx>,
+        local: Local,
+    ) -> Vec<Vec<usize>> {
+        let Some(&alloc_id) = frame.local_alloc.get(&local) else {
+            return Vec::new();
+        };
+        let view_ty = self.frame_local_ty(frame, local);
+        self.path_state.mem_units[alloc_id.0]
+            .content
+            .values
+            .keys()
+            .filter(|(t, p)| *t == view_ty && !p.is_empty())
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// Read a field of `local` in a saved caller `frame`.
+    pub(crate) fn frame_field_value(
+        &self,
+        frame: &FrameState<'tcx>,
+        local: Local,
+        path: &[usize],
+    ) -> Option<&VmValue<'z3, 'tcx>> {
+        let alloc_id = *frame.local_alloc.get(&local)?;
+        let view_ty = self.frame_local_ty(frame, local);
+        self.load_value(alloc_id, view_ty, path)
+    }
+
+    /// Read the whole value of `local` in a saved caller `frame` (its
+    /// `path == []` slot). The value lives in the path-scoped [`MemoryContent::values`],
+    /// while the name → allocation binding lives in the saved `frame`.
+    pub(crate) fn frame_local_value(
+        &self,
+        frame: &FrameState<'tcx>,
+        local: Local,
+    ) -> Option<&VmValue<'z3, 'tcx>> {
+        let alloc_id = *frame.local_alloc.get(&local)?;
+        let view_ty = self.frame_local_ty(frame, local);
+        self.load_value(alloc_id, view_ty, &[])
+    }
+
+    /// Enumerate `(local, whole value)` for every local with a materialized
+    /// whole value (its `path == []` slot). This is the whole-value counterpart
+    /// to [`Self::field_paths`], used where code used to iterate `locals`.
+    pub(crate) fn all_local_values(&self) -> Vec<(Local, &VmValue<'z3, 'tcx>)> {
+        self.path_state.current_frame
+            .local_alloc
+            .keys()
+            .copied()
+            .filter_map(|local| self.local_value(local).map(|value| (local, value)))
+            .collect()
+    }
+
+    /// The field carrying an owned value's heap pointer (`Box`/`Vec`/`String`'s
+    /// owning pointer field), located generically via
+    /// [`Self::container_ptr_field`] (e.g. `Box` → `[0, 0]`, `Vec` → `[0, 0, 0]`).
+    /// Falls back to a unique materialized field with heap provenance for
+    /// owners whose deep `NonNull` leaf was not explicitly materialized (e.g. a
+    /// `Box` produced by `into_boxed_slice`, which only records the whole value).
+    pub(crate) fn owner_ptr_field(&self, local: Local) -> Option<&VmValue<'z3, 'tcx>> {
+        let ty = self.body().local_decls[local].ty;
+        let path = self.container_ptr_field(ty)?;
+        self.pointer_ownership_at_path(ty, &path)?;
+        if let Some(v) = self.field_value(local, &path).filter(|v| v.provenance_alloc_id().is_some()) {
+            return Some(v);
+        }
+        let mut fields = self.field_paths(local).into_iter().filter_map(|path| self.field_value(local, &path))
+            .filter(|value| value.provenance_alloc_id().is_some());
+        let field = fields.next()?;
+        fields.next().is_none().then_some(field)
+    }
+
+    /// Invalidate `local`'s owner-field provenance (mark it moved-out after a
+    /// whole-place move), so a later `Owning` check does not treat it as a
+    /// second owner of the heap allocation it no longer owns.
+    pub(crate) fn invalidate_owner_field(&mut self, local: Local) {
+        let ty = self.body().local_decls[local].ty;
+        for path in self.container_ptr_fields(ty) {
+            if self.pointer_ownership_at_path(ty, &path).is_none() { continue; }
+            if let Some(mut field) = self.field_value(local, &path).cloned() {
+                field.provenance = None;
+                self.set_field_value(local, path, field);
+            }
+        }
+    }
+
+    /// Set the value of a specific field within an aggregate local.
+    ///
+    /// Ensures the local has a backing allocation, then stores into the
+    /// memory-contents layer ([`MemoryContent::values`]) keyed by the local's declared
+    /// type as the view type.
+    pub(crate) fn set_field_value(
+        &mut self,
+        local: Local,
+        path: Vec<usize>,
+        value: VmValue<'z3, 'tcx>,
+    ) {
+        let view_ty = self.body().local_decls[local].ty;
+        self.ensure_local_allocation(local);
+        let alloc_id = self.path_state.current_frame.local_alloc[&local];
+        self.store_value(alloc_id, view_ty, path, value);
+    }
+
+    /// Discard slice bounds tied to a local whose index fields are being changed.
+    pub(crate) fn clear_index_bounds(&mut self, local: Local) {
+        let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) else { return };
+        let view_ty = self.body().local_decls[local].ty;
+        if let Some(whole) = self.content_mut(alloc_id).values.get_mut(&(view_ty, Vec::new())) {
+            whole.facts.index_bounds = None;
+        }
+    }
+
+    pub(crate) fn write_local_path(
+        &mut self,
+        local: Local,
+        path: Vec<usize>,
+        value: VmValue<'z3, 'tcx>,
+    ) {
+        let written_ty = value.ty;
+        let written_inner = matches!(self.body().local_decls[local].ty.kind(), TyKind::Adt(def, args)
+            if type_ids::is_maybe_uninit_type(def.did())
+                && args.first().and_then(|arg| arg.as_type()) == Some(value.ty))
+            && !path.is_empty()
+            && path.iter().all(|field| *field == 0)
+            && value.facts.init;
+        if !path.is_empty() { self.clear_index_bounds(local); }
+        if path.is_empty() {
+            self.invalidate_indexed_array(local);
+            self.invalidate_field_descendants(local, &[]);
+            self.set_local(local, value);
+        } else {
+            self.invalidate_field_descendants(local, &path);
+            self.set_field_value(local, path, value);
+            if written_inner && let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) {
+                self.content_mut(alloc_id).facts.written_pointee_ty = Some(written_ty);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_field_descendants(&mut self, local: Local, path: &[usize]) {
+        if let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) {
+            let view_ty = self.body().local_decls[local].ty;
+            self.content_mut(alloc_id)
+                .values
+                .retain(|(ty, stored_path), _| {
+                    *ty != view_ty
+                        || stored_path.len() <= path.len()
+                        || !stored_path.starts_with(path)
+                });
+        }
+    }
+}
