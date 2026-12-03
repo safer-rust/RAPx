@@ -14,7 +14,7 @@ use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmE
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Give a symbolic enum pointer field a discriminant independent of its payload.
     fn symbolic_enum_pointer_field_source(&mut self, ty: Ty<'tcx>) -> ValueSource<'z3> {
-        if self.transparent_enum_ptr_payload(ty).is_none() {
+        if self.transparent_enum_ptr_pointee(ty).is_none() {
             return ValueSource::None;
         }
         let TyKind::Adt(adt, _) = ty.kind() else { return ValueSource::None };

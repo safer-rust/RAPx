@@ -5,6 +5,7 @@ use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
 use crate::vm::state::{AllocId, AllocBoundFact, VmExecutor, VmValue};
+use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Ty, TyKind},
@@ -48,7 +49,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             match projection {
                 ContractProjection::Field { index } => fields.push(*index),
                 ContractProjection::Downcast { variant_index, .. } => {
-                    let payload = self.enum_payload_value(local, &fields, *variant_index)?;
+                    let enum_value = if fields.is_empty() {
+                        self.local_value(local)
+                    } else {
+                        self.field_value(local, &fields)
+                    }?;
+                    let mut payload_path = fields.clone();
+                    payload_path.push(0);
+                    let TyKind::Adt(adt, adt_args) = enum_value.ty.kind() else { return None };
+                    if !adt.is_enum() { return None; }
+                    let variant = adt.variants().get(VariantIdx::from_usize(*variant_index))?;
+                    let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, adt_args);
+                    let payload = self.field_value(local, &payload_path)
+                        .filter(|field| field.ty == payload_ty)
+                        .cloned()
+                        .or_else(|| self.transparent_enum_payload_value(enum_value, *variant_index))?;
                     if position + 1 == place.projections.len() { return Some(payload); }
                     fields.push(0);
                 }

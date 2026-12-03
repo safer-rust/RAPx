@@ -135,14 +135,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         })
     }
 
-    /// Return the variant and pointee when exactly one enum variant contains a transparent pointer struct.
-    pub(crate) fn transparent_enum_ptr_payload(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
-        let TyKind::Adt(adt, args) = ty.kind() else { return None };
-        if !adt.is_enum() { return None; }
+    /// Return the variant and pointee when exactly one enum variant contains
+    /// a transparent pointer struct.
+    pub(crate) fn transparent_enum_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return None;
+        };
+        if !adt.is_enum() {
+            return None;
+        }
         let mut candidates = adt.variants().iter_enumerated().filter_map(|(index, variant)| {
-            if variant.fields.len() != 1 { return None; }
+            if variant.fields.len() != 1 {
+                return None;
+            }
             let field_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
-            self.transparent_struct_ptr_pointee(field_ty).map(|pointee| (index.as_usize(), pointee))
+            self.transparent_struct_ptr_pointee(field_ty)
+                .map(|pointee| (index.as_usize(), pointee))
         });
         let candidate = candidates.next()?;
         candidates.next().is_none().then_some(candidate)
@@ -151,32 +159,31 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Return the pointee of a transparent pointer struct or an enum containing one.
     pub(crate) fn transparent_wrapped_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         self.transparent_struct_ptr_pointee(ty)
-            .or_else(|| self.transparent_enum_ptr_payload(ty).map(|(_, pointee)| pointee))
+            .or_else(|| self.transparent_enum_ptr_pointee(ty).map(|(_, pointee)| pointee))
     }
 
-    /// Read a variant's single payload, falling back to a unique pointer payload.
-    pub(crate) fn enum_payload_value(&self, local: Local, fields: &[usize], variant_index: usize) -> Option<VmValue<'z3, 'tcx>> {
-        let container = if fields.is_empty() { self.local_value(local) } else { self.field_value(local, fields) }?;
-        let TyKind::Adt(adt, args) = container.ty.kind() else { return None };
-        let variant = adt.variants().get(VariantIdx::from_usize(variant_index))?;
-        if variant.fields.len() != 1 { return None; }
-        let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
-        let mut payload_path = fields.to_vec();
-        payload_path.push(0);
-        if let Some(payload) = self.field_value(local, &payload_path)
-            && payload.ty == payload_ty
-        {
-            return Some(payload.clone());
+    /// Recover a transparent pointer payload when its field was not stored.
+    pub(crate) fn transparent_enum_payload_value(
+        &self,
+        enum_value: &VmValue<'z3, 'tcx>,
+        variant_index: usize,
+    ) -> Option<VmValue<'z3, 'tcx>> {
+        let (pointer_variant, _) = self.transparent_enum_ptr_pointee(enum_value.ty)?;
+        if pointer_variant != variant_index {
+            return None;
         }
-        let (pointer_variant, _) = self.transparent_enum_ptr_payload(container.ty)?;
-        if pointer_variant != variant_index { return None; }
-        container.provenance.as_ref()?;
+        enum_value.provenance.as_ref()?;
+        let TyKind::Adt(adt, args) = enum_value.ty.kind() else {
+            return None;
+        };
+        let variant = adt.variants().get(VariantIdx::from_usize(variant_index))?;
+        let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
         Some(VmValue {
-            z3_term: container.z3_term.clone(),
+            z3_term: enum_value.z3_term.clone(),
             ty: payload_ty,
-            provenance: container.provenance.clone(),
-            facts: container.facts.clone(),
-            source: container.source.field_offset_only(),
+            provenance: enum_value.provenance.clone(),
+            facts: enum_value.facts.clone(),
+            source: enum_value.source.field_offset_only(),
         })
     }
 

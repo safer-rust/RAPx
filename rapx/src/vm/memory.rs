@@ -2017,7 +2017,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     ProjectionElem::Field(index, _) => Some(index.as_usize()),
                     _ => None,
                 }).collect::<Vec<_>>();
-                if let Some(payload) = self.enum_payload_value(place.local, &fields, variant.as_usize())
+                let enum_value = if fields.is_empty() {
+                    self.local_value(place.local)
+                } else {
+                    self.field_value(place.local, &fields)
+                };
+                let mut payload_path = fields;
+                payload_path.push(0);
+                if let Some(payload) = enum_value.and_then(|value| {
+                    self.field_value(place.local, &payload_path)
+                        .filter(|field| field.ty == place_ty)
+                        .cloned()
+                        .or_else(|| self.transparent_enum_payload_value(value, variant.as_usize()))
+                })
                     && payload.ty == place_ty
                 {
                     return Some(payload);
