@@ -8,6 +8,7 @@ use z3::ast::{Ast, Int};
 
 use crate::contract::{PropertyKind, type_invariants::has_owner_ptr_invariant};
 use crate::def_ids::type_ids;
+use crate::limit::VM_CONTAINER_PTR_MAX_DEPTH;
 use crate::util::mir_utils;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
@@ -181,17 +182,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn collect_container_ptr_fields(&self, ty: Ty<'tcx>, prefix: Vec<usize>, depth: usize, paths: &mut Vec<Vec<usize>>) {
-        if depth > 4 { return; }
+        if depth >= VM_CONTAINER_PTR_MAX_DEPTH { return; }
         let TyKind::Adt(adt, substs) = ty.kind() else { return };
         if adt.is_enum() { return; }
         for (idx, field_def) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
-            if matches!(field_ty.kind(), TyKind::RawPtr(..))
-                || self.transparent_raw_ptr_pointee(field_ty).is_some()
-                || self.enum_ptr_payload_pointee(field_ty).is_some()
-            {
+            let holds_pointer = match field_ty.kind() {
+                TyKind::RawPtr(..) => true,
+                TyKind::Adt(adt, _) if adt.is_enum() => self.enum_ptr_payload_pointee(field_ty).is_some(),
+                TyKind::Adt(..) => self.transparent_raw_ptr_pointee(field_ty).is_some(),
+                _ => false,
+            };
+            if holds_pointer {
                 paths.push(path);
             } else {
                 self.collect_container_ptr_fields(field_ty, path, depth + 1, paths);

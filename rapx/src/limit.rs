@@ -125,8 +125,11 @@ pub(crate) const MAX_STEP_SET_SIZE: usize = 1000;
 pub(crate) const FUZZABLE_MAX_DEPTH: usize = 64;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Symbolic VM cache
+// Symbolic VM
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Maximum nesting depth when searching an ADT for pointer fields.
+pub(crate) const VM_CONTAINER_PTR_MAX_DEPTH: usize = 5;
 
 /// Maximum number of complete proof goals retained by one VM cache.
 pub(crate) const VM_CACHE_MAX_ENTRIES: usize = 512;
