@@ -854,20 +854,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return;
         }
-        self.materialize_const_fields(local, Vec::new(), constant);
+        self.materialize_const_fields(local, Vec::new(), constant, 0);
     }
 
     /// Materialize scalar fields nested inside a constant aggregate.
     pub(crate) fn materialize_const_fields(
-        &mut self,
-        local: Local,
-        prefix: Vec<usize>,
-        constant: &rustc_middle::mir::Const<'tcx>,
-    ) {
-        self.materialize_const_fields_rec(local, prefix, constant, 0);
-    }
-
-    fn materialize_const_fields_rec(
         &mut self,
         local: Local,
         prefix: Vec<usize>,
@@ -891,7 +882,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 _ => false,
             };
             if nested_aggregate {
-                self.materialize_const_fields_rec(local, path, &rustc_middle::mir::Const::Val(*field_val, *field_ty), depth + 1);
+                self.materialize_const_fields(local, path, &rustc_middle::mir::Const::Val(*field_val, *field_ty), depth + 1);
             }
         }
     }
