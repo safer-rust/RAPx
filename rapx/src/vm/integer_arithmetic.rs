@@ -141,7 +141,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     && let Some(ts_dividend) =
                         self.path_state.constraints.term_caches.exact_div_roots.get(div_rhs)
                 {
-                    let us_len = self.fresh_int("us_len");
+                    let us_len = Int::fresh_const(self.z3_ctx, "us_len");
                     self.path_state.constraints
                         .assertions
                         .push(us_len._eq(&Int::mul(self.z3_ctx, &[lhs, rhs])));
@@ -169,7 +169,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .iter()
                     .any(|c| *c == lhs.rem(rhs)._eq(&zero));
                 if exact {
-                    let q = self.fresh_int("exact_div");
+                    let q = Int::fresh_const(self.z3_ctx, "exact_div");
                     self.path_state.constraints
                         .term_caches
                         .exact_div_roots
@@ -181,7 +181,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // back), so a later `(len/ts) * us` product stays a degree-2
                     // product of two symbols instead of a `div` term that Z3's
                     // nonlinear solver cannot combine with a multiplier.
-                    let q = self.fresh_int("div");
+                    let q = Int::fresh_const(self.z3_ctx, "div");
                     self.path_state.constraints
                         .term_caches
                         .div_roots
@@ -210,7 +210,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
                     return Int::from_u64(self.z3_ctx, left & right);
                 }
-                let result = self.fresh_int("binop");
+                let result = Int::fresh_const(self.z3_ctx, "binop");
                 if let Some(mask) = rhs.simplify().as_u64() {
                     let zero = Int::from_u64(self.z3_ctx, 0);
                     if mask == 0 {
@@ -255,7 +255,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 result
             }
             BinOp::BitOr => {
-                let result = self.fresh_int("binop");
+                let result = Int::fresh_const(self.z3_ctx, "binop");
                 let zero = Int::from_u64(self.z3_ctx, 0);
                 // Bitwise OR only sets bits, so the result is non-zero whenever
                 // either operand is non-zero.  Emit an implication (rather than
@@ -270,7 +270,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .push(rhs._eq(&zero).not().implies(&result._eq(&zero).not()));
                 result
             }
-            _ => self.fresh_int("binop"),
+            _ => Int::fresh_const(self.z3_ctx, "binop"),
         }
     }
 
@@ -292,7 +292,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             UnOp::Neg => self.negate(val),
-            UnOp::PtrMetadata => self.fresh_int("ptr_metadata"),
+            UnOp::PtrMetadata => Int::fresh_const(self.z3_ctx, "ptr_metadata"),
         }
     }
 

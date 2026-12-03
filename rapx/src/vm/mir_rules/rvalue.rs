@@ -10,7 +10,7 @@ use z3::ast::{Ast, Bool, Int};
 use super::super::integer::{AddSubMul, BitwiseOp, overflowing_binary, signed_div_rem};
 
 use super::super::state::{
-    AllocId, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
+    AllocId, AllocKind, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
 };
 
 use crate::def_ids::type_ids;
@@ -82,7 +82,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         };
         let is_slice_ref_from_raw = is_slice_ref && is_raw_ptr_source && has_deref;
         let src_in_bounds = if is_slice_ref_from_raw {
-            addr.has_provenance()
+            addr.provenance.is_some()
         } else {
             state
                 .local_value(place.local)
@@ -182,7 +182,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         state.assert_pointee_struct_invariants(dest_ty, dest_place.local);
         val
     } else {
-        let term = state.fresh_int("ref_addr");
+        let term = Int::fresh_const(state.z3_ctx, "ref_addr");
         VmValue {
             z3_term: term,
             ty: dest_ty,
@@ -226,7 +226,7 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
             source: ValueSource::None,
         }
     } else {
-        let term = state.fresh_int("rawptr_addr");
+        let term = Int::fresh_const(state.z3_ctx, "rawptr_addr");
         VmValue {
             z3_term: term,
             ty: dest_ty,
@@ -315,10 +315,10 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             state.set_field_value(dest_place.local, vec![1], overflow);
             // Like ordinary tuples, the aggregate has a placeholder term;
             // only its scalar fields participate in numeric reasoning.
-            return VmValue::new(state.fresh_int("overflow_tuple"), dest_ty);
+            return VmValue::new(Int::fresh_const(state.z3_ctx, "overflow_tuple"), dest_ty);
         }
         state.record_unsupported("checked arithmetic destination");
-        return VmValue::new(state.fresh_int("checked_arithmetic"), dest_ty);
+        return VmValue::new(Int::fresh_const(state.z3_ctx, "checked_arithmetic"), dest_ty);
     }
     if let Some(layout) = state.integer_layout(lhs.ty) {
         let term = match op {
@@ -352,7 +352,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
                 };
                 // MIR Assert constrains the normal successor. Do not silently
                 // assume definedness here if that control-flow fact is absent.
-                Some(defined.ite(&normal, &state.fresh_int("undefined_div_rem")))
+                Some(defined.ite(&normal, &Int::fresh_const(state.z3_ctx, "undefined_div_rem")))
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 let operation = match op {
@@ -487,14 +487,14 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
         if is_dst {
             state
                 .len_from_value(&val)
-                .unwrap_or_else(|| state.fresh_int("ptr_metadata"))
+                .unwrap_or_else(|| Int::fresh_const(state.z3_ctx, "ptr_metadata"))
         } else {
             // A *sized* pointee has `()` metadata.  Re-type the value as unit
             // so `aggregate_raw_ptr` (`Rvalue::Aggregate(RawPtr(..))`) can
             // recognize the thin-pointer case and fold it to the data pointer
             // instead of materializing a fresh fat-pointer symbol.
             result_ty = state.tcx.types.unit;
-            state.fresh_int("ptr_metadata")
+            Int::fresh_const(state.z3_ctx, "ptr_metadata")
         }
     } else {
         state.eval_unary_term(op, &val.z3_term, is_bool)
@@ -781,7 +781,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
             source: ValueSource::None,
         };
     }
-    let term = state.fresh_int("aggregate");
+    let term = Int::fresh_const(state.z3_ctx, "aggregate");
     let dest_local = dest_place.local;
     let dest_prefix = if dest_place.projection.iter().all(|projection| {
         matches!(
@@ -959,7 +959,7 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
     let term = place_val
         .as_ref()
         .and_then(|v| v.discriminant().cloned())
-        .unwrap_or_else(|| state.fresh_int("discriminant"));
+        .unwrap_or_else(|| Int::fresh_const(state.z3_ctx, "discriminant"));
     // For Ordering (repr i8, values: Less=-1 Equal=0 Greater=1), the
     // discriminant index equals the repr value + 1.  Connect the fresh
     // discriminant term to the ADT value so that SwitchInt constraints propagate
@@ -997,7 +997,7 @@ pub(crate) fn eval_copy_for_deref<'z3, 'tcx>(
     if let Some(val) = state.value_of_place(place) {
         val
     } else {
-        let term = state.fresh_int("copy_for_deref");
+        let term = Int::fresh_const(state.z3_ctx, "copy_for_deref");
         VmValue::new(term, dest_ty)
     }
 }
@@ -1008,7 +1008,7 @@ pub(crate) fn eval_fresh_value<'z3, 'tcx>(
     name: &str,
 ) -> VmValue<'z3, 'tcx> {
     let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
-    let term = state.fresh_int(name);
+    let term = Int::fresh_const(state.z3_ctx, name);
     VmValue::new(term, dest_ty)
 }
 
@@ -1026,7 +1026,7 @@ fn eval_global_static_ptr<'z3, 'tcx>(
         let size = state.size_of_ty(object_ty);
         let align = state.align_sym(object_ty);
         let (alloc_id, base) =
-            state.allocate(Int::from_u64(state.z3_ctx, size), align, Some(object_ty));
+            state.allocate_with_kind(Int::from_u64(state.z3_ctx, size), align, Some(object_ty), AllocKind::Object);
         state.path_state.static_allocs.insert(def_id, alloc_id);
         state.content_mut(alloc_id).facts.initialized = true;
         (alloc_id, base)
@@ -1084,7 +1084,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
         return eval_fresh_value(state, dest_place, "thread_local");
     }
     let scalar_term = if mutable {
-        Some(state.fresh_int("thread_local_initial"))
+        Some(Int::fresh_const(state.z3_ctx, "thread_local_initial"))
     } else {
         bytes
             .filter(|bytes| bytes.len() == size as usize)
@@ -1111,7 +1111,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
     } else {
         let align = state.align_sym(static_ty);
         let (alloc_id, base) =
-            state.allocate(Int::from_u64(state.z3_ctx, size), align, Some(static_ty));
+            state.allocate_with_kind(Int::from_u64(state.z3_ctx, size), align, Some(static_ty), AllocKind::Object);
         state.path_state.static_allocs.insert(def_id, alloc_id);
         state.content_mut(alloc_id).facts.initialized = true;
         state.store_value(
@@ -1337,7 +1337,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         rhs: &VmValue<'z3, 'tcx>,
         result: &Int<'z3>,
     ) -> Option<Provenance<'z3>> {
-        if rhs.has_provenance() || !matches!(op, BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked
+        if rhs.provenance.is_some() || !matches!(op, BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked
             | BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked) {
             return None;
         }

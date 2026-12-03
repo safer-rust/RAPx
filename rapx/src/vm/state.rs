@@ -196,15 +196,6 @@ impl<'z3, 'tcx> VmValue<'z3, 'tcx> {
         }
     }
 
-    /// Whether this scalar is a compile-time `offset_of!` field offset.
-    pub(crate) fn is_field_offset(&self) -> bool {
-        matches!(self.source, ValueSource::FieldOffset)
-    }
-
-    /// Whether this value carries allocation provenance.
-    pub(crate) fn has_provenance(&self) -> bool {
-        self.provenance.is_some()
-    }
 }
 
 /// Allocation category and optional element count.
@@ -245,10 +236,6 @@ impl<'tcx> ElementTy<'tcx> {
         }
     }
 
-    /// Whether the element type is symbolic/unknown (no concrete `Ty`).
-    pub(crate) fn is_generic(&self) -> bool {
-        matches!(self, ElementTy::Generic)
-    }
 }
 
 impl<'tcx> From<Option<Ty<'tcx>>> for ElementTy<'tcx> {
@@ -375,10 +362,6 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
             self.kind,
             AllocKind::External | AllocKind::ExternalSlice { .. } | AllocKind::Allocator { .. }
         )
-    }
-
-    pub(crate) fn is_allocator(&self) -> bool {
-        matches!(self.kind, AllocKind::Allocator { .. })
     }
 
     /// Legacy external-allocation placeholder, not evidence of a byte extent.
@@ -705,7 +688,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.path_state.raw_owner_shares[id].remaining_shares.saturating_sub(1);
         }
         if may_free && let Some(alloc_id) = value.provenance_alloc_id() {
-            self.alloc_mut(self.root_alloc(alloc_id)).drop_may_free = true;
+            let root = self.root_alloc(alloc_id);
+            self.alloc_mut(root).drop_may_free = true;
         }
     }
 
@@ -753,15 +737,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         if bytes == 16 {
-            return Some(self.u128_term(bits));
+            return Some(integer::u128_term(self.z3_ctx, bits));
         }
         u64::try_from(bits)
             .ok()
             .map(|unsigned| Int::from_u64(self.z3_ctx, unsigned))
-    }
-
-    pub(crate) fn u128_term(&self, value: u128) -> Int<'z3> {
-        integer::u128_term(self.z3_ctx, value)
     }
 
     pub(crate) fn enum_discriminant_term(
@@ -838,11 +818,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         )
     }
 
-    /// Restore the frame-scoped state after an inlined callee returns.
-    pub(crate) fn restore_frame(&mut self, frame: FrameState<'tcx>) {
-        self.path_state.current_frame = frame;
-    }
-
     /// Look up the whole value bound to a MIR local (its `path == []` slot in
     /// the allocation backing the local).
     pub(crate) fn local_value(&self, local: Local) -> Option<&VmValue<'z3, 'tcx>> {
@@ -899,35 +874,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.mem_units[id.0].allocation.base.clone()
     }
 
-    /// Allocate a fresh symbolic object and return its ID and base address.
-    pub(crate) fn allocate(
-        &mut self,
-        size: Int<'z3>,
-        align: Int<'z3>,
-        element_ty: Option<Ty<'tcx>>,
-    ) -> (AllocId, Int<'z3>) {
-        self.allocate_internal(size, align, element_ty, AllocKind::Object)
-    }
-
-    /// Model external storage; nullability and extent require separate evidence.
-    pub(crate) fn allocate_external(
-        &mut self,
-        size: Int<'z3>,
-        align: Int<'z3>,
-        element_ty: Option<Ty<'tcx>>,
-    ) -> (AllocId, Int<'z3>) {
-        self.allocate_internal(size, align, element_ty, AllocKind::External)
-    }
-
-    pub(crate) fn allocate_from_allocator(
-        &mut self,
-        size: Int<'z3>,
-        align: Int<'z3>,
-        element_ty: Option<Ty<'tcx>>,
-    ) -> (AllocId, Int<'z3>) {
-        self.allocate_internal(size, align, element_ty, AllocKind::Allocator { len: None })
-    }
-
     /// Allocate a slice/array data allocation with a known (possibly symbolic)
     /// element count. Computes `size = len * elem_size` and materializes `len`
     /// in one step, so `size` and the slice length can never diverge (the
@@ -941,12 +887,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         element_ty: Option<Ty<'tcx>>,
     ) -> (AllocId, Int<'z3>) {
         let size = Int::mul(self.z3_ctx, &[&len, &elem_size]);
-        let (id, base) = self.allocate(size, align, element_ty);
+        let (id, base) = self.allocate_with_kind(size, align, element_ty, AllocKind::Object);
         self.alloc_mut(id).set_slice_len(len);
         (id, base)
     }
 
-    fn allocate_internal(
+    /// Allocate symbolic storage of `kind` and return its ID and base address.
+    pub(crate) fn allocate_with_kind(
         &mut self,
         size: Int<'z3>,
         align: Int<'z3>,
@@ -967,12 +914,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         (id, base)
     }
 
-    /// Indexed access to an allocation by its `AllocId` (the id is the index).
+    /// Access an allocation by its `AllocId` while keeping VM storage private.
     pub(crate) fn alloc(&self, id: AllocId) -> &Allocation<'z3, 'tcx> {
         &self.path_state.mem_units[id.0].allocation
     }
 
-    /// Mutable indexed access to an allocation by its `AllocId`.
+    /// Mutably access an allocation by its `AllocId`.
     pub(crate) fn alloc_mut(&mut self, id: AllocId) -> &mut Allocation<'z3, 'tcx> {
         &mut self.path_state.mem_units[id.0].allocation
     }
@@ -1030,16 +977,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         false
     }
 
-    /// Create a fresh symbolic Z3 int constant (globally unique, even across
-    /// calls with the same prefix — `Z3_mk_fresh_const` auto-suffixes the name).
-    pub(crate) fn fresh_int(&self, prefix: &str) -> Int<'z3> {
-        Int::fresh_const(self.z3_ctx, prefix)
-    }
-
     /// Constrain an incoming machine integer at its introduction. The original
     /// symbol keeps this domain after its parameter local is overwritten.
     pub(crate) fn fresh_integer_input(&mut self, prefix: &str, ty: Ty<'tcx>) -> Int<'z3> {
-        let term = self.fresh_int(prefix);
+        let term = Int::fresh_const(self.z3_ctx, prefix);
         self.constrain_integer_input(&term, ty);
         term
     }

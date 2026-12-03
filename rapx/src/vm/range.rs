@@ -24,7 +24,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let Some(len) = self.len_from_value(base) else {
                 return false;
             };
-            let start = self.fresh_int("slice_offset_index");
+            let start = Int::fresh_const(self.z3_ctx, "slice_offset_index");
             let zero = Int::from_u64(self.z3_ctx, 0);
             self.path_state.constraints.assertions.push(start.ge(&zero));
             self.path_state.constraints.assertions.push(if is_slice {
@@ -41,7 +41,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if is_slice && let Some(mut value) = self.local_value(dest).cloned() {
             let len = self
                 .slice_index_output_len(base, index, index_local)
-                .unwrap_or_else(|| self.fresh_int("slice_offset_len"));
+                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "slice_offset_len"));
             value.source = ValueSource::SliceLen(len);
             self.set_local(dest, value);
         }

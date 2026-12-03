@@ -12,6 +12,7 @@ use rustc_middle::{
 use z3::ast::{Ast, Int};
 
 use crate::vm::state::{VmExecutor, VmValue};
+use crate::vm::u128_term;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn eval_contract_tree(
@@ -20,7 +21,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         checkpoint: Option<&Checkpoint<'tcx>>,
     ) -> Option<Int<'z3>> {
         match expr {
-            ContractExpr::Const(value) => Some(self.u128_term(*value)),
+            ContractExpr::Const(value) => Some(u128_term(self.z3_ctx, *value)),
             ContractExpr::Binary { op, lhs, rhs } => {
                 let left = self.eval_contract_tree(lhs, checkpoint)?;
                 let right = self.eval_contract_tree(rhs, checkpoint)?;

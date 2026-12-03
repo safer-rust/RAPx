@@ -115,7 +115,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // when the tuple is copied or moved.
                     self.ensure_local_allocation(dest);
                     let alloc_id = self.path_state.current_frame.local_alloc[&dest];
-                    let mut root = VmValue::new(self.fresh_int("overflow_tuple"), dest_ty);
+                    let mut root = VmValue::new(Int::fresh_const(self.z3_ctx, "overflow_tuple"), dest_ty);
                     root.facts.init = true;
                     self.write_local_path(dest, Vec::new(), root);
                     let mut value = VmValue::new(result.value, fields[0]);
@@ -135,7 +135,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(a) = args.get(*arg) {
                     let dest_ty = self.body().local_decls[dest].ty;
                     let zero = Int::from_u64(self.z3_ctx, 0);
-                    let term = self.fresh_int(&format!("ret_nz_iff_{}", dest.as_usize()));
+                    let term = Int::fresh_const(self.z3_ctx, &format!("ret_nz_iff_{}", dest.as_usize()));
                     self.path_state.constraints
                         .assertions
                         .push(term._eq(&zero)._eq(&a.z3_term._eq(&zero)));

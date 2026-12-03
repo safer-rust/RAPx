@@ -1,3 +1,4 @@
+use crate::vm::state::AllocKind;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{GenericParamDefKind, Mutability, Ty, TyKind},
@@ -23,7 +24,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let local_idx = local.as_usize();
         if adt_def.is_enum() {
-            let term = self.fresh_int(&format!("param_{}", local_idx));
+            let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
             self.set_local(
                 local,
                 VmValue {
@@ -60,7 +61,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
                 return true;
             }
-        let term = self.fresh_int(&format!("param_{}", local_idx));
+        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
         self.set_local(
             local,
             VmValue {
@@ -129,14 +130,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.materialize_vec_len_cap(cap.clone(), len.clone(), heap_size);
             let elem_size = self.size_sym(heap_ty);
             let bytes = Int::mul(self.z3_ctx, &[&cap, &elem_size]);
-            let (alloc_id, base) = self.allocate_external(bytes, heap_align, Some(heap_ty));
+            let (alloc_id, base) = self.allocate_with_kind(bytes, heap_align, Some(heap_ty), AllocKind::External);
             self.alloc_mut(alloc_id).set_slice_len(len);
             (alloc_id, base)
         } else if is_cstring {
             let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-            self.allocate_external(max_size, heap_align.clone(), Some(heap_ty))
+            self.allocate_with_kind(max_size, heap_align.clone(), Some(heap_ty), AllocKind::External)
         } else {
-            self.allocate(heap_size_term, heap_align, Some(heap_ty))
+            self.allocate_with_kind(heap_size_term, heap_align, Some(heap_ty), AllocKind::Object)
         };
         let facts = ValueFacts { non_null: true, init: true, ..Default::default() };
         self.content_mut(heap_alloc_id).facts.initialized = true;
@@ -206,7 +207,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.current_frame.local_alloc.insert(local, alloc_id);
         for i in 0..n.unwrap_or(16) {
             let off = i * step;
-            let elem_term = self.fresh_int(&format!("array_{}_idx_{}", local_idx, i));
+            let elem_term = Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
             self.record_byte_value(alloc_id, off, elem_term);
         }
         self.set_local(
@@ -308,7 +309,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let m = 16usize;
             for i in 0..m {
                 let off = i * step;
-                let elem_term = self.fresh_int(&format!("slice_{}_idx_{}", local_idx, i));
+                let elem_term = Int::fresh_const(self.z3_ctx, &format!("slice_{}_idx_{}", local_idx, i));
                 self.record_byte_value(data_alloc_id, off, elem_term);
             }
             self.set_local(
@@ -338,7 +339,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let pointee_size_term = self
                 .struct_size_sym(pointee_ty)
                 .unwrap_or_else(|| self.size_sym(pointee_ty));
-            self.allocate(pointee_size_term, pointee_align, Some(pointee_ty))
+            self.allocate_with_kind(pointee_size_term, pointee_align, Some(pointee_ty), AllocKind::Object)
         };
         if !pointee_is_maybe_uninit {
             self.content_mut(pointee_alloc_id).facts.initialized = true;
@@ -427,7 +428,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         // are left unset so they keep their pre-existing heap
                         // modeling.
                         let field_term =
-                            self.fresh_int(&format!("ref_field_{}_{}", local_idx, idx));
+                            Int::fresh_const(self.z3_ctx, &format!("ref_field_{}_{}", local_idx, idx));
                         self.set_field_value(
                             local,
                             vec![idx],
@@ -474,7 +475,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             });
             if let Some(src_local) = src
                 && let Some(src_val) = self.local_value(src_local) {
-                    let has_better_prov = src_val.has_provenance()
+                    let has_better_prov = src_val.provenance.is_some()
                         && src_val.facts.non_null
                         && self.local_value(dest_local).is_none_or(|d| {
                             d.provenance.is_none() || !d.facts.non_null
@@ -546,7 +547,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         | TyKind::Char
                 );
                 if is_scalar {
-                    let val = self.fresh_int(&format!("arg_{}", local_idx));
+                    let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
                     self.set_local(
                         local,
                         VmValue {
@@ -563,7 +564,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
                     let pointee_align = self.align_sym(*pointee);
                     let (alloc_id, base) =
-                        self.allocate_external(max_size, pointee_align, Some(*pointee));
+                        self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
                     let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
                     self.set_local(
                         local,
@@ -584,7 +585,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if self.init_array_param(local) {
                     continue;
                 }
-                let term = self.fresh_int(&format!("param_{}", local_idx));
+                let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
                 self.set_local(
                     local,
                     VmValue {
@@ -601,7 +602,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 TyKind::Ref(..) | TyKind::RawPtr(..) => {
                     self.local_address(local)
                 }
-                _ => self.fresh_int(&format!("local_{}", local_idx)),
+                _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
             };
             self.set_local(
                 local,

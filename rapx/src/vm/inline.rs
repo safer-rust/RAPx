@@ -214,7 +214,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // Keep an unknown return value and stop replaying this path after
             // the call; reachable checks report incomplete inlining.
             let dest_ty = self.body().local_decls[dest].ty;
-            let truncated_term = self.fresh_int("inline_truncated");
+            let truncated_term = Int::fresh_const(self.z3_ctx, "inline_truncated");
             self.path_state.inline.inline_truncated = true;
             self.set_local(dest, VmValue::new(truncated_term, dest_ty));
             return true;
@@ -384,7 +384,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             for state in states {
                 if state.local_value(Local::from_usize(0)).is_none() {
-                    let term = state.fresh_int("zst_return");
+                    let term = Int::fresh_const(state.z3_ctx, "zst_return");
                     state.set_local(Local::from_usize(0), VmValue::new(term, return_ty));
                 }
             }
@@ -411,7 +411,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             self.path_state.diagnostics.merge_inline_fallback(&explored_diagnostics);
             let dest_ty = self.body().local_decls[dest].ty;
-            let unknown_term = self.fresh_int("inline_branch_unknown");
+            let unknown_term = Int::fresh_const(self.z3_ctx, "inline_branch_unknown");
             if may_recurse {
                 self.path_state.inline.inline_truncated = true;
             }
@@ -460,7 +460,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .map(|val| (path, val))
                 })
                 .collect();
-            state.restore_frame(frame.clone());
+            state.path_state.current_frame = frame.clone();
             let writes = std::mem::take(&mut state.path_state.inline.deferred_field_writes);
             state.path_state.inline.arg_referents = saved_inline_arg_referents.clone();
             state.path_state.inline.deferred_field_writes = saved_deferred_field_writes.clone();
@@ -513,7 +513,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let prior = self.local_value(local).cloned();
         *self.content_mut(alloc_id) = MemoryContent::default();
         let ty = self.body().local_decls[local].ty;
-        let unknown_term = self.fresh_int("inline_write_unknown");
+        let unknown_term = Int::fresh_const(self.z3_ctx, "inline_write_unknown");
         let mut unknown = VmValue::new(unknown_term, ty);
         if let Some(prior) = prior
             && prior.provenance_alloc_id() == Some(alloc_id)

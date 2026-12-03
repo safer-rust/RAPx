@@ -155,7 +155,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
 
-        let term = self.fresh_int("function_var_result");
+        let term = Int::fresh_const(self.z3_ctx, "function_var_result");
         if matches!(ty.kind(), TyKind::Bool) {
             let zero = Int::from_u64(self.z3_ctx, 0);
             let one = Int::from_u64(self.z3_ctx, 1);
@@ -217,7 +217,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let Some((min, max, _, _)) = self.integer_limits(ty) else { return false };
                 (min, max)
             };
-            let term = self.fresh_int("function_var_write");
+            let term = Int::fresh_const(self.z3_ctx, "function_var_write");
             self.path_state.constraints.assertions.push(term.ge(&min));
             self.path_state.constraints.assertions.push(term.le(&max));
             let mut value = VmValue::new(term, ty);
@@ -233,7 +233,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let Some((min, max, _, _)) = self.integer_limits(result_ty) else { return false };
                 (min, max)
             };
-            let term = self.fresh_int("function_var_result");
+            let term = Int::fresh_const(self.z3_ctx, "function_var_result");
             self.path_state.constraints.assertions.push(term.ge(&min));
             self.path_state.constraints.assertions.push(term.le(&max));
             term

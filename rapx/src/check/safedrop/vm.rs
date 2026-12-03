@@ -11,7 +11,7 @@ use crate::vm::{
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::{BasicBlock, Local, TerminatorKind}, ty::{TyCtxt, TyKind}};
 use rustc_span::{Span, Symbol};
-use z3::{Config, Context, Params, SatResult, Solver};
+use z3::{Config, Context, Params, SatResult, Solver, ast::Int};
 
 #[derive(Clone, Copy)]
 enum SafeDropEventKind {
@@ -96,7 +96,7 @@ fn recover_opaque_call<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, before: &Di
         }
     } else if scalar_args && state.diagnostics().only_missing_mir_since(before) {
         if !state.materialize_container_without_mir(destination) {
-            state.set_local(destination, VmValue::new(state.fresh_int("opaque_result"), ty));
+            state.set_local(destination, VmValue::new(Int::fresh_const(state.z3_ctx, "opaque_result"), ty));
         }
         state.recover_missing_mir(before);
     }

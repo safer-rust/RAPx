@@ -213,8 +213,7 @@ impl PropertyChecker {
                 return CheckResult::Failed;
             }
         }
-        let matches_owning_precondition = vm_state
-            .alloc(alloc_id)
+        let matches_owning_precondition = vm_state.alloc(alloc_id)
             .owning
             .as_ref()
             .is_some_and(|owner| owner == &value.z3_term);

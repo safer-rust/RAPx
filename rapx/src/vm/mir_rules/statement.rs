@@ -108,7 +108,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
     let value_term = if fields.is_empty() {
         term.clone()
     } else {
-        state.fresh_int("enum_value")
+        Int::fresh_const(state.z3_ctx, "enum_value")
     };
     let mut value = VmValue::new(value_term, ty);
     value.source = ValueSource::KnownDiscriminant(term);
@@ -527,10 +527,10 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                     let written_ty = value.ty;
                     let fully_initialized = value.facts.init;
                     let byte_buffer = pointed.provenance_alloc_id().filter(|&id| {
-                        (matches!(
+                        matches!(
                             state.alloc(id).kind,
-                            AllocKind::Slice { .. } | AllocKind::ExternalSlice { .. }
-                        ) || state.alloc(id).is_allocator())
+                            AllocKind::Slice { .. } | AllocKind::ExternalSlice { .. } | AllocKind::Allocator { .. }
+                        )
                             && state.alloc(id).element_ty.as_ty() == Some(state.tcx.types.u8)
                     });
                     let wrote_object = state.write_through_pointer(&pointed, Vec::new(), value);

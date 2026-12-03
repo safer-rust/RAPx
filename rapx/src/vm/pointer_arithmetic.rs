@@ -122,7 +122,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         };
         let new_term = combine(&base.z3_term, &adjusted_offset);
-        let is_field_offset = offset.is_field_offset()
+        let is_field_offset = matches!(offset.source, ValueSource::FieldOffset)
             && base
                 .provenance
                 .as_ref()

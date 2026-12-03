@@ -237,11 +237,7 @@ fn execute<'z3, 'tcx>(
                         })
                         .filter(|id| {
                             vm.alloc(*id).size.simplify().as_u64() != Some(0)
-                                && vm
-                                    .alloc(*id)
-                                    .element_ty
-                                    .as_ty()
-                                    .is_none_or(|ty| vm.size_of_ty(ty) != 0)
+                                && vm.alloc(*id).element_ty.as_ty().is_none_or(|ty| vm.size_of_ty(ty) != 0)
                         })
                         .map(|id| (id, destination.local, terminator.source_info.span))
                 });

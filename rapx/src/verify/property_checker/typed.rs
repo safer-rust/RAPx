@@ -240,7 +240,7 @@ impl PropertyChecker {
             let es = vm_state.size_of_ty(expected_ty);
             if let Some(alloc_id) = value.provenance_alloc_id()
                 && vs == es
-                && !vm_state.alloc(alloc_id).element_ty.is_generic()
+                && vm_state.alloc(alloc_id).element_ty.as_ty().is_some()
             {
                 return CheckResult::ProvedByRule;
             }

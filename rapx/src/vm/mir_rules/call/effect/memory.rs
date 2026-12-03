@@ -49,7 +49,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 self.forget_memory_values(prov.alloc_id);
                 let ty = self.body().local_decls[dest].ty;
-                let old = self.fresh_int("atomic_rmw_old");
+                let old = Int::fresh_const(self.z3_ctx, "atomic_rmw_old");
                 self.set_local(dest, VmValue::new(old, ty));
             }
             CallEffect::CopyMemory {

@@ -24,6 +24,7 @@ pub(crate) mod range;
 pub(crate) mod region;
 pub(crate) mod state;
 mod step;
+pub(crate) use integer::u128_term;
 pub(crate) use step::RelevantItem;
 
 use rustc_hir::def_id::DefId;

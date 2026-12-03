@@ -131,9 +131,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let mut copied = if concrete_count == Some(1) {
-            source_value.unwrap_or_else(|| VmValue::new(self.fresh_int("copy_value"), pointee_ty))
+            source_value.unwrap_or_else(|| VmValue::new(Int::fresh_const(self.z3_ctx, "copy_value"), pointee_ty))
         } else {
-            VmValue::new(self.fresh_int("copy_value"), pointee_ty)
+            VmValue::new(Int::fresh_const(self.z3_ctx, "copy_value"), pointee_ty)
         };
         copied.facts.init |= source_initialized;
         if scratch_target {
@@ -298,7 +298,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         self.clear_write_evidence(prov.alloc_id);
         let written_ty = value.ty;
-        let local_allocation = self.alloc(prov.alloc_id).is_allocator();
+        let local_allocation = matches!(self.alloc(prov.alloc_id).kind, AllocKind::Allocator { .. });
         if local_allocation {
             self.alloc_mut(prov.alloc_id).element_ty = ElementTy::Typed(written_ty);
         }
@@ -604,7 +604,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         self.z3_ctx,
                         &[&provenance.offset, &Int::from_u64(self.z3_ctx, byte)],
                     );
-                    let unknown = self.fresh_int("written_byte");
+                    let unknown = Int::fresh_const(self.z3_ctx, "written_byte");
                     self.byte_write(provenance.alloc_id, &offset, &unknown);
                 }
             } else {
@@ -935,7 +935,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(s) = self.path_state.constraints.term_caches.sizes.get(&ty) {
             return s.clone();
         }
-        let s = self.fresh_int(&format!("sizeof_{ty}"));
+        let s = Int::fresh_const(self.z3_ctx, &format!("sizeof_{ty}"));
         self.path_state.constraints.term_caches.sizes.insert(ty, s.clone());
         let zero = Int::from_u64(self.z3_ctx, 0);
         self.path_state.constraints.assertions.push(s.ge(&zero));
@@ -1065,7 +1065,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(a) = self.path_state.constraints.term_caches.aligns.get(&ty) {
             return a.clone();
         }
-        let a = self.fresh_int(&format!("align_{ty}"));
+        let a = Int::fresh_const(self.z3_ctx, &format!("align_{ty}"));
         self.path_state.constraints.term_caches.aligns.insert(ty, a.clone());
         let one = Int::from_u64(self.z3_ctx, 1);
         let zero = Int::from_u64(self.z3_ctx, 0);
@@ -1300,7 +1300,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Mark a byte as initialized (written) with an unknown value.
     pub(crate) fn mark_byte_init(&mut self, alloc_id: AllocId, offset: usize) {
-        let unknown = self.fresh_int("byte_unknown");
+        let unknown = Int::fresh_const(self.z3_ctx, "byte_unknown");
         self.byte_write(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64), &unknown);
     }
 
@@ -1959,7 +1959,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             Operand::RuntimeChecks(_) => VmValue::new(
-                self.fresh_int("runtime_checks"),
+                Int::fresh_const(self.z3_ctx, "runtime_checks"),
                 self.body().local_decls[Local::from_usize(0)].ty,
             ),
         }
@@ -2363,7 +2363,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if repeated.is_some() || elements.len() == length as usize {
                     let mut term = repeated
                         .map(|value| value.z3_term)
-                        .unwrap_or_else(|| self.fresh_int("array_index"));
+                        .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "array_index"));
                     for (index, element) in elements {
                         let selected = index_value
                             .z3_term
@@ -2499,6 +2499,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// would let `NonNull`/null-guard checks pass unsoundly.
     pub(crate) fn unknown_value_for_place(&self, place: &Place<'tcx>) -> VmValue<'z3, 'tcx> {
         let ty = place.ty(self.body(), self.tcx).ty;
-        VmValue::new(self.fresh_int("unknown"), ty)
+        VmValue::new(Int::fresh_const(self.z3_ctx, "unknown"), ty)
     }
 }

@@ -190,7 +190,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     fn eval_contract_fact_tree(&self, expr: &ContractExpr<'tcx>) -> Option<Int<'z3>> {
         match expr {
-            ContractExpr::Const(value) => Some(self.u128_term(*value)),
+            ContractExpr::Const(value) => Some(super::integer::u128_term(self.z3_ctx, *value)),
             ContractExpr::Binary { op, lhs, rhs } => {
                 let left = self.eval_contract_fact_tree(lhs)?;
                 let right = self.eval_contract_fact_tree(rhs)?;

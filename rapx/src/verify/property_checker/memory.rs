@@ -11,7 +11,7 @@ use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
 use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, is_static_lifetime_ident, type_invariants::has_owner_ptr_invariant};
 use crate::verify::report::{CheckResult, UnknownReason};
-use crate::vm::state::{AllocId, OffsetKind, ValueSource, VmExecutor, VmValue};
+use crate::vm::state::{AllocId, AllocKind, OffsetKind, ValueSource, VmExecutor, VmValue};
 use rustc_hash::FxHashSet;
 use rustc_middle::{mir::{Local, Operand, Rvalue, StatementKind}, ty::TyKind};
 use z3::{
@@ -166,7 +166,7 @@ impl PropertyChecker {
         // (`align_of::<Box<i32>>() = 8`).  Require a provenance so a pointer
         // local whose value fell back to its own stack-address default (and is
         // really some unaligned offset) is not mistaken for a stack borrow.
-        if value.has_provenance()
+        if value.provenance.is_some()
             && let Some(local) = vm_state.find_local_by_address(&value.z3_term) {
                 let local_ty = vm_state.body().local_decls[local].ty;
                 let local_align = vm_state.align_sym_read(local_ty);
@@ -680,10 +680,7 @@ impl PropertyChecker {
         // "offset + count <= total_len" relies on facts (split_at, etc.)
         // that may not be in path conditions. Fall back to Unknown rather
         // than Failed for generic-element allocations.
-        let alloc_elem_is_generic = vm_state
-            .alloc(alloc_id)
-            .element_ty
-            .as_ty()
+        let alloc_elem_is_generic = vm_state.alloc(alloc_id).element_ty.as_ty()
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)));
         let elem_size = vm_state.generic_elem_size(alloc_id);
         if alloc_elem_is_generic && !size.as_u64().is_some() && !access.as_u64().is_some() {
@@ -847,9 +844,7 @@ impl PropertyChecker {
             {
                 return CheckResult::ProvedByRule;
             }
-            let backing_maybe_uninit = vm_state.alloc(id)
-                .element_ty
-                .as_ty()
+            let backing_maybe_uninit = vm_state.alloc(id).element_ty.as_ty()
                 .is_some_and(Self::ty_is_maybe_uninit);
             if backing_maybe_uninit
                 && let Some(prov) = &value.provenance
@@ -1053,7 +1048,7 @@ impl PropertyChecker {
             while let Some(parent_id) = vm_state.alloc(root_id).parent {
                 root_id = parent_id;
             }
-            if vm_state.alloc(root_id).is_allocator()
+            if matches!(vm_state.alloc(root_id).kind, AllocKind::Allocator { .. })
                 && !vm_state.alloc(root_id).dead
             {
                 if check_region == Some(vm_state.tcx.lifetimes.re_static) {

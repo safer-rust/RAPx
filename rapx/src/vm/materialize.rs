@@ -1,5 +1,6 @@
 //! Materialize constants, external fields, and pointee values in symbolic memory.
 
+use crate::vm::state::AllocKind;
 use rustc_middle::{
     mir::{ConstValue, Local, Operand, Place, Rvalue, StatementKind},
     ty::{IntTy, Mutability, Region, Ty, TyKind, UintTy},
@@ -21,7 +22,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let TyKind::Adt(adt, _) = ty.kind() else {
             return ValueSource::None;
         };
-        let discr = self.fresh_int("enum_field_discriminant");
+        let discr = Int::fresh_const(self.z3_ctx, "enum_field_discriminant");
         let alternatives: Option<Vec<Bool<'z3>>> = adt
             .variants()
             .iter_enumerated()
@@ -79,7 +80,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let (alloc_id, base) = if matches!(field_ty.kind(), TyKind::Slice(_)) {
             // A DST slice field has real length metadata. Give it a stable
             // symbolic length instead of deriving one from the size placeholder.
-            let len = self.fresh_int("field_slice_len");
+            let len = Int::fresh_const(self.z3_ctx, "field_slice_len");
             let elem_size = self.size_sym(elem_ty);
             let bytes = Int::mul(self.z3_ctx, &[&len, &elem_size]);
             self.path_state.constraints
@@ -91,12 +92,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let Some((_, max_bytes, _, _)) = self.integer_limits(self.tcx.types.isize) {
                 self.path_state.constraints.assertions.push(bytes.le(&max_bytes));
             }
-            let result = self.allocate_external(bytes, align, Some(elem_ty));
+            let result = self.allocate_with_kind(bytes, align, Some(elem_ty), AllocKind::External);
             self.alloc_mut(result.0).set_slice_len(len);
             result
         } else {
             let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-            self.allocate_external(max_size, align, Some(elem_ty))
+            self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External)
         };
         self.content_mut(alloc_id).facts.initialized = true;
         if let Some(region) = alive_region {
@@ -160,7 +161,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // An element-sized offset preserves the base pointer's alignment.
             let elem_align = self.align_sym(pointee);
             let elem_size = self.size_sym(pointee);
-            let len_term = self.fresh_int("field_len");
+            let len_term = Int::fresh_const(self.z3_ctx, "field_len");
             self.path_state.constraints.assertions
                 .push(len_term.ge(&Int::from_u64(self.z3_ctx, 0)));
             let prost_offset = Int::mul(self.z3_ctx, &[&len_term, &elem_size]);
@@ -174,9 +175,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             (field_term, provenance)
         } else {
             let tail = if is_raw_ptr { None } else { self.unsized_tail_layout(pointee) };
-            let tail_len = tail.map(|_| self.fresh_int("field_len"));
+            let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
             let max_size = if is_raw_ptr {
-                let s = self.fresh_int("raw_target_size");
+                let s = Int::fresh_const(self.z3_ctx, "raw_target_size");
                 self.path_state.constraints.assertions.push(s.ge(&Int::from_u64(self.z3_ctx, 0)));
                 s
             } else if let (Some((elem, offset)), Some(len)) = (tail, tail_len.as_ref()) {
@@ -186,7 +187,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             } else {
                 Int::from_u64(self.z3_ctx, i64::MAX as u64)
             };
-            let (field_alloc_id, field_base) = self.allocate_external(max_size, Int::from_u64(self.z3_ctx, 1), Some(pointee));
+            let (field_alloc_id, field_base) = self.allocate_with_kind(max_size, Int::from_u64(self.z3_ctx, 1), Some(pointee), AllocKind::External);
             if let Some(len) = tail_len {
                 self.alloc_mut(field_alloc_id).set_slice_len(len);
             }
@@ -206,7 +207,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field_term = if is_raw_ptr {
                 field_base
             } else {
-                self.fresh_int("pointer_field")
+                Int::fresh_const(self.z3_ctx, "pointer_field")
             };
             let provenance = Provenance {
                 alloc_id: field_alloc_id,
@@ -276,7 +277,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.decompose_adt_fields(local, path, field_ty, elem_alloc);
                     continue;
                 }
-            let field_term = self.fresh_int("field");
+            let field_term = Int::fresh_const(self.z3_ctx, "field");
             self.set_field_value(
                 local,
                 path,
@@ -349,9 +350,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let field_align = Int::from_u64(self.z3_ctx, 1);
                 let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-                let (field_alloc, _) = self.allocate_external(max_size, field_align, Some(pointee));
+                let (field_alloc, _) = self.allocate_with_kind(max_size, field_align, Some(pointee), AllocKind::External);
                 self.content_mut(field_alloc).facts.initialized = true;
-                let term = self.fresh_int(&format!("pointee_nn_{idx}"));
+                let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
                     (root_ty, field_path),
                     VmValue {
@@ -394,7 +395,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let field_size = self.size_of_ty(field_ty) as usize;
                 let field_term = self
                     .field_term_from_bytes(alloc_id, field_off, field_size)
-                    .unwrap_or_else(|| self.fresh_int(&format!("pointee_field_{idx}")));
+                    .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("pointee_field_{idx}")));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
                     (root_ty, field_path),
                     VmValue {
@@ -477,7 +478,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if let Some(bytes) = bytes_opt {
                         let size = z3::ast::Int::from_u64(self.z3_ctx, bytes.len() as u64);
                         let align = self.align_sym(pointee_ty);
-                        let (alloc_id, base) = self.allocate(size, align, Some(pointee_ty));
+                        let (alloc_id, base) = self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
                         self.content_mut(alloc_id).facts.initialized = true;
                         self.alloc_mut(alloc_id).liveness =
                             Some(self.tcx.lifetimes.re_static);

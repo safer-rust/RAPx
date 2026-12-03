@@ -233,8 +233,7 @@ impl PropertyChecker {
                 return r;
             }
 
-        let alloc_elem_is_generic = vm_state
-            .alloc(alloc_id)
+        let alloc_elem_is_generic = vm_state.alloc(alloc_id)
             .element_ty
             .as_ty()
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)));
@@ -477,8 +476,7 @@ impl PropertyChecker {
             .len_from_value(&slice_val)
             .unwrap_or_else(|| {
                 let size = vm_state.allocation_size(data_alloc_id).clone();
-                let elem_sz = vm_state
-                    .alloc(data_alloc_id)
+                let elem_sz = vm_state.alloc(data_alloc_id)
                     .element_ty
                     .as_ty()
                     .map(|ty| vm_state.size_sym_read(ty))
@@ -894,7 +892,7 @@ impl PropertyChecker {
         }
         if let Some(op) = checkpoint.args.first() {
             let target_val = vm_state.value_of_operand(op);
-            if target_val.has_provenance() {
+            if target_val.provenance.is_some() {
                 return true;
             }
         }

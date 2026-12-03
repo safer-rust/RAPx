@@ -252,8 +252,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     )
                 }
                 CallArg::Symbol(text) => (self.symbolic_const_term_text(text), ValueSource::None),
-                CallArg::FieldOffset => (self.fresh_int("field_offset"), ValueSource::FieldOffset),
-                CallArg::Opaque => (self.fresh_int("opaque_call_arg"), ValueSource::None),
+                CallArg::FieldOffset => (Int::fresh_const(self.z3_ctx, "field_offset"), ValueSource::FieldOffset),
+                CallArg::Opaque => (Int::fresh_const(self.z3_ctx, "opaque_call_arg"), ValueSource::None),
             };
             let mut value = VmValue::new(term, ty);
             value.source = source;
@@ -301,7 +301,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
         let postcondition_args = match self.path_state.caller_frames.pop() {
             Some(saved) => {
-                self.restore_frame(saved.frame);
+                self.path_state.current_frame = saved.frame;
                 self.path_state.inline.arg_referents = saved.arg_referents;
                 self.path_state.inline.deferred_field_writes = saved.deferred_writes;
                 Some(saved.postcondition_args)

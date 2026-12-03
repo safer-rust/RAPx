@@ -13,7 +13,7 @@ use crate::{
 
 use crate::contract::place::{index_access_locals, rebind_property_place, slice_offset_literal, slice_offset_locals};
 use super::state::{
-    AllocId, AllocBoundFact, ElementTy, IndexBoundFact, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    AllocId, AllocBoundFact, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
@@ -233,7 +233,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             self.content_mut(alloc_id).element_facts.target_ty = Some(expected_ty);
                         }
                         if property.for_each().is_none()
-                            && self.alloc(alloc_id).element_ty.is_generic()
+                            && self.alloc(alloc_id).element_ty.as_ty().is_none()
                         {
                             self.alloc_mut(alloc_id).element_ty = ElementTy::Typed(expected_ty);
                         }
@@ -386,7 +386,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.alloc(alloc_id).is_raw_storage() {
             self.alloc_mut(alloc_id).liveness = Some(self.tcx.lifetimes.re_static);
         }
-        if self.alloc(alloc_id).element_ty.is_generic() {
+        if self.alloc(alloc_id).element_ty.as_ty().is_none() {
             self.alloc_mut(alloc_id).element_ty = ElementTy::Typed(elem_ty);
         }
         true
@@ -407,12 +407,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // assert_allocated_fact records the contract's finite byte range;
             // the placeholder itself supplies no coverage evidence.
             let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-            self.allocate_external(max_size, heap_align.clone(), Some(elem_ty))
+            self.allocate_with_kind(max_size, heap_align.clone(), Some(elem_ty), AllocKind::External)
         } else {
             let elem_sz = Int::from_u64(self.z3_ctx, elem_sz_raw);
             let count = count_term.unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
             let total = Int::mul(self.z3_ctx, &[&count, &elem_sz]);
-            self.allocate_external(total, heap_align, Some(elem_ty))
+            self.allocate_with_kind(total, heap_align, Some(elem_ty), AllocKind::External)
         };
         self.content_mut(heap_id).facts.initialized = true;
         VmValue {

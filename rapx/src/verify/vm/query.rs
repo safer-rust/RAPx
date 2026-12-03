@@ -71,7 +71,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if let Some(value) = self.field_value(local, &fields) {
                         return Some(value.clone());
                     }
-                    if let Some(base_value) = self.local_value(local) && base_value.has_provenance() {
+                    if let Some(base_value) = self.local_value(local) && base_value.provenance.is_some() {
                         return Some(VmValue {
                             z3_term: base_value.z3_term.clone(),
                             ty: base_value.ty,
@@ -227,7 +227,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             rustc_middle::ty::TyKind::Ref(..) | rustc_middle::ty::TyKind::RawPtr(..)
         ) && let Some(owner) = self.find_local_by_address(&value.z3_term)
             && let Some(heap_field) = self.owner_ptr_field(owner)
-            && heap_field.has_provenance()
+            && heap_field.provenance.is_some()
         {
             value.z3_term = heap_field.z3_term.clone();
             value.provenance = heap_field.provenance.clone();
@@ -292,7 +292,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         Some(
             self.len_from_value(value)
-                .unwrap_or_else(|| self.fresh_int("slice_access_len")),
+                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "slice_access_len")),
         )
     }
 

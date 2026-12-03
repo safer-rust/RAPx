@@ -43,7 +43,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !has_invariant {
             self.set_local(
                 destination,
-                VmValue::new(self.fresh_int("ctor_unknown"), ty),
+                VmValue::new(Int::fresh_const(self.z3_ctx, "ctor_unknown"), ty),
             );
             return;
         }
@@ -70,7 +70,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             let offset = mir_utils::layout_of_ty(self.tcx, callee, inner_ty)
                 .map(|layout| Int::from_u64(self.z3_ctx, layout.fields.offset(value_field).bytes()))
-                .unwrap_or_else(|| self.fresh_int("raw_owner_data_offset"));
+                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "raw_owner_data_offset"));
             let mut field = pointer.clone();
             field.ty = field_ty;
             field.z3_term = &pointer.z3_term - &offset;
@@ -80,7 +80,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 offset_kind: None,
             });
             field.facts.into_raw_id = None;
-            let mut result = VmValue::new(self.fresh_int("raw_owner"), ty);
+            let mut result = VmValue::new(Int::fresh_const(self.z3_ctx, "raw_owner"), ty);
             result.facts.init = true;
             self.set_local(destination, result);
             self.set_field_value(destination, path, field);
@@ -192,7 +192,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.set_local(
             destination,
             VmValue {
-                z3_term: self.fresh_int("ctor_result"),
+                z3_term: Int::fresh_const(self.z3_ctx, "ctor_result"),
                 ty,
                 provenance: None,
                 facts,

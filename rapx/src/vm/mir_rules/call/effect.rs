@@ -9,7 +9,7 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 
 use super::super::super::state::{
-    AllocId, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
 use crate::def_ids::type_ids;
 use crate::compat::Spanned;
@@ -130,7 +130,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 {
                     Int::from_u64(self.z3_ctx, 0)
                 } else {
-                    let result = self.fresh_int("compare_bytes_result");
+                    let result = Int::fresh_const(self.z3_ctx, "compare_bytes_result");
                     if let Some((min, max, _, _)) = self.integer_limits(ty) {
                         self.path_state.constraints.assertions.push(result.ge(&min));
                         self.path_state.constraints.assertions.push(result.le(&max));
@@ -226,7 +226,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::SelectUnpredictable => {
                 if args.len() >= 3 {
-                    let term = self.fresh_int(&format!("selunpred_{}", dest.as_usize()));
+                    let term = Int::fresh_const(self.z3_ctx, &format!("selunpred_{}", dest.as_usize()));
                     let dest_ty = self.body().local_decls[dest].ty;
                     let eq1 = term._eq(&args[1].z3_term);
                     let eq2 = term._eq(&args[2].z3_term);
@@ -289,9 +289,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let base = args.get(*base_arg).cloned();
                 let count = match (ptr.as_ref(), base.as_ref()) {
                     (Some(p), Some(b)) => self.iter_len_from_ptrs(b, p).unwrap_or_else(|| {
-                        self.fresh_int(&format!("ptr_offset_from_{}", dest.as_usize()))
+                        Int::fresh_const(self.z3_ctx, &format!("ptr_offset_from_{}", dest.as_usize()))
                     }),
-                    _ => self.fresh_int(&format!("ptr_offset_from_{}", dest.as_usize())),
+                    _ => Int::fresh_const(self.z3_ctx, &format!("ptr_offset_from_{}", dest.as_usize())),
                 };
                 self.set_local(
                     dest,
@@ -312,7 +312,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::ReturnAlignOffset { ptr_arg, align_arg } => {
                 let dest_ty = self.body().local_decls[dest].ty;
-                let offset = self.fresh_int(&format!("align_offset_{}", dest.as_usize()));
+                let offset = Int::fresh_const(self.z3_ctx, &format!("align_offset_{}", dest.as_usize()));
                 if let (Some(ptr_val), Some(align_val)) = (args.get(*ptr_arg), args.get(*align_arg))
                 {
                     let elem = mir_utils::pointee_ty(ptr_val.ty)
@@ -360,10 +360,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .get(*align_arg)
                         .map(|value| value.z3_term.clone())
                         .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
-                    let (alloc_id, base) = self.allocate_from_allocator(
+                    let (alloc_id, base) = self.allocate_with_kind(
                         size.z3_term.clone(),
                         align,
                         Some(self.tcx.types.u8),
+                        AllocKind::Allocator { len: None },
                     );
                     self.alloc_mut(alloc_id).owning = Some(base.clone());
                     if *zeroed {
@@ -399,7 +400,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.path_state.inline.pending_states.push(Box::new(failure));
 
                     let old = pointer.provenance_alloc_id();
-                    let (alloc_id, base) = self.allocate_from_allocator(size.z3_term.clone(), align.z3_term.clone(), Some(self.tcx.types.u8));
+                    let (alloc_id, base) = self.allocate_with_kind(
+                        size.z3_term.clone(), align.z3_term.clone(), Some(self.tcx.types.u8),
+                        AllocKind::Allocator { len: None },
+                    );
                     self.path_state.constraints.assertions.push(base._eq(&zero).not());
                     if let Some(old) = old {
                         self.path_state.mem_units[alloc_id.0].content = self.path_state.mem_units[old.0].content.clone();
@@ -472,7 +476,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 } else {
                     Int::from_u64(self.z3_ctx, i64::MAX as u64)
                 };
-                let (alloc_id, base) = self.allocate_external(size, heap_align, elem_ty);
+                let (alloc_id, base) = self.allocate_with_kind(size, heap_align, elem_ty, AllocKind::External);
                 if let Some(len) = &known_len {
                     self.alloc_mut(alloc_id).set_slice_len(len.clone());
                 }
@@ -483,7 +487,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 {
                     let len_term = known_len
                         .clone()
-                        .unwrap_or_else(|| self.fresh_int(&format!("vec_len_{}", dest.as_usize())));
+                        .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("vec_len_{}", dest.as_usize())));
                     self.materialize_vec_fields(dest, ptr_field, len_term.clone(), len_term);
                 }
             }
@@ -513,7 +517,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let limits = self.integer_limits(elem_ty);
         for index in 0..len {
-            let term = self.fresh_int("simd_lane");
+            let term = Int::fresh_const(self.z3_ctx, "simd_lane");
             if let Some((min, max, _, _)) = &limits {
                 self.path_state.constraints.assertions.push(term.ge(min));
                 self.path_state.constraints.assertions.push(term.le(max));
