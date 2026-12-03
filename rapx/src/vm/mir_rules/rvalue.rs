@@ -600,7 +600,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
             || matches!(target_ty.kind(), TyKind::Adt(adt_def, _) if adt_def.is_struct()))
         && let Some(alloc_id) = src_val.provenance_alloc_id()
     {
-        state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0, 0);
+        state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0);
     }
     // Array-to-slice coercion preserves the array length, including for ZSTs.
     let unsized_array_len = if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _))

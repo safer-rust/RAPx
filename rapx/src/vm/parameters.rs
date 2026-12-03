@@ -37,7 +37,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return true;
         }
         let mut elem_alloc: FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)> = FxHashMap::default();
-        self.decompose_adt_fields(local, vec![], ty, local_idx, &mut elem_alloc, 0);
+        self.decompose_adt_fields(local, vec![], ty, &mut elem_alloc);
         // A single-raw-pointer wrapper (e.g. `NonNull<T>`) *is* its pointer, so
         // carry the field's provenance onto the whole local — otherwise
         // alias/ownership reasoning can't trace a deref of `self.pointer` back to

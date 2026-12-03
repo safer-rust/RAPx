@@ -7,6 +7,7 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 
 use crate::compat::{FxHashMap, FxHashSet, typing_env_post_analysis};
+use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
@@ -228,7 +229,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Vec::new(),
                 pointee,
                 pointee,
-                local_idx,
                 0,
                 0,
             );
@@ -285,37 +285,33 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         (offset > 0 || index == 0).then_some((elem, offset))
     }
 
-    /// Recursively decompose a (possibly nested) struct parameter into per-field
-    /// symbolic values.  Nested ADT fields (e.g. `Handle { node: NodeRef { node:
-    /// NonNull<LeafNode>, .. }, .. }`) are descended into so their `NonNull` /
-    /// raw-pointer leaves get external-allocation provenance — otherwise a
-    /// `NonNull` buried two levels deep loses its provenance and downstream
-    /// `Allocated`/`Init` checks (e.g. `descend`'s `edges.get_unchecked`) fail.
+    /// Materialize symbolic fields of an ADT local, including nested pointer fields.
+    /// `prefix` locates the current ADT; `elem_alloc` tracks allocations by
+    /// pointee type during this decomposition.
     pub(crate) fn decompose_adt_fields(
         &mut self,
         local: Local,
         prefix: Vec<usize>,
         ty: Ty<'tcx>,
-        local_idx: usize,
         elem_alloc: &mut FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)>,
-        depth: usize,
     ) {
-        if depth > 4 {
+        if prefix.len() >= MAX_FIELD_DEPTH {
             return;
         }
-        let rustc_middle::ty::TyKind::Adt(adt_def, substs) = ty.kind() else {
+        let TyKind::Adt(adt_def, substs) = ty.kind() else {
             return;
         };
         if adt_def.is_enum() {
             return;
         }
+        let local_idx = local.as_usize();
         let variant = adt_def.non_enum_variant();
         for (idx, field_def) in variant.fields.iter().enumerate() {
             let field_ty: Ty<'tcx> =
                 mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
-            if let rustc_middle::ty::TyKind::RawPtr(inner, _) = field_ty.kind() {
+            if let TyKind::RawPtr(inner, _) = field_ty.kind() {
                 self.init_ptr_field(
                     local, path, field_ty, *inner, local_idx, idx, elem_alloc, true, "field_nn",
                 );
@@ -327,11 +323,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
                 continue;
             }
-            if let rustc_middle::ty::TyKind::Adt(inner_adt, _) = field_ty.kind()
+            if let TyKind::Adt(inner_adt, _) = field_ty.kind()
                 && !inner_adt.is_enum() {
-                    self.decompose_adt_fields(
-                        local, path, field_ty, local_idx, elem_alloc, depth + 1,
-                    );
+                    self.decompose_adt_fields(local, path, field_ty, elem_alloc);
                     continue;
                 }
             let field_term = self.fresh_int(&format!("field_{}_{}", local_idx, idx));
@@ -392,18 +386,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `byte_offset` is the running byte offset of the field being decomposed,
     /// used for the byte→field cross-view materialization (see
     /// [`Self::field_term_from_bytes`]).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decompose_pointee_fields(
         &mut self,
         alloc_id: AllocId,
         prefix: Vec<usize>,
         ty: Ty<'tcx>,
         root_ty: Ty<'tcx>,
-        local_idx: usize,
         depth: usize,
         byte_offset: usize,
     ) {
-        if depth > 4 {
+        if depth >= MAX_FIELD_DEPTH {
             return;
         }
         let fields = match ty.kind() {
@@ -429,7 +421,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
                 let (fa, _fb) = self.allocate_external(max_size, field_align, Some(pointee));
                 self.content_mut(fa).facts.initialized = true;
-                let term = self.fresh_int(&format!("pointee_nn_{}_{}", local_idx, idx));
+                let term = self.fresh_int(&format!("pointee_nn_{idx}"));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
                     (root_ty, path.clone()),
                     VmValue {
@@ -452,7 +444,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     Vec::new(),
                     pointee,
                     pointee,
-                    local_idx,
                     depth + 1,
                     0,
                 );
@@ -462,7 +453,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     path,
                     field_ty,
                     root_ty,
-                    local_idx,
                     depth + 1,
                     field_off,
                 );
@@ -477,7 +467,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let field_size = self.size_of_ty(field_ty) as usize;
                 let field_term = self
                     .field_term_from_bytes(alloc_id, field_off, field_size)
-                    .unwrap_or_else(|| self.fresh_int(&format!("pointee_field_{}_{}", local_idx, idx)));
+                    .unwrap_or_else(|| self.fresh_int(&format!("pointee_field_{idx}")));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
                     (root_ty, path.clone()),
                     VmValue {
