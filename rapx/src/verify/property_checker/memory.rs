@@ -1002,6 +1002,10 @@ impl PropertyChecker {
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
+        // `Alive` on a struct does not implicitly target one of its pointer fields.
+        if matches!(value.ty.kind(), TyKind::Adt(..)) {
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        }
         let Some(id) = value.provenance_alloc_id() else {
             return if value.facts.non_null || value.facts.init {
                 CheckResult::ProvedByRule
@@ -1021,16 +1025,10 @@ impl PropertyChecker {
             return CheckResult::Failed;
         }
 
-        // Classify by the *value's own type*, not `resolve_origin`'s kind: a raw
-        // pointer field can be misclassified when a derived temp (`&mut T` from a
-        // call) shares the allocation's provenance and reads back as `MutRef`.
-        // A raw pointer / `NonNull` carries no liveness guarantee, so `Alive`
-        // must be justified by an explicit assumption (an `Alive` precondition /
-        // struct invariant, materialized as `liveness`) or by provenance
-        // shared with a live reference parameter.
+        // Classify by the value's type: `resolve_origin` can classify a raw
+        // pointer field as a reference when both share an allocation.
         let is_raw_ptr = matches!(value.ty.kind(), TyKind::RawPtr(..))
-            || matches!(value.ty.kind(), TyKind::Adt(adt_def, _)
-                if mir_utils::is_raw_ptr_wrapper(vm_state.tcx, adt_def.did()));
+            || matches!(value.ty.kind(), TyKind::Pat(inner, _) if matches!(inner.kind(), TyKind::RawPtr(..)));
         let check_region = property.args().get(1).and_then(|arg| match arg {
             PropertyArg::Region(region) => Some(*region),
             PropertyArg::Ident(name) if is_static_lifetime_ident(name) => {

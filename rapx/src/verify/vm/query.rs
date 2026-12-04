@@ -103,16 +103,34 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         }
-        if let Some(base_value) = self.local_value(local) && let Some(provenance) = &base_value.provenance {
-            return Some(VmValue {
-                z3_term: base_value.z3_term.clone(),
-                ty: base_value.ty,
-                provenance: Some(provenance.clone()),
-                facts: base_value.facts.clone(),
-                source: base_value.source.field_offset_only(),
-            });
+        let base_value = self.local_value(local)?;
+        // Recover an explicitly requested field only when a transparent pointer
+        // wrapper already carries provenance for the field's pointee.
+        let struct_ty = match base_value.ty.kind() {
+            TyKind::Adt(..) => base_value.ty,
+            TyKind::Ref(_, inner, _) => *inner,
+            _ => return None,
+        };
+        let TyKind::Adt(adt, _) = struct_ty.kind() else { return None };
+        if !adt.is_struct() || !adt.repr().transparent() || adt.non_enum_variant().fields.len() != 1 || fields != [0] {
+            return None;
         }
-        None
+        let pointee = self.transparent_struct_ptr_pointee(struct_ty)?;
+        let alloc_id = base_value.provenance_alloc_id()?;
+        let stored_ty = self.alloc(alloc_id).element_ty.as_ty();
+        if stored_ty != Some(pointee)
+            && !matches!(pointee.kind(), TyKind::Slice(elem) if stored_ty == Some(*elem))
+        {
+            return None;
+        }
+        let field_ty = mir_utils::projected_field_ty(self.tcx, struct_ty, &fields)?;
+        Some(VmValue {
+            z3_term: base_value.z3_term.clone(),
+            ty: field_ty,
+            provenance: base_value.provenance.clone(),
+            facts: base_value.facts.clone(),
+            source: base_value.source.field_offset_only(),
+        })
     }
 
     pub(crate) fn has_bounded_object_span(

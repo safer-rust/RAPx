@@ -539,20 +539,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 v.source = val.source;
                 self.set_local(local, v);
             } else {
-                // Field target. Only a *direct* pointer field (`NonNull<T>` /
-                // `*mut T` / `*const T`) to a *simple* element type (primitive or
-                // generic param, e.g. `NonNull<u8>`) carries the allocation
-                // itself without a nested field decomposition; a wrapped field
-                // (`Option<NonNull>`, `Box`) or a pointer-to-ADT (`NonNull<LeafNode>`,
-                // whose fields were decomposed by param init) is handled via the
-                // legacy whole-local path to avoid losing those relationships.
+                // A raw-pointer field to a simple element type carries the allocation directly.
                 let is_direct_simple_ptr = self
                     .field_value(local, &field_path)
                     .map(|val| {
-                        (matches!(val.ty.kind(), rustc_middle::ty::TyKind::RawPtr(..))
-                            || matches!(val.ty.kind(), rustc_middle::ty::TyKind::Adt(adt, _)
-                                if type_ids::is_std_nonnull(adt.did())
-                                    || mir_utils::is_raw_ptr_wrapper(self.tcx, adt.did())))
+                        matches!(val.ty.kind(), rustc_middle::ty::TyKind::RawPtr(..))
                             && (elem_ty.is_primitive()
                                 || matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Param(_)))
                     })

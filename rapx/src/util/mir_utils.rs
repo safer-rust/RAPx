@@ -1105,22 +1105,6 @@ pub(crate) fn projected_field_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>, path
     Some(ty)
 }
 
-/// Whether `def_id` is a single-field struct wrapping a raw pointer (i.e.
-/// `NonNull`-shaped).  Used by alias/ownership reasoning to recognize pointer
-/// wrappers — including local re-implementations — by their structure rather
-/// than by a std `DefId`.
-pub fn is_raw_ptr_wrapper<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
-    let adt = tcx.adt_def(def_id);
-    let variant = adt.non_enum_variant();
-    if variant.fields.len() != 1 {
-        return false;
-    }
-    let args = rustc_middle::ty::GenericArgs::identity_for_item(tcx, def_id);
-    let field = variant.fields.iter().next().unwrap();
-    let field_ty = field_ty(tcx, field, args);
-    matches!(field_ty.kind(), TyKind::RawPtr(..))
-}
-
 /// Collect the layouts of every concrete implementor of a generic type
 /// parameter's trait bounds (empty for non-param types).
 fn generic_param_impl_layouts<'tcx>(

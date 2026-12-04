@@ -386,7 +386,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
     if place.projection.is_empty() {
         // A container aggregate lives in the destination slot; its pointer field tracks the data allocation.
         if matches!(rvalue, Rvalue::Aggregate(..))
-            && matches!(value.ty.kind(), TyKind::Adt(def, _) if def.is_struct() && !mir_utils::is_raw_ptr_wrapper(state.tcx, def.did()))
+            && matches!(value.ty.kind(), TyKind::Adt(def, _) if def.is_struct())
             && state.container_ptr_field(value.ty).is_some()
             && value.provenance.is_none()
         {
