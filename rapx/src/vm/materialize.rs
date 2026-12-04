@@ -405,19 +405,60 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.materialize_fields_inner(local, path, field_ty, elem_alloc);
                     continue;
             }
-            let field_term = Int::fresh_const(self.z3_ctx, "field");
-            self.set_field_value(
-                local,
-                path,
-                VmValue {
-                    z3_term: field_term,
-                    ty: field_ty,
-                    provenance: None,
-                    facts: ValueFacts { init: true, ..Default::default() },
-                    source: ValueSource::None,
-                },
-            );
+            self.materialize_symbolic_field(local, path, field_ty, "field");
         }
+    }
+
+    /// Materialize the direct fields of a struct read through a reference.
+    pub(super) fn materialize_referent_fields(&mut self, local: Local, pointee_ty: Ty<'tcx>) {
+        let TyKind::Adt(adt, args) = pointee_ty.kind() else { return };
+        if adt.is_enum() { return; }
+        let mut elem_alloc = FxHashMap::default();
+        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
+            let field_ty = mir_utils::field_ty(self.tcx, field, args);
+            if self.init_ptr_field(local, vec![index], field_ty, &mut elem_alloc) {
+                continue;
+            }
+            match field_ty.kind() {
+                TyKind::Ref(region, pointee, _) => {
+                    let elem_ty = match pointee.kind() {
+                        TyKind::Slice(elem) => *elem,
+                        _ => *pointee,
+                    };
+                    self.materialize_external_field(local, index, field_ty, elem_ty, Some(*region));
+                }
+                TyKind::Slice(elem_ty) => {
+                    // A DST field needs a symbolic length, not one default element.
+                    self.materialize_external_field(local, index, field_ty, *elem_ty, None);
+                }
+                TyKind::Adt(field_adt, field_args)
+                    if type_ids::is_std_box(field_adt.did()) || type_ids::is_std_vec(field_adt.did()) =>
+                {
+                    if let Some(pointee) = field_args.first().and_then(|arg| arg.as_type()) {
+                        let elem_ty = match pointee.kind() {
+                            TyKind::Slice(elem) => *elem,
+                            _ => pointee,
+                        };
+                        self.materialize_external_field(local, index, field_ty, elem_ty, None);
+                    }
+                }
+                _ if field_ty.is_primitive() => {
+                    let name = format!("ref_field_{}_{}", local.as_usize(), index);
+                    self.materialize_symbolic_field(local, vec![index], field_ty, &name);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn materialize_symbolic_field(&mut self, local: Local, path: Vec<usize>, ty: Ty<'tcx>, name: &str) {
+        self.set_field_value(local, path, VmValue {
+            z3_term: Int::fresh_const(self.z3_ctx, name),
+            ty,
+            provenance: None,
+            facts: ValueFacts { init: true, ..Default::default() },
+            source: ValueSource::None,
+        });
     }
 
     /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
