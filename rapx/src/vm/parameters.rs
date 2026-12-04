@@ -7,6 +7,7 @@ use z3::ast::Int;
 
 use crate::compat::FxHashMap;
 use crate::def_ids::{strips_to_maybe_uninit, type_ids};
+use crate::limit::ARRAY_LENGTH_LIMIT;
 use crate::util::mir_utils;
 
 use super::liveness::fn_arg_ty;
@@ -129,10 +130,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Initialize an array parameter (`[T; N]`): give it a real allocation with
     /// provenance so downstream call effects can record the alloc_id.
-    pub(super) fn init_array_param(&mut self, local: Local) -> bool {
+    pub(super) fn init_array_param(&mut self, local: Local) {
         let ty = self.body().local_decls[local].ty;
         let TyKind::Array(elem_ty, const_len) = ty.kind() else {
-            return false;
+            return;
         };
         let local_idx = local.as_usize();
         let n: Option<usize> = mir_utils::eval_array_len(self.tcx, const_len).map(|v| v as usize);
@@ -144,7 +145,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let (alloc_id, base) = self.allocate_slice(n_term, elem_sym, align, Some(*elem_ty));
         self.content_mut(alloc_id).facts.initialized = true;
         self.path_state.current_frame.local_alloc.insert(local, alloc_id);
-        for i in 0..n.unwrap_or(16) {
+        for i in 0..n.unwrap_or(ARRAY_LENGTH_LIMIT) {
             let off = i * step;
             let elem_term = Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
             self.record_byte_value(alloc_id, off, elem_term);
@@ -163,7 +164,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 source: ValueSource::None,
             },
         );
-        true
     }
 
     /// Initialize a reference parameter (`&T`, `&mut T`): create a symbolic

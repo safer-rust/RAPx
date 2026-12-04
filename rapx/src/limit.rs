@@ -63,7 +63,8 @@ pub(crate) const TRAIT_IMPL_LIMIT: usize = 1;
 
 /// Largest concrete array length checked for one `usize` const generic.
 /// Every length from zero through this value is checked before a bounded verdict.
-pub(crate) const ARRAY_LENGTH_LIMIT: usize = 1;
+/// The VM also materializes this many elements when the length stays symbolic.
+pub(crate) const ARRAY_LENGTH_LIMIT: usize = 10;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Loop sensitivity / postfix repeat
