@@ -136,16 +136,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         let local_idx = local.as_usize();
-        let n: Option<usize> = mir_utils::eval_array_len(self.tcx, const_len).map(|v| v as usize);
         let elem_size = self.size_of_ty(*elem_ty);
         let step = (elem_size.max(1)) as usize;
         let align = self.align_sym(*elem_ty);
-        let elem_sym = self.size_sym(*elem_ty);
-        let n_term = self.const_len_term(const_len);
-        let (alloc_id, base) = self.allocate_slice(n_term, elem_sym, align, Some(*elem_ty));
+        let size = self.size_sym(*elem_ty);
+        let len_term = mir_utils::eval_array_len(self.tcx, const_len)
+            .map_or_else(|| self.const_len_term(const_len), |len| Int::from_u64(self.z3_ctx, len));
+        let (alloc_id, base) = self.allocate_slice(len_term.clone(), size, align, Some(*elem_ty));
         self.content_mut(alloc_id).facts.initialized = true;
         self.path_state.current_frame.local_alloc.insert(local, alloc_id);
-        for i in 0..n.unwrap_or(ARRAY_LENGTH_LIMIT) {
+        let len_concrete = len_term.as_u64();
+        for i in 0..len_concrete.map_or(ARRAY_LENGTH_LIMIT, |len| len as usize) {
             let off = i * step;
             let elem_term = Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
             self.record_byte_value(alloc_id, off, elem_term);
