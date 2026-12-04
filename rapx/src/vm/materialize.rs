@@ -31,29 +31,26 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.set_local(local, VmValue::new(term, ty));
             return true;
         }
-        self.materialize_adt_fields(local, ty);
-        // A single-raw-pointer wrapper (e.g. `NonNull<T>`) *is* its pointer, so
-        // carry the field's provenance onto the whole local — otherwise
-        // alias/ownership reasoning can't trace a deref of `self.pointer` back to
-        // "owned" (the local's provenance would be `None`).
-        if mir_utils::is_raw_ptr_wrapper(self.tcx, adt_def.did())
-            && let Some(mut field) = self.field_value(local, &[0]).cloned() {
-                field.ty = ty;
-                field.facts.init = true;
-                self.set_local(local, field);
-                return true;
-            }
-        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
-        self.set_local(
-            local,
+
+        let mut elem_alloc = FxHashMap::default();
+        self.materialize_adt_fields_at(local, Vec::new(), ty, &mut elem_alloc);
+        // A raw-pointer wrapper carries its field's provenance as the local's provenance.
+        let value = if mir_utils::is_raw_ptr_wrapper(self.tcx, adt_def.did())
+            && let Some(mut field) = self.field_value(local, &[0]).cloned()
+        {
+            field.ty = ty;
+            field.facts.init = true;
+            field
+        } else {
             VmValue {
-                z3_term: term,
+                z3_term: Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx)),
                 ty,
                 provenance: None,
                 facts: ValueFacts { init: true, ..Default::default() },
                 source: ValueSource::None,
-            },
-        );
+            }
+        };
+        self.set_local(local, value);
         true
     }
 
@@ -391,12 +388,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             index,
         );
         (offset > 0 || index == 0).then_some((elem, offset))
-    }
-
-    /// Store symbolic fields for an ADT local, sharing pointer allocations during recursion.
-    fn materialize_adt_fields(&mut self, local: Local, ty: Ty<'tcx>) {
-        let mut elem_alloc = FxHashMap::default();
-        self.materialize_adt_fields_at(local, Vec::new(), ty, &mut elem_alloc);
     }
 
     /// `prefix` locates the current ADT within the local.
