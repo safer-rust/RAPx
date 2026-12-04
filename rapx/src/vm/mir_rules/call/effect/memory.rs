@@ -161,7 +161,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(local) = local
                     && let Some(alloc_id) = self.path_state.current_frame.local_alloc.get(&local).copied()
                 {
-                    self.content_mut(alloc_id).facts.initialized = true;
+                    self.content_mut(alloc_id).facts.init = true;
                 }
             }
             _ => unreachable!("non-memory call effect"),

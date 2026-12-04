@@ -165,7 +165,7 @@ impl PropertyChecker {
                                     && wrap_substs.first().and_then(|s| s.as_type())
                                         == Some(expected_ty)
                                 {
-                                    if vm_state.content(alloc_id).facts.initialized {
+                                    if vm_state.content(alloc_id).facts.init {
                                         return CheckResult::ProvedByRule;
                                     }
                                     return CheckResult::Failed;

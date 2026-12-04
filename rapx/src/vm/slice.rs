@@ -58,8 +58,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         // Carry the parent's initialization and byte facts into the view.
         // A live parent may still contain uninitialized elements.
-        let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.initialized;
-        self.content_mut(view_id).facts.initialized = initialized;
+        let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.init;
+        self.content_mut(view_id).facts.init = initialized;
         if let Some(offset) = parent_offset {
             self.copy_byte_tracking(parent_id, offset as usize, view_id);
         }

@@ -142,7 +142,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let len_term = mir_utils::eval_array_len(self.tcx, const_len)
             .map_or_else(|| self.const_len_term(const_len), |len| Int::from_u64(self.z3_ctx, len));
         let (alloc_id, base) = self.allocate_slice(len_term.clone(), size, align, Some(*elem_ty));
-        self.content_mut(alloc_id).facts.initialized = true;
+        self.content_mut(alloc_id).facts.init = true;
         self.path_state.current_frame.local_alloc.insert(local, alloc_id);
         let len_concrete = len_term.as_u64();
         for i in 0..len_concrete.map_or(ARRAY_LENGTH_LIMIT, |len| len as usize) {
@@ -169,7 +169,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize a reference parameter and materialize its referent.
     pub(super) fn init_reference_param(&mut self, local: Local) {
         let ty = self.body().local_decls[local].ty;
-        let TyKind::Ref(_, pointee_ty, _) = ty.kind() else {
+        let TyKind::Ref(_, pointee_ty, mutability) = ty.kind() else {
             return;
         };
         let local_idx = local.as_usize();
@@ -222,7 +222,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         };
         if initialized {
-            self.content_mut(alloc_id).facts.initialized = true;
+            self.content_mut(alloc_id).facts.init = true;
         }
         if let Some(elem_size) = slice_elem_size {
             // Keep a bounded byte prefix for `ValidCStr` and `ValidString` checks.
@@ -244,25 +244,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             facts,
             source: ValueSource::None,
         });
-        if slice_elem_size.is_some() {
-            return;
-        }
-
-        // Keep a shared symbolic value for an immutable scalar referent. A
-        // dereference and a later comparison trait call must observe the same
-        // value; the pointer address itself is not the scalar value.
-        if matches!(ty.kind(), TyKind::Ref(_, _, Mutability::Not))
-            && matches!(pointee_ty.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Char)
-        {
+        // Repeated reads of a scalar referent must observe the same initial value.
+        if matches!(pointee_ty.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Char) {
             let scalar = self.fresh_integer_input(&format!("ref_arg_{local_idx}_value"), pointee_ty);
             let mut value = VmValue::new(scalar, pointee_ty);
-            value.source = ValueSource::SharedScalarReferent;
-            self.store_value(
-                alloc_id,
-                pointee_ty,
-                Vec::new(),
-                value,
-            );
+            value.facts.init = true;
+            if *mutability == Mutability::Not {
+                value.source = ValueSource::SharedScalarReferent;
+            }
+            self.store_value(alloc_id, pointee_ty, Vec::new(), value);
         }
 
         self.init_struct_referent_fields(local, pointee_ty);

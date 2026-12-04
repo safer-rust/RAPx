@@ -339,7 +339,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .get(&Local::from_usize(dest))
                 .copied()
             {
-                self.content_mut(dest_alloc_id).facts.initialized = true;
+                self.content_mut(dest_alloc_id).facts.init = true;
             }
         }
         for (fields, fv) in ret_fields {

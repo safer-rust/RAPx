@@ -126,7 +126,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     matches!(ty.kind(), TyKind::Adt(def, _)
                         if type_ids::is_maybe_uninit_type(def.did()))
                 });
-                (content.facts.initialized && !maybe_uninit)
+                (content.facts.init && !maybe_uninit)
                     || (prov.offset.simplify().as_u64() == Some(0)
                         && content.copied_prefix.as_ref().is_some_and(|(ty, copied_count)| {
                             *ty == pointee_ty
@@ -151,7 +151,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.forget_memory_values(alloc_id);
             if concrete_count == Some(1) && scratch_target_ty == Some(pointee_ty) {
                 self.store_value(alloc_id, pointee_ty, Vec::new(), copied);
-                self.content_mut(alloc_id).facts.initialized = true;
+                self.content_mut(alloc_id).facts.init = true;
                 self.content_mut(alloc_id).facts.written_pointee_ty = Some(pointee_ty);
             } else {
                 self.content_mut(alloc_id).copied_prefix =
@@ -249,7 +249,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 return false;
             }
-            if !self.content(id).facts.initialized && !self.content(root).facts.initialized {
+            if !self.content(id).facts.init && !self.content(root).facts.init {
                 return false;
             }
         }
@@ -1293,7 +1293,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
         if offset == 0 && end == self.allocation_size(alloc_id).simplify().as_u64().unwrap_or(0) {
-            self.content_mut(alloc_id).facts.initialized = true;
+            self.content_mut(alloc_id).facts.init = true;
         }
         true
     }
@@ -1630,7 +1630,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             self.clear_write_evidence(prov.alloc_id);
             self.store_value(prov.alloc_id, value.ty, Vec::new(), value);
-            self.content_mut(prov.alloc_id).facts.initialized = true;
+            self.content_mut(prov.alloc_id).facts.init = true;
             return true;
         }
         let caller_referent =
@@ -1681,7 +1681,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             content.indexed_elements.clear();
             content.indexed_elements_modified = true;
             content.clear_byte_writes();
-            content.facts.initialized = value.facts.init;
+            content.facts.init = value.facts.init;
             self.store_value(prov.alloc_id, value.ty, Vec::new(), value);
             return true;
         }

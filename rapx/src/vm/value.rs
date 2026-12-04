@@ -1,6 +1,6 @@
 //! Symbolic values, provenance, and facts carried by a VM value.
 
-use rustc_middle::{mir::Local, ty::{Ty, TyKind}};
+use rustc_middle::{mir::Local, ty::{Mutability, Ty, TyKind}};
 use z3::ast::{Bool, Int};
 
 use crate::util::def_use::PlaceKey;
@@ -42,7 +42,7 @@ pub(crate) struct Provenance<'z3> {
 /// [`VmValue`] leaves its allocation when passed as an operand or stashed in
 /// `InlineCtx::deferred_field_writes` — so they live on the value, not the
 /// allocation. The allocation-level counterpart to `init` is
-/// [`ContentFacts::initialized`]; the two facts are updated for their respective views.
+/// [`ContentFacts::init`]; the two facts are updated for their respective views.
 ///
 /// `PartialEq`/`Eq` are deliberately *not* derived: `align_n` is a Z3 AST
 /// whose equality is structural (`Z3_is_eq_ast`), not semantic, so comparing
@@ -70,15 +70,17 @@ pub(crate) struct ValueFacts<'z3> {
 
 /// Shared references restrict writes except within an `UnsafeCell` element.
 pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
-    let TyKind::Ref(_, pointee, rustc_middle::ty::Mutability::Not) = ty.kind() else {
+    let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind() else {
         return false;
     };
     let element = match pointee.kind() {
         TyKind::Slice(element) | TyKind::Array(element, _) => *element,
         _ => *pointee,
     };
-    !matches!(element.kind(), TyKind::Adt(adt, _)
-        if type_ids::is_unsafe_cell_type(adt.did()))
+    match element.kind() {
+        TyKind::Adt(adt, _) if type_ids::is_unsafe_cell_type(adt.did()) => false,
+        _ => true,
+    }
 }
 
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.

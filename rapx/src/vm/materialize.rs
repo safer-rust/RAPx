@@ -108,7 +108,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.allocate_with_kind(heap_size_term, heap_align, Some(heap_ty), AllocKind::Object)
         };
         let facts = ValueFacts { non_null: true, init: true, ..Default::default() };
-        self.content_mut(heap_alloc_id).facts.initialized = true;
+        self.content_mut(heap_alloc_id).facts.init = true;
         // Also expose the container's owning pointer field (Box's inner
         // `Unique<T>.pointer` → `NonNull<T>`, Vec's `buf.ptr.pointer`) so that
         // inlined bodies like `Box::into_non_null_with_allocator` — which reads
@@ -224,7 +224,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
             self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External)
         };
-        self.content_mut(alloc_id).facts.initialized = true;
+        self.content_mut(alloc_id).facts.init = true;
         if let Some(region) = alive_region {
             self.alloc_mut(alloc_id).liveness = Some(region);
         }
@@ -476,7 +476,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let field_align = Int::from_u64(self.z3_ctx, 1);
                 let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
                 let (field_alloc, _) = self.allocate_with_kind(max_size, field_align, Some(pointee), AllocKind::External);
-                self.content_mut(field_alloc).facts.initialized = true;
+                self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
                     (root_ty, field_path),
@@ -538,7 +538,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     arr_align,
                     Some(*elem_ty),
                 );
-                self.content_mut(field_alloc).facts.initialized = true;
+                self.content_mut(field_alloc).facts.init = true;
                 self.path_state.mem_units[alloc_id.0].content.values.insert(
                     (root_ty, field_path),
                     VmValue {
@@ -595,7 +595,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let size = z3::ast::Int::from_u64(self.z3_ctx, bytes.len() as u64);
                         let align = self.align_sym(pointee_ty);
                         let (alloc_id, base) = self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
-                        self.content_mut(alloc_id).facts.initialized = true;
+                        self.content_mut(alloc_id).facts.init = true;
                         self.alloc_mut(alloc_id).liveness =
                             Some(self.tcx.lifetimes.re_static);
                         for (i, &b) in bytes.iter().enumerate() {

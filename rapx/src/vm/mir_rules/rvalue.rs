@@ -771,7 +771,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
             }
         }
         if let Some(alloc_id) = state.path_state.current_frame.local_alloc.get(&dest_local).copied() {
-            state.content_mut(alloc_id).facts.initialized = true;
+            state.content_mut(alloc_id).facts.init = true;
         }
         return VmValue {
             z3_term: field_val.z3_term,
@@ -853,7 +853,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
             }
         }
         if let Some(alloc_id) = dest_alloc_id {
-            state.content_mut(alloc_id).facts.initialized = true;
+            state.content_mut(alloc_id).facts.init = true;
             if is_byte_array && field_sz == 1 {
                 state.record_byte_value(alloc_id, byte_offset, field_term.clone());
             }
@@ -1028,7 +1028,7 @@ fn eval_global_static_ptr<'z3, 'tcx>(
         let (alloc_id, base) =
             state.allocate_with_kind(Int::from_u64(state.z3_ctx, size), align, Some(object_ty), AllocKind::Object);
         state.path_state.static_allocs.insert(def_id, alloc_id);
-        state.content_mut(alloc_id).facts.initialized = true;
+        state.content_mut(alloc_id).facts.init = true;
         (alloc_id, base)
     };
     VmValue {
@@ -1113,7 +1113,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
         let (alloc_id, base) =
             state.allocate_with_kind(Int::from_u64(state.z3_ctx, size), align, Some(static_ty), AllocKind::Object);
         state.path_state.static_allocs.insert(def_id, alloc_id);
-        state.content_mut(alloc_id).facts.initialized = true;
+        state.content_mut(alloc_id).facts.init = true;
         state.store_value(
             alloc_id,
             static_ty,

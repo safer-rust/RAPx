@@ -369,7 +369,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             self.alloc_mut(id).liveness = Some(region);
         }
-        self.content_mut(id).facts.initialized = true;
+        self.content_mut(id).facts.init = true;
         self.content_mut(id).facts.cstr_trusted = true;
         // A valid C string includes at least its terminating byte, even when
         // the explicit length expression could not be resolved.
@@ -430,7 +430,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let total = Int::mul(self.z3_ctx, &[&count, &elem_sz]);
             self.allocate_with_kind(total, heap_align, Some(elem_ty), AllocKind::External)
         };
-        self.content_mut(heap_id).facts.initialized = true;
+        self.content_mut(heap_id).facts.init = true;
         VmValue {
             z3_term: heap_base,
             ty: val_ty,
@@ -921,7 +921,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         if let Some(prov) = &val.provenance {
-            self.content_mut(prov.alloc_id).facts.initialized = true;
+            self.content_mut(prov.alloc_id).facts.init = true;
         }
         if let Some((local, path)) = self.contract_field_path(property) {
             let existing = if path.is_empty() {
@@ -944,7 +944,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn set_owning_for_value(&mut self, val: VmValue<'z3, 'tcx>) {
         if let Some(prov) = &val.provenance {
             self.alloc_mut(prov.alloc_id).owning = Some(val.z3_term.clone());
-            self.content_mut(prov.alloc_id).facts.initialized = true;
+            self.content_mut(prov.alloc_id).facts.init = true;
         }
     }
 

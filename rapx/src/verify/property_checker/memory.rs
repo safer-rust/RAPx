@@ -827,7 +827,7 @@ impl PropertyChecker {
             rap_debug!(
                 "check_init: alloc={} init_set={} access={:?}",
                 id.0,
-                vm_state.content(id).facts.initialized,
+                vm_state.content(id).facts.init,
                 access.as_u64()
             );
             if vm_state.alloc(id).dead {
@@ -877,7 +877,7 @@ impl PropertyChecker {
                             return CheckResult::ProvedByRule;
                         }
                     }
-            if vm_state.content(id).facts.initialized && !backing_maybe_uninit {
+            if vm_state.content(id).facts.init && !backing_maybe_uninit {
                 let size = vm_state.allocation_size(id);
                 if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
                     // `size_val == 0` means the element type is generic
@@ -915,7 +915,7 @@ impl PropertyChecker {
         if let Some(origin_op) = checkpoint.args.first() {
             let origin_val = vm_state.value_of_operand(origin_op);
             if let Some(prov) = &origin_val.provenance
-                && vm_state.content(prov.alloc_id).facts.initialized {
+                && vm_state.content(prov.alloc_id).facts.init {
                     let size = vm_state.allocation_size(prov.alloc_id);
                     if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
                         if access_val <= size_val {
@@ -927,7 +927,7 @@ impl PropertyChecker {
                 }
             if let Operand::Copy(place) | Operand::Move(place) = origin_op {
                 for alloc_id in self.trace_alloc_ids(vm_state, place.local) {
-                    if vm_state.content(alloc_id).facts.initialized {
+                    if vm_state.content(alloc_id).facts.init {
                         let size = vm_state.allocation_size(alloc_id);
                         if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
                             if access_val <= size_val {
@@ -941,7 +941,7 @@ impl PropertyChecker {
             }
             if let Operand::Copy(place) | Operand::Move(place) = origin_op {
                 let allocs = self.trace_alloc_ids(vm_state, place.local);
-                if !allocs.is_empty() && allocs.iter().all(|id| !vm_state.content(*id).facts.initialized) {
+                if !allocs.is_empty() && allocs.iter().all(|id| !vm_state.content(*id).facts.init) {
                     return CheckResult::Failed;
                 }
             }

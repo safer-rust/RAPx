@@ -368,7 +368,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                     self.alloc_mut(alloc_id).owning = Some(base.clone());
                     if *zeroed {
-                        self.content_mut(alloc_id).facts.initialized = true;
+                        self.content_mut(alloc_id).facts.init = true;
                     }
                     let dest_ty = self.body().local_decls[dest].ty;
                     self.set_local(
@@ -555,7 +555,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let dest_ty = self.body().local_decls[dest].ty;
         let dest_alloc_id = self.path_state.current_frame.local_alloc.get(&dest).copied();
         self.alloc_mut(alloc_id).owning = Some(base.clone());
-        self.content_mut(alloc_id).facts.initialized = true;
+        self.content_mut(alloc_id).facts.init = true;
         self.set_local(
             dest,
             VmValue {

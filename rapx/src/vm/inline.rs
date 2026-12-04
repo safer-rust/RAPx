@@ -490,7 +490,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             state.materialize_slice_ref_return(dest);
             if let Some(dest_alloc_id) = state.path_state.current_frame.local_alloc.get(&dest).copied() {
-                state.content_mut(dest_alloc_id).facts.initialized = true;
+                state.content_mut(dest_alloc_id).facts.init = true;
             }
             state.path_state.inline.inline_depth -= 1;
             state.path_state.inline.symbolic_generic_const_inline =
@@ -857,7 +857,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     fn allocation_needs_write(&self, id: AllocId) -> bool {
         let facts = &self.content(id).facts;
-        !facts.initialized || (facts.inner_uninit && facts.written_pointee_ty.is_none())
+        !facts.init || (facts.inner_uninit && facts.written_pointee_ty.is_none())
     }
 
     pub(crate) fn replay_deferred_writes(

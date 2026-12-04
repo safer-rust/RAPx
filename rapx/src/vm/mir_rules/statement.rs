@@ -134,7 +134,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
                 let alloc_id = provenance.alloc_id;
                 state.clear_write_evidence(alloc_id);
                 state.store_value(alloc_id, ty, Vec::new(), value);
-                state.content_mut(alloc_id).facts.initialized = true;
+                state.content_mut(alloc_id).facts.init = true;
                 return;
             }
             state.record_unsupported("SetDiscriminant pointer target");
@@ -147,7 +147,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
             if let Some(local) = referent
                 && let Some(&alloc_id) = state.path_state.current_frame.local_alloc.get(&local)
             {
-                state.content_mut(alloc_id).facts.initialized = true;
+                state.content_mut(alloc_id).facts.init = true;
             }
             return;
         }
@@ -163,7 +163,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
             content.indexed_elements.clear();
             content.indexed_elements_modified = true;
             content.clear_byte_writes();
-            content.facts.initialized = true;
+            content.facts.init = true;
             state.store_value(alloc_id, ty, Vec::new(), value);
             return;
         }
@@ -175,7 +175,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
     }
     state.set_local(place.local, value);
     let alloc_id = state.path_state.current_frame.local_alloc[&place.local];
-    state.content_mut(alloc_id).facts.initialized = payload_complete;
+    state.content_mut(alloc_id).facts.init = payload_complete;
     if !payload_complete {
         state.content_mut(alloc_id).facts.may_be_uninit = true;
     }
@@ -418,7 +418,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             && !inner_uninit_aggregate
             && let Some(&id) = state.path_state.current_frame.local_alloc.get(&place.local)
         {
-            state.content_mut(id).facts.initialized = true;
+            state.content_mut(id).facts.init = true;
         }
         if uninit_source && let Some(id) = state.path_state.current_frame.local_alloc.get(&place.local) {
             state.content_mut(*id).facts.may_be_uninit = true;
@@ -671,7 +671,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
 
         if concrete && value_size > 0 {
-            self.content_mut(alloc_id).facts.initialized = true;
+            self.content_mut(alloc_id).facts.init = true;
             if byte_offset == 0
                 && self.alloc(alloc_id).element_ty.as_ty().is_some_and(|ty| {
                     matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(def, args)
@@ -849,7 +849,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let Some(ref prov) = addr.provenance
         {
             let alloc_id = prov.alloc_id;
-            self.content_mut(alloc_id).facts.initialized = true;
+            self.content_mut(alloc_id).facts.init = true;
             self.byte_write(alloc_id, &prov.offset, &value.z3_term);
         }
     }

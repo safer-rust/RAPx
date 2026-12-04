@@ -182,7 +182,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn mark_initialized(&mut self, value: &mut VmValue<'z3, 'tcx>) {
         value.facts.init = true;
         if let Some(prov) = &value.provenance {
-            self.content_mut(prov.alloc_id).facts.initialized = true;
+            self.content_mut(prov.alloc_id).facts.init = true;
         }
     }
 

@@ -128,7 +128,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let mut overflow = VmValue::new(overflow_term, fields[1]);
                     overflow.facts.init = true;
                     self.set_field_value(dest, vec![1], overflow);
-                    self.content_mut(alloc_id).facts.initialized = true;
+                    self.content_mut(alloc_id).facts.init = true;
                 }
             }
             CallEffect::ReturnNonZeroIff { arg } => {

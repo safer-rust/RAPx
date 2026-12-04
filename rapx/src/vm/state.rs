@@ -123,7 +123,7 @@ pub(crate) enum AllocBoundFact<'z3, 'tcx> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContentFacts<'z3, 'tcx> {
     /// Whether the allocation contains a readable value.
-    pub initialized: bool,
+    pub init: bool,
     /// Whether some explored branch may leave this allocation uninitialized.
     pub may_be_uninit: bool,
     /// Whether the inner `T` is still uninitialized after `MaybeUninit::uninit`.
