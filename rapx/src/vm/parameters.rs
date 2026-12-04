@@ -42,9 +42,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         for local_idx in 1..local_count {
             let local = Local::from_usize(local_idx);
-            if self.path_state.current_frame.local_alloc.contains_key(&local) {
-                continue;
-            }
             let decl = &self.body().local_decls[local];
             let ty = decl.ty;
 
@@ -52,50 +49,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
             let invariants = ValueFacts::default();
             if local_idx <= arg_count {
-                if let TyKind::Adt(adt_def, _) = ty.kind() {
-                    if adt_def.is_struct() {
-                        self.materialize_struct(local);
-                        continue;
+                match ty.kind() {
+                    TyKind::Adt(adt_def, _) if adt_def.is_struct() => self.materialize_struct(local),
+                    TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),
+                    TyKind::Ref(..) => {
+                        self.init_reference_param(local);
                     }
-                    if adt_def.is_enum() {
-                        self.materialize_enum(local);
-                        continue;
-                    }
-                }
-                if self.init_reference_param(local) {
-                    continue;
-                }
-                let is_scalar = matches!(
-                    ty.kind(),
-                    TyKind::Uint(_)
-                        | TyKind::Int(_)
-                        | TyKind::Float(_)
-                        | TyKind::Bool
-                        | TyKind::Char
-                );
-                if is_scalar {
-                    let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
-                    self.set_local(
-                        local,
-                        VmValue {
-                            z3_term: val,
-                            ty,
-                            provenance: None,
-                            facts: invariants,
-                            source: ValueSource::None,
-                        },
-                    );
-                    continue;
-                }
-                if let TyKind::RawPtr(pointee, _mutbl) = ty.kind() {
-                    let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-                    let pointee_align = self.align_sym(*pointee);
-                    let (alloc_id, base) =
-                        self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
-                    let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
-                    self.set_local(
-                        local,
-                        VmValue {
+                    TyKind::RawPtr(pointee, _) => {
+                        let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+                        let pointee_align = self.align_sym(*pointee);
+                        let (alloc_id, base) = self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
+                        let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
+                        self.set_local(local, VmValue {
                             z3_term: base,
                             ty,
                             provenance: Some(Provenance {
@@ -105,61 +70,57 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             }),
                             facts: invariants,
                             source,
-                        },
-                    );
-                    continue;
+                        });
+                    }
+                    TyKind::Array(..) => {
+                        self.init_array_param(local);
+                    }
+                    TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => {
+                        let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
+                        self.set_local(local, VmValue {
+                            z3_term: val,
+                            ty,
+                            provenance: None,
+                            facts: invariants,
+                            source: ValueSource::None,
+                        });
+                    }
+                    _ => {
+                        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+                        self.set_local(local, VmValue {
+                            z3_term: term,
+                            ty,
+                            provenance: None,
+                            facts: invariants,
+                            source: ValueSource::None,
+                        });
+                    }
                 }
-                if self.init_array_param(local) {
-                    continue;
+                // Constrain this parameter and its materialized scalar fields.
+                let mut values = Vec::new();
+                if let Some(value) = self.local_value(local) {
+                    values.push((value.z3_term.clone(), value.ty));
                 }
-                let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
-                self.set_local(
-                    local,
-                    VmValue {
-                        z3_term: term,
-                        ty,
-                        provenance: None,
-                        facts: invariants,
-                        source: ValueSource::None,
-                    },
-                );
-                continue;
-            }
-            let term = match ty.kind() {
-                TyKind::Ref(..) | TyKind::RawPtr(..) => {
-                    self.local_address(local)
+                for path in self.field_paths(local) {
+                    if let Some(value) = self.field_value(local, &path) {
+                        values.push((value.z3_term.clone(), value.ty));
+                    }
                 }
-                _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
-            };
-            self.set_local(
-                local,
-                VmValue {
+                for (term, ty) in values {
+                    self.constrain_integer_input(&term, ty);
+                }
+            } else {
+                let term = match ty.kind() {
+                    TyKind::Ref(..) | TyKind::RawPtr(..) => self.local_address(local),
+                    _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
+                };
+                self.set_local(local, VmValue {
                     z3_term: term,
                     ty,
                     provenance: None,
                     facts: invariants,
                     source: ValueSource::None,
-                },
-            );
-        }
-
-        // Parameter values are valid inhabitants of their Rust types. Store
-        // these constraints once at entry, rather than reconstructing them only
-        // from whichever local happens to still contain the input at a query.
-        // Include decomposed scalar fields of by-value and referenced structs.
-        for local_idx in 1..=arg_count {
-            let local = Local::from_usize(local_idx);
-            let mut values = Vec::new();
-            if let Some(value) = self.local_value(local) {
-                values.push((value.z3_term.clone(), value.ty));
-            }
-            for path in self.field_paths(local) {
-                if let Some(value) = self.field_value(local, &path) {
-                    values.push((value.z3_term.clone(), value.ty));
-                }
-            }
-            for (term, ty) in values {
-                self.constrain_integer_input(&term, ty);
+                });
             }
         }
 
@@ -392,14 +353,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                                 };
                                 self.materialize_external_field(local, idx, field_ty, elem_ty, None);
                             }
-                    } else if matches!(
-                        field_ty.kind(),
-                        TyKind::Uint(_)
-                            | TyKind::Int(_)
-                            | TyKind::Float(_)
-                            | TyKind::Bool
-                            | TyKind::Char
-                    ) {
+                    } else if field_ty.is_primitive() {
                         // Scalar field (e.g. `size: usize`) inside a referenced
                         // struct. Materialize a fresh symbolic value so that field
                         // reads return the correct term instead of the whole struct
