@@ -125,7 +125,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
 
         self.propagate_entry_block_provenance();
-        self.prewarm_generic_size_align();
     }
 
     /// Initialize an array parameter (`[T; N]`): give it a real allocation with

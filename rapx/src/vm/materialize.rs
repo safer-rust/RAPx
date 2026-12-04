@@ -11,7 +11,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Bool, Int};
 
-use crate::compat::{FxHashMap, FxHashSet, typing_env_post_analysis};
+use crate::compat::{FxHashMap, typing_env_post_analysis};
 use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
@@ -179,19 +179,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Pre-warm a shared symbolic `sizeof_T` / `align_T` for every generic type
     /// parameter of the caller, so the read-only `*_sym_read` fallback is dead.
-    pub(crate) fn prewarm_generic_size_align(&mut self) {
-        let mut warmed: FxHashSet<Ty<'tcx>> = FxHashSet::default();
-        for param in self.tcx.generics_of(self.path_state.current_frame.current_def_id).own_params.iter() {
-            if let GenericParamDefKind::Type { .. } = param.kind {
-                warmed.insert(Ty::new_param(self.tcx, param.index, param.name));
-            }
-        }
-        for ty in warmed {
-            self.size_sym(ty);
-            self.align_sym(ty);
-        }
-    }
-
     /// Materialize a struct field holding a reference (`&T` / `&[T]`), a DST
     /// slice (`[T]`), or a heap-backed smart pointer (`Box`/`Vec`) as an external
     /// allocation, so field access (e.g. `self.buckets.iter()`, `as_ptr()`)
