@@ -10,7 +10,6 @@ use crate::def_ids::{strips_to_maybe_uninit, type_ids};
 use crate::limit::ARRAY_LENGTH_LIMIT;
 use crate::util::mir_utils;
 
-use super::liveness::fn_arg_ty;
 use super::state::{
     shared_ref_is_read_only, AllocId, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
@@ -170,20 +169,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize a reference parameter and materialize its referent.
     pub(super) fn init_reference_param(&mut self, local: Local) {
         let ty = self.body().local_decls[local].ty;
-        let TyKind::Ref(_, fallback_pointee, _) = ty.kind() else {
+        let TyKind::Ref(_, pointee_ty, _) = ty.kind() else {
             return;
         };
         let local_idx = local.as_usize();
-        let precise_pointee = fn_arg_ty(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            local_idx - 1,
-        )
-        .and_then(|precise_ty| match precise_ty.kind() {
-            TyKind::Ref(_, inner, _) => Some(*inner),
-            _ => None,
-        });
-        let pointee_ty = precise_pointee.unwrap_or(*fallback_pointee);
+        let pointee_ty = *pointee_ty;
         // `&MaybeUninit<T>` / `&[MaybeUninit<T>]` carry no validity invariant —
         // the content need not be initialized — so do not claim `Init` for them
         // (the content property reduces to `Typed`).
