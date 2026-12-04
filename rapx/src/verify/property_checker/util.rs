@@ -306,7 +306,8 @@ impl PropertyChecker {
         vm_state: &VmExecutor<'z3, 'tcx>,
         ty: Ty<'tcx>,
     ) -> bool {
-        !self.is_generic_ty(ty) && vm_state.size_of_ty(ty) == 0
+        // An unknown layout is not a ZST: `[T; N]` may have any size.
+        !self.is_generic_ty(ty) && vm_state.known_size_of_ty(ty) == Some(0)
     }
 
     pub(super) fn is_generic_ty<'tcx>(&self, ty: Ty<'tcx>) -> bool {

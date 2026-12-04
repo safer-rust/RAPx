@@ -776,7 +776,10 @@ impl PropertyChecker {
             }
 
         let access = self.access_bytes(vm_state, property, 1, 2, checkpoint, &value);
-        let requested_ty = property.try_type_arg_at(1).and_then(|ty| {
+        let requested_ty = property
+            .try_type_arg_at(1)
+            .map(|ty| vm_state.instantiate_callsite_ty(checkpoint, ty))
+            .and_then(|ty| {
             if !matches!(ty.kind(), TyKind::Param(_)) {
                 return Some(ty);
             }
@@ -800,7 +803,10 @@ impl PropertyChecker {
             && let Some(Operand::Copy(place) | Operand::Move(place)) = checkpoint.args.first()
             && let Some(id) = vm_state.local_alloc_id(place.local)
             && let TyKind::Adt(_, args) = value.ty.kind()
-            && let Some(inner_ty) = args.first().and_then(|arg| arg.as_type())
+            && let Some(inner_ty) = args
+                .first()
+                .and_then(|arg| arg.as_type())
+                .map(|ty| vm_state.instantiate_callsite_ty(checkpoint, ty))
             && requested_ty == Some(inner_ty)
         {
             let size = vm_state.size_of_ty(inner_ty) as usize;

@@ -280,10 +280,10 @@ impl PropertyChecker {
                 if self.is_generic_ty(resolved_ty) {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 }
-                if vm_state.size_of_ty(resolved_ty) == 0 {
-                    CheckResult::Failed
-                } else {
-                    CheckResult::ProvedByRule
+                match vm_state.known_size_of_ty(resolved_ty) {
+                    Some(0) => CheckResult::Failed,
+                    Some(_) => CheckResult::ProvedByRule,
+                    None => CheckResult::Unknown(UnknownReason::Unimplemented),
                 }
             }
             Some(PropertyArg::Ident(id)) if id == "unsized" => match ty.kind() {
@@ -292,8 +292,18 @@ impl PropertyChecker {
             },
             Some(PropertyArg::Expr(ContractExpr::Const(c))) | Some(PropertyArg::ForEach(ContractExpr::Const(c))) => {
                 let ty = resolved_ty;
-                if self.is_generic_ty(ty) {
-                    let Some(size) = vm_state.cached_size(ty) else {
+                let known_size = (!self.is_generic_ty(ty))
+                    .then(|| vm_state.known_size_of_ty(ty))
+                    .flatten();
+                if known_size.is_none() {
+                    // A generic type, or an unknown layout such as `[T; N]`,
+                    // is compared through its symbolic size.
+                    let size = if self.is_generic_ty(ty) {
+                        vm_state.cached_size(ty).cloned()
+                    } else {
+                        Some(vm_state.size_sym_read(ty))
+                    };
+                    let Some(size) = size else {
                         return CheckResult::Unknown(UnknownReason::Unimplemented);
                     };
                     let Ok(expected) = u64::try_from(*c) else {
@@ -318,7 +328,7 @@ impl PropertyChecker {
                         }
                     };
                 }
-                if vm_state.size_of_ty(ty) as u128 == *c {
+                if known_size.is_some_and(|size| size as u128 == *c) {
                     CheckResult::ProvedByRule
                 } else {
                     CheckResult::Failed

@@ -67,7 +67,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let heap_size = self.size_of_ty(heap_ty);
         let heap_align = self.align_sym(slice_elem.unwrap_or(heap_ty));
-        let heap_size_term = Int::from_u64(self.z3_ctx, heap_size.max(1));
+        // An unknown layout such as `Node<T>` takes its symbolic size, as a
+        // parameter's pointee does.
+        let heap_size_term = match self.known_size_of_ty(heap_ty) {
+            Some(size) => Int::from_u64(self.z3_ctx, size.max(1)),
+            None => self.size_sym(heap_ty),
+        };
         let mut modeled_len = None;
         // Vec/CString can hold many elements — use an external allocation so
         // Allocated checks can pass for arbitrary capacity queries.

@@ -289,6 +289,10 @@ fn align_projection_pointee_cases() {
     assert_function_result(&output, "sound_projection_pointee", "SOUND");
 }
 
+unsound_weak_tests! {
+    align_unsound_20: "verify_units/align_unsound_20" => "unsound_misaligned_array_chunks" => "Align",
+}
+
 // Allocated
 sound_tests! {
     allocated_sound_01: "verify_units/allocated_sound_01" => "sound_stack_local_allocated",
@@ -300,6 +304,7 @@ sound_tests! {
     allocated_sound_07: "verify_units/allocated_sound_07" => "sound_scc_selects_live_array",
     allocated_sound_08: "verify_units/allocated_sound_08" => "sound_intra_returns_slice_pointer",
     allocated_sound_09: "verify_units/allocated_sound_09" => "sound_chunks_exact",
+    allocated_sound_10: "verify_units/allocated_sound_10" => "sound_boxed_generic_struct_allocated",
 }
 
 unsound_tests! {
@@ -320,6 +325,10 @@ unsound_tests_multi! {
         "unsound_chunks_one_too_many" => "ValidPtr",
         "unsound_chunks_start_late" => "ValidPtr",
     ],
+}
+
+unsound_weak_tests! {
+    allocated_unsound_14: "verify_units/allocated_unsound_14" => "unsound_any_generic_struct_pointer" => "Allocated",
 }
 
 // A slice pointer with the start of one in-bounds result and the length of
@@ -390,6 +399,7 @@ sound_tests! {
     validptr_sound_04: "verify_units/validptr_sound_04" => "sound_scc_each_slice_element",
     validptr_sound_05: "verify_units/validptr_sound_05" => "sound_signed_suffix_guarded",
     validptr_sound_06: "verify_units/validptr_sound_06" => "sound_signed_division_selects_in_bounds_read",
+    validptr_sound_08: "verify_units/validptr_sound_08" => "sound_array_chunks",
 }
 
 #[test]
@@ -592,6 +602,9 @@ unsound_tests_multi! {
     init_std_unsound_19: "verify_units/init_std_unsound_19" => [
         "unsound_write_uninit_into_slice" => "Init",
         "unsound_assign_uninit_into_slice" => "Init",
+    ],
+    init_std_unsound_20: "verify_units/init_std_unsound_20" => [
+        "unsound_uninit_array_chunks" => "Init",
     ],
 }
 
