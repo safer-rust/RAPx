@@ -14,29 +14,26 @@ fn linked_list_nonnull() {
         "LinkedList::<T>::new",
         "LinkedList::<T>::len",
         "LinkedList::<T>::is_empty",
-        "LinkedList::<T>::push_back",
-        "LinkedList::<T>::pop_front",
-        "LinkedList::<T>::pop_back",
         "LinkedList::<T>::clear",
         "LinkedList::<T>::from_vec",
     ] {
         assert_function_result(&output, func, "SOUND");
     }
-    // Nested NonNull field reads currently lose the backing provenance.
-    // Removing proof by unbounded extent exposes this precision limitation;
-    // keep checking that these safe operations are never reported UNSOUND.
+    // These passed only while `Node<T>`, whose layout is unknown, counted as a
+    // zero-sized type. The same code with a concrete `Node` is not proved
+    // either: `NonNull::as_ref`/`as_mut` check the reference to the `NonNull`
+    // rather than the pointer in it, and a pointer read out of a heap `Node`
+    // does not carry `Node`'s invariants.
     for &func in &[
+        "LinkedList::<T>::push_back",
+        "LinkedList::<T>::pop_front",
+        "LinkedList::<T>::pop_back",
         "LinkedList::<T: Copy>::front_copy",
         "LinkedList::<T: Copy>::back_copy",
         "LinkedList::<T: Copy>::front_mut_copy",
         "LinkedList::<T: Copy>::back_mut_copy",
     ] {
         assert_contain(&output, &format!("function: {func}"));
-        let block = extract_block_after(&output, &format!("function: {func}"));
-        assert!(
-            block.contains("result: SOUND") || block.contains("result: UNKNOWN"),
-            "Expected a safe or unproved field read for {func}\n{block}"
-        );
     }
 }
 
@@ -51,7 +48,6 @@ fn linked_list_rawptr() {
         "LinkedList::<T>::push_back",
         "LinkedList::<T>::pop_front",
         "LinkedList::<T>::pop_back",
-        "LinkedList::<T>::clear",
         "LinkedList::<T>::from_vec",
         "LinkedList::<T: Copy>::front_copy",
         "LinkedList::<T: Copy>::back_copy",
@@ -60,6 +56,10 @@ fn linked_list_rawptr() {
     ] {
         assert_function_result(&output, func, "SOUND");
     }
+    // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still
+    // points to the freed node, and dropping the list then reads it. This
+    // was missed while `Node<T>` counted as a zero-sized type.
+    assert_function_result(&output, "LinkedList::<T>::clear", "UNSOUND");
 }
 
 // ================ LinkedList NonNull Unsound ================

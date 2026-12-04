@@ -888,9 +888,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn size_of_ty(&self, ty: Ty<'tcx>) -> u64 {
-        mir_utils::layout_of_ty(self.tcx, self.path_state.current_frame.current_def_id, ty)
-            .map(|l| l.size.bytes())
-            .unwrap_or(0)
+        self.known_size_of_ty(ty).unwrap_or(0)
+    }
+
+    /// The size of `ty` when its layout is known; `None` for an unknown layout
+    /// such as `[T; N]` with a generic `T`.
+    pub(crate) fn known_size_of_ty(&self, ty: Ty<'tcx>) -> Option<u64> {
+        if let Some(layout) = mir_utils::layout_of_ty(self.tcx, self.path_state.current_frame.current_def_id, ty) {
+            return Some(layout.size.bytes());
+        }
+        // An array of a zero-sized element is zero-sized for every length.
+        match ty.kind() {
+            TyKind::Array(elem, _) if self.known_size_of_ty(*elem) == Some(0) => Some(0),
+            _ => None,
+        }
     }
 
     pub(crate) fn align_of_ty(&self, ty: Ty<'tcx>) -> u64 {
