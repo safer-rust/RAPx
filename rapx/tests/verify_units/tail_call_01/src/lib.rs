@@ -1,4 +1,4 @@
-#![feature(register_tool, explicit_tail_calls, coroutines, coroutine_trait)]
+#![feature(register_tool, explicit_tail_calls)]
 #![register_tool(rapx)]
 #![allow(dead_code, incomplete_features, unused_variables)]
 
@@ -70,12 +70,4 @@ pub unsafe fn unknown_tail_fnptr(value: u32) {
 #[rapx::verify]
 pub fn unknown_indirect_call(function: unsafe fn(u32)) {
     unsafe { function(0) };
-}
-
-pub fn make_coroutine() -> impl std::ops::Coroutine<Yield = (), Return = ()> {
-    #[coroutine]
-    || {
-        yield ();
-        unsafe { need_nonzero(0) };
-    }
 }

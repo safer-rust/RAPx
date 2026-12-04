@@ -1,5 +1,5 @@
 [package]
-name = "struct_noinvariant_01"
+name = "tail_call_01"
 version = "0.1.0"
 edition = "2024"
 

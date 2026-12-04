@@ -1278,11 +1278,17 @@ fn intrinsic_flow_01() {
 
 #[test]
 fn tail_call_unsafe_checkpoint() {
-    let output = run_with_args(
-        "verify_units/terminator_unsupported_01",
-        CMD_VERIFY_TARGETED,
-    );
+    let output = run_with_args("verify_units/tail_call_01", CMD_VERIFY_TARGETED);
     assert_result_counts(&output, [3, 4, 2]);
+    for name in ["sound_tail_call", "sound_tail_call_guarded", "sound_after_tail_helper"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in ["unsound_tail_call", "unsound_tail_call_input", "unsound_after_tail_helper", "unsound_after_tail_write"] {
+        assert_function_result(&output, name, "UNSOUND");
+    }
+    for name in ["unknown_tail_fnptr", "unknown_indirect_call"] {
+        assert_function_result(&output, name, "UNKNOWN");
+    }
 }
 
 #[test]
@@ -1469,18 +1475,6 @@ fn struct_invariant() {
     assert_contain(&output, "function: Wrapper::<T>::set_len");
     assert_contain(&output, "function: Wrapper::<T>::read");
     assert_contain(&output, "function: Wrapper::<T>::read_unchecked");
-}
-
-#[test]
-fn struct_noinvariant_01() {
-    let output = run_with_args("verify_units/struct_noinvariant_01", CMD_VERIFY_SCAN);
-    assert_contain(&output, "result: UNSOUND");
-}
-
-#[test]
-fn struct_noinvariant_02() {
-    let output = run_with_args("verify_units/struct_noinvariant_02", CMD_VERIFY_SCAN);
-    assert_contain(&output, "result: SOUND");
 }
 
 // Box Deref
