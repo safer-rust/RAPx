@@ -167,13 +167,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         );
     }
 
-    /// Initialize a reference parameter (`&T`, `&mut T`): create a symbolic
-    /// allocation for the pointee, attach provenance, and (for a struct pointee)
-    /// materialize its pointer/scalar fields.
-    pub(super) fn init_reference_param(&mut self, local: Local) -> bool {
+    /// Initialize a reference parameter and materialize its referent.
+    pub(super) fn init_reference_param(&mut self, local: Local) {
         let ty = self.body().local_decls[local].ty;
         let TyKind::Ref(_, fallback_pointee, _) = ty.kind() else {
-            return false;
+            return;
         };
         let local_idx = local.as_usize();
         let precise_pointee = fn_arg_ty(
@@ -189,7 +187,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // `&MaybeUninit<T>` / `&[MaybeUninit<T>]` carry no validity invariant —
         // the content need not be initialized — so do not claim `Init` for them
         // (the content property reduces to `Typed`).
-        let pointee_is_maybe_uninit = strips_to_maybe_uninit(pointee_ty);
+        let initialized = !strips_to_maybe_uninit(pointee_ty);
 
         // A reference always points within a live allocation, so it carries the
         // pointer-validity facts (`NonNull`, `Allocated`, `InBound`) explicitly —
@@ -198,106 +196,72 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let facts = ValueFacts {
             read_only: shared_ref_is_read_only(ty),
             non_null: true,
-            init: !pointee_is_maybe_uninit,
+            init: initialized,
             in_bounds: true,
             ..Default::default()
         };
 
-        if let TyKind::Slice(elem_ty) = pointee_ty.kind() {
-            let elem_size = self.size_of_ty(*elem_ty);
-            let len = self.fresh_integer_input(
-                &format!("slice_len_{}", local_idx),
-                self.tcx.types.usize,
-            );
-            let zero = Int::from_u64(self.z3_ctx, 0);
-            self.path_state.constraints.assertions.push(len.ge(&zero));
-            let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
-            // Rust bounds the total size, not the length: a ZST slice can have
-            // `usize::MAX` elements.
-            let elem_size_sym = self.size_sym(*elem_ty);
-            self.path_state.constraints
-                .assertions
-                .push(Int::mul(self.z3_ctx, &[&len, &elem_size_sym]).le(&isize_max));
-            if let TyKind::Array(inner_ty, count) = elem_ty.kind() {
-                let inner_size = self.size_sym(*inner_ty);
-                let count = self.const_len_term(count);
-                self.path_state.constraints.assertions.push(count.ge(&zero));
-                let flat_len = Int::mul(self.z3_ctx, &[&len, &count]);
-                self.path_state.constraints
-                    .assertions
-                    .push(inner_size.gt(&zero).implies(&flat_len.le(&isize_max)));
+        let (alloc_id, base, slice_elem_size) = match pointee_ty.kind() {
+            TyKind::Slice(elem_ty) => {
+                let len = self.fresh_integer_input(&format!("slice_len_{local_idx}"), self.tcx.types.usize);
+                let size = self.size_sym(*elem_ty);
+                let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
+                // Bound total bytes; a ZST slice can have `usize::MAX` elements.
+                let byte_size = Int::mul(self.z3_ctx, &[&len, &size]);
+                self.path_state.constraints.assertions.push(byte_size.le(&isize_max));
+                if let TyKind::Array(inner_ty, count) = elem_ty.kind() {
+                    let inner_size = self.size_sym(*inner_ty);
+                    let count = self.const_len_term(count);
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    self.path_state.constraints.assertions.push(count.ge(&zero));
+                    let flat_len = Int::mul(self.z3_ctx, &[&len, &count]);
+                    let bounded = inner_size.gt(&zero).implies(&flat_len.le(&isize_max));
+                    self.path_state.constraints.assertions.push(bounded);
+                }
+                let align = self.align_sym(*elem_ty);
+                let (id, base) = self.allocate_slice(len, size, align, Some(*elem_ty));
+                (id, base, Some(self.size_of_ty(*elem_ty)))
             }
-            // The data allocation's byte size uses the shared symbolic `sizeof_T`
-            // so `InBound` can cancel the factor (`len·S / S == len`);
-            // `allocate_slice` computes `size = len * sizeof_T` and materializes
-            // `len` together so the two can never diverge. The alignment is the
-            // element type's alignment — symbolic (`align_T`) for a generic
-            // element type, with the layout constraint `sizeof_T % align_T == 0`
-            // established by `align_sym`.
-            let elem_align = self.align_sym(*elem_ty);
-            let (data_alloc_id, data_base) =
-                self.allocate_slice(len, elem_size_sym, elem_align, Some(*elem_ty));
-            if !pointee_is_maybe_uninit {
-                self.content_mut(data_alloc_id).facts.initialized = true;
+            TyKind::Array(elem_ty, const_len) => {
+                let len = self.const_len_term(const_len);
+                let size = self.size_sym(*elem_ty);
+                let align = self.align_sym(*elem_ty);
+                let (id, base) = self.allocate_slice(len, size, align, Some(*elem_ty));
+                (id, base, None)
             }
-            // Record placeholder per-byte symbols for the first few elements so
-            // byte-level checkers (`ValidCStr` interior-NUL, `ValidString` UTF-8)
-            // can reason over symbolic slice bytes (the length is symbolic, so
-            // only a bounded prefix is materialized — mirrors the array parameter
-            // handling).
-            let step = (elem_size.max(1)) as usize;
-            let m = 16usize;
-            for i in 0..m {
-                let off = i * step;
-                let elem_term = Int::fresh_const(self.z3_ctx, &format!("slice_{}_idx_{}", local_idx, i));
-                self.record_byte_value(data_alloc_id, off, elem_term);
+            _ => {
+                let align = self.align_sym(pointee_ty);
+                let size = self.struct_size_sym(pointee_ty).unwrap_or_else(|| self.size_sym(pointee_ty));
+                let (id, base) = self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
+                (id, base, None)
             }
-            self.set_local(
-                local,
-                VmValue {
-                    z3_term: data_base,
-                    ty,
-                    provenance: Some(Provenance {
-                        alloc_id: data_alloc_id,
-                        offset: Int::from_u64(self.z3_ctx, 0),
-                        offset_kind: None,
-                    }),
-                    facts,
-                    source: ValueSource::None,
-                },
-            );
-            return true;
-        }
-
-        let (pointee_alloc_id, pointee_base) = if let TyKind::Array(elem_ty, const_len) = pointee_ty.kind() {
-            let n = self.const_len_term(const_len);
-            let elem_size = self.size_sym(*elem_ty);
-            let elem_align = self.align_sym(*elem_ty);
-            self.allocate_slice(n, elem_size, elem_align, Some(*elem_ty))
-        } else {
-            let pointee_align = self.align_sym(pointee_ty);
-            let pointee_size_term = self
-                .struct_size_sym(pointee_ty)
-                .unwrap_or_else(|| self.size_sym(pointee_ty));
-            self.allocate_with_kind(pointee_size_term, pointee_align, Some(pointee_ty), AllocKind::Object)
         };
-        if !pointee_is_maybe_uninit {
-            self.content_mut(pointee_alloc_id).facts.initialized = true;
+        if initialized {
+            self.content_mut(alloc_id).facts.initialized = true;
         }
-        self.set_local(
-            local,
-            VmValue {
-                z3_term: pointee_base,
-                ty,
-                provenance: Some(Provenance {
-                    alloc_id: pointee_alloc_id,
-                    offset: Int::from_u64(self.z3_ctx, 0),
-                    offset_kind: None,
-                }),
-                facts,
-                source: ValueSource::None,
-            },
-        );
+        if let Some(elem_size) = slice_elem_size {
+            // Keep a bounded byte prefix for `ValidCStr` and `ValidString` checks.
+            let step = elem_size.max(1) as usize;
+            for i in 0..16 {
+                let offset = i * step;
+                let byte = Int::fresh_const(self.z3_ctx, &format!("slice_{local_idx}_idx_{i}"));
+                self.record_byte_value(alloc_id, offset, byte);
+            }
+        }
+        self.set_local(local, VmValue {
+            z3_term: base,
+            ty,
+            provenance: Some(Provenance {
+                alloc_id,
+                offset: Int::from_u64(self.z3_ctx, 0),
+                offset_kind: None,
+            }),
+            facts,
+            source: ValueSource::None,
+        });
+        if slice_elem_size.is_some() {
+            return;
+        }
 
         // Keep a shared symbolic value for an immutable scalar referent. A
         // dereference and a later comparison trait call must observe the same
@@ -309,77 +273,66 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let mut value = VmValue::new(scalar, pointee_ty);
             value.source = ValueSource::SharedScalarReferent;
             self.store_value(
-                pointee_alloc_id,
+                alloc_id,
                 pointee_ty,
                 Vec::new(),
                 value,
             );
         }
 
-        if let TyKind::Adt(adt_def, substs) = pointee_ty.kind()
-            && !adt_def.is_enum() {
-                let variant = adt_def.non_enum_variant();
-                let mut elem_alloc: FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)> =
-                    FxHashMap::default();
-                for (idx, field_def) in variant.fields.iter().enumerate() {
-                    let field_ty: Ty<'tcx> = mir_utils::field_ty(self.tcx, field_def, substs);
-                    if self.init_ptr_field(local, vec![idx], field_ty, &mut elem_alloc) {
-                        continue;
-                    }
-                    if let TyKind::Ref(region, pointee, _) = field_ty.kind() {
+        self.init_struct_referent_fields(local, pointee_ty);
+    }
+
+    /// Materialize fields read through a struct reference at function entry.
+    fn init_struct_referent_fields(&mut self, local: Local, pointee_ty: Ty<'tcx>) {
+        let TyKind::Adt(adt, args) = pointee_ty.kind() else {
+            return;
+        };
+        if adt.is_enum() {
+            return;
+        }
+        let mut elem_alloc: FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)> = FxHashMap::default();
+        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
+            let field_ty = mir_utils::field_ty(self.tcx, field, args);
+            if self.init_ptr_field(local, vec![index], field_ty, &mut elem_alloc) {
+                continue;
+            }
+            match field_ty.kind() {
+                TyKind::Ref(region, pointee, _) => {
+                    let elem_ty = match pointee.kind() {
+                        TyKind::Slice(elem) => *elem,
+                        _ => *pointee,
+                    };
+                    self.materialize_external_field(local, index, field_ty, elem_ty, Some(*region));
+                }
+                TyKind::Slice(elem_ty) => {
+                    // A DST field needs a symbolic length, not one default element.
+                    self.materialize_external_field(local, index, field_ty, *elem_ty, None);
+                }
+                TyKind::Adt(field_adt, field_args)
+                    if type_ids::is_std_box(field_adt.did()) || type_ids::is_std_vec(field_adt.did()) =>
+                {
+                    if let Some(pointee) = field_args.first().and_then(|arg| arg.as_type()) {
                         let elem_ty = match pointee.kind() {
-                            TyKind::Slice(e) => *e,
-                            _ => *pointee,
+                            TyKind::Slice(elem) => *elem,
+                            _ => pointee,
                         };
-                        self.materialize_external_field(local, idx, field_ty, elem_ty, Some(*region));
-                    } else if let TyKind::Slice(elem_ty) = field_ty.kind() {
-                        // DST slice field (e.g. `CStr { inner: [u8] }`): model it
-                        // as an external allocation so its length stays symbolic
-                        // instead of defaulting to a single element (which would
-                        // make `inner.len()` == 1).
-                        self.materialize_external_field(local, idx, field_ty, *elem_ty, None);
-                    } else if let TyKind::Adt(adt, substs) = field_ty.kind() {
-                        // A heap-backed smart-pointer field (`Box<[T]>`, `Vec<T>`)
-                        // inside a referenced struct: materialize the pointee
-                        // allocation so field access (e.g. `self.buckets.iter()`)
-                        // resolves to the *data* elements, not the whole struct.
-                        if (type_ids::is_std_box(adt.did())
-                            || type_ids::is_std_vec(adt.did()))
-                            && let Some(pointee) = substs.first().and_then(|s| s.as_type())
-                            {
-                                let elem_ty = match pointee.kind() {
-                                    TyKind::Slice(e) => *e,
-                                    _ => pointee,
-                                };
-                                self.materialize_external_field(local, idx, field_ty, elem_ty, None);
-                            }
-                    } else if field_ty.is_primitive() {
-                        // Scalar field (e.g. `size: usize`) inside a referenced
-                        // struct. Materialize a fresh symbolic value so that field
-                        // reads return the correct term instead of the whole struct
-                        // term. Non-scalar, non-pointer ADT fields (Box/Vec/etc.)
-                        // are left unset so they keep their pre-existing heap
-                        // modeling.
-                        let field_term =
-                            Int::fresh_const(self.z3_ctx, &format!("ref_field_{}_{}", local_idx, idx));
-                        self.set_field_value(
-                            local,
-                            vec![idx],
-                            VmValue {
-                                z3_term: field_term,
-                                ty: field_ty,
-                                provenance: None,
-                                facts: ValueFacts {
-                                    init: true,
-                                    ..Default::default()
-                                },
-                                source: ValueSource::None,
-                            },
-                        );
+                        self.materialize_external_field(local, index, field_ty, elem_ty, None);
                     }
                 }
+                _ if field_ty.is_primitive() => {
+                    let term = Int::fresh_const(self.z3_ctx, &format!("ref_field_{}_{}", local.as_usize(), index));
+                    self.set_field_value(local, vec![index], VmValue {
+                        z3_term: term,
+                        ty: field_ty,
+                        provenance: None,
+                        facts: ValueFacts { init: true, ..Default::default() },
+                        source: ValueSource::None,
+                    });
+                }
+                _ => {}
             }
-        true
+        }
     }
 
     /// Propagate parameter provenance through the entry block's simple
