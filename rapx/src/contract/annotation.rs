@@ -13,6 +13,9 @@ use rustc_span::Symbol;
 
 /// Check whether a local struct declares a RAPx invariant without parsing it.
 pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -> bool {
+    if tcx.def_kind(struct_def_id) != DefKind::Struct {
+        return false;
+    }
     let Some(local_def_id) = struct_def_id.as_local() else { return false };
     has_rapx_attr(tcx, local_def_id, Symbol::intern("invariant"))
 }

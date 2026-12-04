@@ -33,7 +33,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         });
     }
 
-    /// Represent an enum parameter or constructor result as an opaque symbolic value.
+    /// Represent an enum parameter as an opaque symbolic value.
     pub(crate) fn materialize_enum(&mut self, local: Local) {
         // TODO: Materialize enum discriminants and payloads together.
         let ty = self.body().local_decls[local].ty;

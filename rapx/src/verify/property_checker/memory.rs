@@ -1006,12 +1006,12 @@ impl PropertyChecker {
         if matches!(value.ty.kind(), TyKind::Adt(..)) {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         }
+        if value.facts.dangling {
+            return CheckResult::Failed;
+        }
+        // Non-nullness and initialization do not establish a live allocation.
         let Some(id) = value.provenance_alloc_id() else {
-            return if value.facts.non_null || value.facts.init {
-                CheckResult::ProvedByRule
-            } else {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            };
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
         if vm_state.alloc(id).dead {
@@ -1124,8 +1124,9 @@ impl PropertyChecker {
             if matches_live_reference || matches_live_owner {
                 return CheckResult::ProvedByRule;
             }
+            // An unresolved external origin supplies no liveness evidence.
             if vm_state.resolve_origin(&value).is_none() {
-                return CheckResult::ProvedByRule;
+                return CheckResult::Unknown(UnknownReason::Unimplemented);
             }
             return CheckResult::Failed;
         }

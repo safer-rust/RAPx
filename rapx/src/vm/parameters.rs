@@ -20,20 +20,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let arg_count = self.body().arg_count;
         let local_count = self.body().local_decls.len();
 
-        // Const parameters are Rust inputs too, even though MIR has no
-        // argument local to carry their integer range.
         let generics = self.tcx.generics_of(self.current_def_id());
         for index in 0..generics.count() {
-            if let Some((term, ty)) = self.symbolic_const_generic(index as u32) {
-                self.constrain_integer_input(&term, ty);
-            }
-            // Create the layout terms of every type parameter now, so entry
-            // facts and checks read the same `sizeof_T`, not a fallback.
             let param = generics.param_at(index, self.tcx);
-            if matches!(param.kind, GenericParamDefKind::Type { .. }) {
-                let ty = Ty::new_param(self.tcx, param.index, param.name);
-                self.size_sym(ty);
-                self.align_sym(ty);
+            match param.kind {
+                GenericParamDefKind::Const { .. } => {
+                    // Const parameters have no MIR local to carry their integer range.
+                    if let Some((term, ty)) = self.symbolic_const_generic(index as u32) {
+                        self.constrain_integer_input(&term, ty);
+                    }
+                }
+                GenericParamDefKind::Type { .. } => {
+                    // Create layout terms before entry facts and checks read them.
+                    let ty = Ty::new_param(self.tcx, param.index, param.name);
+                    self.size_sym(ty);
+                    self.align_sym(ty);
+                }
+                _ => {}
             }
         }
 

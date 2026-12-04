@@ -120,9 +120,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if adt_def.is_struct() {
                 self.materialize_struct(destination);
                 true
-            } else if adt_def.is_enum() {
-                self.materialize_enum(destination);
-                true
             } else {
                 false
             }

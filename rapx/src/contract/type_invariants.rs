@@ -13,7 +13,7 @@
 use crate::def_ids::type_ids;
 use crate::util::{fn_info, mir_utils, name::public_def_path};
 use rustc_abi::FieldIdx;
-use rustc_hir::def_id::DefId;
+use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
 use syn::{Expr, Member};
 
@@ -51,6 +51,9 @@ pub(crate) fn constructor_result_has_invariant(tcx: TyCtxt<'_>, callee: DefId) -
     let Some(owner) = fn_info::get_adt_def_id_by_adt_method(tcx, callee) else {
         return false;
     };
+    if tcx.def_kind(owner) != DefKind::Struct {
+        return false;
+    }
     let output = tcx.fn_sig(callee).skip_binder().output().skip_binder();
     Some(owner) == output.ty_adt_def().map(|adt| adt.did())
         && (has_rapx_struct_invariant(tcx, owner)
