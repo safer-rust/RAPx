@@ -50,8 +50,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let invariants = ValueFacts::default();
             if local_idx <= arg_count {
                 if let TyKind::Adt(adt_def, _) = ty.kind() {
-                    self.materialize_adt(local, *adt_def);
-                    continue;
+                    if adt_def.is_struct() {
+                        self.materialize_struct(local);
+                        continue;
+                    }
+                    if adt_def.is_enum() {
+                        self.materialize_enum(local);
+                        continue;
+                    }
                 }
                 if self.init_reference_param(local) {
                     continue;

@@ -5,7 +5,7 @@ use rustc_middle::{
         Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
     },
     ty::{
-        AdtDef, Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Region, Ty, TyKind,
+        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Region, Ty, TyKind,
         UintTy,
     },
 };
@@ -19,35 +19,26 @@ use crate::util::mir_utils;
 use super::state::{AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Materialize an ADT parameter or a modeled constructor result.
-    pub(crate) fn materialize_adt(&mut self, local: Local, adt_def: AdtDef<'tcx>) {
+    /// Materialize a struct parameter or a modeled constructor result.
+    pub(crate) fn materialize_struct(&mut self, local: Local) {
         let ty = self.body().local_decls[local].ty;
         let local_idx = local.as_usize();
-        if adt_def.is_enum() {
-            // TODO: Materialize enum variants and payloads, including multi-variant ADTs.
-            let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
-            self.set_local(local, VmValue::new(term, ty));
-            return;
-        }
-
         self.materialize_fields(local, ty);
-        // A raw-pointer wrapper carries its field's provenance as the local's provenance.
-        let value = if mir_utils::is_raw_ptr_wrapper(self.tcx, adt_def.did())
-            && let Some(mut field) = self.field_value(local, &[0]).cloned()
-        {
-            field.ty = ty;
-            field.facts.init = true;
-            field
-        } else {
-            VmValue {
-                z3_term: Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx)),
-                ty,
-                provenance: None,
-                facts: ValueFacts { init: true, ..Default::default() },
-                source: ValueSource::None,
-            }
-        };
-        self.set_local(local, value);
+        self.set_local(local, VmValue {
+            z3_term: Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx)),
+            ty,
+            provenance: None,
+            facts: ValueFacts { init: true, ..Default::default() },
+            source: ValueSource::None,
+        });
+    }
+
+    /// Represent an enum parameter or constructor result as an opaque symbolic value.
+    pub(crate) fn materialize_enum(&mut self, local: Local) {
+        // TODO: Materialize enum discriminants and payloads together.
+        let ty = self.body().local_decls[local].ty;
+        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local.as_usize()));
+        self.set_local(local, VmValue::new(term, ty));
     }
 
     /// Materialize a known owning container when its constructor MIR is not executed.

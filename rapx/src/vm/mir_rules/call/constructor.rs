@@ -113,30 +113,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return;
         }
-        if let TyKind::Adt(adt, substs) = ty.kind()
-            && mir_utils::is_raw_ptr_wrapper(self.tcx, adt.did())
-            && let [pointer] = args
-            && matches!(pointer.ty.kind(), TyKind::RawPtr(..))
-        {
-            let field_ty = mir_utils::field_ty(
-                self.tcx,
-                adt.non_enum_variant().fields.iter().next().unwrap(),
-                substs,
-            );
-            let mut field = pointer.clone();
-            field.ty = field_ty;
-            self.set_field_value(destination, vec![0], field);
-            let mut value = pointer.clone();
-            value.ty = ty;
-            self.set_local(destination, value);
-            return;
-        }
         let facts = ValueFacts::default();
         let materialized = if self.materialize_container_without_mir(destination) {
             true
         } else if let TyKind::Adt(adt_def, _) = ty.kind() {
-            self.materialize_adt(destination, *adt_def);
-            true
+            if adt_def.is_struct() {
+                self.materialize_struct(destination);
+                true
+            } else if adt_def.is_enum() {
+                self.materialize_enum(destination);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
