@@ -115,7 +115,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let param_ty = param_ty.skip_norm_wip();
                 Some(match value {
                     Some(value) => Int::from_u64(self.z3_ctx, value),
-                    None => self.symbolic_const_term_text(&format!("{:?}", rustc_middle::mir::Const::Ty(param_ty, actual_const))),
+                    None => Int::new_const(self.z3_ctx, format!("const_{:?}", rustc_middle::mir::Const::Ty(param_ty, actual_const))),
                 })
             }
             _ => None,
@@ -245,7 +245,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             ContractExpr::ConstParam { index, .. } => match checkpoint {
                 Some(checkpoint) => self.instantiate_callsite_const(checkpoint, *index),
-                None => self.const_param_input(*index).map(|(term, _)| term),
+                None => self.symbolic_const_generic(*index).map(|(term, _)| term),
             },
             _ => None,
         }
@@ -364,7 +364,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(
                     mir_utils::const_int_from_debug(&const_text)
                         .map(|v| Int::from_u64(self.z3_ctx, v))
-                        .unwrap_or_else(|| self.symbolic_const_term_text(&format!("{:?}", c.const_))),
+                        .unwrap_or_else(|| Int::new_const(self.z3_ctx, format!("const_{:?}", c.const_))),
                 )
             }
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {

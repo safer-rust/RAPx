@@ -251,7 +251,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         ValueSource::CallsiteConst,
                     )
                 }
-                CallArg::Symbol(text) => (self.symbolic_const_term_text(text), ValueSource::None),
+                CallArg::Symbol(text) => (Int::new_const(self.z3_ctx, format!("const_{text}")), ValueSource::None),
                 CallArg::FieldOffset => (Int::fresh_const(self.z3_ctx, "field_offset"), ValueSource::FieldOffset),
                 CallArg::Opaque => (Int::fresh_const(self.z3_ctx, "opaque_call_arg"), ValueSource::None),
             };

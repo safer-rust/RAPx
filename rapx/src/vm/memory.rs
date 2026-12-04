@@ -974,7 +974,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn const_len_term(&self, const_len: &rustc_middle::ty::Const<'tcx>) -> Int<'z3> {
         match const_len.try_to_target_usize(self.tcx) {
             Some(v) => Int::from_u64(self.z3_ctx, v),
-            None => self.symbolic_const_term_text(&format!("{:?}", rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len))),
+            None => Int::new_const(self.z3_ctx, format!("const_{:?}", rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len))),
         }
     }
 
@@ -1951,7 +1951,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .flatten();
                 let term = wide_literal
                     .or_else(|| int_val.and_then(|value| self.scalar_bits_term(ty, value as u128)))
-                    .unwrap_or_else(|| self.symbolic_const_term_text(&format!("{:?}", constant.const_)));
+                    .unwrap_or_else(|| Int::new_const(self.z3_ctx, format!("const_{:?}", constant.const_)));
                 let enum_discriminant = enum_variant
                     .and_then(|variant| self.enum_discriminant_term(ty, VariantIdx::from_usize(variant as usize)));
                 VmValue {

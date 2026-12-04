@@ -1,9 +1,13 @@
 //! Materialize constants, external fields, and pointee values in symbolic memory.
 
-use crate::vm::state::AllocKind;
 use rustc_middle::{
-    mir::{ConstValue, Local, Operand, Place, Rvalue, StatementKind},
-    ty::{IntTy, Mutability, Region, Ty, TyKind, UintTy},
+    mir::{
+        Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+    },
+    ty::{
+        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Region, Ty, TyKind,
+        UintTy,
+    },
 };
 use z3::ast::{Ast, Bool, Int};
 
@@ -12,7 +16,7 @@ use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
-use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::state::{AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize an ADT parameter or a modeled constructor result.
@@ -194,12 +198,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn prewarm_generic_size_align(&mut self) {
         let mut warmed: FxHashSet<Ty<'tcx>> = FxHashSet::default();
         for param in self.tcx.generics_of(self.path_state.current_frame.current_def_id).own_params.iter() {
-            if let rustc_middle::ty::GenericParamDefKind::Type { .. } = param.kind {
-                warmed.insert(rustc_middle::ty::Ty::new_param(
-                    self.tcx,
-                    param.index,
-                    param.name,
-                ));
+            if let GenericParamDefKind::Type { .. } = param.kind {
+                warmed.insert(Ty::new_param(self.tcx, param.index, param.name));
             }
         }
         for ty in warmed {
@@ -643,7 +643,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             );
                         }
                         val.z3_term = base;
-                        val.provenance = Some(super::state::Provenance {
+                        val.provenance = Some(Provenance {
                             alloc_id,
                             offset: z3::ast::Int::from_u64(self.z3_ctx, 0),
                             offset_kind: None,
@@ -674,7 +674,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             || (place.projection.len() == 1
                 && matches!(
                     place.projection.first().map(|p| p.kind()),
-                    Some(rustc_middle::mir::ProjectionElem::Deref)
+                    Some(ProjectionElem::Deref)
                 ))
         {
             place.local
@@ -720,8 +720,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let only_field_deref = source_place.projection.iter().all(|p| {
             matches!(
                 p.kind(),
-                rustc_middle::mir::ProjectionElem::Field(..)
-                    | rustc_middle::mir::ProjectionElem::Deref
+                ProjectionElem::Field(..) | ProjectionElem::Deref
             )
         });
         if !only_field_deref {
@@ -731,7 +730,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .projection
             .iter()
             .filter_map(|p| match p.kind() {
-                rustc_middle::mir::ProjectionElem::Field(fi, _) => Some(fi.as_usize()),
+                ProjectionElem::Field(fi, _) => Some(fi.as_usize()),
                 _ => None,
             })
             .collect();
@@ -888,29 +887,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .push(Int::mul(self.z3_ctx, &[&cap, &elem_term]).le(&isize_max));
     }
 
-    pub(crate) fn symbolic_const_term_text(&self, text: &str) -> Int<'z3> {
-        let name = format!("const_{}", text.replace([':', '#', ' '], "_"));
-        Int::new_const(self.z3_ctx, name.as_str())
-    }
-
-    pub(crate) fn const_param_input(&self, index: u32) -> Option<(Int<'z3>, Ty<'tcx>)> {
+    /// Return the symbolic term and Rust type of a const generic parameter.
+    pub(crate) fn symbolic_const_generic(&self, index: u32) -> Option<(Int<'z3>, Ty<'tcx>)> {
         let generics = self.tcx.generics_of(self.path_state.current_frame.current_def_id);
         if index as usize >= generics.count() {
             return None;
         }
         let param = generics.param_at(index as usize, self.tcx);
-        if !matches!(param.kind, rustc_middle::ty::GenericParamDefKind::Const { .. }) {
+        if !matches!(param.kind, GenericParamDefKind::Const { .. }) {
             return None;
         }
-        let ty = self.tcx.type_of(param.def_id).instantiate_identity();
-        let ty = ty.skip_norm_wip();
-        let value = rustc_middle::ty::Const::new_param(self.tcx, rustc_middle::ty::ParamConst::new(index, param.name));
-        let term = self.symbolic_const_term_text(&format!("{:?}", rustc_middle::mir::Const::Ty(ty, value)));
+        let ty = self.tcx.type_of(param.def_id).instantiate_identity().skip_norm_wip();
+        let value = TyConst::new_param(self.tcx, ParamConst::new(index, param.name));
+        let term = Int::new_const(self.z3_ctx, format!("const_{:?}", MirConst::Ty(ty, value)));
         Some((term, ty))
     }
 
-    pub(crate) fn materialize_const_adt(&mut self, local: Local, constant: &rustc_middle::mir::Const<'tcx>) {
-        if let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant
+    pub(crate) fn materialize_const_adt(&mut self, local: Local, constant: &MirConst<'tcx>) {
+        if let MirConst::Unevaluated(uneval, _) = constant
             && mir_utils::is_sized_type_property(self.tcx, uneval.def, "LAYOUT")
             && !uneval.args.is_empty()
             && let TyKind::Adt(layout_def, layout_args) = constant.ty().kind()
@@ -935,7 +929,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &mut self,
         local: Local,
         prefix: Vec<usize>,
-        constant: &rustc_middle::mir::Const<'tcx>,
+        constant: &MirConst<'tcx>,
         depth: usize,
     ) {
         if depth >= 8 {
@@ -955,7 +949,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 _ => false,
             };
             if nested_aggregate {
-                self.materialize_const_fields(local, path, &rustc_middle::mir::Const::Val(*field_val, *field_ty), depth + 1);
+                self.materialize_const_fields(local, path, &MirConst::Val(*field_val, *field_ty), depth + 1);
             }
         }
     }

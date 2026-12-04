@@ -24,7 +24,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // argument local to carry their integer range.
         let generics = self.tcx.generics_of(self.current_def_id());
         for index in 0..generics.count() {
-            if let Some((term, ty)) = self.const_param_input(index as u32) {
+            if let Some((term, ty)) = self.symbolic_const_generic(index as u32) {
                 self.constrain_integer_input(&term, ty);
             }
             // Create the layout terms of every type parameter now, so entry
