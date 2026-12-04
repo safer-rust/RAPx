@@ -5,7 +5,7 @@ use rustc_middle::{
         Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
     },
     ty::{
-        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Region, Ty, TyKind,
+        AdtDef, Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Region, Ty, TyKind,
         UintTy,
     },
 };
@@ -20,20 +20,17 @@ use super::state::{AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, Value
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize an ADT parameter or a modeled constructor result.
-    pub(crate) fn materialize_adt_local(&mut self, local: Local) -> bool {
+    pub(crate) fn materialize_adt(&mut self, local: Local, adt_def: AdtDef<'tcx>) {
         let ty = self.body().local_decls[local].ty;
-        let TyKind::Adt(adt_def, _) = ty.kind() else {
-            return false;
-        };
         let local_idx = local.as_usize();
         if adt_def.is_enum() {
+            // TODO: Materialize enum variants and payloads, including multi-variant ADTs.
             let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
             self.set_local(local, VmValue::new(term, ty));
-            return true;
+            return;
         }
 
-        let mut elem_alloc = FxHashMap::default();
-        self.materialize_adt_fields_at(local, Vec::new(), ty, &mut elem_alloc);
+        self.materialize_fields(local, ty);
         // A raw-pointer wrapper carries its field's provenance as the local's provenance.
         let value = if mir_utils::is_raw_ptr_wrapper(self.tcx, adt_def.did())
             && let Some(mut field) = self.field_value(local, &[0]).cloned()
@@ -51,7 +48,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         };
         self.set_local(local, value);
-        true
     }
 
     /// Materialize a known owning container when its constructor MIR is not executed.
@@ -390,8 +386,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         (offset > 0 || index == 0).then_some((elem, offset))
     }
 
+    /// Materialize fields using one allocation map across the nested ADT.
+    fn materialize_fields(&mut self, local: Local, ty: Ty<'tcx>) {
+        let mut elem_alloc = FxHashMap::default();
+        self.materialize_fields_inner(local, Vec::new(), ty, &mut elem_alloc);
+    }
+
     /// `prefix` locates the current ADT within the local.
-    fn materialize_adt_fields_at(
+    fn materialize_fields_inner(
         &mut self,
         local: Local,
         prefix: Vec<usize>,
@@ -409,8 +411,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let variant = adt_def.non_enum_variant();
         for (idx, field_def) in variant.fields.iter().enumerate() {
-            let field_ty: Ty<'tcx> =
-                mir_utils::field_ty(self.tcx, field_def, substs);
+            let field_ty: Ty<'tcx> = mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
             if self.init_ptr_field(local, path.clone(), field_ty, elem_alloc) {
@@ -418,7 +419,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             if let TyKind::Adt(inner_adt, _) = field_ty.kind()
                 && !inner_adt.is_enum() {
-                    self.materialize_adt_fields_at(local, path, field_ty, elem_alloc);
+                    self.materialize_fields_inner(local, path, field_ty, elem_alloc);
                     continue;
             }
             let field_term = Int::fresh_const(self.z3_ctx, "field");
@@ -429,10 +430,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     z3_term: field_term,
                     ty: field_ty,
                     provenance: None,
-                    facts: ValueFacts {
-                        init: true,
-                        ..Default::default()
-                    },
+                    facts: ValueFacts { init: true, ..Default::default() },
                     source: ValueSource::None,
                 },
             );
@@ -507,10 +505,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             offset: Int::from_u64(self.z3_ctx, 0),
                             offset_kind: None,
                         }),
-                        facts: ValueFacts {
-                            init: true,
-                            ..Default::default()
-                        },
+                        facts: ValueFacts { init: true, ..Default::default() },
                         source,
                     },
                 );
@@ -546,10 +541,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         z3_term: field_term,
                         ty: field_ty,
                         provenance: None,
-                        facts: ValueFacts {
-                            init: true,
-                            ..Default::default()
-                        },
+                        facts: ValueFacts { init: true, ..Default::default() },
                         source: ValueSource::None,
                     },
                 );
@@ -574,10 +566,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             offset: Int::from_u64(self.z3_ctx, 0),
                             offset_kind: None,
                         }),
-                        facts: ValueFacts {
-                            init: true,
-                            ..Default::default()
-                        },
+                        facts: ValueFacts { init: true, ..Default::default() },
                         source: ValueSource::None,
                     },
                 );

@@ -132,9 +132,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let facts = ValueFacts::default();
-        if self.materialize_container_without_mir(destination)
-            || self.materialize_adt_local(destination)
-        {
+        let materialized = if self.materialize_container_without_mir(destination) {
+            true
+        } else if let TyKind::Adt(adt_def, _) = ty.kind() {
+            self.materialize_adt(destination, *adt_def);
+            true
+        } else {
+            false
+        };
+        if materialized {
             if box_new
                 && let Some(operand) = first_operand
                 && let Some(pointee_ty) = args.first().map(|value| value.ty)
