@@ -174,15 +174,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let local_idx = local.as_usize();
         let pointee_ty = *pointee_ty;
-        // `&MaybeUninit<T>` / `&[MaybeUninit<T>]` carry no validity invariant —
-        // the content need not be initialized — so do not claim `Init` for them
-        // (the content property reduces to `Typed`).
+        // References to `MaybeUninit` values do not establish `Init`.
         let initialized = !strips_to_maybe_uninit(pointee_ty);
 
-        // A reference always points within a live allocation, so it carries the
-        // pointer-validity facts (`NonNull`, `Allocated`, `InBound`) explicitly —
-        // the content property `Init` must not be the only source of pointer
-        // validity (see std-subsumption.rs).
+        // Reference validity is independent of whether its contents are initialized.
         let facts = ValueFacts {
             read_only: shared_ref_is_read_only(ty),
             non_null: true,
