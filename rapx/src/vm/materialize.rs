@@ -8,12 +8,161 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 
 use crate::compat::{FxHashMap, FxHashSet, typing_env_post_analysis};
+use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Materialize an ADT parameter or a modeled constructor result.
+    pub(crate) fn materialize_adt_local(&mut self, local: Local) -> bool {
+        let ty = self.body().local_decls[local].ty;
+        let TyKind::Adt(adt_def, _) = ty.kind() else {
+            return false;
+        };
+        let local_idx = local.as_usize();
+        if adt_def.is_enum() {
+            let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+            self.set_local(local, VmValue::new(term, ty));
+            return true;
+        }
+        self.materialize_adt_fields(local, ty);
+        // A single-raw-pointer wrapper (e.g. `NonNull<T>`) *is* its pointer, so
+        // carry the field's provenance onto the whole local — otherwise
+        // alias/ownership reasoning can't trace a deref of `self.pointer` back to
+        // "owned" (the local's provenance would be `None`).
+        if mir_utils::is_raw_ptr_wrapper(self.tcx, adt_def.did())
+            && let Some(mut field) = self.field_value(local, &[0]).cloned() {
+                field.ty = ty;
+                field.facts.init = true;
+                self.set_local(local, field);
+                return true;
+            }
+        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+        self.set_local(
+            local,
+            VmValue {
+                z3_term: term,
+                ty,
+                provenance: None,
+                facts: ValueFacts { init: true, ..Default::default() },
+                source: ValueSource::None,
+            },
+        );
+        true
+    }
+
+    /// Materialize a known owning container when its constructor MIR is not executed.
+    /// The MIR local supplies both the container type and the symbolic value names.
+    pub(crate) fn materialize_container_without_mir(&mut self, local: Local) -> bool {
+        let ty = self.body().local_decls[local].ty;
+        let TyKind::Adt(adt_def, substs) = ty.kind() else {
+            return false;
+        };
+        let is_vec = type_ids::is_std_vec(adt_def.did());
+        let is_string = type_ids::is_std_string(adt_def.did());
+        let is_cstring = type_ids::is_std_cstring(adt_def.did());
+        if !(type_ids::is_std_box(adt_def.did()) || is_vec || is_string || is_cstring) {
+            return false;
+        }
+        let local_idx = local.as_usize();
+        let heap_ty = if is_string {
+            self.tcx.types.u8
+        } else {
+            substs.first().and_then(|s| s.as_type()).unwrap_or(ty)
+        };
+        let slice_elem = match heap_ty.kind() {
+            TyKind::Slice(elem) if !is_vec && !is_cstring => Some(*elem),
+            TyKind::Str if !is_vec && !is_cstring => Some(self.tcx.types.u8),
+            _ => None,
+        };
+        let heap_size = self.size_of_ty(heap_ty);
+        let heap_align = self.align_sym(slice_elem.unwrap_or(heap_ty));
+        let heap_size_term = Int::from_u64(self.z3_ctx, heap_size.max(1));
+        let mut modeled_len = None;
+        // Vec/CString can hold many elements — use an external allocation so
+        // Allocated checks can pass for arbitrary capacity queries.
+        let (heap_alloc_id, heap_base) = if let Some(elem) = slice_elem {
+            let len = self.fresh_integer_input(
+                &format!("slice_len_{}", local_idx),
+                self.tcx.types.usize,
+            );
+            let zero = Int::from_u64(self.z3_ctx, 0);
+            self.path_state.constraints.assertions.push(len.ge(&zero));
+            let elem_size = self.size_sym(elem);
+            self.allocate_slice(len, elem_size, heap_align, Some(elem))
+        } else if is_vec || is_string {
+            let cap = self.fresh_integer_input(
+                &format!("vec_cap_{}", local_idx),
+                self.tcx.types.usize,
+            );
+            let len = self.fresh_integer_input(
+                &format!("vec_len_{}", local_idx),
+                self.tcx.types.usize,
+            );
+            modeled_len = Some(len.clone());
+            self.materialize_vec_len_cap(cap.clone(), len.clone(), heap_size);
+            let elem_size = self.size_sym(heap_ty);
+            let bytes = Int::mul(self.z3_ctx, &[&cap, &elem_size]);
+            let (alloc_id, base) = self.allocate_with_kind(bytes, heap_align, Some(heap_ty), AllocKind::External);
+            self.alloc_mut(alloc_id).set_slice_len(len);
+            (alloc_id, base)
+        } else if is_cstring {
+            let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+            self.allocate_with_kind(max_size, heap_align.clone(), Some(heap_ty), AllocKind::External)
+        } else {
+            self.allocate_with_kind(heap_size_term, heap_align, Some(heap_ty), AllocKind::Object)
+        };
+        let facts = ValueFacts { non_null: true, init: true, ..Default::default() };
+        self.content_mut(heap_alloc_id).facts.initialized = true;
+        // Also expose the container's owning pointer field (Box's inner
+        // `Unique<T>.pointer` → `NonNull<T>`, Vec's `buf.ptr.pointer`) so that
+        // inlined bodies like `Box::into_non_null_with_allocator` — which reads
+        // `(_1.0).0` and transmutes it to `NonNull<T>` — inherit the heap
+        // pointer's non-null/aligned/allocated facts.
+        let owner_path = self
+            .container_ptr_field(ty)
+            .expect("container parameter has no owning pointer field");
+        self.set_field_value(
+            local,
+            owner_path,
+            VmValue {
+                z3_term: heap_base.clone(),
+                ty,
+                provenance: Some(Provenance {
+                    alloc_id: heap_alloc_id,
+                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset_kind: None,
+                }),
+                facts: ValueFacts {
+                    non_null: true,
+                    init: true,
+                    ..Default::default()
+                },
+                source: ValueSource::None,
+            },
+        );
+        self.set_local(
+            local,
+            VmValue {
+                z3_term: heap_base,
+                ty,
+                provenance: Some(Provenance {
+                    alloc_id: heap_alloc_id,
+                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset_kind: None,
+                }),
+                facts,
+                source: ValueSource::None,
+            },
+        );
+        if let Some(len) = modeled_len {
+            self.materialize_scalar_field_by_name(local, "len", VmValue::new(len, self.tcx.types.usize));
+        }
+        true
+    }
+
     /// Give a symbolic enum pointer field a discriminant independent of its payload.
     fn symbolic_enum_pointer_field_source(&mut self, ty: Ty<'tcx>) -> ValueSource<'z3> {
         if self.transparent_enum_ptr_pointee(ty).is_none() {
@@ -244,10 +393,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         (offset > 0 || index == 0).then_some((elem, offset))
     }
 
-    /// Materialize symbolic fields of an ADT local, including nested pointer fields.
-    /// `prefix` locates the current ADT; `elem_alloc` tracks allocations by
-    /// pointee type during this decomposition.
-    pub(crate) fn decompose_adt_fields(
+    /// Store symbolic fields for an ADT local, sharing pointer allocations during recursion.
+    fn materialize_adt_fields(&mut self, local: Local, ty: Ty<'tcx>) {
+        let mut elem_alloc = FxHashMap::default();
+        self.materialize_adt_fields_at(local, Vec::new(), ty, &mut elem_alloc);
+    }
+
+    /// `prefix` locates the current ADT within the local.
+    fn materialize_adt_fields_at(
         &mut self,
         local: Local,
         prefix: Vec<usize>,
@@ -274,9 +427,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             if let TyKind::Adt(inner_adt, _) = field_ty.kind()
                 && !inner_adt.is_enum() {
-                    self.decompose_adt_fields(local, path, field_ty, elem_alloc);
+                    self.materialize_adt_fields_at(local, path, field_ty, elem_alloc);
                     continue;
-                }
+            }
             let field_term = Int::fresh_const(self.z3_ctx, "field");
             self.set_field_value(
                 local,

@@ -15,177 +15,146 @@ use super::state::{
 };
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Initialize an ADT local, decomposing struct fields into symbolic values.
-    /// Both function parameters and modeled constructor results use their MIR local's type.
-    pub(super) fn init_struct_param(&mut self, local: Local) -> bool {
-        let ty = self.body().local_decls[local].ty;
-        let TyKind::Adt(adt_def, _) = ty.kind() else {
-            return false;
-        };
-        let local_idx = local.as_usize();
-        if adt_def.is_enum() {
-            let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+    /// Initialize MIR locals and their symbolic parameter constraints at function entry.
+    pub(crate) fn init_parameters(&mut self) {
+        let arg_count = self.body().arg_count;
+        let local_count = self.body().local_decls.len();
+
+        // Const parameters are Rust inputs too, even though MIR has no
+        // argument local to carry their integer range.
+        let generics = self.tcx.generics_of(self.current_def_id());
+        for index in 0..generics.count() {
+            if let Some((term, ty)) = self.const_param_input(index as u32) {
+                self.constrain_integer_input(&term, ty);
+            }
+            // Create the layout terms of every type parameter now, so entry
+            // facts and checks read the same `sizeof_T`, not a fallback.
+            let param = generics.param_at(index, self.tcx);
+            if matches!(param.kind, GenericParamDefKind::Type { .. }) {
+                let ty = Ty::new_param(self.tcx, param.index, param.name);
+                self.size_sym(ty);
+                self.align_sym(ty);
+            }
+        }
+
+        for local_idx in 1..local_count {
+            let local = Local::from_usize(local_idx);
+            if self.path_state.current_frame.local_alloc.contains_key(&local) {
+                continue;
+            }
+            let decl = &self.body().local_decls[local];
+            let ty = decl.ty;
+
+            self.ensure_local_allocation(local);
+
+            let invariants = ValueFacts::default();
+            if local_idx <= arg_count {
+                if self.materialize_adt_local(local) {
+                    continue;
+                }
+                if self.init_reference_param(local) {
+                    continue;
+                }
+                let is_scalar = matches!(
+                    ty.kind(),
+                    TyKind::Uint(_)
+                        | TyKind::Int(_)
+                        | TyKind::Float(_)
+                        | TyKind::Bool
+                        | TyKind::Char
+                );
+                if is_scalar {
+                    let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
+                    self.set_local(
+                        local,
+                        VmValue {
+                            z3_term: val,
+                            ty,
+                            provenance: None,
+                            facts: invariants,
+                            source: ValueSource::None,
+                        },
+                    );
+                    continue;
+                }
+                if let TyKind::RawPtr(pointee, _mutbl) = ty.kind() {
+                    let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+                    let pointee_align = self.align_sym(*pointee);
+                    let (alloc_id, base) =
+                        self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
+                    let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
+                    self.set_local(
+                        local,
+                        VmValue {
+                            z3_term: base,
+                            ty,
+                            provenance: Some(Provenance {
+                                alloc_id,
+                                offset: Int::from_u64(self.z3_ctx, 0),
+                                offset_kind: None,
+                            }),
+                            facts: invariants,
+                            source,
+                        },
+                    );
+                    continue;
+                }
+                if self.init_array_param(local) {
+                    continue;
+                }
+                let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+                self.set_local(
+                    local,
+                    VmValue {
+                        z3_term: term,
+                        ty,
+                        provenance: None,
+                        facts: invariants,
+                        source: ValueSource::None,
+                    },
+                );
+                continue;
+            }
+            let term = match ty.kind() {
+                TyKind::Ref(..) | TyKind::RawPtr(..) => {
+                    self.local_address(local)
+                }
+                _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
+            };
             self.set_local(
                 local,
                 VmValue {
                     z3_term: term,
                     ty,
                     provenance: None,
-                    facts: ValueFacts::default(),
+                    facts: invariants,
                     source: ValueSource::None,
                 },
             );
-            return true;
         }
-        let mut elem_alloc: FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)> = FxHashMap::default();
-        self.decompose_adt_fields(local, vec![], ty, &mut elem_alloc);
-        // A single-raw-pointer wrapper (e.g. `NonNull<T>`) *is* its pointer, so
-        // carry the field's provenance onto the whole local — otherwise
-        // alias/ownership reasoning can't trace a deref of `self.pointer` back to
-        // "owned" (the local's provenance would be `None`).
-        if mir_utils::is_raw_ptr_wrapper(self.tcx, adt_def.did())
-            && let Some(f0) = self.field_value(local, &[0]).cloned() {
-                let prov = f0.provenance.clone();
-                self.set_local(
-                    local,
-                    VmValue {
-                        z3_term: f0.z3_term,
-                        ty,
-                        provenance: prov,
-                        facts: ValueFacts {
-                            init: true,
-                            ..Default::default()
-                        },
-                        source: f0.source,
-                    },
-                );
-                return true;
-            }
-        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
-        self.set_local(
-            local,
-            VmValue {
-                z3_term: term,
-                ty,
-                provenance: None,
-                facts: ValueFacts {
-                    init: true,
-                    ..Default::default()
-                },
-                source: ValueSource::None,
-            },
-        );
-        true
-    }
 
-    /// Materialize a known owning container when its constructor MIR is not executed.
-    /// The MIR local supplies both the container type and the symbolic value names.
-    pub(crate) fn materialize_container_without_mir(&mut self, local: Local) -> bool {
-        let ty = self.body().local_decls[local].ty;
-        let TyKind::Adt(adt_def, substs) = ty.kind() else {
-            return false;
-        };
-        let is_vec = type_ids::is_std_vec(adt_def.did());
-        let is_string = type_ids::is_std_string(adt_def.did());
-        let is_cstring = type_ids::is_std_cstring(adt_def.did());
-        if !(type_ids::is_std_box(adt_def.did()) || is_vec || is_string || is_cstring) {
-            return false;
+        // Parameter values are valid inhabitants of their Rust types. Store
+        // these constraints once at entry, rather than reconstructing them only
+        // from whichever local happens to still contain the input at a query.
+        // Include decomposed scalar fields of by-value and referenced structs.
+        for local_idx in 1..=arg_count {
+            let local = Local::from_usize(local_idx);
+            let mut values = Vec::new();
+            if let Some(value) = self.local_value(local) {
+                values.push((value.z3_term.clone(), value.ty));
+            }
+            for path in self.field_paths(local) {
+                if let Some(value) = self.field_value(local, &path) {
+                    values.push((value.z3_term.clone(), value.ty));
+                }
+            }
+            for (term, ty) in values {
+                self.constrain_integer_input(&term, ty);
+            }
         }
-        let local_idx = local.as_usize();
-        let heap_ty = if is_string {
-            self.tcx.types.u8
-        } else {
-            substs.first().and_then(|s| s.as_type()).unwrap_or(ty)
-        };
-        let slice_elem = match heap_ty.kind() {
-            TyKind::Slice(elem) if !is_vec && !is_cstring => Some(*elem),
-            TyKind::Str if !is_vec && !is_cstring => Some(self.tcx.types.u8),
-            _ => None,
-        };
-        let heap_size = self.size_of_ty(heap_ty);
-        let heap_align = self.align_sym(slice_elem.unwrap_or(heap_ty));
-        let heap_size_term = Int::from_u64(self.z3_ctx, heap_size.max(1));
-        let mut modeled_len = None;
-        // Vec/CString can hold many elements — use an external allocation so
-        // Allocated checks can pass for arbitrary capacity queries.
-        let (heap_alloc_id, heap_base) = if let Some(elem) = slice_elem {
-            let len = self.fresh_integer_input(
-                &format!("slice_len_{}", local_idx),
-                self.tcx.types.usize,
-            );
-            let zero = Int::from_u64(self.z3_ctx, 0);
-            self.path_state.constraints.assertions.push(len.ge(&zero));
-            let elem_size = self.size_sym(elem);
-            self.allocate_slice(len, elem_size, heap_align, Some(elem))
-        } else if is_vec || is_string {
-            let cap = self.fresh_integer_input(
-                &format!("vec_cap_{}", local_idx),
-                self.tcx.types.usize,
-            );
-            let len = self.fresh_integer_input(
-                &format!("vec_len_{}", local_idx),
-                self.tcx.types.usize,
-            );
-            modeled_len = Some(len.clone());
-            self.materialize_vec_len_cap(cap.clone(), len.clone(), heap_size);
-            let elem_size = self.size_sym(heap_ty);
-            let bytes = Int::mul(self.z3_ctx, &[&cap, &elem_size]);
-            let (alloc_id, base) = self.allocate_with_kind(bytes, heap_align, Some(heap_ty), AllocKind::External);
-            self.alloc_mut(alloc_id).set_slice_len(len);
-            (alloc_id, base)
-        } else if is_cstring {
-            let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-            self.allocate_with_kind(max_size, heap_align.clone(), Some(heap_ty), AllocKind::External)
-        } else {
-            self.allocate_with_kind(heap_size_term, heap_align, Some(heap_ty), AllocKind::Object)
-        };
-        let facts = ValueFacts { non_null: true, init: true, ..Default::default() };
-        self.content_mut(heap_alloc_id).facts.initialized = true;
-        // Also expose the container's owning pointer field (Box's inner
-        // `Unique<T>.pointer` → `NonNull<T>`, Vec's `buf.ptr.pointer`) so that
-        // inlined bodies like `Box::into_non_null_with_allocator` — which reads
-        // `(_1.0).0` and transmutes it to `NonNull<T>` — inherit the heap
-        // pointer's non-null/aligned/allocated facts.
-        let owner_path = self
-            .container_ptr_field(ty)
-            .expect("container parameter has no owning pointer field");
-        self.set_field_value(
-            local,
-            owner_path,
-            VmValue {
-                z3_term: heap_base.clone(),
-                ty,
-                provenance: Some(Provenance {
-                    alloc_id: heap_alloc_id,
-                    offset: Int::from_u64(self.z3_ctx, 0),
-                    offset_kind: None,
-                }),
-                facts: ValueFacts {
-                    non_null: true,
-                    init: true,
-                    ..Default::default()
-                },
-                source: ValueSource::None,
-            },
-        );
-        self.set_local(
-            local,
-            VmValue {
-                z3_term: heap_base,
-                ty,
-                provenance: Some(Provenance {
-                    alloc_id: heap_alloc_id,
-                    offset: Int::from_u64(self.z3_ctx, 0),
-                    offset_kind: None,
-                }),
-                facts,
-                source: ValueSource::None,
-            },
-        );
-        if let Some(len) = modeled_len {
-            self.materialize_scalar_field_by_name(local, "len", VmValue::new(len, self.tcx.types.usize));
-        }
-        true
+
+        self.propagate_entry_block_provenance();
+        self.prewarm_generic_size_align();
     }
 
     /// Initialize an array parameter (`[T; N]`): give it a real allocation with
@@ -494,149 +463,5 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 }
         }
-    }
-
-}
-
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    pub(crate) fn init_parameters(&mut self) {
-        let arg_count = self.body().arg_count;
-        let local_count = self.body().local_decls.len();
-
-        // Const parameters are Rust inputs too, even though MIR has no
-        // argument local to carry their integer range.
-        let generics = self.tcx.generics_of(self.current_def_id());
-        for index in 0..generics.count() {
-            if let Some((term, ty)) = self.const_param_input(index as u32) {
-                self.constrain_integer_input(&term, ty);
-            }
-            // Create the layout terms of every type parameter now, so entry
-            // facts and checks read the same `sizeof_T`, not a fallback.
-            let param = generics.param_at(index, self.tcx);
-            if matches!(param.kind, GenericParamDefKind::Type { .. }) {
-                let ty = Ty::new_param(self.tcx, param.index, param.name);
-                self.size_sym(ty);
-                self.align_sym(ty);
-            }
-        }
-
-        for local_idx in 1..local_count {
-            let local = Local::from_usize(local_idx);
-            if self.path_state.current_frame.local_alloc.contains_key(&local) {
-                continue;
-            }
-            let decl = &self.body().local_decls[local];
-            let ty = decl.ty;
-
-            self.ensure_local_allocation(local);
-
-            let invariants = ValueFacts::default();
-            if local_idx <= arg_count {
-                if self.init_struct_param(local) {
-                    continue;
-                }
-                if self.init_reference_param(local) {
-                    continue;
-                }
-                let is_scalar = matches!(
-                    ty.kind(),
-                    TyKind::Uint(_)
-                        | TyKind::Int(_)
-                        | TyKind::Float(_)
-                        | TyKind::Bool
-                        | TyKind::Char
-                );
-                if is_scalar {
-                    let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
-                    self.set_local(
-                        local,
-                        VmValue {
-                            z3_term: val,
-                            ty,
-                            provenance: None,
-                            facts: invariants,
-                            source: ValueSource::None,
-                        },
-                    );
-                    continue;
-                }
-                if let TyKind::RawPtr(pointee, _mutbl) = ty.kind() {
-                    let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-                    let pointee_align = self.align_sym(*pointee);
-                    let (alloc_id, base) =
-                        self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
-                    let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
-                    self.set_local(
-                        local,
-                        VmValue {
-                            z3_term: base,
-                            ty,
-                            provenance: Some(Provenance {
-                                alloc_id,
-                                offset: Int::from_u64(self.z3_ctx, 0),
-                                offset_kind: None,
-                            }),
-                            facts: invariants,
-                            source,
-                        },
-                    );
-                    continue;
-                }
-                if self.init_array_param(local) {
-                    continue;
-                }
-                let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
-                self.set_local(
-                    local,
-                    VmValue {
-                        z3_term: term,
-                        ty,
-                        provenance: None,
-                        facts: invariants,
-                        source: ValueSource::None,
-                    },
-                );
-                continue;
-            }
-            let term = match ty.kind() {
-                TyKind::Ref(..) | TyKind::RawPtr(..) => {
-                    self.local_address(local)
-                }
-                _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
-            };
-            self.set_local(
-                local,
-                VmValue {
-                    z3_term: term,
-                    ty,
-                    provenance: None,
-                    facts: invariants,
-                    source: ValueSource::None,
-                },
-            );
-        }
-
-        // Parameter values are valid inhabitants of their Rust types. Store
-        // these constraints once at entry, rather than reconstructing them only
-        // from whichever local happens to still contain the input at a query.
-        // Include decomposed scalar fields of by-value and referenced structs.
-        for local_idx in 1..=arg_count {
-            let local = Local::from_usize(local_idx);
-            let mut values = Vec::new();
-            if let Some(value) = self.local_value(local) {
-                values.push((value.z3_term.clone(), value.ty));
-            }
-            for path in self.field_paths(local) {
-                if let Some(value) = self.field_value(local, &path) {
-                    values.push((value.z3_term.clone(), value.ty));
-                }
-            }
-            for (term, ty) in values {
-                self.constrain_integer_input(&term, ty);
-            }
-        }
-
-        self.propagate_entry_block_provenance();
-        self.prewarm_generic_size_align();
     }
 }
