@@ -494,7 +494,7 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
-        if vm_state.alloc(alloc_id).dead {
+        if vm_state.allocation_is_dead(alloc_id) {
             if !vm_state.is_maybe_uninit_ptr(&value, alloc_id) {
                 let is_param_ref = vm_state.resolve_origin(&value).is_some_and(|origin| {
                     origin.local.as_usize() <= vm_state.body().arg_count
@@ -830,7 +830,7 @@ impl PropertyChecker {
                 vm_state.content(id).facts.init,
                 access.as_u64()
             );
-            if vm_state.alloc(id).dead {
+            if vm_state.allocation_is_dead(id) {
                 // `assume_init_drop` (and other MaybeUninit drop/read ops)
                 // legitimately consume an initialized element from storage that
                 // may be going out of scope; the `Init` requirement concerns
@@ -1020,7 +1020,7 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
-        if vm_state.alloc(id).dead {
+        if vm_state.allocation_is_dead(id) {
             if let Some(origin) = vm_state.resolve_origin(&value) {
                 let is_param = origin.local.as_usize() <= vm_state.body().arg_count
                     && origin.local != Local::from_usize(0);
