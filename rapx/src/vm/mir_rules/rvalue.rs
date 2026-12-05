@@ -830,7 +830,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
         field_path.push(i);
         state.set_field_value(dest_local, field_path.clone(), field_val);
         if let Operand::Constant(constant) = operand {
-            state.materialize_const_fields(dest_local, field_path.clone(), &constant.const_, 0);
+            state.materialize_const_fields(dest_local, field_path.clone(), &constant.const_);
         }
         // Preserve fields of the payload carried by the constructed variant.
         if let Some(op_place) = operand.place()

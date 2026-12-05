@@ -268,10 +268,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let source = self.symbolic_enum_pointer_field_source(field_ty);
         let tail = self.unsized_tail_layout(pointee);
         let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
-        let size = if let (Some((elem, offset)), Some(len)) = (tail, tail_len.as_ref()) {
+        let size = if let (Some((elem, offset, align)), Some(len)) = (tail, tail_len.as_ref()) {
             self.path_state.constraints.assertions.push(len.ge(&Int::from_u64(self.z3_ctx, 0)));
             let data_size = Int::mul(self.z3_ctx, &[len, &self.size_sym(elem)]);
-            Int::add(self.z3_ctx, &[&Int::from_u64(self.z3_ctx, offset), &data_size])
+            // The complete DST includes padding up to its aggregate alignment.
+            let rounded = Int::add(self.z3_ctx, &[&Int::from_u64(self.z3_ctx, offset + align - 1), &data_size]);
+            let align = Int::from_u64(self.z3_ctx, align);
+            Int::mul(self.z3_ctx, &[&rounded.div(&align), &align])
         } else {
             Int::from_u64(self.z3_ctx, i64::MAX as u64)
         };
@@ -295,7 +298,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         true
     }
 
-    fn unsized_tail_layout(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, u64)> {
+    /// Element type, tail offset, and aggregate alignment for a slice/str-tailed DST.
+    fn unsized_tail_layout(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, u64, u64)> {
         let TyKind::Adt(adt, substs) = ty.kind() else {
             return None;
         };
@@ -310,13 +314,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             TyKind::Str => self.tcx.types.u8,
             _ => return None,
         };
-        let offset = mir_utils::field_offset_in_bytes(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            ty,
-            index,
-        );
-        (offset > 0 || index == 0).then_some((elem, offset))
+        let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty)?;
+        Some((elem, layout.fields.offset(index).bytes(), mir_utils::layout_align_bytes(&layout)))
     }
 
     /// Materialize fields across the nested ADT.
@@ -437,89 +436,58 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if self.load_value(alloc_id, root_ty, &field_path).is_some() {
                 continue;
             }
-            if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
+            let mut value = if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
-                let field_align = Int::from_u64(self.z3_ctx, 1);
-                let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
-                let (field_alloc, _) = self.allocate_with_kind(max_size, field_align, Some(pointee), AllocKind::External);
+                let align = Int::from_u64(self.z3_ctx, 1);
+                let size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+                let (field_alloc, _) = self.allocate_with_kind(size, align, Some(pointee), AllocKind::External);
                 self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
-                self.path_state.mem_units[alloc_id.0].content.values.insert(
-                    (root_ty, field_path),
-                    VmValue {
-                        z3_term: term,
-                        ty: field_ty,
-                        provenance: Some(Provenance {
+                let mut value = VmValue::new(term, field_ty);
+                value.provenance = Some(Provenance {
+                    alloc_id: field_alloc,
+                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset_kind: None,
+                });
+                value.source = source;
+                self.decompose_pointee_fields(field_alloc, Vec::new(), pointee, pointee, depth + 1, 0);
+                value
+            } else {
+                match field_ty.kind() {
+                    TyKind::Adt(_, _) | TyKind::Tuple(_) => {
+                        self.decompose_pointee_fields(
+                            alloc_id, field_path, field_ty, root_ty, depth + 1, field_off,
+                        );
+                        continue;
+                    }
+                    TyKind::Uint(_) | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => {
+                        // Reuse bytes written through another view when available.
+                        let size = self.size_of_ty(field_ty) as usize;
+                        let term = self.field_term_from_bytes(alloc_id, field_off, size)
+                            .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("pointee_field_{idx}")));
+                        VmValue::new(term, field_ty)
+                    }
+                    TyKind::Array(elem_ty, const_len) => {
+                        let align = self.align_sym(*elem_ty);
+                        let size = self.size_sym(*elem_ty);
+                        // Retain the array length even when the element size is zero.
+                        let (field_alloc, base) = self.allocate_slice(
+                            self.const_len_term(const_len), size, align, Some(*elem_ty),
+                        );
+                        self.content_mut(field_alloc).facts.init = true;
+                        let mut value = VmValue::new(base, field_ty);
+                        value.provenance = Some(Provenance {
                             alloc_id: field_alloc,
                             offset: Int::from_u64(self.z3_ctx, 0),
                             offset_kind: None,
-                        }),
-                        facts: ValueFacts { init: true, ..Default::default() },
-                        source,
-                    },
-                );
-                self.decompose_pointee_fields(
-                    field_alloc,
-                    Vec::new(),
-                    pointee,
-                    pointee,
-                    depth + 1,
-                    0,
-                );
-            } else if matches!(field_ty.kind(), TyKind::Adt(_, _) | TyKind::Tuple(_)) {
-                self.decompose_pointee_fields(
-                    alloc_id,
-                    field_path,
-                    field_ty,
-                    root_ty,
-                    depth + 1,
-                    field_off,
-                );
-            } else if matches!(
-                field_ty.kind(),
-                TyKind::Uint(_) | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-            ) {
-                // Reuse bytes written through another view when available.
-                let field_size = self.size_of_ty(field_ty) as usize;
-                let field_term = self
-                    .field_term_from_bytes(alloc_id, field_off, field_size)
-                    .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("pointee_field_{idx}")));
-                self.path_state.mem_units[alloc_id.0].content.values.insert(
-                    (root_ty, field_path),
-                    VmValue {
-                        z3_term: field_term,
-                        ty: field_ty,
-                        provenance: None,
-                        facts: ValueFacts { init: true, ..Default::default() },
-                        source: ValueSource::None,
-                    },
-                );
-            } else if let TyKind::Array(elem_ty, const_len) = field_ty.kind() {
-                let arr_align = self.align_sym(*elem_ty);
-                let arr_elem_size = self.size_sym(*elem_ty);
-                // Retain the array length even when the element size is zero.
-                let (field_alloc, field_base) = self.allocate_slice(
-                    self.const_len_term(const_len),
-                    arr_elem_size,
-                    arr_align,
-                    Some(*elem_ty),
-                );
-                self.content_mut(field_alloc).facts.init = true;
-                self.path_state.mem_units[alloc_id.0].content.values.insert(
-                    (root_ty, field_path),
-                    VmValue {
-                        z3_term: field_base,
-                        ty: field_ty,
-                        provenance: Some(Provenance {
-                            alloc_id: field_alloc,
-                            offset: Int::from_u64(self.z3_ctx, 0),
-                            offset_kind: None,
-                        }),
-                        facts: ValueFacts { init: true, ..Default::default() },
-                        source: ValueSource::None,
-                    },
-                );
-            }
+                        });
+                        value
+                    }
+                    _ => continue,
+                }
+            };
+            value.facts.init = true;
+            self.store_value(alloc_id, root_ty, field_path, value);
         }
     }
 
@@ -746,15 +714,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Materialize the `{ptr, cap, len}` field values of a `Vec<T>` aggregate
-    /// at `local`. The backing-buffer pointer is written to the owning raw
-    /// pointer field (located generically via [`Self::container_ptr_field`]);
-    /// the `len` is stored in its struct field and the backing allocation;
-    /// capacity is constrained by the backing allocation's size.
-    ///
-    /// The symbolic invariant `0 <= len <= cap` and `cap * elem_size <=
-    /// isize::MAX` is asserted as a path condition so downstream `len()` /
-    /// `capacity()` / `InBound` / `ValidNum` queries agree.
+    /// Materialize the Vec returned by the no-MIR slice-to-Vec call effect.
+    /// `ptr.ty` is the element type; its provenance identifies the backing buffer.
     pub(crate) fn materialize_vec_fields(
         &mut self,
         local: Local,
@@ -762,7 +723,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         cap: Int<'z3>,
         len: Int<'z3>,
     ) {
-        let elem_size = self.size_of_ty(ptr.ty).max(1);
+        let elem_size = self.size_sym(ptr.ty);
         let ty = self.frame_body().local_decls[local].ty;
         let ptr_path = self
             .container_ptr_field(ty)
@@ -776,7 +737,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn materialize_scalar_field_by_name(&mut self, local: Local, name: &str, value: VmValue<'z3, 'tcx>) {
         let mut ty = self.frame_body().local_decls[local].ty;
         let mut path = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..MAX_FIELD_DEPTH {
             let TyKind::Adt(adt, args) = ty.kind() else { return };
             if !adt.is_struct() { return; }
             let fields = &adt.non_enum_variant().fields;
@@ -794,26 +755,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Assert the Vec length/capacity invariants `0 <= len <= cap` and
-    /// `cap * elem_size <= isize::MAX` as path conditions.
+    /// Assert the Vec length and byte-size bounds, including symbolic and zero-sized elements.
     pub(crate) fn materialize_vec_len_cap(
         &mut self,
         cap: Int<'z3>,
         len: Int<'z3>,
-        elem_size: u64,
+        elem_size: Int<'z3>,
     ) {
         let zero = Int::from_u64(self.z3_ctx, 0);
         self.path_state.constraints.assertions.push(len.ge(&zero));
         self.path_state.constraints.assertions.push(len.le(&cap));
         self.path_state.constraints.assertions.push(cap.ge(&zero));
-        // Language invariant: a Vec's byte length fits in `isize::MAX`, so the
-        // `from_raw_parts`/`from_raw_parts_mut` precondition
-        // `size_of(T) * len <= isize::MAX` is provable from the materialized
-        // fields (`len <= cap` and `cap * elem_size <= isize::MAX`).
+        // A Vec's capacity in bytes cannot exceed isize::MAX.
         let isize_max = Int::from_u64(self.z3_ctx, isize::MAX as u64);
-        let elem_term = Int::from_u64(self.z3_ctx, elem_size.max(1));
         self.path_state.constraints.assertions
-            .push(Int::mul(self.z3_ctx, &[&cap, &elem_term]).le(&isize_max));
+            .push(Int::mul(self.z3_ctx, &[&cap, &elem_size]).le(&isize_max));
     }
 
     /// Return the symbolic term and Rust type of a const generic parameter.
@@ -850,7 +806,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return;
         }
-        self.materialize_const_fields(local, Vec::new(), constant, 0);
+        self.materialize_const_fields(local, Vec::new(), constant);
     }
 
     /// Materialize scalar fields nested inside a constant aggregate.
@@ -859,9 +815,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         local: Local,
         prefix: Vec<usize>,
         constant: &MirConst<'tcx>,
-        depth: usize,
     ) {
-        if depth >= 8 {
+        if prefix.len() >= MAX_FIELD_DEPTH {
             return;
         }
         let Some((_variant, fields)) = mir_utils::const_destructure(self.tcx, constant) else {
@@ -878,7 +833,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 _ => false,
             };
             if nested_aggregate {
-                self.materialize_const_fields(local, path, &MirConst::Val(*field_val, *field_ty), depth + 1);
+                self.materialize_const_fields(local, path, &MirConst::Val(*field_val, *field_ty));
             }
         }
     }
