@@ -94,7 +94,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// MIR for the current frame, preferring its selected generic instantiation.
-    pub(crate) fn body(&self) -> &'tcx Body<'tcx> {
+    pub(crate) fn frame_body(&self) -> &'tcx Body<'tcx> {
         self.body_for(self.path_state.current_frame.current_def_id)
     }
 
@@ -141,7 +141,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// the allocation backing the local).
     pub(crate) fn local_value(&self, local: Local) -> Option<&VmValue<'z3, 'tcx>> {
         let alloc_id = *self.path_state.current_frame.local_alloc.get(&local)?;
-        let view_ty = self.body().local_decls[local].ty;
+        let view_ty = self.frame_body().local_decls[local].ty;
         self.load_value(alloc_id, view_ty, &[])
     }
 
@@ -151,7 +151,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.ensure_local_allocation(local);
         let alloc_id = self.path_state.current_frame.local_alloc[&local];
         self.content_mut(alloc_id).facts.may_be_uninit = false;
-        let view_ty = self.body().local_decls[local].ty;
+        let view_ty = self.frame_body().local_decls[local].ty;
         if matches!(view_ty.kind(), TyKind::Adt(def, _)
             if type_ids::is_maybe_uninit_type(def.did()))
         {
@@ -162,18 +162,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn invalidate_indexed_array(&mut self, local: Local) {
-        let view_ty = self.body().local_decls[local].ty;
-        let mut element_ty = view_ty;
-        let mut is_array = false;
-        while let rustc_middle::ty::TyKind::Array(inner, _) = element_ty.kind() {
-            element_ty = *inner;
-            is_array = true;
-        }
-        if is_array && let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) {
+        let view_ty = self.frame_body().local_decls[local].ty;
+        if matches!(view_ty.kind(), TyKind::Array(..))
+            && let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local)
+        {
             let content = self.content_mut(alloc_id);
-            let was_tracked = content.indexed_elements_modified || !content.indexed_elements.is_empty();
             content.indexed_elements.clear();
-            content.indexed_elements_modified = was_tracked;
             content.values.retain(|(ty, path), _| *ty != view_ty || path.is_empty());
         }
     }
@@ -201,7 +195,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// (the field was never materialized).
     pub(crate) fn field_value(&self, local: Local, path: &[usize]) -> Option<&VmValue<'z3, 'tcx>> {
         let alloc_id = *self.path_state.current_frame.local_alloc.get(&local)?;
-        let view_ty = self.body().local_decls[local].ty;
+        let view_ty = self.frame_body().local_decls[local].ty;
         self.load_value(alloc_id, view_ty, path).or_else(|| {
             let mut candidates = vec![path.to_vec()];
             for position in (0..path.len()).rev() {
@@ -231,7 +225,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) else {
             return Vec::new();
         };
-        let view_ty = self.body().local_decls[local].ty;
+        let view_ty = self.frame_body().local_decls[local].ty;
         self.path_state.mem_units[alloc_id.0]
             .content
             .values
@@ -319,7 +313,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// owners whose deep `NonNull` leaf was not explicitly materialized (e.g. a
     /// `Box` produced by `into_boxed_slice`, which only records the whole value).
     pub(crate) fn owner_ptr_field(&self, local: Local) -> Option<&VmValue<'z3, 'tcx>> {
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let path = self.container_ptr_field(ty)?;
         self.pointer_ownership_at_path(ty, &path)?;
         if let Some(v) = self.field_value(local, &path).filter(|v| v.provenance_alloc_id().is_some()) {
@@ -335,7 +329,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// whole-place move), so a later `Owning` check does not treat it as a
     /// second owner of the heap allocation it no longer owns.
     pub(crate) fn invalidate_owner_field(&mut self, local: Local) {
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         for path in self.container_ptr_fields(ty) {
             if self.pointer_ownership_at_path(ty, &path).is_none() { continue; }
             if let Some(mut field) = self.field_value(local, &path).cloned() {
@@ -356,7 +350,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         path: Vec<usize>,
         value: VmValue<'z3, 'tcx>,
     ) {
-        let view_ty = self.body().local_decls[local].ty;
+        let view_ty = self.frame_body().local_decls[local].ty;
         self.ensure_local_allocation(local);
         let alloc_id = self.path_state.current_frame.local_alloc[&local];
         self.store_value(alloc_id, view_ty, path, value);
@@ -365,7 +359,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Discard slice bounds tied to a local whose index fields are being changed.
     pub(crate) fn clear_index_bounds(&mut self, local: Local) {
         let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) else { return };
-        let view_ty = self.body().local_decls[local].ty;
+        let view_ty = self.frame_body().local_decls[local].ty;
         if let Some(whole) = self.content_mut(alloc_id).values.get_mut(&(view_ty, Vec::new())) {
             whole.facts.index_bounds = None;
         }
@@ -378,7 +372,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         value: VmValue<'z3, 'tcx>,
     ) {
         let written_ty = value.ty;
-        let written_inner = matches!(self.body().local_decls[local].ty.kind(), TyKind::Adt(def, args)
+        let written_inner = matches!(self.frame_body().local_decls[local].ty.kind(), TyKind::Adt(def, args)
             if type_ids::is_maybe_uninit_type(def.did())
                 && args.first().and_then(|arg| arg.as_type()) == Some(value.ty))
             && !path.is_empty()
@@ -400,7 +394,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn invalidate_field_descendants(&mut self, local: Local, path: &[usize]) {
         if let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) {
-            let view_ty = self.body().local_decls[local].ty;
+            let view_ty = self.frame_body().local_decls[local].ty;
             self.content_mut(alloc_id)
                 .values
                 .retain(|(ty, stored_path), _| {

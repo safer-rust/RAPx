@@ -11,11 +11,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         match effect {
             CallEffect::LoadMemory { pointer_arg } => {
                 let value = args.get(*pointer_arg).and_then(|pointer| {
-                    let ty = self.body().local_decls[dest].ty;
+                    let ty = self.frame_body().local_decls[dest].ty;
                     self.read_field_allocation(pointer, ty)
                 });
                 if let Some(mut value) = value {
-                    value.ty = self.body().local_decls[dest].ty;
+                    value.ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, value);
                 } else {
                     self.set_opaque_return(dest);
@@ -48,7 +48,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     return;
                 };
                 self.forget_memory_values(prov.alloc_id);
-                let ty = self.body().local_decls[dest].ty;
+                let ty = self.frame_body().local_decls[dest].ty;
                 let old = Int::fresh_const(self.z3_ctx, "atomic_rmw_old");
                 self.set_local(dest, VmValue::new(old, ty));
             }
@@ -105,7 +105,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 let local = self
                     .find_local_by_address(&pointer.z3_term)
-                    .filter(|local| self.body().local_decls[*local].ty == ty);
+                    .filter(|local| self.frame_body().local_decls[*local].ty == ty);
                 let inline_target =
                     self.path_state.inline
                         .arg_referents
@@ -202,7 +202,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut updated = old.clone();
         updated.z3_term = self.wrap_integer_term(delta.ty, &next);
         self.store_value(root, view_ty, path, updated);
-        let result_ty = self.body().local_decls[dest].ty;
+        let result_ty = self.frame_body().local_decls[dest].ty;
         self.set_local(dest, VmValue::new(old.z3_term, result_ty));
         true
     }

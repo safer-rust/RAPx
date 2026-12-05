@@ -15,7 +15,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 rhs_arg,
                 op,
             } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let Some((elem_ty, len)) = self.simd_lane_type(dest_ty) else {
                     self.set_opaque_return(dest);
                     return;
@@ -83,7 +83,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 rhs_arg,
                 op,
             } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let Some((elem_ty, len)) = self.simd_lane_type(dest_ty) else {
                     self.set_opaque_return(dest);
                     return;
@@ -150,7 +150,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             CallEffect::SimdReduce { vector_arg, initial_arg, op } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let Some(vector) = args.get(*vector_arg) else {
                     self.set_opaque_return(dest);
                     return;
@@ -228,7 +228,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::SimdOpaque => self.set_opaque_simd_result(dest),
             CallEffect::SimdSplat { arg } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let Some((elem_ty, len)) = self.simd_lane_type(dest_ty) else {
                     self.set_opaque_return(dest);
                     return;
@@ -268,7 +268,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     return;
                 }
                 if let Some(mut value) = self.field_value(local, &[0, index as usize]).cloned() {
-                    value.ty = self.body().local_decls[dest].ty;
+                    value.ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, value);
                 } else {
                     self.set_opaque_return(dest);
@@ -279,7 +279,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 index_arg,
                 value_arg,
             } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let Some((elem_ty, len)) = self.simd_lane_type(dest_ty) else {
                     self.set_opaque_return(dest);
                     return;
@@ -386,7 +386,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 if len == 0
                     || len > 64
-                    || !matches!(self.body().local_decls[dest].ty.kind(), TyKind::Uint(_))
+                    || !matches!(self.frame_body().local_decls[dest].ty.kind(), TyKind::Uint(_))
                 {
                     self.set_opaque_return(dest);
                     return;
@@ -415,7 +415,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         &[&mask, &lane._eq(&zero).not().ite(&weight, &zero)],
                     );
                 }
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 self.set_local(dest, VmValue::new(mask, dest_ty));
             }
             _ => unreachable!("non-SIMD call effect"),

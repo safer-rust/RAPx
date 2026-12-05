@@ -19,7 +19,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         dest: Local,
         callee: DefId,
     ) {
-        let ty = self.body().local_decls[dest].ty;
+        let ty = self.frame_body().local_decls[dest].ty;
         if !closure::can_abstract_call(self.tcx, callee, ty) {
             self.record_missing_mir(callee);
             return;
@@ -28,12 +28,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .first()
             .copied()
             .flatten()
-            .is_some_and(|local| local.as_usize() <= self.body().arg_count)
+            .is_some_and(|local| local.as_usize() <= self.frame_body().arg_count)
             || args
                 .first()
                 .and_then(VmValue::provenance_alloc_id)
                 .is_some_and(|id| {
-                    (1..=self.body().arg_count).any(|index| {
+                    (1..=self.frame_body().arg_count).any(|index| {
                         self.path_state.current_frame
                             .local_alloc
                             .get(&Local::from_usize(index))
@@ -41,7 +41,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     })
                 })
             || args.first().is_some_and(|arg| {
-                (1..=self.body().arg_count).any(|index| {
+                (1..=self.frame_body().arg_count).any(|index| {
                     self.local_value(Local::from_usize(index))
                         .is_some_and(|param| param.ty == arg.ty && param.z3_term == arg.z3_term)
                 })
@@ -111,7 +111,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .local_alloc
             .iter()
             .filter_map(|(local, id)| {
-                (matches!(self.body().local_decls[*local].ty.kind(), TyKind::Ref(..))
+                (matches!(self.frame_body().local_decls[*local].ty.kind(), TyKind::Ref(..))
                     && !self.alloc(*id).dead)
                     .then(|| self.local_value(*local))
                     .flatten()

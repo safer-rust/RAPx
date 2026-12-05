@@ -42,7 +42,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let (TyKind::Array(_, _) | TyKind::Slice(_)) = base_pointee.kind() else {
             return None;
         };
-        let TyKind::Ref(..) = self.body().local_decls[dest].ty.kind() else {
+        let TyKind::Ref(..) = self.frame_body().local_decls[dest].ty.kind() else {
             return None;
         };
         let is_scalar = matches!(

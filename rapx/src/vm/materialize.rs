@@ -21,7 +21,7 @@ use super::state::{AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, Value
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize a struct parameter or a modeled constructor result.
     pub(crate) fn materialize_struct(&mut self, local: Local) {
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let local_idx = local.as_usize();
         self.materialize_fields(local, ty);
         self.set_local(local, VmValue {
@@ -36,7 +36,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Represent an enum parameter as an opaque symbolic value.
     pub(crate) fn materialize_enum(&mut self, local: Local) {
         // TODO: Materialize enum discriminants and payloads together.
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local.as_usize()));
         self.set_local(local, VmValue::new(term, ty));
     }
@@ -44,7 +44,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize a known owning container when its constructor MIR is not executed.
     /// The MIR local supplies both the container type and the symbolic value names.
     pub(crate) fn materialize_container_without_mir(&mut self, local: Local) -> bool {
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let TyKind::Adt(adt_def, substs) = ty.kind() else {
             return false;
         };
@@ -685,7 +685,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             return None;
         };
-        for block in self.body().basic_blocks.iter() {
+        for block in self.frame_body().basic_blocks.iter() {
             for stmt in &block.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
@@ -740,7 +740,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .collect();
         // ADT borrows expose stable scalar fields to inlined methods.
         let empty_proj = source_place.projection.is_empty();
-        let (mutable_adt, shared_adt) = match self.body().local_decls[dest].ty.kind() {
+        let (mutable_adt, shared_adt) = match self.frame_body().local_decls[dest].ty.kind() {
             TyKind::Ref(_, inner, mutability) if matches!(inner.kind(), TyKind::Adt(..)) =>
                 (*mutability == Mutability::Mut, *mutability == Mutability::Not),
             _ => (false, false),
@@ -774,7 +774,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// A shared borrow may reuse a field snapshot only if no field on its path has interior mutability.
     fn shared_field_is_stable(&self, local: Local, path: &[usize]) -> bool {
-        let root_ty = self.body().local_decls[local].ty;
+        let root_ty = self.frame_body().local_decls[local].ty;
         let env = typing_env_post_analysis(self.tcx, self.path_state.current_frame.current_def_id);
         (1..=path.len()).all(|depth| {
             mir_utils::projected_field_ty(self.tcx, root_ty, &path[..depth])
@@ -838,7 +838,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         len: Int<'z3>,
     ) {
         let elem_size = self.size_of_ty(ptr.ty).max(1);
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let ptr_path = self
             .container_ptr_field(ty)
             .expect("materialize_vec_fields: container has no owning pointer field");
@@ -849,7 +849,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Store a modeled scalar in its actual ADT field, descending through single-field wrappers.
     pub(crate) fn materialize_scalar_field_by_name(&mut self, local: Local, name: &str, value: VmValue<'z3, 'tcx>) {
-        let mut ty = self.body().local_decls[local].ty;
+        let mut ty = self.frame_body().local_decls[local].ty;
         let mut path = Vec::new();
         for _ in 0..8 {
             let TyKind::Adt(adt, args) = ty.kind() else { return };

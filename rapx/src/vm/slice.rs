@@ -126,7 +126,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         index: &VmValue<'z3, 'tcx>,
         index_local: Local,
     ) -> bool {
-        let dest_ty = self.body().local_decls[dest].ty;
+        let dest_ty = self.frame_body().local_decls[dest].ty;
         let is_slice = mir_utils::pointee_ty(dest_ty)
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
         let start = if let Some(start) = self.slice_index_start(index, index_local) {

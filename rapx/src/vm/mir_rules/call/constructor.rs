@@ -19,7 +19,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         callee: rustc_hir::def_id::DefId,
         has_invariant: bool,
     ) {
-        let ty = self.body().local_decls[destination].ty;
+        let ty = self.frame_body().local_decls[destination].ty;
         if other_api::is_nonnull_dangling(self.tcx, callee)
             && let TyKind::Adt(_, substs) = ty.kind()
             && let Some(pointee) = substs.first().and_then(|arg| arg.as_type())

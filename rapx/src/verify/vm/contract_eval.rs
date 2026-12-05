@@ -65,7 +65,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return ty;
         };
 
-        let body = self.body();
+        let body = self.frame_body();
         let terminator = &body.basic_blocks[checkpoint.block].rapx_terminator();
         let TerminatorKind::Call { func, .. } = &terminator.kind else {
             return ty;
@@ -90,7 +90,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         checkpoint: &Checkpoint<'tcx>,
         index: u32,
     ) -> Option<Int<'z3>> {
-        let body = self.body();
+        let body = self.frame_body();
         let terminator = &body.basic_blocks[checkpoint.block].rapx_terminator();
         let TerminatorKind::Call { func, .. } = &terminator.kind else {
             return None;

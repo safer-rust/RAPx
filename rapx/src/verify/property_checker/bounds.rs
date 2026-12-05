@@ -524,7 +524,7 @@ impl PropertyChecker {
             return None;
         }
         let range_local = place.local;
-        let ty = vm_state.body().local_decls[range_local].ty;
+        let ty = vm_state.frame_body().local_decls[range_local].ty;
         let adt_def = match ty.kind() {
             TyKind::Adt(adt_def, _) => *adt_def,
             _ => return None,
@@ -569,7 +569,7 @@ impl PropertyChecker {
         if let Some(value) = vm_state.field_value(range_local, &[field_idx]) {
             return Some(value.clone());
         }
-        for block in vm_state.body().basic_blocks.iter() {
+        for block in vm_state.frame_body().basic_blocks.iter() {
             for stmt in &block.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
@@ -882,7 +882,7 @@ impl PropertyChecker {
         if matches!(checkpoint.args.get(arg_idx), Some(Operand::Constant(_))) {
             return false;
         }
-        let body = vm_state.body();
+        let body = vm_state.frame_body();
         let has_slice_param = (1..=body.arg_count).any(|i| {
             let param_ty = body.local_decls[Local::from_usize(i)].ty;
             self.is_slice_ref_with_elem(param_ty, elem_ty, vm_state, checkpoint)

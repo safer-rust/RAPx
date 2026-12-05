@@ -64,7 +64,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let local_target = self
             .find_local_by_address(&target.z3_term)
-            .is_some_and(|local| self.body().local_decls[local].ty == pointee_ty);
+            .is_some_and(|local| self.frame_body().local_decls[local].ty == pointee_ty);
         let inline_target = self.path_state
             .inline
             .arg_referents
@@ -109,7 +109,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let source_value = self
             .find_local_by_address(&source.z3_term)
-            .filter(|local| self.body().local_decls[*local].ty == pointee_ty)
+            .filter(|local| self.frame_body().local_decls[*local].ty == pointee_ty)
             .and_then(|local| self.local_value(local).cloned())
             .or_else(|| {
                 source
@@ -216,9 +216,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .find_local_by_address(&left.z3_term)
             .zip(self.find_local_by_address(&right.z3_term))
         {
-            let ty = self.body().local_decls[left_local].ty;
+            let ty = self.frame_body().local_decls[left_local].ty;
             if left_local != right_local
-                && ty == self.body().local_decls[right_local].ty
+                && ty == self.frame_body().local_decls[right_local].ty
                 && matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
                 && let Some((left_value, right_value)) = self
                     .local_value(left_local)
@@ -365,7 +365,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             (*alloc_id == provenance.alloc_id).then_some(*local)
         });
         let Some(root_ty) = local
-            .map(|local| self.body().local_decls[local].ty)
+            .map(|local| self.frame_body().local_decls[local].ty)
             .or_else(|| self.alloc(provenance.alloc_id).element_ty.as_ty()) else {
             return false;
         };
@@ -385,7 +385,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             content.clear_byte_writes();
         }
         let aliases = self.path_state.current_frame.local_alloc.keys().copied().filter(|local| {
-            let local_ty = self.body().local_decls[*local].ty;
+            let local_ty = self.frame_body().local_decls[*local].ty;
             matches!(local_ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
                 && mir_utils::pointee_ty(local_ty) == Some(root_ty)
                 && self.local_value(*local)
@@ -410,7 +410,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .local_alloc
             .iter()
             .find_map(|(local, id)| {
-                (*id == provenance.alloc_id).then(|| self.body().local_decls[*local].ty)
+                (*id == provenance.alloc_id).then(|| self.frame_body().local_decls[*local].ty)
             })
             .or_else(|| self.alloc(provenance.alloc_id).element_ty.as_ty())?;
         let path = if offset == 0 && root_ty == pointee_ty {
@@ -642,7 +642,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         if place.projection.is_empty() {
             let base_addr = self.local_address(place.local);
-            let ty = self.body().local_decls[place.local].ty;
+            let ty = self.frame_body().local_decls[place.local].ty;
             let is_manually_drop = matches!(ty.kind(), TyKind::Adt(def, _)
                 if self.tcx.is_lang_item(def.did(), crate::def_ids::lang_api::LangItem::ManuallyDrop));
             let provenance = (!matches!(ty.kind(), TyKind::Array(..)) && !is_manually_drop)
@@ -681,7 +681,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 offset: zero.clone(),
                 offset_kind: None,
             });
-        let mut current_ty = self.body().local_decls[place.local].ty;
+        let mut current_ty = self.frame_body().local_decls[place.local].ty;
         let mut field_path: Vec<usize> = Vec::new();
         let mut view_ty = current_ty;
 
@@ -816,7 +816,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
 
-        let ty = place.ty(self.body(), self.tcx).ty;
+        let ty = place.ty(self.frame_body(), self.tcx).ty;
         Some(VmValue {
             z3_term: term,
             ty,
@@ -831,7 +831,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.path_state.current_frame.local_alloc.contains_key(&local) {
             return;
         }
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let align = self.align_sym(ty);
         let name = format!("addr__{}", local.as_usize());
         let base = Int::new_const(self.z3_ctx, name.as_str());
@@ -1263,7 +1263,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if *id != alloc_id {
                 return None;
             }
-            let root_ty = self.body().local_decls[*local].ty;
+            let root_ty = self.frame_body().local_decls[*local].ty;
             let path = if root_ty == ty && offset == 0 {
                 Some(Vec::new())
             } else {
@@ -1712,7 +1712,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn indexed_element_target(&self, place: &Place<'tcx>) -> Option<(AllocId, Int<'z3>)> {
-        let element_ty = place.ty(self.body(), self.tcx).ty;
+        let element_ty = place.ty(self.frame_body(), self.tcx).ty;
         if !matches!(
             element_ty.kind(),
             TyKind::RawPtr(..)
@@ -1730,7 +1730,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         ) {
             return None;
         }
-        let mut current_ty = self.body().local_decls[place.local].ty;
+        let mut current_ty = self.frame_body().local_decls[place.local].ty;
         let mut fields = Vec::new();
         let mut index = Int::from_u64(self.z3_ctx, 0);
         let element_size = self.size_of_ty(element_ty);
@@ -1800,7 +1800,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         let alloc_id = if fields.is_empty() {
-            let local_ty = self.body().local_decls[place.local].ty;
+            let local_ty = self.frame_body().local_decls[place.local].ty;
             if matches!(local_ty.kind(), TyKind::Array(..)) {
                 self.path_state.current_frame.local_alloc.get(&place.local).copied()?
             } else {
@@ -1981,7 +1981,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             Operand::RuntimeChecks(_) => VmValue::new(
                 Int::fresh_const(self.z3_ctx, "runtime_checks"),
-                self.body().local_decls[Local::from_usize(0)].ty,
+                self.frame_body().local_decls[Local::from_usize(0)].ty,
             ),
         }
     }
@@ -2025,7 +2025,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if place.projection.is_empty() {
             return self.local_value(place.local).cloned();
         }
-        let place_ty = place.ty(self.body(), self.tcx).ty;
+        let place_ty = place.ty(self.frame_body(), self.tcx).ty;
         if let [prefix @ .., ProjectionElem::Downcast(_, variant), ProjectionElem::Field(field, _)] = &place.projection[..]
             && field.as_usize() == 0
         {
@@ -2351,7 +2351,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         | TyKind::Char
                 )
                 && let TyKind::Array(_, length) =
-                    self.body().local_decls[place.local].ty.kind()
+                    self.frame_body().local_decls[place.local].ty.kind()
                 && let Some(length) = length.try_to_target_usize(self.tcx)
             {
                 let repeated = self
@@ -2402,7 +2402,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // element type by the Deref strip above; recover the
                 // pointee element type from the base local's declared
                 // type (`&[u8]` → `u8`, `&[T; N]` → `T`).
-                let decl_ty = self.body().local_decls[place.local].ty;
+                let decl_ty = self.frame_body().local_decls[place.local].ty;
                 let inner_ty = match decl_ty.kind() {
                     TyKind::Array(inner, _) => *inner,
                     TyKind::Ref(_, inner, _) => match inner.kind() {
@@ -2519,7 +2519,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// whose provenance was lost may still be null, so assuming non-null here
     /// would let `NonNull`/null-guard checks pass unsoundly.
     pub(crate) fn unknown_value_for_place(&self, place: &Place<'tcx>) -> VmValue<'z3, 'tcx> {
-        let ty = place.ty(self.body(), self.tcx).ty;
+        let ty = place.ty(self.frame_body(), self.tcx).ty;
         VmValue::new(Int::fresh_const(self.z3_ctx, "unknown"), ty)
     }
 }

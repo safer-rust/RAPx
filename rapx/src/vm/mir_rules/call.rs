@@ -188,7 +188,7 @@ pub(super) fn exec_call<'z3, 'tcx>(
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Give an unmodeled call a fresh return value without assuming its semantics.
     fn set_opaque_return(&mut self, destination: Local) {
-        let ty = self.body().local_decls[destination].ty;
+        let ty = self.frame_body().local_decls[destination].ty;
         if ty.is_unit() { return; }
         let term = self.fresh_integer_input("opaque_return", ty);
         self.set_local(destination, VmValue::new(term, ty));
@@ -285,7 +285,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 RuleFlow::Continue
             }
             CallModel::UbCheck => {
-                let ty = self.body().local_decls[destination].ty;
+                let ty = self.frame_body().local_decls[destination].ty;
                 self.set_local(destination, VmValue::new(Int::from_u64(self.z3_ctx, 0), ty));
                 RuleFlow::Continue
             }

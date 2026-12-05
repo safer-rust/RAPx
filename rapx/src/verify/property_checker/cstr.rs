@@ -355,7 +355,7 @@ impl PropertyChecker {
         checkpoint: &Checkpoint<'tcx>,
     ) -> Option<CheckResult> {
         let target_local = first_arg_local(checkpoint)?;
-        let body = vm_state.body();
+        let body = vm_state.frame_body();
 
         let parents = body_parents(vm_state.tcx, body);
         let root = mir_utils::resolve_through_casts(
@@ -438,7 +438,7 @@ impl PropertyChecker {
     ) -> Option<CheckResult> {
         let target_local = first_arg_local(checkpoint)?;
 
-        let body = vm_state.body();
+        let body = vm_state.frame_body();
         let tcx = vm_state.tcx;
 
         let all_bytes =

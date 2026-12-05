@@ -273,7 +273,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // Find the entry parameter whose pointee slice is `src`
                     // (e.g. `slice: &[T]` for `SplitTransmute([T], [U])`) and
                     // mark its data allocation.
-                    let arg_count = self.body().arg_count;
+                    let arg_count = self.frame_body().arg_count;
                     for local_idx in 1..=arg_count {
                         let local = Local::from_usize(local_idx);
                         if let Some(val) = self.local_value(local).cloned() {
@@ -350,7 +350,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(id) = id else { return };
         self.alloc_mut(id).dead = false;
         let region = self.contract_target_local(property).and_then(|local| {
-            let ty = if local.as_usize() > 0 && local.as_usize() <= self.body().arg_count {
+            let ty = if local.as_usize() > 0 && local.as_usize() <= self.frame_body().arg_count {
                 super::liveness::fn_arg_ty(
                     self.tcx,
                     self.path_state.current_frame.current_def_id,
@@ -721,7 +721,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let index_local = index_place.base.to_local();
         if !matches!(
-            self.body().local_decls[index_local].ty.kind(),
+            self.frame_body().local_decls[index_local].ty.kind(),
             rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::Usize)
         ) {
             return;
@@ -1215,7 +1215,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         match expr {
             ContractExpr::StrongRefCount { ptr, field_path } => {
                 let ContractExpr::Place(place) = ptr.as_ref() else { return None; };
-                let owner_ty = self.body().local_decls[place.base.to_local()].ty;
+                let owner_ty = self.frame_body().local_decls[place.base.to_local()].ty;
                 let pointer = self.bound_contract_place_value(place)?;
                 self.strong_ref_count_at(&pointer, owner_ty, field_path)
             }

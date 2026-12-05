@@ -12,7 +12,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         f: impl Fn(&Int<'z3>, &Int<'z3>) -> Int<'z3>,
     ) {
         if let (Some(lhs), Some(rhs)) = (args.get(lhs_arg), args.get(rhs_arg)) {
-            let dest_ty = self.body().local_decls[dest].ty;
+            let dest_ty = self.frame_body().local_decls[dest].ty;
             self.set_local(dest, VmValue::new(f(&lhs.z3_term, &rhs.z3_term), dest_ty));
         }
     }
@@ -52,7 +52,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 op,
             } => {
                 if let (Some(lhs), Some(rhs)) = (args.get(*lhs_arg), args.get(*rhs_arg)) {
-                    let dest_ty = self.body().local_decls[dest].ty;
+                    let dest_ty = self.frame_body().local_decls[dest].ty;
                     let Some(layout) = self.integer_layout(dest_ty) else {
                         self.record_unsupported("bounded arithmetic result type");
                         return;
@@ -84,7 +84,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 op,
             } => {
                 if let (Some(lhs), Some(rhs)) = (args.get(*lhs_arg), args.get(*rhs_arg)) {
-                    let dest_ty = self.body().local_decls[dest].ty;
+                    let dest_ty = self.frame_body().local_decls[dest].ty;
                     let TyKind::Tuple(fields) = dest_ty.kind() else {
                         self.record_unsupported("overflow arithmetic result type");
                         return;
@@ -133,7 +133,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::ReturnNonZeroIff { arg } => {
                 if let Some(a) = args.get(*arg) {
-                    let dest_ty = self.body().local_decls[dest].ty;
+                    let dest_ty = self.frame_body().local_decls[dest].ty;
                     let zero = Int::from_u64(self.z3_ctx, 0);
                     let term = Int::fresh_const(self.z3_ctx, &format!("ret_nz_iff_{}", dest.as_usize()));
                     self.path_state.constraints
@@ -164,7 +164,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             ._eq(&bit_one)
                             .ite(&Int::from_u64(self.z3_ctx, u64::from(count)), &term);
                     }
-                    let dest_ty = self.body().local_decls[dest].ty;
+                    let dest_ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, VmValue::new(term.simplify(), dest_ty));
                 }
             }

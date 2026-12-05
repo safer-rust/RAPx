@@ -217,7 +217,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.path_state.inline.inline_depth >= MAX_INLINE_DEPTH {
             // Keep an unknown return value and stop replaying this path after
             // the call; reachable checks report incomplete inlining.
-            let dest_ty = self.body().local_decls[dest].ty;
+            let dest_ty = self.frame_body().local_decls[dest].ty;
             let truncated_term = Int::fresh_const(self.z3_ctx, "inline_truncated");
             self.path_state.inline.inline_truncated = true;
             self.set_local(dest, VmValue::new(truncated_term, dest_ty));
@@ -253,7 +253,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // temps) *before* the caller's address map is saved away, so that
         // `exec_assign` can resolve `(*self).field = val` writes back to the
         // caller's referent while the callee executes.
-        let caller_local_count = self.body().local_decls.len();
+        let caller_local_count = self.frame_body().local_decls.len();
         let resolved_arg_referents: Vec<Option<Local>> = arg_values
             .iter()
             .enumerate()
@@ -368,12 +368,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .iter()
             .flatten()
             .filter(|local| {
-                crate::def_ids::strips_to_maybe_uninit(before_inline.body().local_decls[**local].ty)
+                crate::def_ids::strips_to_maybe_uninit(before_inline.frame_body().local_decls[**local].ty)
             })
             .filter_map(|local| before_inline.path_state.current_frame.local_alloc.get(local).copied())
             .filter(|id| before_inline.allocation_needs_write(*id))
             .collect();
-        let may_recurse = self.body().basic_blocks.iter().any(|block| {
+        let may_recurse = self.frame_body().basic_blocks.iter().any(|block| {
             let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
                 return false;
             };
@@ -381,7 +381,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 == Some(callee_def_id)
         });
         let mut returns = self.inline_execute_body(&pre_uninit);
-        let return_ty = self.body().local_decls[Local::from_usize(0)].ty;
+        let return_ty = self.frame_body().local_decls[Local::from_usize(0)].ty;
         if crate::util::mir_utils::layout_of_ty(self.tcx, callee_def_id, return_ty)
             .is_some_and(|layout| layout.size.bytes() == 0)
             && let Some(states) = returns.as_mut()
@@ -414,7 +414,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             self.path_state.diagnostics.merge_inline_fallback(&explored_diagnostics);
-            let dest_ty = self.body().local_decls[dest].ty;
+            let dest_ty = self.frame_body().local_decls[dest].ty;
             let unknown_term = Int::fresh_const(self.z3_ctx, "inline_branch_unknown");
             if may_recurse {
                 self.path_state.inline.inline_truncated = true;
@@ -470,7 +470,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             state.path_state.inline.deferred_field_writes = saved_deferred_field_writes.clone();
             state.replay_deferred_writes(writes);
             let mut val = return_val.unwrap();
-            let dest_ty = state.body().local_decls[dest].ty;
+            let dest_ty = state.frame_body().local_decls[dest].ty;
             val.ty = dest_ty;
             if val
                 .provenance
@@ -516,7 +516,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let prior = self.local_value(local).cloned();
         *self.content_mut(alloc_id) = MemoryContent::default();
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let unknown_term = Int::fresh_const(self.z3_ctx, "inline_write_unknown");
         let mut unknown = VmValue::new(unknown_term, ty);
         if let Some(prior) = prior
@@ -549,7 +549,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if array_limit.is_some() { return InlineStep::Incomplete; }
                 continue;
             }
-            let bb_data = &self.body().basic_blocks[block];
+            let bb_data = &self.frame_body().basic_blocks[block];
             for stmt in &bb_data.statements {
                 crate::vm::mir_rules::exec_statement(self, stmt);
             }
@@ -565,14 +565,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 TerminatorKind::SwitchInt { discr, targets } => {
                     if let Some(target) = super::mir_rules::forced_inline_switch_target(
                         self,
-                        self.body(),
+                        self.frame_body(),
                         discr,
                         targets,
                     ) {
                         queue.push(target);
                         continue;
                     }
-                    if mir_utils::switch_targets_unreachable(self.tcx, self.body(), targets) {
+                    if mir_utils::switch_targets_unreachable(self.tcx, self.frame_body(), targets) {
                         queue.push(targets.otherwise());
                         continue;
                     }
@@ -665,7 +665,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if array_limit.is_some() { return None; }
                 continue;
             }
-            let bb_data = &state.body().basic_blocks[block];
+            let bb_data = &state.frame_body().basic_blocks[block];
             for stmt in &bb_data.statements {
                 crate::vm::mir_rules::exec_statement(&mut state, stmt);
             }
@@ -693,14 +693,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 TerminatorKind::SwitchInt { discr, targets } => {
                     if let Some(target) = super::mir_rules::forced_inline_switch_target(
                         &state,
-                        state.body(),
+                        state.frame_body(),
                         discr,
                         targets,
                     ) {
                         pending.push((state, target, visited));
                         continue;
                     }
-                    if mir_utils::switch_targets_unreachable(state.tcx, state.body(), targets) {
+                    if mir_utils::switch_targets_unreachable(state.tcx, state.frame_body(), targets) {
                         pending.push((state, targets.otherwise(), visited));
                         continue;
                     }
@@ -788,7 +788,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             explored += 1;
-            let data = &state.body().basic_blocks[block];
+            let data = &state.frame_body().basic_blocks[block];
             for statement in &data.statements {
                 crate::vm::mir_rules::exec_statement(&mut state, statement);
             }
@@ -870,14 +870,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .and_then(|i| self.path_state.inline.arg_referents.get(i).copied().flatten())
                 .filter(|_| {
                     matches!(
-                        self.body().local_decls[local].ty.kind(),
+                        self.frame_body().local_decls[local].ty.kind(),
                         TyKind::Ref(..) | TyKind::RawPtr(..)
                     )
                 });
             if let Some(referent) = outer_referent {
                 let mut path = path;
                 // Restore a field-borrow prefix only when the outer field type identifies it uniquely.
-                if let Some(outer_ty) = self.body().local_decls.get(referent).map(|decl| decl.ty)
+                if let Some(outer_ty) = self.frame_body().local_decls.get(referent).map(|decl| decl.ty)
                     && mir_utils::projected_field_ty(self.tcx, outer_ty, &path) != Some(value.ty)
                     && let TyKind::Adt(adt, _) = outer_ty.peel_refs().kind()
                     && !adt.is_enum()
@@ -916,7 +916,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// value is tracked separately, so propagating the whole struct's fields
     /// would be wrong (BTreeMap's `NodeRef` handles).
     pub(crate) fn find_whole_borrow_referent(&self, local: Local) -> Option<Local> {
-        for bb in self.body().basic_blocks.iter() {
+        for bb in self.frame_body().basic_blocks.iter() {
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
@@ -925,7 +925,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         && let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = rvalue
                         && ((place.projection.is_empty()
                             && matches!(
-                                self.body().local_decls[local].ty.kind(),
+                                self.frame_body().local_decls[local].ty.kind(),
                                 TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut)
                                     | TyKind::RawPtr(_, rustc_middle::ty::Mutability::Mut)
                             ))
@@ -943,7 +943,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Resolve a *field* reborrow (`_7 = &mut (*_x).field`, projection
     /// `[Deref, Field(..)*]`) back to its referent local plus the field path.
     pub(crate) fn find_field_reborrow_referent(&self, local: Local) -> Option<(Local, Vec<usize>)> {
-        for bb in self.body().basic_blocks.iter() {
+        for bb in self.frame_body().basic_blocks.iter() {
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
@@ -982,7 +982,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `handle_callee_entry`'s field collection can follow the copy chain to the
     /// local that actually carries the fields.
     pub(crate) fn find_copy_root(&self, local: Local) -> Option<Local> {
-        for bb in self.body().basic_blocks.iter() {
+        for bb in self.frame_body().basic_blocks.iter() {
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;

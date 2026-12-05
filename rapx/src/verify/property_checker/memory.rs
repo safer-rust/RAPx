@@ -168,7 +168,7 @@ impl PropertyChecker {
         // really some unaligned offset) is not mistaken for a stack borrow.
         if value.provenance.is_some()
             && let Some(local) = vm_state.find_local_by_address(&value.z3_term) {
-                let local_ty = vm_state.body().local_decls[local].ty;
+                let local_ty = vm_state.frame_body().local_decls[local].ty;
                 let local_align = vm_state.align_sym_read(local_ty);
                 if let Some(local_align_u64) = local_align.simplify().as_u64()
                     && local_align_u64 != 1
@@ -237,7 +237,7 @@ impl PropertyChecker {
                     (id == prov.alloc_id).then_some(local)
                 })
             {
-                let mut local_ty = vm_state.body().local_decls[local].ty;
+                let mut local_ty = vm_state.frame_body().local_decls[local].ty;
                 let mut peeled = false;
                 loop {
                     if let Some(inner) = maybe_uninit_inner(local_ty) {
@@ -455,7 +455,7 @@ impl PropertyChecker {
             vm_state.alloc(root).drop_may_free
                 && !vm_state.has_available_transfer(root)
                 && !vm_state.local_allocations().any(|(local, header)| {
-                    let ty = vm_state.body().local_decls[local].ty;
+                    let ty = vm_state.frame_body().local_decls[local].ty;
                     !vm_state.alloc(header).dead
                         && vm_state.container_ptr_field(ty).is_some_and(|path| {
                             has_owner_ptr_invariant(vm_state.tcx, ty, &path, PropertyKind::Allocated)
@@ -497,7 +497,7 @@ impl PropertyChecker {
         if vm_state.allocation_is_dead(alloc_id) {
             if !vm_state.is_maybe_uninit_ptr(&value, alloc_id) {
                 let is_param_ref = vm_state.resolve_origin(&value).is_some_and(|origin| {
-                    origin.local.as_usize() <= vm_state.body().arg_count
+                    origin.local.as_usize() <= vm_state.frame_body().arg_count
                         && origin.local != Local::from_usize(0)
                 });
                 if !is_param_ref {
@@ -962,7 +962,7 @@ impl PropertyChecker {
         let mut visited = FxHashSet::default();
         visited.insert(local);
         while let Some(cur) = worklist.pop() {
-            for block in vm_state.body().basic_blocks.iter() {
+            for block in vm_state.frame_body().basic_blocks.iter() {
                 for stmt in &block.statements {
                     if let StatementKind::Assign(assign) = &stmt.kind {
                         let (dest, rvalue) = &**assign;
@@ -1022,7 +1022,7 @@ impl PropertyChecker {
 
         if vm_state.allocation_is_dead(id) {
             if let Some(origin) = vm_state.resolve_origin(&value) {
-                let is_param = origin.local.as_usize() <= vm_state.body().arg_count
+                let is_param = origin.local.as_usize() <= vm_state.frame_body().arg_count
                     && origin.local != Local::from_usize(0);
                 if is_param {
                     return CheckResult::ProvedByRule;
@@ -1058,7 +1058,7 @@ impl PropertyChecker {
                 if check_region == Some(vm_state.tcx.lifetimes.re_static) {
                     let owned_here = vm_state.local_allocations().any(|(local, id)| {
                         !vm_state.alloc(id).dead
-                            && vm_state.container_data_alloc(id, vm_state.body().local_decls[local].ty)
+                            && vm_state.container_data_alloc(id, vm_state.frame_body().local_decls[local].ty)
                                 == Some(root_id)
                     });
                     return if owned_here {
@@ -1110,7 +1110,7 @@ impl PropertyChecker {
                     return CheckResult::ProvedByRule;
                 }
             // A raw pointer derived from a live reference or owner is alive.
-            let body = vm_state.body();
+            let body = vm_state.frame_body();
             let matches_live_reference = (1..=body.arg_count).any(|i| {
                 let param_local = Local::from_usize(i);
                 let param_ty = body.local_decls[param_local].ty;

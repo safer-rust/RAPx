@@ -88,7 +88,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(value.clone());
         }
         if !fields.is_empty() && local == Local::from_usize(0) {
-            for block in self.body().basic_blocks.iter() {
+            for block in self.frame_body().basic_blocks.iter() {
                 for statement in &block.statements {
                     if let rustc_middle::mir::StatementKind::Assign(assign) = &statement.kind {
                         let (target, value) = &**assign;

@@ -75,13 +75,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
             let kind = self.classify_local(&local);
             let candidate = VmOrigin { local, kind };
-            let is_param = local.as_usize() >= 1 && local.as_usize() <= self.body().arg_count;
+            let is_param = local.as_usize() >= 1 && local.as_usize() <= self.frame_body().arg_count;
             let is_owned = candidate.is_owned();
             match &best {
                 None => best = Some(candidate),
                 Some(existing) => {
                     let ex_is_param = existing.local.as_usize() >= 1
-                        && existing.local.as_usize() <= self.body().arg_count;
+                        && existing.local.as_usize() <= self.frame_body().arg_count;
                     let ex_is_owned = existing.is_owned();
                     let rank = |p: bool, o: bool| {
                         if p {
@@ -108,7 +108,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Classify a local by its type.
     fn classify_local(&self, local: &Local) -> VmOriginKind {
-        let ty = self.body().local_decls[*local].ty;
+        let ty = self.frame_body().local_decls[*local].ty;
         match ty.kind() {
             rustc_middle::ty::TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut) => {
                 VmOriginKind::MutRef
@@ -161,7 +161,7 @@ fn flow_xor_violation<'z3, 'tcx>(
         false,
         false,
     );
-    let body = vm_state.body();
+    let body = vm_state.frame_body();
     for (local, val) in &vm_state.all_local_values() {
         if *local == origin_local {
             continue;
@@ -203,7 +203,7 @@ fn escaped_parameter_origin<'z3, 'tcx>(
     let origin = mir_utils::operand_mir_place(origin_arg)?;
     let (root, fields) = crate::analysis::alias::tree::AliasTree::build(vm_state.tcx, checkpoint.caller)
         .resolve_local_to_root(origin.local);
-    (root >= 1 && root <= vm_state.body().arg_count).then_some((root, fields))
+    (root >= 1 && root <= vm_state.frame_body().arg_count).then_some((root, fields))
 }
 
 /// Run the full alias hazard check for the VM backend.
@@ -258,7 +258,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
                     // root parameter and reject a shared-reference origin.
                     if let Some((root, fields)) = escaped_parameter_origin(vm_state, checkpoint, origin_arg) {
                         if !fields.is_empty() {
-                            let root_ty = vm_state.body().local_decls[Local::from_usize(root)].ty;
+                            let root_ty = vm_state.frame_body().local_decls[Local::from_usize(root)].ty;
                             if let rustc_middle::ty::TyKind::Ref(
                                 _,
                                 _,
@@ -325,7 +325,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
                 // above `arg_count`, derived from a borrow field — it falls
                 // through to the field-type-aware check below.
                 if matches!(origin.kind, VmOriginKind::RawPtr)
-                    && origin.local.as_usize() <= vm_state.body().arg_count
+                    && origin.local.as_usize() <= vm_state.frame_body().arg_count
                 {
                     if origin_alias_hazard_accepted(vm_state, &origin_val) {
                         return VmAliasResult::Proved;
@@ -344,8 +344,8 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
             // safe (`NonNull::as_ref`/`as_mut`): the reference carries the borrow
             // (shared or exclusive) over the `NonNull`, whose pointer is the only
             // source of the deref.
-            if vm_state.body().arg_count >= 1 {
-                let self_ty = vm_state.body().local_decls[Local::from_usize(1)].ty;
+            if vm_state.frame_body().arg_count >= 1 {
+                let self_ty = vm_state.frame_body().local_decls[Local::from_usize(1)].ty;
                 let nonnull_adt = match self_ty.kind() {
                     rustc_middle::ty::TyKind::Adt(adt_def, _) => Some(*adt_def),
                     rustc_middle::ty::TyKind::Ref(_, pointee, _) => match pointee.kind() {
@@ -364,7 +364,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
                     return VmAliasResult::Proved;
                 }
                 // Raw storage needs additional evidence for reference aliasing.
-                let has_shared_ref = vm_state.body().local_decls.iter().any(|d| {
+                let has_shared_ref = vm_state.frame_body().local_decls.iter().any(|d| {
                     matches!(
                         d.ty.kind(),
                         rustc_middle::ty::TyKind::Ref(_, _, rustc_middle::ty::Mutability::Not)
@@ -375,7 +375,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
                 }
             }
             if origin_val.provenance.is_none() {
-                for decl in &vm_state.body().local_decls {
+                for decl in &vm_state.frame_body().local_decls {
                     if matches!(decl.ty.kind(), rustc_middle::ty::TyKind::Ref(..)) {
                         return VmAliasResult::Proved;
                     }
@@ -398,7 +398,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
                     // the caller's copy still aliases the raw target — so it
                     // must not be treated as exclusive. A `&`/`&mut self` is
                     // handled by the shared/mut-ref origin paths above.
-                    let root_ty = vm_state.body().local_decls[Local::from_usize(root)].ty;
+                    let root_ty = vm_state.frame_body().local_decls[Local::from_usize(root)].ty;
                     if !matches!(root_ty.kind(), rustc_middle::ty::TyKind::Ref(..)) {
                         let typing_env = crate::compat::typing_env_post_analysis(tcx, caller);
                         if !tcx.type_is_copy_modulo_regions(typing_env, root_ty) {
@@ -425,7 +425,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, checkp
     // so it cannot be exclusive while the enclosing `&mut self` is still live.
     // An escaping `&` (as_ref) is only a *possible* hazard → Unknown.
     if let Some(mutability) = pointer_flow::nonnull_ref_return(vm_state.tcx, callee) {
-        let ret_ty = vm_state.body().local_decls[rustc_middle::mir::RETURN_PLACE].ty;
+        let ret_ty = vm_state.frame_body().local_decls[rustc_middle::mir::RETURN_PLACE].ty;
         if mir_utils::type_contains_reference(ret_ty) {
             if mutability == rustc_middle::mir::Mutability::Mut {
                 return VmAliasResult::Failed("escaping `&mut` derived from a raw pointer without borrow information".into());

@@ -57,7 +57,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
         if place.projection.iter().any(|projection| matches!(projection.kind(), ProjectionElem::Field(..)))
             && let Some(value) = state.value_of_place(place)
@@ -73,7 +73,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
             .projection
             .iter()
             .any(|p| matches!(p.kind(), rustc_middle::mir::ProjectionElem::Deref));
-        let src_ty = state.body().local_decls[place.local].ty;
+        let src_ty = state.frame_body().local_decls[place.local].ty;
         let is_raw_ptr_source = matches!(src_ty.kind(), rustc_middle::ty::TyKind::RawPtr(_, _));
         let is_slice_ref = if let rustc_middle::ty::TyKind::Ref(_, inner, _) = dest_ty.kind() {
             matches!(inner.kind(), rustc_middle::ty::TyKind::Slice(_))
@@ -114,7 +114,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         // A reference formed without a raw-pointer dereference is aligned to
         // its pointee type, even when its backing allocation's alignment is unknown.
         let ref_align = match dest_ty.kind() {
-            TyKind::Ref(_, pointee, _) if !mir_scan::place_has_raw_deref(state.body(), place) => {
+            TyKind::Ref(_, pointee, _) if !mir_scan::place_has_raw_deref(state.frame_body(), place) => {
                 Some(state.align_sym(*pointee))
             }
             _ => None,
@@ -203,7 +203,7 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
         let alloc_align = state.alloc_align_of(&addr);
         let source_align = (place.projection.len() == 1 && matches!(place.projection[0], ProjectionElem::Deref))
@@ -248,7 +248,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
     pair: &(Operand<'tcx>, Operand<'tcx>),
 ) -> VmValue<'z3, 'tcx> {
     let (lhs_op, rhs_op) = pair;
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
 
     let lhs = state.value_of_operand(lhs_op);
     let rhs = state.value_of_operand(rhs_op);
@@ -458,7 +458,7 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
     op: UnOp,
     operand: &Operand<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let val = state.value_of_operand(operand);
     if let Some(layout) = state.integer_layout(val.ty) {
         let term = match op {
@@ -549,7 +549,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
                     ProjectionElem::Field(field, _) => Some(field.as_usize()),
                     _ => None,
                 }).collect::<Option<Vec<_>>>()?;
-                let ty = place.ty(state.body(), state.tcx).ty;
+                let ty = place.ty(state.frame_body(), state.tcx).ty;
                 path.extend(state.container_ptr_field(ty)?);
                 state.field_value(place.local, &path).cloned()
             })
@@ -701,7 +701,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
     kind: &AggregateKind<'tcx>,
     operands: &IndexVec<FieldIdx, Operand<'tcx>>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
 
     // `intrinsics::aggregate_raw_ptr` lowers to `Rvalue::Aggregate(RawPtr(..))`
     // (`_0 = *const T from (data, meta)`).  For a *sized* pointee the metadata
@@ -948,7 +948,7 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     // If the ADT's variant is known symbolically (e.g. `Iterator::next` returns
     // `Some` iff the iterator was non-empty), reuse that term so
     // `switchInt(discriminant)` branches stay tied to the real condition instead
@@ -993,7 +993,7 @@ pub(crate) fn eval_copy_for_deref<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(val) = state.value_of_place(place) {
         val
     } else {
@@ -1007,7 +1007,7 @@ pub(crate) fn eval_fresh_value<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     name: &str,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let term = Int::fresh_const(state.z3_ctx, name);
     VmValue::new(term, dest_ty)
 }
@@ -1018,7 +1018,7 @@ fn eval_global_static_ptr<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     def_id: DefId,
 ) -> VmValue<'z3, 'tcx> {
-    let pointer_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let pointer_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let object_ty = state.tcx.type_of(def_id).skip_binder();
     let (alloc_id, base) = if let Some(&alloc_id) = state.path_state.static_allocs.get(&def_id) {
         (alloc_id, state.alloc(alloc_id).base.clone())
@@ -1054,7 +1054,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     def_id: DefId,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let Some(static_ty) = mir_utils::pointee_ty(dest_ty) else {
         state.path_state.diagnostics.mark_unsupported();
         return eval_fresh_value(state, dest_place, "thread_local");
@@ -1145,7 +1145,7 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     operand: &Operand<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let TyKind::Array(..) = dest_ty.kind() else {
         state.path_state.diagnostics.mark_unsupported();
         return eval_fresh_value(state, dest_place, "repeat");
@@ -1189,7 +1189,7 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
         .get(&dest_place.local)
         .copied()
     {
-        let view_ty = state.body().local_decls[dest_place.local].ty;
+        let view_ty = state.frame_body().local_decls[dest_place.local].ty;
         state.content_mut(alloc_id).values.retain(|(ty, path), _| {
             *ty != view_ty || path.len() <= field_path.len() || !path.starts_with(&field_path)
         });
@@ -1222,7 +1222,7 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     state: &VmExecutor<'z3, 'tcx>,
     place: &Place<'tcx>,
 ) -> Option<(AllocId, Int<'z3>, u64)> {
-    let TyKind::Array(element_ty, length) = place.ty(state.body(), state.tcx).ty.kind() else {
+    let TyKind::Array(element_ty, length) = place.ty(state.frame_body(), state.tcx).ty.kind() else {
         return None;
     };
     if !matches!(
@@ -1235,10 +1235,10 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     let rustc_middle::mir::ProjectionElem::Index(index_local) = place.projection[0] else {
         return None;
     };
-    let TyKind::Array(outer_element, _) = state.body().local_decls[place.local].ty.kind() else {
+    let TyKind::Array(outer_element, _) = state.frame_body().local_decls[place.local].ty.kind() else {
         return None;
     };
-    if *outer_element != place.ty(state.body(), state.tcx).ty {
+    if *outer_element != place.ty(state.frame_body(), state.tcx).ty {
         return None;
     }
     let rustc_middle::ty::ConstKind::Value(length) = length.kind() else {
@@ -1261,7 +1261,7 @@ pub(crate) fn eval_wrap_unsafe_binder<'z3, 'tcx>(
     dest_place: &Place<'tcx>,
     operand: &Operand<'tcx>,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let mut value = state.value_of_operand(operand);
     value.ty = dest_ty;
     value
@@ -1273,8 +1273,8 @@ pub(crate) fn eval_reborrow<'z3, 'tcx>(
     source_place: &Place<'tcx>,
     mutability: rustc_middle::ty::Mutability,
 ) -> VmValue<'z3, 'tcx> {
-    let dest_ty = dest_place.ty(state.body(), state.tcx).ty;
-    let source_ty = source_place.ty(state.body(), state.tcx).ty;
+    let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
+    let source_ty = source_place.ty(state.frame_body(), state.tcx).ty;
     let same_adt = matches!(
         (source_ty.kind(), dest_ty.kind()),
         (rustc_middle::ty::TyKind::Adt(source, _), rustc_middle::ty::TyKind::Adt(dest, _))

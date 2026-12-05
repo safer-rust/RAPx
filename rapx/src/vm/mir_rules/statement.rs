@@ -72,7 +72,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
     place: &Place<'tcx>,
     variant_index: VariantIdx,
 ) {
-    let ty = place.ty(state.body(), state.tcx).ty;
+    let ty = place.ty(state.frame_body(), state.tcx).ty;
     let TyKind::Adt(adt, _) = ty.kind() else {
         state.record_unsupported("SetDiscriminant non-enum target");
         return;
@@ -202,9 +202,9 @@ fn prepare_enum_field_write<'z3, 'tcx>(
         return None;
     };
     let ty = if start == 0 {
-        state.body().local_decls[place.local].ty
+        state.frame_body().local_decls[place.local].ty
     } else {
-        mir_utils::pointee_ty(state.body().local_decls[place.local].ty)?
+        mir_utils::pointee_ty(state.frame_body().local_decls[place.local].ty)?
     };
     if !matches!(ty.kind(), TyKind::Adt(adt, _) if adt.is_enum()) {
         return None;
@@ -285,7 +285,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                 && matches!(source.projection[0], ProjectionElem::Deref)
                 && let Some(pointer) = state.local_value(source.local)
             {
-                let ty = source.ty(state.body(), state.tcx).ty;
+                let ty = source.ty(state.frame_body(), state.tcx).ty;
                 let fields = state.array_element_fields_at_pointer(pointer, ty);
                 if !fields.is_empty() { return fields; }
             }
@@ -400,7 +400,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         if let Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) = rvalue
             && source.projection.is_empty()
             && source.local != place.local
-            && let TyKind::Adt(def, _) = state.body().local_decls[place.local].ty.kind()
+            && let TyKind::Adt(def, _) = state.frame_body().local_decls[place.local].ty.kind()
             && type_ids::is_maybe_uninit_type(def.did())
             && let (Some(&src), Some(&dest)) = (
                 state.path_state.current_frame.local_alloc.get(&source.local),
@@ -459,7 +459,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         for (path, mut field) in source_fields {
             if matches!(rvalue, Rvalue::Reborrow(..))
                 && path.len() == 1
-                && let TyKind::Adt(adt, args) = state.body().local_decls[place.local].ty.kind()
+                && let TyKind::Adt(adt, args) = state.frame_body().local_decls[place.local].ty.kind()
                 && !adt.is_enum()
                 && let Some(field_def) = adt.non_enum_variant().fields.iter().nth(path[0])
             {
@@ -512,7 +512,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             if (uninit_source || inner_uninit_source || inner_uninit_aggregate)
                 && let Some(pointer) = state.local_value(place.local).cloned()
             {
-                let value_ty = place.ty(state.body(), state.tcx).ty;
+                let value_ty = place.ty(state.frame_body(), state.tcx).ty;
                 state.mark_uninit_write(&pointer, value_ty);
             }
             let field_indices: Vec<usize> = proj
@@ -633,7 +633,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut byte_offset: usize = 0;
         let mut concrete = true;
 
-        let base_ty = self.body().local_decls[place.local].ty;
+        let base_ty = self.frame_body().local_decls[place.local].ty;
         let mut cur_ty = base_ty;
 
         for proj in place.projection.iter() {
@@ -717,7 +717,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 return;
             }
         }
-        let mut element_ty = place.ty(self.body(), self.tcx).ty;
+        let mut element_ty = place.ty(self.frame_body(), self.tcx).ty;
         let array_ty = element_ty;
         let mut array_depth = 0;
         while let rustc_middle::ty::TyKind::Array(inner, _) = element_ty.kind() {
@@ -763,10 +763,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if place.projection.len() == 1
             && let rustc_middle::mir::ProjectionElem::Index(index_local) = place.projection[0]
             && let rustc_middle::ty::TyKind::Array(elem_ty, _) =
-                self.body().local_decls[place.local].ty.kind()
+                self.frame_body().local_decls[place.local].ty.kind()
             && *elem_ty == value.ty
         {
-            let array_ty = self.body().local_decls[place.local].ty;
+            let array_ty = self.frame_body().local_decls[place.local].ty;
             let index = self
                 .local_value(index_local)
                 .and_then(|v| v.z3_term.simplify().as_u64())

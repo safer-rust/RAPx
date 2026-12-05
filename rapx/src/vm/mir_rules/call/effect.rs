@@ -21,7 +21,7 @@ use crate::analysis::dataflow::call_summary::{
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn set_dest_as_heap_ptr(&mut self, arg_val: &VmValue<'z3, 'tcx>, dest: Local) {
         let mut val = arg_val.clone();
-        val.ty = self.body().local_decls[dest].ty;
+        val.ty = self.frame_body().local_decls[dest].ty;
         val.facts.non_null = true;
         val.facts.init = true;
         self.set_local(dest, val);
@@ -44,7 +44,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 } else {
                     self.align_sym(ty)
                 };
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 self.set_local(dest, VmValue::new(term, dest_ty));
             }
             CallEffect::ReturnAliasArg { arg } => {
@@ -55,7 +55,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallEffect::ReturnArgValue { arg } => {
                 if let Some(arg_val) = args.get(*arg) {
                     let mut val = arg_val.clone();
-                    val.ty = self.body().local_decls[dest].ty;
+                    val.ty = self.frame_body().local_decls[dest].ty;
                     val.facts.init = true;
                     self.set_local(dest, val);
                 }
@@ -64,7 +64,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.set_opaque_return(dest);
             }
             CallEffect::ReturnFloatToIntUnchecked => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let result = call_args.first()
                     .and_then(|arg| crate::analysis::dataflow::call_summary::constant_float_to_int(self.tcx, &arg.node, dest_ty))
                     .and_then(|bits| self.scalar_bits_term(dest_ty, bits));
@@ -87,7 +87,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 });
                 if let Some(size) = size {
-                    let ty = self.body().local_decls[dest].ty;
+                    let ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, VmValue::new(size, ty));
                 } else {
                     self.set_opaque_return(dest);
@@ -104,7 +104,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 });
                 if let Some(align) = align {
-                    let ty = self.body().local_decls[dest].ty;
+                    let ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, VmValue::new(align, ty));
                 } else {
                     self.set_opaque_return(dest);
@@ -124,7 +124,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.record_unsupported("compare_bytes arguments");
                     return;
                 };
-                let ty = self.body().local_decls[dest].ty;
+                let ty = self.frame_body().local_decls[dest].ty;
                 let term = if count.z3_term.simplify().as_u64() == Some(0)
                     || left.z3_term == right.z3_term
                 {
@@ -150,7 +150,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if unchanged {
                     if let Some(pointer) = args.get(*pointer_arg) {
                         let mut pointer = pointer.clone();
-                        pointer.ty = self.body().local_decls[dest].ty;
+                        pointer.ty = self.frame_body().local_decls[dest].ty;
                         self.set_local(dest, pointer);
                     }
                 } else {
@@ -181,7 +181,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 left_arg,
                 right_arg,
             } => {
-                let ty = self.body().local_decls[dest].ty;
+                let ty = self.frame_body().local_decls[dest].ty;
                 let Some((left, right)) = args.get(*left_arg).zip(args.get(*right_arg)) else {
                     self.record_unsupported_effect("ReturnRawEq arguments unavailable");
                     return;
@@ -192,8 +192,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .find_local_by_address(&left.z3_term)
                     .zip(self.find_local_by_address(&right.z3_term))
                     .filter(|(left_local, right_local)| {
-                        let left_ty = self.body().local_decls[*left_local].ty;
-                        left_ty == self.body().local_decls[*right_local].ty
+                        let left_ty = self.frame_body().local_decls[*left_local].ty;
+                        left_ty == self.frame_body().local_decls[*right_local].ty
                             && matches!(left_ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
                     })
                     && let Some((left_value, right_value)) = self
@@ -213,7 +213,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             CallEffect::ReturnExactDiv { lhs_arg, rhs_arg } => {
-                let ty = self.body().local_decls[dest].ty;
+                let ty = self.frame_body().local_decls[dest].ty;
                 let Some((lhs, rhs)) = args.get(*lhs_arg).zip(args.get(*rhs_arg)) else {
                     self.record_unsupported_effect("ReturnExactDiv arguments unavailable");
                     return;
@@ -227,7 +227,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallEffect::SelectUnpredictable => {
                 if args.len() >= 3 {
                     let term = Int::fresh_const(self.z3_ctx, &format!("selunpred_{}", dest.as_usize()));
-                    let dest_ty = self.body().local_decls[dest].ty;
+                    let dest_ty = self.frame_body().local_decls[dest].ty;
                     let eq1 = term._eq(&args[1].z3_term);
                     let eq2 = term._eq(&args[2].z3_term);
                     self.path_state.constraints.assertions.push(Bool::or(self.z3_ctx, &[&eq1, &eq2]));
@@ -284,7 +284,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             CallEffect::ReturnPtrOffsetFrom { ptr_arg, base_arg } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let ptr = args.get(*ptr_arg).cloned();
                 let base = args.get(*base_arg).cloned();
                 let count = match (ptr.as_ref(), base.as_ref()) {
@@ -305,13 +305,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
             }
             CallEffect::ReturnConst { value } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let term = Int::from_u64(self.z3_ctx, *value);
                 let val = VmValue::new(term, dest_ty);
                 self.set_local(dest, val);
             }
             CallEffect::ReturnAlignOffset { ptr_arg, align_arg } => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let offset = Int::fresh_const(self.z3_ctx, &format!("align_offset_{}", dest.as_usize()));
                 if let (Some(ptr_val), Some(align_val)) = (args.get(*ptr_arg), args.get(*align_arg))
                 {
@@ -370,7 +370,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if *zeroed {
                         self.content_mut(alloc_id).facts.init = true;
                     }
-                    let dest_ty = self.body().local_decls[dest].ty;
+                    let dest_ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(
                         dest,
                         VmValue {
@@ -391,7 +391,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let (Some(pointer), Some(size), Some(align)) =
                     (args.get(*pointer_arg), args.get(*size_arg), args.get(*align_arg))
                 {
-                    let ty = self.body().local_decls[dest].ty;
+                    let ty = self.frame_body().local_decls[dest].ty;
                     let zero = Int::from_u64(self.z3_ctx, 0);
                     // Failed realloc returns null and leaves the original allocation live.
                     let mut failure = self.clone();
@@ -423,7 +423,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::ReturnVecFromSlice => {
                 self.ensure_local_allocation(dest);
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let elem_ty = crate::analysis::dataflow::call_summary::effects::vec_elem_ty(dest_ty);
                 let heap_align = elem_ty
                     .map(|ty| self.align_sym(ty))
@@ -510,7 +510,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn set_opaque_simd_result(&mut self, dest: Local) {
-        let dest_ty = self.body().local_decls[dest].ty;
+        let dest_ty = self.frame_body().local_decls[dest].ty;
         let Some((elem_ty, len)) = self.simd_lane_type(dest_ty) else {
             self.set_opaque_return(dest);
             return;
@@ -529,7 +529,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn copy_simd_result_from_local(&mut self, dest: Local, source: Local) -> bool {
-        let dest_ty = self.body().local_decls[dest].ty;
+        let dest_ty = self.frame_body().local_decls[dest].ty;
         let Some((_, len)) = self.simd_lane_type(dest_ty) else {
             return false;
         };
@@ -552,7 +552,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         base: Int<'z3>,
         elem_ty: Option<Ty<'tcx>>,
     ) -> Option<VmValue<'z3, 'tcx>> {
-        let dest_ty = self.body().local_decls[dest].ty;
+        let dest_ty = self.frame_body().local_decls[dest].ty;
         let dest_alloc_id = self.path_state.current_frame.local_alloc.get(&dest).copied();
         self.alloc_mut(alloc_id).owning = Some(base.clone());
         self.content_mut(alloc_id).facts.init = true;

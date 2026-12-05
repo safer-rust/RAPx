@@ -215,7 +215,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         match stride {
             Some(s) => Int::from_u64(self.z3_ctx, s),
             None => {
-                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 let dest_pointee = mir_utils::pointee_ty(dest_ty).unwrap_or(dest_ty);
                 let base_pointee = mir_utils::pointee_ty(base.ty).unwrap_or(base.ty);
                 // A generic callee can name the caller's element type with a
@@ -321,7 +321,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let align_n = self.compute_pointer_add_align(base, offset, &stride_term);
         let val = VmValue {
             z3_term: new_term,
-            ty: self.body().local_decls[dest].ty,
+            ty: self.frame_body().local_decls[dest].ty,
             provenance: adjusted_provenance,
             facts: ValueFacts {
                 non_null: base.facts.non_null,

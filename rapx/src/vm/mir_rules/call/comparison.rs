@@ -88,7 +88,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         };
         if args.len() != 2
-            || !matches!(self.body().local_decls[destination].ty.kind(), TyKind::Bool)
+            || !matches!(self.frame_body().local_decls[destination].ty.kind(), TyKind::Bool)
         {
             return None;
         }

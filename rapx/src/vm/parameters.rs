@@ -14,8 +14,8 @@ use super::state::{shared_ref_is_read_only, Provenance, ValueFacts, ValueSource,
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize MIR locals and their symbolic parameter constraints at function entry.
     pub(crate) fn init_parameters(&mut self) {
-        let arg_count = self.body().arg_count;
-        let local_count = self.body().local_decls.len();
+        let arg_count = self.frame_body().arg_count;
+        let local_count = self.frame_body().local_decls.len();
 
         let generics = self.tcx.generics_of(self.current_def_id());
         for index in 0..generics.count() {
@@ -39,7 +39,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         for local_idx in 1..local_count {
             let local = Local::from_usize(local_idx);
-            let decl = &self.body().local_decls[local];
+            let decl = &self.frame_body().local_decls[local];
             let ty = decl.ty;
 
             self.ensure_local_allocation(local);
@@ -125,7 +125,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize an array parameter (`[T; N]`): give it a real allocation with
     /// provenance so downstream call effects can record the alloc_id.
     pub(super) fn init_array_param(&mut self, local: Local) {
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let TyKind::Array(elem_ty, const_len) = ty.kind() else {
             return;
         };
@@ -163,7 +163,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Initialize a reference parameter and materialize its referent.
     pub(super) fn init_reference_param(&mut self, local: Local) {
-        let ty = self.body().local_decls[local].ty;
+        let ty = self.frame_body().local_decls[local].ty;
         let TyKind::Ref(_, pointee_ty, mutability) = ty.kind() else {
             return;
         };

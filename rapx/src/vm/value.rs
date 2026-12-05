@@ -1,6 +1,6 @@
 //! Symbolic values, provenance, and facts carried by a VM value.
 
-use rustc_middle::{mir::Local, ty::{Mutability, Ty, TyKind}};
+use rustc_middle::{mir::{BinOp, Local}, ty::{Mutability, Ty, TyKind}};
 use z3::ast::{Bool, Int};
 
 use crate::util::def_use::PlaceKey;
@@ -188,7 +188,7 @@ pub(crate) enum ValueSource<'z3> {
     Comparison {
         lhs: Option<PlaceKey>,
         rhs: Option<PlaceKey>,
-        op: rustc_middle::mir::BinOp,
+        op: BinOp,
         cond: Bool<'z3>,
     },
     /// A non-comparison binary-op result (`Add`/`Sub`/…/`Div`/`Rem`): the
@@ -196,20 +196,14 @@ pub(crate) enum ValueSource<'z3> {
     BinaryOp {
         lhs: Option<PlaceKey>,
         rhs: Option<PlaceKey>,
-        op: rustc_middle::mir::BinOp,
+        op: BinOp,
     },
 }
 
 impl<'z3> ValueSource<'z3> {
     /// The `(lhs, rhs, op)` of a binary-op/comparison result, if this value is
     /// one.
-    pub(crate) fn operands(
-        &self,
-    ) -> Option<(
-        &Option<PlaceKey>,
-        &Option<PlaceKey>,
-        rustc_middle::mir::BinOp,
-    )> {
+    pub(crate) fn operands(&self) -> Option<(&Option<PlaceKey>, &Option<PlaceKey>, BinOp)> {
         match self {
             ValueSource::Comparison { lhs, rhs, op, .. } => Some((lhs, rhs, *op)),
             ValueSource::BinaryOp { lhs, rhs, op } => Some((lhs, rhs, *op)),

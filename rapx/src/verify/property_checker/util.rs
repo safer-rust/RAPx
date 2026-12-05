@@ -378,10 +378,10 @@ impl PropertyChecker {
             return vm_state.value_of_operand(op);
         }
         let local = place.local;
-        if local.as_usize() <= vm_state.body().arg_count {
+        if local.as_usize() <= vm_state.frame_body().arg_count {
             return vm_state.value_of_operand(op);
         }
-        for block in vm_state.body().basic_blocks.iter() {
+        for block in vm_state.frame_body().basic_blocks.iter() {
             for stmt in &block.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;

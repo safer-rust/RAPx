@@ -131,7 +131,7 @@ impl PropertyChecker {
                     })
             })?;
             let root_ty =
-                vm_state.body().local_decls[rustc_middle::mir::Local::from_usize(root)].ty;
+                vm_state.frame_body().local_decls[rustc_middle::mir::Local::from_usize(root)].ty;
             let root_ty = match root_ty.kind() {
                 rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner,
                 _ => root_ty,
@@ -199,7 +199,7 @@ impl PropertyChecker {
             if !live.contains(&local) {
                 continue;
             }
-            let ty = vm_state.body().local_decls[local].ty;
+            let ty = vm_state.frame_body().local_decls[local].ty;
             if !ty.needs_drop(vm_state.tcx, typing_env) {
                 continue;
             }

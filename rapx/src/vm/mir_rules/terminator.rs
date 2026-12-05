@@ -99,7 +99,7 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
     switch_succ: Option<BasicBlock>,
 ) -> RuleFlow {
     let discr_val = state.value_of_operand(discr);
-    let discr_ty = discr.ty(&state.body().local_decls, state.tcx);
+    let discr_ty = discr.ty(&state.frame_body().local_decls, state.tcx);
     let known_value = match &discr_val.source {
         ValueSource::Comparison { cond, .. } => cond.simplify().as_bool().map(u64::from),
         ValueSource::CallsiteConst | ValueSource::KnownDiscriminant(_) => {
@@ -213,7 +213,7 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
 pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Place<'tcx>) -> bool {
     let mut dropped_data = false;
     if let Some(alloc_id) = state.path_state.current_frame.local_alloc.get(&place.local).copied() {
-        let is_param = place.local.as_usize() <= state.body().arg_count;
+        let is_param = place.local.as_usize() <= state.frame_body().arg_count;
         let owner = if is_param {
             state.path_state.caller_frames.last().and_then(|saved| {
                 let crate::contract::place::CallArgBinding::Local(source) = saved
@@ -226,7 +226,7 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
                 Some((header, ty, source))
             })
         } else {
-            Some((alloc_id, state.body().local_decls[place.local].ty, place.local))
+            Some((alloc_id, state.frame_body().local_decls[place.local].ty, place.local))
         };
         if let Some((header, ty, source)) = owner {
             for path in state.container_ptr_fields(ty) {

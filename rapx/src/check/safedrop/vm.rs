@@ -87,7 +87,7 @@ fn execute_item<'z3, 'tcx>(states: Vec<VmExecutor<'z3, 'tcx>>, item: &RelevantIt
 }
 
 fn recover_opaque_call<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, before: &Diagnostics, destination: Local, scalar_args: bool) {
-    let ty = state.body().local_decls[destination].ty;
+    let ty = state.frame_body().local_decls[destination].ty;
     if state.diagnostics().only_copy_memory_target_unavailable_since(before)
         && matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_string(def.did()))
     {

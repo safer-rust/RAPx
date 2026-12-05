@@ -215,7 +215,7 @@ fn execute<'z3, 'tcx>(
             if let TerminatorKind::Call {
                 args, destination, ..
             } = &terminator.kind
-                && is_ownership_release_call(tcx, vm.body(), &terminator.kind)
+                && is_ownership_release_call(tcx, vm.frame_body(), &terminator.kind)
                 && let Operand::Move(_) = &args[0].node
             {
                 let value = vm.value_of_operand(&args[0].node);
@@ -247,7 +247,7 @@ fn execute<'z3, 'tcx>(
                     && call_may_escape(&vm, &terminator.kind, &raw_allocs, &constant_format_args);
                 let irrelevant_call = !raw_allocs.is_empty()
                     && !may_escape
-                    && matches!(&terminator.kind, TerminatorKind::Call { destination, .. } if destination.ty(vm.body(), tcx).ty.is_unit());
+                    && matches!(&terminator.kind, TerminatorKind::Call { destination, .. } if destination.ty(vm.frame_body(), tcx).ty.is_unit());
                 (None, may_escape, irrelevant_call)
             }
         } else {
@@ -403,7 +403,7 @@ fn returned_allocation(vm: &VmExecutor<'_, '_>, destination: Local, id: AllocId)
     {
         return true;
     }
-    let ty = vm.body().local_decls[destination].ty;
+    let ty = vm.frame_body().local_decls[destination].ty;
     matches!(ty.kind(), TyKind::Tuple(fields) if fields.iter().enumerate().any(|(index, _)| {
         vm.field_value(destination, &[index]).and_then(|value| value.provenance_alloc_id()) == Some(id)
     }))

@@ -233,7 +233,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         for (index, arg) in args.iter().enumerate().take(param_count) {
             let local = Local::from_usize(index + 1);
-            let ty = self.body().local_decls[local].ty;
+            let ty = self.frame_body().local_decls[local].ty;
             let (term, source) = match arg {
                 CallArg::Local(_) => continue,
                 CallArg::Literal(value) => {
@@ -313,7 +313,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         self.replay_deferred_writes(writes);
         if let Some(mut v) = ret.clone() {
-            let dest_ty = self.body().local_decls[Local::from_usize(dest)].ty;
+            let dest_ty = self.frame_body().local_decls[Local::from_usize(dest)].ty;
             v.ty = dest_ty;
             let at_base = v
                 .provenance
@@ -363,9 +363,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if raw_args.is_empty() {
             return;
         }
-        let arg_count = self.body().arg_count;
+        let arg_count = self.frame_body().arg_count;
         let mut grants = Vec::new();
-        for (local, decl) in self.body().local_decls.iter_enumerated() {
+        for (local, decl) in self.frame_body().local_decls.iter_enumerated() {
             if local.as_usize() <= arg_count {
                 continue;
             }
