@@ -113,6 +113,9 @@
   "trunc": {
     "effect": "eff_opaque_return"
   },
+  "is_val_statically_known": {
+    "effect": "eff_opaque_return"
+  },
   "size_of": {
     "effect": "eff_layout_const"
   },
