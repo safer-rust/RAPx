@@ -51,6 +51,14 @@ pub fn is_global_alloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
     })
 }
 
+/// Identify the allocator deallocation shim, whose MIR is unavailable.
+pub fn is_global_dealloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
+    callee.is_some_and(|did| {
+        has_no_mir(tcx, did)
+            && matches_path(tcx, did, &["alloc::alloc::__rust_dealloc", "std::alloc::__rust_dealloc"])
+    })
+}
+
 /// Identify the allocator reallocation shim, whose MIR is unavailable.
 pub fn is_global_realloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
     callee.is_some_and(|did| {

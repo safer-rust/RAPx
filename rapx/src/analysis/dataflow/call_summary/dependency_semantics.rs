@@ -31,7 +31,7 @@ impl CallSemantics for VerifierCallSemantics {
         body: &Body<'tcx>,
     ) -> Option<CallDependencies> {
         function_var::estimate(tcx, callee, args, body)
-            .or_else(|| intrinsic_dependency_summary(tcx, caller, callee, func, args.len()))
+            .or_else(|| modeled_dependency_summary(tcx, caller, callee, func, args.len()))
     }
 
     fn skip_mir_dependencies(&self, tcx: TyCtxt<'_>, callee: DefId) -> bool {
@@ -87,8 +87,8 @@ impl WriteSemantics for VerifierCallSemantics {
     }
 }
 
-/// Derive backward dependencies from a registered intrinsic effect.
-fn intrinsic_dependency_summary<'tcx>(
+/// Derive backward dependencies from registered call effects, including allocator shims.
+fn modeled_dependency_summary<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     callee: DefId,
@@ -96,10 +96,10 @@ fn intrinsic_dependency_summary<'tcx>(
     arg_count: usize,
 ) -> Option<CallDependencies> {
     let is_ptr_copy = pointer_copy::direct_copy_flow(tcx, callee).is_some();
-    if !intrinsic_api::is_intrinsic(tcx, callee) && !is_ptr_copy {
+    let modeled = effects::lookup_effect(tcx, caller, Some(callee), func);
+    if modeled.is_none() && !intrinsic_api::is_intrinsic(tcx, callee) && !is_ptr_copy {
         return None;
     }
-    let modeled = effects::lookup_effect(tcx, caller, Some(callee), func);
     if is_ptr_copy && modeled.is_none() {
         return Some(CallDependencies {
             return_depends_on_args: (0..arg_count).collect(),

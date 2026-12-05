@@ -920,6 +920,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         if let Some(prov) = &val.provenance {
             self.content_mut(prov.alloc_id).facts.init = true;
+            // Retain the declared prefix for bytewise copies of buffers whose
+            // capacity can exceed their initialized length (for example Vec).
+            if prov.offset.simplify().as_u64() == Some(0)
+                && let Some(elem) = property.try_type_arg_at(1)
+                && let Some(count) = property.args().get(2).and_then(|arg| self.resolve_contract_count(arg))
+            {
+                self.content_mut(prov.alloc_id).copied_prefix = Some((elem, count));
+            }
         }
         if let Some((local, path)) = self.contract_field_path(property) {
             let existing = if path.is_empty() {

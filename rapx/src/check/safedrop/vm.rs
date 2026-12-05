@@ -91,11 +91,11 @@ fn recover_opaque_call<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, before: &Di
     if state.diagnostics().only_copy_memory_target_unavailable_since(before)
         && matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_string(def.did()))
     {
-        if state.materialize_container_without_mir(destination) {
+        if state.try_materialize_struct_result(destination) {
             state.recover_copy_memory_target(before);
         }
     } else if scalar_args && state.diagnostics().only_missing_mir_since(before) {
-        if !state.materialize_container_without_mir(destination) {
+        if !state.try_materialize_struct_result(destination) {
             state.set_local(destination, VmValue::new(Int::fresh_const(state.z3_ctx, "opaque_result"), ty));
         }
         state.recover_missing_mir(before);

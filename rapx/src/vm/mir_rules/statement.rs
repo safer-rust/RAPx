@@ -269,6 +269,12 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         Rvalue::Reborrow(_, _, source) => Some(source),
         _ => None,
     };
+    if let Some(source) = source_place
+        && matches!(source.projection.first(), Some(ProjectionElem::Deref))
+        && let Some(pointee) = state.local_value(source.local).and_then(|value| mir_utils::pointee_ty(value.ty))
+    {
+        state.materialize_typed_pointee_fields(source.local, pointee);
+    }
     let uninit_source = source_place
         .and_then(|source| state.path_state.current_frame.local_alloc.get(&source.local))
         .is_some_and(|id| state.content(*id).facts.may_be_uninit);
@@ -308,6 +314,13 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             }) {
                 return Vec::new();
             }
+            // Match value_of_place: reference-local fields take precedence over
+            // the backing allocation, which may use an enclosing aggregate view.
+            let local_fields = state.field_paths(source.local).into_iter().filter_map(|path| {
+                let rest = path.strip_prefix(prefix.as_slice()).filter(|rest| !rest.is_empty())?;
+                state.field_value(source.local, &path).cloned().map(|value| (rest.to_vec(), value))
+            }).collect::<Vec<_>>();
+            if !local_fields.is_empty() { return local_fields; }
             // A dereferenced source keeps its fields in the pointee allocation.
             let pointee_view = source.projection.first().is_some_and(|proj| matches!(proj, ProjectionElem::Deref))
                 .then(|| state.local_value(source.local))
@@ -325,16 +338,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                     Some((path[prefix.len()..].to_vec(), value.clone()))
                 }).collect::<Vec<_>>()
             } else {
-                state.field_paths(source.local).into_iter().filter_map(|path| {
-                    let rest = if prefix.is_empty() {
-                        Some(path.clone())
-                    } else if path.len() > prefix.len() && path.starts_with(&prefix) {
-                        Some(path[prefix.len()..].to_vec())
-                    } else {
-                        None
-                    }?;
-                    state.field_value(source.local, &path).cloned().map(|value| (rest, value))
-                }).collect::<Vec<_>>()
+                Vec::new()
             }
         })
         .unwrap_or_default();

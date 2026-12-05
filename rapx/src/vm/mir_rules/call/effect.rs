@@ -387,6 +387,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                 }
             }
+            CallEffect::Deallocate { pointer_arg } => {
+                if let Some(alloc_id) = args.get(*pointer_arg).and_then(VmValue::provenance_alloc_id) {
+                    let root = self.root_alloc(alloc_id);
+                    let local = caller_arg_locals.get(*pointer_arg).copied().flatten().unwrap_or(dest);
+                    self.record_memory_drop(root, local);
+                } else {
+                    self.record_unsupported_effect("Deallocate target unavailable");
+                }
+                let ty = self.frame_body().local_decls[dest].ty;
+                let mut result = VmValue::new(Int::from_u64(self.z3_ctx, 0), ty);
+                result.facts.init = true;
+                self.set_local(dest, result);
+            }
             CallEffect::ReturnNullableReallocation { pointer_arg, size_arg, align_arg, .. } => {
                 if let (Some(pointer), Some(size), Some(align)) =
                     (args.get(*pointer_arg), args.get(*size_arg), args.get(*align_arg))

@@ -62,6 +62,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.record_unsupported_effect("CopyMemory pointee type unavailable");
             return;
         };
+        if self.copy_allocator_prefix(source, target, count, pointee_ty) {
+            return;
+        }
         let local_target = self
             .find_local_by_address(&target.z3_term)
             .is_some_and(|local| self.frame_body().local_decls[local].ty == pointee_ty);
@@ -165,6 +168,71 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if concrete_count == Some(1) {
             self.write_through_pointer(target, Vec::new(), copied);
         }
+    }
+
+    /// Copy a prefix into raw allocator storage without initializing spare capacity.
+    /// Snapshot the source before invalidating the destination, including for `ptr::copy`.
+    fn copy_allocator_prefix(
+        &mut self,
+        source: &VmValue<'z3, 'tcx>,
+        target: &VmValue<'z3, 'tcx>,
+        count: &VmValue<'z3, 'tcx>,
+        ty: Ty<'tcx>,
+    ) -> bool {
+        let Some((src, dst)) = source.provenance.as_ref().zip(target.provenance.as_ref()) else {
+            return false;
+        };
+        if !matches!(self.alloc(dst.alloc_id).kind, AllocKind::Allocator { .. })
+            || src.offset.simplify().as_u64() != Some(0)
+            || dst.offset.simplify().as_u64() != Some(0)
+        {
+            return false;
+        }
+        let bytes = Int::mul(self.z3_ctx, &[&count.z3_term, &self.size_sym(ty)]);
+        let snapshot = self.content(src.alloc_id).clone();
+        let source_ty = self.alloc(src.alloc_id).element_ty.clone();
+        let initialized = if let Some((elem, len)) = &snapshot.copied_prefix {
+            let available = Int::mul(self.z3_ctx, &[len, &self.size_sym(*elem)]);
+            Some(bytes.le(&available).ite(&bytes, &available))
+        } else if snapshot.facts.init
+            && !snapshot.facts.may_be_uninit
+            && !snapshot.facts.inner_uninit
+            && !source_ty.as_ty().is_some_and(crate::def_ids::strips_to_maybe_uninit)
+        {
+            Some(bytes.clone())
+        } else {
+            None
+        };
+        let values = snapshot.values.into_iter().filter(|((view, _), _)| {
+            self.known_size_of_ty(*view).is_some_and(|size| {
+                self.path_implies(&Int::from_u64(self.z3_ctx, size).le(&bytes))
+            })
+        }).collect();
+        let indexed = source_ty.as_ty().map(|elem| {
+            let stride = self.size_sym(elem);
+            snapshot.indexed_elements.into_iter().filter(|(index, _)| {
+                let end = Int::mul(self.z3_ctx, &[&(index + 1_u64), &stride]);
+                self.path_implies(&end.le(&bytes))
+            }).collect()
+        }).unwrap_or_default();
+        let byte_values: Vec<_> = snapshot.byte_written.into_iter().filter_map(|offset| {
+            let end = Int::from_u64(self.z3_ctx, offset as u64 + 1);
+            self.path_implies(&end.le(&bytes)).then(|| {
+                (offset, self.byte_read(src.alloc_id, &Int::from_u64(self.z3_ctx, offset as u64)))
+            })
+        }).collect();
+        self.forget_memory_values(dst.alloc_id);
+        self.alloc_mut(dst.alloc_id).element_ty = source_ty;
+        let byte_ty = self.tcx.types.u8;
+        let content = self.content_mut(dst.alloc_id);
+        content.facts.init = false;
+        content.values = values;
+        content.indexed_elements = indexed;
+        for (offset, value) in byte_values {
+            self.byte_write(dst.alloc_id, &Int::from_u64(self.z3_ctx, offset as u64), &value);
+        }
+        self.content_mut(dst.alloc_id).copied_prefix = initialized.map(|len| (byte_ty, len));
+        true
     }
 
     pub(crate) fn forget_memory_values(&mut self, alloc_id: AllocId) {

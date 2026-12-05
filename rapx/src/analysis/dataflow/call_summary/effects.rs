@@ -57,6 +57,7 @@ macro_rules! ED {
 static REGISTRY: &[Entry] = &[
     // ── APIs without MIR ────────────────────────────────────────────
     ED!(nomir_api::is_global_alloc_shim, eff_nullable_allocation),
+    ED!(nomir_api::is_global_dealloc_shim, eff_deallocate),
     ED!(nomir_api::is_global_realloc_shim, eff_nullable_reallocation),
     ED!(nomir_api::is_global_alloc_zeroed_shim, eff_nullable_zeroed_allocation),
     ED!(nomir_api::is_alloc_shim_marker, eff_no_effect),
@@ -555,6 +556,10 @@ fn eff_nullable_allocation(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
         align_arg: 1,
         zeroed: false,
     }]
+}
+
+fn eff_deallocate(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
+    vec![CallEffect::Deallocate { pointer_arg: 0 }]
 }
 
 fn eff_nullable_reallocation(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {

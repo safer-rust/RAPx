@@ -8,7 +8,7 @@ use crate::def_ids::type_ids;
 use crate::def_ids::other_api;
 use crate::util::mir_utils;
 
-use super::super::super::state::{Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::super::super::state::{AllocKind, Provenance, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn materialize_constructor_result(
@@ -17,7 +17,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         args: &[VmValue<'z3, 'tcx>],
         first_operand: Option<&Operand<'tcx>>,
         callee: rustc_hir::def_id::DefId,
-        has_invariant: bool,
     ) {
         let ty = self.frame_body().local_decls[destination].ty;
         if other_api::is_nonnull_dangling(self.tcx, callee)
@@ -38,13 +37,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             pointer.ty = field_ty;
             self.set_local(destination, result);
             self.set_field_value(destination, vec![0], pointer);
-            return;
-        }
-        if !has_invariant {
-            self.set_local(
-                destination,
-                VmValue::new(Int::fresh_const(self.z3_ctx, "ctor_unknown"), ty),
-            );
+            self.assert_result_invariants(destination);
             return;
         }
         // A reconstructed owner points into the raw pointer's allocation.
@@ -84,6 +77,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             result.facts.init = true;
             self.set_local(destination, result);
             self.set_field_value(destination, path, field);
+            self.assert_result_invariants(destination);
             return;
         }
         let box_new = other_api::is_box_new(self.tcx, callee);
@@ -111,22 +105,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 self.alloc_mut(alloc_id).set_slice_len(len.z3_term.clone());
             }
+            self.assert_result_invariants(destination);
             return;
         }
-        let facts = ValueFacts::default();
-        let materialized = if self.materialize_container_without_mir(destination) {
-            true
-        } else if let TyKind::Adt(adt_def, _) = ty.kind() {
-            if adt_def.is_struct() {
-                self.materialize_struct(destination);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if materialized {
+        if self.try_materialize_struct_result(destination) {
             if box_new
                 && let Some(operand) = first_operand
                 && let Some(pointee_ty) = args.first().map(|value| value.ty)
@@ -134,6 +116,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .local_value(destination)
                     .and_then(VmValue::provenance_alloc_id)
             {
+                // Box::new creates a fresh object, unlike an arbitrary constructor
+                // whose invariant only describes externally supplied storage.
+                let size = match self.known_size_of_ty(pointee_ty) {
+                    Some(size) => Int::from_u64(self.z3_ctx, size.max(1)),
+                    None => self.size_sym(pointee_ty),
+                };
+                let align = self.align_sym(pointee_ty);
+                let allocation = self.alloc_mut(heap_id);
+                allocation.kind = AllocKind::Object;
+                allocation.size = size;
+                allocation.align = align;
                 match operand {
                     Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
                         let fields = self
@@ -181,15 +174,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return;
         }
-        self.set_local(
-            destination,
-            VmValue {
-                z3_term: Int::fresh_const(self.z3_ctx, "ctor_result"),
-                ty,
-                provenance: None,
-                facts,
-                source: ValueSource::None,
-            },
-        );
+        self.set_local(destination, VmValue::new(Int::fresh_const(self.z3_ctx, "ctor_unknown"), ty));
     }
 }

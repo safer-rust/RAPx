@@ -9,7 +9,6 @@ use super::{RuleFlow, super::state::{VmExecutor, VmValue}};
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
 use crate::compat::Spanned;
 use crate::contract::place::CallArgBinding;
-use crate::contract::type_invariants::constructor_result_has_invariant;
 use crate::def_ids::{self, diagnostic_api, lang_api};
 use crate::util::{fn_info::{self, FnKind}, mir_utils, resolve};
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
@@ -67,11 +66,8 @@ impl CallModel<'_, '_> {
     }
 
     fn should_assert_result_invariants(&self) -> bool {
-        match self {
-            Self::Summary(effects) => !effects.is_empty(),
-            Self::Constructor(_) => true,
-            _ => false,
-        }
+        // Constructors already establish invariants before copying payloads.
+        matches!(self, Self::Summary(effects) if !effects.is_empty())
     }
 }
 
@@ -339,13 +335,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 RuleFlow::Continue
             }
             CallModel::Constructor(callee) => {
-                let has_invariant = constructor_result_has_invariant(self.tcx, callee);
                 self.materialize_constructor_result(
                     destination,
                     arg_values,
                     args.first().map(|arg| &arg.node),
                     callee,
-                    has_invariant,
                 );
                 RuleFlow::Continue
             }
@@ -370,7 +364,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .filter(|instance| {
                         matches!(instance.def, InstanceKind::Item(_))
                             && instance.def_id() == callee
-                            && (instance.args.types().all(|ty| !mir_utils::ty_has_type_param(ty))
+                            // Preserve known substitutions in a partially generic instance.
+                            && (instance.args.types().next().is_none()
+                                || instance.args.types().any(|ty| !mir_utils::ty_has_type_param(ty))
                                 || self.path_state.inline.symbolic_generic_const_inline
                                 || mir_utils::has_generic_const_call_argument(self.tcx, callee)
                                 || lang_api::is_from_residual(self.tcx, callee))

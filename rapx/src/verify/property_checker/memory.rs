@@ -843,10 +843,9 @@ impl PropertyChecker {
             if let Some(prov) = &value.provenance
                 && prov.offset.simplify().as_u64() == Some(0)
                 && let Some((copied_ty, copied_count)) = &vm_state.content(id).copied_prefix
-                && requested_ty == Some(*copied_ty)
-                && property.args().get(2)
-                    .and_then(|arg| self.resolve_arg_term(vm_state, checkpoint, arg))
-                    .is_some_and(|count| vm_state.path_implies(&count.le(copied_count)))
+                && vm_state.path_implies(&access.le(&Int::mul(
+                    vm_state.z3_ctx, &[copied_count, &vm_state.size_sym_read(*copied_ty)],
+                )))
             {
                 return CheckResult::ProvedByRule;
             }

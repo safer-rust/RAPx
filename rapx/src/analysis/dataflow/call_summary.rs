@@ -69,6 +69,8 @@ pub(crate) enum CallEffect {
     SwapMemory { left_arg: usize, right_arg: usize },
     FillBytes { pointer_arg: usize, byte_arg: usize, count_arg: usize },
     ReturnNullableAllocation { size_arg: usize, align_arg: usize, zeroed: bool },
+    /// Free the allocation referenced by the pointer argument.
+    Deallocate { pointer_arg: usize },
     /// Reallocation returns a new pointer and invalidates the old allocation on success.
     ReturnNullableReallocation { pointer_arg: usize, old_size_arg: usize, size_arg: usize, align_arg: usize },
     /// The return value is `min(lhs_arg, rhs_arg)`, satisfying
@@ -137,6 +139,7 @@ impl CallEffect {
         match self {
             Self::StoreMemory { pointer_arg, .. }
             | Self::ReturnNullableReallocation { pointer_arg, .. }
+            | Self::Deallocate { pointer_arg }
             | Self::AtomicRmw { pointer_arg }
             | Self::SimdHavocMemory { pointer_arg, .. }
             | Self::FillBytes { pointer_arg, .. } => vec![*pointer_arg],
