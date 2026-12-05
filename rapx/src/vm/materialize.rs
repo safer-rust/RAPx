@@ -386,12 +386,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
-    fn field_term_from_bytes(
-        &self,
-        alloc_id: AllocId,
-        offset: usize,
-        size: usize,
-    ) -> Option<Int<'z3>> {
+    fn term_from_bytes(&self, alloc_id: AllocId, offset: usize, size: usize) -> Option<Int<'z3>> {
         let mut term = Int::from_u64(self.z3_ctx, 0);
         let radix = Int::from_u64(self.z3_ctx, 256);
         for j in (0..size).rev() {
@@ -463,7 +458,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::Uint(_) | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => {
                         // Reuse bytes written through another view when available.
                         let size = self.size_of_ty(field_ty) as usize;
-                        let term = self.field_term_from_bytes(alloc_id, field_off, size)
+                        let term = self.term_from_bytes(alloc_id, field_off, size)
                             .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("pointee_field_{idx}")));
                         VmValue::new(term, field_ty)
                     }

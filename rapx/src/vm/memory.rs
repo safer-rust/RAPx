@@ -1393,10 +1393,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.byte_write(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64), &unknown);
     }
 
-    /// Whether a byte at a concrete offset was written (`select != UNINIT`).
+    /// Whether the current path proves a byte at a concrete offset was written.
     pub(crate) fn is_byte_init(&self, alloc_id: AllocId, offset: usize) -> bool {
+        if self.content(alloc_id).byte_written.contains(&offset) {
+            return true;
+        }
         let v = self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64));
-        !v.simplify().eq(&self.uninit_byte())
+        self.path_implies(&v._eq(&self.uninit_byte()).not())
     }
 
     /// Whether a byte at a concrete offset is known NUL.
