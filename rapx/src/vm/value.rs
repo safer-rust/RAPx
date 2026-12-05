@@ -86,13 +86,11 @@ pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.
 #[derive(Clone, Debug)]
 pub(crate) struct IndexBoundFact<'z3> {
-    /// Symbolic identity of the slice whose bound was checked.
-    pub slice_term: Int<'z3>,
+    /// Address of the slice whose bound was checked.
+    pub slice_addr: Int<'z3>,
     /// Slice length at the time of the bound check.
     pub slice_len: Int<'z3>,
-    /// Backing allocation, when the slice has known provenance.
-    pub slice_alloc: Option<AllocId>,
-    /// Symbolic index licensed by the bound check.
+    /// Scalar index value or aggregate index address captured by the bound fact.
     pub index_term: Int<'z3>,
 }
 

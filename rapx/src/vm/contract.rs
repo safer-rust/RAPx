@@ -746,13 +746,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some((slice_local, index_local)) = index_access_locals(property) else { return };
         let Some(slice) = self.local_value(slice_local) else { return };
         let Some(slice_len) = self.len_from_value(slice) else { return };
-        let slice_term = slice.z3_term.clone();
-        let slice_alloc = slice.provenance_alloc_id();
+        let slice_addr = slice.z3_term.clone();
         let Some(mut index) = self.local_value(index_local).cloned() else { return };
         index.facts.index_bounds.get_or_insert_with(|| Box::new(Vec::new())).push(IndexBoundFact {
-            slice_term,
+            slice_addr,
             slice_len,
-            slice_alloc,
             index_term: index.z3_term.clone(),
         });
         self.set_local(index_local, index);
