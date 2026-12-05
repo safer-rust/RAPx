@@ -73,9 +73,8 @@ impl<'tcx> BackwardSlicer<'tcx> {
         // *const U`, a reference→pointer cast) or a reborrow through a
         // reference/pointer (`&mut (*_1)`) — carries the source's
         // provenance/align_n even when its destination is not *value*-relevant
-        // to the property.  Keep it — and follow its source — so the forward VM
-        // propagates the provenance instead of relying on the backward
-        // `propagate_single_assign` fill-in.
+        // to the property. Keep it and follow its source so the forward VM
+        // propagates the provenance.
         let is_provenance_carrier = {
             let dest_is_ptr = matches!(
                 body.local_decls[place.local].ty.kind(),

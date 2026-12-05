@@ -1,6 +1,6 @@
 use crate::vm::state::AllocKind;
 use rustc_middle::{
-    mir::{Local, Operand, Rvalue, StatementKind},
+    mir::Local,
     ty::{GenericParamDefKind, Mutability, Ty, TyKind},
 };
 use z3::ast::Int;
@@ -120,8 +120,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 });
             }
         }
-
-        self.propagate_entry_block_provenance();
     }
 
     /// Initialize an array parameter (`[T; N]`): give it a real allocation with
@@ -253,52 +251,5 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
 
         self.materialize_referent_fields(local, pointee_ty);
-    }
-
-    /// Propagate parameter provenance through the entry block's simple
-    /// assignments (`_tmp = _1`, `_tmp = _1 as *const T`), which the backward
-    /// slicer may omit as same-block definitions.
-    pub(super) fn propagate_entry_block_provenance(&mut self) {
-        let Some(entry_bb) = self.body().basic_blocks.iter().next() else {
-            return;
-        };
-        for stmt in &entry_bb.statements {
-            let StatementKind::Assign(assign) = &stmt.kind else {
-                continue;
-            };
-            let (dest, rvalue) = &**assign;
-            let dest_local = dest.local;
-            let src = match rvalue {
-                Rvalue::Use(operand, ..) => Some(operand),
-                Rvalue::Cast(_, operand, _) => Some(operand),
-                _ => None,
-            }
-            .and_then(|operand| match operand {
-                Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
-                    Some(place.local)
-                }
-                _ => None,
-            });
-            if let Some(src_local) = src
-                && let Some(src_val) = self.local_value(src_local) {
-                    let has_better_prov = src_val.provenance.is_some()
-                        && src_val.facts.non_null
-                        && self.local_value(dest_local).is_none_or(|d| {
-                            d.provenance.is_none() || !d.facts.non_null
-                        });
-                    if has_better_prov {
-                        self.set_local(
-                            dest_local,
-                            VmValue {
-                                z3_term: src_val.z3_term.clone(),
-                                ty: dest.ty(self.body(), self.tcx).ty,
-                                provenance: src_val.provenance.clone(),
-                                facts: src_val.facts.clone(),
-                                source: ValueSource::None,
-                            },
-                        );
-                    }
-                }
-        }
     }
 }
