@@ -305,6 +305,7 @@ sound_tests! {
     allocated_sound_08: "verify_units/allocated_sound_08" => "sound_intra_returns_slice_pointer",
     allocated_sound_09: "verify_units/allocated_sound_09" => "sound_chunks_exact",
     allocated_sound_10: "verify_units/allocated_sound_10" => "sound_boxed_generic_struct_allocated",
+    allocated_sound_11: "verify_units/allocated_sound_11" => "sound_local_view_not_returned",
 }
 
 unsound_tests! {
@@ -329,6 +330,7 @@ unsound_tests_multi! {
 
 unsound_weak_tests! {
     allocated_unsound_14: "verify_units/allocated_unsound_14" => "unsound_any_generic_struct_pointer" => "Allocated",
+    allocated_unsound_15: "verify_units/allocated_unsound_15" => "unsound_local_array_escape" => "Allocated",
 }
 
 // A slice pointer with the start of one in-bounds result and the length of

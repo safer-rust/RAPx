@@ -35,7 +35,7 @@ impl PropertyChecker {
         start: &Int<'z3>,
         len: &Int<'z3>,
     ) -> CheckResult {
-        if vm_state.alloc(alloc_id).dead {
+        if vm_state.allocation_is_dead(alloc_id) {
             return CheckResult::Failed;
         }
         if vm_state.is_utf8_trusted(alloc_id, start, len) {
