@@ -37,7 +37,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             pointer.ty = field_ty;
             self.set_local(destination, result);
             self.set_field_value(destination, vec![0], pointer);
-            self.assert_result_invariants(destination);
+            self.assert_value_invariants(destination);
             return;
         }
         // A reconstructed owner points into the raw pointer's allocation.
@@ -77,7 +77,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             result.facts.init = true;
             self.set_local(destination, result);
             self.set_field_value(destination, path, field);
-            self.assert_result_invariants(destination);
+            self.assert_value_invariants(destination);
             return;
         }
         let box_new = other_api::is_box_new(self.tcx, callee);
@@ -105,7 +105,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 self.alloc_mut(alloc_id).set_slice_len(len.z3_term.clone());
             }
-            self.assert_result_invariants(destination);
+            self.assert_value_invariants(destination);
             return;
         }
         if self.try_materialize_struct_result(destination) {

@@ -1367,8 +1367,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Assert declared and JSON result invariants established by a call model.
-    pub(crate) fn assert_result_invariants(&mut self, destination: Local) {
+    /// Assert declared and JSON invariants of a valid input or modeled result.
+    pub(crate) fn assert_value_invariants(&mut self, destination: Local) {
         if self.path_state.inline.inline_truncated { return; }
         let Some(result) = self.local_value(destination) else { return };
         let mut invariants = match result.ty.kind() {

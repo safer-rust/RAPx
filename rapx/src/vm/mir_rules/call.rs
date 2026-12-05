@@ -448,7 +448,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .is_some_and(|value| prior_result != Some(&value.z3_term))
             {
                 if assert_result_invariants {
-                    self.assert_result_invariants(destination);
+                    self.assert_value_invariants(destination);
                 }
             }
         }

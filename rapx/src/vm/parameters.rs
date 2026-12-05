@@ -47,7 +47,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let invariants = ValueFacts::default();
             if local_idx <= arg_count {
                 match ty.kind() {
-                    TyKind::Adt(adt_def, _) if adt_def.is_struct() => self.materialize_struct(local),
+                    TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
+                        self.materialize_struct(local);
+                        self.assert_value_invariants(local);
+                    },
                     TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),
                     TyKind::Ref(..) => {
                         self.init_reference_param(local);

@@ -11,12 +11,12 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Bool, Int};
 
-use crate::compat::{FxHashMap, typing_env_post_analysis};
+use crate::compat::typing_env_post_analysis;
 use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
-use super::state::{shared_ref_is_read_only, AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::state::{shared_ref_is_read_only, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize a struct parameter or a modeled constructor result.
@@ -79,7 +79,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         }
-        self.assert_result_invariants(local);
+        self.assert_value_invariants(local);
         // Preserve the whole-value representation for a unique declared owner.
         // Multiple owners remain represented by their separate pointer fields.
         if let Some(path) = self.container_ptr_field(ty)
@@ -195,12 +195,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize a reference, DST slice, or supported owner field as external storage.
     /// Derive the storage type and reference lifetime from the field type.
     /// Return false when the field needs another materialization strategy.
-    fn materialize_external_field(
-        &mut self,
-        local: Local,
-        idx: usize,
-        field_ty: Ty<'tcx>,
-    ) -> bool {
+    fn materialize_external_field(&mut self, local: Local, idx: usize, field_ty: Ty<'tcx>) -> bool {
         let (pointee_ty, alive_region) = match field_ty.kind() {
             TyKind::Ref(region, pointee, _) => (*pointee, Some(*region)),
             TyKind::Slice(_) => (field_ty, None),
@@ -260,90 +255,43 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Initialize a raw or transparent pointer field; return false for other fields.
-    /// Raw fields can reuse a prior allocation with the same pointee type,
-    /// preserving relationships such as `start` and `end_or_len`.
-    pub(crate) fn init_ptr_field(
-        &mut self,
-        local: Local,
-        field_path: Vec<usize>,
-        field_ty: Ty<'tcx>,
-        elem_alloc: &mut FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)>,
-    ) -> bool {
-        let (pointee, is_raw_ptr) = match field_ty.kind() {
-            TyKind::RawPtr(inner, _) => (*inner, true),
-            _ => match self.transparent_wrapped_ptr_pointee(field_ty) {
-                Some(pointee) => (pointee, false),
-                None => return false,
-            },
-        };
-        let source = if is_raw_ptr {
-            self.raw_slice_len_source(pointee, "slice_len")
+    /// Initialize a pointer field without inferring relationships from its type.
+    /// Raw pointers remain opaque until a contract or an operation establishes provenance.
+    fn init_ptr_field(&mut self, local: Local, field_path: Vec<usize>, field_ty: Ty<'tcx>) -> bool {
+        if let TyKind::RawPtr(pointee, _) = field_ty.kind() {
+            let mut value = VmValue::new(Int::fresh_const(self.z3_ctx, "raw_field"), field_ty);
+            value.source = self.raw_slice_len_source(*pointee, "slice_len");
+            self.set_field_value(local, field_path, value);
+            return true;
+        }
+        let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) else { return false };
+        let source = self.symbolic_enum_pointer_field_source(field_ty);
+        let tail = self.unsized_tail_layout(pointee);
+        let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
+        let size = if let (Some((elem, offset)), Some(len)) = (tail, tail_len.as_ref()) {
+            self.path_state.constraints.assertions.push(len.ge(&Int::from_u64(self.z3_ctx, 0)));
+            let data_size = Int::mul(self.z3_ctx, &[len, &self.size_sym(elem)]);
+            Int::add(self.z3_ctx, &[&Int::from_u64(self.z3_ctx, offset), &data_size])
         } else {
-            self.symbolic_enum_pointer_field_source(field_ty)
+            Int::from_u64(self.z3_ctx, i64::MAX as u64)
         };
-        let mut invariants = ValueFacts { init: !is_raw_ptr, ..Default::default() };
-        // Wrapped pointers get a new allocation; raw pointers may reuse one.
-        let (field_term, provenance) = if is_raw_ptr && let Some(&(existing_alloc, ref base)) = elem_alloc.get(&pointee) {
-            // An element-sized offset preserves the base pointer's alignment.
-            let elem_align = self.align_sym(pointee);
-            let elem_size = self.size_sym(pointee);
-            let len_term = Int::fresh_const(self.z3_ctx, "field_len");
-            self.path_state.constraints.assertions
-                .push(len_term.ge(&Int::from_u64(self.z3_ctx, 0)));
-            let prost_offset = Int::mul(self.z3_ctx, &[&len_term, &elem_size]);
-            let field_term = Int::add(self.z3_ctx, &[base, &prost_offset]);
-            invariants.align_n = Some(elem_align);
-            let provenance = Provenance {
-                alloc_id: existing_alloc,
-                offset: prost_offset,
-                offset_kind: Some(OffsetKind::Element { index: len_term, stride: elem_size }),
-            };
-            (field_term, provenance)
-        } else {
-            let tail = if is_raw_ptr { None } else { self.unsized_tail_layout(pointee) };
-            let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
-            let max_size = if is_raw_ptr {
-                let s = Int::fresh_const(self.z3_ctx, "raw_target_size");
-                self.path_state.constraints.assertions.push(s.ge(&Int::from_u64(self.z3_ctx, 0)));
-                s
-            } else if let (Some((elem, offset)), Some(len)) = (tail, tail_len.as_ref()) {
-                self.path_state.constraints.assertions.push(len.ge(&Int::from_u64(self.z3_ctx, 0)));
-                let data_size = Int::mul(self.z3_ctx, &[len, &self.size_sym(elem)]);
-                Int::add(self.z3_ctx, &[&Int::from_u64(self.z3_ctx, offset), &data_size])
-            } else {
-                Int::from_u64(self.z3_ctx, i64::MAX as u64)
-            };
-            let (field_alloc_id, field_base) = self.allocate_with_kind(max_size, Int::from_u64(self.z3_ctx, 1), Some(pointee), AllocKind::External);
-            if let Some(len) = tail_len {
-                self.alloc_mut(field_alloc_id).set_slice_len(len);
-            }
-            elem_alloc.insert(pointee, (field_alloc_id, field_base.clone()));
-            self.decompose_pointee_fields(
-                field_alloc_id,
-                Vec::new(),
-                pointee,
-                pointee,
-                0,
-                0,
-            );
-            // This model assumes wrapped pointers target a materialized value.
-            if !is_raw_ptr {
-                self.assert_alloc_pointee_invariants(field_alloc_id, pointee);
-            }
-            let field_term = if is_raw_ptr {
-                field_base
-            } else {
-                Int::fresh_const(self.z3_ctx, "pointer_field")
-            };
-            let provenance = Provenance {
-                alloc_id: field_alloc_id,
+        let (alloc_id, _) = self.allocate_with_kind(size, Int::from_u64(self.z3_ctx, 1), Some(pointee), AllocKind::External);
+        if let Some(len) = tail_len {
+            self.alloc_mut(alloc_id).set_slice_len(len);
+        }
+        self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
+        self.assert_alloc_pointee_invariants(alloc_id, pointee);
+        self.set_field_value(local, field_path, VmValue {
+            z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
+            ty: field_ty,
+            provenance: Some(Provenance {
+                alloc_id,
                 offset: Int::from_u64(self.z3_ctx, 0),
                 offset_kind: None,
-            };
-            (field_term, provenance)
-        };
-        self.set_field_value(local, field_path, VmValue { z3_term: field_term, ty: field_ty, provenance: Some(provenance), facts: invariants, source });
+            }),
+            facts: ValueFacts { init: true, ..Default::default() },
+            source,
+        });
         true
     }
 
@@ -371,10 +319,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         (offset > 0 || index == 0).then_some((elem, offset))
     }
 
-    /// Materialize fields using one allocation map across the nested ADT.
+    /// Materialize fields across the nested ADT.
     fn materialize_fields(&mut self, local: Local, ty: Ty<'tcx>) {
-        let mut elem_alloc = FxHashMap::default();
-        self.materialize_fields_inner(local, Vec::new(), ty, &mut elem_alloc);
+        self.materialize_fields_inner(local, Vec::new(), ty);
     }
 
     /// `prefix` locates the current ADT within the local.
@@ -383,7 +330,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         local: Local,
         prefix: Vec<usize>,
         ty: Ty<'tcx>,
-        elem_alloc: &mut FxHashMap<Ty<'tcx>, (AllocId, Int<'z3>)>,
     ) {
         if prefix.len() >= MAX_FIELD_DEPTH {
             return;
@@ -399,12 +345,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field_ty: Ty<'tcx> = mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
             path.push(idx);
-            if self.init_ptr_field(local, path.clone(), field_ty, elem_alloc) {
+            if self.init_ptr_field(local, path.clone(), field_ty) {
                 continue;
             }
             if let TyKind::Adt(inner_adt, _) = field_ty.kind()
                 && !inner_adt.is_enum() {
-                    self.materialize_fields_inner(local, path, field_ty, elem_alloc);
+                    self.materialize_fields_inner(local, path, field_ty);
                     continue;
             }
             self.materialize_symbolic_field(local, path, field_ty, "field");
@@ -415,10 +361,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(super) fn materialize_referent_fields(&mut self, local: Local, pointee_ty: Ty<'tcx>) {
         let TyKind::Adt(adt, args) = pointee_ty.kind() else { return };
         if adt.is_enum() { return; }
-        let mut elem_alloc = FxHashMap::default();
         for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field, args);
-            if self.init_ptr_field(local, vec![index], field_ty, &mut elem_alloc) {
+            if self.init_ptr_field(local, vec![index], field_ty) {
                 continue;
             }
             if self.materialize_external_field(local, index, field_ty) {
