@@ -181,40 +181,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ..Default::default()
         };
 
-        let (alloc_id, base, slice_elem_size) = match pointee_ty.kind() {
-            TyKind::Slice(elem_ty) => {
-                let len = self.fresh_integer_input(&format!("slice_len_{local_idx}"), self.tcx.types.usize);
-                let size = self.size_sym(*elem_ty);
-                let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
-                // Bound total bytes; a ZST slice can have `usize::MAX` elements.
-                let byte_size = Int::mul(self.z3_ctx, &[&len, &size]);
-                self.path_state.constraints.assertions.push(byte_size.le(&isize_max));
-                if let TyKind::Array(inner_ty, count) = elem_ty.kind() {
-                    let inner_size = self.size_sym(*inner_ty);
-                    let count = self.const_len_term(count);
-                    let zero = Int::from_u64(self.z3_ctx, 0);
-                    self.path_state.constraints.assertions.push(count.ge(&zero));
-                    let flat_len = Int::mul(self.z3_ctx, &[&len, &count]);
-                    let bounded = inner_size.gt(&zero).implies(&flat_len.le(&isize_max));
-                    self.path_state.constraints.assertions.push(bounded);
-                }
-                let align = self.align_sym(*elem_ty);
-                let (id, base) = self.allocate_slice(len, size, align, Some(*elem_ty));
-                (id, base, Some(self.size_of_ty(*elem_ty)))
-            }
-            TyKind::Array(elem_ty, const_len) => {
-                let len = self.const_len_term(const_len);
-                let size = self.size_sym(*elem_ty);
-                let align = self.align_sym(*elem_ty);
-                let (id, base) = self.allocate_slice(len, size, align, Some(*elem_ty));
-                (id, base, None)
-            }
-            _ => {
-                let align = self.align_sym(pointee_ty);
-                let size = self.struct_size_sym(pointee_ty).unwrap_or_else(|| self.size_sym(pointee_ty));
-                let (id, base) = self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
-                (id, base, None)
-            }
+        let (alloc_id, base) = self.allocate_typed_referent(pointee_ty);
+        let slice_elem_size = match pointee_ty.kind() {
+            TyKind::Slice(elem) => Some(self.size_of_ty(*elem)),
+            _ => None,
         };
         if initialized {
             self.content_mut(alloc_id).facts.init = true;

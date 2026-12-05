@@ -5,7 +5,7 @@ use rustc_middle::{
         Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
     },
     ty::{
-        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Region, Ty, TyKind,
+        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Ty, TyKind,
         UintTy,
     },
 };
@@ -16,7 +16,7 @@ use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
-use super::state::{AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::state::{shared_ref_is_read_only, AllocId, AllocKind, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize a struct parameter or a modeled constructor result.
@@ -155,49 +155,76 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         ValueSource::KnownDiscriminant(discr)
     }
 
-    /// Pre-warm a shared symbolic `sizeof_T` / `align_T` for every generic type
-    /// parameter of the caller, so the read-only `*_sym_read` fallback is dead.
-    /// Materialize a struct field holding a reference (`&T` / `&[T]`), a DST
-    /// slice (`[T]`), or a heap-backed smart pointer (`Box`/`Vec`) as an external
-    /// allocation, so field access (e.g. `self.buckets.iter()`, `as_ptr()`)
-    /// resolves to the *data* rather than the whole struct. The caller
-    /// pre-computes `elem_ty` (the pointee / slice element). `alive_region`
-    /// carries the lifetime of a reference field (`&'a T`), marking its
-    /// referent alive for `'a` (a reference guarantees its referent is alive);
-    /// a raw slice / `Box` / `Vec` field carries no such guarantee and passes
-    /// `None`.
-    pub(crate) fn materialize_external_field(
+    /// Allocate the typed extent of a reference target, including slice metadata.
+    /// Shared by direct reference parameters and reference fields.
+    pub(super) fn allocate_typed_referent(&mut self, pointee_ty: Ty<'tcx>) -> (AllocId, Int<'z3>) {
+        match pointee_ty.kind() {
+            TyKind::Slice(elem_ty) => {
+                let len = self.fresh_integer_input("slice_len", self.tcx.types.usize);
+                let size = self.size_sym(*elem_ty);
+                let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
+                // Bound total bytes; a ZST slice can have `usize::MAX` elements.
+                let byte_size = Int::mul(self.z3_ctx, &[&len, &size]);
+                self.path_state.constraints.assertions.push(byte_size.le(&isize_max));
+                if let TyKind::Array(inner_ty, count) = elem_ty.kind() {
+                    let inner_size = self.size_sym(*inner_ty);
+                    let count = self.const_len_term(count);
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    self.path_state.constraints.assertions.push(count.ge(&zero));
+                    let flat_len = Int::mul(self.z3_ctx, &[&len, &count]);
+                    let bounded = inner_size.gt(&zero).implies(&flat_len.le(&isize_max));
+                    self.path_state.constraints.assertions.push(bounded);
+                }
+                let align = self.align_sym(*elem_ty);
+                self.allocate_slice(len, size, align, Some(*elem_ty))
+            }
+            TyKind::Array(elem_ty, const_len) => {
+                let len = self.const_len_term(const_len);
+                let size = self.size_sym(*elem_ty);
+                let align = self.align_sym(*elem_ty);
+                self.allocate_slice(len, size, align, Some(*elem_ty))
+            }
+            _ => {
+                let align = self.align_sym(pointee_ty);
+                let size = self.struct_size_sym(pointee_ty).unwrap_or_else(|| self.size_sym(pointee_ty));
+                self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object)
+            }
+        }
+    }
+
+    /// Materialize a reference, DST slice, or supported owner field as external storage.
+    /// Derive the storage type and reference lifetime from the field type.
+    /// Return false when the field needs another materialization strategy.
+    fn materialize_external_field(
         &mut self,
         local: Local,
         idx: usize,
         field_ty: Ty<'tcx>,
-        elem_ty: Ty<'tcx>,
-        alive_region: Option<Region<'tcx>>,
-    ) {
-        let align = self.align_sym(elem_ty);
-        let (alloc_id, base) = if matches!(field_ty.kind(), TyKind::Slice(_)) {
-            // A DST slice field has real length metadata. Give it a stable
-            // symbolic length instead of deriving one from the size placeholder.
-            let len = Int::fresh_const(self.z3_ctx, "field_slice_len");
-            let elem_size = self.size_sym(elem_ty);
-            let bytes = Int::mul(self.z3_ctx, &[&len, &elem_size]);
-            self.path_state.constraints
-                .assertions
-                .push(len.ge(&Int::from_u64(self.z3_ctx, 0)));
-            if let Some((_, max_len, _, _)) = self.integer_limits(self.tcx.types.usize) {
-                self.path_state.constraints.assertions.push(len.le(&max_len));
+    ) -> bool {
+        let (pointee_ty, alive_region) = match field_ty.kind() {
+            TyKind::Ref(region, pointee, _) => (*pointee, Some(*region)),
+            TyKind::Slice(_) => (field_ty, None),
+            TyKind::Adt(adt, args)
+                if type_ids::is_std_box(adt.did()) || type_ids::is_std_vec(adt.did()) =>
+            {
+                let Some(pointee) = args.first().and_then(|arg| arg.as_type()) else { return false };
+                (pointee, None)
             }
-            if let Some((_, max_bytes, _, _)) = self.integer_limits(self.tcx.types.isize) {
-                self.path_state.constraints.assertions.push(bytes.le(&max_bytes));
-            }
-            let result = self.allocate_with_kind(bytes, align, Some(elem_ty), AllocKind::External);
-            self.alloc_mut(result.0).set_slice_len(len);
-            result
+            _ => return false,
+        };
+        let elem_ty = match pointee_ty.kind() {
+            TyKind::Slice(elem) => *elem,
+            _ => pointee_ty,
+        };
+        let (alloc_id, base) = if matches!(field_ty.kind(), TyKind::Ref(..) | TyKind::Slice(_)) {
+            self.allocate_typed_referent(pointee_ty)
         } else {
+            let align = self.align_sym(elem_ty);
             let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
             self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External)
         };
-        self.content_mut(alloc_id).facts.init = true;
+        let initialized = !crate::def_ids::strips_to_maybe_uninit(pointee_ty);
+        self.content_mut(alloc_id).facts.init = initialized;
         if let Some(region) = alive_region {
             self.alloc_mut(alloc_id).liveness = Some(region);
         }
@@ -214,12 +241,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }),
                 facts: ValueFacts {
                     non_null: true,
-                    init: true,
+                    read_only: shared_ref_is_read_only(field_ty),
+                    init: initialized,
                     ..Default::default()
                 },
                 source: ValueSource::None,
             },
         );
+        true
     }
 
     /// The length metadata of a raw slice pointer input. A raw pointer may
@@ -392,34 +421,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if self.init_ptr_field(local, vec![index], field_ty, &mut elem_alloc) {
                 continue;
             }
-            match field_ty.kind() {
-                TyKind::Ref(region, pointee, _) => {
-                    let elem_ty = match pointee.kind() {
-                        TyKind::Slice(elem) => *elem,
-                        _ => *pointee,
-                    };
-                    self.materialize_external_field(local, index, field_ty, elem_ty, Some(*region));
-                }
-                TyKind::Slice(elem_ty) => {
-                    // A DST field needs a symbolic length, not one default element.
-                    self.materialize_external_field(local, index, field_ty, *elem_ty, None);
-                }
-                TyKind::Adt(field_adt, field_args)
-                    if type_ids::is_std_box(field_adt.did()) || type_ids::is_std_vec(field_adt.did()) =>
-                {
-                    if let Some(pointee) = field_args.first().and_then(|arg| arg.as_type()) {
-                        let elem_ty = match pointee.kind() {
-                            TyKind::Slice(elem) => *elem,
-                            _ => pointee,
-                        };
-                        self.materialize_external_field(local, index, field_ty, elem_ty, None);
-                    }
-                }
-                _ if field_ty.is_primitive() => {
-                    let name = format!("ref_field_{}_{}", local.as_usize(), index);
-                    self.materialize_symbolic_field(local, vec![index], field_ty, &name);
-                }
-                _ => {}
+            if self.materialize_external_field(local, index, field_ty) {
+                continue;
+            }
+            if field_ty.is_primitive() {
+                let name = format!("ref_field_{}_{}", local.as_usize(), index);
+                self.materialize_symbolic_field(local, vec![index], field_ty, &name);
             }
         }
     }
