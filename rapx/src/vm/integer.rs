@@ -67,7 +67,7 @@ impl IntLayout {
     }
 
     /// Return the condition that a value fits this integer layout.
-    pub(crate) fn in_domain<'z3>(self, ctx: &'z3 Context, value: &Int<'z3>) -> Bool<'z3> {
+    pub(crate) fn in_range<'z3>(self, ctx: &'z3 Context, value: &Int<'z3>) -> Bool<'z3> {
         Bool::and(ctx, &[&value.ge(&self.min(ctx)), &value.le(&self.max(ctx))])
     }
 
@@ -90,15 +90,6 @@ impl IntLayout {
             BitwiseOp::Xor => left.bvxor(&right),
         }
         .to_int(self.signed)
-    }
-
-    /// A bitwise AND with a constant mask clears its trailing zero bits in
-    /// every result. Return the corresponding power-of-two divisor when it
-    /// fits in `u64`. This fact supplements the exact bitwise result.
-    pub(crate) fn bitand_multiple<'z3>(self, ctx: &'z3 Context, mask: &Int<'z3>) -> Option<Int<'z3>> {
-        let bits = mask.simplify().as_u64()?;
-        let zeros = bits.trailing_zeros().min(u32::from(self.bits));
-        (zeros > 0 && zeros < 64).then(|| Int::from_u64(ctx, 1_u64 << zeros))
     }
 }
 
@@ -227,7 +218,7 @@ pub(crate) fn overflowing_binary<'z3>(
         AddSubMul::Sub => Int::sub(ctx, &[lhs, rhs]),
         AddSubMul::Mul => Int::mul(ctx, &[lhs, rhs]),
     };
-    let overflow = layout.in_domain(ctx, &raw).not().simplify();
+    let overflow = layout.in_range(ctx, &raw).not().simplify();
     // Expose the unwrapped result on the no-overflow arm. A MIR overflow
     // assertion can then eliminate the expensive word-size remainder.
     let value = match overflow.as_bool() {
@@ -765,7 +756,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(layout) = self.integer_layout(ty) {
             self.path_state.constraints
                 .assertions
-                .push(layout.in_domain(self.z3_ctx, term));
+                .push(layout.in_range(self.z3_ctx, term));
         }
     }
 }

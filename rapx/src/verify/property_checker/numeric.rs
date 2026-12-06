@@ -128,7 +128,7 @@ impl PropertyChecker {
             .and_then(|ty| vm_state.integer_layout(ty))
         {
             solver.push();
-            solver.assert(&layout.in_domain(vm_state.z3_ctx, &value.z3_term).not());
+            solver.assert(&layout.in_range(vm_state.z3_ctx, &value.z3_term).not());
             let result = match solver.check() {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
@@ -329,7 +329,7 @@ impl PropertyChecker {
                 let Some(term) = self.eval_contract_expr(vm_state, checkpoint, expr) else {
                     return;
                 };
-                let domain = layout.in_domain(vm_state.z3_ctx, &term);
+                let domain = layout.in_range(vm_state.z3_ctx, &term);
                 if domain.as_bool() != Some(true) {
                     solver.assert(&domain);
                 }

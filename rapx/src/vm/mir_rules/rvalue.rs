@@ -365,9 +365,6 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
         };
         if let Some(term) = term {
             let mut value = VmValue::new(term.simplify(), dest_ty);
-            if op == BinOp::BitAnd {
-                value.facts.align_n = layout.bitand_multiple(state.z3_ctx, &rhs.z3_term);
-            }
             value.source = ValueSource::BinaryOp {
                 lhs: mir_utils::operand_place(lhs_op),
                 rhs: mir_utils::operand_place(rhs_op),
@@ -567,7 +564,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
             || state.integer_layout(src_ty).is_some_and(|source| {
                 let widening = (source.signed == layout.signed && source.bits <= layout.bits)
                     || (!source.signed && layout.signed && source.bits < layout.bits);
-                widening && state.path_implies(&source.in_domain(state.z3_ctx, &src_val.z3_term))
+                widening && state.path_implies(&source.in_range(state.z3_ctx, &src_val.z3_term))
             });
         let term = if preserves_value {
             src_val.z3_term
