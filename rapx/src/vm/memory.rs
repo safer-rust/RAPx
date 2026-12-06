@@ -2022,7 +2022,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .or_else(|| int_val.and_then(|value| self.scalar_bits_term(ty, value as u128)))
                     .unwrap_or_else(|| Int::new_const(self.z3_ctx, format!("const_{:?}", constant.const_)));
                 let enum_discriminant = enum_variant
-                    .and_then(|variant| self.enum_discriminant_term(ty, VariantIdx::from_usize(variant as usize)));
+                    .and_then(|variant| self.variant_discriminant_term(ty, VariantIdx::from_usize(variant as usize)));
                 VmValue {
                     z3_term: term,
                     ty,

@@ -1171,7 +1171,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if position + 1 != place.projections.len() {
                         let container = if fields.is_empty() { self.local_value(local) } else { self.field_value(local, &fields) }?;
                         let discr = container.discriminant()?;
-                        let target = self.enum_discriminant_term(container.ty, VariantIdx::from_usize(*variant_index))?;
+                        let target = self.variant_discriminant_term(container.ty, VariantIdx::from_usize(*variant_index))?;
                         if !self.path_implies(&discr._eq(&target)) { return None; }
                         fields.push(0);
                         continue;

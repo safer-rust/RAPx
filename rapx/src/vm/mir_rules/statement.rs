@@ -79,7 +79,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
         state.record_unsupported("SetDiscriminant target");
         return;
     }
-    let Some(term) = state.enum_discriminant_term(ty, variant_index) else {
+    let Some(term) = state.variant_discriminant_term(ty, variant_index) else {
         state.record_unsupported("SetDiscriminant value");
         return;
     };
@@ -215,7 +215,7 @@ fn prepare_enum_field_write<'z3, 'tcx>(
         ValueSource::PendingEnumVariant(term) => Some(term.clone()),
         _ => None,
     });
-    let target = state.enum_discriminant_term(ty, variant)?;
+    let target = state.variant_discriminant_term(ty, variant)?;
     if !pending.as_ref().is_some_and(|term| term._eq(&target).simplify().as_bool() == Some(true)) {
         let same_active = state
             .load_value(alloc_id, ty, &[])

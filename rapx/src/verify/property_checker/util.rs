@@ -33,7 +33,7 @@ fn place_has_absent_variant<'z3, 'tcx>(vm: &VmExecutor<'z3, 'tcx>, checkpoint: &
         let TyKind::Adt(adt, _) = value.ty.kind() else { continue };
         if !adt.is_enum() { continue; }
         let Some(discr) = value.discriminant() else { continue };
-        let Some(target) = vm.enum_discriminant_term(value.ty, VariantIdx::from_usize(*variant_index)) else { continue };
+        let Some(target) = vm.variant_discriminant_term(value.ty, VariantIdx::from_usize(*variant_index)) else { continue };
         if vm.path_implies(&discr._eq(&target).not()) { return true; }
     }
     false

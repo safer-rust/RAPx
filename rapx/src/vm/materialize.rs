@@ -142,7 +142,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .variants()
             .iter_enumerated()
             .map(|(index, _)| {
-                self.enum_discriminant_term(ty, index)
+                self.variant_discriminant_term(ty, index)
                     .map(|term| discr._eq(&term))
             })
             .collect();

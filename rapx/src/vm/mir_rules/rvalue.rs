@@ -7,7 +7,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Bool, Int};
 
-use super::super::integer::{binop_with_overflow, signed_div_rem};
+use super::super::integer::{IntLayout, binop_with_overflow, signed_div_rem};
 
 use super::super::state::{
     AllocId, AllocKind, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
@@ -314,7 +314,13 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
         state.record_unsupported("checked arithmetic destination");
         return VmValue::new(Int::fresh_const(state.z3_ctx, "checked_arithmetic"), dest_ty);
     }
-    if let Some(layout) = state.integer_layout(lhs.ty) {
+    if matches!(lhs.ty.kind(), TyKind::Float(_)) || matches!(rhs.ty.kind(), TyKind::Float(_)) {
+        // Integer comparisons do not preserve IEEE floating-point ordering.
+        state.record_unsupported("floating-point binary operation");
+        return VmValue::new(Int::fresh_const(state.z3_ctx, "float_binary"), dest_ty);
+    }
+    let bitwise_bool = matches!(lhs.ty.kind(), TyKind::Bool) && matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+    if let Some(layout) = state.integer_layout(lhs.ty).or_else(|| bitwise_bool.then_some(IntLayout { signed: false, bits: 1 })) {
         let term = match op {
             BinOp::Div | BinOp::Rem => {
                 let nonzero = rhs.z3_term._eq(&state.int(0)).not();
@@ -361,6 +367,10 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             };
             return value;
         }
+    }
+    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+        state.record_unsupported("bitwise operand layout");
+        return VmValue::new(Int::fresh_const(state.z3_ctx, "bitwise"), dest_ty);
     }
     let lhs_concrete =
         matches!(op, BinOp::Shl | BinOp::ShlUnchecked).then(|| lhs.z3_term.simplify());
@@ -908,7 +918,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
         rustc_middle::mir::AggregateKind::Adt(did, variant_idx, ..)
             if state.tcx.adt_def(*did).is_enum() =>
         {
-            if let Some(term) = state.enum_discriminant_term(dest_ty, *variant_idx) {
+            if let Some(term) = state.variant_discriminant_term(dest_ty, *variant_idx) {
                 ValueSource::KnownDiscriminant(term)
             } else {
                 state.record_unsupported("enum discriminant value");

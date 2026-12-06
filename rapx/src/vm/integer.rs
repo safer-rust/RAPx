@@ -314,56 +314,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             BinOp::Le => self.bool_as_int(&lhs.le(rhs)),
             BinOp::Gt => self.bool_as_int(&lhs.gt(rhs)),
             BinOp::Ge => self.bool_as_int(&lhs.ge(rhs)),
-            BinOp::BitAnd => {
-                let left = lhs.simplify();
-                let right = rhs.simplify();
-                let mask = right.as_u64();
-                let all_bits = Int::from_i64(self.z3_ctx, -1);
-                if left == all_bits {
-                    return rhs.clone();
-                }
-                if right == all_bits {
-                    return lhs.clone();
-                }
-                if let (Some(left), Some(mask)) = (left.as_u64(), mask) {
-                    return self.int(left & mask);
-                }
-                let result = Int::fresh_const(self.z3_ctx, "binop");
-                if let Some(mask) = mask {
-                    if mask == 0 {
-                        self.push_path_constraint(result._eq(&self.int(0)));
-                    } else if mask.trailing_zeros() > 0 {
-                        // AND preserves the zero low bits of a constant mask.
-                        let divisor = self.int(1_u64 << mask.trailing_zeros());
-                        self.push_path_constraint(result.rem(&divisor)._eq(&self.int(0)));
-                    }
-                }
-                // `x & y` lies in `[0, x]` only for nonnegative `x`.
-                self.push_path_constraint(
-                    lhs.ge(&self.int(0))
-                        .implies(&Bool::and(self.z3_ctx, &[&result.ge(&self.int(0)), &result.le(lhs)])),
-                );
-                // A constant mask bounds the result even for negative `lhs`.
-                if mask.is_some() {
-                    self.push_path_constraint(result.ge(&self.int(0)));
-                    self.push_path_constraint(result.le(rhs));
-                }
-                if self.path_state.constraints.term_caches.not_mask_terms.contains(rhs) {
-                    // Assumes the tracked complement is `!(align - 1)`.
-                    let align = Int::sub(self.z3_ctx, &[&self.int(0), rhs]);
-                    self.push_path_constraint(result.rem(&align)._eq(&self.int(0)));
-                    let addr = Int::add(self.z3_ctx, &[lhs, rhs, &self.int(1)]);
-                    self.push_path_constraint(result.ge(&addr));
-                }
-                result
-            }
-            BinOp::BitOr => {
-                let result = Int::fresh_const(self.z3_ctx, "binop");
-                // An OR result is nonzero whenever either operand is nonzero.
-                self.push_path_constraint(lhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
-                self.push_path_constraint(rhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
-                result
-            }
             _ => Int::fresh_const(self.z3_ctx, "binop"),
         }
     }
@@ -374,16 +324,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if is_bool {
                     val._eq(&self.int(0)).ite(&self.int(1), &self.int(0))
                 } else {
-                    let result = Int::sub(self.z3_ctx, &[&self.negate(val), &self.int(1)]);
-                    self.path_state.constraints
-                        .term_caches
-                        .not_mask_terms
-                        .insert(result.clone());
-                    result
+                    Int::sub(self.z3_ctx, &[&self.negate(val), &self.int(1)])
                 }
             }
             UnOp::Neg => self.negate(val),
-            UnOp::PtrMetadata => Int::fresh_const(self.z3_ctx, "ptr_metadata"),
+            UnOp::PtrMetadata => unreachable!("pointer metadata is handled by the MIR rule"),
         }
     }
 
@@ -432,6 +377,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         IntLayout::new(bits, signed)
     }
 
+    /// Convert a scalar's raw bits to a Z3 value using its type's layout.
     pub(crate) fn scalar_bits_term(&self, ty: Ty<'tcx>, bits: u128) -> Option<Int<'z3>> {
         if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
             return self.integer_layout(ty)
@@ -444,16 +390,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if bytes == 16 {
             return Some(u128_term(self.z3_ctx, bits));
         }
-        u64::try_from(bits)
-            .ok()
-            .map(|unsigned| self.int(unsigned))
+        u64::try_from(bits).ok().map(|unsigned| self.int(unsigned))
     }
 
-    pub(crate) fn enum_discriminant_term(
-        &self,
-        ty: Ty<'tcx>,
-        variant: VariantIdx,
-    ) -> Option<Int<'z3>> {
+    /// Encode a variant's discriminant as a Z3 integer.
+    pub(crate) fn variant_discriminant_term(&self, ty: Ty<'tcx>, variant: VariantIdx) -> Option<Int<'z3>> {
         let TyKind::Adt(adt, _) = ty.kind() else {
             return None;
         };
