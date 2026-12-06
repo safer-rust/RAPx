@@ -35,10 +35,6 @@ pub(crate) struct TermCaches<'z3, 'tcx> {
     pub(crate) non_zst: FxHashSet<Int<'z3>>,
     /// Shared symbolic `align_T` term for each generic type.
     pub(crate) aligns: FxHashMap<Ty<'tcx>, Int<'z3>>,
-    /// Exact-division quotient mapped to its dividend for later bound proofs.
-    pub(crate) exact_div_roots: FxHashMap<Int<'z3>, Int<'z3>>,
-    /// Non-exact quotient mapped to its dividend and divisor.
-    pub(crate) div_roots: FxHashMap<Int<'z3>, (Int<'z3>, Int<'z3>)>,
     /// Iterator offset and optional length, keyed by backing buffer and pointer.
     pub(crate) iter_ptr_offset:
         FxHashMap<(AllocId, Int<'z3>), (AllocId, Int<'z3>, Option<Int<'z3>>)>,

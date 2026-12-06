@@ -368,9 +368,9 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             return value;
         }
     }
-    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
-        state.record_unsupported("bitwise operand layout");
-        return VmValue::new(Int::fresh_const(state.z3_ctx, "bitwise"), dest_ty);
+    if matches!(op, BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+        state.record_unsupported("numeric operand layout");
+        return VmValue::new(Int::fresh_const(state.z3_ctx, "numeric"), dest_ty);
     }
     let lhs_concrete =
         matches!(op, BinOp::Shl | BinOp::ShlUnchecked).then(|| lhs.z3_term.simplify());
@@ -422,9 +422,6 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             BinOp::Ne => Some(lhs.z3_term._eq(&rhs.z3_term).not()),
             _ => None,
         });
-    if matches!(op, BinOp::Div | BinOp::Rem) {
-        state.emit_div_rem_axioms(op, &term, &lhs.z3_term, &rhs.z3_term);
-    }
     VmValue {
         z3_term: term,
         ty: dest_ty,
@@ -464,7 +461,6 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
             return VmValue::new(term.simplify(), dest_ty);
         }
     }
-    let is_bool = matches!(val.ty.kind(), rustc_middle::ty::TyKind::Bool);
     let mut result_ty = dest_ty;
     let term = if matches!(op, UnOp::PtrMetadata) {
         // `PtrMetadata` reads a slice's element count, preferring explicit
@@ -490,8 +486,11 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
             result_ty = state.tcx.types.unit;
             Int::fresh_const(state.z3_ctx, "ptr_metadata")
         }
+    } else if op == UnOp::Not && matches!(val.ty.kind(), TyKind::Bool) {
+        val.z3_term._eq(&state.int(0)).ite(&state.int(1), &state.int(0))
     } else {
-        state.eval_unary_term(op, &val.z3_term, is_bool)
+        state.record_unsupported("unary operation operand type");
+        Int::fresh_const(state.z3_ctx, "unary")
     };
     let mut facts = val.facts;
     if matches!(op, UnOp::PtrMetadata) {

@@ -6,7 +6,7 @@
 use super::state::VmExecutor;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
-use rustc_middle::{mir::{BinOp, UnOp}, ty::{Ty, TyKind}};
+use rustc_middle::{mir::BinOp, ty::{Ty, TyKind}};
 use z3::{Context, DeclKind, ast::{Ast, BV, Bool, Int}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -215,48 +215,14 @@ pub(crate) fn u128_term<'z3>(ctx: &'z3 Context, value: u128) -> Int<'z3> {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Constrain fallback `Div`/`Rem` terms when no integer layout is known.
-    /// For a positive divisor, assert `lhs = quotient * rhs + remainder` and
-    /// `0 <= remainder < rhs`; a nonnegative `lhs` gives further range bounds.
-    /// For `Div`, `term` is the quotient to constrain, even when it is fresh.
-    pub(crate) fn emit_div_rem_axioms(&mut self, op: BinOp, term: &Int<'z3>, lhs: &Int<'z3>, rhs: &Int<'z3>) {
-        let quot = if matches!(op, BinOp::Div) { term } else { &lhs.div(rhs) };
-        let rem = lhs.rem(rhs);
-        let mul_term = Int::mul(self.z3_ctx, &[quot, rhs]);
-        let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
-        let positive_divisor = rhs.gt(&self.int(0));
-        let nonneg_div = Bool::and(self.z3_ctx, &[&lhs.ge(&self.int(0)), &positive_divisor]);
-        self.push_path_constraint(positive_divisor.implies(&lhs._eq(&sum_term)));
-        self.push_path_constraint(positive_divisor.implies(&rem.ge(&self.int(0))));
-        self.push_path_constraint(positive_divisor.implies(&rem.lt(rhs)));
-        self.push_path_constraint(nonneg_div.implies(&rem.le(lhs)));
-        self.push_path_constraint(nonneg_div.implies(&quot.ge(&self.int(0))));
-        // Direct inequality: (lhs/rhs)*rhs <= lhs
-        self.push_path_constraint(positive_divisor.implies(&mul_term.le(lhs)));
-        if rhs.as_u64().is_some_and(|r| r >= 2) {
-            let qp1 = Int::add(self.z3_ctx, &[quot, &self.int(1)]);
-            self.push_path_constraint(
-                Bool::and(self.z3_ctx, &[&nonneg_div, &lhs.ge(&self.int(1))])
-                    .implies(&qp1.le(lhs)),
-            );
-        } else if rhs.as_u64().is_some_and(|r| r >= 1) {
-            self.push_path_constraint(nonneg_div.implies(&quot.le(lhs)));
-        }
-    }
-
     fn bool_as_int(&self, cond: &Bool<'z3>) -> Int<'z3> {
         cond.ite(&self.int(1), &self.int(0))
     }
 
-    fn negate(&self, val: &Int<'z3>) -> Int<'z3> {
-        Int::sub(self.z3_ctx, &[&self.int(0), val])
-    }
-
-    /// Evaluate a MIR binary operation as a Z3 integer term, recording any
-    /// extra path constraints needed by the fallback arithmetic model.
-    /// The caller handles checked arithmetic, pointer offsets, and typed
-    /// division and bitwise operations before reaching this function.
-    pub(crate) fn eval_binary_term(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+    /// Evaluate remaining MIR binary operations as Z3 integer terms.
+    /// The caller handles checked arithmetic, pointer offsets, division,
+    /// remainder, and bitwise operations before reaching this function.
+    pub(crate) fn eval_binary_term(&self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
         match op {
             BinOp::Add | BinOp::AddUnchecked => Int::add(self.z3_ctx, &[lhs, rhs]),
             BinOp::Sub | BinOp::SubUnchecked => {
@@ -267,47 +233,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     Int::sub(self.z3_ctx, &[lhs, rhs])
                 }
             }
-            BinOp::Mul | BinOp::MulUnchecked => {
-                // Bound `(len / ts) * (us / gcd)` without a cubic size term.
-                if let Some((div_lhs, div_rhs)) = self.path_state.constraints.term_caches.div_roots.get(lhs)
-                    && let Some(us_dividend) = self.path_state.constraints.term_caches.exact_div_roots.get(rhs)
-                    && let Some(ts_dividend) =
-                        self.path_state.constraints.term_caches.exact_div_roots.get(div_rhs)
-                {
-                    let us_len = Int::fresh_const(self.z3_ctx, "us_len");
-                    let product_eq = us_len._eq(&Int::mul(self.z3_ctx, &[lhs, rhs]));
-                    let byte_len = Int::mul(self.z3_ctx, &[&us_len, ts_dividend]);
-                    let byte_bound = Int::mul(self.z3_ctx, &[div_lhs, us_dividend]);
-                    self.push_path_constraint(product_eq);
-                    self.push_path_constraint(byte_len.le(&byte_bound));
-                    return us_len;
-                }
-                Int::mul(self.z3_ctx, &[lhs, rhs])
-            }
-            BinOp::Div => {
-                // A fresh quotient avoids nested division; the caller asserts
-                // its relation to `lhs` and `rhs` in `emit_div_rem_axioms`.
-                let divisible = lhs.rem(rhs)._eq(&self.int(0));
-                let exact = self.path_state
-                    .constraints
-                    .assertions
-                    .iter()
-                    .any(|c| *c == divisible);
-                let q = Int::fresh_const(self.z3_ctx, if exact { "exact_div" } else { "div" });
-                if exact {
-                    self.path_state.constraints
-                        .term_caches
-                        .exact_div_roots
-                        .insert(q.clone(), lhs.clone());
-                } else {
-                    self.path_state.constraints
-                        .term_caches
-                        .div_roots
-                        .insert(q.clone(), (lhs.clone(), rhs.clone()));
-                }
-                q
-            }
-            BinOp::Rem => lhs.rem(rhs),
+            BinOp::Mul | BinOp::MulUnchecked => Int::mul(self.z3_ctx, &[lhs, rhs]),
             BinOp::Eq => self.bool_as_int(&lhs._eq(rhs)),
             BinOp::Ne => self.bool_as_int(&lhs._eq(rhs).not()),
             BinOp::Lt => self.bool_as_int(&lhs.lt(rhs)),
@@ -315,20 +241,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             BinOp::Gt => self.bool_as_int(&lhs.gt(rhs)),
             BinOp::Ge => self.bool_as_int(&lhs.ge(rhs)),
             _ => Int::fresh_const(self.z3_ctx, "binop"),
-        }
-    }
-
-    pub(crate) fn eval_unary_term(&mut self, op: UnOp, val: &Int<'z3>, is_bool: bool) -> Int<'z3> {
-        match op {
-            UnOp::Not => {
-                if is_bool {
-                    val._eq(&self.int(0)).ite(&self.int(1), &self.int(0))
-                } else {
-                    Int::sub(self.z3_ctx, &[&self.negate(val), &self.int(1)])
-                }
-            }
-            UnOp::Neg => self.negate(val),
-            UnOp::PtrMetadata => unreachable!("pointer metadata is handled by the MIR rule"),
         }
     }
 
