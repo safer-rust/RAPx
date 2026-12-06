@@ -461,7 +461,7 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
     if let Some(layout) = state.integer_layout(val.ty) {
         let term = match op {
             UnOp::Not => Some(layout.bitnot(state.z3_ctx, &val.z3_term)),
-            UnOp::Neg => Some(layout.normalize(state.z3_ctx, &(-val.z3_term.clone()))),
+            UnOp::Neg => Some(layout.wrap(state.z3_ctx, &(-val.z3_term.clone()))),
             _ => None,
         };
         if let Some(term) = term {
@@ -572,7 +572,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
         let term = if preserves_value {
             src_val.z3_term
         } else {
-            layout.normalize(state.z3_ctx, &src_val.z3_term).simplify()
+            layout.wrap(state.z3_ctx, &src_val.z3_term).simplify()
         };
         // An integer cast does not establish pointer validity or provenance.
         return VmValue::new(term, cast_ty);

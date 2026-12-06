@@ -15,13 +15,13 @@ use z3::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IntLayout {
-    pub(crate) bits: u16,
     pub(crate) signed: bool,
+    pub(crate) bits: u16,
 }
 
 impl IntLayout {
     pub(crate) fn new(bits: u16, signed: bool) -> Option<Self> {
-        (1..=128).contains(&bits).then_some(Self { bits, signed })
+        (1..=128).contains(&bits).then_some(Self { signed, bits })
     }
 
     pub(crate) fn min<'z3>(self, ctx: &'z3 Context) -> Int<'z3> {
@@ -49,15 +49,12 @@ impl IntLayout {
     }
 
     pub(crate) fn modulus<'z3>(self, ctx: &'z3 Context) -> Int<'z3> {
-        let unsigned = Self {
-            signed: false,
-            ..self
-        };
+        let unsigned = Self { signed: false, ..self };
         Int::add(ctx, &[&unsigned.max(ctx), &Int::from_u64(ctx, 1)])
     }
 
     /// Interpret the low `bits` bits of an arbitrary mathematical integer.
-    pub(crate) fn normalize<'z3>(self, ctx: &'z3 Context, raw: &Int<'z3>) -> Int<'z3> {
+    pub(crate) fn wrap<'z3>(self, ctx: &'z3 Context, raw: &Int<'z3>) -> Int<'z3> {
         let modulus = self.modulus(ctx);
         let wrapped = raw.modulo(&modulus);
         if self.signed {
@@ -69,19 +66,9 @@ impl IntLayout {
         }
     }
 
+    /// Return the condition that a value fits this integer layout.
     pub(crate) fn in_domain<'z3>(self, ctx: &'z3 Context, value: &Int<'z3>) -> Bool<'z3> {
-        let magnitude_bits = self.bits - u16::from(self.signed);
-        if natural_upper_bound(value, 5)
-            .is_some_and(|bound| magnitude_bits == 128 || bound < (1_u128 << magnitude_bits))
-        {
-            return Bool::from_bool(ctx, true);
-        }
         Bool::and(ctx, &[&value.ge(&self.min(ctx)), &value.le(&self.max(ctx))])
-    }
-
-    /// Decode a scalar's bit pattern, including the full 128-bit range.
-    pub(crate) fn from_bits<'z3>(self, ctx: &'z3 Context, bits: u128) -> Int<'z3> {
-        self.normalize(ctx, &u128_term(ctx, bits)).simplify()
     }
 
     pub(crate) fn bitnot<'z3>(self, ctx: &'z3 Context, value: &Int<'z3>) -> Int<'z3> {
@@ -91,16 +78,10 @@ impl IntLayout {
         } else {
             self.max(ctx)
         };
-        Int::sub(ctx, &[&all_ones, &self.normalize(ctx, value)])
+        Int::sub(ctx, &[&all_ones, &self.wrap(ctx, value)])
     }
 
-    pub(crate) fn bitwise<'z3>(
-        self,
-        ctx: &'z3 Context,
-        op: BitwiseOp,
-        lhs: &Int<'z3>,
-        rhs: &Int<'z3>,
-    ) -> Int<'z3> {
+    pub(crate) fn bitwise<'z3>(self, ctx: &'z3 Context, op: BitwiseOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
         if let Some((value, mask)) = numeral_bits(rhs)
             .map(|mask| (lhs, mask))
             .or_else(|| numeral_bits(lhs).map(|mask| (rhs, mask)))
@@ -121,25 +102,19 @@ impl IntLayout {
     /// Extract the bit runs selected by the constant mask using Int residues.
     /// The run containing the sign bit uses its signed positional weights.
     /// Masks with many runs keep the compact BV encoding.
-    fn bitwise_constant<'z3>(
-        self,
-        ctx: &'z3 Context,
-        op: BitwiseOp,
-        value: &Int<'z3>,
-        mask: u128,
-    ) -> Option<Int<'z3>> {
+    fn bitwise_constant<'z3>(self, ctx: &'z3 Context, op: BitwiseOp, value: &Int<'z3>, mask: u128) -> Option<Int<'z3>> {
         let word_mask = u128::MAX >> (128 - self.bits);
         let mask = mask & word_mask;
         if mask == 0 {
             return Some(match op {
                 BitwiseOp::And => Int::from_u64(ctx, 0),
-                _ => self.normalize(ctx, value),
+                _ => self.wrap(ctx, value),
             });
         }
         if mask == word_mask {
             return Some(match op {
-                BitwiseOp::And => self.normalize(ctx, value),
-                BitwiseOp::Or => self.from_bits(ctx, mask),
+                BitwiseOp::And => self.wrap(ctx, value),
+                BitwiseOp::Or => self.wrap(ctx, &u128_term(ctx, mask)).simplify(),
                 BitwiseOp::Xor => self.bitnot(ctx, value),
             });
         }
@@ -159,7 +134,7 @@ impl IntLayout {
             let run = if end == u32::from(self.bits) {
                 // The discarded low bits have the same residue before and
                 // after word normalization, including on signed words.
-                Int::sub(ctx, &[&self.normalize(ctx, value), &value.modulo(&stride)])
+                Int::sub(ctx, &[&self.wrap(ctx, value), &value.modulo(&stride)])
             } else {
                 let residue = value.modulo(&u128_term(ctx, 1_u128 << end));
                 if start == 0 {
@@ -329,8 +304,8 @@ pub(crate) fn overflowing_binary<'z3>(
     // assertion can then eliminate the expensive word-size remainder.
     let value = match overflow.as_bool() {
         Some(false) => raw,
-        Some(true) => layout.normalize(ctx, &raw).simplify(),
-        None => overflow.ite(&layout.normalize(ctx, &raw), &raw),
+        Some(true) => layout.wrap(ctx, &raw).simplify(),
+        None => overflow.ite(&layout.wrap(ctx, &raw), &raw),
     };
     OverflowResult { value, overflow }
 }
@@ -663,7 +638,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.path_implies(&raw.ge(&min)) && self.path_implies(&raw.le(&max)) {
             return raw.clone();
         }
-        layout.normalize(self.z3_ctx, raw)
+        layout.wrap(self.z3_ctx, raw)
     }
 }
 
@@ -820,9 +795,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn scalar_bits_term(&self, ty: Ty<'tcx>, bits: u128) -> Option<Int<'z3>> {
         if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
-            return self
-                .integer_layout(ty)
-                .map(|layout| layout.from_bits(self.z3_ctx, bits));
+            return self.integer_layout(ty)
+                .map(|layout| layout.wrap(self.z3_ctx, &u128_term(self.z3_ctx, bits)).simplify());
         }
         let bytes = self.size_of_ty(ty);
         if bytes == 0 || bytes > 16 {

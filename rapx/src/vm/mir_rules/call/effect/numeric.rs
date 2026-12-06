@@ -72,7 +72,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             raw.lt(&min).ite(&min, &raw.gt(&max).ite(&max, &raw))
                         }
                         BoundedArithmeticOp::WrappingAdd | BoundedArithmeticOp::WrappingSub => {
-                            layout.normalize(self.z3_ctx, &raw)
+                            layout.wrap(self.z3_ctx, &raw)
                         }
                     };
                     self.set_local(dest, VmValue::new(term, dest_ty));

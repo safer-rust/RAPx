@@ -204,11 +204,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         terms.next().expect("nonempty SIMD reduction")
                     };
                     terms.fold(first, |acc, lane| match op {
-                        SimdReduceOp::Add => layout.normalize(
+                        SimdReduceOp::Add => layout.wrap(
                             self.z3_ctx,
                             &Int::add(self.z3_ctx, &[&acc, &lane]),
                         ),
-                        SimdReduceOp::Mul => layout.normalize(
+                        SimdReduceOp::Mul => layout.wrap(
                             self.z3_ctx,
                             &Int::mul(self.z3_ctx, &[&acc, &lane]),
                         ),
