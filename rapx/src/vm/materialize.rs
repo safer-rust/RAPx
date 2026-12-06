@@ -314,19 +314,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// `prefix` locates the current ADT within the local.
-    fn materialize_fields_inner(
-        &mut self,
-        local: Local,
-        prefix: Vec<usize>,
-        ty: Ty<'tcx>,
-    ) {
-        if prefix.len() >= MAX_FIELD_DEPTH {
-            return;
-        }
+    fn materialize_fields_inner(&mut self, local: Local, prefix: Vec<usize>, ty: Ty<'tcx>) {
         let TyKind::Adt(adt_def, substs) = ty.kind() else {
             return;
         };
-        if adt_def.is_enum() {
+        if prefix.len() >= MAX_FIELD_DEPTH || adt_def.is_enum() {
             return;
         }
         let variant = adt_def.non_enum_variant();
