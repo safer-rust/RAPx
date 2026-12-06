@@ -1023,7 +1023,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let s = Int::fresh_const(self.z3_ctx, &format!("sizeof_{ty}"));
         self.path_state.constraints.term_caches.sizes.insert(ty, s.clone());
-        self.path_state.constraints.assertions.push(s.ge(&self.int(0)));
+        self.push_path_constraint(s.ge(&self.int(0)));
         if let TyKind::Adt(def, args) = ty.kind()
             && (def.is_struct() || def.is_union())
         {
@@ -1035,9 +1035,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .max()
                 .unwrap_or(0);
             if min_size > 0 {
-                self.path_state.constraints
-                    .assertions
-                    .push(s.ge(&self.int(min_size)));
+                self.push_path_constraint(s.ge(&self.int(min_size)));
             }
         }
         s
@@ -1151,14 +1149,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let a = Int::fresh_const(self.z3_ctx, &format!("align_{ty}"));
         self.path_state.constraints.term_caches.aligns.insert(ty, a.clone());
-        self.path_state.constraints.assertions.push(a.ge(&self.int(1)));
+        self.push_path_constraint(a.ge(&self.int(1)));
         // Lower bound from the trait bounds (0 for an unconstrained `T`): any
         // implementor is at least this aligned.
         let min_a =
             mir_utils::min_align_of_generic_param(self.tcx, self.path_state.current_frame.current_def_id, ty);
         if min_a > 1 {
-            self.path_state.constraints.assertions
-                .push(a.ge(&self.int(min_a)));
+            self.push_path_constraint(a.ge(&self.int(min_a)));
         }
         // Upper bound from the trait bounds (0 for an unconstrained `T`): any
         // implementor is at most this aligned, which is what lets a cross-cast
@@ -1166,8 +1163,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let max_a =
             mir_utils::max_align_of_generic_param(self.tcx, self.path_state.current_frame.current_def_id, ty);
         if max_a > 0 {
-            self.path_state.constraints.assertions
-                .push(a.le(&self.int(max_a)));
+            self.push_path_constraint(a.le(&self.int(max_a)));
         }
         // A struct's alignment is a multiple of each field's alignment (both
         // are powers of two).  Pointer fields have a *concrete* alignment, so
@@ -1178,13 +1174,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 for field in variant.fields.iter() {
                     let field_ty = mir_utils::field_ty(self.tcx, field, substs);
                     let field_align = self.align_sym(field_ty);
-                    self.path_state.constraints.assertions.push(a.rem(&field_align)._eq(&self.int(0)));
+                    self.push_path_constraint(a.rem(&field_align)._eq(&self.int(0)));
                     // Linear lower bound: a struct/union's alignment is at least
                     // each field's alignment (both powers of two), so Z3 can
                     // decide `align_struct >= align_field` without chaining the
                     // nonlinear `% == 0` (e.g. `align_of(MaybeUninit<T>) >=
                     // align_of(T)` for `swap`'s scratch slot).
-                    self.path_state.constraints.assertions.push(a.ge(&field_align));
+                    self.push_path_constraint(a.ge(&field_align));
                 }
                 // A struct's size is at least the sum of its fields (padding may
                 // add more).  This relates the symbolic `sizeof_Struct` constant
@@ -1194,11 +1190,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // allocation size.
                 if let Some(sum) = self.struct_size_sym(ty) {
                     let size = self.size_sym(ty);
-                    self.path_state.constraints.assertions.push(size.ge(&sum));
+                    self.push_path_constraint(size.ge(&sum));
                 }
             }
         let size = self.size_sym(ty);
-        self.path_state.constraints.assertions.push(size.rem(&a)._eq(&self.int(0)));
+        self.push_path_constraint(size.rem(&a)._eq(&self.int(0)));
         a
     }
 

@@ -136,8 +136,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 return false;
             };
             let start = Int::fresh_const(self.z3_ctx, "slice_offset_index");
-            self.path_state.constraints.assertions.push(start.ge(&self.int(0)));
-            self.path_state.constraints.assertions.push(if is_slice {
+            self.push_path_constraint(start.ge(&self.int(0)));
+            self.push_path_constraint(if is_slice {
                 start.le(&len)
             } else {
                 start.lt(&len)

@@ -132,8 +132,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 } else {
                     let result = Int::fresh_const(self.z3_ctx, "compare_bytes_result");
                     if let Some((min, max, _, _)) = self.integer_limits(ty) {
-                        self.path_state.constraints.assertions.push(result.ge(&min));
-                        self.path_state.constraints.assertions.push(result.le(&max));
+                        self.push_path_constraint(result.ge(&min));
+                        self.push_path_constraint(result.le(&max));
                     }
                     result
                 };
@@ -228,7 +228,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let dest_ty = self.frame_body().local_decls[dest].ty;
                     let eq1 = term._eq(&args[1].z3_term);
                     let eq2 = term._eq(&args[2].z3_term);
-                    self.path_state.constraints.assertions.push(Bool::or(self.z3_ctx, &[&eq1, &eq2]));
+                    self.push_path_constraint(Bool::or(self.z3_ctx, &[&eq1, &eq2]));
                     let prov = args[1]
                         .provenance
                         .clone()
@@ -329,9 +329,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let nonnegative = offset.ge(&self.int(0));
                     let bounded = offset.lt(&align_val.z3_term);
                     let success = Bool::and(self.z3_ctx, &[&aligned, &nonnegative, &bounded]);
-                    self.path_state.constraints
-                        .assertions
-                        .push(Bool::or(self.z3_ctx, &[&offset._eq(&max), &success]));
+                    self.push_path_constraint(Bool::or(self.z3_ctx, &[&offset._eq(&max), &success]));
                 }
                 let val = VmValue::new(offset, dest_ty);
                 self.set_local(dest, val);
@@ -413,7 +411,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         size.z3_term.clone(), align.z3_term.clone(), Some(self.tcx.types.u8),
                         AllocKind::Allocator { len: None },
                     );
-                    self.path_state.constraints.assertions.push(base._eq(&self.int(0)).not());
+                    self.push_path_constraint(base._eq(&self.int(0)).not());
                     if let Some(old) = old {
                         self.path_state.mem_units[alloc_id.0].content = self.path_state.mem_units[old.0].content.clone();
                         // Reallocation may add elements not covered by the old facts.
@@ -528,8 +526,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         for index in 0..len {
             let term = Int::fresh_const(self.z3_ctx, "simd_lane");
             if let Some((min, max, _, _)) = &limits {
-                self.path_state.constraints.assertions.push(term.ge(min));
-                self.path_state.constraints.assertions.push(term.le(max));
+                self.push_path_constraint(term.ge(min));
+                self.push_path_constraint(term.le(max));
             }
             let mut value = VmValue::new(term, elem_ty);
             value.facts.init = true;

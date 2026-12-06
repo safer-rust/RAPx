@@ -219,11 +219,10 @@ pub(crate) fn u128_term<'z3>(ctx: &'z3 Context, value: u128) -> Int<'z3> {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Conditional facts for the legacy nonnegative mathematical division path.
-    /// Typed machine division uses the integer kernel instead: signed Rust
-    /// division cannot inherit Euclidean or nonnegative remainder assumptions.
-    ///
-    /// For `Div`, `term` is the quotient returned by `eval_binary_term`; the identity must constrain that same term.
+    /// Constrain fallback `Div`/`Rem` terms when no integer layout is known.
+    /// For a positive divisor, assert `lhs = quotient * rhs + remainder` and
+    /// `0 <= remainder < rhs`; a nonnegative `lhs` gives further range bounds.
+    /// For `Div`, `term` is the quotient to constrain, even when it is fresh.
     pub(crate) fn emit_div_rem_axioms(&mut self, op: BinOp, term: &Int<'z3>, lhs: &Int<'z3>, rhs: &Int<'z3>) {
         let quot = if matches!(op, BinOp::Div) { term } else { &lhs.div(rhs) };
         let rem = lhs.rem(rhs);
@@ -231,21 +230,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
         let positive_divisor = rhs.gt(&self.int(0));
         let nonneg_div = Bool::and(self.z3_ctx, &[&lhs.ge(&self.int(0)), &positive_divisor]);
-        self.path_state.constraints.assertions.push(positive_divisor.implies(&lhs._eq(&sum_term)));
-        self.path_state.constraints.assertions.push(positive_divisor.implies(&rem.ge(&self.int(0))));
-        self.path_state.constraints.assertions.push(positive_divisor.implies(&rem.lt(rhs)));
-        self.path_state.constraints.assertions.push(nonneg_div.implies(&rem.le(lhs)));
-        self.path_state.constraints.assertions.push(nonneg_div.implies(&quot.ge(&self.int(0))));
+        self.push_path_constraint(positive_divisor.implies(&lhs._eq(&sum_term)));
+        self.push_path_constraint(positive_divisor.implies(&rem.ge(&self.int(0))));
+        self.push_path_constraint(positive_divisor.implies(&rem.lt(rhs)));
+        self.push_path_constraint(nonneg_div.implies(&rem.le(lhs)));
+        self.push_path_constraint(nonneg_div.implies(&quot.ge(&self.int(0))));
         // Direct inequality: (lhs/rhs)*rhs <= lhs
-        self.path_state.constraints.assertions.push(positive_divisor.implies(&mul_term.le(lhs)));
+        self.push_path_constraint(positive_divisor.implies(&mul_term.le(lhs)));
         if rhs.as_u64().is_some_and(|r| r >= 2) {
             let qp1 = Int::add(self.z3_ctx, &[quot, &self.int(1)]);
-            self.path_state.constraints.assertions.push(
+            self.push_path_constraint(
                 Bool::and(self.z3_ctx, &[&nonneg_div, &lhs.ge(&self.int(1))])
                     .implies(&qp1.le(lhs)),
             );
         } else if rhs.as_u64().is_some_and(|r| r >= 1) {
-            self.path_state.constraints.assertions.push(nonneg_div.implies(&quot.le(lhs)));
+            self.push_path_constraint(nonneg_div.implies(&quot.le(lhs)));
         }
     }
 
@@ -285,12 +284,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         self.path_state.constraints.term_caches.exact_div_roots.get(div_rhs)
                 {
                     let us_len = Int::fresh_const(self.z3_ctx, "us_len");
-                    self.path_state.constraints
-                        .assertions
-                        .push(us_len._eq(&Int::mul(self.z3_ctx, &[lhs, rhs])));
+                    let product_eq = us_len._eq(&Int::mul(self.z3_ctx, &[lhs, rhs]));
                     let byte_len = Int::mul(self.z3_ctx, &[&us_len, ts_dividend]);
                     let byte_bound = Int::mul(self.z3_ctx, &[div_lhs, us_dividend]);
-                    self.path_state.constraints.assertions.push(byte_len.le(&byte_bound));
+                    self.push_path_constraint(product_eq);
+                    self.push_path_constraint(byte_len.le(&byte_bound));
                     return us_len;
                 }
                 Int::mul(self.z3_ctx, &[lhs, rhs])
@@ -355,17 +353,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let result = Int::fresh_const(self.z3_ctx, "binop");
                 if let Some(mask) = rhs.simplify().as_u64() {
                     if mask == 0 {
-                        self.path_state.constraints.assertions.push(result._eq(&self.int(0)));
+                        self.push_path_constraint(result._eq(&self.int(0)));
                     } else if mask.trailing_zeros() > 0 {
                         // AND preserves the zero low bits of a constant mask.
                         let divisor = self.int(1_u64 << mask.trailing_zeros());
-                        self.path_state.constraints.assertions.push(result.rem(&divisor)._eq(&self.int(0)));
+                        self.push_path_constraint(result.rem(&divisor)._eq(&self.int(0)));
                     }
                 }
                 // `x & y` lies in `[0, x]` only when `x >= 0`. For example,
                 // `-1 & 1 == 1`; asserting `result <= x` would make a reachable
                 // branch unsatisfiable and could hide an unsafe call.
-                self.path_state.constraints.assertions.push(
+                self.push_path_constraint(
                     lhs.ge(&self.int(0))
                         .implies(&Bool::and(self.z3_ctx, &[&result.ge(&self.int(0)), &result.le(lhs)])),
                 );
@@ -375,8 +373,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // mask may be a folded expression (`SubWithOverflow(BITS, 1)`),
                 // so `simplify()` is used to recover its constant value.
                 if rhs.simplify().as_u64().is_some() {
-                    self.path_state.constraints.assertions.push(result.ge(&self.int(0)));
-                    self.path_state.constraints.assertions.push(result.le(rhs));
+                    self.push_path_constraint(result.ge(&self.int(0)));
+                    self.push_path_constraint(result.le(rhs));
                 }
                 if self.path_state.constraints.term_caches.not_mask_terms.contains(rhs) {
                     // rhs is a two's-complement mask `!(align-1) == -align`,
@@ -384,11 +382,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // `x` rounded down to a multiple of `align` (i.e. align_up
                     // of the pre-incremented value).
                     let align = Int::sub(self.z3_ctx, &[&self.int(0), rhs]);
-                    self.path_state.constraints
-                        .assertions
-                        .push(result.rem(&align)._eq(&self.int(0)));
+                    self.push_path_constraint(result.rem(&align)._eq(&self.int(0)));
                     let addr = Int::add(self.z3_ctx, &[lhs, rhs, &self.int(1)]);
-                    self.path_state.constraints.assertions.push(result.ge(&addr));
+                    self.push_path_constraint(result.ge(&addr));
                 }
                 result
             }
@@ -399,12 +395,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // `result >= lhs`, which is only valid for non-negative values)
                 // so `NonZero` bit-or methods discharge their `!= 0` obligation
                 // for both signed and unsigned instantiations.
-                self.path_state.constraints
-                    .assertions
-                    .push(lhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
-                self.path_state.constraints
-                    .assertions
-                    .push(rhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
+                self.push_path_constraint(lhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
+                self.push_path_constraint(rhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
                 result
             }
             _ => Int::fresh_const(self.z3_ctx, "binop"),
@@ -517,9 +509,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn constrain_integer_input(&mut self, term: &Int<'z3>, ty: Ty<'tcx>) {
         if let Some(layout) = self.integer_layout(ty) {
-            self.path_state.constraints
-                .assertions
-                .push(layout.in_range(self.z3_ctx, term));
+            self.push_path_constraint(layout.in_range(self.z3_ctx, term));
         }
     }
 }

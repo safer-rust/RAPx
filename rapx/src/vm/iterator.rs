@@ -238,7 +238,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             };
         if let Some(e) = &base_len {
-            self.path_state.constraints.assertions.push(new_offset.le(e));
+            self.push_path_constraint(new_offset.le(e));
         }
         self.path_state.constraints
             .term_caches

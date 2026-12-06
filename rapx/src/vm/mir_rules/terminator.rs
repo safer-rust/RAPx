@@ -133,17 +133,14 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
                     state.record_unsupported("SwitchInt target width");
                     return RuleFlow::Continue;
                 };
-                state.path_state
-                    .constraints
-                    .assertions
-                    .push(discr_val.z3_term._eq(&val_term));
+                state.push_path_constraint(discr_val.z3_term._eq(&val_term));
                 if value != 0 {
                     if let Some(ref cond) = cmp_cond {
-                        state.path_state.constraints.assertions.push(cond.clone());
+                        state.push_path_constraint(cond.clone());
                     }
                     state.infer_switch_guard(discr);
                 } else if let Some(ref cond) = cmp_cond {
-                    state.path_state.constraints.assertions.push(cond.not());
+                    state.push_path_constraint(cond.not());
                 }
                 return RuleFlow::Continue;
             }
@@ -154,10 +151,7 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
                     state.record_unsupported("SwitchInt target width");
                     return RuleFlow::Continue;
                 };
-                state.path_state
-                    .constraints
-                    .assertions
-                    .push(discr_val.z3_term._eq(&val_term).not());
+                state.push_path_constraint(discr_val.z3_term._eq(&val_term).not());
             }
             if let Some(ref cond) = cmp_cond {
                 // For a boolean discriminator, `otherwise` means the comparison
@@ -165,9 +159,9 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
                 //   - targets include 0 → `discr != 0` → comparison true;
                 //   - targets include 1 → `discr != 1` → comparison false.
                 if targets.iter().any(|(v, _)| v == 0) {
-                    state.path_state.constraints.assertions.push(cond.clone());
+                    state.push_path_constraint(cond.clone());
                 } else if targets.iter().any(|(v, _)| v == 1) {
-                    state.path_state.constraints.assertions.push(cond.not());
+                    state.push_path_constraint(cond.not());
                 }
             }
         }
@@ -186,20 +180,14 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
     // can unfold it (mirrors `exec_switchint`).
     let cmp_cond = cond_val.bool_cond().cloned();
     if expected {
-        state.path_state
-            .constraints
-            .assertions
-            .push(cond_val.z3_term._eq(&state.int(0)).not());
+        state.push_path_constraint(cond_val.z3_term._eq(&state.int(0)).not());
         if let Some(c) = &cmp_cond {
-            state.path_state.constraints.assertions.push(c.clone());
+            state.push_path_constraint(c.clone());
         }
     } else {
-        state.path_state
-            .constraints
-            .assertions
-            .push(cond_val.z3_term._eq(&state.int(0)));
+        state.push_path_constraint(cond_val.z3_term._eq(&state.int(0)));
         if let Some(c) = &cmp_cond {
-            state.path_state.constraints.assertions.push(c.not());
+            state.push_path_constraint(c.not());
         }
     }
 

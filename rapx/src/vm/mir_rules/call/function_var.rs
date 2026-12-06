@@ -157,8 +157,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         let term = Int::fresh_const(self.z3_ctx, "function_var_result");
         if matches!(ty.kind(), TyKind::Bool) {
-            self.path_state.constraints.assertions.push(term.ge(&self.int(0)));
-            self.path_state.constraints.assertions.push(term.le(&self.int(1)));
+            self.push_path_constraint(term.ge(&self.int(0)));
+            self.push_path_constraint(term.le(&self.int(1)));
         }
         let mut result = VmValue::new(term, ty);
         result.facts.init = true;
@@ -216,8 +216,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 (min, max)
             };
             let term = Int::fresh_const(self.z3_ctx, "function_var_write");
-            self.path_state.constraints.assertions.push(term.ge(&min));
-            self.path_state.constraints.assertions.push(term.le(&max));
+            self.push_path_constraint(term.ge(&min));
+            self.push_path_constraint(term.le(&max));
             let mut value = VmValue::new(term, ty);
             value.facts.init = true;
             if !self.write_through_pointer(&pointer, Vec::new(), value) { return false; }
@@ -232,8 +232,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 (min, max)
             };
             let term = Int::fresh_const(self.z3_ctx, "function_var_result");
-            self.path_state.constraints.assertions.push(term.ge(&min));
-            self.path_state.constraints.assertions.push(term.le(&max));
+            self.push_path_constraint(term.ge(&min));
+            self.push_path_constraint(term.le(&max));
             term
         };
         let mut result = VmValue::new(term, result_ty);

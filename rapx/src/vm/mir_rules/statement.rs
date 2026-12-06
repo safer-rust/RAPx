@@ -15,10 +15,7 @@ use crate::util::mir_utils;
 
 pub(crate) fn exec_assume<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, operand: &Operand<'tcx>) {
     let value = state.value_of_operand(operand);
-    state.path_state
-        .constraints
-        .assertions
-        .push(value.z3_term._eq(&state.int(0)).not());
+    state.push_path_constraint(value.z3_term._eq(&state.int(0)).not());
 }
 
 pub(crate) fn refine_contract_method_const<'z3, 'tcx>(

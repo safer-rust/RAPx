@@ -147,9 +147,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if self.apply_slice_offset(dest, &base, &index, index_local) {
                         if let (Some(previous), Some(expected)) = (previous, self.local_value(dest))
                         {
-                            self.path_state.constraints
-                                .assertions
-                                .push(previous.z3_term._eq(&expected.z3_term));
+                            self.push_path_constraint(previous.z3_term._eq(&expected.z3_term));
                         }
                         let indexed_in_bounds = self.has_matching_index_access_fact(&base, &index)
                             || self.len_from_value(&base)
@@ -317,7 +315,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(PropertyArg::Predicates(predicates)) = property.args().first() {
                     for pred in predicates {
                         if let Some(condition) = self.eval_predicate_as_bool(pred) {
-                            self.path_state.constraints.assertions.push(condition);
+                            self.push_path_constraint(condition);
                         }
                     }
                 }
@@ -373,13 +371,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.content_mut(id).facts.cstr_trusted = true;
         // A valid C string includes at least its terminating byte, even when
         // the explicit length expression could not be resolved.
-        self.path_state.constraints.assertions.push(self.alloc(id).size.ge(&self.int(1)));
+        self.push_path_constraint(self.alloc(id).size.ge(&self.int(1)));
         if let Some(n) = property.args().get(1).and_then(|a| match a {
             PropertyArg::Expr(ContractExpr::Const(_)) | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
             a => self.resolve_contract_count(a),
         }) {
-            self.path_state.constraints.assertions.push(n.ge(&self.int(1)));
-            self.path_state.constraints.assertions.push(self.alloc(id).size.ge(&n));
+            self.push_path_constraint(n.ge(&self.int(1)));
+            self.push_path_constraint(self.alloc(id).size.ge(&n));
             let terminal = Int::sub(self.z3_ctx, &[&n, &self.int(1)]);
             self.byte_write(id, &terminal, &self.int(0));
         }
@@ -484,7 +482,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // establish the size of the entire allocation.
         let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);
         // The range lies in one allocation, which is at most `isize::MAX` bytes.
-        self.path_state.constraints.assertions.push(bytes.le(&self.isize_max()));
+        self.push_path_constraint(bytes.le(&self.isize_max()));
         let range = AllocBoundFact::Bytes { address: value.z3_term, size: bytes };
         self.alloc_mut(alloc_id).record_bound(range);
     }
@@ -696,8 +694,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let slice_val = slice_local.and_then(|loc| self.local_value(loc));
         let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else { return };
         for (_, term) in &byte_vals {
-            self.path_state.constraints.assertions.push(term.ge(&self.int(0)));
-            self.path_state.constraints.assertions.push(term.lt(&len));
+            self.push_path_constraint(term.ge(&self.int(0)));
+            self.push_path_constraint(term.lt(&len));
         }
     }
 
@@ -734,7 +732,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(index_term) = self.eval_contract_expr_simple(index) else {
             return;
         };
-        self.path_state.constraints.assertions.push(index_term.lt(&len));
+        self.push_path_constraint(index_term.lt(&len));
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
@@ -805,7 +803,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             for pred in preds {
                 if let Some(cond) = self.eval_pointee_predicate_as_bool(alloc_id, pointee_ty, pred)
                 {
-                    self.path_state.constraints.assertions.push(cond);
+                    self.push_path_constraint(cond);
                 }
             }
         }
@@ -892,9 +890,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // non-linear `% align_T` is not decidable, so `align_n` alone is
                 // used for that case.)
                 if align_u64.is_some() {
-                    self.path_state.constraints
-                        .assertions
-                        .push(val.z3_term.rem(&align)._eq(&self.int(0)));
+                    self.push_path_constraint(val.z3_term.rem(&align)._eq(&self.int(0)));
                 }
             }
         }

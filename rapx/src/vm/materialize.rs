@@ -150,8 +150,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return ValueSource::None;
         };
         let alternatives: Vec<_> = alternatives.iter().collect();
-        self.path_state.constraints.assertions
-            .push(Bool::or(self.z3_ctx, &alternatives));
+        self.push_path_constraint(Bool::or(self.z3_ctx, &alternatives));
         ValueSource::KnownDiscriminant(discr)
     }
 
@@ -164,7 +163,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let size = self.size_sym(*elem_ty);
                 // Bound total bytes; a ZST slice can have `usize::MAX` elements.
                 let byte_size = Int::mul(self.z3_ctx, &[&len, &size]);
-                self.path_state.constraints.assertions.push(byte_size.le(&self.isize_max()));
+                self.push_path_constraint(byte_size.le(&self.isize_max()));
                 let align = self.align_sym(*elem_ty);
                 self.allocate_slice(len, size, align, Some(*elem_ty))
             }
@@ -259,7 +258,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let tail = self.unsized_tail_layout(pointee);
         let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
         let size = if let (Some((elem, offset, align)), Some(len)) = (tail, tail_len.as_ref()) {
-            self.path_state.constraints.assertions.push(len.ge(&self.int(0)));
+            self.push_path_constraint(len.ge(&self.int(0)));
             let data_size = Int::mul(self.z3_ctx, &[len, &self.size_sym(elem)]);
             // The complete DST includes padding up to its aggregate alignment.
             let rounded = Int::add(self.z3_ctx, &[&self.int(offset + align - 1), &data_size]);
@@ -739,12 +738,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         len: Int<'z3>,
         elem_size: Int<'z3>,
     ) {
-        self.path_state.constraints.assertions.push(len.ge(&self.int(0)));
-        self.path_state.constraints.assertions.push(len.le(&cap));
-        self.path_state.constraints.assertions.push(cap.ge(&self.int(0)));
+        self.push_path_constraint(len.ge(&self.int(0)));
+        self.push_path_constraint(len.le(&cap));
+        self.push_path_constraint(cap.ge(&self.int(0)));
         // A Vec's capacity in bytes cannot exceed isize::MAX.
-        self.path_state.constraints.assertions
-            .push(Int::mul(self.z3_ctx, &[&cap, &elem_size]).le(&self.isize_max()));
+        self.push_path_constraint(Int::mul(self.z3_ctx, &[&cap, &elem_size]).le(&self.isize_max()));
     }
 
     /// Return the symbolic term and Rust type of a const generic parameter.

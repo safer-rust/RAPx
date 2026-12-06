@@ -46,14 +46,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let a = self.size_sym(a_ty);
         let b = self.size_sym(b_ty);
         let g = &val.z3_term;
-        self.path_state.constraints.assertions.push(a.rem(g)._eq(&self.int(0)));
-        self.path_state.constraints.assertions.push(b.rem(g)._eq(&self.int(0)));
+        self.push_path_constraint(a.rem(g)._eq(&self.int(0)));
+        self.push_path_constraint(b.rem(g)._eq(&self.int(0)));
         // Z3 may not derive this identity from nonlinear divisibility alone.
         let a_div_g = a.div(g);
         let b_div_g = b.div(g);
         let lhs = Int::mul(self.z3_ctx, &[&a_div_g, &b]);
         let rhs = Int::mul(self.z3_ctx, &[&b_div_g, &a]);
-        self.path_state.constraints.assertions.push(lhs._eq(&rhs));
+        self.push_path_constraint(lhs._eq(&rhs));
     }
 
     fn apply_binary_num(
@@ -188,9 +188,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(a) = args.get(*arg) {
                     let dest_ty = self.frame_body().local_decls[dest].ty;
                     let term = Int::fresh_const(self.z3_ctx, &format!("ret_nz_iff_{}", dest.as_usize()));
-                    self.path_state.constraints
-                        .assertions
-                        .push(term._eq(&self.int(0))._eq(&a.z3_term._eq(&self.int(0))));
+                    self.push_path_constraint(term._eq(&self.int(0))._eq(&a.z3_term._eq(&self.int(0))));
                     self.set_local(dest, VmValue::new(term, dest_ty));
                 }
             }

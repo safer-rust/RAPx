@@ -85,16 +85,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             base_len,
             output_len,
         } = plan;
-        self.path_state.constraints.assertions.push(start.ge(&self.int(0)));
+        self.push_path_constraint(start.ge(&self.int(0)));
         if let Some(len) = output_len {
-            self.path_state.constraints.assertions.push(len.ge(&self.int(0)));
-            self.path_state.constraints
-                .assertions
-                .push((&start + &len).le(&base_len));
+            self.push_path_constraint(len.ge(&self.int(0)));
+            self.push_path_constraint((&start + &len).le(&base_len));
             self.apply_slice_offset(dest, &base, &index, index_local);
             self.materialize_slice_ref_return(dest);
         } else {
-            self.path_state.constraints.assertions.push(start.lt(&base_len));
+            self.push_path_constraint(start.lt(&base_len));
             self.apply_slice_offset(dest, &base, &index, index_local);
         }
     }

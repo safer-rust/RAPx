@@ -49,7 +49,7 @@ fn constrain_layout_constant<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, opera
     let Operand::Constant(constant) = operand else { return; };
     let text = format!("{:?}", constant.const_);
     let minimum = if text.starts_with("AlignOf(") { 1 } else if text.starts_with("SizeOf(") { 0 } else { return; };
-    state.path_state.constraints.assertions.push(val.z3_term.ge(&state.int(minimum)));
+    state.push_path_constraint(val.z3_term.ge(&state.int(minimum)));
 }
 
 pub(crate) fn eval_ref<'z3, 'tcx>(
@@ -386,7 +386,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
         && lhs.z3_term.simplify().as_u64() == Some(1)
         && matches!(lhs.ty.kind(), TyKind::Uint(_) | TyKind::Int(_))
     {
-        state.path_state.constraints.assertions.push(raw_term._eq(&state.int(0)).not());
+        state.push_path_constraint(raw_term._eq(&state.int(0)).not());
     }
     let term = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
         state.wrap_integer_term(lhs.ty, &raw_term)
@@ -617,9 +617,9 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
         rustc_middle::ty::TyKind::Uint(_) | rustc_middle::ty::TyKind::Int(_)
     );
     if src_is_ptr && dest_is_int {
-        state.path_state.constraints.assertions.push(term.ge(&state.int(0)));
+        state.push_path_constraint(term.ge(&state.int(0)));
         if src_val.facts.non_null {
-            state.path_state.constraints.assertions.push(term._eq(&state.int(0)).not());
+            state.push_path_constraint(term._eq(&state.int(0)).not());
         }
     }
     VmValue {
@@ -954,13 +954,10 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
         && adt_def.is_enum()
     {
         let discr_minus_one = Int::sub(state.z3_ctx, &[&term, &state.int(1)]);
-        state.path_state
-            .constraints
-            .assertions
-            .push(pv.z3_term._eq(&discr_minus_one));
+        state.push_path_constraint(pv.z3_term._eq(&discr_minus_one));
         let two = state.int(2);
-        state.path_state.constraints.assertions.push(term.ge(&state.int(0)));
-        state.path_state.constraints.assertions.push(term.le(&two));
+        state.push_path_constraint(term.ge(&state.int(0)));
+        state.push_path_constraint(term.le(&two));
     }
     let mut value = VmValue::new(term, dest_ty);
     if place_val.is_some_and(|value| matches!(value.source, ValueSource::KnownDiscriminant(_))) {

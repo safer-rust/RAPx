@@ -49,6 +49,11 @@ pub(crate) struct TermCaches<'z3, 'tcx> {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Record a Z3 condition that must hold on the current execution path.
+    pub(crate) fn push_path_constraint(&mut self, condition: Bool<'z3>) {
+        self.path_state.constraints.assertions.push(condition);
+    }
+
     pub(crate) fn cached_size(&self, ty: Ty<'tcx>) -> Option<&Int<'z3>> {
         self.path_state.constraints.term_caches.sizes.get(&ty)
     }
