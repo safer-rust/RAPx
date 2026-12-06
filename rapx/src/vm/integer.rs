@@ -205,24 +205,17 @@ pub(crate) fn signed_div_rem<'z3>(ctx: &'z3 Context, lhs: &Int<'z3>, rhs: &Int<'
     let lhs_abs = lhs_negative.ite(&(-lhs.clone()), lhs);
     let rhs_abs = rhs_negative.ite(&(-rhs.clone()), rhs);
     let magnitude = lhs_abs.div(&rhs_abs);
-    let quotient = lhs_negative
-        .xor(&rhs_negative)
-        .ite(&(-magnitude.clone()), &magnitude);
+    let quotient = lhs_negative.xor(&rhs_negative).ite(&(-magnitude.clone()), &magnitude);
     let remainder = Int::sub(ctx, &[lhs, &Int::mul(ctx, &[&quotient, rhs])]);
     (quotient, remainder)
 }
 
 pub(crate) fn u128_term<'z3>(ctx: &'z3 Context, value: u128) -> Int<'z3> {
-    let low = Int::from_u64(ctx, value as u64);
-    if value <= u64::MAX as u128 {
-        return low;
+    if let Ok(value) = u64::try_from(value) {
+        Int::from_u64(ctx, value)
+    } else {
+        Int::from_str(ctx, &value.to_string()).expect("u128 is a valid Z3 numeral")
     }
-    let high = Int::from_u64(ctx, (value >> 64) as u64);
-    let two_64 = Int::add(
-        ctx,
-        &[&Int::from_u64(ctx, u64::MAX), &Int::from_u64(ctx, 1)],
-    );
-    Int::add(ctx, &[&Int::mul(ctx, &[&high, &two_64]), &low])
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
