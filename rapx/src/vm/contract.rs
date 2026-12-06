@@ -420,12 +420,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // assert_allocated_fact records the contract's finite byte range;
             // the placeholder itself supplies no coverage evidence.
             let max_size = self.int(i64::MAX as u64);
-            self.allocate_with_kind(max_size, heap_align.clone(), Some(elem_ty), AllocKind::External)
+            self.allocate_with_kind(max_size, heap_align.clone(), Some(elem_ty), AllocKind::External { len: None })
         } else {
             let elem_sz = self.int(elem_sz_raw);
             let count = count_term.unwrap_or_else(|| self.int(1));
             let total = Int::mul(self.z3_ctx, &[&count, &elem_sz]);
-            self.allocate_with_kind(total, heap_align, Some(elem_ty), AllocKind::External)
+            self.allocate_with_kind(total, heap_align, Some(elem_ty), AllocKind::External { len: None })
         };
         self.content_mut(heap_id).facts.init = true;
         VmValue {

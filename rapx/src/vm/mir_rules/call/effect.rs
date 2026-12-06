@@ -485,7 +485,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 } else {
                     self.int(i64::MAX as u64)
                 };
-                let (alloc_id, base) = self.allocate_with_kind(size, heap_align, elem_ty, AllocKind::External);
+                let (alloc_id, base) = self.allocate_with_kind(size, heap_align, elem_ty, AllocKind::External { len: None });
                 if let Some(len) = &known_len {
                     self.alloc_mut(alloc_id).set_slice_len(len.clone());
                 }

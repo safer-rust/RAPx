@@ -58,7 +58,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::RawPtr(pointee, _) => {
                         let max_size = self.int(i64::MAX as u64);
                         let pointee_align = self.align_sym(*pointee);
-                        let (alloc_id, base) = self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
+                        let (alloc_id, base) = self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External { len: None });
                         let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
                         self.set_local(local, VmValue {
                             z3_term: base,

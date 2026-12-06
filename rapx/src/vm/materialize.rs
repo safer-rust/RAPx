@@ -102,7 +102,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let TyKind::Adt(adt, _) = pointee.kind() else { return };
         if !adt.is_struct()
             || prov.offset.simplify().as_u64() != Some(0)
-            || !matches!(self.alloc(prov.alloc_id).kind, AllocKind::External)
+            || !matches!(self.alloc(prov.alloc_id).kind, AllocKind::External { len: None })
             || self.allocation_is_dead(prov.alloc_id)
             || self.content(prov.alloc_id).indexed_elements_modified
             || !self.content(prov.alloc_id).typed_facts.contains(&(prov.offset.clone(), pointee))
@@ -206,7 +206,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             let align = self.align_sym(elem_ty);
             let max_size = self.int(i64::MAX as u64);
-            self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External)
+            self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External { len: None })
         };
         let initialized = !crate::def_ids::strips_to_maybe_uninit(pointee_ty);
         self.content_mut(alloc_id).facts.init = initialized;
@@ -268,7 +268,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.int(i64::MAX as u64)
         };
-        let (alloc_id, _) = self.allocate_with_kind(size, self.int(1), Some(pointee), AllocKind::External);
+        let (alloc_id, _) = self.allocate_with_kind(size, self.int(1), Some(pointee), AllocKind::External { len: None });
         if let Some(len) = tail_len {
             self.alloc_mut(alloc_id).set_slice_len(len);
         }
@@ -425,7 +425,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let align = self.int(1);
                 let size = self.int(i64::MAX as u64);
-                let (field_alloc, _) = self.allocate_with_kind(size, align, Some(pointee), AllocKind::External);
+                let (field_alloc, _) = self.allocate_with_kind(size, align, Some(pointee), AllocKind::External { len: None });
                 self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
                 let mut value = VmValue::new(term, field_ty);

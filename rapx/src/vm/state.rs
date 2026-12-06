@@ -49,12 +49,10 @@ pub(crate) struct MemoryEvent {
 pub(crate) enum AllocKind<'z3> {
     /// A modeled object, such as a struct, scalar, or heap pointee.
     Object,
-    /// Externally supplied storage without a recorded element count.
-    External,
+    /// Externally supplied storage with an optional element count.
+    External { len: Option<Int<'z3>> },
     /// A slice/array buffer with a known element count.
     Slice { len: Int<'z3> },
-    /// External allocation with a known, possibly symbolic element count.
-    ExternalSlice { len: Int<'z3> },
     /// Storage returned by a modeled allocation or reallocation call.
     Allocator { len: Option<Int<'z3>> },
 }
@@ -206,7 +204,7 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
     pub(crate) fn is_raw_storage(&self) -> bool {
         matches!(
             self.kind,
-            AllocKind::External | AllocKind::ExternalSlice { .. } | AllocKind::Allocator { .. }
+            AllocKind::External { .. } | AllocKind::Allocator { .. }
         )
     }
 
@@ -221,8 +219,8 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
     /// for `Vec`); `slice_len_from_value` can infer it from size when absent.
     pub(crate) fn slice_len(&self) -> Option<&Int<'z3>> {
         match &self.kind {
-            AllocKind::Slice { len } | AllocKind::ExternalSlice { len } => Some(len),
-            AllocKind::Allocator { len } => len.as_ref(),
+            AllocKind::Slice { len } => Some(len),
+            AllocKind::External { len } | AllocKind::Allocator { len } => len.as_ref(),
             _ => None,
         }
     }
@@ -231,7 +229,7 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
     pub(crate) fn set_slice_len(&mut self, len: Int<'z3>) {
         self.kind = match &self.kind {
             AllocKind::Allocator { .. } => AllocKind::Allocator { len: Some(len) },
-            AllocKind::External | AllocKind::ExternalSlice { .. } => AllocKind::ExternalSlice { len },
+            AllocKind::External { .. } => AllocKind::External { len: Some(len) },
             _ => AllocKind::Slice { len },
         };
     }
@@ -402,7 +400,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> (AllocId, Int<'z3>) {
         let id = AllocId(self.path_state.mem_units.len());
         let base = {
-            let prefix = if matches!(kind, AllocKind::External | AllocKind::Allocator { .. }) { "ext" } else { "heap" };
+            let prefix = if matches!(kind, AllocKind::External { .. } | AllocKind::Allocator { .. }) { "ext" } else { "heap" };
             let name = format!("{prefix}_{}", id.0);
             Int::new_const(self.z3_ctx, name.as_str())
         };

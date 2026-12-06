@@ -532,7 +532,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                     let byte_buffer = pointed.provenance_alloc_id().filter(|&id| {
                         matches!(
                             state.alloc(id).kind,
-                            AllocKind::Slice { .. } | AllocKind::ExternalSlice { .. } | AllocKind::Allocator { .. }
+                            AllocKind::Slice { .. } | AllocKind::External { len: Some(_) } | AllocKind::Allocator { .. }
                         )
                             && state.alloc(id).element_ty.as_ty() == Some(state.tcx.types.u8)
                     });
