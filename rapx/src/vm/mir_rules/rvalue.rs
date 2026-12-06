@@ -40,7 +40,7 @@ pub(crate) fn eval_use<'z3, 'tcx>(
         val.source = ValueSource::ConstBytes(bytes);
     }
     constrain_layout_constant(state, operand, &val);
-    state.try_emit_gcd_divisibility(operand, &val);
+    state.apply_const_gcd_effect(operand, &val);
     val
 }
 

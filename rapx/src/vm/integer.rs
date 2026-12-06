@@ -3,11 +3,11 @@
 //! Stored integer terms are the mathematical interpretation of machine values,
 //! including negative signed values. Bit vectors are local to bitwise operations.
 
-use super::state::{VmExecutor, VmValue};
-use crate::compat::{FxHashSet, MirTerminatorExt};
+use super::state::VmExecutor;
+use crate::compat::FxHashSet;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
-use rustc_middle::{mir::{BinOp, Operand, UnOp}, ty::{Ty, TyKind}};
+use rustc_middle::{mir::{BinOp, UnOp}, ty::{Ty, TyKind}};
 use z3::{
     AstKind, Config, Context, DeclKind, Params, SatResult, Solver, Tactic,
     ast::{Ast, BV, Bool, Dynamic, Int},
@@ -219,95 +219,33 @@ pub(crate) fn u128_term<'z3>(ctx: &'z3 Context, value: u128) -> Int<'z3> {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Preserve the divisibility relation of the recursive gcd const
-    /// expression used by slice::align_to_offsets. CTFE leaves its result
-    /// symbolic for generic element sizes.
-    pub(crate) fn try_emit_gcd_divisibility(&mut self, operand: &Operand<'tcx>, val: &VmValue<'z3, 'tcx>) {
-        let Operand::Constant(constant) = operand else {
-            return;
-        };
-        let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_ else {
-            return;
-        };
-        let def_name = self.tcx.def_path_str(uneval.def);
-        if !def_name.contains("align_to_offsets::{constant")
-            || !mir_utils::ctfe_mir_available(self.tcx, uneval.def)
-        {
-            return;
-        }
-        let body = self.tcx.mir_for_ctfe(uneval.def);
-        let calls_gcd = body.basic_blocks.iter().any(|bb| {
-            if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.rapx_terminator().kind
-                && let Some(did) = mir_utils::dep_callee_def_id(func)
-            {
-                return crate::def_ids::other_api::is_gcd(self.tcx, did);
-            }
-            false
-        });
-        if !calls_gcd || uneval.args.len() < 2 {
-            return;
-        }
-        let a = self.size_sym(uneval.args.type_at(0));
-        let b = self.size_sym(uneval.args.type_at(1));
-        let g = &val.z3_term;
-        self.path_state.constraints.assertions.push(a.rem(g)._eq(&self.int(0)));
-        self.path_state.constraints.assertions.push(b.rem(g)._eq(&self.int(0)));
-        // State the lcm identity directly because Z3 may not infer it from
-        // divisibility in nonlinear integer arithmetic.
-        let a_div_g = a.div(g);
-        let b_div_g = b.div(g);
-        let lhs = Int::mul(self.z3_ctx, &[&a_div_g, &b]);
-        let rhs = Int::mul(self.z3_ctx, &[&b_div_g, &a]);
-        self.path_state.constraints.assertions.push(lhs._eq(&rhs));
-    }
-
     /// Conditional facts for the legacy nonnegative mathematical division path.
     /// Typed machine division uses the integer kernel instead: signed Rust
     /// division cannot inherit Euclidean or nonnegative remainder assumptions.
     ///
-    /// `term` must be the *same* Z3 term returned by `eval_binary_term` (the
-    /// quotient), not a separate `lhs.div(rhs)` call, so the axiom constrains
-    /// the term used in subsequent operations.
-    pub(crate) fn emit_div_rem_axioms(
-        &mut self,
-        op: BinOp,
-        term: &Int<'z3>,
-        lhs: &Int<'z3>,
-        rhs: &Int<'z3>,
-    ) {
+    /// For `Div`, `term` is the quotient returned by `eval_binary_term`; the identity must constrain that same term.
+    pub(crate) fn emit_div_rem_axioms(&mut self, op: BinOp, term: &Int<'z3>, lhs: &Int<'z3>, rhs: &Int<'z3>) {
         let quot = if matches!(op, BinOp::Div) { term } else { &lhs.div(rhs) };
         let rem = lhs.rem(rhs);
         let mul_term = Int::mul(self.z3_ctx, &[quot, rhs]);
         let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
         let positive_divisor = rhs.gt(&self.int(0));
-        let nonnegative_division = Bool::and(self.z3_ctx, &[&lhs.ge(&self.int(0)), &positive_divisor]);
-        self.path_state.constraints
-            .assertions
-            .push(positive_divisor.implies(&lhs._eq(&sum_term)));
-        self.path_state.constraints
-            .assertions
-            .push(positive_divisor.implies(&rem.ge(&self.int(0))));
-        self.path_state.constraints
-            .assertions
-            .push(positive_divisor.implies(&rem.lt(rhs)));
-        self.path_state.constraints
-            .assertions
-            .push(nonnegative_division.implies(&rem.le(lhs)));
-        self.path_state.constraints
-            .assertions
-            .push(nonnegative_division.implies(&quot.ge(&self.int(0))));
+        let nonneg_div = Bool::and(self.z3_ctx, &[&lhs.ge(&self.int(0)), &positive_divisor]);
+        self.path_state.constraints.assertions.push(positive_divisor.implies(&lhs._eq(&sum_term)));
+        self.path_state.constraints.assertions.push(positive_divisor.implies(&rem.ge(&self.int(0))));
+        self.path_state.constraints.assertions.push(positive_divisor.implies(&rem.lt(rhs)));
+        self.path_state.constraints.assertions.push(nonneg_div.implies(&rem.le(lhs)));
+        self.path_state.constraints.assertions.push(nonneg_div.implies(&quot.ge(&self.int(0))));
         // Direct inequality: (lhs/rhs)*rhs <= lhs
-        self.path_state.constraints
-            .assertions
-            .push(positive_divisor.implies(&mul_term.le(lhs)));
+        self.path_state.constraints.assertions.push(positive_divisor.implies(&mul_term.le(lhs)));
         if rhs.as_u64().is_some_and(|r| r >= 2) {
             let qp1 = Int::add(self.z3_ctx, &[quot, &self.int(1)]);
             self.path_state.constraints.assertions.push(
-                Bool::and(self.z3_ctx, &[&nonnegative_division, &lhs.ge(&self.int(1))])
+                Bool::and(self.z3_ctx, &[&nonneg_div, &lhs.ge(&self.int(1))])
                     .implies(&qp1.le(lhs)),
             );
         } else if rhs.as_u64().is_some_and(|r| r >= 1) {
-            self.path_state.constraints.assertions.push(nonnegative_division.implies(&quot.le(lhs)));
+            self.path_state.constraints.assertions.push(nonneg_div.implies(&quot.le(lhs)));
         }
     }
 

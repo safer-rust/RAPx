@@ -1,9 +1,61 @@
 use super::*;
+use crate::compat::MirTerminatorExt;
+use crate::def_ids::{diagnostic_api, other_api};
 use crate::vm::integer::binop_with_overflow;
-use rustc_middle::mir::BinOp;
+use rustc_middle::mir::{BinOp, Const, RETURN_PLACE, StatementKind, TerminatorKind};
 use z3::ast::BV;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Apply the standard gcd effect when a symbolic const passes two type sizes to it.
+    pub(crate) fn apply_const_gcd_effect(&mut self, operand: &Operand<'tcx>, val: &VmValue<'z3, 'tcx>) {
+        let Operand::Constant(constant) = operand else { return };
+        let Const::Unevaluated(uneval, _) = constant.const_ else { return };
+        let Some(a_ty) = uneval.args.get(0).and_then(|arg| arg.as_type()) else { return };
+        let Some(b_ty) = uneval.args.get(1).and_then(|arg| arg.as_type()) else { return };
+        if !mir_utils::ctfe_mir_available(self.tcx, uneval.def) { return }
+        let body = self.tcx.mir_for_ctfe(uneval.def);
+        let [first, second, third, last] = &body.basic_blocks[..] else { return };
+        if body.arg_count != 0 || !matches!(last.rapx_terminator().kind, TerminatorKind::Return)
+            || body.basic_blocks.iter().flat_map(|bb| &bb.statements).any(|stmt| !matches!(stmt.kind,
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::ConstEvalCounter))
+        { return }
+        let mut size_locals = Vec::with_capacity(2);
+        for (index, data) in [first, second].into_iter().enumerate() {
+            let TerminatorKind::Call { func: Operand::Constant(func), args, destination, target: Some(target), .. } =
+                &data.rapx_terminator().kind else { return };
+            let TyKind::FnDef(did, fn_args) = func.const_.ty().kind() else { return };
+            if !diagnostic_api::is_mem_size_of(self.tcx, *did) || !args.is_empty()
+                || !destination.projection.is_empty() || target.as_usize() != index + 1 { return }
+            let Some(ty) = fn_args.skip_binder().first().and_then(|arg| arg.as_type()) else { return };
+            size_locals.push((destination.local, ty));
+        }
+        if size_locals[0].0 == size_locals[1].0 { return }
+        let TerminatorKind::Call { func: Operand::Constant(func), args, destination, target: Some(target), .. } =
+            &third.rapx_terminator().kind else { return };
+        let TyKind::FnDef(gcd, _) = func.const_.ty().kind() else { return };
+        if !other_api::is_gcd(self.tcx, *gcd) || destination.local != RETURN_PLACE
+            || !destination.projection.is_empty() || target.as_usize() != 3 { return }
+        let [lhs, rhs] = args.as_ref() else { return };
+        let [lhs, rhs] = [lhs, rhs].map(|arg| match &arg.node {
+            Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => Some(place.local),
+            _ => None,
+        });
+        if !size_locals.iter().any(|(local, ty)| Some(*local) == lhs && *ty == a_ty)
+            || !size_locals.iter().any(|(local, ty)| Some(*local) == rhs && *ty == b_ty) { return }
+
+        let a = self.size_sym(a_ty);
+        let b = self.size_sym(b_ty);
+        let g = &val.z3_term;
+        self.path_state.constraints.assertions.push(a.rem(g)._eq(&self.int(0)));
+        self.path_state.constraints.assertions.push(b.rem(g)._eq(&self.int(0)));
+        // Z3 may not derive this identity from nonlinear divisibility alone.
+        let a_div_g = a.div(g);
+        let b_div_g = b.div(g);
+        let lhs = Int::mul(self.z3_ctx, &[&a_div_g, &b]);
+        let rhs = Int::mul(self.z3_ctx, &[&b_div_g, &a]);
+        self.path_state.constraints.assertions.push(lhs._eq(&rhs));
+    }
+
     fn apply_binary_num(
         &mut self,
         dest: Local,
