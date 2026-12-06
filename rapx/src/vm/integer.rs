@@ -156,19 +156,14 @@ pub(crate) fn boost_known_ite_arm<'z3>(term: &Int<'z3>, assertions: &[Bool<'z3>]
         return None;
     }
     let guard = term.nth_child(0)?.as_bool()?;
-    let not_guard = guard.not();
     let zero = Int::from_u64(term.get_ctx(), 0);
     let one = Int::from_u64(term.get_ctx(), 1);
     let flag = guard.ite(&one, &zero);
-    let flag_is_zero = flag._eq(&zero);
-    let flag_is_one = flag._eq(&one);
-    let flag_is_not_zero = flag_is_zero.not();
-    let flag_is_not_one = flag_is_one.not();
     for assertion in assertions.iter().rev() {
-        if *assertion == guard || *assertion == flag_is_one || *assertion == flag_is_not_zero {
+        if *assertion == guard || *assertion == flag._eq(&one) || *assertion == flag._eq(&zero).not() {
             return term.nth_child(1)?.as_int();
         }
-        if *assertion == not_guard || *assertion == flag_is_zero || *assertion == flag_is_not_one {
+        if *assertion == guard.not() || *assertion == flag._eq(&zero) || *assertion == flag._eq(&one).not() {
             return term.nth_child(2)?.as_int();
         }
     }
@@ -180,13 +175,8 @@ pub(crate) struct OverflowResult<'z3> {
     pub(crate) overflow: Bool<'z3>,
 }
 
-pub(crate) fn overflowing_binary<'z3>(
-    ctx: &'z3 Context,
-    layout: IntLayout,
-    op: BinOp,
-    lhs: &Int<'z3>,
-    rhs: &Int<'z3>,
-) -> OverflowResult<'z3> {
+pub(crate) fn binop_with_overflow<'z3>(
+    ctx: &'z3 Context, layout: IntLayout, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> OverflowResult<'z3> {
     let raw = match op {
         BinOp::AddWithOverflow => Int::add(ctx, &[lhs, rhs]),
         BinOp::SubWithOverflow => Int::sub(ctx, &[lhs, rhs]),
@@ -208,11 +198,7 @@ pub(crate) fn overflowing_binary<'z3>(
 ///
 /// The caller handles division by zero and `MIN / -1` / `MIN % -1` definedness.
 /// This helper adds no assumptions and does not normalize an invalid quotient.
-pub(crate) fn signed_div_rem<'z3>(
-    ctx: &'z3 Context,
-    lhs: &Int<'z3>,
-    rhs: &Int<'z3>,
-) -> (Int<'z3>, Int<'z3>) {
+pub(crate) fn signed_div_rem<'z3>(ctx: &'z3 Context, lhs: &Int<'z3>, rhs: &Int<'z3>) -> (Int<'z3>, Int<'z3>) {
     let zero = Int::from_u64(ctx, 0);
     let lhs_negative = lhs.lt(&zero);
     let rhs_negative = rhs.lt(&zero);
@@ -534,6 +520,77 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         layout.wrap(self.z3_ctx, raw)
     }
+
+    /// A nonnegative integer literal in this VM's Z3 context.
+    pub(crate) fn int(&self, value: u64) -> Int<'z3> {
+        Int::from_u64(self.z3_ctx, value)
+    }
+
+    /// Target `isize::MAX` in this VM's Z3 context.
+    pub(crate) fn isize_max(&self) -> Int<'z3> {
+        let pointer_bits = self.tcx.data_layout.pointer_size().bits() as u16;
+        IntLayout::new(pointer_bits, true).expect("supported pointer width").max(self.z3_ctx)
+    }
+
+    /// Resolve integer width from the analysis target, including `isize`/`usize`.
+    pub(crate) fn integer_layout(&self, ty: Ty<'tcx>) -> Option<IntLayout> {
+        let signed = match ty.kind() {
+            TyKind::Int(_) => true,
+            TyKind::Uint(_) => false,
+            _ => return None,
+        };
+        let (_, bytes) = mir_utils::type_layout(self.tcx, self.path_state.current_frame.current_def_id, ty)?;
+        let bits = u16::try_from(bytes.checked_mul(8)?).ok()?;
+        IntLayout::new(bits, signed)
+    }
+
+    pub(crate) fn scalar_bits_term(&self, ty: Ty<'tcx>, bits: u128) -> Option<Int<'z3>> {
+        if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
+            return self.integer_layout(ty)
+                .map(|layout| layout.wrap(self.z3_ctx, &u128_term(self.z3_ctx, bits)).simplify());
+        }
+        let bytes = self.size_of_ty(ty);
+        if bytes == 0 || bytes > 16 {
+            return None;
+        }
+        if bytes == 16 {
+            return Some(u128_term(self.z3_ctx, bits));
+        }
+        u64::try_from(bits)
+            .ok()
+            .map(|unsigned| self.int(unsigned))
+    }
+
+    pub(crate) fn enum_discriminant_term(
+        &self,
+        ty: Ty<'tcx>,
+        variant: VariantIdx,
+    ) -> Option<Int<'z3>> {
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return None;
+        };
+        if !adt.is_enum() {
+            return None;
+        }
+        let discr = adt.discriminant_for_variant(self.tcx, variant);
+        self.scalar_bits_term(discr.ty, discr.val)
+    }
+
+    /// Constrain an incoming machine integer at its introduction. The original
+    /// symbol keeps this domain after its parameter local is overwritten.
+    pub(crate) fn fresh_integer_input(&mut self, prefix: &str, ty: Ty<'tcx>) -> Int<'z3> {
+        let term = Int::fresh_const(self.z3_ctx, prefix);
+        self.constrain_integer_input(&term, ty);
+        term
+    }
+
+    pub(crate) fn constrain_integer_input(&mut self, term: &Int<'z3>, ty: Ty<'tcx>) {
+        if let Some(layout) = self.integer_layout(ty) {
+            self.path_state.constraints
+                .assertions
+                .push(layout.in_range(self.z3_ctx, term));
+        }
+    }
 }
 
 /// First try a weaker formula for a proof and a stronger, specialized
@@ -661,77 +718,4 @@ pub(crate) fn prove_symbolic_division_bound<'z3>(
         pending.extend(term.children());
     }
     false
-}
-
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// A nonnegative integer literal in this VM's Z3 context.
-    pub(crate) fn int(&self, value: u64) -> Int<'z3> {
-        Int::from_u64(self.z3_ctx, value)
-    }
-
-    /// Target `isize::MAX` in this VM's Z3 context.
-    pub(crate) fn isize_max(&self) -> Int<'z3> {
-        let pointer_bits = self.tcx.data_layout.pointer_size().bits() as u16;
-        IntLayout::new(pointer_bits, true).expect("supported pointer width").max(self.z3_ctx)
-    }
-
-    /// Resolve integer width from the analysis target, including `isize`/`usize`.
-    pub(crate) fn integer_layout(&self, ty: Ty<'tcx>) -> Option<IntLayout> {
-        let signed = match ty.kind() {
-            TyKind::Int(_) => true,
-            TyKind::Uint(_) => false,
-            _ => return None,
-        };
-        let (_, bytes) = mir_utils::type_layout(self.tcx, self.path_state.current_frame.current_def_id, ty)?;
-        let bits = u16::try_from(bytes.checked_mul(8)?).ok()?;
-        IntLayout::new(bits, signed)
-    }
-
-    pub(crate) fn scalar_bits_term(&self, ty: Ty<'tcx>, bits: u128) -> Option<Int<'z3>> {
-        if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
-            return self.integer_layout(ty)
-                .map(|layout| layout.wrap(self.z3_ctx, &u128_term(self.z3_ctx, bits)).simplify());
-        }
-        let bytes = self.size_of_ty(ty);
-        if bytes == 0 || bytes > 16 {
-            return None;
-        }
-        if bytes == 16 {
-            return Some(u128_term(self.z3_ctx, bits));
-        }
-        u64::try_from(bits)
-            .ok()
-            .map(|unsigned| self.int(unsigned))
-    }
-
-    pub(crate) fn enum_discriminant_term(
-        &self,
-        ty: Ty<'tcx>,
-        variant: VariantIdx,
-    ) -> Option<Int<'z3>> {
-        let TyKind::Adt(adt, _) = ty.kind() else {
-            return None;
-        };
-        if !adt.is_enum() {
-            return None;
-        }
-        let discr = adt.discriminant_for_variant(self.tcx, variant);
-        self.scalar_bits_term(discr.ty, discr.val)
-    }
-
-    /// Constrain an incoming machine integer at its introduction. The original
-    /// symbol keeps this domain after its parameter local is overwritten.
-    pub(crate) fn fresh_integer_input(&mut self, prefix: &str, ty: Ty<'tcx>) -> Int<'z3> {
-        let term = Int::fresh_const(self.z3_ctx, prefix);
-        self.constrain_integer_input(&term, ty);
-        term
-    }
-
-    pub(crate) fn constrain_integer_input(&mut self, term: &Int<'z3>, ty: Ty<'tcx>) {
-        if let Some(layout) = self.integer_layout(ty) {
-            self.path_state.constraints
-                .assertions
-                .push(layout.in_range(self.z3_ctx, term));
-        }
-    }
 }

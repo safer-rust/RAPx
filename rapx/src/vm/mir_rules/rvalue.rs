@@ -7,7 +7,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Bool, Int};
 
-use super::super::integer::{overflowing_binary, signed_div_rem};
+use super::super::integer::{binop_with_overflow, signed_div_rem};
 
 use super::super::state::{
     AllocId, AllocKind, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
@@ -288,7 +288,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             && dest_place.projection.is_empty()
             && let Some(layout) = state.integer_layout(fields[0])
         {
-            let result = overflowing_binary(state.z3_ctx, layout, op, &lhs.z3_term, &rhs.z3_term);
+            let result = binop_with_overflow(state.z3_ctx, layout, op, &lhs.z3_term, &rhs.z3_term);
             let mut value = VmValue::new(result.value, fields[0]);
             value.facts.init = true;
             if matches!(op, BinOp::AddWithOverflow | BinOp::SubWithOverflow)
