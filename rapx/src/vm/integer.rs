@@ -256,28 +256,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Int::sub(self.z3_ctx, &[&self.int(0), val])
     }
 
+    /// Evaluate a MIR binary operation as a Z3 integer term, recording any
+    /// extra path constraints needed by the fallback arithmetic model.
+    /// The caller handles checked arithmetic, pointer offsets, and typed
+    /// division and bitwise operations before reaching this function.
     pub(crate) fn eval_binary_term(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
         match op {
-            BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked => {
-                Int::add(self.z3_ctx, &[lhs, rhs])
-            }
-            BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked => {
-                // `intrinsics::unchecked_sub(0, n)` lowers to `0 - n`; normalize it
-                // to a unary negation `-n` so `apply_pointer_add`'s single-child
-                // detection recovers the positive count (`ptr.sub(n)`).
+            BinOp::Add | BinOp::AddUnchecked => Int::add(self.z3_ctx, &[lhs, rhs]),
+            BinOp::Sub | BinOp::SubUnchecked => {
+                // Preserve unary negation for `ptr.sub(n)` offset recovery.
                 if lhs.as_u64() == Some(0) {
                     -rhs.clone()
                 } else {
                     Int::sub(self.z3_ctx, &[lhs, rhs])
                 }
             }
-            BinOp::Mul | BinOp::MulWithOverflow | BinOp::MulUnchecked => {
-                // `us_len = (len / ts) * us`: a non-exact division result times
-                // an exact gcd quotient.  Model the product as a fresh symbol
-                // and emit its byte bound `us_len * sizeof_U <= len * sizeof_T`
-                // directly, so the later `from_raw_parts_mut` InBound check
-                // (`us_len * sizeof_U`) stays degree-2 rather than the
-                // degree-3 `div * us * sizeof_U` that Z3's NIA cannot rewrite.
+            BinOp::Mul | BinOp::MulUnchecked => {
+                // Bound `(len / ts) * (us / gcd)` without a cubic size term.
                 if let Some((div_lhs, div_rhs)) = self.path_state.constraints.term_caches.div_roots.get(lhs)
                     && let Some(us_dividend) = self.path_state.constraints.term_caches.exact_div_roots.get(rhs)
                     && let Some(ts_dividend) =
@@ -294,40 +289,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Int::mul(self.z3_ctx, &[lhs, rhs])
             }
             BinOp::Div => {
-                // An *exact* division (`lhs % rhs == 0` known) is represented as
-                // a fresh variable rather than the `lhs / rhs` term. The caller
-                // still emits the Euclidean identity `lhs == quot*rhs + rem`
-                // (with `rem == 0` from the divisibility), so the fresh variable
-                // satisfies `quot*rhs == lhs` linearly. This avoids the *nested*
-                // division (`x / (b/gcd)`) that Z3's nonlinear solver can't
-                // handle, leaving only degree-2 products that `nlsat` handles
-                // far more reliably. General (any exact division), not a
-                // per-function effect.
+                // A fresh quotient avoids nested division; the caller asserts
+                // its relation to `lhs` and `rhs` in `emit_div_rem_axioms`.
+                let divisible = lhs.rem(rhs)._eq(&self.int(0));
                 let exact = self.path_state
                     .constraints
                     .assertions
                     .iter()
-                    .any(|c| *c == lhs.rem(rhs)._eq(&self.int(0)));
+                    .any(|c| *c == divisible);
+                let q = Int::fresh_const(self.z3_ctx, if exact { "exact_div" } else { "div" });
                 if exact {
-                    let q = Int::fresh_const(self.z3_ctx, "exact_div");
                     self.path_state.constraints
                         .term_caches
                         .exact_div_roots
                         .insert(q.clone(), lhs.clone());
-                    q
                 } else {
-                    // A *non-exact* division is likewise a fresh variable (the
-                    // caller's Euclidean identity `lhs == q*rhs + rem` links it
-                    // back), so a later `(len/ts) * us` product stays a degree-2
-                    // product of two symbols instead of a `div` term that Z3's
-                    // nonlinear solver cannot combine with a multiplier.
-                    let q = Int::fresh_const(self.z3_ctx, "div");
                     self.path_state.constraints
                         .term_caches
                         .div_roots
                         .insert(q.clone(), (lhs.clone(), rhs.clone()));
-                    q
                 }
+                q
             }
             BinOp::Rem => lhs.rem(rhs),
             BinOp::Eq => self.bool_as_int(&lhs._eq(rhs)),
@@ -336,10 +318,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             BinOp::Le => self.bool_as_int(&lhs.le(rhs)),
             BinOp::Gt => self.bool_as_int(&lhs.gt(rhs)),
             BinOp::Ge => self.bool_as_int(&lhs.ge(rhs)),
-            BinOp::Offset => Int::add(self.z3_ctx, &[lhs, rhs]),
             BinOp::BitAnd => {
                 let left = lhs.simplify();
                 let right = rhs.simplify();
+                let mask = right.as_u64();
                 let all_bits = Int::from_i64(self.z3_ctx, -1);
                 if left == all_bits {
                     return rhs.clone();
@@ -347,11 +329,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if right == all_bits {
                     return lhs.clone();
                 }
-                if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
-                    return self.int(left & right);
+                if let (Some(left), Some(mask)) = (left.as_u64(), mask) {
+                    return self.int(left & mask);
                 }
                 let result = Int::fresh_const(self.z3_ctx, "binop");
-                if let Some(mask) = rhs.simplify().as_u64() {
+                if let Some(mask) = mask {
                     if mask == 0 {
                         self.push_path_constraint(result._eq(&self.int(0)));
                     } else if mask.trailing_zeros() > 0 {
@@ -360,27 +342,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         self.push_path_constraint(result.rem(&divisor)._eq(&self.int(0)));
                     }
                 }
-                // `x & y` lies in `[0, x]` only when `x >= 0`. For example,
-                // `-1 & 1 == 1`; asserting `result <= x` would make a reachable
-                // branch unsatisfiable and could hide an unsafe call.
+                // `x & y` lies in `[0, x]` only for nonnegative `x`.
                 self.push_path_constraint(
                     lhs.ge(&self.int(0))
                         .implies(&Bool::and(self.z3_ctx, &[&result.ge(&self.int(0)), &result.le(lhs)])),
                 );
-                // A non-negative constant mask also bounds the result in
-                // `[0, mask]`, even when `lhs` is negative.
-                // This lets `(rhs & (BITS - 1)) < BITS` be discharged. The
-                // mask may be a folded expression (`SubWithOverflow(BITS, 1)`),
-                // so `simplify()` is used to recover its constant value.
-                if rhs.simplify().as_u64().is_some() {
+                // A constant mask bounds the result even for negative `lhs`.
+                if mask.is_some() {
                     self.push_path_constraint(result.ge(&self.int(0)));
                     self.push_path_constraint(result.le(rhs));
                 }
                 if self.path_state.constraints.term_caches.not_mask_terms.contains(rhs) {
-                    // rhs is a two's-complement mask `!(align-1) == -align`,
-                    // so `align = -rhs`. The result of `x & !(align-1)` is
-                    // `x` rounded down to a multiple of `align` (i.e. align_up
-                    // of the pre-incremented value).
+                    // Assumes the tracked complement is `!(align - 1)`.
                     let align = Int::sub(self.z3_ctx, &[&self.int(0), rhs]);
                     self.push_path_constraint(result.rem(&align)._eq(&self.int(0)));
                     let addr = Int::add(self.z3_ctx, &[lhs, rhs, &self.int(1)]);
@@ -390,11 +363,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             BinOp::BitOr => {
                 let result = Int::fresh_const(self.z3_ctx, "binop");
-                // Bitwise OR only sets bits, so the result is non-zero whenever
-                // either operand is non-zero.  Emit an implication (rather than
-                // `result >= lhs`, which is only valid for non-negative values)
-                // so `NonZero` bit-or methods discharge their `!= 0` obligation
-                // for both signed and unsigned instantiations.
+                // An OR result is nonzero whenever either operand is nonzero.
                 self.push_path_constraint(lhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
                 self.push_path_constraint(rhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
                 result
