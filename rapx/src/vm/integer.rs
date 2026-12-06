@@ -89,6 +89,19 @@ impl IntLayout {
         }
         .to_int(self.signed)
     }
+
+    /// Shift a machine integer by an amount already known to be below its width.
+    pub(crate) fn shift<'z3>(self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+        let value = BV::from_int(lhs, u32::from(self.bits));
+        let amount = BV::from_int(rhs, u32::from(self.bits));
+        match op {
+            BinOp::Shl | BinOp::ShlUnchecked => value.bvshl(&amount),
+            BinOp::Shr | BinOp::ShrUnchecked if self.signed => value.bvashr(&amount),
+            BinOp::Shr | BinOp::ShrUnchecked => value.bvlshr(&amount),
+            _ => unreachable!("non-shift operation: {op:?}"),
+        }
+        .to_int(self.signed)
+    }
 }
 
 fn unsigned_bitvector<'z3>(value: &Int<'z3>) -> Option<BV<'z3>> {

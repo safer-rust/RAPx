@@ -356,6 +356,17 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 Some(layout.bitwise(op, &lhs.z3_term, &rhs.z3_term))
             }
+            BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked => {
+                let valid = Bool::and(state.z3_ctx, &[
+                    &rhs.z3_term.ge(&state.int(0)),
+                    &rhs.z3_term.lt(&state.int(u64::from(layout.bits))),
+                ]);
+                if !state.path_implies(&valid) {
+                    state.record_unsupported("shift amount outside operand width");
+                    return VmValue::new(Int::fresh_const(state.z3_ctx, "shift"), dest_ty);
+                }
+                Some(layout.shift(op, &lhs.z3_term, &rhs.z3_term))
+            }
             _ => None,
         };
         if let Some(term) = term {
@@ -368,36 +379,13 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             return value;
         }
     }
-    if matches!(op, BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+    if matches!(op, BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+        | BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked)
+    {
         state.record_unsupported("numeric operand layout");
         return VmValue::new(Int::fresh_const(state.z3_ctx, "numeric"), dest_ty);
     }
-    let lhs_concrete =
-        matches!(op, BinOp::Shl | BinOp::ShlUnchecked).then(|| lhs.z3_term.simplify());
-    let raw_term = if let Some(value) = lhs_concrete.as_ref().and_then(|term| {
-        term.as_u64()
-            .map(u128::from)
-            .or_else(|| term.to_string().parse::<u128>().ok())
-    }) && let Some(shift) = rhs.z3_term.simplify().as_u64()
-        && let width = state.size_of_ty(lhs.ty) * 8
-        && width > 0
-        && width <= 128
-        && shift < width
-        && matches!(lhs.ty.kind(), TyKind::Uint(_) | TyKind::Int(_))
-    {
-        let shifted = (value << shift) & (u128::MAX >> (128 - width));
-        state
-            .scalar_bits_term(lhs.ty, shifted)
-            .unwrap_or_else(|| state.eval_binary_term(op, &lhs.z3_term, &rhs.z3_term))
-    } else {
-        state.eval_binary_term(op, &lhs.z3_term, &rhs.z3_term)
-    };
-    if matches!(op, BinOp::Shl | BinOp::ShlUnchecked)
-        && lhs.z3_term.simplify().as_u64() == Some(1)
-        && matches!(lhs.ty.kind(), TyKind::Uint(_) | TyKind::Int(_))
-    {
-        state.push_path_constraint(raw_term._eq(&state.int(0)).not());
-    }
+    let raw_term = state.eval_binary_term(op, &lhs.z3_term, &rhs.z3_term);
     let term = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
         state.wrap_integer_term(lhs.ty, &raw_term)
     } else {
