@@ -175,13 +175,6 @@ pub(crate) fn boost_known_ite_arm<'z3>(term: &Int<'z3>, assertions: &[Bool<'z3>]
     None
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum AddSubMul {
-    Add,
-    Sub,
-    Mul,
-}
-
 pub(crate) struct OverflowResult<'z3> {
     pub(crate) value: Int<'z3>,
     pub(crate) overflow: Bool<'z3>,
@@ -190,14 +183,15 @@ pub(crate) struct OverflowResult<'z3> {
 pub(crate) fn overflowing_binary<'z3>(
     ctx: &'z3 Context,
     layout: IntLayout,
-    op: AddSubMul,
+    op: BinOp,
     lhs: &Int<'z3>,
     rhs: &Int<'z3>,
 ) -> OverflowResult<'z3> {
     let raw = match op {
-        AddSubMul::Add => Int::add(ctx, &[lhs, rhs]),
-        AddSubMul::Sub => Int::sub(ctx, &[lhs, rhs]),
-        AddSubMul::Mul => Int::mul(ctx, &[lhs, rhs]),
+        BinOp::AddWithOverflow => Int::add(ctx, &[lhs, rhs]),
+        BinOp::SubWithOverflow => Int::sub(ctx, &[lhs, rhs]),
+        BinOp::MulWithOverflow => Int::mul(ctx, &[lhs, rhs]),
+        _ => unreachable!("expected overflowing arithmetic: {op:?}"),
     };
     let overflow = layout.in_range(ctx, &raw).not().simplify();
     // Expose the unwrapped result on the no-overflow arm. A MIR overflow

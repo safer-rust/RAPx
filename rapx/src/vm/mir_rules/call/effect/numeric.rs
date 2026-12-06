@@ -1,5 +1,6 @@
 use super::*;
-use crate::vm::integer::{AddSubMul, overflowing_binary};
+use crate::vm::integer::overflowing_binary;
+use rustc_middle::mir::BinOp;
 use z3::ast::BV;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
@@ -102,9 +103,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         return;
                     };
                     let op = match op {
-                        OverflowOp::Add => AddSubMul::Add,
-                        OverflowOp::Sub => AddSubMul::Sub,
-                        OverflowOp::Mul => AddSubMul::Mul,
+                        OverflowOp::Add => BinOp::AddWithOverflow,
+                        OverflowOp::Sub => BinOp::SubWithOverflow,
+                        OverflowOp::Mul => BinOp::MulWithOverflow,
                     };
                     let result =
                         overflowing_binary(self.z3_ctx, layout, op, &lhs.z3_term, &rhs.z3_term);
