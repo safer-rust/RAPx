@@ -100,51 +100,35 @@ fn unsigned_bitvector<'z3>(value: &Int<'z3>) -> Option<BV<'z3>> {
     value.nth_child(0)?.as_bv()
 }
 
-/// A syntactic bound for terms that are already nonnegative by construction.
-/// This keeps redundant Int inequalities out of queries over bitwise terms.
-pub(crate) fn natural_upper_bound(value: &Int<'_>, depth: usize) -> Option<u128> {
+/// Recognize nonnegative Z3 integer terms without a solver query.
+/// Covers nonnegative literals, unsigned BV-to-Int conversions, modulo by a
+/// positive literal, and sums, products, or branches built from such terms.
+/// `depth` bounds recursion; callers omit a redundant `value >= 0` constraint.
+pub(crate) fn boost_known_nonnegative(value: &Int<'_>, depth: usize) -> bool {
     if depth == 0 {
-        return None;
+        return false;
     }
     let child = |index| value.nth_child(index)?.as_int();
     match value.decl().kind() {
-        DeclKind::ANUM => value
-            .as_u64()
-            .map(u128::from)
-            .or_else(|| value.to_string().parse().ok()),
-        DeclKind::BV2INT => {
-            let width = unsigned_bitvector(value)?.get_size();
-            (1..=128).contains(&width).then(|| u128::MAX >> (128 - width))
-        }
-        DeclKind::MOD => {
-            let divisor = child(1)?;
+        DeclKind::ANUM => value.as_u64().is_some() || value.to_string().parse::<u128>().is_ok(),
+        DeclKind::BV2INT => unsigned_bitvector(value).is_some(),
+        DeclKind::MOD => child(1).is_some_and(|divisor| {
             let divisor = divisor.simplify();
             if divisor.decl().kind() != DeclKind::ANUM {
-                return None;
+                return false;
             }
             divisor
                 .as_u64()
                 .map(u128::from)
-                .or_else(|| divisor.to_string().parse().ok())?
-                .checked_sub(1)
-        }
-        DeclKind::ADD | DeclKind::MUL => {
-            let product = value.decl().kind() == DeclKind::MUL;
-            (0..value.num_children()).try_fold(u128::from(product), |acc, index| {
-                let bound = natural_upper_bound(&child(index)?, depth - 1)?;
-                if product {
-                    acc.checked_mul(bound)
-                } else {
-                    acc.checked_add(bound)
-                }
-            })
-        }
-        DeclKind::ITE => {
-            let yes = natural_upper_bound(&child(1)?, depth - 1)?;
-            let no = natural_upper_bound(&child(2)?, depth - 1)?;
-            Some(yes.max(no))
-        }
-        _ => None,
+                .or_else(|| divisor.to_string().parse().ok())
+                .is_some_and(|divisor| divisor > 0)
+        }),
+        DeclKind::ADD | DeclKind::MUL => (0..value.num_children())
+            .all(|index| child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))),
+        DeclKind::ITE => [1, 2]
+            .into_iter()
+            .all(|index| child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))),
+        _ => false,
     }
 }
 
