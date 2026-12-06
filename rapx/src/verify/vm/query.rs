@@ -175,7 +175,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // its usize count is no longer a live local in this frame.
             solver.assert(&size.ge(&self.int(0)));
             solver.assert(&covered.not());
-            let proved = crate::vm::integer::check(&solver) == z3::SatResult::Unsat;
+            let proved = crate::vm::solver::check(&solver) == z3::SatResult::Unsat;
             solver.pop(1);
             proved
         })

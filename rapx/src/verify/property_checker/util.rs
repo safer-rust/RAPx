@@ -180,7 +180,7 @@ impl PropertyChecker {
         vm_state.assert_all(&solver);
         solver.assert(&elem_size._eq(&vm_state.int(0)));
         solver.assert(goal_negated);
-        let r_zst = crate::vm::integer::check(&solver);
+        let r_zst = crate::vm::solver::check(&solver);
         let zst_reason = (r_zst == SatResult::Unknown).then(|| UnknownReason::from_solver(&solver));
         solver.pop(1);
 
@@ -188,13 +188,13 @@ impl PropertyChecker {
         vm_state.assert_all(&solver);
         solver.assert(&elem_size.ge(&vm_state.int(1)));
         solver.assert(goal_negated);
-        let r_non_zst = if crate::vm::integer::prove_symbolic_division_bound(
+        let r_non_zst = if crate::vm::solver::prove_symbolic_division_bound(
             &solver,
             goal_negated,
         ) {
             SatResult::Unsat
         } else {
-            crate::vm::integer::check(&solver)
+            crate::vm::solver::check(&solver)
         };
         let non_zst_reason =
             (r_non_zst == SatResult::Unknown).then(|| UnknownReason::from_solver(&solver));

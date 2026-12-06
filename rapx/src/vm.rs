@@ -20,6 +20,7 @@ mod slice;
 pub(crate) mod liveness;
 pub(crate) mod state;
 mod relevant_item;
+pub(crate) mod solver;
 mod value;
 pub(crate) use integer::u128_term;
 pub(crate) use relevant_item::RelevantItem;
