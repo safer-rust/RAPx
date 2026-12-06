@@ -1952,7 +1952,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let mut value = self.value_of_place(place).unwrap_or_else(|| self.unknown_value_for_place(place));
                 if matches!(place.projection.last(), Some(ProjectionElem::Field(field, _)) if field.as_usize() == 0)
                     && matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
-                    && let Some(arm) = integer::known_ite_arm(&value.z3_term, &self.path_state.constraints.assertions)
+                    && let Some(arm) = integer::boost_known_ite_arm(&value.z3_term, &self.path_state.constraints.assertions)
                 {
                     value.z3_term = arm;
                 }

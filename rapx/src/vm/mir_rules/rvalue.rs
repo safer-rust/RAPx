@@ -7,7 +7,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Bool, Int};
 
-use super::super::integer::{AddSubMul, BitwiseOp, overflowing_binary, signed_div_rem};
+use super::super::integer::{AddSubMul, overflowing_binary, signed_div_rem};
 
 use super::super::state::{
     AllocId, AllocKind, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
@@ -354,12 +354,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
                 Some(defined.ite(&normal, &Int::fresh_const(state.z3_ctx, "undefined_div_rem")))
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                let operation = match op {
-                    BinOp::BitAnd => BitwiseOp::And,
-                    BinOp::BitOr => BitwiseOp::Or,
-                    _ => BitwiseOp::Xor,
-                };
-                Some(layout.bitwise(operation, &lhs.z3_term, &rhs.z3_term))
+                Some(layout.bitwise(op, &lhs.z3_term, &rhs.z3_term))
             }
             _ => None,
         };

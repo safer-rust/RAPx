@@ -24,7 +24,7 @@ use crate::{
     def_ids::type_ids,
     util::mir_utils,
     vm::{
-        integer::integer_eq,
+        integer::boost_integer_eq,
         state::{
             AllocId, AllocBoundFact, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
             ValueSource, VmExecutor, VmValue,
@@ -1351,8 +1351,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         right: &Int<'z3>,
     ) -> Bool<'z3> {
         match op {
-            RelOp::Eq => integer_eq(left, right),
-            RelOp::Ne => integer_eq(left, right).not(),
+            RelOp::Eq => boost_integer_eq(left, right),
+            RelOp::Ne => boost_integer_eq(left, right).not(),
             RelOp::Le => left.le(right),
             RelOp::Lt => left.lt(right),
             RelOp::Ge => left.ge(right),

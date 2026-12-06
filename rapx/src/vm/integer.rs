@@ -81,13 +81,15 @@ impl IntLayout {
         Int::sub(ctx, &[&all_ones, &self.wrap(ctx, value)])
     }
 
-    pub(crate) fn bitwise<'z3>(self, op: BitwiseOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+    /// Apply one of MIR's `BitAnd`, `BitOr`, or `BitXor` operations.
+    pub(crate) fn bitwise<'z3>(self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
         let left = BV::from_int(lhs, u32::from(self.bits));
         let right = BV::from_int(rhs, u32::from(self.bits));
         match op {
-            BitwiseOp::And => left.bvand(&right),
-            BitwiseOp::Or => left.bvor(&right),
-            BitwiseOp::Xor => left.bvxor(&right),
+            BinOp::BitAnd => left.bvand(&right),
+            BinOp::BitOr => left.bvor(&right),
+            BinOp::BitXor => left.bvxor(&right),
+            _ => unreachable!("non-bitwise operation: {op:?}"),
         }
         .to_int(self.signed)
     }
@@ -134,7 +136,7 @@ pub(crate) fn boost_known_nonnegative(value: &Int<'_>, depth: usize) -> bool {
 
 /// A zero test on an unsigned BV-to-Int conversion is a BV equality. Keeping
 /// it in BV avoids introducing integer arithmetic for a bitwise result.
-pub(crate) fn integer_eq<'z3>(lhs: &Int<'z3>, rhs: &Int<'z3>) -> Bool<'z3> {
+pub(crate) fn boost_integer_eq<'z3>(lhs: &Int<'z3>, rhs: &Int<'z3>) -> Bool<'z3> {
     let bv = if rhs.as_u64() == Some(0) {
         unsigned_bitvector(lhs)
     } else if lhs.as_u64() == Some(0) {
@@ -148,34 +150,29 @@ pub(crate) fn integer_eq<'z3>(lhs: &Int<'z3>, rhs: &Int<'z3>) -> Bool<'z3> {
     }
 }
 
-/// Select a numeric conditional arm when the VM already asserted its guard.
-/// Checked arithmetic flags can appear in constraints as Boolean values or
-/// as an equality on the corresponding MIR 0/1 representation.
-pub(crate) fn known_ite_arm<'z3>(term: &Int<'z3>, assertions: &[Bool<'z3>]) -> Option<Int<'z3>> {
+/// Select an ITE arm when its guard or 0/1 flag is asserted on this path.
+pub(crate) fn boost_known_ite_arm<'z3>(term: &Int<'z3>, assertions: &[Bool<'z3>]) -> Option<Int<'z3>> {
     if term.decl().kind() != DeclKind::ITE {
         return None;
     }
     let guard = term.nth_child(0)?.as_bool()?;
     let not_guard = guard.not();
     let zero = Int::from_u64(term.get_ctx(), 0);
-    let flag_is_zero = guard.ite(&Int::from_u64(term.get_ctx(), 1), &zero)._eq(&zero);
-    let flag_is_one = flag_is_zero.not();
+    let one = Int::from_u64(term.get_ctx(), 1);
+    let flag = guard.ite(&one, &zero);
+    let flag_is_zero = flag._eq(&zero);
+    let flag_is_one = flag._eq(&one);
+    let flag_is_not_zero = flag_is_zero.not();
+    let flag_is_not_one = flag_is_one.not();
     for assertion in assertions.iter().rev() {
-        if *assertion == guard || *assertion == flag_is_one {
+        if *assertion == guard || *assertion == flag_is_one || *assertion == flag_is_not_zero {
             return term.nth_child(1)?.as_int();
         }
-        if *assertion == not_guard || *assertion == flag_is_zero {
+        if *assertion == not_guard || *assertion == flag_is_zero || *assertion == flag_is_not_one {
             return term.nth_child(2)?.as_int();
         }
     }
     None
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum BitwiseOp {
-    And,
-    Or,
-    Xor,
 }
 
 #[derive(Clone, Copy, Debug)]

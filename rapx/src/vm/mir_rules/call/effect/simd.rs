@@ -1,5 +1,5 @@
 use super::*;
-use crate::vm::integer::BitwiseOp;
+use rustc_middle::mir::BinOp;
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(super) fn apply_simd_effect(
@@ -212,9 +212,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             self.z3_ctx,
                             &Int::mul(self.z3_ctx, &[&acc, &lane]),
                         ),
-                        SimdReduceOp::And => layout.bitwise(BitwiseOp::And, &acc, &lane),
-                        SimdReduceOp::Or => layout.bitwise(BitwiseOp::Or, &acc, &lane),
-                        SimdReduceOp::Xor => layout.bitwise(BitwiseOp::Xor, &acc, &lane),
+                        SimdReduceOp::And => layout.bitwise(BinOp::BitAnd, &acc, &lane),
+                        SimdReduceOp::Or => layout.bitwise(BinOp::BitOr, &acc, &lane),
+                        SimdReduceOp::Xor => layout.bitwise(BinOp::BitXor, &acc, &lane),
                         SimdReduceOp::Max => acc.ge(&lane).ite(&acc, &lane),
                         SimdReduceOp::Min => acc.le(&lane).ite(&acc, &lane),
                         SimdReduceOp::All | SimdReduceOp::Any => unreachable!(),
