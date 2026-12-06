@@ -98,7 +98,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let pointee = mir_utils::pointee_ty(value.ty)?;
                     match pointee.kind() {
                         TyKind::Slice(elem) => Some(self.align_sym(*elem)),
-                        TyKind::Str => Some(Int::from_u64(self.z3_ctx, 1)),
+                        TyKind::Str => Some(self.int(1)),
                         TyKind::Dynamic(..) => None,
                         _ => Some(self.align_sym(pointee)),
                     }
@@ -128,7 +128,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let term = if count.z3_term.simplify().as_u64() == Some(0)
                     || left.z3_term == right.z3_term
                 {
-                    Int::from_u64(self.z3_ctx, 0)
+                    self.int(0)
                 } else {
                     let result = Int::fresh_const(self.z3_ctx, "compare_bytes_result");
                     if let Some((min, max, _, _)) = self.integer_limits(ty) {
@@ -187,7 +187,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     return;
                 };
                 if left.z3_term == right.z3_term && left.ty == right.ty {
-                    self.set_local(dest, VmValue::new(Int::from_u64(self.z3_ctx, 1), ty));
+                    self.set_local(dest, VmValue::new(self.int(1), ty));
                 } else if let Some((left_local, right_local)) = self
                     .find_local_by_address(&left.z3_term)
                     .zip(self.find_local_by_address(&right.z3_term))
@@ -200,12 +200,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .local_value(left_local)
                         .zip(self.local_value(right_local))
                 {
-                    let one = Int::from_u64(self.z3_ctx, 1);
-                    let zero = Int::from_u64(self.z3_ctx, 0);
                     let term = left_value
                         .z3_term
                         ._eq(&right_value.z3_term)
-                        .ite(&one, &zero);
+                        .ite(&self.int(1), &self.int(0));
                     self.set_local(dest, VmValue::new(term, ty));
                 } else {
                     let term = self.fresh_integer_input("raw_eq_result", ty);
@@ -306,7 +304,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::ReturnConst { value } => {
                 let dest_ty = self.frame_body().local_decls[dest].ty;
-                let term = Int::from_u64(self.z3_ctx, *value);
+                let term = self.int(*value);
                 let val = VmValue::new(term, dest_ty);
                 self.set_local(dest, val);
             }
@@ -317,19 +315,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 {
                     let elem = mir_utils::pointee_ty(ptr_val.ty)
                         .map(|pointee| self.size_sym(pointee))
-                        .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+                        .unwrap_or_else(|| self.int(1));
                     let byte_off = Int::mul(self.z3_ctx, &[&offset, &elem]);
                     let ptr_plus_off = Int::add(self.z3_ctx, &[&ptr_val.z3_term, &byte_off]);
-                    let zero = Int::from_u64(self.z3_ctx, 0);
                     let pointer_bits = self.tcx.data_layout.pointer_size().bits();
                     let max_value = if pointer_bits >= 64 {
                         u64::MAX
                     } else {
                         (1u64 << pointer_bits) - 1
                     };
-                    let max = Int::from_u64(self.z3_ctx, max_value);
-                    let aligned = ptr_plus_off.rem(&align_val.z3_term)._eq(&zero);
-                    let nonnegative = offset.ge(&zero);
+                    let max = self.int(max_value);
+                    let aligned = ptr_plus_off.rem(&align_val.z3_term)._eq(&self.int(0));
+                    let nonnegative = offset.ge(&self.int(0));
                     let bounded = offset.lt(&align_val.z3_term);
                     let success = Bool::and(self.z3_ctx, &[&aligned, &nonnegative, &bounded]);
                     self.path_state.constraints
@@ -359,7 +356,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let align = args
                         .get(*align_arg)
                         .map(|value| value.z3_term.clone())
-                        .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+                        .unwrap_or_else(|| self.int(1));
                     let (alloc_id, base) = self.allocate_with_kind(
                         size.z3_term.clone(),
                         align,
@@ -378,7 +375,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             ty: dest_ty,
                             provenance: Some(Provenance {
                                 alloc_id,
-                                offset: Int::from_u64(self.z3_ctx, 0),
+                                offset: self.int(0),
                                 offset_kind: None,
                             }),
                             facts: ValueFacts::default(),
@@ -396,7 +393,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.record_unsupported_effect("Deallocate target unavailable");
                 }
                 let ty = self.frame_body().local_decls[dest].ty;
-                let mut result = VmValue::new(Int::from_u64(self.z3_ctx, 0), ty);
+                let mut result = VmValue::new(self.int(0), ty);
                 result.facts.init = true;
                 self.set_local(dest, result);
             }
@@ -405,11 +402,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     (args.get(*pointer_arg), args.get(*size_arg), args.get(*align_arg))
                 {
                     let ty = self.frame_body().local_decls[dest].ty;
-                    let zero = Int::from_u64(self.z3_ctx, 0);
                     // Failed realloc returns null and leaves the original allocation live.
                     let mut failure = self.clone();
                     failure.path_state.inline.pending_states.clear();
-                    failure.set_local(dest, VmValue::new(zero.clone(), ty));
+                    failure.set_local(dest, VmValue::new(self.int(0), ty));
                     self.path_state.inline.pending_states.push(Box::new(failure));
 
                     let old = pointer.provenance_alloc_id();
@@ -417,7 +413,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         size.z3_term.clone(), align.z3_term.clone(), Some(self.tcx.types.u8),
                         AllocKind::Allocator { len: None },
                     );
-                    self.path_state.constraints.assertions.push(base._eq(&zero).not());
+                    self.path_state.constraints.assertions.push(base._eq(&self.int(0)).not());
                     if let Some(old) = old {
                         self.path_state.mem_units[alloc_id.0].content = self.path_state.mem_units[old.0].content.clone();
                         // Reallocation may add elements not covered by the old facts.
@@ -428,7 +424,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.set_local(dest, VmValue {
                         z3_term: base,
                         ty,
-                        provenance: Some(Provenance { alloc_id, offset: Int::from_u64(self.z3_ctx, 0), offset_kind: None }),
+                        provenance: Some(Provenance { alloc_id, offset: self.int(0), offset_kind: None }),
                         facts: ValueFacts::default(),
                         source: ValueSource::None,
                     });
@@ -440,7 +436,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let elem_ty = crate::analysis::dataflow::call_summary::effects::vec_elem_ty(dest_ty);
                 let heap_align = elem_ty
                     .map(|ty| self.align_sym(ty))
-                    .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+                    .unwrap_or_else(|| self.int(1));
                 let known_len = args
                     .first()
                     .and_then(|v| v.provenance.as_ref())
@@ -484,10 +480,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let size = if let Some(len) = &known_len {
                     let elem_size = elem_ty
                         .map(|ty| self.size_sym(ty))
-                        .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+                        .unwrap_or_else(|| self.int(1));
                     Int::mul(self.z3_ctx, &[len, &elem_size])
                 } else {
-                    Int::from_u64(self.z3_ctx, i64::MAX as u64)
+                    self.int(i64::MAX as u64)
                 };
                 let (alloc_id, base) = self.allocate_with_kind(size, heap_align, elem_ty, AllocKind::External);
                 if let Some(len) = &known_len {
@@ -576,7 +572,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 ty: dest_ty,
                 provenance: dest_alloc_id.map(|stack_id| Provenance {
                     alloc_id: stack_id,
-                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset: self.int(0),
                     offset_kind: None,
                 }),
                 facts: ValueFacts {
@@ -599,7 +595,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ty: elem_ty.unwrap_or(dest_ty),
             provenance: Some(Provenance {
                 alloc_id,
-                offset: Int::from_u64(self.z3_ctx, 0),
+                offset: self.int(0),
                 offset_kind: None,
             }),
             facts: ValueFacts {

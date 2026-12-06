@@ -114,7 +114,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let param_ty = self.tcx.type_of(param.def_id).instantiate_identity();
                 let param_ty = param_ty.skip_norm_wip();
                 Some(match value {
-                    Some(value) => Int::from_u64(self.z3_ctx, value),
+                    Some(value) => self.int(value),
                     None => Int::new_const(self.z3_ctx, format!("const_{:?}", rustc_middle::mir::Const::Ty(param_ty, actual_const))),
                 })
             }
@@ -181,9 +181,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ContractExpr::AlignOf(ty) => {
                 let align = self.align_of_ty(*ty);
                 if align > 0 {
-                    Some(Int::from_u64(self.z3_ctx, align.max(1)))
+                    Some(self.int(align.max(1)))
                 } else {
-                    Some(Int::from_u64(self.z3_ctx, 0))
+                    Some(self.int(0))
                 }
             }
             ContractExpr::StrongRefCount { ptr, field_path } => {
@@ -363,7 +363,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 Some(
                     mir_utils::const_int_from_debug(&const_text)
-                        .map(|v| Int::from_u64(self.z3_ctx, v))
+                        .map(|v| self.int(v))
                         .unwrap_or_else(|| Int::new_const(self.z3_ctx, format!("const_{:?}", c.const_))),
                 )
             }

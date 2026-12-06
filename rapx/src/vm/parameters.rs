@@ -56,7 +56,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         self.init_reference_param(local);
                     }
                     TyKind::RawPtr(pointee, _) => {
-                        let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+                        let max_size = self.int(i64::MAX as u64);
                         let pointee_align = self.align_sym(*pointee);
                         let (alloc_id, base) = self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External);
                         let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
@@ -65,7 +65,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             ty,
                             provenance: Some(Provenance {
                                 alloc_id,
-                                offset: Int::from_u64(self.z3_ctx, 0),
+                                offset: self.int(0),
                                 offset_kind: None,
                             }),
                             facts: invariants,
@@ -138,7 +138,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let align = self.align_sym(*elem_ty);
         let size = self.size_sym(*elem_ty);
         let len_term = mir_utils::eval_array_len(self.tcx, const_len)
-            .map_or_else(|| self.const_len_term(const_len), |len| Int::from_u64(self.z3_ctx, len));
+            .map_or_else(|| self.const_len_term(const_len), |len| self.int(len));
         let (alloc_id, base) = self.allocate_slice(len_term.clone(), size, align, Some(*elem_ty));
         self.content_mut(alloc_id).facts.init = true;
         self.path_state.current_frame.local_alloc.insert(local, alloc_id);
@@ -155,7 +155,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 ty,
                 provenance: Some(Provenance {
                     alloc_id,
-                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset: self.int(0),
                     offset_kind: None,
                 }),
                 facts: ValueFacts { init: true, ..Default::default() },
@@ -206,7 +206,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ty,
             provenance: Some(Provenance {
                 alloc_id,
-                offset: Int::from_u64(self.z3_ctx, 0),
+                offset: self.int(0),
                 offset_kind: None,
             }),
             facts,

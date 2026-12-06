@@ -71,9 +71,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.set_opaque_return(dest);
                     return;
                 };
-                let zero = Int::from_u64(self.z3_ctx, 0);
                 for (index, condition) in lanes.into_iter().enumerate() {
-                    let mut value = VmValue::new(condition.ite(&true_value, &zero), elem_ty);
+                    let mut value = VmValue::new(condition.ite(&true_value, &self.int(0)), elem_ty);
                     value.facts.init = true;
                     self.set_field_value(dest, vec![0, index], value);
                 }
@@ -184,16 +183,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.set_opaque_return(dest);
                     return;
                 };
-                let zero = Int::from_u64(self.z3_ctx, 0);
                 let result = if matches!(op, SimdReduceOp::All | SimdReduceOp::Any) {
-                    let conditions: Vec<_> = lanes.iter().map(|lane| lane._eq(&zero).not()).collect();
+                    let conditions: Vec<_> = lanes.iter().map(|lane| lane._eq(&self.int(0)).not()).collect();
                     let conditions: Vec<_> = conditions.iter().collect();
                     let condition = if matches!(op, SimdReduceOp::All) {
                         Bool::and(self.z3_ctx, &conditions)
                     } else {
                         Bool::or(self.z3_ctx, &conditions)
                     };
-                    condition.ite(&Int::from_u64(self.z3_ctx, 1), &zero)
+                    condition.ite(&self.int(1), &self.int(0))
                 } else {
                     let mut terms = lanes.into_iter();
                     let first = if let Some(index) = initial_arg {
@@ -401,18 +399,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.set_opaque_return(dest);
                     return;
                 };
-                let zero = Int::from_u64(self.z3_ctx, 0);
-                let mut mask = zero.clone();
+                let mut mask = self.int(0);
                 for (index, lane) in lanes.into_iter().enumerate() {
                     let bit = if self.tcx.data_layout.endian == rustc_abi::Endian::Little {
                         index
                     } else {
                         len - 1 - index
                     };
-                    let weight = Int::from_u64(self.z3_ctx, 1_u64 << bit);
+                    let weight = self.int(1_u64 << bit);
                     mask = Int::add(
                         self.z3_ctx,
-                        &[&mask, &lane._eq(&zero).not().ite(&weight, &zero)],
+                        &[&mask, &lane._eq(&self.int(0)).not().ite(&weight, &self.int(0))],
                     );
                 }
                 let dest_ty = self.frame_body().local_decls[dest].ty;

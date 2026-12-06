@@ -15,7 +15,7 @@ use crate::vm::state::VmExecutor;
 use rustc_middle::ty::{Ty, TyKind};
 use z3::{
     SatResult, Solver,
-    ast::{Ast, Int},
+    ast::Ast,
 };
 
 use super::PropertyChecker;
@@ -309,7 +309,7 @@ impl PropertyChecker {
                     let Ok(expected) = u64::try_from(*c) else {
                         return CheckResult::Unknown(UnknownReason::Unimplemented);
                     };
-                    let equal = size._eq(&Int::from_u64(vm_state.z3_ctx, expected));
+                    let equal = size._eq(&vm_state.int(expected));
                     let solver = Solver::new(vm_state.z3_ctx);
                     vm_state.assert_all(&solver);
                     solver.push();

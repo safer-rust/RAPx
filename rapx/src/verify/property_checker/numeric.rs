@@ -158,7 +158,6 @@ impl PropertyChecker {
         let Some(layout) = vm_state.integer_layout(elem_ty) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let zero = Int::from_u64(vm_state.z3_ctx, 0);
         let all_ones = if layout.signed { Int::from_i64(vm_state.z3_ctx, -1) } else { layout.max(vm_state.z3_ctx) };
         let mut invalid = Vec::with_capacity(len);
         for index in 0..len {
@@ -166,7 +165,7 @@ impl PropertyChecker {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
             invalid.push(Bool::and(vm_state.z3_ctx, &[
-                &lane.z3_term._eq(&zero).not(),
+                &lane.z3_term._eq(&vm_state.int(0)).not(),
                 &lane.z3_term._eq(&all_ones).not(),
             ]));
         }
@@ -380,16 +379,15 @@ impl PropertyChecker {
                     self.eval_contract_expr(vm_state, checkpoint, lhs),
                     self.eval_contract_expr(vm_state, checkpoint, rhs),
                 ) {
-                    let zero = Int::from_u64(vm_state.z3_ctx, 0);
                     let mul_term = Int::mul(vm_state.z3_ctx, &[&l.div(&r), &r]);
                     // Contract division is mathematical Z3 Int division, whose
                     // matching remainder is modulo, including negative divisors.
                     // No identity is valid for a zero divisor.
                     let rem_term = l.modulo(&r);
                     let sum_term = Int::add(vm_state.z3_ctx, &[&mul_term, &rem_term]);
-                    let nonzero = r._eq(&zero).not();
+                    let nonzero = r._eq(&vm_state.int(0)).not();
                     solver.assert(&nonzero.implies(&l._eq(&sum_term)));
-                    solver.assert(&nonzero.implies(&rem_term.ge(&zero)));
+                    solver.assert(&nonzero.implies(&rem_term.ge(&vm_state.int(0))));
                 }
             }
             ContractExpr::Binary {

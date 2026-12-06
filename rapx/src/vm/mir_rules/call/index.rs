@@ -85,10 +85,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             base_len,
             output_len,
         } = plan;
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        self.path_state.constraints.assertions.push(start.ge(&zero));
+        self.path_state.constraints.assertions.push(start.ge(&self.int(0)));
         if let Some(len) = output_len {
-            self.path_state.constraints.assertions.push(len.ge(&zero));
+            self.path_state.constraints.assertions.push(len.ge(&self.int(0)));
             self.path_state.constraints
                 .assertions
                 .push((&start + &len).le(&base_len));

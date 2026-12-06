@@ -155,7 +155,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                     (0..size).fold(0_u64, |bits, index| bits | (byte_value << (8 * index)))
                 };
-                let mut value = VmValue::new(Int::from_u64(self.z3_ctx, value_bits), ty);
+                let mut value = VmValue::new(self.int(value_bits), ty);
                 value.facts.init = true;
                 self.write_through_pointer(pointer, Vec::new(), value);
                 if let Some(local) = local

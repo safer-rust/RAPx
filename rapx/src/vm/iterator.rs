@@ -50,7 +50,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         match elem_ty {
             Some(t) => self.size_sym_read(t),
-            None => Int::from_u64(self.z3_ctx, 1),
+            None => self.int(1),
         }
     }
 
@@ -72,7 +72,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let elem_of = |p: &Provenance<'z3>| -> Option<Int<'z3>> {
             match &p.offset_kind {
                 Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
-                Some(OffsetKind::Field) | None => Some(Int::from_u64(self.z3_ctx, 0)),
+                Some(OffsetKind::Field) | None => Some(self.int(0)),
                 _ => None,
             }
         };
@@ -121,7 +121,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let element = |prov: &Provenance<'z3>| match &prov.offset_kind {
             Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
             None | Some(OffsetKind::Field) if prov.offset.simplify().as_u64() == Some(0) => {
-                Some(Int::from_u64(self.z3_ctx, 0))
+                Some(self.int(0))
             }
             _ => None,
         };
@@ -146,7 +146,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let Some((left, right)) = element(lp).zip(element(rp))
         {
             let positive = self.path_state.constraints.term_caches.non_zst.contains(&stride)
-                || self.path_implies(&stride.gt(&Int::from_u64(self.z3_ctx, 0)));
+                || self.path_implies(&stride.gt(&self.int(0)));
             if positive {
                 self.path_state.constraints.term_caches.non_zst.insert(stride);
                 let eq = left._eq(&right);
@@ -223,10 +223,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(buffer) = self.iter_buffer(iter_local) else {
             return;
         };
-        let one = Int::from_u64(self.z3_ctx, 1);
         let (new_offset, base_len) =
             match self.path_state.constraints.term_caches.iter_ptr_offset.get(&iter_key) {
-                Some((_, prev, base)) => (Int::add(self.z3_ctx, &[prev, &one]), base.clone()),
+                Some((_, prev, base)) => (Int::add(self.z3_ctx, &[prev, &self.int(1)]), base.clone()),
                 None => {
                     let base = self
                         .field_value(iter_local, &[1])
@@ -235,7 +234,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
                             _ => None,
                         });
-                    (one.clone(), base)
+                    (self.int(1), base)
                 }
             };
         if let Some(e) = &base_len {

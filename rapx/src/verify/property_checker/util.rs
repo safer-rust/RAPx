@@ -175,12 +175,10 @@ impl PropertyChecker {
         on_sat: CheckResult,
     ) -> CheckResult {
         let solver = Solver::new(vm_state.z3_ctx);
-        let zero = Int::from_u64(vm_state.z3_ctx, 0);
-        let one = Int::from_u64(vm_state.z3_ctx, 1);
 
         solver.push();
         vm_state.assert_all(&solver);
-        solver.assert(&elem_size._eq(&zero));
+        solver.assert(&elem_size._eq(&vm_state.int(0)));
         solver.assert(goal_negated);
         let r_zst = crate::vm::integer::check(&solver);
         let zst_reason = (r_zst == SatResult::Unknown).then(|| UnknownReason::from_solver(&solver));
@@ -188,7 +186,7 @@ impl PropertyChecker {
 
         solver.push();
         vm_state.assert_all(&solver);
-        solver.assert(&elem_size.ge(&one));
+        solver.assert(&elem_size.ge(&vm_state.int(1)));
         solver.assert(goal_negated);
         let r_non_zst = if crate::vm::integer::prove_symbolic_division_bound(
             &solver,
@@ -222,7 +220,7 @@ impl PropertyChecker {
         match arg {
             PropertyArg::Expr(ContractExpr::Const(n)) | PropertyArg::ForEach(ContractExpr::Const(n))
                 if *n <= u64::MAX as u128 => {
-                Some(Int::from_u64(vm_state.z3_ctx, *n as u64))
+                Some(vm_state.int(*n as u64))
             }
             PropertyArg::Expr(ContractExpr::Place(cp)) | PropertyArg::ForEach(ContractExpr::Place(cp)) => {
                 vm_state.contract_place_term_at(checkpoint, cp)
@@ -267,7 +265,7 @@ impl PropertyChecker {
             .args()
             .get(count_arg)
             .and_then(|arg| self.resolve_arg_term(vm_state, checkpoint, arg))
-            .unwrap_or_else(|| Int::from_u64(vm_state.z3_ctx, 1));
+            .unwrap_or_else(|| vm_state.int(1));
         vm_state.access_bytes(value, required_ty, count)
     }
 

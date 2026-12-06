@@ -138,7 +138,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .and_then(|(dest, base, index)| self.local_value(index).cloned().map(|value| (dest, base, index, value)))
                     .or_else(|| slice_offset_literal(property).and_then(|(dest, base, index)| {
                         let index = u64::try_from(index).ok()?;
-                        Some((dest, base, dest, VmValue::new(Int::from_u64(self.z3_ctx, index), self.tcx.types.usize)))
+                        Some((dest, base, dest, VmValue::new(self.int(index), self.tcx.types.usize)))
                     }));
                 if let Some((dest, base_local, index_local, index)) = offset
                     && let Some(base) = self.local_value(base_local).cloned()
@@ -373,18 +373,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.content_mut(id).facts.cstr_trusted = true;
         // A valid C string includes at least its terminating byte, even when
         // the explicit length expression could not be resolved.
-        let one = Int::from_u64(self.z3_ctx, 1);
-        self.path_state.constraints.assertions.push(self.alloc(id).size.ge(&one));
+        self.path_state.constraints.assertions.push(self.alloc(id).size.ge(&self.int(1)));
         if let Some(n) = property.args().get(1).and_then(|a| match a {
             PropertyArg::Expr(ContractExpr::Const(_)) | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
             a => self.resolve_contract_count(a),
         }) {
-            let one = Int::from_u64(self.z3_ctx, 1);
-            self.path_state.constraints.assertions.push(n.ge(&one));
+            self.path_state.constraints.assertions.push(n.ge(&self.int(1)));
             self.path_state.constraints.assertions.push(self.alloc(id).size.ge(&n));
-            let zero = Int::from_u64(self.z3_ctx, 0);
-            let terminal = Int::sub(self.z3_ctx, &[&n, &one]);
-            self.byte_write(id, &terminal, &zero);
+            let terminal = Int::sub(self.z3_ctx, &[&n, &self.int(1)]);
+            self.byte_write(id, &terminal, &self.int(0));
         }
     }
 
@@ -422,11 +419,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // Legacy placeholder for struct fields and generic elements.
             // assert_allocated_fact records the contract's finite byte range;
             // the placeholder itself supplies no coverage evidence.
-            let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+            let max_size = self.int(i64::MAX as u64);
             self.allocate_with_kind(max_size, heap_align.clone(), Some(elem_ty), AllocKind::External)
         } else {
-            let elem_sz = Int::from_u64(self.z3_ctx, elem_sz_raw);
-            let count = count_term.unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+            let elem_sz = self.int(elem_sz_raw);
+            let count = count_term.unwrap_or_else(|| self.int(1));
             let total = Int::mul(self.z3_ctx, &[&count, &elem_sz]);
             self.allocate_with_kind(total, heap_align, Some(elem_ty), AllocKind::External)
         };
@@ -436,7 +433,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ty: val_ty,
             provenance: Some(Provenance {
                 alloc_id: heap_id,
-                offset: Int::from_u64(self.z3_ctx, 0),
+                offset: self.int(0),
                 offset_kind: None,
             }),
             facts: ValueFacts {
@@ -481,14 +478,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(len) => len,
                 None => return,
             },
-            None => Int::from_u64(self.z3_ctx, 1),
+            None => self.int(1),
         };
         // Preserve only the range supplied by the contract. It does not
         // establish the size of the entire allocation.
         let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);
         // The range lies in one allocation, which is at most `isize::MAX` bytes.
-        let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
-        self.path_state.constraints.assertions.push(bytes.le(&isize_max));
+        self.path_state.constraints.assertions.push(bytes.le(&self.isize_max()));
         let range = AllocBoundFact::Bytes { address: value.z3_term, size: bytes };
         self.alloc_mut(alloc_id).record_bound(range);
     }
@@ -699,9 +695,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let slice_val = slice_local.and_then(|loc| self.local_value(loc));
         let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else { return };
-        let zero = Int::from_u64(self.z3_ctx, 0);
         for (_, term) in &byte_vals {
-            self.path_state.constraints.assertions.push(term.ge(&zero));
+            self.path_state.constraints.assertions.push(term.ge(&self.int(0)));
             self.path_state.constraints.assertions.push(term.lt(&len));
         }
     }
@@ -838,7 +833,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         expr: &ContractExpr<'tcx>,
     ) -> Option<Int<'z3>> {
         match expr {
-            ContractExpr::Const(v) => Some(Int::from_u64(self.z3_ctx, *v as u64)),
+            ContractExpr::Const(v) => Some(self.int(*v as u64)),
             ContractExpr::SizeOf(ty) => Some(self.contract_size_of(*ty)),
             ContractExpr::AlignOf(ty) => Some(self.align_sym_read(*ty)),
             ContractExpr::Place(cp) => {
@@ -899,7 +894,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if align_u64.is_some() {
                     self.path_state.constraints
                         .assertions
-                        .push(val.z3_term.rem(&align)._eq(&Int::from_u64(self.z3_ctx, 0)));
+                        .push(val.z3_term.rem(&align)._eq(&self.int(0)));
                 }
             }
         }
@@ -979,7 +974,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .args()
             .get(2)
             .and_then(|a| self.resolve_contract_count(a))
-            .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+            .unwrap_or_else(|| self.int(1));
         let Some(alloc_id) = self.for_each_target_alloc(property) else {
             return;
         };
@@ -1157,14 +1152,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         }
-        Some(Int::from_u64(self.z3_ctx, slots.len() as u64))
+        Some(self.int(slots.len() as u64))
     }
 
     /// Update the materialized header when a shared owner is dropped.
     pub(crate) fn decrement_strong_ref_count(&mut self, pointer: &VmValue<'z3, 'tcx>, owner_ty: Ty<'tcx>) {
         let Some((alloc_id, view_ty, path, count)) = self.strong_ref_count_field(pointer, owner_ty) else { return; };
         let Some(mut value) = self.load_value(alloc_id, view_ty, &path).cloned() else { return; };
-        value.z3_term = &count - Int::from_u64(self.z3_ctx, 1);
+        value.z3_term = &count - self.int(1);
         self.store_value(alloc_id, view_ty, path, value);
     }
 
@@ -1327,8 +1322,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             BinOp::Sub => Some(Int::sub(self.z3_ctx, &[left, right])),
             BinOp::Mul => Some(Int::mul(self.z3_ctx, &[left, right])),
             BinOp::Div | BinOp::Rem => {
-                let zero = Int::from_u64(self.z3_ctx, 0);
-                if !self.path_implies(&right._eq(&zero).not()) {
+                if !self.path_implies(&right._eq(&self.int(0)).not()) {
                     return None;
                 }
                 let quotient = left.div(right);
@@ -1344,10 +1338,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn contract_unary_term(&self, op: UnaryOp, value: &Int<'z3>) -> Int<'z3> {
-        let zero = Int::from_u64(self.z3_ctx, 0);
         match op {
-            UnaryOp::Not => value._eq(&zero).ite(&Int::from_u64(self.z3_ctx, 1), &zero),
-            UnaryOp::Neg => Int::sub(self.z3_ctx, &[&zero, value]),
+            UnaryOp::Not => value._eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
+            UnaryOp::Neg => Int::sub(self.z3_ctx, &[&self.int(0), value]),
         }
     }
 

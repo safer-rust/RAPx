@@ -162,19 +162,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             TyKind::Slice(elem_ty) => {
                 let len = self.fresh_integer_input("slice_len", self.tcx.types.usize);
                 let size = self.size_sym(*elem_ty);
-                let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
                 // Bound total bytes; a ZST slice can have `usize::MAX` elements.
                 let byte_size = Int::mul(self.z3_ctx, &[&len, &size]);
-                self.path_state.constraints.assertions.push(byte_size.le(&isize_max));
-                if let TyKind::Array(inner_ty, count) = elem_ty.kind() {
-                    let inner_size = self.size_sym(*inner_ty);
-                    let count = self.const_len_term(count);
-                    let zero = Int::from_u64(self.z3_ctx, 0);
-                    self.path_state.constraints.assertions.push(count.ge(&zero));
-                    let flat_len = Int::mul(self.z3_ctx, &[&len, &count]);
-                    let bounded = inner_size.gt(&zero).implies(&flat_len.le(&isize_max));
-                    self.path_state.constraints.assertions.push(bounded);
-                }
+                self.path_state.constraints.assertions.push(byte_size.le(&self.isize_max()));
                 let align = self.align_sym(*elem_ty);
                 self.allocate_slice(len, size, align, Some(*elem_ty))
             }
@@ -215,7 +205,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.allocate_typed_referent(pointee_ty)
         } else {
             let align = self.align_sym(elem_ty);
-            let max_size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+            let max_size = self.int(i64::MAX as u64);
             self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External)
         };
         let initialized = !crate::def_ids::strips_to_maybe_uninit(pointee_ty);
@@ -231,7 +221,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 ty: field_ty,
                 provenance: Some(Provenance {
                     alloc_id,
-                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset: self.int(0),
                     offset_kind: None,
                 }),
                 facts: ValueFacts {
@@ -269,16 +259,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let tail = self.unsized_tail_layout(pointee);
         let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
         let size = if let (Some((elem, offset, align)), Some(len)) = (tail, tail_len.as_ref()) {
-            self.path_state.constraints.assertions.push(len.ge(&Int::from_u64(self.z3_ctx, 0)));
+            self.path_state.constraints.assertions.push(len.ge(&self.int(0)));
             let data_size = Int::mul(self.z3_ctx, &[len, &self.size_sym(elem)]);
             // The complete DST includes padding up to its aggregate alignment.
-            let rounded = Int::add(self.z3_ctx, &[&Int::from_u64(self.z3_ctx, offset + align - 1), &data_size]);
-            let align = Int::from_u64(self.z3_ctx, align);
+            let rounded = Int::add(self.z3_ctx, &[&self.int(offset + align - 1), &data_size]);
+            let align = self.int(align);
             Int::mul(self.z3_ctx, &[&rounded.div(&align), &align])
         } else {
-            Int::from_u64(self.z3_ctx, i64::MAX as u64)
+            self.int(i64::MAX as u64)
         };
-        let (alloc_id, _) = self.allocate_with_kind(size, Int::from_u64(self.z3_ctx, 1), Some(pointee), AllocKind::External);
+        let (alloc_id, _) = self.allocate_with_kind(size, self.int(1), Some(pointee), AllocKind::External);
         if let Some(len) = tail_len {
             self.alloc_mut(alloc_id).set_slice_len(len);
         }
@@ -289,7 +279,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ty: field_ty,
             provenance: Some(Provenance {
                 alloc_id,
-                offset: Int::from_u64(self.z3_ctx, 0),
+                offset: self.int(0),
                 offset_kind: None,
             }),
             facts: ValueFacts { init: true, ..Default::default() },
@@ -387,14 +377,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
     fn term_from_bytes(&self, alloc_id: AllocId, offset: usize, size: usize) -> Option<Int<'z3>> {
-        let mut term = Int::from_u64(self.z3_ctx, 0);
-        let radix = Int::from_u64(self.z3_ctx, 256);
+        let mut term = self.int(0);
+        let radix = self.int(256);
         for j in (0..size).rev() {
             let off = offset + j;
             if !self.is_byte_init(alloc_id, off) {
                 return None;
             }
-            let b = self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, off as u64));
+            let b = self.byte_read(alloc_id, &self.int(off as u64));
             term = Int::add(self.z3_ctx, &[&Int::mul(self.z3_ctx, &[&term, &radix]), &b]);
         }
         Some(term)
@@ -433,15 +423,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             let mut value = if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
-                let align = Int::from_u64(self.z3_ctx, 1);
-                let size = Int::from_u64(self.z3_ctx, i64::MAX as u64);
+                let align = self.int(1);
+                let size = self.int(i64::MAX as u64);
                 let (field_alloc, _) = self.allocate_with_kind(size, align, Some(pointee), AllocKind::External);
                 self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
                 let mut value = VmValue::new(term, field_ty);
                 value.provenance = Some(Provenance {
                     alloc_id: field_alloc,
-                    offset: Int::from_u64(self.z3_ctx, 0),
+                    offset: self.int(0),
                     offset_kind: None,
                 });
                 value.source = source;
@@ -473,7 +463,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let mut value = VmValue::new(base, field_ty);
                         value.provenance = Some(Provenance {
                             alloc_id: field_alloc,
-                            offset: Int::from_u64(self.z3_ctx, 0),
+                            offset: self.int(0),
                             offset_kind: None,
                         });
                         value
@@ -521,7 +511,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         mir_utils::const_operand_bytes(self.tcx, operand)
                             .or_else(|| self.trace_to_const_bytes(operand));
                     if let Some(bytes) = bytes_opt {
-                        let size = z3::ast::Int::from_u64(self.z3_ctx, bytes.len() as u64);
+                        let size = self.int(bytes.len() as u64);
                         let align = self.align_sym(pointee_ty);
                         let (alloc_id, base) = self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
                         self.content_mut(alloc_id).facts.init = true;
@@ -531,13 +521,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             self.record_byte_value(
                                 alloc_id,
                                 i,
-                                z3::ast::Int::from_u64(self.z3_ctx, b as u64),
+                                self.int(b as u64),
                             );
                         }
                         val.z3_term = base;
                         val.provenance = Some(Provenance {
                             alloc_id,
-                            offset: z3::ast::Int::from_u64(self.z3_ctx, 0),
+                            offset: self.int(0),
                             offset_kind: None,
                         });
                         val.facts = ValueFacts {
@@ -757,14 +747,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         len: Int<'z3>,
         elem_size: Int<'z3>,
     ) {
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        self.path_state.constraints.assertions.push(len.ge(&zero));
+        self.path_state.constraints.assertions.push(len.ge(&self.int(0)));
         self.path_state.constraints.assertions.push(len.le(&cap));
-        self.path_state.constraints.assertions.push(cap.ge(&zero));
+        self.path_state.constraints.assertions.push(cap.ge(&self.int(0)));
         // A Vec's capacity in bytes cannot exceed isize::MAX.
-        let isize_max = Int::from_u64(self.z3_ctx, isize::MAX as u64);
         self.path_state.constraints.assertions
-            .push(Int::mul(self.z3_ctx, &[&cap, &elem_size]).le(&isize_max));
+            .push(Int::mul(self.z3_ctx, &[&cap, &elem_size]).le(&self.isize_max()));
     }
 
     /// Return the symbolic term and Rust type of a const generic parameter.

@@ -15,11 +15,10 @@ use crate::util::mir_utils;
 
 pub(crate) fn exec_assume<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, operand: &Operand<'tcx>) {
     let value = state.value_of_operand(operand);
-    let zero = Int::from_u64(state.z3_ctx, 0);
     state.path_state
         .constraints
         .assertions
-        .push(value.z3_term._eq(&zero).not());
+        .push(value.z3_term._eq(&state.int(0)).not());
 }
 
 pub(crate) fn refine_contract_method_const<'z3, 'tcx>(
@@ -396,7 +395,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         {
             value.provenance = Some(Provenance {
                 alloc_id: state.path_state.current_frame.local_alloc[&place.local],
-                offset: Int::from_u64(state.z3_ctx, 0),
+                offset: state.int(0),
                 offset_kind: None,
             });
         }
@@ -455,7 +454,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             let dest_alloc = state.path_state.current_frame.local_alloc[&place.local];
             wv.provenance = Some(Provenance {
                 alloc_id: dest_alloc,
-                offset: Int::from_u64(state.z3_ctx, 0),
+                offset: state.int(0),
                 offset_kind: None,
             });
             state.set_local(place.local, wv);
@@ -745,8 +744,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if element_size > 0 {
                 let start = provenance
                     .offset
-                    .div(&Int::from_u64(self.z3_ctx, element_size));
-                let count = Int::from_u64(self.z3_ctx, self.size_of_ty(array_ty) / element_size);
+                    .div(&self.int(element_size));
+                let count = self.int(self.size_of_ty(array_ty) / element_size);
                 let end = Int::add(self.z3_ctx, &[&start, &count]);
                 let retained = self
                     .content(provenance.alloc_id)
@@ -813,7 +812,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     )
                 {
                     for (element, old) in elements.into_iter().enumerate() {
-                        let selected = index_term._eq(&Int::from_u64(self.z3_ctx, element as u64));
+                        let selected = index_term._eq(&self.int(element as u64));
                         let updated =
                             VmValue::new(selected.ite(&value.z3_term, &old.z3_term), value.ty);
                         self.set_field_value(place.local, vec![element], updated);

@@ -152,7 +152,7 @@ impl PropertyChecker {
                 }
                 vm_state.align_sym_read(resolved)
             }
-            None => Int::from_u64(vm_state.z3_ctx, 1),
+            None => vm_state.int(1),
         };
         if align.simplify().as_u64() == Some(1) {
             return CheckResult::ProvedByRule;
@@ -284,7 +284,6 @@ impl PropertyChecker {
                         }
         }
         let align_term = align;
-        let zero = Int::from_u64(vm_state.z3_ctx, 0);
         let local = Solver::new(vm_state.z3_ctx);
         local.push();
         if let Some(ref prov) = value.provenance {
@@ -294,23 +293,23 @@ impl PropertyChecker {
                     .z3_term
                     ._eq(&Int::add(vm_state.z3_ctx, &[&alloc.base, &prov.offset])),
             );
-            local.assert(&alloc.base._eq(&zero).not());
-            local.assert(&alloc.base.ge(&zero));
+            local.assert(&alloc.base._eq(&vm_state.int(0)).not());
+            local.assert(&alloc.base.ge(&vm_state.int(0)));
             if alloc.align.simplify().as_u64() != Some(1) {
-                local.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
+                local.assert(&alloc.base.rem(&alloc.align)._eq(&vm_state.int(0)));
             }
         }
         if let ValueSource::ExposedAddress { address, provenance } = &value.source {
             let alloc = vm_state.alloc(provenance.alloc_id);
             local.assert(&address._eq(&Int::add(vm_state.z3_ctx, &[&alloc.base, &provenance.offset])));
-            local.assert(&alloc.base.ge(&zero));
-            local.assert(&alloc.base._eq(&zero).not());
+            local.assert(&alloc.base.ge(&vm_state.int(0)));
+            local.assert(&alloc.base._eq(&vm_state.int(0)).not());
             if alloc.align.simplify().as_u64() != Some(1) {
-                local.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
+                local.assert(&alloc.base.rem(&alloc.align)._eq(&vm_state.int(0)));
             }
         }
         if let Some(known_align) = value.facts.align_n.as_ref() {
-            local.assert(&value.z3_term.rem(known_align)._eq(&zero));
+            local.assert(&value.z3_term.rem(known_align)._eq(&vm_state.int(0)));
         }
         vm_state.assert_path_constraints(&local);
         let operand = match align_term.simplify().as_u64() {
@@ -319,7 +318,7 @@ impl PropertyChecker {
             }
             _ => value.z3_term.clone(),
         };
-        let negated = operand.rem(&align_term)._eq(&zero).not();
+        let negated = operand.rem(&align_term)._eq(&vm_state.int(0)).not();
         local.assert(&negated);
         let r = match local.check() {
             z3::SatResult::Sat
@@ -368,7 +367,6 @@ impl PropertyChecker {
             }
         let solver = Solver::new(vm_state.z3_ctx);
         solver.push();
-        let zero = Int::from_u64(vm_state.z3_ctx, 0);
         if let Some(ref prov) = value.provenance {
             let alloc = vm_state.alloc(prov.alloc_id);
             solver.assert(
@@ -376,14 +374,14 @@ impl PropertyChecker {
                     .z3_term
                     ._eq(&Int::add(vm_state.z3_ctx, &[&alloc.base, &prov.offset])),
             );
-            solver.assert(&alloc.base.ge(&zero));
+            solver.assert(&alloc.base.ge(&vm_state.int(0)));
             if alloc.align.simplify().as_u64() != Some(1) {
-                solver.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
+                solver.assert(&alloc.base.rem(&alloc.align)._eq(&vm_state.int(0)));
             }
         }
         vm_state.assert_path_constraints(&solver);
-        let align_term = Int::from_u64(vm_state.z3_ctx, align);
-        solver.assert(&value.z3_term.rem(&align_term)._eq(&zero).not());
+        let align_term = vm_state.int(align);
+        solver.assert(&value.z3_term.rem(&align_term)._eq(&vm_state.int(0)).not());
         let r = solver.check() == SatResult::Unsat;
         solver.pop(1);
         r
@@ -410,10 +408,9 @@ impl PropertyChecker {
         // derived `non_null` flag, but the `&T` produced by this very deref
         // shares the source pointer's term and is marked non-null — using it
         // would circularly "prove" `NonNull` on the pointer being dereferenced.
-        let zero = Int::from_u64(vm_state.z3_ctx, 0);
         let local = Solver::new(vm_state.z3_ctx);
         vm_state.assert_path_constraints(&local);
-        self.smt_check(&local, &value.z3_term._eq(&zero))
+        self.smt_check(&local, &value.z3_term._eq(&vm_state.int(0)))
     }
 
     pub(super) fn check_null<'z3, 'tcx>(
@@ -636,7 +633,7 @@ impl PropertyChecker {
         {
             let field_size = mir_utils::pointee_ty(value.ty)
                 .map(|ty| vm_state.size_sym_read(ty))
-                .unwrap_or_else(|| Int::from_u64(vm_state.z3_ctx, 1));
+                .unwrap_or_else(|| vm_state.int(1));
             let solver = Solver::new(vm_state.z3_ctx);
             solver.push();
             vm_state.assert_all(&solver);
@@ -858,11 +855,10 @@ impl PropertyChecker {
                 && vm_state.content(id).facts.written_pointee_ty
                     == requested_ty.or_else(|| mir_utils::pointee_ty(value.ty))
             {
-                let one = Int::from_u64(vm_state.z3_ctx, 1);
                 let count = property.args().get(2)
                     .and_then(|arg| self.resolve_arg_term(vm_state, checkpoint, arg))
-                    .unwrap_or_else(|| one.clone());
-                if vm_state.path_implies(&count.le(&one)) {
+                    .unwrap_or_else(|| vm_state.int(1));
+                if vm_state.path_implies(&count.le(&vm_state.int(1))) {
                     return CheckResult::ProvedByRule;
                 }
             }
@@ -1074,8 +1070,7 @@ impl PropertyChecker {
                 }
                 let solver = Solver::new(vm_state.z3_ctx);
                 vm_state.assert_path_constraints(&solver);
-                let zero = Int::from_u64(vm_state.z3_ctx, 0);
-                return self.smt_check(&solver, &vm_state.alloc(root_id).base._eq(&zero));
+                return self.smt_check(&solver, &vm_state.alloc(root_id).base._eq(&vm_state.int(0)));
             }
             if !vm_state.alloc(root_id).is_raw_storage() && !vm_state.alloc(root_id).dead {
                 return CheckResult::ProvedByRule;

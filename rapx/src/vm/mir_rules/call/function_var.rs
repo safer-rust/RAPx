@@ -157,10 +157,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         let term = Int::fresh_const(self.z3_ctx, "function_var_result");
         if matches!(ty.kind(), TyKind::Bool) {
-            let zero = Int::from_u64(self.z3_ctx, 0);
-            let one = Int::from_u64(self.z3_ctx, 1);
-            self.path_state.constraints.assertions.push(term.ge(&zero));
-            self.path_state.constraints.assertions.push(term.le(&one));
+            self.path_state.constraints.assertions.push(term.ge(&self.int(0)));
+            self.path_state.constraints.assertions.push(term.le(&self.int(1)));
         }
         let mut result = VmValue::new(term, ty);
         result.facts.init = true;
@@ -212,7 +210,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         for (pointer, ty) in targets {
             let (min, max) = if matches!(ty.kind(), TyKind::Bool) {
-                (Int::from_u64(self.z3_ctx, 0), Int::from_u64(self.z3_ctx, 1))
+                (self.int(0), self.int(1))
             } else {
                 let Some((min, max, _, _)) = self.integer_limits(ty) else { return false };
                 (min, max)
@@ -225,10 +223,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if !self.write_through_pointer(&pointer, Vec::new(), value) { return false; }
         }
         let term = if result_ty.is_unit() {
-            Int::from_u64(self.z3_ctx, 0)
+            self.int(0)
         } else {
             let (min, max) = if matches!(result_ty.kind(), TyKind::Bool) {
-                (Int::from_u64(self.z3_ctx, 0), Int::from_u64(self.z3_ctx, 1))
+                (self.int(0), self.int(1))
             } else {
                 let Some((min, max, _, _)) = self.integer_limits(result_ty) else { return false };
                 (min, max)

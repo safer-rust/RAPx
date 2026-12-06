@@ -56,15 +56,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Assert path conditions and invariant constraints into a solver.
     pub(crate) fn assert_all(&self, solver: &z3::Solver<'z3>) {
         self.assert_path_constraints(solver);
-        let zero = Int::from_u64(self.z3_ctx, 0);
         for unit in &self.path_state.mem_units {
             let alloc = &unit.allocation;
             if !alloc.is_raw_storage() {
-                solver.assert(&alloc.base._eq(&zero).not());
+                solver.assert(&alloc.base._eq(&self.int(0)).not());
             }
-            solver.assert(&alloc.size.ge(&zero));
+            solver.assert(&alloc.size.ge(&self.int(0)));
             if alloc.align.simplify().as_u64() != Some(1) {
-                solver.assert(&alloc.base.rem(&alloc.align)._eq(&zero));
+                solver.assert(&alloc.base.rem(&alloc.align)._eq(&self.int(0)));
             }
         }
 
@@ -105,9 +104,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Assert a single symbolic value's known invariant constraints.
     fn assert_value_constraints(&self, solver: &z3::Solver<'z3>, value: &VmValue<'z3, 'tcx>) {
-        let zero = Int::from_u64(self.z3_ctx, 0);
         if value.facts.non_null {
-            solver.assert(&value.z3_term._eq(&zero).not());
+            solver.assert(&value.z3_term._eq(&self.int(0)).not());
         }
         if let Some(ref prov) = value.provenance {
             let is_scalar = matches!(
@@ -130,15 +128,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 | rustc_middle::ty::TyKind::Char
         ) {
             if integer::natural_upper_bound(&value.z3_term, 5).is_none() {
-                solver.assert(&value.z3_term.ge(&zero).simplify());
+                solver.assert(&value.z3_term.ge(&self.int(0)).simplify());
             }
         }
         if matches!(value.ty.kind(), rustc_middle::ty::TyKind::Bool) {
-            let one = Int::from_u64(self.z3_ctx, 1);
-            solver.assert(&value.z3_term.le(&one).simplify());
+            solver.assert(&value.z3_term.le(&self.int(1)).simplify());
         }
         if matches!(value.ty.kind(), rustc_middle::ty::TyKind::Char) {
-            let max = Int::from_u64(self.z3_ctx, 0x10FFFF);
+            let max = self.int(0x10FFFF);
             solver.assert(&value.z3_term.le(&max));
         }
     }

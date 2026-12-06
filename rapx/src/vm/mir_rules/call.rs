@@ -282,7 +282,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallModel::UbCheck => {
                 let ty = self.frame_body().local_decls[destination].ty;
-                self.set_local(destination, VmValue::new(Int::from_u64(self.z3_ctx, 0), ty));
+                self.set_local(destination, VmValue::new(self.int(0), ty));
                 RuleFlow::Continue
             }
             CallModel::Drop(DropCall::Value) => {

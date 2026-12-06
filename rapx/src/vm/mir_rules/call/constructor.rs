@@ -62,7 +62,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && mir_utils::field_ty(self.tcx, field, inner_args) == *data_ty
         {
             let offset = mir_utils::layout_of_ty(self.tcx, callee, inner_ty)
-                .map(|layout| Int::from_u64(self.z3_ctx, layout.fields.offset(value_field).bytes()))
+                .map(|layout| self.int(layout.fields.offset(value_field).bytes()))
                 .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "raw_owner_data_offset"));
             let mut field = pointer.clone();
             field.ty = field_ty;
@@ -119,7 +119,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // Box::new creates a fresh object, unlike an arbitrary constructor
                 // whose invariant only describes externally supplied storage.
                 let size = match self.known_size_of_ty(pointee_ty) {
-                    Some(size) => Int::from_u64(self.z3_ctx, size.max(1)),
+                    Some(size) => self.int(size.max(1)),
                     None => self.size_sym(pointee_ty),
                 };
                 let align = self.align_sym(pointee_ty);

@@ -26,7 +26,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Whether a pointer permits a write on this path; zero-byte writes do not access memory.
     pub(crate) fn permits_write(&self, pointer: &VmValue<'z3, 'tcx>, count: Option<&Int<'z3>>, caller: DefId) -> bool {
-        if count.is_some_and(|count| self.path_implies(&count._eq(&Int::from_u64(self.z3_ctx, 0)))) {
+        if count.is_some_and(|count| self.path_implies(&count._eq(&self.int(0)))) {
             return true;
         }
         if mir_utils::pointee_ty(pointer.ty)
@@ -205,7 +205,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let values = snapshot.values.into_iter().filter(|((view, _), _)| {
             self.known_size_of_ty(*view).is_some_and(|size| {
-                self.path_implies(&Int::from_u64(self.z3_ctx, size).le(&bytes))
+                self.path_implies(&self.int(size).le(&bytes))
             })
         }).collect();
         let indexed = source_ty.as_ty().map(|elem| {
@@ -216,9 +216,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }).collect()
         }).unwrap_or_default();
         let byte_values: Vec<_> = snapshot.byte_written.into_iter().filter_map(|offset| {
-            let end = Int::from_u64(self.z3_ctx, offset as u64 + 1);
+            let end = self.int(offset as u64 + 1);
             self.path_implies(&end.le(&bytes)).then(|| {
-                (offset, self.byte_read(src.alloc_id, &Int::from_u64(self.z3_ctx, offset as u64)))
+                (offset, self.byte_read(src.alloc_id, &self.int(offset as u64)))
             })
         }).collect();
         self.forget_memory_values(dst.alloc_id);
@@ -229,7 +229,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         content.values = values;
         content.indexed_elements = indexed;
         for (offset, value) in byte_values {
-            self.byte_write(dst.alloc_id, &Int::from_u64(self.z3_ctx, offset as u64), &value);
+            self.byte_write(dst.alloc_id, &self.int(offset as u64), &value);
         }
         self.content_mut(dst.alloc_id).copied_prefix = initialized.map(|len| (byte_ty, len));
         true
@@ -655,13 +655,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let index = match &provenance.offset_kind {
             Some(super::state::OffsetKind::Element { index, stride })
-                if stride.simplify() == Int::from_u64(self.z3_ctx, element_size).simplify() =>
+                if stride.simplify() == self.int(element_size).simplify() =>
             {
                 Some(index.clone())
             }
             _ => provenance.offset.simplify().as_u64().and_then(|offset| {
                 (offset % element_size == 0)
-                    .then(|| Int::from_u64(self.z3_ctx, offset / element_size))
+                    .then(|| self.int(offset / element_size))
             }),
         };
         let array_view = self.concrete_array_view(pointer).map(|(_, ty, index)| (ty, index));
@@ -680,7 +680,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 for byte in 0..element_size {
                     let offset = Int::add(
                         self.z3_ctx,
-                        &[&provenance.offset, &Int::from_u64(self.z3_ctx, byte)],
+                        &[&provenance.offset, &self.int(byte)],
                     );
                     let unknown = Int::fresh_const(self.z3_ctx, "written_byte");
                     self.byte_write(provenance.alloc_id, &offset, &unknown);
@@ -706,7 +706,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn address_of_place(&mut self, place: &Place<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
         self.ensure_local_allocation(place.local);
 
-        let zero = Int::from_u64(self.z3_ctx, 0);
 
         if place.projection.is_empty() {
             let base_addr = self.local_address(place.local);
@@ -722,7 +721,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .copied()
                         .map(|alloc_id| Provenance {
                             alloc_id,
-                            offset: zero,
+                            offset: self.int(0),
                             offset_kind: None,
                         })
                 });
@@ -746,7 +745,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .copied()
             .map(|alloc_id| Provenance {
                 alloc_id,
-                offset: zero.clone(),
+                offset: self.int(0),
                 offset_kind: None,
             });
         let mut current_ty = self.frame_body().local_decls[place.local].ty;
@@ -764,7 +763,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::Array(e, _) | TyKind::Slice(e) => *e,
                     _ => return None,
                 };
-                let elem_sz = Int::from_u64(self.z3_ctx, self.size_of_ty(elem_ty).max(1));
+                let elem_sz = self.int(self.size_of_ty(elem_ty).max(1));
                 let idx = self.local_value(local)?.z3_term.clone();
                 let scaled = Int::mul(self.z3_ctx, &[&idx, &elem_sz]);
                 term = Int::add(self.z3_ctx, &[&term, &scaled]);
@@ -781,9 +780,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::Slice(elem) => (*elem, self.len_from_value(self.local_value(place.local)?)?),
                     _ => return None,
                 };
-                let index = Int::from_u64(self.z3_ctx, offset);
+                let index = self.int(offset);
                 let index = if from_end { Int::sub(self.z3_ctx, &[&len, &index]) } else { index };
-                let stride = Int::from_u64(self.z3_ctx, self.size_of_ty(elem_ty).max(1));
+                let stride = self.int(self.size_of_ty(elem_ty).max(1));
                 let scaled = Int::mul(self.z3_ctx, &[&index, &stride]);
                 term = Int::add(self.z3_ctx, &[&term, &scaled]);
                 if let Some(ref mut prov) = provenance {
@@ -801,7 +800,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let fidx = field_idx.as_usize();
                     field_path.push(fidx);
                     let field_offset = self.field_offset_in_bytes(current_ty, fidx);
-                    let field_off = Int::from_u64(self.z3_ctx, field_offset);
+                    let field_off = self.int(field_offset);
                     let field_ty = match current_ty.kind() {
                         TyKind::Adt(adt_def, substs) => {
                             let variant = adt_def.non_enum_variant();
@@ -923,8 +922,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let elem_size = self.size_of_ty(*elem).max(1);
                 let n_term = self.const_len_term(const_len);
                 let size = match n_term.as_u64() {
-                    Some(n) => Int::from_u64(self.z3_ctx, n.saturating_mul(elem_size)),
-                    None => Int::mul(self.z3_ctx, &[&n_term, &Int::from_u64(self.z3_ctx, elem_size)]),
+                    Some(n) => self.int(n.saturating_mul(elem_size)),
+                    None => Int::mul(self.z3_ctx, &[&n_term, &self.int(elem_size)]),
                 };
                 (size, Some(*elem), Some(n_term))
             }
@@ -1009,14 +1008,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ty = peel_slice_elem(ty);
         if let TyKind::Array(elem, count) = ty.kind() {
             let count = self.const_len_term(count);
-            let zero = Int::from_u64(self.z3_ctx, 0);
-            self.path_state.constraints.assertions.push(count.ge(&zero));
             let elem_size = self.size_sym(*elem);
             return Int::mul(self.z3_ctx, &[&count, &elem_size]);
         }
         let size = self.size_of_ty(ty);
         if size > 0 || !mir_utils::ty_has_type_param(ty) {
-            return Int::from_u64(self.z3_ctx, size);
+            return self.int(size);
         }
         if let Some(field_ty) = self.transparent_field_ty(ty) {
             return self.size_sym(field_ty);
@@ -1026,8 +1023,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let s = Int::fresh_const(self.z3_ctx, &format!("sizeof_{ty}"));
         self.path_state.constraints.term_caches.sizes.insert(ty, s.clone());
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        self.path_state.constraints.assertions.push(s.ge(&zero));
+        self.path_state.constraints.assertions.push(s.ge(&self.int(0)));
         if let TyKind::Adt(def, args) = ty.kind()
             && (def.is_struct() || def.is_union())
         {
@@ -1041,7 +1037,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if min_size > 0 {
                 self.path_state.constraints
                     .assertions
-                    .push(s.ge(&Int::from_u64(self.z3_ctx, min_size)));
+                    .push(s.ge(&self.int(min_size)));
             }
         }
         s
@@ -1052,7 +1048,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// is *identical* to the `const N` term appearing in path conditions.
     pub(crate) fn const_len_term(&self, const_len: &rustc_middle::ty::Const<'tcx>) -> Int<'z3> {
         match const_len.try_to_target_usize(self.tcx) {
-            Some(v) => Int::from_u64(self.z3_ctx, v),
+            Some(v) => self.int(v),
             None => Int::new_const(self.z3_ctx, format!("const_{:?}", rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len))),
         }
     }
@@ -1072,7 +1068,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let size = self.size_of_ty(ty);
         if size > 0 {
-            return Int::from_u64(self.z3_ctx, size);
+            return self.int(size);
         }
         if let Some(field_ty) = self.transparent_field_ty(ty) {
             return self.size_sym_read(field_ty);
@@ -1080,15 +1076,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.constraints.term_caches.sizes
             .get(&ty)
             .cloned()
-            .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1))
+            .unwrap_or_else(|| self.int(1))
     }
 
     /// `sizeof_T <= isize::MAX` for each symbolic size: no value is larger.
     /// Only size bounds (`ValidNum`) need it, and adding it to every path
     /// condition slows down unrelated nonlinear queries.
     pub(crate) fn size_upper_bounds(&self) -> Vec<Bool<'z3>> {
-        let isize_max = Int::from_i64(self.z3_ctx, i64::MAX);
-        self.path_state.constraints.term_caches.sizes.values().map(|s| s.le(&isize_max)).collect()
+        self.path_state.constraints.term_caches.sizes.values().map(|s| s.le(&self.isize_max())).collect()
     }
 
     /// `size_of::<ty>()` as a contract term: the exact size when the layout is
@@ -1097,7 +1092,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if mir_utils::ty_has_type_param(ty) {
             self.size_sym_read(ty)
         } else {
-            Int::from_u64(self.z3_ctx, self.size_of_ty(ty))
+            self.int(self.size_of_ty(ty))
         }
     }
 
@@ -1146,7 +1141,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let align = self.align_of_ty(ty);
         if align > 1 || !mir_utils::ty_has_type_param(ty) {
-            return Int::from_u64(self.z3_ctx, align);
+            return self.int(align);
         }
         if let Some(field_ty) = self.transparent_field_ty(ty) {
             return self.align_sym(field_ty);
@@ -1156,16 +1151,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let a = Int::fresh_const(self.z3_ctx, &format!("align_{ty}"));
         self.path_state.constraints.term_caches.aligns.insert(ty, a.clone());
-        let one = Int::from_u64(self.z3_ctx, 1);
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        self.path_state.constraints.assertions.push(a.ge(&one));
+        self.path_state.constraints.assertions.push(a.ge(&self.int(1)));
         // Lower bound from the trait bounds (0 for an unconstrained `T`): any
         // implementor is at least this aligned.
         let min_a =
             mir_utils::min_align_of_generic_param(self.tcx, self.path_state.current_frame.current_def_id, ty);
         if min_a > 1 {
             self.path_state.constraints.assertions
-                .push(a.ge(&Int::from_u64(self.z3_ctx, min_a)));
+                .push(a.ge(&self.int(min_a)));
         }
         // Upper bound from the trait bounds (0 for an unconstrained `T`): any
         // implementor is at most this aligned, which is what lets a cross-cast
@@ -1174,7 +1167,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             mir_utils::max_align_of_generic_param(self.tcx, self.path_state.current_frame.current_def_id, ty);
         if max_a > 0 {
             self.path_state.constraints.assertions
-                .push(a.le(&Int::from_u64(self.z3_ctx, max_a)));
+                .push(a.le(&self.int(max_a)));
         }
         // A struct's alignment is a multiple of each field's alignment (both
         // are powers of two).  Pointer fields have a *concrete* alignment, so
@@ -1185,7 +1178,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 for field in variant.fields.iter() {
                     let field_ty = mir_utils::field_ty(self.tcx, field, substs);
                     let field_align = self.align_sym(field_ty);
-                    self.path_state.constraints.assertions.push(a.rem(&field_align)._eq(&zero));
+                    self.path_state.constraints.assertions.push(a.rem(&field_align)._eq(&self.int(0)));
                     // Linear lower bound: a struct/union's alignment is at least
                     // each field's alignment (both powers of two), so Z3 can
                     // decide `align_struct >= align_field` without chaining the
@@ -1205,7 +1198,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         let size = self.size_sym(ty);
-        self.path_state.constraints.assertions.push(size.rem(&a)._eq(&zero));
+        self.path_state.constraints.assertions.push(size.rem(&a)._eq(&self.int(0)));
         a
     }
 
@@ -1221,7 +1214,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let align = self.align_of_ty(ty);
         if align > 1 {
-            return Int::from_u64(self.z3_ctx, align);
+            return self.int(align);
         }
         if let Some(field_ty) = self.transparent_field_ty(ty) {
             return self.align_sym_read(field_ty);
@@ -1231,7 +1224,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let min_a =
             mir_utils::min_align_of_generic_param(self.tcx, self.path_state.current_frame.current_def_id, ty);
-        Int::from_u64(self.z3_ctx, min_a.max(1))
+        self.int(min_a.max(1))
     }
 
     /// Size of a struct/ADT as the *sum* of its fields' sizes (each via
@@ -1248,10 +1241,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let concrete = self.size_of_ty(ty);
         if concrete > 0 {
-            return Some(Int::from_u64(self.z3_ctx, concrete));
+            return Some(self.int(concrete));
         }
         let variant = adt_def.non_enum_variant();
-        let mut total = Int::from_u64(self.z3_ctx, 0);
+        let mut total = self.int(0);
         for field in variant.fields.iter() {
             let field_ty = mir_utils::field_ty(self.tcx, field, substs);
             let field_size = self
@@ -1344,7 +1337,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         content.indexed_elements.clear();
         content.indexed_elements_modified = true;
         content.copied_prefix = None;
-        let value = Int::from_u64(self.z3_ctx, byte);
+        let value = self.int(byte);
         for index in offset..end {
             self.record_byte_value(alloc_id, index as usize, value.clone());
         }
@@ -1384,13 +1377,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Record a per-byte symbolic value at a concrete offset in an allocation.
     pub(crate) fn record_byte_value(&mut self, alloc_id: AllocId, offset: usize, term: Int<'z3>) {
-        self.byte_write(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64), &term);
+        self.byte_write(alloc_id, &self.int(offset as u64), &term);
     }
 
     /// Mark a byte as initialized (written) with an unknown value.
     pub(crate) fn mark_byte_init(&mut self, alloc_id: AllocId, offset: usize) {
         let unknown = Int::fresh_const(self.z3_ctx, "byte_unknown");
-        self.byte_write(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64), &unknown);
+        self.byte_write(alloc_id, &self.int(offset as u64), &unknown);
     }
 
     /// Whether the current path proves a byte at a concrete offset was written.
@@ -1398,13 +1391,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.content(alloc_id).byte_written.contains(&offset) {
             return true;
         }
-        let v = self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64));
+        let v = self.byte_read(alloc_id, &self.int(offset as u64));
         self.path_implies(&v._eq(&self.uninit_byte()).not())
     }
 
     /// Whether a byte at a concrete offset is known NUL.
     pub(crate) fn is_byte_nul(&self, alloc_id: AllocId, offset: usize) -> bool {
-        self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64))
+        self.byte_read(alloc_id, &self.int(offset as u64))
             .simplify()
             .as_u64()
             == Some(0)
@@ -1412,7 +1405,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Whether a byte at a concrete offset is known non-NUL.
     pub(crate) fn is_byte_non_nul(&self, alloc_id: AllocId, offset: usize) -> bool {
-        self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, offset as u64))
+        self.byte_read(alloc_id, &self.int(offset as u64))
             .simplify()
             .as_u64()
             .is_some_and(|v| v != 0)
@@ -1429,7 +1422,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .collect();
         offs.sort_unstable();
         offs.into_iter()
-            .map(|off| (off, self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, off as u64))))
+            .map(|off| (off, self.byte_read(alloc_id, &self.int(off as u64))))
             .collect()
     }
 
@@ -1470,8 +1463,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .filter(|&off| off >= src_offset)
             .collect();
         for off in written {
-            let v = self.byte_read(src, &Int::from_u64(self.z3_ctx, off as u64));
-            self.byte_write(dst, &Int::from_u64(self.z3_ctx, (off - src_offset) as u64), &v);
+            let v = self.byte_read(src, &self.int(off as u64));
+            self.byte_write(dst, &self.int((off - src_offset) as u64), &v);
         }
     }
 
@@ -1520,7 +1513,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         let bytes: Vec<Int<'z3>> = (start..end)
-            .map(|i| self.byte_read(alloc_id, &Int::from_u64(self.z3_ctx, i as u64)))
+            .map(|i| self.byte_read(alloc_id, &self.int(i as u64)))
             .collect();
         Some(utf8_validity_dfa(self.z3_ctx, &bytes))
     }
@@ -1803,7 +1796,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let mut current_ty = self.frame_body().local_decls[place.local].ty;
         let mut fields = Vec::new();
-        let mut index = Int::from_u64(self.z3_ctx, 0);
+        let mut index = self.int(0);
         let element_size = self.size_of_ty(element_ty);
         if element_size == 0 {
             return None;
@@ -1834,7 +1827,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         return None;
                     }
                     let term = self.local_value(local)?.z3_term.clone();
-                    let stride = Int::from_u64(self.z3_ctx, inner_size / element_size);
+                    let stride = self.int(inner_size / element_size);
                     let step = Int::mul(self.z3_ctx, &[&term, &stride]);
                     index = Int::add(self.z3_ctx, &[&index, &step]);
                     current_ty = inner;
@@ -1857,8 +1850,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     } else {
                         offset
                     };
-                    let term = Int::from_u64(self.z3_ctx, position);
-                    let stride = Int::from_u64(self.z3_ctx, inner_size / element_size);
+                    let term = self.int(position);
+                    let stride = self.int(inner_size / element_size);
                     let step = Int::mul(self.z3_ctx, &[&term, &stride]);
                     index = Int::add(self.z3_ctx, &[&index, &step]);
                     current_ty = inner;
@@ -1917,7 +1910,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         count: u64,
         value: VmValue<'z3, 'tcx>,
     ) {
-        let end = Int::add(self.z3_ctx, &[&base, &Int::from_u64(self.z3_ctx, count)]);
+        let end = Int::add(self.z3_ctx, &[&base, &self.int(count)]);
         let retained = self
             .content(alloc_id)
             .indexed_elements
@@ -1930,7 +1923,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .collect::<Vec<_>>();
         let mut elements = retained;
         for offset in 0..count {
-            let index = Int::add(self.z3_ctx, &[&base, &Int::from_u64(self.z3_ctx, offset)]);
+            let index = Int::add(self.z3_ctx, &[&base, &self.int(offset)]);
             elements.push((index, value.clone()));
         }
         let content = self.content_mut(alloc_id);
@@ -1981,11 +1974,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let size = if mir_utils::ty_has_type_param(ty) {
                             self.size_sym_read(ty)
                         } else {
-                            Int::from_u64(self.z3_ctx, self.size_of_ty(ty))
+                            self.int(self.size_of_ty(ty))
                         };
-                        let zero = Int::from_u64(self.z3_ctx, 0);
-                        let one = Int::from_u64(self.z3_ctx, 1);
-                        return VmValue::new(size._eq(&zero).ite(&one, &zero), constant.const_.ty());
+                        return VmValue::new(size._eq(&self.int(0)).ite(&self.int(1), &self.int(0)), constant.const_.ty());
                     }
                     let is_size = mir_utils::is_sized_type_property(self.tcx, uneval.def, "SIZE");
                     let is_align = mir_utils::is_sized_type_property(self.tcx, uneval.def, "ALIGN");
@@ -2078,8 +2069,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if byte_idx >= 8 {
                     return None;
                 }
-                let divisor = Int::from_u64(self.z3_ctx, 1u64 << (byte_idx * 8));
-                let modulus = Int::from_u64(self.z3_ctx, 256);
+                let divisor = self.int(1u64 << (byte_idx * 8));
+                let modulus = self.int(256);
                 return Some(fv.z3_term.div(&divisor).rem(&modulus));
             }
         }
@@ -2459,7 +2450,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     for (index, element) in elements {
                         let selected = index_value
                             .z3_term
-                            ._eq(&Int::from_u64(self.z3_ctx, index as u64));
+                            ._eq(&self.int(index as u64));
                         term = selected.ite(&element.z3_term, &term);
                     }
                     return Some(VmValue::new(term, place_ty));
@@ -2488,7 +2479,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(index_val) = self.local_value(*local) {
                     let offset = Int::mul(
                         self.z3_ctx,
-                        &[&index_val.z3_term, &Int::from_u64(self.z3_ctx, step as u64)],
+                        &[&index_val.z3_term, &self.int(step as u64)],
                     );
                     // Byte-level tracking only exists once some byte of the
                     // allocation has been written; otherwise fall through to

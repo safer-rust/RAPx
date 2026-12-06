@@ -122,8 +122,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     value.facts.init = true;
                     self.set_field_value(dest, vec![0], value);
                     let overflow_term = result.overflow.ite(
-                        &Int::from_u64(self.z3_ctx, 1),
-                        &Int::from_u64(self.z3_ctx, 0),
+                        &self.int(1),
+                        &self.int(0),
                     );
                     let mut overflow = VmValue::new(overflow_term, fields[1]);
                     overflow.facts.init = true;
@@ -134,11 +134,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallEffect::ReturnNonZeroIff { arg } => {
                 if let Some(a) = args.get(*arg) {
                     let dest_ty = self.frame_body().local_decls[dest].ty;
-                    let zero = Int::from_u64(self.z3_ctx, 0);
                     let term = Int::fresh_const(self.z3_ctx, &format!("ret_nz_iff_{}", dest.as_usize()));
                     self.path_state.constraints
                         .assertions
-                        .push(term._eq(&zero)._eq(&a.z3_term._eq(&zero)));
+                        .push(term._eq(&self.int(0))._eq(&a.z3_term._eq(&self.int(0))));
                     self.set_local(dest, VmValue::new(term, dest_ty));
                 }
             }
@@ -152,7 +151,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let bits = BV::from_int(&value.z3_term, width);
                     let bit_one = BV::from_u64(self.z3_ctx, 1, 1);
                     let leading = matches!(effect, CallEffect::ReturnLeadingZeros { .. });
-                    let mut term = Int::from_u64(self.z3_ctx, u64::from(width));
+                    let mut term = self.int(u64::from(width));
                     // Interpret signed values by their width-bit representation.
                     // The last set bit visited determines the exact count; an
                     // all-zero operand retains the full width.
@@ -162,7 +161,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         term = bits
                             .extract(bit, bit)
                             ._eq(&bit_one)
-                            .ite(&Int::from_u64(self.z3_ctx, u64::from(count)), &term);
+                            .ite(&self.int(u64::from(count)), &term);
                     }
                     let dest_ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, VmValue::new(term.simplify(), dest_ty));

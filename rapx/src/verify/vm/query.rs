@@ -173,7 +173,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             solver.push();
             // A recorded byte range has nonnegative length, including when
             // its usize count is no longer a live local in this frame.
-            solver.assert(&size.ge(&Int::from_u64(self.z3_ctx, 0)));
+            solver.assert(&size.ge(&self.int(0)));
             solver.assert(&covered.not());
             let proved = crate::vm::integer::check(&solver) == z3::SatResult::Unsat;
             solver.pop(1);
@@ -334,7 +334,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             });
         let elem_size = elem_ty
             .map(|ty| self.size_sym_read(ty))
-            .unwrap_or_else(|| Int::from_u64(self.z3_ctx, 1));
+            .unwrap_or_else(|| self.int(1));
         let count = match self.unsized_slice_len(value, required_ty) {
             Some(len) => Int::mul(self.z3_ctx, &[&count, &len]),
             None => count,
@@ -343,7 +343,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             (elem_size.simplify().as_u64(), count.simplify().as_u64())
         {
             if let Some(bytes) = elem.max(1).checked_mul(count.max(1)) {
-                return Int::from_u64(self.z3_ctx, bytes);
+                return self.int(bytes);
             }
         }
         Int::mul(self.z3_ctx, &[&elem_size, &count])

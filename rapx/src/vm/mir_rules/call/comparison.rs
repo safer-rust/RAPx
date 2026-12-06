@@ -111,9 +111,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(super) fn apply_comparison(&mut self, plan: ComparisonPlan<'z3>, destination: Local) {
         let ComparisonPlan { op, condition } = plan;
-        let one = Int::from_u64(self.z3_ctx, 1);
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        let mut result = VmValue::new(condition.ite(&one, &zero), self.tcx.types.bool);
+        let mut result = VmValue::new(condition.ite(&self.int(1), &self.int(0)), self.tcx.types.bool);
         result.source = ValueSource::Comparison {
             lhs: None,
             rhs: None,
@@ -184,15 +182,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let bytes = self.constant_bytes(constant)?;
         let byte_len = bytes.len();
         let len = self.slice_len_of_alloc(slice_id)?;
-        let mut conditions = vec![len._eq(&Int::from_u64(self.z3_ctx, byte_len as u64))];
+        let mut conditions = vec![len._eq(&self.int(byte_len as u64))];
         for (offset, byte) in bytes.iter().enumerate() {
             if !self.is_byte_init(slice_id, offset) {
                 return None;
             }
-            let index = Int::from_u64(self.z3_ctx, offset as u64);
+            let index = self.int(offset as u64);
             conditions.push(
                 self.byte_read(slice_id, &index)
-                    ._eq(&Int::from_u64(self.z3_ctx, *byte as u64)),
+                    ._eq(&self.int(*byte as u64)),
             );
         }
         Some(Bool::and(

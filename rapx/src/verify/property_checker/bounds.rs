@@ -207,22 +207,21 @@ impl PropertyChecker {
                     .args()
                     .get(2)
                     .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
-                    .unwrap_or_else(|| Int::from_u64(vm_state.z3_ctx, 1));
+                    .unwrap_or_else(|| vm_state.int(1));
                 let count_term = match &slice_len {
                     Some(len) => Int::mul(vm_state.z3_ctx, &[&count_term, len]),
                     None => count_term,
                 };
-                let zero = Int::from_u64(vm_state.z3_ctx, 0);
                 let covered = Int::add(vm_state.z3_ctx, &[&k, &count_term]);
                 solver.push();
                 solver.assert(&z3::ast::Bool::or(
                     vm_state.z3_ctx,
-                    &[&covered.gt(&len), &k.lt(&zero)],
+                    &[&covered.gt(&len), &k.lt(&vm_state.int(0))],
                 ));
                 // A zero-sized element covers no bytes, like `zst_guard`. Its
                 // index can exceed `isize::MAX` and look negative here.
                 if let Some(size) = vm_state.generic_elem_size(alloc_id) {
-                    solver.assert(&size.gt(&zero));
+                    solver.assert(&size.gt(&vm_state.int(0)));
                 }
                 let r = match solver.check() {
                     SatResult::Unsat => CheckResult::ProvedBySmt,
@@ -253,7 +252,7 @@ impl PropertyChecker {
         {
             let field_size = mir_utils::pointee_ty(value.ty)
                 .map(|ty| vm_state.size_sym_read(ty))
-                .unwrap_or_else(|| Int::from_u64(vm_state.z3_ctx, 1));
+                .unwrap_or_else(|| vm_state.int(1));
             solver.assert(&access.le(&field_size).not());
             let r = match solver.check() {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
@@ -451,7 +450,7 @@ impl PropertyChecker {
                                 crate::def_ids::lang_api::LangItem::RangeFull,
                             ) {
                                 (
-                                    VmValue::new(Int::from_u64(vm_state.z3_ctx, 0), vm_state.tcx.types.usize),
+                                    VmValue::new(vm_state.int(0), vm_state.tcx.types.usize),
                                     None,
                                     true,
                                     false,
@@ -480,7 +479,7 @@ impl PropertyChecker {
                     .element_ty
                     .as_ty()
                     .map(|ty| vm_state.size_sym_read(ty))
-                    .unwrap_or_else(|| Int::from_u64(vm_state.z3_ctx, 1));
+                    .unwrap_or_else(|| vm_state.int(1));
                 size.div(&elem_sz)
             });
 
@@ -651,7 +650,7 @@ impl PropertyChecker {
         }
         let range = Int::mul(
             vm_state.z3_ctx,
-            &[&Int::from_u64(vm_state.z3_ctx, elem_size), &count_term],
+            &[&vm_state.int(elem_size), &count_term],
         );
         let src_end = Int::add(vm_state.z3_ctx, &[&v1.z3_term, &range]);
         let dst_end = Int::add(vm_state.z3_ctx, &[&v2.z3_term, &range]);
@@ -659,7 +658,7 @@ impl PropertyChecker {
         let overlap = Bool::and(
             vm_state.z3_ctx,
             &[
-                &range.gt(&Int::from_u64(vm_state.z3_ctx, 0)),
+                &range.gt(&vm_state.int(0)),
                 &v1.z3_term.lt(&dst_end),
                 &v2.z3_term.lt(&src_end),
             ],
@@ -699,7 +698,7 @@ impl PropertyChecker {
                 SatResult::Sat => {}
             }
             let n = vm_state.const_len_term(len);
-            solver.assert(&n.ge(&Int::from_u64(vm_state.z3_ctx, 2)));
+            solver.assert(&n.ge(&vm_state.int(2)));
             return match solver.check() {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),

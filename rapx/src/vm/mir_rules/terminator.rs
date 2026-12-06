@@ -185,12 +185,11 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
     // condition (`idx < len`) alongside the ite-encoded fact, so the SMT solver
     // can unfold it (mirrors `exec_switchint`).
     let cmp_cond = cond_val.bool_cond().cloned();
-    let zero = Int::from_u64(state.z3_ctx, 0);
     if expected {
         state.path_state
             .constraints
             .assertions
-            .push(cond_val.z3_term._eq(&zero).not());
+            .push(cond_val.z3_term._eq(&state.int(0)).not());
         if let Some(c) = &cmp_cond {
             state.path_state.constraints.assertions.push(c.clone());
         }
@@ -198,7 +197,7 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
         state.path_state
             .constraints
             .assertions
-            .push(cond_val.z3_term._eq(&zero));
+            .push(cond_val.z3_term._eq(&state.int(0)));
         if let Some(c) = &cmp_cond {
             state.path_state.constraints.assertions.push(c.not());
         }
@@ -297,7 +296,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         if let Some(divisor) = resolve_u64_from_place_key(&div_rhs, self)
                             && divisor > 0
                         {
-                            self.mark_align_n(&div_lhs, Int::from_u64(self.z3_ctx, divisor));
+                            self.mark_align_n(&div_lhs, self.int(divisor));
                         }
                     }
                     // `x & (align-1) == 0`: the mask is `align-1` (symbolic for a
@@ -306,8 +305,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         if let Some(rhs_local) = div_rhs.as_ref().and_then(|pk| pk.local())
                             && let Some(rhs_val) = self.local_value(rhs_local)
                         {
-                            let one = Int::from_u64(self.z3_ctx, 1);
-                            let align = Int::add(self.z3_ctx, &[&rhs_val.z3_term, &one]);
+                            let align = Int::add(self.z3_ctx, &[&rhs_val.z3_term, &self.int(1)]);
                             self.mark_align_n(&div_lhs, align);
                         }
                     }

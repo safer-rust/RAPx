@@ -49,7 +49,7 @@ fn constrain_layout_constant<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, opera
     let Operand::Constant(constant) = operand else { return; };
     let text = format!("{:?}", constant.const_);
     let minimum = if text.starts_with("AlignOf(") { 1 } else if text.starts_with("SizeOf(") { 0 } else { return; };
-    state.path_state.constraints.assertions.push(val.z3_term.ge(&Int::from_u64(state.z3_ctx, minimum)));
+    state.path_state.constraints.assertions.push(val.z3_term.ge(&state.int(minimum)));
 }
 
 pub(crate) fn eval_ref<'z3, 'tcx>(
@@ -306,8 +306,8 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             state.set_field_value(dest_place.local, vec![0], value);
             let mut overflow = VmValue::new(
                 result.overflow.ite(
-                    &Int::from_u64(state.z3_ctx, 1),
-                    &Int::from_u64(state.z3_ctx, 0),
+                    &state.int(1),
+                    &state.int(0),
                 ),
                 fields[1],
             );
@@ -323,8 +323,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
     if let Some(layout) = state.integer_layout(lhs.ty) {
         let term = match op {
             BinOp::Div | BinOp::Rem => {
-                let zero = Int::from_u64(state.z3_ctx, 0);
-                let nonzero = rhs.z3_term._eq(&zero).not();
+                let nonzero = rhs.z3_term._eq(&state.int(0)).not();
                 let defined = if layout.signed {
                     let overflow = Bool::and(
                         state.z3_ctx,
@@ -401,8 +400,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
         && lhs.z3_term.simplify().as_u64() == Some(1)
         && matches!(lhs.ty.kind(), TyKind::Uint(_) | TyKind::Int(_))
     {
-        let zero = Int::from_u64(state.z3_ctx, 0);
-        state.path_state.constraints.assertions.push(raw_term._eq(&zero).not());
+        state.path_state.constraints.assertions.push(raw_term._eq(&state.int(0)).not());
     }
     let term = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
         state.wrap_integer_term(lhs.ty, &raw_term)
@@ -633,10 +631,9 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
         rustc_middle::ty::TyKind::Uint(_) | rustc_middle::ty::TyKind::Int(_)
     );
     if src_is_ptr && dest_is_int {
-        let zero = Int::from_u64(state.z3_ctx, 0);
-        state.path_state.constraints.assertions.push(term.ge(&zero));
+        state.path_state.constraints.assertions.push(term.ge(&state.int(0)));
         if src_val.facts.non_null {
-            state.path_state.constraints.assertions.push(term._eq(&zero).not());
+            state.path_state.constraints.assertions.push(term._eq(&state.int(0)).not());
         }
     }
     VmValue {
@@ -864,14 +861,14 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
                             state.record_byte_value(
                                 alloc_id,
                                 byte_offset,
-                                Int::from_u64(state.z3_ctx, 0),
+                                state.int(0),
                             );
                         }
                     } else if !is_byte_array {
                         state.record_byte_value(
                             alloc_id,
                             byte_offset,
-                            Int::from_u64(state.z3_ctx, int_val),
+                            state.int(int_val),
                         );
                     }
                 }
@@ -881,7 +878,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
                     state.record_byte_value(
                         alloc_id,
                         byte_off,
-                        Int::from_u64(state.z3_ctx, byte_val),
+                        state.int(byte_val),
                     );
                 }
             }
@@ -970,15 +967,13 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
         && type_ids::is_std_ordering(adt_def.did())
         && adt_def.is_enum()
     {
-        let one = Int::from_u64(state.z3_ctx, 1);
-        let discr_minus_one = Int::sub(state.z3_ctx, &[&term, &one]);
+        let discr_minus_one = Int::sub(state.z3_ctx, &[&term, &state.int(1)]);
         state.path_state
             .constraints
             .assertions
             .push(pv.z3_term._eq(&discr_minus_one));
-        let zero = Int::from_u64(state.z3_ctx, 0);
-        let two = Int::from_u64(state.z3_ctx, 2);
-        state.path_state.constraints.assertions.push(term.ge(&zero));
+        let two = state.int(2);
+        state.path_state.constraints.assertions.push(term.ge(&state.int(0)));
         state.path_state.constraints.assertions.push(term.le(&two));
     }
     let mut value = VmValue::new(term, dest_ty);
@@ -1026,7 +1021,7 @@ fn eval_global_static_ptr<'z3, 'tcx>(
         let size = state.size_of_ty(object_ty);
         let align = state.align_sym(object_ty);
         let (alloc_id, base) =
-            state.allocate_with_kind(Int::from_u64(state.z3_ctx, size), align, Some(object_ty), AllocKind::Object);
+            state.allocate_with_kind(state.int(size), align, Some(object_ty), AllocKind::Object);
         state.path_state.static_allocs.insert(def_id, alloc_id);
         state.content_mut(alloc_id).facts.init = true;
         (alloc_id, base)
@@ -1036,7 +1031,7 @@ fn eval_global_static_ptr<'z3, 'tcx>(
         ty: pointer_ty,
         provenance: Some(Provenance {
             alloc_id,
-            offset: Int::from_u64(state.z3_ctx, 0),
+            offset: state.int(0),
             offset_kind: None,
         }),
         facts: ValueFacts {
@@ -1111,7 +1106,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
     } else {
         let align = state.align_sym(static_ty);
         let (alloc_id, base) =
-            state.allocate_with_kind(Int::from_u64(state.z3_ctx, size), align, Some(static_ty), AllocKind::Object);
+            state.allocate_with_kind(state.int(size), align, Some(static_ty), AllocKind::Object);
         state.path_state.static_allocs.insert(def_id, alloc_id);
         state.content_mut(alloc_id).facts.init = true;
         state.store_value(
@@ -1127,7 +1122,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
         ty: dest_ty,
         provenance: Some(Provenance {
             alloc_id,
-            offset: Int::from_u64(state.z3_ctx, 0),
+            offset: state.int(0),
             offset_kind: None,
         }),
         facts: ValueFacts {
@@ -1152,7 +1147,7 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
     };
     let value = state.value_of_operand(operand);
     if let Some((alloc_id, index, count)) = symbolic_repeat_target(state, dest_place) {
-        let base = Int::mul(state.z3_ctx, &[&index, &Int::from_u64(state.z3_ctx, count)]);
+        let base = Int::mul(state.z3_ctx, &[&index, &state.int(count)]);
         state.store_repeated_indexed_elements(alloc_id, base, count, value);
         return eval_fresh_value(state, dest_place, "repeat");
     }
@@ -1393,12 +1388,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             BinOp::Mul | BinOp::MulWithOverflow | BinOp::MulUnchecked => match rhs.z3_term.as_u64()
             {
-                Some(c) => pow2_factor(c).map(|p| Int::from_u64(self.z3_ctx, p)),
+                Some(c) => pow2_factor(c).map(|p| self.int(p)),
                 None => lhs
                     .z3_term
                     .as_u64()
                     .and_then(pow2_factor)
-                    .map(|p| Int::from_u64(self.z3_ctx, p)),
+                    .map(|p| self.int(p)),
             },
             BinOp::BitAnd | BinOp::Shl | BinOp::ShlUnchecked => lhs.facts.align_n.clone(),
             _ => None,

@@ -402,9 +402,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let a = self.size_sym(uneval.args.type_at(0));
         let b = self.size_sym(uneval.args.type_at(1));
         let g = &val.z3_term;
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        self.path_state.constraints.assertions.push(a.rem(g)._eq(&zero));
-        self.path_state.constraints.assertions.push(b.rem(g)._eq(&zero));
+        self.path_state.constraints.assertions.push(a.rem(g)._eq(&self.int(0)));
+        self.path_state.constraints.assertions.push(b.rem(g)._eq(&self.int(0)));
         // State the lcm identity directly because Z3 may not infer it from
         // divisibility in nonlinear integer arithmetic.
         let a_div_g = a.div(g);
@@ -432,15 +431,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let rem = lhs.rem(rhs);
         let mul_term = Int::mul(self.z3_ctx, &[quot, rhs]);
         let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        let positive_divisor = rhs.gt(&zero);
-        let nonnegative_division = Bool::and(self.z3_ctx, &[&lhs.ge(&zero), &positive_divisor]);
+        let positive_divisor = rhs.gt(&self.int(0));
+        let nonnegative_division = Bool::and(self.z3_ctx, &[&lhs.ge(&self.int(0)), &positive_divisor]);
         self.path_state.constraints
             .assertions
             .push(positive_divisor.implies(&lhs._eq(&sum_term)));
         self.path_state.constraints
             .assertions
-            .push(positive_divisor.implies(&rem.ge(&zero)));
+            .push(positive_divisor.implies(&rem.ge(&self.int(0))));
         self.path_state.constraints
             .assertions
             .push(positive_divisor.implies(&rem.lt(rhs)));
@@ -449,16 +447,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .push(nonnegative_division.implies(&rem.le(lhs)));
         self.path_state.constraints
             .assertions
-            .push(nonnegative_division.implies(&quot.ge(&zero)));
+            .push(nonnegative_division.implies(&quot.ge(&self.int(0))));
         // Direct inequality: (lhs/rhs)*rhs <= lhs
         self.path_state.constraints
             .assertions
             .push(positive_divisor.implies(&mul_term.le(lhs)));
         if rhs.as_u64().is_some_and(|r| r >= 2) {
-            let one = Int::from_u64(self.z3_ctx, 1);
-            let qp1 = Int::add(self.z3_ctx, &[quot, &one]);
+            let qp1 = Int::add(self.z3_ctx, &[quot, &self.int(1)]);
             self.path_state.constraints.assertions.push(
-                Bool::and(self.z3_ctx, &[&nonnegative_division, &lhs.ge(&one)])
+                Bool::and(self.z3_ctx, &[&nonnegative_division, &lhs.ge(&self.int(1))])
                     .implies(&qp1.le(lhs)),
             );
         } else if rhs.as_u64().is_some_and(|r| r >= 1) {
@@ -467,12 +464,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn bool_as_int(&self, cond: &Bool<'z3>) -> Int<'z3> {
-        cond.ite(&Int::from_u64(self.z3_ctx, 1), &Int::from_u64(self.z3_ctx, 0))
+        cond.ite(&self.int(1), &self.int(0))
     }
 
     fn negate(&self, val: &Int<'z3>) -> Int<'z3> {
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        Int::sub(self.z3_ctx, &[&zero, val])
+        Int::sub(self.z3_ctx, &[&self.int(0), val])
     }
 
     pub(crate) fn eval_binary_term(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
@@ -523,12 +519,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // handle, leaving only degree-2 products that `nlsat` handles
                 // far more reliably. General (any exact division), not a
                 // per-function effect.
-                let zero = Int::from_u64(self.z3_ctx, 0);
                 let exact = self.path_state
                     .constraints
                     .assertions
                     .iter()
-                    .any(|c| *c == lhs.rem(rhs)._eq(&zero));
+                    .any(|c| *c == lhs.rem(rhs)._eq(&self.int(0)));
                 if exact {
                     let q = Int::fresh_const(self.z3_ctx, "exact_div");
                     self.path_state.constraints
@@ -569,26 +564,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     return lhs.clone();
                 }
                 if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
-                    return Int::from_u64(self.z3_ctx, left & right);
+                    return self.int(left & right);
                 }
                 let result = Int::fresh_const(self.z3_ctx, "binop");
                 if let Some(mask) = rhs.simplify().as_u64() {
-                    let zero = Int::from_u64(self.z3_ctx, 0);
                     if mask == 0 {
-                        self.path_state.constraints.assertions.push(result._eq(&zero));
+                        self.path_state.constraints.assertions.push(result._eq(&self.int(0)));
                     } else if mask.trailing_zeros() > 0 {
                         // AND preserves the zero low bits of a constant mask.
-                        let divisor = Int::from_u64(self.z3_ctx, 1_u64 << mask.trailing_zeros());
-                        self.path_state.constraints.assertions.push(result.rem(&divisor)._eq(&zero));
+                        let divisor = self.int(1_u64 << mask.trailing_zeros());
+                        self.path_state.constraints.assertions.push(result.rem(&divisor)._eq(&self.int(0)));
                     }
                 }
                 // `x & y` lies in `[0, x]` only when `x >= 0`. For example,
                 // `-1 & 1 == 1`; asserting `result <= x` would make a reachable
                 // branch unsatisfiable and could hide an unsafe call.
-                let zero = Int::from_u64(self.z3_ctx, 0);
                 self.path_state.constraints.assertions.push(
-                    lhs.ge(&zero)
-                        .implies(&Bool::and(self.z3_ctx, &[&result.ge(&zero), &result.le(lhs)])),
+                    lhs.ge(&self.int(0))
+                        .implies(&Bool::and(self.z3_ctx, &[&result.ge(&self.int(0)), &result.le(lhs)])),
                 );
                 // A non-negative constant mask also bounds the result in
                 // `[0, mask]`, even when `lhs` is negative.
@@ -596,7 +589,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // mask may be a folded expression (`SubWithOverflow(BITS, 1)`),
                 // so `simplify()` is used to recover its constant value.
                 if rhs.simplify().as_u64().is_some() {
-                    self.path_state.constraints.assertions.push(result.ge(&zero));
+                    self.path_state.constraints.assertions.push(result.ge(&self.int(0)));
                     self.path_state.constraints.assertions.push(result.le(rhs));
                 }
                 if self.path_state.constraints.term_caches.not_mask_terms.contains(rhs) {
@@ -604,20 +597,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // so `align = -rhs`. The result of `x & !(align-1)` is
                     // `x` rounded down to a multiple of `align` (i.e. align_up
                     // of the pre-incremented value).
-                    let zero = Int::from_u64(self.z3_ctx, 0);
-                    let align = Int::sub(self.z3_ctx, &[&zero, rhs]);
+                    let align = Int::sub(self.z3_ctx, &[&self.int(0), rhs]);
                     self.path_state.constraints
                         .assertions
-                        .push(result.rem(&align)._eq(&zero));
-                    let one = Int::from_u64(self.z3_ctx, 1);
-                    let addr = Int::add(self.z3_ctx, &[lhs, rhs, &one]);
+                        .push(result.rem(&align)._eq(&self.int(0)));
+                    let addr = Int::add(self.z3_ctx, &[lhs, rhs, &self.int(1)]);
                     self.path_state.constraints.assertions.push(result.ge(&addr));
                 }
                 result
             }
             BinOp::BitOr => {
                 let result = Int::fresh_const(self.z3_ctx, "binop");
-                let zero = Int::from_u64(self.z3_ctx, 0);
                 // Bitwise OR only sets bits, so the result is non-zero whenever
                 // either operand is non-zero.  Emit an implication (rather than
                 // `result >= lhs`, which is only valid for non-negative values)
@@ -625,10 +615,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // for both signed and unsigned instantiations.
                 self.path_state.constraints
                     .assertions
-                    .push(lhs._eq(&zero).not().implies(&result._eq(&zero).not()));
+                    .push(lhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
                 self.path_state.constraints
                     .assertions
-                    .push(rhs._eq(&zero).not().implies(&result._eq(&zero).not()));
+                    .push(rhs._eq(&self.int(0)).not().implies(&result._eq(&self.int(0)).not()));
                 result
             }
             _ => Int::fresh_const(self.z3_ctx, "binop"),
@@ -639,12 +629,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         match op {
             UnOp::Not => {
                 if is_bool {
-                    let zero = Int::from_u64(self.z3_ctx, 0);
-                    let one = Int::from_u64(self.z3_ctx, 1);
-                    val._eq(&zero).ite(&one, &zero)
+                    val._eq(&self.int(0)).ite(&self.int(1), &self.int(0))
                 } else {
-                    let one = Int::from_u64(self.z3_ctx, 1);
-                    let result = Int::sub(self.z3_ctx, &[&self.negate(val), &one]);
+                    let result = Int::sub(self.z3_ctx, &[&self.negate(val), &self.int(1)]);
                     self.path_state.constraints
                         .term_caches
                         .not_mask_terms
@@ -808,6 +795,17 @@ pub(crate) fn prove_symbolic_division_bound<'z3>(
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// A nonnegative integer literal in this VM's Z3 context.
+    pub(crate) fn int(&self, value: u64) -> Int<'z3> {
+        Int::from_u64(self.z3_ctx, value)
+    }
+
+    /// Target `isize::MAX` in this VM's Z3 context.
+    pub(crate) fn isize_max(&self) -> Int<'z3> {
+        let pointer_bits = self.tcx.data_layout.pointer_size().bits() as u16;
+        IntLayout::new(pointer_bits, true).expect("supported pointer width").max(self.z3_ctx)
+    }
+
     /// Resolve integer width from the analysis target, including `isize`/`usize`.
     pub(crate) fn integer_layout(&self, ty: Ty<'tcx>) -> Option<IntLayout> {
         let signed = match ty.kind() {
@@ -835,7 +833,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         u64::try_from(bits)
             .ok()
-            .map(|unsigned| Int::from_u64(self.z3_ctx, unsigned))
+            .map(|unsigned| self.int(unsigned))
     }
 
     pub(crate) fn enum_discriminant_term(

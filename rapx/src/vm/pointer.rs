@@ -193,14 +193,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return None;
         }
-        let zero = Int::from_u64(self.z3_ctx, 0);
-        let stride_divisible = stride.rem(base_align)._eq(&zero);
+        let stride_divisible = stride.rem(base_align)._eq(&self.int(0));
         if self.path_state.constraints.assertions.contains(&stride_divisible) || self.path_implies(&stride_divisible) {
             return Some(base_align.clone());
         }
         let offset_align = offset.facts.align_n.as_ref()?;
         let combined = Int::mul(self.z3_ctx, &[offset_align, stride]);
-        let divisible = combined.rem(base_align)._eq(&zero);
+        let divisible = combined.rem(base_align)._eq(&self.int(0));
         (self.path_state.constraints.assertions.contains(&divisible) || self.path_implies(&divisible)).then(|| base_align.clone())
     }
 
@@ -213,7 +212,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         stride: Option<u64>,
     ) -> Int<'z3> {
         match stride {
-            Some(s) => Int::from_u64(self.z3_ctx, s),
+            Some(s) => self.int(s),
             None => {
                 let dest_ty = self.frame_body().local_decls[dest].ty;
                 let dest_pointee = mir_utils::pointee_ty(dest_ty).unwrap_or(dest_ty);
@@ -227,7 +226,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
                 let pointee = match base_pointee.kind() {
                     TyKind::Array(element, _) | TyKind::Slice(element) => *element,
-                    TyKind::Str => return Int::from_u64(self.z3_ctx, 1),
+                    TyKind::Str => return self.int(1),
                     _ if generic_pointer => base_pointee,
                     _ => dest_pointee,
                 };

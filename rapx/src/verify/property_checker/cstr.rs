@@ -232,7 +232,6 @@ impl PropertyChecker {
             return None;
         }
 
-        let zero = Int::from_u64(vm_state.z3_ctx, 0);
         let size_u64 = alloc_size.as_u64().or_else(|| {
             // A preceding exact slice comparison can fix a symbolic length on
             // this path. Only use a concrete length when every alternative is
@@ -240,7 +239,7 @@ impl PropertyChecker {
             byte_pairs.iter().find_map(|(offset, _)| {
                 let candidate = u64::try_from(*offset).ok()?.checked_add(1)?;
                 solver.push();
-                solver.assert(&alloc_size._eq(&Int::from_u64(vm_state.z3_ctx, candidate)).not());
+                solver.assert(&alloc_size._eq(&vm_state.int(candidate)).not());
                 let implied = solver.check() == z3::SatResult::Unsat;
                 solver.pop(1);
                 implied.then_some(candidate)
@@ -253,8 +252,8 @@ impl PropertyChecker {
             // interior-NUL violation (a counterexample where two NULs coexist).
             if byte_pairs.len() >= 2 {
                 solver.push();
-                solver.assert(&byte_pairs[0].1._eq(&zero));
-                solver.assert(&byte_pairs[1].1._eq(&zero));
+                solver.assert(&byte_pairs[0].1._eq(&vm_state.int(0)));
+                solver.assert(&byte_pairs[1].1._eq(&vm_state.int(0)));
                 let r = solver.check();
                 solver.pop(1);
                 if r == z3::SatResult::Sat {
@@ -272,11 +271,11 @@ impl PropertyChecker {
                     continue;
                 }
             solver.push();
-            solver.assert(&nul_term._eq(&zero));
+            solver.assert(&nul_term._eq(&vm_state.int(0)));
 
             for (off, term) in &byte_pairs {
                 if *off < *nul_off {
-                    solver.assert(&term._eq(&zero).not());
+                    solver.assert(&term._eq(&vm_state.int(0)).not());
                 }
             }
 
@@ -288,7 +287,7 @@ impl PropertyChecker {
                 for (off, term) in &byte_pairs {
                     if *off < *nul_off {
                         solver.push();
-                        solver.assert(&term._eq(&zero));
+                        solver.assert(&term._eq(&vm_state.int(0)));
                         let inner = solver.check();
                         solver.pop(1);
                         if inner != z3::SatResult::Unsat {
@@ -307,7 +306,7 @@ impl PropertyChecker {
         // and no NUL exists among tracked bytes
         let has_nul_in_tracked = byte_pairs.iter().any(|(_, term)| {
             solver.push();
-            solver.assert(&term._eq(&zero));
+            solver.assert(&term._eq(&vm_state.int(0)));
             let r = solver.check();
             solver.pop(1);
             r == z3::SatResult::Sat
@@ -328,14 +327,14 @@ impl PropertyChecker {
             && let Some((last_off, last_term)) = byte_pairs.last()
                 && *last_off + 1 == size as usize {
                     solver.push();
-                    solver.assert(&last_term._eq(&zero).not());
+                    solver.assert(&last_term._eq(&vm_state.int(0)).not());
                     let last_not_nul = solver.check();
                     solver.pop(1);
                     if last_not_nul == z3::SatResult::Unsat {
                         for (off, term) in &byte_pairs {
                             if *off < *last_off {
                                 solver.push();
-                                solver.assert(&term._eq(&zero));
+                                solver.assert(&term._eq(&vm_state.int(0)));
                                 let r = solver.check();
                                 solver.pop(1);
                                 if r == z3::SatResult::Sat {

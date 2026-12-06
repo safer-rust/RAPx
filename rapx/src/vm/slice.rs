@@ -66,7 +66,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // Bind the returned reference to the view.
         result.provenance = Some(Provenance {
             alloc_id: view_id,
-            offset: Int::from_u64(self.z3_ctx, 0),
+            offset: self.int(0),
             offset_kind: None,
         });
         result.facts.non_null = true;
@@ -136,8 +136,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 return false;
             };
             let start = Int::fresh_const(self.z3_ctx, "slice_offset_index");
-            let zero = Int::from_u64(self.z3_ctx, 0);
-            self.path_state.constraints.assertions.push(start.ge(&zero));
+            self.path_state.constraints.assertions.push(start.ge(&self.int(0)));
             self.path_state.constraints.assertions.push(if is_slice {
                 start.le(&len)
             } else {
@@ -171,7 +170,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         match index.ty.kind() {
             TyKind::Uint(rustc_middle::ty::UintTy::Usize) => Some(index.z3_term.clone()),
             TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
-                mir_utils::RangeKind::RangeTo => Some(Int::from_u64(self.z3_ctx, 0)),
+                mir_utils::RangeKind::RangeTo => Some(self.int(0)),
                 mir_utils::RangeKind::RangeFrom
                 | mir_utils::RangeKind::Range
                 | mir_utils::RangeKind::RangeInclusive => start_field(),
@@ -181,7 +180,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     } else {
                         (lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive)
                             || lang_api::matches(self.tcx, def.did(), LangItem::RangeFull))
-                        .then(|| Int::from_u64(self.z3_ctx, 0))
+                        .then(|| self.int(0))
                     }
                 }
             },
@@ -199,11 +198,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         };
         let start = self.slice_index_start(index, index_local)?;
-        let one = Int::from_u64(self.z3_ctx, 1);
         let end = match mir_utils::range_kind(self.tcx, def.did()) {
             mir_utils::RangeKind::Range => self.field_value(index_local, &[1])?.z3_term.clone(),
             mir_utils::RangeKind::RangeInclusive => {
-                self.field_value(index_local, &[1])?.z3_term.clone() + &one
+                self.field_value(index_local, &[1])?.z3_term.clone() + &self.int(1)
             }
             mir_utils::RangeKind::RangeTo => self.field_value(index_local, &[0])?.z3_term.clone(),
             mir_utils::RangeKind::RangeFrom => self.len_from_value(base)?,
@@ -212,7 +210,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             mir_utils::RangeKind::Other => {
                 if lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive) {
-                    self.field_value(index_local, &[0])?.z3_term.clone() + &one
+                    self.field_value(index_local, &[0])?.z3_term.clone() + &self.int(1)
                 } else if lang_api::matches(self.tcx, def.did(), LangItem::RangeFull) {
                     self.len_from_value(base)?
                 } else {
