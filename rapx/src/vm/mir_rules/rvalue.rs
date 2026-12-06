@@ -359,7 +359,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
                     BinOp::BitOr => BitwiseOp::Or,
                     _ => BitwiseOp::Xor,
                 };
-                Some(layout.bitwise(state.z3_ctx, operation, &lhs.z3_term, &rhs.z3_term))
+                Some(layout.bitwise(operation, &lhs.z3_term, &rhs.z3_term))
             }
             _ => None,
         };

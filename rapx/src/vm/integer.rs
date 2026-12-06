@@ -81,14 +81,7 @@ impl IntLayout {
         Int::sub(ctx, &[&all_ones, &self.wrap(ctx, value)])
     }
 
-    pub(crate) fn bitwise<'z3>(self, ctx: &'z3 Context, op: BitwiseOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
-        if let Some((value, mask)) = numeral_bits(rhs)
-            .map(|mask| (lhs, mask))
-            .or_else(|| numeral_bits(lhs).map(|mask| (rhs, mask)))
-            && let Some(term) = self.bitwise_constant(ctx, op, value, mask)
-        {
-            return term;
-        }
+    pub(crate) fn bitwise<'z3>(self, op: BitwiseOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
         let left = BV::from_int(lhs, u32::from(self.bits));
         let right = BV::from_int(rhs, u32::from(self.bits));
         match op {
@@ -99,57 +92,6 @@ impl IntLayout {
         .to_int(self.signed)
     }
 
-    /// Extract the bit runs selected by the constant mask using Int residues.
-    /// The run containing the sign bit uses its signed positional weights.
-    /// Masks with many runs keep the compact BV encoding.
-    fn bitwise_constant<'z3>(self, ctx: &'z3 Context, op: BitwiseOp, value: &Int<'z3>, mask: u128) -> Option<Int<'z3>> {
-        let word_mask = u128::MAX >> (128 - self.bits);
-        let mask = mask & word_mask;
-        if mask == 0 {
-            return Some(match op {
-                BitwiseOp::And => Int::from_u64(ctx, 0),
-                _ => self.wrap(ctx, value),
-            });
-        }
-        if mask == word_mask {
-            return Some(match op {
-                BitwiseOp::And => self.wrap(ctx, value),
-                BitwiseOp::Or => self.wrap(ctx, &u128_term(ctx, mask)).simplify(),
-                BitwiseOp::Xor => self.bitnot(ctx, value),
-            });
-        }
-        if !matches!(op, BitwiseOp::And) || (mask & !(mask << 1)).count_ones() > 2 {
-            return None;
-        }
-
-        let mut runs = Vec::new();
-        let mut remaining = mask;
-        while remaining != 0 {
-            let start = remaining.trailing_zeros();
-            let width = (remaining >> start).trailing_ones();
-            let run_mask = (u128::MAX >> (128 - width)) << start;
-            remaining &= !run_mask;
-            let stride = u128_term(ctx, 1_u128 << start);
-            let end = start + width;
-            let run = if end == u32::from(self.bits) {
-                // The discarded low bits have the same residue before and
-                // after word normalization, including on signed words.
-                Int::sub(ctx, &[&self.wrap(ctx, value), &value.modulo(&stride)])
-            } else {
-                let residue = value.modulo(&u128_term(ctx, 1_u128 << end));
-                if start == 0 {
-                    residue
-                } else if width == 1 {
-                    residue.ge(&stride).ite(&stride, &Int::from_u64(ctx, 0))
-                } else {
-                    Int::sub(ctx, &[&residue, &value.modulo(&stride)])
-                }
-            };
-            runs.push(run);
-        }
-        Some(Int::add(ctx, &runs.iter().collect::<Vec<_>>()))
-    }
-
     /// A bitwise AND with a constant mask clears its trailing zero bits in
     /// every result. Return the corresponding power-of-two divisor when it
     /// fits in `u64`. This fact supplements the exact bitwise result.
@@ -158,20 +100,6 @@ impl IntLayout {
         let zeros = bits.trailing_zeros().min(u32::from(self.bits));
         (zeros > 0 && zeros < 64).then(|| Int::from_u64(ctx, 1_u64 << zeros))
     }
-}
-
-fn numeral_bits(value: &Int<'_>) -> Option<u128> {
-    let value = value.simplify();
-    if let Some(unsigned) = value.as_u64() {
-        return Some(u128::from(unsigned));
-    }
-    if let Some(signed) = value.as_i64() {
-        return Some(i128::from(signed) as u128);
-    }
-    if value.decl().kind() == DeclKind::ANUM {
-        return value.to_string().parse().ok();
-    }
-    None
 }
 
 fn unsigned_bitvector<'z3>(value: &Int<'z3>) -> Option<BV<'z3>> {

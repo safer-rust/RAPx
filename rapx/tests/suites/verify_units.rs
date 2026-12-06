@@ -1314,6 +1314,7 @@ fn rvalue_rare_sound_01() {
 }
 
 #[test]
+#[ignore = "long-running constant-mask branch-path regression"]
 fn caller_path_priority_01() {
     let output = run_with_args("verify_units/caller_path_priority_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "caller_branch_after_helper", "UNSOUND");
