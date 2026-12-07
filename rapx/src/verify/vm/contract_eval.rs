@@ -415,15 +415,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(len) = self.std_slice_iter_len(local) {
             return Some(len);
         }
-        let target_alloc = local_val.provenance_alloc_id()?;
+        let mut length = None;
         for (scan_local, scan_val) in self.all_local_values() {
-            if scan_val.provenance_alloc_id() != Some(target_alloc) {
+            if scan_val.z3_term.simplify() != local_val.z3_term.simplify() {
                 continue;
             }
             if let Some(len) = self.std_slice_iter_len(scan_local) {
-                return Some(len);
+                if length.as_ref().is_some_and(|previous: &Int<'z3>| previous.simplify() != len.simplify()) {
+                    return None;
+                }
+                length = Some(len);
             }
         }
-        None
+        length
     }
 }

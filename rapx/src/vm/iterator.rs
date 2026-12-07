@@ -1,14 +1,19 @@
-use rustc_middle::{mir::Local, ty::TyKind};
+use rustc_middle::{mir::Local, ty::{Ty, TyKind}};
 use z3::ast::Int;
 
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
-use super::state::{AllocId, VmExecutor, VmValue};
+use super::state::{AllocId, VmExecutor};
+
+fn is_std_slice_iter(ty: Ty<'_>) -> bool {
+    matches!(ty.peel_refs().kind(), TyKind::Adt(adt, _)
+        if type_ids::is_std_iter_or_itermut(adt.did()))
+}
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Remaining length of a standard slice iterator whose pointer fields are materialized.
     pub(crate) fn std_slice_iter_len(&self, local: Local) -> Option<Int<'z3>> {
-        if !self.is_std_slice_iter_ref(self.local_value(local)?) {
+        if !is_std_slice_iter(self.local_value(local)?.ty) {
             return None;
         }
         let ptr = self.field_value(local, &[0])?;
@@ -27,10 +32,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let Some(owner_ty) = mir_utils::projected_field_ty(self.tcx, local_ty, &path[..path.len() - 1]) else {
                 continue;
             };
-            let TyKind::Adt(adt, _) = owner_ty.peel_refs().kind() else {
-                continue;
-            };
-            if !type_ids::is_std_iter_or_itermut(adt.did()) {
+            if !is_std_slice_iter(owner_ty) {
                 continue;
             }
             let Some(v) = self.field_value(local, &path) else {
@@ -56,19 +58,5 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             range = Some((prov.alloc_id, start.offset.clone(), prov.offset.clone()));
         }
         range
-    }
-
-    /// Whether this value borrows a standard slice `Iter` or `IterMut`.
-    pub(crate) fn is_std_slice_iter_ref(&self, val: &VmValue<'z3, 'tcx>) -> bool {
-        match val.ty.kind() {
-            TyKind::Ref(_, pointee, _) => match pointee.kind() {
-                TyKind::Adt(adt_def, _) => {
-                    adt_def.did().as_local().is_none()
-                        && type_ids::is_std_iter_or_itermut(adt_def.did())
-                }
-                _ => false,
-            },
-            _ => false,
-        }
     }
 }
