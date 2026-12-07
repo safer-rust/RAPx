@@ -748,7 +748,17 @@ impl PropertyChecker {
                 } else {
                     vec![i]
                 };
-                let start = vm_state.field_value(local, &start_path)?.z3_term.clone();
+                let start = vm_state.field_value(local, &start_path).map(|value| value.z3_term.clone()).or_else(|| {
+                    // Scalar array elements may be stored as indexed bytes after a whole-value move.
+                    if range_inclusive.is_some() { return None; }
+                    let provenance = array.provenance.as_ref()?;
+                    if vm_state.content(provenance.alloc_id).indexed_elements_modified { return None; }
+                    let base = usize::try_from(provenance.offset.simplify().as_u64()?).ok()?;
+                    let size = usize::try_from(vm_state.size_of_ty(*elem_ty)).ok()?;
+                    if size == 0 { return None; }
+                    let offset = base.checked_add(i.checked_mul(size)?)?;
+                    vm_state.term_from_bytes(provenance.alloc_id, offset, size)
+                })?;
                 let end = if range_inclusive.is_some() {
                     Some(vm_state.field_value(local, &[i, 1])?.z3_term.clone())
                 } else {

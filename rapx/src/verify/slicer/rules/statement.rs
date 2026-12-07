@@ -7,8 +7,8 @@ use crate::analysis::dataflow::types::DataflowGraph;
 use crate::util::def_use::{RelevantPlaces, operand_uses};
 use crate::util::mir_utils;
 
-use super::super::RelevantItem;
 use super::super::BackwardSlicer;
+use super::super::RelevantItem;
 
 impl<'tcx> BackwardSlicer<'tcx> {
     #[allow(clippy::too_many_arguments)]
@@ -31,9 +31,12 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 .enum_payload_writes
                 .retain(|(owner, local, _)| *owner != def_id || *local != place.local);
         }
-        let enum_field_start = usize::from(place.projection.first().is_some_and(|projection| {
-            matches!(projection.kind(), ProjectionElem::Deref)
-        }));
+        let enum_field_start = usize::from(
+            place
+                .projection
+                .first()
+                .is_some_and(|projection| matches!(projection.kind(), ProjectionElem::Deref)),
+        );
         if place.projection.len() == enum_field_start + 2
             && let ProjectionElem::Downcast(_, variant) = place.projection[enum_field_start].kind()
             && matches!(place.projection[enum_field_start + 1].kind(), ProjectionElem::Field(..))
@@ -139,7 +142,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
             if !indexed_write {
                 relevant.remove_all(&defs);
             }
-            uses.places.retain(|p| !already_seen.contains(p) || defs.places.iter().any(|def| p.overlaps(def)));
+            uses.places.retain(|p| {
+                !already_seen.contains(p) || defs.places.iter().any(|def| p.overlaps(def))
+            });
             relevant.extend(uses);
             return;
         }
@@ -196,6 +201,10 @@ fn collect_assignment_uses<'tcx>(
                 uses.insert_local(index);
             }
         }
+    }
+    if let Rvalue::Discriminant(place) = rvalue {
+        // The tag depends on the source place even though this rvalue has no Operand.
+        uses.insert_local(place.local);
     }
 
     uses

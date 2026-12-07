@@ -463,11 +463,10 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             });
         }
         state.set_local(place.local, value);
+        // A whole-value copy or move also transfers the source slot's indexed contents.
         if let Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) = rvalue
             && source.projection.is_empty()
             && source.local != place.local
-            && let TyKind::Adt(def, _) = state.frame_body().local_decls[place.local].ty.kind()
-            && type_ids::is_maybe_uninit_type(def.did())
             && let (Some(&src), Some(&dest)) = (
                 state
                     .path_state
@@ -479,9 +478,13 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         {
             let bytes = state.content(src).byte_array.clone();
             let written = state.content(src).byte_written.clone();
+            let indexed = state.content(src).indexed_elements.clone();
+            let indexed_modified = state.content(src).indexed_elements_modified;
             let dest_content = state.content_mut(dest);
             dest_content.byte_array = bytes;
             dest_content.byte_written = written;
+            dest_content.indexed_elements = indexed;
+            dest_content.indexed_elements_modified = indexed_modified;
         }
         if !uninit_source
             && !inner_uninit_source
@@ -772,8 +775,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Track byte-level values for index-based stores (e.g. `buf[i] = 0u8`)
-    /// that `record_projected_store` skips due to Index projections.
+    /// Track indexed element values skipped by `record_projected_store`.
     fn record_indexed_store(&mut self, place: &Place<'tcx>, value: &VmValue<'z3, 'tcx>) {
         let index_count = place
             .projection
@@ -786,9 +788,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 )
             })
             .count();
+        let slice_root = matches!(self.frame_body().local_decls[place.local].ty.peel_refs().kind(), TyKind::Slice(..));
         if let Some((alloc_id, index)) = self.indexed_element_target(place)
-            && (index_count > 1
-                || matches!(value.ty.kind(), rustc_middle::ty::TyKind::RawPtr(..))
+            && (slice_root || index_count > 1
+                || matches!(value.ty.kind(), TyKind::RawPtr(..))
                 || self.content(alloc_id).indexed_elements_modified)
         {
             self.store_indexed_element(alloc_id, index, value.clone());

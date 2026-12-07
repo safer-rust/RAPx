@@ -1,5 +1,5 @@
-use crate::compat::MirTerminatorExt as _;
 use super::PathTree;
+use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::graphs::{
     cfg::{CfgBlock, ControlFlowGraph},
@@ -320,7 +320,8 @@ fn build_function_info<'tcx>(
                         } {
                             let rhs_kind = match rhs {
                                 Operand::Constant(c) => {
-                                    let typing_env = crate::compat::typing_env_post_analysis(tcx, def_id);
+                                    let typing_env =
+                                        crate::compat::typing_env_post_analysis(tcx, def_id);
                                     c.const_
                                         .try_eval_bits(tcx, typing_env)
                                         .and_then(|v| usize::try_from(v).ok())
@@ -364,7 +365,8 @@ fn build_function_info<'tcx>(
                         if let Some(lhs_local) = lhs_local {
                             let rhs_kind = match rhs {
                                 Operand::Constant(c) => {
-                                    let typing_env = crate::compat::typing_env_post_analysis(tcx, def_id);
+                                    let typing_env =
+                                        crate::compat::typing_env_post_analysis(tcx, def_id);
                                     c.const_
                                         .try_eval_bits(tcx, typing_env)
                                         .and_then(|v| usize::try_from(v).ok())
@@ -418,7 +420,8 @@ fn build_function_info<'tcx>(
                         } {
                             let divisor = match rhs {
                                 Operand::Constant(c) => {
-                                    let typing_env = crate::compat::typing_env_post_analysis(tcx, def_id);
+                                    let typing_env =
+                                        crate::compat::typing_env_post_analysis(tcx, def_id);
                                     c.const_
                                         .try_eval_bits(tcx, typing_env)
                                         .and_then(|v| usize::try_from(v).ok())
@@ -603,13 +606,8 @@ impl<'tcx> PathGraph<'tcx> {
         if retain_body {
             cfg.set_body_override(body.clone());
         }
-        let (
-            block_info,
-            disc_info,
-            aggregate_field_sources,
-            field_projection_source,
-            cast_chains,
-        ) = build_function_info(tcx, def_id, body);
+        let (block_info, disc_info, aggregate_field_sources, field_projection_source, cast_chains) =
+            build_function_info(tcx, def_id, body);
 
         PathGraph {
             cfg,
@@ -1100,64 +1098,6 @@ impl<'tcx> PathGraph<'tcx> {
                         .and_then(|scalar| usize::try_from(scalar.to_bits(scalar.size())).ok()),
                     _ => None,
                 };
-
-                // `T::IS_ZST` for a generic `T` is unevaluated; fold it to
-                // `false` (non-ZST).  The `IS_ZST` guard in pointer arithmetic
-                // (`add`/`sub`/`offset`) only skips redundant arithmetic (a ZST
-                // pointee makes the offset a no-op), so the non-ZST path is
-                // correct for ZST too and avoids the ZST branch returning `self`
-                // with a stale element offset (e.g. `reverse`'s `end.sub(half_len)`
-                // would otherwise return `end` unchanged and fail the downstream
-                // `from_raw_parts_mut` `InBound`).
-                let mut is_zst_guard = false;
-                match discr {
-                    Operand::Constant(c) => {
-                        if let rustc_middle::mir::Const::Unevaluated(uneval, _) = c.const_
-                            && mir_utils::is_sized_type_property(self.cfg.tcx, uneval.def, "IS_ZST")
-                        {
-                            is_zst_guard = true;
-                        }
-                    }
-                    Operand::Copy(p) | Operand::Move(p) => {
-                        let body = self.cfg.body();
-                        for bbd in body.basic_blocks.iter() {
-                            for stmt in bbd.statements.iter() {
-                                let rustc_middle::mir::StatementKind::Assign(assign) = &stmt.kind
-                                else {
-                                    continue;
-                                };
-                                let (dest, rvalue) = &**assign;
-                                if dest != p {
-                                    continue;
-                                }
-                                if let rustc_middle::mir::Rvalue::Use(operand, ..) = rvalue
-                                    && let Operand::Constant(constant) = operand
-                                    && let rustc_middle::mir::Const::Unevaluated(uneval, _) =
-                                        constant.const_
-                                    && mir_utils::is_sized_type_property(
-                                        self.cfg.tcx,
-                                        uneval.def,
-                                        "IS_ZST",
-                                    )
-                                {
-                                    is_zst_guard = true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if is_zst_guard {
-                    // Only the non-ZST (`false`) arm is reachable.
-                    let expected = resolve_switch_target(targets, 0);
-                    if next != expected {
-                        return false;
-                    }
-                    if let Some(local) = constraint_local {
-                        cs.consts.insert(local, 0);
-                    }
-                    return true;
-                }
 
                 if let Some(val) = const_val {
                     // Discriminant is a literal constant — only one target is
@@ -2144,7 +2084,10 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                     continue;
                 }
 
-                if self.terminal_target.is_some_and(|target| path.last() == Some(&target)) {
+                if self
+                    .terminal_target
+                    .is_some_and(|target| path.last() == Some(&target))
+                {
                     self.record_path(tree, path);
                     path.truncate(orig_len);
                     continue;

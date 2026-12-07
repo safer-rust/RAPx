@@ -367,7 +367,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
-    fn term_from_bytes(&self, alloc_id: AllocId, offset: usize, size: usize) -> Option<Int<'z3>> {
+    pub(crate) fn term_from_bytes(&self, alloc_id: AllocId, offset: usize, size: usize) -> Option<Int<'z3>> {
         let mut term = self.int(0);
         let radix = self.int(256);
         for j in (0..size).rev() {

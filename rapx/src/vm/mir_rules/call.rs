@@ -5,12 +5,18 @@ mod function_var;
 mod index;
 
 use self::{comparison::ComparisonPlan, index::BuiltinIndexPlan};
-use super::{RuleFlow, super::state::{VmExecutor, VmValue}};
+use super::{
+    super::state::{VmExecutor, VmValue},
+    RuleFlow,
+};
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
 use crate::compat::Spanned;
 use crate::contract::place::CallArgBinding;
 use crate::def_ids::{self, diagnostic_api, lang_api};
-use crate::util::{fn_info::{self, FnKind}, mir_utils, resolve};
+use crate::util::{
+    fn_info::{self, FnKind},
+    mir_utils, resolve,
+};
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
@@ -78,7 +84,9 @@ pub(super) fn exec_call<'z3, 'tcx>(
     destination: Local,
     caller_def_id: DefId,
 ) -> RuleFlow {
-    let prior_result = state.local_value(destination).map(|value| value.z3_term.clone());
+    let prior_result = state
+        .local_value(destination)
+        .map(|value| value.z3_term.clone());
     let arg_values: Vec<VmValue<'z3, 'tcx>> = args
         .iter()
         .map(|arg| state.value_of_operand(&arg.node))
@@ -87,9 +95,15 @@ pub(super) fn exec_call<'z3, 'tcx>(
         .iter()
         .map(|a| a.node.place().map(|p| p.local))
         .collect();
-    let callee = resolve::resolve_callee_def_id(state.tcx, caller_def_id, func);
-    if let Some((source, owner)) = callee
-        .and_then(|id| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
+    let mut callee = resolve::resolve_callee_def_id(state.tcx, caller_def_id, func);
+    // Instantiated inline MIR may contain the target's generic parameters.
+    if state.path_state.current_frame.instantiated_body.is_some()
+        && callee.is_some_and(|id| state.tcx.trait_of_assoc(id).is_some())
+    {
+        callee = resolve::resolve_callee_def_id(state.tcx, state.target_def_id, func).or(callee);
+    }
+    if let Some((source, owner)) =
+        callee.and_then(|id| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
         && let Some(value) = arg_values.get(source)
     {
         state.consume_ownership_share(value, owner, false);
@@ -149,14 +163,29 @@ pub(super) fn exec_call<'z3, 'tcx>(
                 | CallEffect::AtomicRmw { pointer_arg }
                 | CallEffect::FillBytes { pointer_arg, .. }
                 | CallEffect::SimdHavocMemory { pointer_arg, .. } => [Some(*pointer_arg), None],
-                CallEffect::CopyMemory { source_arg, destination_arg, .. } => [Some(*source_arg), Some(*destination_arg)],
-                CallEffect::SwapMemory { left_arg, right_arg }
-                | CallEffect::ReturnRawEq { left_arg, right_arg } => [Some(*left_arg), Some(*right_arg)],
-                CallEffect::ReturnCompareBytes { left_arg, right_arg, .. } => [Some(*left_arg), Some(*right_arg)],
+                CallEffect::CopyMemory {
+                    source_arg,
+                    destination_arg,
+                    ..
+                } => [Some(*source_arg), Some(*destination_arg)],
+                CallEffect::SwapMemory {
+                    left_arg,
+                    right_arg,
+                }
+                | CallEffect::ReturnRawEq {
+                    left_arg,
+                    right_arg,
+                } => [Some(*left_arg), Some(*right_arg)],
+                CallEffect::ReturnCompareBytes {
+                    left_arg,
+                    right_arg,
+                    ..
+                } => [Some(*left_arg), Some(*right_arg)],
                 _ => [None, None],
             };
             for index in memory_args.into_iter().flatten() {
-                if let Some((Some(local), value)) = site.arg_locals.get(index).zip(site.arg_values.get(index))
+                if let Some((Some(local), value)) =
+                    site.arg_locals.get(index).zip(site.arg_values.get(index))
                     && let Some(alloc_id) = value.provenance_alloc_id()
                 {
                     state.record_memory_use(alloc_id, *local);
@@ -177,7 +206,12 @@ pub(super) fn exec_call<'z3, 'tcx>(
         state.finish_method_call(method_call, result.as_ref());
         return RuleFlow::Continue;
     }
-    state.finish_call(&site, prior_result.as_ref(), assert_result_invariants, method_call);
+    state.finish_call(
+        &site,
+        prior_result.as_ref(),
+        assert_result_invariants,
+        method_call,
+    );
     RuleFlow::Continue
 }
 
@@ -185,7 +219,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Give an unmodeled call a fresh return value without assuming its semantics.
     fn set_opaque_return(&mut self, destination: Local) {
         let ty = self.frame_body().local_decls[destination].ty;
-        if ty.is_unit() { return; }
+        if ty.is_unit() {
+            return;
+        }
         let term = self.fresh_integer_input("opaque_return", ty);
         self.set_local(destination, VmValue::new(term, ty));
     }
@@ -230,9 +266,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 return CallModel::PostconditionsOnly;
             }
-            if let Some(effects) = call_summary::effects::lookup_effect(
-                self.tcx, caller_def_id, callee, func,
-            ) {
+            if let Some(effects) =
+                call_summary::effects::lookup_effect(self.tcx, caller_def_id, callee, func)
+            {
                 return CallModel::Summary(effects);
             }
             if let Some(effects) = call_summary::effects::effect_summary(self.tcx, func) {
@@ -241,10 +277,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         // A trait declaration may have default MIR, but that is not the
         // runtime target until rustc resolves this call to an item instance.
-        if callee.is_some_and(|id| self.tcx.opt_associated_item(id)
-            .and_then(|item| item.trait_container(self.tcx)).is_some())
-            && !resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
-                .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)))
+        if callee.is_some_and(|id| {
+            self.tcx
+                .opt_associated_item(id)
+                .and_then(|item| item.trait_container(self.tcx))
+                .is_some()
+        }) && !resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
+            .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)))
         {
             return CallModel::Unknown;
         }
@@ -323,14 +362,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallModel::PostconditionsOnly => RuleFlow::Continue,
             CallModel::Summary(effects) => {
                 for effect in &effects {
-                    self.apply_call_effect(
-                        effect,
-                        arg_values,
-                        arg_locals,
-                        args,
-                        destination,
-                        func,
-                    );
+                    self.apply_call_effect(effect, arg_values, arg_locals, args, destination, func);
                 }
                 RuleFlow::Continue
             }
@@ -345,6 +377,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallModel::Inline(callee) => {
                 let instance = resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
+                    .or_else(|| self.path_state.current_frame.instantiated_body
+                        .and_then(|_| resolve::resolve_callee_instance(self.tcx, self.target_def_id, func)))
                     .or_else(|| {
                         let Operand::Constant(constant) = func else {
                             return None;
@@ -364,9 +398,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .filter(|instance| {
                         matches!(instance.def, InstanceKind::Item(_))
                             && instance.def_id() == callee
-                            // Preserve known substitutions in a partially generic instance.
+                            // Preserve known type structure even when its fields remain generic.
                             && (instance.args.types().next().is_none()
-                                || instance.args.types().any(|ty| !mir_utils::ty_has_type_param(ty))
+                                || instance.args.types().any(|ty| !matches!(ty.kind(), TyKind::Param(..)))
                                 || self.path_state.inline.symbolic_generic_const_inline
                                 || mir_utils::has_generic_const_call_argument(self.tcx, callee)
                                 || lang_api::is_from_residual(self.tcx, callee))
@@ -391,7 +425,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         return RuleFlow::Continue;
                     }
                     if self.tcx.trait_of_assoc(callee).is_some() {
-                        self.record_unsupported_effect(&format!("unresolved trait dispatch: {}", self.tcx.def_path_str(callee)));
+                        self.record_unsupported_effect(&format!(
+                            "unresolved trait dispatch: {}",
+                            self.tcx.def_path_str(callee)
+                        ));
                     } else if !crate::def_ids::lang_api::is_panic_exit(self.tcx, callee) {
                         self.record_missing_mir(callee);
                     }
@@ -409,10 +446,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         assert_result_invariants: bool,
         method_call: Option<super::super::method_cache::MethodSnapshot<'z3, 'tcx>>,
     ) {
-        self.finish_call_state(site, prior_result, assert_result_invariants, method_call.clone());
+        self.finish_call_state(
+            site,
+            prior_result,
+            assert_result_invariants,
+            method_call.clone(),
+        );
         let mut alternatives = std::mem::take(&mut self.path_state.inline.pending_states);
         for state in &mut alternatives {
-            state.finish_call_state(site, prior_result, assert_result_invariants, method_call.clone());
+            state.finish_call_state(
+                site,
+                prior_result,
+                assert_result_invariants,
+                method_call.clone(),
+            );
         }
         self.path_state.inline.pending_states = alternatives;
     }
@@ -425,23 +472,35 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         method_call: Option<super::super::method_cache::MethodSnapshot<'z3, 'tcx>>,
     ) {
         let callee = site.callee;
-        if let Some(owner) = callee
-            .and_then(|id| crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, id))
-        {
+        if let Some(owner) = callee.and_then(|id| {
+            crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, id)
+        }) {
             self.begin_ownership_transfer(site.destination, owner);
         }
         let destination = site.destination;
         if let Some(callee) = callee {
-            let contract_args: Vec<CallArgBinding> = site.args.iter().zip(site.arg_values).map(|(arg, value)| {
-                match &arg.node {
-                    Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() =>
-                        CallArgBinding::Local(place.local),
-                    Operand::Constant(_) if matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) =>
-                        value.z3_term.simplify().to_string().parse::<u128>()
-                            .map(CallArgBinding::Literal).unwrap_or(CallArgBinding::Unknown),
+            let contract_args: Vec<CallArgBinding> = site
+                .args
+                .iter()
+                .zip(site.arg_values)
+                .map(|(arg, value)| match &arg.node {
+                    Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
+                        CallArgBinding::Local(place.local)
+                    }
+                    Operand::Constant(_)
+                        if matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) =>
+                    {
+                        value
+                            .z3_term
+                            .simplify()
+                            .to_string()
+                            .parse::<u128>()
+                            .map(CallArgBinding::Literal)
+                            .unwrap_or(CallArgBinding::Unknown)
+                    }
                     _ => CallArgBinding::Unknown,
-                }
-            }).collect();
+                })
+                .collect();
             self.assert_call_postconditions(callee, &contract_args, destination);
             if self
                 .local_value(destination)

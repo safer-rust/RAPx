@@ -1,11 +1,11 @@
 //! Slice iterator lengths and byte ranges with known item order.
 
-use rustc_middle::{mir::Local, ty::{Ty, TyKind}};
-use z3::ast::Int;
+use rustc_middle::{mir::Local, ty::TyKind};
+use z3::ast::{Ast, Int};
 
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
-use super::state::{AllocId, VmExecutor, VmValue};
+use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ByteOrder {
@@ -22,20 +22,62 @@ impl ByteOrder {
     }
 }
 
-fn is_std_slice_iter(ty: Ty<'_>) -> bool {
-    matches!(ty.peel_refs().kind(), TyKind::Adt(adt, _)
-        if type_ids::is_std_iter_or_itermut(adt.did()))
-}
-
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    /// Remaining length of a standard slice iterator whose pointer fields are materialized.
+    /// Materialize the pointer, alignment, and remaining length of a slice iterator parameter or referent.
+    pub(crate) fn init_slice_iter_param(&mut self, local: Local) {
+        let ty = self.frame_body().local_decls[local].ty;
+        let TyKind::Adt(adt, args) = ty.peel_refs().kind() else { return };
+        if !type_ids::is_std_iter_or_itermut(adt.did()) { return; }
+        let Some(elem_ty) = args.iter().find_map(|arg| arg.as_type()) else { return };
+        let Some(mut start) = self.field_value(local, &[0]).cloned() else { return };
+        let Some(start_prov) = start.provenance.as_mut() else { return };
+        let Some(end_ty) = adt.non_enum_variant().fields.iter().nth(1)
+            .map(|field| mir_utils::field_ty(self.tcx, field, args)) else { return };
+        let alloc_id = start_prov.alloc_id;
+        let offset = start_prov.offset.clone();
+        let size = self.size_sym(elem_ty);
+        let align = self.align_sym(elem_ty);
+        let len = self.fresh_integer_input("slice_iter_len", self.tcx.types.usize);
+        start.z3_term = self.alloc(alloc_id).base.clone();
+        self.alloc_mut(alloc_id).align = align;
+        start_prov.offset_kind = Some(OffsetKind::Element {
+            index: self.int(0), stride: size.clone(),
+        });
+        self.set_field_value(local, vec![0], start.clone());
+        let byte_len = Int::mul(self.z3_ctx, &[&len, &size]);
+        self.push_path_constraint(byte_len.le(&self.isize_max()));
+        let end_addr = Int::add(self.z3_ctx, &[&start.z3_term, &byte_len]);
+        let end_addr = size._eq(&self.int(0)).ite(&len, &end_addr);
+        let end_offset = Int::add(self.z3_ctx, &[&offset, &byte_len]);
+        self.set_field_value(local, vec![1], VmValue {
+            z3_term: end_addr,
+            ty: end_ty,
+            provenance: Some(Provenance {
+                alloc_id,
+                offset: end_offset,
+                offset_kind: Some(OffsetKind::Element { index: len, stride: size }),
+            }),
+            facts: ValueFacts { init: true, ..Default::default() },
+            source: ValueSource::None,
+        });
+    }
+
+    /// Read `end_or_len` as a count for ZSTs, or as a pointer distance otherwise.
     pub(crate) fn std_slice_iter_len(&self, local: Local) -> Option<Int<'z3>> {
-        if !is_std_slice_iter(self.local_value(local)?.ty) {
-            return None;
-        }
+        let ty = self.local_value(local)?.ty;
+        let TyKind::Adt(adt, args) = ty.peel_refs().kind() else { return None };
+        if !type_ids::is_std_iter_or_itermut(adt.did()) { return None; }
+        let elem_ty = args.iter().find_map(|arg| arg.as_type())?;
         let ptr = self.field_value(local, &[0])?;
         let end = self.field_value(local, &[1])?;
-        self.pointer_element_distance(ptr, end)
+        let size = self.size_sym_read(elem_ty);
+        if size.simplify().as_u64() == Some(0) {
+            return Some(end.z3_term.clone());
+        }
+        let mut ptr = ptr.clone();
+        ptr.ty = end.ty;
+        let distance = self.pointer_element_distance(&ptr, end)?;
+        Some(size._eq(&self.int(0)).ite(&end.z3_term, &distance))
     }
 
     /// Byte range and order yielded by a slice iterator with known adapters.

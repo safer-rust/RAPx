@@ -1,6 +1,6 @@
 use crate::compat::MirTerminatorExt as _;
 use rustc_middle::mir::{
-    BasicBlock, Body, Operand, Place, Rvalue, StatementKind, SwitchTargets, TerminatorKind,
+    BasicBlock, Body, Operand, Place, StatementKind, SwitchTargets, TerminatorKind,
 };
 use z3::ast::{Ast, Int};
 
@@ -16,7 +16,11 @@ pub(crate) fn forced_inline_switch_target<'z3, 'tcx>(
     discr: &Operand<'tcx>,
     targets: &SwitchTargets,
 ) -> Option<BasicBlock> {
-    let value = state.value_of_operand(discr).z3_term.simplify().as_u64()
+    let value = state
+        .value_of_operand(discr)
+        .z3_term
+        .simplify()
+        .as_u64()
         .or_else(|| inline_switch_discr_const(state, body, discr))?;
     Some(
         targets
@@ -36,12 +40,6 @@ fn inline_switch_discr_const<'z3, 'tcx>(
         return Some(value);
     }
     if let Operand::RuntimeChecks(_) = discr {
-        return Some(0);
-    }
-    if let Operand::Constant(constant) = discr
-        && let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_
-        && mir_utils::is_sized_type_property(state.tcx, uneval.def, "IS_ZST")
-    {
         return Some(0);
     }
     let (Operand::Copy(place) | Operand::Move(place)) = discr else {
@@ -66,13 +64,6 @@ fn inline_switch_discr_const<'z3, 'tcx>(
             }
             definition_seen = true;
             folded = mir_utils::rvalue_runtime_checks_value(rvalue);
-            if folded.is_none()
-                && let Rvalue::Use(Operand::Constant(constant), ..) = rvalue
-                && let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_
-                && mir_utils::is_sized_type_property(state.tcx, uneval.def, "IS_ZST")
-            {
-                folded = Some(0);
-            }
         }
         let terminator = &block.rapx_terminator();
         if let TerminatorKind::Call {
@@ -199,26 +190,45 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
 /// Execute a drop and report whether it marked the container's data allocation dead.
 pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Place<'tcx>) -> bool {
     let mut dropped_data = false;
-    if let Some(alloc_id) = state.path_state.current_frame.local_alloc.get(&place.local).copied() {
+    if let Some(alloc_id) = state
+        .path_state
+        .current_frame
+        .local_alloc
+        .get(&place.local)
+        .copied()
+    {
         let is_param = place.local.as_usize() <= state.frame_body().arg_count;
         let owner = if is_param {
             state.path_state.caller_frames.last().and_then(|saved| {
                 let crate::contract::place::CallArgBinding::Local(source) = saved
                     .postcondition_args
                     .get(place.local.as_usize().checked_sub(1)?)?
-                else { return None };
+                else {
+                    return None;
+                };
                 let source = *source;
                 let header = *saved.frame.local_alloc.get(&source)?;
                 let ty = state.frame_local_ty(&saved.frame, source);
                 Some((header, ty, source))
             })
         } else {
-            Some((alloc_id, state.frame_body().local_decls[place.local].ty, place.local))
+            Some((
+                alloc_id,
+                state.frame_body().local_decls[place.local].ty,
+                place.local,
+            ))
         };
         if let Some((header, ty, source)) = owner {
             for path in state.container_ptr_fields(ty) {
-                let Some((owner_ty, owning)) = state.pointer_ownership_at_path(ty, &path) else { continue };
-                let Some(data_id) = state.load_value(header, ty, &path).and_then(|field| field.provenance_alloc_id()) else { continue };
+                let Some((owner_ty, owning)) = state.pointer_ownership_at_path(ty, &path) else {
+                    continue;
+                };
+                let Some(data_id) = state
+                    .load_value(header, ty, &path)
+                    .and_then(|field| field.provenance_alloc_id())
+                else {
+                    continue;
+                };
                 if !owning {
                     state.alloc_mut(data_id).drop_may_free = true;
                     if let Some(mut field) = state.load_value(header, ty, &path).cloned() {

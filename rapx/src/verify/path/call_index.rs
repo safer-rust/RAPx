@@ -170,9 +170,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
     }
 
     pub(crate) fn collect(&mut self) {
-        let mut expanded = FxHashSet::default();
         let mut parent_of_entry: FxHashMap<usize, usize> = FxHashMap::default();
-        expanded.insert(self.blocks[0].0);
         let mut next_block = 0;
         loop {
             let block_count = self.blocks.len();
@@ -357,7 +355,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                         .then(|| effective_constructor_mir_mode(self.tcx, callee, ConstructorMirMode::Default));
                 if crate::def_ids::intrinsic_api::is_intrinsic(self.tcx, callee)
                     || !self.tcx.is_mir_available(callee)
-                    || expanded.contains(&callee)
+                    || self.call_chain_contains(block, callee, &parent_of_entry)
                     || (crate::verify::call_summary::effects::has_registered_effect(self.tcx, Some(callee))
                         && !matches!(ctor_mode, Some(ConstructorMirMode::Expand)))
                     || has_slice_offset_ensures(self.tcx, callee)
@@ -391,9 +389,6 @@ impl<'tcx> CallSiteIndex<'tcx> {
             next_block = block_count;
             if pending.is_empty() {
                 break;
-            }
-            for (_, callee, _) in &pending {
-                expanded.insert(*callee);
             }
             for (block, callee, instance) in pending {
                 let entry = self.blocks.len();

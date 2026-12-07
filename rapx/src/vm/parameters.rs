@@ -9,7 +9,9 @@ use crate::def_ids::strips_to_maybe_uninit;
 use crate::limit::ARRAY_LENGTH_LIMIT;
 use crate::util::mir_utils;
 
-use super::state::{shared_ref_is_read_only, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::state::{
+    Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
+};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize MIR locals and their symbolic parameter constraints at function entry.
@@ -49,8 +51,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 match ty.kind() {
                     TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
                         self.materialize_struct(local);
+                        self.init_slice_iter_param(local);
                         self.assert_value_invariants(local);
-                    },
+                    }
                     TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),
                     TyKind::Ref(..) => {
                         self.init_reference_param(local);
@@ -58,42 +61,61 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::RawPtr(pointee, _) => {
                         let max_size = self.int(i64::MAX as u64);
                         let pointee_align = self.align_sym(*pointee);
-                        let (alloc_id, base) = self.allocate_with_kind(max_size, pointee_align, Some(*pointee), AllocKind::External { len: None });
-                        let source = self.raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
-                        self.set_local(local, VmValue {
-                            z3_term: base,
-                            ty,
-                            provenance: Some(Provenance {
-                                alloc_id,
-                                offset: self.int(0),
-                                offset_kind: None,
-                            }),
-                            facts: invariants,
-                            source,
-                        });
+                        let (alloc_id, base) = self.allocate_with_kind(
+                            max_size,
+                            pointee_align,
+                            Some(*pointee),
+                            AllocKind::External { len: None },
+                        );
+                        let source = self
+                            .raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
+                        self.set_local(
+                            local,
+                            VmValue {
+                                z3_term: base,
+                                ty,
+                                provenance: Some(Provenance {
+                                    alloc_id,
+                                    offset: self.int(0),
+                                    offset_kind: None,
+                                }),
+                                facts: invariants,
+                                source,
+                            },
+                        );
                     }
                     TyKind::Array(..) => {
                         self.init_array_param(local);
                     }
-                    TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => {
+                    TyKind::Bool
+                    | TyKind::Char
+                    | TyKind::Int(_)
+                    | TyKind::Uint(_)
+                    | TyKind::Float(_) => {
                         let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
-                        self.set_local(local, VmValue {
-                            z3_term: val,
-                            ty,
-                            provenance: None,
-                            facts: invariants,
-                            source: ValueSource::None,
-                        });
+                        self.set_local(
+                            local,
+                            VmValue {
+                                z3_term: val,
+                                ty,
+                                provenance: None,
+                                facts: invariants,
+                                source: ValueSource::None,
+                            },
+                        );
                     }
                     _ => {
                         let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
-                        self.set_local(local, VmValue {
-                            z3_term: term,
-                            ty,
-                            provenance: None,
-                            facts: invariants,
-                            source: ValueSource::None,
-                        });
+                        self.set_local(
+                            local,
+                            VmValue {
+                                z3_term: term,
+                                ty,
+                                provenance: None,
+                                facts: invariants,
+                                source: ValueSource::None,
+                            },
+                        );
                     }
                 }
                 // Constrain this parameter and its materialized scalar fields.
@@ -114,13 +136,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::Ref(..) | TyKind::RawPtr(..) => self.local_address(local),
                     _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
                 };
-                self.set_local(local, VmValue {
-                    z3_term: term,
-                    ty,
-                    provenance: None,
-                    facts: invariants,
-                    source: ValueSource::None,
-                });
+                self.set_local(
+                    local,
+                    VmValue {
+                        z3_term: term,
+                        ty,
+                        provenance: None,
+                        facts: invariants,
+                        source: ValueSource::None,
+                    },
+                );
             }
         }
     }
@@ -141,11 +166,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .map_or_else(|| self.const_len_term(const_len), |len| self.int(len));
         let (alloc_id, base) = self.allocate_slice(len_term.clone(), size, align, Some(*elem_ty));
         self.content_mut(alloc_id).facts.init = true;
-        self.path_state.current_frame.local_alloc.insert(local, alloc_id);
+        self.path_state
+            .current_frame
+            .local_alloc
+            .insert(local, alloc_id);
         let len_concrete = len_term.as_u64();
         for i in 0..len_concrete.map_or(ARRAY_LENGTH_LIMIT, |len| len as usize) {
             let off = i * step;
-            let elem_term = Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
+            let elem_term =
+                Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
             self.record_byte_value(alloc_id, off, elem_term);
         }
         self.set_local(
@@ -158,7 +187,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     offset: self.int(0),
                     offset_kind: None,
                 }),
-                facts: ValueFacts { init: true, ..Default::default() },
+                facts: ValueFacts {
+                    init: true,
+                    ..Default::default()
+                },
                 source: ValueSource::None,
             },
         );
@@ -201,20 +233,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.record_byte_value(alloc_id, offset, byte);
             }
         }
-        self.set_local(local, VmValue {
-            z3_term: base,
-            ty,
-            provenance: Some(Provenance {
-                alloc_id,
-                offset: self.int(0),
-                offset_kind: None,
-            }),
-            facts,
-            source: ValueSource::None,
-        });
+        self.set_local(
+            local,
+            VmValue {
+                z3_term: base,
+                ty,
+                provenance: Some(Provenance {
+                    alloc_id,
+                    offset: self.int(0),
+                    offset_kind: None,
+                }),
+                facts,
+                source: ValueSource::None,
+            },
+        );
         // Repeated reads of a scalar referent must observe the same initial value.
-        if matches!(pointee_ty.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Char) {
-            let scalar = self.fresh_integer_input(&format!("ref_arg_{local_idx}_value"), pointee_ty);
+        if matches!(
+            pointee_ty.kind(),
+            TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Char
+        ) {
+            let scalar =
+                self.fresh_integer_input(&format!("ref_arg_{local_idx}_value"), pointee_ty);
             let mut value = VmValue::new(scalar, pointee_ty);
             value.facts.init = true;
             if *mutability == Mutability::Not {
@@ -224,5 +263,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
 
         self.materialize_referent_fields(local, pointee_ty);
+        self.init_slice_iter_param(local);
     }
 }

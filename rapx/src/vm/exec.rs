@@ -3,13 +3,30 @@
 use crate::compat::MirTerminatorExt as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
-use rustc_middle::ty::TyKind;
+use rustc_middle::ty::{Ty, TyKind};
 use z3::ast::{Ast, Int};
 
-use crate::{analysis::path::CallArg, compat::FxHashSet, vm::RelevantItem};
+use crate::{analysis::path::CallArg, compat::FxHashSet, def_ids::type_ids, vm::RelevantItem};
 
 use super::diagnostics::{ActiveMirItem, ActiveMirLocation};
 use super::state::{ValueSource, VmExecutor, VmValue};
+
+/// Match generic types in a callee signature with the caller types bound to them.
+fn collect_generic_type_pairs<'tcx>(caller: Ty<'tcx>, callee: Ty<'tcx>, pairs: &mut Vec<(Ty<'tcx>, Ty<'tcx>)>) {
+    match (caller.kind(), callee.kind()) {
+        (_, TyKind::Param(_)) => pairs.push((caller, callee)),
+        (TyKind::Ref(_, a, _), TyKind::Ref(_, b, _))
+        | (TyKind::RawPtr(a, _), TyKind::RawPtr(b, _)) => collect_generic_type_pairs(*a, *b, pairs),
+        (TyKind::Adt(a, a_args), TyKind::Adt(b, b_args)) if a.did() == b.did() => {
+            for (a, b) in a_args.iter().zip(b_args.iter()) {
+                if let (Some(a), Some(b)) = (a.as_type(), b.as_type()) {
+                    collect_generic_type_pairs(a, b, pairs);
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Execute `items` on initialized VM states, retaining forked branches
@@ -29,7 +46,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     true
                 } else {
                     let viable = state.execute_item(item, retain_cleanup);
-                    next.extend(std::mem::take(&mut state.path_state.inline.pending_states).into_iter().map(|state| *state));
+                    next.extend(
+                        std::mem::take(&mut state.path_state.inline.pending_states)
+                            .into_iter()
+                            .map(|state| *state),
+                    );
                     viable
                 };
                 if viable {
@@ -74,11 +95,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     item: ActiveMirItem::Terminator,
                     span: terminator.source_info.span,
                 });
-                let viable =
-                    crate::vm::mir_rules::exec_terminator(self, terminator, *switch_succ).continues();
-                viable || (retain_cleanup
-                    && matches!(&terminator.kind, TerminatorKind::Call { unwind: UnwindAction::Cleanup(target), .. } if Some(*target) == *switch_succ)
-                )
+                let viable = crate::vm::mir_rules::exec_terminator(self, terminator, *switch_succ)
+                    .continues();
+                viable
+                    || (retain_cleanup
+                        && matches!(&terminator.kind, TerminatorKind::Call { unwind: UnwindAction::Cleanup(target), .. } if Some(*target) == *switch_succ))
             }
             RelevantItem::CalleeEntry { callee, body, args } => {
                 self.path_state.diagnostics.active_mir = None;
@@ -144,17 +165,44 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                                 .and_then(|index| self.path_state.inline.arg_referents.get(index))
                                 .copied()
                                 .flatten()?;
-                            let parent_alloc =
-                                self.path_state.caller_frames.last()?.frame.local_alloc.get(&outer)?;
+                            let parent_alloc = self
+                                .path_state
+                                .caller_frames
+                                .last()?
+                                .frame
+                                .local_alloc
+                                .get(&outer)?;
                             (value.provenance_alloc_id() == Some(*parent_alloc))
                                 .then_some(arg_local)
                         })
                 })
             })
             .collect();
-        let saved_referents = std::mem::replace(&mut self.path_state.inline.arg_referents, arg_referents);
+        let saved_referents =
+            std::mem::replace(&mut self.path_state.inline.arg_referents, arg_referents);
         let saved_writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
+        let callee_body = body.unwrap_or_else(|| self.tcx.optimized_mir(callee));
+        let mut generic_layouts = Vec::new();
+        for (index, source) in param_sources.iter().enumerate() {
+            if let Some(source) = source {
+                let caller_ty = self.frame_body().local_decls[*source].ty;
+                let callee_ty = callee_body.local_decls[Local::from_usize(index + 1)].ty;
+                // The iterator MIR names T with the callee's generic parameter;
+                // its IS_ZST branch and pointer stride must use the caller's layout.
+                let TyKind::Adt(adt, _) = callee_ty.peel_refs().kind() else { continue };
+                if !type_ids::is_std_iter_or_itermut(adt.did()) { continue; }
+                let mut pairs = Vec::new();
+                collect_generic_type_pairs(caller_ty, callee_ty, &mut pairs);
+                for (caller, callee) in pairs {
+                    generic_layouts.push((callee, self.size_sym(caller), self.align_sym(caller)));
+                }
+            }
+        }
         let frame = self.enter_frame(callee, body);
+        for (ty, size, align) in generic_layouts {
+            self.path_state.constraints.term_caches.sizes.insert(ty, size);
+            self.path_state.constraints.term_caches.aligns.insert(ty, align);
+        }
 
         // Collect the caller argument fields from the saved map, so the callee's
         // parameters inherit them (e.g. NonZero's non-zero inner value, and an
@@ -225,7 +273,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .is_some_and(|id| self.content(*id).facts.inner_uninit);
                 let param = Local::from_usize(i + 1);
                 self.set_local(param, v);
-                if inner_uninit && let Some(&id) = self.path_state.current_frame.local_alloc.get(&param) {
+                if inner_uninit
+                    && let Some(&id) = self.path_state.current_frame.local_alloc.get(&param)
+                {
                     self.content_mut(id).facts.inner_uninit = true;
                 }
             }
@@ -251,9 +301,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         ValueSource::CallsiteConst,
                     )
                 }
-                CallArg::Symbol(text) => (Int::new_const(self.z3_ctx, format!("const_{text}")), ValueSource::None),
-                CallArg::FieldOffset => (Int::fresh_const(self.z3_ctx, "field_offset"), ValueSource::FieldOffset),
-                CallArg::Opaque => (Int::fresh_const(self.z3_ctx, "opaque_call_arg"), ValueSource::None),
+                CallArg::Symbol(text) => (
+                    Int::new_const(self.z3_ctx, format!("const_{text}")),
+                    ValueSource::None,
+                ),
+                CallArg::FieldOffset => (
+                    Int::fresh_const(self.z3_ctx, "field_offset"),
+                    ValueSource::FieldOffset,
+                ),
+                CallArg::Opaque => (
+                    Int::fresh_const(self.z3_ctx, "opaque_call_arg"),
+                    ValueSource::None,
+                ),
             };
             let mut value = VmValue::new(term, ty);
             value.source = source;
@@ -263,19 +322,30 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         for (callee_param, fields, fv) in arg_fields {
             self.set_field_value(Local::from_usize(callee_param), fields, fv);
         }
-        self.path_state.caller_frames.push(super::state::SavedCallerFrame {
-            frame,
-            postcondition_args: args.iter().enumerate().map(|(index, arg)| match arg {
-                CallArg::Local(local) => crate::contract::place::CallArgBinding::Local(Local::from_usize(*local)),
-                CallArg::Literal(_) => self.local_value(Local::from_usize(index + 1))
-                    .and_then(|value| value.z3_term.simplify().to_string().parse::<u128>().ok())
-                    .map(crate::contract::place::CallArgBinding::Literal)
-                    .unwrap_or(crate::contract::place::CallArgBinding::Unknown),
-                _ => crate::contract::place::CallArgBinding::Unknown,
-            }).collect(),
-            arg_referents: saved_referents,
-            deferred_writes: saved_writes,
-        });
+        self.path_state
+            .caller_frames
+            .push(super::state::SavedCallerFrame {
+                frame,
+                postcondition_args: args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, arg)| match arg {
+                        CallArg::Local(local) => {
+                            crate::contract::place::CallArgBinding::Local(Local::from_usize(*local))
+                        }
+                        CallArg::Literal(_) => self
+                            .local_value(Local::from_usize(index + 1))
+                            .and_then(|value| {
+                                value.z3_term.simplify().to_string().parse::<u128>().ok()
+                            })
+                            .map(crate::contract::place::CallArgBinding::Literal)
+                            .unwrap_or(crate::contract::place::CallArgBinding::Unknown),
+                        _ => crate::contract::place::CallArgBinding::Unknown,
+                    })
+                    .collect(),
+                arg_referents: saved_referents,
+                deferred_writes: saved_writes,
+            });
     }
 
     /// Exit an inlined callee: capture the callee's return value, restore the
@@ -284,7 +354,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let callee = self.path_state.current_frame.current_def_id;
         self.recover_leaked_owner_shares(callee);
         let ret = self.local_value(Local::from_usize(0)).cloned();
-        let ret_inner_uninit = self.path_state
+        let ret_inner_uninit = self
+            .path_state
             .current_frame
             .local_alloc
             .get(&Local::from_usize(0))
@@ -329,11 +400,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.begin_ownership_transfer(Local::from_usize(dest), owner);
             }
             if ret_inner_uninit
-                && let Some(&dest_id) = self.path_state.current_frame.local_alloc.get(&Local::from_usize(dest))
+                && let Some(&dest_id) = self
+                    .path_state
+                    .current_frame
+                    .local_alloc
+                    .get(&Local::from_usize(dest))
             {
                 self.content_mut(dest_id).facts.inner_uninit = true;
             }
-            if let Some(dest_alloc_id) = self.path_state
+            if let Some(dest_alloc_id) = self
+                .path_state
                 .current_frame
                 .local_alloc
                 .get(&Local::from_usize(dest))
@@ -393,7 +469,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             };
             let root = self.root_alloc(alloc);
             if let Some(raw) = raw_args.iter().find(|raw| {
-                raw.provenance_alloc_id().is_some_and(|id| self.root_alloc(id) == root)
+                raw.provenance_alloc_id()
+                    .is_some_and(|id| self.root_alloc(id) == root)
                     && self.ownership_share(raw, owner.did()).is_some()
             }) {
                 grants.push((raw.clone(), owner.did()));
