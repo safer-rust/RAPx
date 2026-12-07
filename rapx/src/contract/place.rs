@@ -13,7 +13,9 @@ use syn::Expr;
 use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
 use crate::util::name::{access_ident_recursive, get_adt_self_ty, parse_signature};
 
-use super::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg, PropertyKind};
+use super::{
+    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg, PropertyKind,
+};
 
 type PlacePath<'tcx> = (usize, Vec<usize>, Ty<'tcx>);
 
@@ -26,45 +28,84 @@ pub(crate) enum CallArgBinding {
 
 /// Extract the bound slice and index locals from an `InBound` property.
 pub(crate) fn index_access_locals(property: &Property<'_>) -> Option<(Local, Local)> {
-    let Property::Atom(atom) = property else { return None };
-    if atom.kind != PropertyKind::InBound { return None }
-    let Some(ContractExpr::IndexAccess { slice, index }) = atom.args.first().and_then(PropertyArg::expr)
-    else { return None };
+    let Property::Atom(atom) = property else {
+        return None;
+    };
+    if atom.kind != PropertyKind::InBound {
+        return None;
+    }
+    let Some(ContractExpr::IndexAccess { slice, index }) =
+        atom.args.first().and_then(PropertyArg::expr)
+    else {
+        return None;
+    };
     let (ContractExpr::Place(slice), ContractExpr::Place(index)) = (slice.as_ref(), index.as_ref())
-    else { return None };
+    else {
+        return None;
+    };
     (slice.projections.is_empty() && index.projections.is_empty())
         .then(|| (slice.base.to_local(), index.base.to_local()))
 }
 
 /// Extract the bound result, base, and index locals from a `SliceOffset` property.
 pub(crate) fn slice_offset_locals(property: &Property<'_>) -> Option<(Local, Local, Local)> {
-    let Property::Atom(atom) = property else { return None };
-    if atom.kind != PropertyKind::SliceOffset { return None }
-    let locals: Option<Vec<Local>> = atom.args.iter().map(|arg| {
-        let Some(ContractExpr::Place(place)) = arg.expr() else { return None };
-        place.projections.is_empty().then(|| place.base.to_local())
-    }).collect();
+    let Property::Atom(atom) = property else {
+        return None;
+    };
+    if atom.kind != PropertyKind::SliceOffset {
+        return None;
+    }
+    let locals: Option<Vec<Local>> = atom
+        .args
+        .iter()
+        .map(|arg| {
+            let Some(ContractExpr::Place(place)) = arg.expr() else {
+                return None;
+            };
+            place.projections.is_empty().then(|| place.base.to_local())
+        })
+        .collect();
     let locals = locals?;
-    let [dest, base, index] = locals.as_slice() else { return None };
+    let [dest, base, index] = locals.as_slice() else {
+        return None;
+    };
     Some((*dest, *base, *index))
 }
 
 /// Extract a `SliceOffset` whose index is a constant call argument.
 pub(crate) fn slice_offset_literal(property: &Property<'_>) -> Option<(Local, Local, u128)> {
-    let Property::Atom(atom) = property else { return None };
-    if atom.kind != PropertyKind::SliceOffset { return None }
-    let [dest, base, index] = atom.args.as_slice() else { return None };
+    let Property::Atom(atom) = property else {
+        return None;
+    };
+    if atom.kind != PropertyKind::SliceOffset {
+        return None;
+    }
+    let [dest, base, index] = atom.args.as_slice() else {
+        return None;
+    };
     let local = |arg: &PropertyArg<'_>| {
-        let ContractExpr::Place(place) = arg.expr()? else { return None };
+        let ContractExpr::Place(place) = arg.expr()? else {
+            return None;
+        };
         place.projections.is_empty().then(|| place.base.to_local())
     };
-    let ContractExpr::Const(index) = index.expr()? else { return None };
+    let ContractExpr::Const(index) = index.expr()? else {
+        return None;
+    };
     Some((local(dest)?, local(base)?, *index))
 }
 
 /// Bind a callee property to the caller's argument and return locals.
-pub(crate) fn bind_call_property<'tcx>(property: &mut Property<'tcx>, args: &[CallArgBinding], destination: Local) -> bool {
-    fn bind_expr<'tcx>(expr: &mut ContractExpr<'tcx>, args: &[CallArgBinding], destination: Local) -> bool {
+pub(crate) fn bind_call_property<'tcx>(
+    property: &mut Property<'tcx>,
+    args: &[CallArgBinding],
+    destination: Local,
+) -> bool {
+    fn bind_expr<'tcx>(
+        expr: &mut ContractExpr<'tcx>,
+        args: &[CallArgBinding],
+        destination: Local,
+    ) -> bool {
         match expr {
             ContractExpr::Place(place) => {
                 let return_arg = CallArgBinding::Local(destination);
@@ -74,7 +115,10 @@ pub(crate) fn bind_call_property<'tcx>(property: &mut Property<'tcx>, args: &[Ca
                     PlaceBase::Local(index) => args.get(index - 1),
                 };
                 match arg {
-                    Some(CallArgBinding::Local(local)) => { place.base = PlaceBase::Local(local.as_usize()); true }
+                    Some(CallArgBinding::Local(local)) => {
+                        place.base = PlaceBase::Local(local.as_usize());
+                        true
+                    }
                     Some(CallArgBinding::Literal(value)) if place.projections.is_empty() => {
                         *expr = ContractExpr::Const(*value);
                         true
@@ -82,16 +126,34 @@ pub(crate) fn bind_call_property<'tcx>(property: &mut Property<'tcx>, args: &[Ca
                     _ => false,
                 }
             }
-            ContractExpr::Len(inner, _) | ContractExpr::IsEmpty(inner, _) | ContractExpr::Unary { expr: inner, .. } => bind_expr(inner, args, destination),
-            ContractExpr::StrongRefCount { ptr, .. } | ContractExpr::RcOwnerCount { ptr, .. } => bind_expr(ptr, args, destination),
-            ContractExpr::IndexAccess { slice, index } | ContractExpr::Binary { lhs: slice, rhs: index, .. } =>
-                bind_expr(slice, args, destination) & bind_expr(index, args, destination),
-            ContractExpr::MethodCall { receiver, args: method_args, .. } => {
+            ContractExpr::Len(inner, _)
+            | ContractExpr::IsEmpty(inner, _)
+            | ContractExpr::Unary { expr: inner, .. } => bind_expr(inner, args, destination),
+            ContractExpr::StrongRefCount { ptr, .. } | ContractExpr::RcOwnerCount { ptr, .. } => {
+                bind_expr(ptr, args, destination)
+            }
+            ContractExpr::IndexAccess { slice, index }
+            | ContractExpr::Binary {
+                lhs: slice,
+                rhs: index,
+                ..
+            } => bind_expr(slice, args, destination) & bind_expr(index, args, destination),
+            ContractExpr::MethodCall {
+                receiver,
+                args: method_args,
+                ..
+            } => {
                 let mut bound = bind_expr(receiver, args, destination);
-                for arg in method_args { bound &= bind_expr(arg, args, destination); }
+                for arg in method_args {
+                    bound &= bind_expr(arg, args, destination);
+                }
                 bound
             }
-            ContractExpr::If { cond, then_expr, else_expr } => {
+            ContractExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
                 bind_expr(&mut cond.lhs, args, destination)
                     & bind_expr(&mut cond.rhs, args, destination)
                     & bind_expr(then_expr, args, destination)
@@ -105,24 +167,34 @@ pub(crate) fn bind_call_property<'tcx>(property: &mut Property<'tcx>, args: &[Ca
             let mut bound = true;
             for arg in &mut atom.args {
                 match arg {
-                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => bound &= bind_expr(expr, args, destination),
-                    PropertyArg::Predicates(predicates) => for pred in predicates {
-                        bound &= bind_expr(&mut pred.lhs, args, destination);
-                        bound &= bind_expr(&mut pred.rhs, args, destination);
-                    },
+                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+                        bound &= bind_expr(expr, args, destination)
+                    }
+                    PropertyArg::Predicates(predicates) => {
+                        for pred in predicates {
+                            bound &= bind_expr(&mut pred.lhs, args, destination);
+                            bound &= bind_expr(&mut pred.rhs, args, destination);
+                        }
+                    }
                     _ => {}
                 }
             }
             bound
         }
-        Property::And(and) => and.conjuncts.iter_mut().fold(true, |bound, part| bind_call_property(part, args, destination) & bound),
-        Property::Or(or) => or.disjuncts.iter_mut().fold(true, |bound, part| bind_call_property(part, args, destination) & bound),
+        Property::And(and) => and.conjuncts.iter_mut().fold(true, |bound, part| {
+            bind_call_property(part, args, destination) & bound
+        }),
+        Property::Or(or) => or.disjuncts.iter_mut().fold(true, |bound, part| {
+            bind_call_property(part, args, destination) & bound
+        }),
     }
 }
 
 /// Rebind every place in a struct invariant to a MIR local.
 pub(crate) fn rebind_property_place<'tcx>(property: &mut Property<'tcx>, local: Local) {
-    map_property_places(property, &mut |base| *base = PlaceBase::Local(local.as_usize()));
+    map_property_places(property, &mut |base| {
+        *base = PlaceBase::Local(local.as_usize())
+    });
 }
 
 fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut(&mut PlaceBase)) {
@@ -130,7 +202,9 @@ fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut
         Property::Atom(atom) => {
             for arg in &mut atom.args {
                 match arg {
-                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => map_expr_places(expr, map),
+                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+                        map_expr_places(expr, map)
+                    }
                     PropertyArg::Predicates(preds) => {
                         for pred in preds {
                             map_expr_places(&mut pred.lhs, map);
@@ -142,10 +216,14 @@ fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut
             }
         }
         Property::And(and) => {
-            for conjunct in &mut and.conjuncts { map_property_places(conjunct, map) }
+            for conjunct in &mut and.conjuncts {
+                map_property_places(conjunct, map)
+            }
         }
         Property::Or(or) => {
-            for disjunct in &mut or.disjuncts { map_property_places(disjunct, map) }
+            for disjunct in &mut or.disjuncts {
+                map_property_places(disjunct, map)
+            }
         }
     }
 }
@@ -153,9 +231,9 @@ fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut
 fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mut PlaceBase)) {
     match expr {
         ContractExpr::Place(cp) => map(&mut cp.base),
-        ContractExpr::Len(inner, _) | ContractExpr::IsEmpty(inner, _) | ContractExpr::Unary { expr: inner, .. } => {
-            map_expr_places(inner, map)
-        }
+        ContractExpr::Len(inner, _)
+        | ContractExpr::IsEmpty(inner, _)
+        | ContractExpr::Unary { expr: inner, .. } => map_expr_places(inner, map),
         ContractExpr::IndexAccess { slice, index } => {
             map_expr_places(slice, map);
             map_expr_places(index, map);
@@ -166,9 +244,15 @@ fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mu
         }
         ContractExpr::MethodCall { receiver, args, .. } => {
             map_expr_places(receiver, map);
-            for arg in args { map_expr_places(arg, map) }
+            for arg in args {
+                map_expr_places(arg, map)
+            }
         }
-        ContractExpr::If { cond, then_expr, else_expr } => {
+        ContractExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
             map_expr_places(&mut cond.lhs, map);
             map_expr_places(&mut cond.rhs, map);
             map_expr_places(then_expr, map);
@@ -185,24 +269,30 @@ pub(crate) fn parse_contract_place<'tcx>(
 ) -> Option<ContractPlace> {
     if let Expr::MethodCall(expr_method) = expr
         && (expr_method.method == "iter" || expr_method.method == "each_element")
-            && expr_method.args.is_empty()
-        {
-            let mut place = parse_contract_place(tcx, def_id, &expr_method.receiver)?;
-            place.projections.push(ContractProjection::ForEach);
-            return Some(place);
-        }
+        && expr_method.args.is_empty()
+    {
+        let mut place = parse_contract_place(tcx, def_id, &expr_method.receiver)?;
+        place.projections.push(ContractProjection::ForEach);
+        return Some(place);
+    }
 
     if let Expr::MethodCall(expr_method) = expr
         && expr_method.method == "unwrap_some"
         && expr_method.args.is_empty()
-        && let Some((base, fields, recv_ty)) = parse_expr_into_local_and_ty(tcx, def_id, &expr_method.receiver)
+        && let Some((base, fields, recv_ty)) =
+            parse_expr_into_local_and_ty(tcx, def_id, &expr_method.receiver)
         && let TyKind::Adt(adt, _) = recv_ty.peel_refs().kind()
         && tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did())
-        && let Some((variant_index, variant)) = adt.variants().iter_enumerated()
+        && let Some((variant_index, variant)) = adt
+            .variants()
+            .iter_enumerated()
             .find(|(_, variant)| variant.name.as_str() == "Some" && variant.fields.len() == 1)
     {
         let mut place = resolved_contract_place(tcx, def_id, base, fields);
-        place.projections.push(ContractProjection::Downcast { variant_index: variant_index.as_usize(), variant_name: variant.name.to_string() });
+        place.projections.push(ContractProjection::Downcast {
+            variant_index: variant_index.as_usize(),
+            variant_name: variant.name.to_string(),
+        });
         return Some(place);
     }
 
@@ -213,14 +303,29 @@ pub(crate) fn parse_contract_place<'tcx>(
 }
 
 /// Attach a wrapped constructor's `Self` variant to a resolved field path.
-fn resolved_contract_place(tcx: TyCtxt<'_>, def_id: DefId, base: usize, fields: Vec<usize>) -> ContractPlace {
-    if base != 0 { return ContractPlace::local(base, fields); }
+fn resolved_contract_place(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    base: usize,
+    fields: Vec<usize>,
+) -> ContractPlace {
+    if base != 0 {
+        return ContractPlace::local(base, fields);
+    }
     let Some((variant_index, variant_name)) = wrapped_self_variant(tcx, def_id) else {
         return ContractPlace::local(base, fields);
     };
     let mut place = ContractPlace::local(base, Vec::new());
-    place.projections.push(ContractProjection::Downcast { variant_index, variant_name: variant_name.to_string() });
-    place.projections.extend(fields.into_iter().skip(1).map(|index| ContractProjection::Field { index }));
+    place.projections.push(ContractProjection::Downcast {
+        variant_index,
+        variant_name: variant_name.to_string(),
+    });
+    place.projections.extend(
+        fields
+            .into_iter()
+            .skip(1)
+            .map(|index| ContractProjection::Field { index }),
+    );
     place
 }
 
@@ -272,13 +377,15 @@ fn parse_named_place(expr: &Expr) -> Option<ContractPlace> {
         });
     }
     if let Expr::Path(expr_path) = expr
-        && let Some(ident) = expr_path.path.get_ident() {
-            let s = ident.to_string();
-            if let Some(num_str) = s.strip_prefix("Arg_")
-                && let Ok(idx) = num_str.parse::<usize>() {
-                    return Some(ContractPlace::arg(idx));
-                }
+        && let Some(ident) = expr_path.path.get_ident()
+    {
+        let s = ident.to_string();
+        if let Some(num_str) = s.strip_prefix("Arg_")
+            && let Ok(idx) = num_str.parse::<usize>()
+        {
+            return Some(ContractPlace::arg(idx));
         }
+    }
     None
 }
 
@@ -303,17 +410,22 @@ pub(crate) fn resolve_place_from_ident<'tcx>(
 ) -> Option<PlacePath<'tcx>> {
     let (param_names, param_tys) = parse_signature(tcx, def_id);
     // Trait contracts use declaration names even when the impl renames them.
-    let trait_index = tcx.opt_associated_item(def_id)
+    let trait_index = tcx
+        .opt_associated_item(def_id)
         .and_then(|item| item.trait_item_def_id())
         .and_then(|trait_item| {
             let (trait_names, _) = parse_signature(tcx, trait_item);
             trait_names.iter().position(|name| name == base_ident)
         });
     let param_index = trait_index.or_else(|| {
-        param_names.first().filter(|name| *name != "0")
+        param_names
+            .first()
+            .filter(|name| *name != "0")
             .and_then(|_| param_names.iter().position(|name| name == base_ident))
     });
-    if let Some(param_index) = param_index && let Some(&ty) = param_tys.get(param_index) {
+    if let Some(param_index) = param_index
+        && let Some(&ty) = param_tys.get(param_index)
+    {
         return resolve_projection_from_base_ident(tcx, fields.to_vec(), param_index + 1, ty);
     }
 
@@ -390,25 +502,23 @@ fn resolve_next_field<'tcx>(
         }
         let variant = adt_def.non_enum_variant();
         if let Ok(field_idx) = field_name.parse::<usize>()
-            && field_idx < variant.fields.len() {
-                let field_ty = mir_utils::field_ty(
-                    tcx,
-                    &variant.fields[FieldIdx::from_usize(field_idx)],
-                    arg_list,
-                );
-                return Some((field_idx, field_ty));
-            }
+            && field_idx < variant.fields.len()
+        {
+            let field_ty = mir_utils::field_ty(
+                tcx,
+                &variant.fields[FieldIdx::from_usize(field_idx)],
+                arg_list,
+            );
+            return Some((field_idx, field_ty));
+        }
         if let Some((idx, _)) = variant
             .fields
             .iter()
             .enumerate()
             .find(|(_, f)| f.ident(tcx).name.to_string() == field_name)
         {
-            let field_ty = mir_utils::field_ty(
-                tcx,
-                &variant.fields[FieldIdx::from_usize(idx)],
-                arg_list,
-            );
+            let field_ty =
+                mir_utils::field_ty(tcx, &variant.fields[FieldIdx::from_usize(idx)], arg_list);
             return Some((idx, field_ty));
         }
     }
@@ -422,30 +532,34 @@ pub(crate) fn strip_for_each<'tcx>(arg: &mut PropertyArg<'tcx>) -> bool {
             .projections
             .iter()
             .any(|p| matches!(p, ContractProjection::ForEach))
-        {
-            place
-                .projections
-                .retain(|p| !matches!(p, ContractProjection::ForEach));
-            return true;
-        }
+    {
+        place
+            .projections
+            .retain(|p| !matches!(p, ContractProjection::ForEach));
+        return true;
+    }
     false
 }
 
 /// Check if the given expression refers to a function parameter whose type is
 /// an array whose elements should be checked individually.
-pub(crate) fn is_array_for_each<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    expr: &Expr,
-) -> bool {
-    let Some(place) = parse_contract_place(tcx, def_id, expr) else { return false };
+pub(crate) fn is_array_for_each<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, expr: &Expr) -> bool {
+    let Some(place) = parse_contract_place(tcx, def_id, expr) else {
+        return false;
+    };
     let param_idx = match place.base {
         PlaceBase::Arg(n) => n,
-        PlaceBase::Local(n) => match n.checked_sub(1) { Some(n) => n, None => return false },
+        PlaceBase::Local(n) => match n.checked_sub(1) {
+            Some(n) => n,
+            None => return false,
+        },
         _ => return false,
     };
     let fn_sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
-    fn_sig.inputs().get(param_idx).is_some_and(|ty| matches!(ty.kind(), TyKind::Array(..)))
+    fn_sig
+        .inputs()
+        .get(param_idx)
+        .is_some_and(|ty| matches!(ty.kind(), TyKind::Array(..)))
 }
 
 /// The field name selected by the first `Field` projection of `place` on
@@ -484,7 +598,8 @@ pub(crate) fn field_name_from_arg<'tcx>(
 ) -> Option<String> {
     match arg {
         PropertyArg::Ident(s) => Some(s.clone()),
-        PropertyArg::Expr(ContractExpr::Place(place)) | PropertyArg::ForEach(ContractExpr::Place(place)) => {
+        PropertyArg::Expr(ContractExpr::Place(place))
+        | PropertyArg::ForEach(ContractExpr::Place(place)) => {
             field_name_from_place(tcx, adt_def_id, place)
         }
         _ => None,

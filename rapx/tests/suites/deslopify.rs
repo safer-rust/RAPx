@@ -1,0 +1,91 @@
+#[test]
+fn deslopify_field() {
+    let output = run_with_args("deslopify/field", &["deslopify", "-field"]);
+    assert_contain(&output, "[deslopify] Fields contains redundant fields:");
+    assert_contain(&output, "write_only is written but never read");
+    assert_contain(&output, "unused is not used");
+    assert_not_contain(&output, "read is not used");
+    assert_not_contain(&output, "ClosureField contains redundant fields:");
+    assert_contain(
+        &output,
+        "[deslopify] BranchFields contains redundant fields:",
+    );
+    assert_contain(&output, "selected is written but never read");
+    assert_not_contain(&output, "kept is not used");
+    assert_contain(&output, "[deslopify] Inner contains redundant fields:");
+    assert_not_contain(&output, "Outer contains redundant fields:");
+    assert_contain(
+        &output,
+        "[deslopify] BorrowedFields contains redundant fields:",
+    );
+    assert_not_contain(&output, "read_via_ref is written but never read");
+    assert_not_contain(&output, "RefField contains redundant fields:");
+    assert_contain(
+        &output,
+        "[deslopify] 5 redundant fields, 0 parameters, 0 unreachable blocks",
+    );
+}
+
+#[test]
+fn deslopify_param() {
+    let output = run_with_args("deslopify/param", &["deslopify", "-param"]);
+    assert_contain(
+        &output,
+        "[deslopify] use_params contains redundant parameters:",
+    );
+    assert_contain(&output, "argument #1 is written but never read");
+    assert_contain(&output, "argument #2 is not used");
+    assert_not_contain(&output, "argument #3 is not used");
+    assert_contain(
+        &output,
+        "[deslopify] ignored_generic contains redundant parameters:",
+    );
+    assert_contain(
+        &output,
+        "[deslopify] write_tuple_field contains redundant parameters:",
+    );
+    assert_not_contain(
+        &output,
+        "write_through_ref_param contains redundant parameters:",
+    );
+    assert_contain(
+        &output,
+        "[deslopify] write_through_mut_borrow_param contains redundant parameters:",
+    );
+    assert_contain(
+        &output,
+        "[deslopify] 0 redundant fields, 5 parameters, 0 unreachable blocks",
+    );
+}
+
+#[test]
+fn deslopify_bogus() {
+    let output = run_with_args("deslopify/bogus", &["deslopify", "-bogus"]);
+    assert_contain(
+        &output,
+        "[deslopify] constant_branch contains unreachable blocks",
+    );
+    assert_contain(&output, "if value == 1 { 9 } else { 2 }");
+    assert_contain(&output, "bb1: unreachable code");
+    assert_contain(
+        &output,
+        "[deslopify] repeated_boolean_gate contains unreachable blocks",
+    );
+    assert_contain(
+        &output,
+        "[deslopify] nested_constant_guard contains unreachable blocks",
+    );
+    assert_contain(
+        &output,
+        "[deslopify] contradictory_bounds contains unreachable blocks",
+    );
+    assert_contain(&output, "return 99;");
+    assert_contain(&output, "if value > 10 {");
+    assert_contain(&output, "bb2: unreachable code");
+    assert_not_contain(&output, "feasible_bounds contains unreachable blocks");
+    assert_eq!(output.matches("contains unreachable blocks").count(), 4);
+    assert!(
+        output.contains("[deslopify] 0 redundant fields, 0 parameters, 5 unreachable blocks"),
+        "{output}"
+    );
+}

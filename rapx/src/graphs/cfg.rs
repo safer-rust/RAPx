@@ -1,5 +1,5 @@
-use crate::compat::MirTerminatorExt as _;
 use crate::compat::FxHashSet;
+use crate::compat::MirTerminatorExt as _;
 use crate::graphs::scc::{Scc, SccExit, SccInfo};
 use rustc_middle::{
     mir::{BasicBlock, Body, Terminator},
@@ -161,10 +161,7 @@ fn record_member_nodes<'tcx>(
 /// 3. Cutting all outgoing edges from SCC exit targets.
 ///
 /// After re-running SCC discovery, all edges are restored.
-fn rerun_scc_in_isolation<'tcx>(
-    graph: &mut ControlFlowGraph<'tcx>,
-    root: usize,
-) {
+fn rerun_scc_in_isolation<'tcx>(graph: &mut ControlFlowGraph<'tcx>, root: usize) {
     let scc_exits = graph.block(root).scc.exits.clone();
     let backedges = graph.block(root).scc.backedges.clone();
     let mut backups: Vec<(usize, FxHashSet<usize>)> = Vec::new();

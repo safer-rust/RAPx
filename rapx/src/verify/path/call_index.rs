@@ -4,7 +4,12 @@ use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::contract::ensures::has_slice_offset_ensures;
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::limit::{HINTED_CALLEE_BLOCK_LIMIT, LOCAL_CALLEE_BLOCK_LIMIT};
-use crate::util::{fn_info::{self, FnKind}, mir_utils, name::get_adt_self_ty, resolve};
+use crate::util::{
+    fn_info::{self, FnKind},
+    mir_utils,
+    name::get_adt_self_ty,
+    resolve,
+};
 use crate::verify::config::VerifyConfig;
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use rustc_attr_ir::InlineAttr;
@@ -42,9 +47,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
             .as_ref()
             .map(|body| body.basic_blocks.len())
             .unwrap_or_else(|| tcx.optimized_mir(root).basic_blocks.len());
-        let blocks = (0..block_count)
-            .map(|index| (root, index))
-            .collect();
+        let blocks = (0..block_count).map(|index| (root, index)).collect();
         let mut bodies = FxHashMap::default();
         if let Some(body) = body {
             bodies.insert(0, body);
@@ -158,13 +161,20 @@ impl<'tcx> CallSiteIndex<'tcx> {
         Some(block - local + target.as_usize())
     }
 
-    fn call_chain_contains(&self, block: usize, callee: DefId, parent_of_entry: &FxHashMap<usize, usize>) -> bool {
+    fn call_chain_contains(
+        &self,
+        block: usize,
+        callee: DefId,
+        parent_of_entry: &FxHashMap<usize, usize>,
+    ) -> bool {
         let mut entry = block - self.blocks[block].1;
         loop {
             if self.blocks[entry].0 == callee {
                 return true;
             }
-            let Some(&parent) = parent_of_entry.get(&entry) else { return false };
+            let Some(&parent) = parent_of_entry.get(&entry) else {
+                return false;
+            };
             entry = parent - self.blocks[parent].1;
         }
     }
@@ -213,14 +223,17 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     continue;
                 }
                 let callee = if resolve_to_impl {
-                    resolve::resolve_callee_def_id(self.tcx, caller, func)
-                        .unwrap_or(base_callee)
+                    resolve::resolve_callee_def_id(self.tcx, caller, func).unwrap_or(base_callee)
                 } else {
                     base_callee
                 };
                 if fn_info::get_type(self.tcx, callee) == FnKind::Constructor
                     && matches!(
-                        effective_constructor_mir_mode(self.tcx, callee, ConstructorMirMode::Default),
+                        effective_constructor_mir_mode(
+                            self.tcx,
+                            callee,
+                            ConstructorMirMode::Default
+                        ),
                         ConstructorMirMode::Skip
                     )
                 {
@@ -245,22 +258,38 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     continue;
                 }
                 if is_trait_method {
-                    let resolved_instance = resolve::resolve_callee_instance(self.tcx, caller, func);
+                    let resolved_instance =
+                        resolve::resolve_callee_instance(self.tcx, caller, func);
                     let is_virtual = resolved_instance
                         .is_some_and(|instance| resolve::instance_def_id(self.tcx, instance).1);
                     // A trait default body is not selected by an unresolved call.
                     let unresolved = callee == base_callee
-                        && !resolved_instance.is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)));
+                        && !resolved_instance
+                            .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)));
                     if is_virtual || unresolved {
-                        if !effect_modeled && !resolve::is_compiler_callable_trait_method(self.tcx, base_callee) {
-                            if let Some(candidates) = resolve::possible_trait_impl_methods(self.tcx, caller, base_callee, func, is_virtual) {
+                        if !effect_modeled
+                            && !resolve::is_compiler_callable_trait_method(self.tcx, base_callee)
+                        {
+                            if let Some(candidates) = resolve::possible_trait_impl_methods(
+                                self.tcx,
+                                caller,
+                                base_callee,
+                                func,
+                                is_virtual,
+                            ) {
                                 // Enumerated impls are bounded even when all currently known
                                 // candidates fit: downstream crates may add more implementations.
                                 if !candidates.is_empty() {
                                     self.trait_impl_limited = true;
                                 }
-                                for candidate in candidates.into_iter().take(self.config.trait_impl_limit()) {
-                                    if !self.call_chain_contains(block, candidate.def_id, &parent_of_entry) {
+                                for candidate in
+                                    candidates.into_iter().take(self.config.trait_impl_limit())
+                                {
+                                    if !self.call_chain_contains(
+                                        block,
+                                        candidate.def_id,
+                                        &parent_of_entry,
+                                    ) {
                                         pending.push((block, candidate.def_id, candidate.instance));
                                     }
                                 }
@@ -269,8 +298,8 @@ impl<'tcx> CallSiteIndex<'tcx> {
                         continue;
                     }
                 }
-                let generic_const_call = cross_crate
-                    && mir_utils::has_generic_const_call_argument(self.tcx, callee);
+                let generic_const_call =
+                    cross_crate && mir_utils::has_generic_const_call_argument(self.tcx, callee);
                 let size_or_align_of =
                     crate::def_ids::diagnostic_api::is_mem_size_or_align_of(self.tcx, callee);
                 let returns_adt = self.tcx.is_mir_available(callee)
@@ -279,7 +308,10 @@ impl<'tcx> CallSiteIndex<'tcx> {
                         TyKind::Adt(..)
                     );
                 let generic_callee = self.tcx.is_mir_available(callee)
-                    && self.tcx.generics_of(callee).requires_monomorphization(self.tcx);
+                    && self
+                        .tcx
+                        .generics_of(callee)
+                        .requires_monomorphization(self.tcx);
                 let unmodeled_generic_call = (generic_callee
                     || (returns_adt && (cross_crate || is_trait_method)))
                     && mir_utils::has_unmodeled_generic_call(self.tcx, callee);
@@ -289,17 +321,17 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     .opt_associated_item(callee)
                     .and_then(|item| item.trait_item_def_id())
                     .unwrap_or(base_callee);
-                let modeled_comparison = self
-                    .tcx
-                    .trait_of_assoc(trait_method)
-                    .is_some_and(|trait_id| {
-                        lang_api::matches(self.tcx, trait_id, LangItem::PartialEq)
-                            || lang_api::matches(self.tcx, trait_id, LangItem::PartialOrd)
-                    });
+                let modeled_comparison =
+                    self.tcx
+                        .trait_of_assoc(trait_method)
+                        .is_some_and(|trait_id| {
+                            lang_api::matches(self.tcx, trait_id, LangItem::PartialEq)
+                                || lang_api::matches(self.tcx, trait_id, LangItem::PartialOrd)
+                        });
                 let instantiate = self.tcx.is_mir_available(callee)
                     && ((returns_adt
-                            && (cross_crate || is_trait_method)
-                            && (unmodeled_generic_call || generic_const_call || generic_callee))
+                        && (cross_crate || is_trait_method)
+                        && (unmodeled_generic_call || generic_const_call || generic_callee))
                         || (cross_crate
                             && generic_callee
                             && unmodeled_generic_call
@@ -325,39 +357,46 @@ impl<'tcx> CallSiteIndex<'tcx> {
                                         && returns_adt
                                         && matches!(ty.kind(), TyKind::Adt(..)))
                             })
-                            && instance.args.consts().all(|c| {
-                                !matches!(c.kind(), rustc_middle::ty::ConstKind::Param(_))
-                            })
+                            && instance
+                                .args
+                                .consts()
+                                .all(|c| !matches!(c.kind(), rustc_middle::ty::ConstKind::Param(_)))
                     });
                 if generic_const_call && instance.is_none() && returns_adt {
                     continue;
                 }
-                let cross_crate_trait_default =
-                    cross_crate
-                        && is_trait_method
-                        && self.tcx.is_mir_available(base_callee)
-                        && (callee == base_callee
-                            || self.tcx.fn_sig(base_callee).skip_binder().safety()
-                                != rustc_hir::Safety::Unsafe);
+                let cross_crate_trait_default = cross_crate
+                    && is_trait_method
+                    && self.tcx.is_mir_available(base_callee)
+                    && (callee == base_callee
+                        || self.tcx.fn_sig(base_callee).skip_binder().safety()
+                            != rustc_hir::Safety::Unsafe);
                 let range_next = self
                     .tcx
                     .opt_item_name(callee)
                     .is_some_and(|name| name.as_str() == "next")
                     && get_adt_self_ty(self.tcx, callee).is_some_and(|ty| {
                         matches!(ty.kind(), TyKind::Adt(adt, _)
-                            if matches!(
-                                mir_utils::range_kind(self.tcx, adt.did()),
-                                mir_utils::RangeKind::Range | mir_utils::RangeKind::RangeInclusive
-                            ))
+                        if matches!(
+                            mir_utils::range_kind(self.tcx, adt.did()),
+                            mir_utils::RangeKind::Range | mir_utils::RangeKind::RangeInclusive
+                        ))
                     });
                 let ctor_mode =
-                    (fn_info::get_type(self.tcx, callee) == FnKind::Constructor)
-                        .then(|| effective_constructor_mir_mode(self.tcx, callee, ConstructorMirMode::Default));
+                    (fn_info::get_type(self.tcx, callee) == FnKind::Constructor).then(|| {
+                        effective_constructor_mir_mode(
+                            self.tcx,
+                            callee,
+                            ConstructorMirMode::Default,
+                        )
+                    });
                 if crate::def_ids::intrinsic_api::is_intrinsic(self.tcx, callee)
                     || !self.tcx.is_mir_available(callee)
                     || self.call_chain_contains(block, callee, &parent_of_entry)
-                    || (crate::verify::call_summary::effects::has_registered_effect(self.tcx, Some(callee))
-                        && !matches!(ctor_mode, Some(ConstructorMirMode::Expand)))
+                    || (crate::verify::call_summary::effects::has_registered_effect(
+                        self.tcx,
+                        Some(callee),
+                    ) && !matches!(ctor_mode, Some(ConstructorMirMode::Expand)))
                     || has_slice_offset_ensures(self.tcx, callee)
                     || crate::def_ids::other_api::is_ub_check(self.tcx, callee)
                     || (range_next

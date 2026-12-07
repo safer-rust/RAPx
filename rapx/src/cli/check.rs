@@ -15,4 +15,6 @@ pub struct CheckArgs {
     /// detect memory leakage
     #[arg(short = 'm', long)]
     pub mleak: bool,
+    #[command(flatten)]
+    pub filter: crate::target_filter::TargetFilterArgs,
 }

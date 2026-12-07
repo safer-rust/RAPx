@@ -34,7 +34,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .and_then(VmValue::provenance_alloc_id)
                 .is_some_and(|id| {
                     (1..=self.frame_body().arg_count).any(|index| {
-                        self.path_state.current_frame
+                        self.path_state
+                            .current_frame
                             .local_alloc
                             .get(&Local::from_usize(index))
                             == Some(&id)
@@ -53,7 +54,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if ty.is_unit() || matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)) {
             if !self.apply_scalar_function_var_effect(args, caller_arg_locals, dest, ty) {
                 if matches!(ty.kind(), TyKind::Bool) {
-                    self.apply_opaque_function_var_effect(args, caller_arg_locals, dest, callee, ty);
+                    self.apply_opaque_function_var_effect(
+                        args,
+                        caller_arg_locals,
+                        dest,
+                        callee,
+                        ty,
+                    );
                     return;
                 }
                 self.record_missing_mir(callee);
@@ -105,14 +112,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
 
-        let private: FxHashSet<_> = self.path_state.current_frame.local_alloc.values().copied().collect();
-        let borrowed: FxHashSet<_> = self.path_state
+        let private: FxHashSet<_> = self
+            .path_state
+            .current_frame
+            .local_alloc
+            .values()
+            .copied()
+            .collect();
+        let borrowed: FxHashSet<_> = self
+            .path_state
             .current_frame
             .local_alloc
             .iter()
             .filter_map(|(local, id)| {
-                (matches!(self.frame_body().local_decls[*local].ty.kind(), TyKind::Ref(..))
-                    && !self.alloc(*id).dead)
+                (matches!(
+                    self.frame_body().local_decls[*local].ty.kind(),
+                    TyKind::Ref(..)
+                ) && !self.alloc(*id).dead)
                     .then(|| self.local_value(*local))
                     .flatten()
                     .and_then(VmValue::provenance_alloc_id)
@@ -180,9 +196,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             match arg.ty.kind() {
                 TyKind::Tuple(types) if types.is_empty() => {}
                 TyKind::Tuple(types) => {
-                    let Some(id) = caller_arg_locals.get(index).copied().flatten()
-                        .and_then(|local| self.path_state.current_frame.local_alloc.get(&local).copied())
-                    else { return false };
+                    let Some(id) =
+                        caller_arg_locals
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .and_then(|local| {
+                                self.path_state
+                                    .current_frame
+                                    .local_alloc
+                                    .get(&local)
+                                    .copied()
+                            })
+                    else {
+                        return false;
+                    };
                     for (field, ty) in types.iter().enumerate() {
                         fields.push((ty, self.load_value(id, arg.ty, &[field]).cloned()));
                     }
@@ -192,27 +220,46 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             for (ty, value) in fields {
                 match ty.kind() {
                     TyKind::Ref(_, inner, mutability)
-                        if matches!(inner.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)) => {
-                        let Some(pointer) = value.filter(|value| value.provenance.is_some()) else { return false };
+                        if matches!(
+                            inner.kind(),
+                            TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)
+                        ) =>
+                    {
+                        let Some(pointer) = value.filter(|value| value.provenance.is_some()) else {
+                            return false;
+                        };
                         if *mutability == Mutability::Mut {
                             targets.push((pointer, *inner));
                         }
                     }
-                    TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => {}
+                    TyKind::Bool
+                    | TyKind::Char
+                    | TyKind::Int(_)
+                    | TyKind::Uint(_)
+                    | TyKind::Float(_) => {}
                     _ => return false,
                 }
             }
         }
-        let private: FxHashSet<_> = self.path_state.current_frame.local_alloc.values()
-            .map(|id| self.root_alloc(*id)).collect();
-        if (0..self.path_state.mem_units.len()).any(|index| !private.contains(&self.root_alloc(AllocId(index)))) {
+        let private: FxHashSet<_> = self
+            .path_state
+            .current_frame
+            .local_alloc
+            .values()
+            .map(|id| self.root_alloc(*id))
+            .collect();
+        if (0..self.path_state.mem_units.len())
+            .any(|index| !private.contains(&self.root_alloc(AllocId(index))))
+        {
             return false;
         }
         for (pointer, ty) in targets {
             let (min, max) = if matches!(ty.kind(), TyKind::Bool) {
                 (self.int(0), self.int(1))
             } else {
-                let Some((min, max, _, _)) = self.integer_limits(ty) else { return false };
+                let Some((min, max, _, _)) = self.integer_limits(ty) else {
+                    return false;
+                };
                 (min, max)
             };
             let term = Int::fresh_const(self.z3_ctx, "function_var_write");
@@ -220,7 +267,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.push_path_constraint(term.le(&max));
             let mut value = VmValue::new(term, ty);
             value.facts.init = true;
-            if !self.write_through_pointer(&pointer, Vec::new(), value) { return false; }
+            if !self.write_through_pointer(&pointer, Vec::new(), value) {
+                return false;
+            }
         }
         let term = if result_ty.is_unit() {
             self.int(0)
@@ -228,7 +277,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let (min, max) = if matches!(result_ty.kind(), TyKind::Bool) {
                 (self.int(0), self.int(1))
             } else {
-                let Some((min, max, _, _)) = self.integer_limits(result_ty) else { return false };
+                let Some((min, max, _, _)) = self.integer_limits(result_ty) else {
+                    return false;
+                };
                 (min, max)
             };
             let term = Int::fresh_const(self.z3_ctx, "function_var_result");

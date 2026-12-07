@@ -100,7 +100,9 @@ impl RelevantPlaces {
     /// Collect all roots mentioned by a property argument.
     fn collect_property_arg(&mut self, arg: &PropertyArg<'_>) {
         match arg {
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => self.collect_contract_expr(expr),
+            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+                self.collect_contract_expr(expr)
+            }
             PropertyArg::Predicates(predicates) => {
                 for predicate in predicates {
                     self.collect_numeric_predicate(predicate);

@@ -6,9 +6,10 @@ use crate::analysis::dataflow::{GraphNode, NodeOp};
 pub fn node_matches_call(node: &GraphNode, def_ids: &[DefId]) -> bool {
     for op in node.ops.iter() {
         if let NodeOp::Call(def_id) = op
-            && def_ids.contains(def_id) {
-                return true;
-            }
+            && def_ids.contains(def_id)
+        {
+            return true;
+        }
     }
     false
 }
@@ -17,9 +18,10 @@ pub fn node_matches_call(node: &GraphNode, def_ids: &[DefId]) -> bool {
 pub fn node_matches_any_call(node: &GraphNode, pred: impl Fn(DefId) -> bool) -> bool {
     for op in node.ops.iter() {
         if let NodeOp::Call(def_id) = op
-            && pred(*def_id) {
-                return true;
-            }
+            && pred(*def_id)
+        {
+            return true;
+        }
     }
     false
 }

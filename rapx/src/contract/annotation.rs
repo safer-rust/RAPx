@@ -16,7 +16,9 @@ pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -
     if tcx.def_kind(struct_def_id) != DefKind::Struct {
         return false;
     }
-    let Some(local_def_id) = struct_def_id.as_local() else { return false };
+    let Some(local_def_id) = struct_def_id.as_local() else {
+        return false;
+    };
     has_rapx_attr(tcx, local_def_id, Symbol::intern("invariant"))
 }
 
@@ -27,8 +29,14 @@ pub(crate) fn function_has_rapx_struct_invariant(tcx: TyCtxt<'_>, def_id: DefId)
 }
 
 /// Trait calls use the declaration's requirements; other calls use their own.
-pub(crate) fn get_call_requires_from_annotation<'tcx>(tcx: TyCtxt<'tcx>, callee: DefId) -> Vec<Property<'tcx>> {
-    let source = tcx.opt_associated_item(callee).and_then(|item| item.trait_item_def_id()).unwrap_or(callee);
+pub(crate) fn get_call_requires_from_annotation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+) -> Vec<Property<'tcx>> {
+    let source = tcx
+        .opt_associated_item(callee)
+        .and_then(|item| item.trait_item_def_id())
+        .unwrap_or(callee);
     get_contract_from_annotation(tcx, source, callee)
 }
 
@@ -51,7 +59,10 @@ fn get_contract_from_annotation<'tcx>(
 }
 
 /// Read a struct's invariants for the struct or one of its associated functions.
-pub(crate) fn get_struct_invariants_from_annotation<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<Property<'tcx>> {
+pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> Vec<Property<'tcx>> {
     let struct_def_id = if tcx.def_kind(def_id) == DefKind::Struct {
         def_id
     } else if let Some(struct_def_id) = get_adt_def_id_by_adt_method(tcx, def_id) {
@@ -86,13 +97,16 @@ pub(crate) fn get_struct_invariants_from_annotation<'tcx>(tcx: TyCtxt<'tcx>, def
 /// Bind `Alive(p, 'a)` region idents in a contract to `Region`s, resolving `'a`
 /// against `def_id` (the item that declares `'a`: the struct for its
 /// invariants, the function for its `requires`).
-pub(crate) fn bind_alive_regions<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, property: &mut Property<'tcx>) {
+pub(crate) fn bind_alive_regions<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    property: &mut Property<'tcx>,
+) {
     match property {
         Property::Atom(atom) => {
             if atom.kind == PropertyKind::Alive
                 && let Some(PropertyArg::Ident(name)) = atom.args.get(1).cloned()
-                && let Some(region) =
-                    resolve_region_name(tcx, def_id, &name)
+                && let Some(region) = resolve_region_name(tcx, def_id, &name)
             {
                 atom.args[1] = PropertyArg::Region(region);
             }
@@ -138,7 +152,6 @@ pub(crate) fn resolve_region_name<'tcx>(
     None
 }
 
-
 /// Resolve `Owning(self.field...)` invariants on a local returned struct to
 /// field-index paths, without requiring a method `self` binding.
 pub(crate) fn owning_field_paths_from_annotation<'tcx>(
@@ -166,18 +179,23 @@ pub(crate) fn owning_field_paths_from_annotation<'tcx>(
                 members.push(&field.member);
                 expr = &field.base;
             }
-            let syn::Expr::Path(root) = expr else { return None };
+            let syn::Expr::Path(root) = expr else {
+                return None;
+            };
             if !root.path.is_ident("self") {
                 return None;
             }
             let mut ty = output;
             let mut path = Vec::new();
             for member in members.into_iter().rev() {
-                let ty::Adt(adt, args) = ty.kind() else { return None };
+                let ty::Adt(adt, args) = ty.kind() else {
+                    return None;
+                };
                 let fields = &adt.non_enum_variant().fields;
                 let index = match member {
-                    syn::Member::Named(name) =>
-                        fields.iter().position(|field| field.name.as_str() == name.to_string())?,
+                    syn::Member::Named(name) => fields
+                        .iter()
+                        .position(|field| field.name.as_str() == name.to_string())?,
                     syn::Member::Unnamed(index) => index.index as usize,
                 };
                 let field = fields.iter().nth(index)?;

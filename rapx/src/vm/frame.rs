@@ -1,12 +1,19 @@
 //! Current and saved MIR frames, with inline-call scratch state.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::{Body, Local}, ty::{Ty, TyKind}};
+use rustc_middle::{
+    mir::{Body, Local},
+    ty::{Ty, TyKind},
+};
 use z3::ast::Int;
 
+use super::{
+    VmExecutor,
+    state::{ARRAY_INDEX_MAX, AllocId},
+    value::VmValue,
+};
 use crate::compat::FxHashMap;
 use crate::def_ids::type_ids;
-use super::{state::{AllocId, ARRAY_INDEX_MAX}, value::VmValue, VmExecutor};
 
 /// Scratch state shared by recursive inlining and path replay.
 /// Recursive inlining saves caller bindings on the Rust call stack; path replay
@@ -86,11 +93,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn local_alloc_id(&self, local: Local) -> Option<AllocId> {
-        self.path_state.current_frame.local_alloc.get(&local).copied()
+        self.path_state
+            .current_frame
+            .local_alloc
+            .get(&local)
+            .copied()
     }
 
     pub(crate) fn local_allocations(&self) -> impl Iterator<Item = (Local, AllocId)> + '_ {
-        self.path_state.current_frame.local_alloc.iter().map(|(&local, &id)| (local, id))
+        self.path_state
+            .current_frame
+            .local_alloc
+            .iter()
+            .map(|(&local, &id)| (local, id))
     }
 
     /// MIR for the current frame, preferring its selected generic instantiation.
@@ -168,7 +183,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             let content = self.content_mut(alloc_id);
             content.indexed_elements.clear();
-            content.values.retain(|(ty, path), _| *ty != view_ty || path.is_empty());
+            content
+                .values
+                .retain(|(ty, path), _| *ty != view_ty || path.is_empty());
         }
     }
 
@@ -298,7 +315,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// whole value (its `path == []` slot). This is the whole-value counterpart
     /// to [`Self::field_paths`], used where code used to iterate `locals`.
     pub(crate) fn all_local_values(&self) -> Vec<(Local, &VmValue<'z3, 'tcx>)> {
-        self.path_state.current_frame
+        self.path_state
+            .current_frame
             .local_alloc
             .keys()
             .copied()
@@ -316,10 +334,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ty = self.frame_body().local_decls[local].ty;
         let path = self.container_ptr_field(ty)?;
         self.pointer_ownership_at_path(ty, &path)?;
-        if let Some(v) = self.field_value(local, &path).filter(|v| v.provenance_alloc_id().is_some()) {
+        if let Some(v) = self
+            .field_value(local, &path)
+            .filter(|v| v.provenance_alloc_id().is_some())
+        {
             return Some(v);
         }
-        let mut fields = self.field_paths(local).into_iter().filter_map(|path| self.field_value(local, &path))
+        let mut fields = self
+            .field_paths(local)
+            .into_iter()
+            .filter_map(|path| self.field_value(local, &path))
             .filter(|value| value.provenance_alloc_id().is_some());
         let field = fields.next()?;
         fields.next().is_none().then_some(field)
@@ -331,7 +355,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn invalidate_owner_field(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
         for path in self.container_ptr_fields(ty) {
-            if self.pointer_ownership_at_path(ty, &path).is_none() { continue; }
+            if self.pointer_ownership_at_path(ty, &path).is_none() {
+                continue;
+            }
             if let Some(mut field) = self.field_value(local, &path).cloned() {
                 field.provenance = None;
                 self.set_field_value(local, path, field);
@@ -358,9 +384,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Discard slice bounds tied to a local whose index fields are being changed.
     pub(crate) fn clear_index_bounds(&mut self, local: Local) {
-        let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) else { return };
+        let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) else {
+            return;
+        };
         let view_ty = self.frame_body().local_decls[local].ty;
-        if let Some(whole) = self.content_mut(alloc_id).values.get_mut(&(view_ty, Vec::new())) {
+        if let Some(whole) = self
+            .content_mut(alloc_id)
+            .values
+            .get_mut(&(view_ty, Vec::new()))
+        {
             whole.facts.index_bounds = None;
         }
     }
@@ -378,7 +410,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && !path.is_empty()
             && path.iter().all(|field| *field == 0)
             && value.facts.init;
-        if !path.is_empty() { self.clear_index_bounds(local); }
+        if !path.is_empty() {
+            self.clear_index_bounds(local);
+        }
         if path.is_empty() {
             self.invalidate_indexed_array(local);
             self.invalidate_field_descendants(local, &[]);
@@ -386,7 +420,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.invalidate_field_descendants(local, &path);
             self.set_field_value(local, path, value);
-            if written_inner && let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local) {
+            if written_inner
+                && let Some(&alloc_id) = self.path_state.current_frame.local_alloc.get(&local)
+            {
                 self.content_mut(alloc_id).facts.written_pointee_ty = Some(written_ty);
             }
         }

@@ -10,8 +10,8 @@ use crate::def_ids::other_api;
 use crate::util::def_use::{RelevantPlaces, call_args_uses_at, terminator_use_def};
 use crate::util::mir_utils::dep_callee_def_id;
 
-use super::super::RelevantItem;
 use super::super::BackwardSlicer;
+use super::super::RelevantItem;
 use super::call;
 
 impl<'tcx> BackwardSlicer<'tcx> {
@@ -132,7 +132,6 @@ pub(super) fn visit_non_call_terminator<'tcx>(
 
 fn call_changes_memory_state(tcx: TyCtxt<'_>, func: &Operand<'_>) -> bool {
     dep_callee_def_id(func).is_some_and(|callee| {
-        other_api::is_drop_fn(tcx, callee)
-            || other_api::shared_owner_raw_arg(tcx, callee).is_some()
+        other_api::is_drop_fn(tcx, callee) || other_api::shared_owner_raw_arg(tcx, callee).is_some()
     })
 }

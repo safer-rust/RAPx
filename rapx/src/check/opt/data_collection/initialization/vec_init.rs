@@ -25,9 +25,10 @@ impl OptCheck for VecInitCheck {
         for node in graph.nodes.iter() {
             for op in node.ops.iter() {
                 if let NodeOp::Call(def_id) = op
-                    && *def_id == def_paths.vec_from_elem.last_def_id() {
-                        self.record.push(node.span);
-                    }
+                    && *def_id == def_paths.vec_from_elem.last_def_id()
+                {
+                    self.record.push(node.span);
+                }
             }
         }
     }

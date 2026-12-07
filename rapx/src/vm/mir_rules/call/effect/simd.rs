@@ -148,7 +148,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.set_field_value(dest, vec![0, index], value);
                 }
             }
-            CallEffect::SimdReduce { vector_arg, initial_arg, op } => {
+            CallEffect::SimdReduce {
+                vector_arg,
+                initial_arg,
+                op,
+            } => {
                 let dest_ty = self.frame_body().local_decls[dest].ty;
                 let Some(vector) = args.get(*vector_arg) else {
                     self.set_opaque_return(dest);
@@ -177,14 +181,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     return;
                 };
                 let lanes: Option<Vec<_>> = (0..len)
-                    .map(|index| self.field_value(local, &[0, index]).map(|value| value.z3_term.clone()))
+                    .map(|index| {
+                        self.field_value(local, &[0, index])
+                            .map(|value| value.z3_term.clone())
+                    })
                     .collect();
                 let Some(lanes) = lanes else {
                     self.set_opaque_return(dest);
                     return;
                 };
                 let result = if matches!(op, SimdReduceOp::All | SimdReduceOp::Any) {
-                    let conditions: Vec<_> = lanes.iter().map(|lane| lane._eq(&self.int(0)).not()).collect();
+                    let conditions: Vec<_> = lanes
+                        .iter()
+                        .map(|lane| lane._eq(&self.int(0)).not())
+                        .collect();
                     let conditions: Vec<_> = conditions.iter().collect();
                     let condition = if matches!(op, SimdReduceOp::All) {
                         Bool::and(self.z3_ctx, &conditions)
@@ -195,7 +205,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 } else {
                     let mut terms = lanes.into_iter();
                     let first = if let Some(index) = initial_arg {
-                        let Some(initial) = args.get(*index).filter(|value| value.ty == elem_ty) else {
+                        let Some(initial) = args.get(*index).filter(|value| value.ty == elem_ty)
+                        else {
                             self.set_opaque_return(dest);
                             return;
                         };
@@ -204,14 +215,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         terms.next().expect("nonempty SIMD reduction")
                     };
                     terms.fold(first, |acc, lane| match op {
-                        SimdReduceOp::Add => layout.wrap(
-                            self.z3_ctx,
-                            &Int::add(self.z3_ctx, &[&acc, &lane]),
-                        ),
-                        SimdReduceOp::Mul => layout.wrap(
-                            self.z3_ctx,
-                            &Int::mul(self.z3_ctx, &[&acc, &lane]),
-                        ),
+                        SimdReduceOp::Add => {
+                            layout.wrap(self.z3_ctx, &Int::add(self.z3_ctx, &[&acc, &lane]))
+                        }
+                        SimdReduceOp::Mul => {
+                            layout.wrap(self.z3_ctx, &Int::mul(self.z3_ctx, &[&acc, &lane]))
+                        }
                         SimdReduceOp::And => layout.bitwise(BinOp::BitAnd, &acc, &lane),
                         SimdReduceOp::Or => layout.bitwise(BinOp::BitOr, &acc, &lane),
                         SimdReduceOp::Xor => layout.bitwise(BinOp::BitXor, &acc, &lane),
@@ -384,7 +393,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 if len == 0
                     || len > 64
-                    || !matches!(self.frame_body().local_decls[dest].ty.kind(), TyKind::Uint(_))
+                    || !matches!(
+                        self.frame_body().local_decls[dest].ty.kind(),
+                        TyKind::Uint(_)
+                    )
                 {
                     self.set_opaque_return(dest);
                     return;
@@ -409,7 +421,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let weight = self.int(1_u64 << bit);
                     mask = Int::add(
                         self.z3_ctx,
-                        &[&mask, &lane._eq(&self.int(0)).not().ite(&weight, &self.int(0))],
+                        &[
+                            &mask,
+                            &lane._eq(&self.int(0)).not().ite(&weight, &self.int(0)),
+                        ],
                     );
                 }
                 let dest_ty = self.frame_body().local_decls[dest].ty;

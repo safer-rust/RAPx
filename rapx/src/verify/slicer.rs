@@ -10,10 +10,17 @@ mod rules;
 pub(crate) use relevance::bind_callsite_roots;
 
 use crate::compat::MirTerminatorExt as _;
-use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::{BasicBlock, Body, Local}, ty::{Mutability, TyCtxt, TyKind}};
+use rustc_middle::{
+    mir::{BasicBlock, Body, Local},
+    ty::{Mutability, TyCtxt, TyKind},
+};
 
 use crate::analysis::dataflow::{graph::build_dataflow_graph_from_body, types::DataflowGraph};
 use crate::analysis::path::{CallArg, PathNode, PathTree};
@@ -85,7 +92,10 @@ impl<'tcx> BackwardSlicer<'tcx> {
 
     /// Return the selected MIR body for an inlined call entry, if available.
     pub(crate) fn body_for_entry(&self, entry: usize, callee: DefId) -> Option<&'tcx Body<'tcx>> {
-        self.entry_bodies.get(&entry).copied().or_else(|| self.callee_bodies.get(&callee).copied())
+        self.entry_bodies
+            .get(&entry)
+            .copied()
+            .or_else(|| self.callee_bodies.get(&callee).copied())
     }
 
     /// Visit the path tree once for the union of checkpoint requirements.
@@ -95,7 +105,12 @@ impl<'tcx> BackwardSlicer<'tcx> {
         checkpoint: &Checkpoint<'tcx>,
         properties: &[&contract::Property<'tcx>],
     ) -> Vec<SlicedPath<'tcx>> {
-        let combined = contract::Property::new_and(properties.iter().map(|property| (*property).clone()).collect());
+        let combined = contract::Property::new_and(
+            properties
+                .iter()
+                .map(|property| (*property).clone())
+                .collect(),
+        );
         self.visit_path_tree_impl(
             tree,
             checkpoint.block.as_usize(),
@@ -116,7 +131,12 @@ impl<'tcx> BackwardSlicer<'tcx> {
         checkpoint_loc: CheckpointLocation,
         properties: &[&contract::Property<'tcx>],
     ) -> Vec<SlicedPath<'tcx>> {
-        let combined = contract::Property::new_and(properties.iter().map(|property| (*property).clone()).collect());
+        let combined = contract::Property::new_and(
+            properties
+                .iter()
+                .map(|property| (*property).clone())
+                .collect(),
+        );
         self.visit_path_tree_impl(
             tree,
             target_block,
@@ -140,7 +160,10 @@ impl<'tcx> BackwardSlicer<'tcx> {
         let Some(root) = tree.root() else {
             return Vec::new();
         };
-        let checkpoint_loc = CheckpointLocation { caller, block: checkpoint_block };
+        let checkpoint_loc = CheckpointLocation {
+            caller,
+            block: checkpoint_block,
+        };
 
         // Pre-build the MIR body and dataflow graph for every function reachable
         // through this tree (caller + inlined callees), so inlined blocks resolve
@@ -151,9 +174,16 @@ impl<'tcx> BackwardSlicer<'tcx> {
             if entries.contains_key(&entry) {
                 continue;
             }
-            let body = self.entry_bodies.get(&entry).copied().unwrap_or_else(|| self.body_for(def_id));
+            let body = self
+                .entry_bodies
+                .get(&entry)
+                .copied()
+                .unwrap_or_else(|| self.body_for(def_id));
             let key = (def_id, body as *const Body<'tcx> as usize);
-            let flow = self.flow_cache.borrow_mut().entry(key)
+            let flow = self
+                .flow_cache
+                .borrow_mut()
+                .entry(key)
                 .or_insert_with(|| Rc::new(build_dataflow_graph_from_body(def_id, body)))
                 .clone();
             entries.insert(entry, (body, flow));
@@ -212,7 +242,8 @@ impl<'tcx> BackwardSlicer<'tcx> {
             let mut relevant = RelevantPlaces::from_property(property);
             if let Some(cs) = bind_checkpoint {
                 bind_callsite_roots(visitor.tcx, &mut relevant, cs);
-                if cs.kind == CheckpointKind::RawPtrDeref && property.contains_kind(contract::PropertyKind::Alias)
+                if cs.kind == CheckpointKind::RawPtrDeref
+                    && property.contains_kind(contract::PropertyKind::Alias)
                     && let Some(destination) = cs.destination
                 {
                     relevant.insert_local(destination);
@@ -232,12 +263,20 @@ impl<'tcx> BackwardSlicer<'tcx> {
                     // A relevant result includes the statement that creates it.
                     // Other requirements use the state before the checkpoint.
                     checkpoint.stmt_index
-                        + usize::from(checkpoint.kind == CheckpointKind::RawPtrDeref
-                            && checkpoint.destination.is_some_and(|destination| relevant.locals.contains(&destination)))
+                        + usize::from(
+                            checkpoint.kind == CheckpointKind::RawPtrDeref
+                                && checkpoint.destination.is_some_and(|destination| {
+                                    relevant.locals.contains(&destination)
+                                }),
+                        )
                 })
                 .unwrap_or(block_data.statements.len())
                 .min(block_data.statements.len());
-            for (si, stmt) in block_data.statements[..statement_end].iter().enumerate().rev() {
+            for (si, stmt) in block_data.statements[..statement_end]
+                .iter()
+                .enumerate()
+                .rev()
+            {
                 visitor.visit_statement(
                     def_id,
                     checkpoint_block,
@@ -300,9 +339,15 @@ impl<'tcx> BackwardSlicer<'tcx> {
                     }
                     for (i, arg) in binding.args.iter().enumerate() {
                         let param = Local::from_usize(i + 1);
-                        let may_write = body.local_decls.get(param).is_some_and(|decl| matches!(decl.ty.kind(),
-                            TyKind::Ref(_, _, Mutability::Mut) | TyKind::RawPtr(_, Mutability::Mut)));
-                        if may_write || matches!(arg, CallArg::Local(arg_local)
+                        let may_write = body.local_decls.get(param).is_some_and(|decl| {
+                            matches!(
+                                decl.ty.kind(),
+                                TyKind::Ref(_, _, Mutability::Mut)
+                                    | TyKind::RawPtr(_, Mutability::Mut)
+                            )
+                        });
+                        if may_write
+                            || matches!(arg, CallArg::Local(arg_local)
                             if relevant.locals.contains(&Local::from_usize(*arg_local)))
                         {
                             callee_relevant.insert_local(param);
@@ -323,7 +368,10 @@ impl<'tcx> BackwardSlicer<'tcx> {
                     // `SwitchInt`, whose branch is resolved here rather than by
                     // the forward VM). `child.block` is a global index; map back
                     // to the local MIR block.
-                    let successor = Some(BasicBlock::from(tree.block_fn_of(child.block).map_or(child.block, |(_, local)| local)));
+                    let successor = Some(BasicBlock::from(
+                        tree.block_fn_of(child.block)
+                            .map_or(child.block, |(_, local)| local),
+                    ));
                     visitor.visit_terminator(
                         def_id,
                         block,
@@ -397,7 +445,12 @@ impl<'tcx> BackwardSlicer<'tcx> {
         // that exit the loop (e.g. unwind/cleanup) without hitting the
         // target block again.
         if node.block == target_block {
-            results.push((vec![node.block], checkpoint_items, checkpoint_relevant, Vec::new()));
+            results.push((
+                vec![node.block],
+                checkpoint_items,
+                checkpoint_relevant,
+                Vec::new(),
+            ));
         }
 
         results
@@ -423,7 +476,11 @@ impl<'tcx> BackwardSlicer<'tcx> {
         if newly_added.is_empty() {
             return;
         }
-        for (si, stmt) in block_data.statements[..statement_end].iter().enumerate().rev() {
+        for (si, stmt) in block_data.statements[..statement_end]
+            .iter()
+            .enumerate()
+            .rev()
+        {
             let defs = match &stmt.kind {
                 rustc_middle::mir::StatementKind::Assign(assign) => {
                     let mut d = crate::util::def_use::RelevantPlaces::new();

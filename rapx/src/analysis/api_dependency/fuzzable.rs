@@ -1,6 +1,6 @@
 use crate::def_ids::lang_api::{self, LangItem};
-use crate::util::mir_utils;
 use crate::limit::FUZZABLE_MAX_DEPTH;
+use crate::util::mir_utils;
 use rustc_attr_ir::AttributeKind;
 use rustc_attr_ir::find_attr;
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};

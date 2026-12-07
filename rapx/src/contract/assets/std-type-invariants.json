@@ -7,6 +7,26 @@
       ]
     }
   ],
+  "core::slice::Iter": [
+    {
+      "tag": "NonNull",
+      "args": ["$self.ptr"]
+    },
+    {
+      "tag": "Align",
+      "args": ["$self.ptr", "$elem"]
+    }
+  ],
+  "core::slice::IterMut": [
+    {
+      "tag": "NonNull",
+      "args": ["$self.ptr"]
+    },
+    {
+      "tag": "Align",
+      "args": ["$self.ptr", "$elem"]
+    }
+  ],
   "core::ptr::NonNull": [
     {
       "tag": "NonNull",

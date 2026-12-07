@@ -4,18 +4,14 @@
 //! It collects function checkpoints, their required contracts, invariants, and
 //! obligations from unsafe trait implementations.
 
-use crate::compat::MirTerminatorExt as _;
 use crate::analysis::Analysis;
 use crate::analysis::dataflow::{
-    call_write,
     call_summary::{CallEffect, VerifierCallSemantics, effects},
-    pointer_copy,
+    call_write, pointer_copy,
 };
-use crate::analysis::safety_flow::root::{
-    function_has_trait_ensurance, hir_contains_unsafe,
-};
-use crate::verify::config::VerifyMode;
+use crate::analysis::safety_flow::root::{function_has_trait_ensurance, hir_contains_unsafe};
 use crate::compat::FxHashMap;
+use crate::compat::MirTerminatorExt as _;
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
     ensures::get_trait_method_ensures, type_invariants::build_type_invariants_for_fn_params,
@@ -26,9 +22,11 @@ use crate::def_ids::{
 };
 use crate::util::name::short_fn_name;
 use crate::util::resolve;
+use crate::target_filter;
 use crate::verify::checkpoint::{
     collect_raw_ptr_deref_checkpoints, collect_static_mut_checkpoints,
 };
+use crate::verify::config::VerifyMode;
 use rustc_hir::{
     BodyId, FnDecl, ItemKind,
     def_id::{DefId, LocalDefId},
@@ -37,7 +35,10 @@ use rustc_hir::{
 use rustc_middle::{
     hir::nested_filter,
     mir::{Body, NonDivergingIntrinsic, Operand, StatementKind, TerminatorKind},
-    ty::{Const, EarlyBinder, GenericArgs, GenericParamDefKind, Instance, InstanceKind, TyCtxt, TyKind},
+    ty::{
+        Const, EarlyBinder, GenericArgs, GenericParamDefKind, Instance, InstanceKind, TyCtxt,
+        TyKind,
+    },
 };
 use rustc_span::Span;
 use std::collections::{HashMap, HashSet};
@@ -53,12 +54,15 @@ use super::{
 };
 use crate::util::fn_info::get_adt_def_id_by_adt_method;
 use crate::util::mir_utils::{
-    collect_return_block_indices, has_rapx_verify_attr, has_symbolic_array_length, is_std_crate_def_id, is_trait_unsafe,
-    resolve_impl_self_ty_def_id,
+    collect_return_block_indices, has_rapx_verify_attr, has_symbolic_array_length,
+    is_std_crate_def_id, is_trait_unsafe, resolve_impl_self_ty_def_id,
 };
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, collect_unsafe_callsites};
 
-use crate::contract::annotation::{bind_alive_regions, function_has_rapx_struct_invariant, get_call_requires_from_annotation, get_struct_invariants_from_annotation};
+use crate::contract::annotation::{
+    bind_alive_regions, function_has_rapx_struct_invariant, get_call_requires_from_annotation,
+    get_struct_invariants_from_annotation,
+};
 
 /// Preconditions associated with a function or unsafe callee.
 pub(crate) type FnContracts<'tcx> = Vec<Property<'tcx>>;
@@ -204,7 +208,8 @@ fn call_arg_to_outer_param(
                     _ => return None,
                 };
             }
-            if let rustc_middle::mir::TerminatorKind::Call { destination, .. } = &bb.rapx_terminator().kind
+            if let rustc_middle::mir::TerminatorKind::Call { destination, .. } =
+                &bb.rapx_terminator().kind
                 && destination.local == current
             {
                 return None;
@@ -305,7 +310,11 @@ fn rebind_expr<'tcx>(
 ) -> bool {
     match expr {
         ContractExpr::Place(place) => rebind_place(place, args, body),
-        ContractExpr::MethodCall { receiver, args: method_args, .. } => {
+        ContractExpr::MethodCall {
+            receiver,
+            args: method_args,
+            ..
+        } => {
             let mut ok = rebind_expr(receiver, args, callee_args, body);
             for arg in method_args {
                 ok &= rebind_expr(arg, args, callee_args, body);
@@ -470,10 +479,12 @@ fn resolve_chain_contracts<'tcx>(
 
 /// Internal write check derived from MIR/call effects, not a user contract.
 fn write_access_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> Property<'tcx> {
-    let arg = |index| PropertyArg::Expr(ContractExpr::Place(ContractPlace {
-        base: PlaceBase::Arg(index),
-        projections: Vec::new(),
-    }));
+    let arg = |index| {
+        PropertyArg::Expr(ContractExpr::Place(ContractPlace {
+            base: PlaceBase::Arg(index),
+            projections: Vec::new(),
+        }))
+    };
     let mut args = vec![arg(pointer_arg)];
     if let Some(index) = count_arg {
         args.push(arg(index));
@@ -485,7 +496,11 @@ fn write_access_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> 
 
 /// Determine pointer arguments written by a call, including MIR wrappers.
 fn call_write_access_properties<'tcx>(
-    tcx: TyCtxt<'tcx>, caller: DefId, callee: DefId, func: &Operand<'tcx>, arg_count: usize,
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    callee: DefId,
+    func: &Operand<'tcx>,
+    arg_count: usize,
 ) -> Vec<Property<'tcx>> {
     let effects = effects::lookup_effect(tcx, caller, Some(callee), func).unwrap_or_default();
     let mut writes: HashSet<usize> = effects.iter().flat_map(CallEffect::written_args).collect();
@@ -493,26 +508,56 @@ fn call_write_access_properties<'tcx>(
         writes.insert(index);
     }
     if writes.is_empty() {
-        writes.extend(call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func).unwrap_or_default());
+        writes.extend(
+            call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func)
+                .unwrap_or_default(),
+        );
     }
     let input_tys = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
-    let mut writes: Vec<_> = writes.into_iter().filter(|index| {
-        *index < arg_count && input_tys.get(*index).is_some_and(|ty| {
-            // The VM checks pointer permissions; a scalar count is not a write target.
-            !matches!(ty.kind(), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_))
+    let mut writes: Vec<_> = writes
+        .into_iter()
+        .filter(|index| {
+            *index < arg_count
+                && input_tys.get(*index).is_some_and(|ty| {
+                    // The VM checks pointer permissions; a scalar count is not a write target.
+                    !matches!(
+                        ty.kind(),
+                        TyKind::Bool
+                            | TyKind::Char
+                            | TyKind::Int(_)
+                            | TyKind::Uint(_)
+                            | TyKind::Float(_)
+                    )
+                })
         })
-    }).collect();
+        .collect();
     writes.sort_unstable();
-    writes.into_iter().map(|pointer_arg| {
-        let count_arg = effects.iter().find_map(|effect| match effect {
-            CallEffect::CopyMemory { destination_arg, count_arg, .. } if *destination_arg == pointer_arg => Some(*count_arg),
-            CallEffect::FillBytes { pointer_arg: target_arg, count_arg, .. } if *target_arg == pointer_arg => Some(*count_arg),
-            _ => None,
-        }).or_else(|| pointer_copy::copy_flow(tcx, callee)
-                .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
-                .map(|_| 2));
-        write_access_property(pointer_arg, count_arg)
-    }).collect()
+    writes
+        .into_iter()
+        .map(|pointer_arg| {
+            let count_arg = effects
+                .iter()
+                .find_map(|effect| match effect {
+                    CallEffect::CopyMemory {
+                        destination_arg,
+                        count_arg,
+                        ..
+                    } if *destination_arg == pointer_arg => Some(*count_arg),
+                    CallEffect::FillBytes {
+                        pointer_arg: target_arg,
+                        count_arg,
+                        ..
+                    } if *target_arg == pointer_arg => Some(*count_arg),
+                    _ => None,
+                })
+                .or_else(|| {
+                    pointer_copy::copy_flow(tcx, callee)
+                        .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
+                        .map(|_| 2)
+                });
+            write_access_property(pointer_arg, count_arg)
+        })
+        .collect()
 }
 
 /// Visitor that collects targets annotated with `#[rapx::verify]`.
@@ -600,10 +645,8 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             rap_warn!("no safety contracts found for callee \"{path}\"");
                         }
                     } else {
-                        let path = crate::util::name::get_cleaned_def_path_name(
-                            self.tcx,
-                            callee_def_id,
-                        );
+                        let path =
+                            crate::util::name::get_cleaned_def_path_name(self.tcx, callee_def_id);
                         rap_debug!(
                             "resolved {} safety contract(s) for callee \"{path}\" via call chain",
                             requires.len()
@@ -629,7 +672,10 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         && collect_unsafe_callsites(self.tcx, callee_def_id).is_empty()
                         && collect_raw_ptr_deref_checkpoints(self.tcx, callee_def_id).is_empty()
                         && collect_static_mut_checkpoints(self.tcx, callee_def_id).is_empty();
-                    if !has_json_entry && (!is_verify_target || (follow_chain && !verified_body_has_no_obligations)) {
+                    if !has_json_entry
+                        && (!is_verify_target
+                            || (follow_chain && !verified_body_has_no_obligations))
+                    {
                         requires.push(Property::new(self.tcx, callee_def_id, "Unknown", &[]));
                     }
                 }
@@ -665,9 +711,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
                     continue;
                 };
-                let Some(callee) = resolve::resolve_callee_def_id(
-                    self.tcx, def_id, func,
-                ) else {
+                let Some(callee) = resolve::resolve_callee_def_id(self.tcx, def_id, func) else {
                     continue;
                 };
                 if !self.tcx.is_mir_available(callee)
@@ -675,9 +719,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 {
                     continue;
                 }
-                let Some(inst) = resolve::resolve_callee_instance(
-                    self.tcx, def_id, func,
-                ) else {
+                let Some(inst) = resolve::resolve_callee_instance(self.tcx, def_id, func) else {
                     continue;
                 };
                 if !matches!(inst.def, InstanceKind::Item(_)) || inst.def_id() != callee {
@@ -746,15 +788,23 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         let mir = self.tcx.optimized_mir(def_id);
         for checkpoint in &mut checkpoints {
             let data = &mir.basic_blocks[checkpoint.block];
-            let write_checks = match data.statements.get(checkpoint.stmt_index).map(|stmt| &stmt.kind) {
+            let write_checks = match data
+                .statements
+                .get(checkpoint.stmt_index)
+                .map(|stmt| &stmt.kind)
+            {
                 Some(StatementKind::Intrinsic(intrinsic)) => match &**intrinsic {
-                    NonDivergingIntrinsic::CopyNonOverlapping(_) => vec![write_access_property(1, Some(2))],
+                    NonDivergingIntrinsic::CopyNonOverlapping(_) => {
+                        vec![write_access_property(1, Some(2))]
+                    }
                     _ => Vec::new(),
                 },
                 _ => match (&data.rapx_terminator().kind, checkpoint.callee) {
-                    (TerminatorKind::Call { func, args, .. } | TerminatorKind::TailCall { func, args, .. }, Some(callee)) => {
-                        call_write_access_properties(self.tcx, def_id, callee, func, args.len())
-                    }
+                    (
+                        TerminatorKind::Call { func, args, .. }
+                        | TerminatorKind::TailCall { func, args, .. },
+                        Some(callee),
+                    ) => call_write_access_properties(self.tcx, def_id, callee, func, args.len()),
                     _ => Vec::new(),
                 },
             };
@@ -762,7 +812,8 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 continue;
             }
             if checkpoint.requires.is_empty() {
-                checkpoint.requires = checkpoint.callee
+                checkpoint.requires = checkpoint
+                    .callee
                     .and_then(|callee| callee_requires.get(&callee).cloned())
                     .unwrap_or_default();
             }
@@ -811,7 +862,9 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         // Built-in invariants are entry facts, but exit obligations only when
         // this function contains a checkable unsafe operation.
         let type_invariants = build_type_invariants_for_fn_params(self.tcx, def_id);
-        target.caller_requires.extend(type_invariants.iter().cloned());
+        target
+            .caller_requires
+            .extend(type_invariants.iter().cloned());
         if target.has_checkable_checkpoint() {
             target.invariants.extend(type_invariants);
         }
@@ -821,21 +874,44 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     /// Check small concrete array lengths, or monomorphize unmodeled trait calls.
     fn build_function_targets(&mut self, def_id: DefId) -> Vec<FunctionTarget<'tcx>> {
         if self.tcx.is_mir_available(def_id) {
-            let params: Vec<_> = std::iter::successors(Some(def_id), |id| self.tcx.generics_of(*id).parent)
-                .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
+            let params: Vec<_> =
+                std::iter::successors(Some(def_id), |id| self.tcx.generics_of(*id).parent)
+                    .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
+                    .collect();
+            let has_type_params = params
+                .iter()
+                .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
+            let const_params: Vec<_> = params
+                .iter()
+                .copied()
+                .filter(|param| matches!(param.kind, GenericParamDefKind::Const { .. }))
                 .collect();
-            let has_type_params = params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
-            let const_params: Vec<_> = params.iter().copied()
-                .filter(|param| matches!(param.kind, GenericParamDefKind::Const { .. })).collect();
             if let [param] = const_params.as_slice()
-                && self.tcx.type_of(param.def_id).instantiate_identity().skip_norm_wip() == self.tcx.types.usize
-                && self.tcx.optimized_mir(def_id).local_decls.iter().any(|decl| has_symbolic_array_length(decl.ty))
+                && self
+                    .tcx
+                    .type_of(param.def_id)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    == self.tcx.types.usize
+                && self
+                    .tcx
+                    .optimized_mir(def_id)
+                    .local_decls
+                    .iter()
+                    .any(|decl| has_symbolic_array_length(decl.ty))
             {
                 let mut targets = Vec::new();
                 let type_instances = if has_type_params {
-                    crate::util::mir_utils::enumerate_mono_instances(self.tcx, def_id, self.config.trait_impl_limit())
+                    crate::util::mir_utils::enumerate_mono_instances(
+                        self.tcx,
+                        def_id,
+                        self.config.trait_impl_limit(),
+                    )
                 } else {
-                    vec![Instance::new_raw(def_id, GenericArgs::identity_for_item(self.tcx, def_id))]
+                    vec![Instance::new_raw(
+                        def_id,
+                        GenericArgs::identity_for_item(self.tcx, def_id),
+                    )]
                 };
                 let mut needs_generic = type_instances.is_empty();
                 for type_instance in type_instances {
@@ -905,53 +981,24 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     }
 
     fn crate_name_matches(&self, def_id: DefId) -> bool {
-        match &self.config.crate_filter {
-            None => true,
-            Some(filter) => {
-                let crate_name = self.tcx.crate_name(def_id.krate);
-                if crate_name.as_str() == *filter {
-                    return true;
-                }
-                if let Ok(pkg_name) = std::env::var("CARGO_PKG_NAME")
-                    && pkg_name == *filter
-                {
-                    return true;
-                }
-                false
-            }
-        }
+        self.config.filter.crate_filter.as_deref().is_none_or(|filter| {
+            target_filter::crate_name_matches(self.tcx, def_id.krate, filter)
+        })
     }
 
     fn module_path_matches(&self, def_id: DefId) -> bool {
-        let Some(ref filter) = self.config.module_filter else {
-            return true;
-        };
-        let crate_name = self.tcx.crate_name(def_id.krate);
-        let crate_prefix = format!("{}::", crate_name.as_str());
-        let matches = |path: &str| {
-            path == filter
-                || path.starts_with(&format!("{filter}::"))
-                || filter.strip_prefix(&crate_prefix).is_some_and(|inner| {
-                    path == inner || path.starts_with(&format!("{inner}::"))
-                })
-                || path.strip_prefix(&crate_prefix).is_some_and(|inner| {
-                    inner == filter || inner.starts_with(&format!("{filter}::"))
-                })
-        };
-        matches(&self.tcx.def_path_str(def_id))
-            || (matches!(self.tcx.def_kind(def_id), rustc_hir::def::DefKind::Impl { .. })
-                && self.tcx.impl_opt_trait_ref(def_id).is_some_and(|trait_ref| {
-                    matches(&self.tcx.def_path_str(trait_ref.skip_binder().def_id))
-                }))
+        self.config.filter.module_filter.as_deref().is_none_or(|filter| {
+            target_filter::module_path_matches(self.tcx, def_id, filter)
+        })
     }
 
     pub(crate) fn check_module_filter_result(&self) {
-        if let Some(ref filter) = self.config.crate_filter
+        if let Some(ref filter) = self.config.filter.crate_filter
             && !self.crate_filter_matched
         {
             rap_warn!("[rapx::verify] --crate \"{filter}\" matched no targets");
         }
-        if let Some(ref filter) = self.config.module_filter
+        if let Some(ref filter) = self.config.filter.module_filter
             && !self.module_filter_matched
         {
             rap_warn!("[rapx::verify] --module \"{filter}\" matched no functions in the crate");
@@ -1229,7 +1276,10 @@ impl<'tcx> PrepareTargets<'tcx> {
         if let Some(self_ty) = trait_target.self_ty_def_id {
             rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
         } else {
-            rap_info!("  impl: {}", self.tcx.def_path_str(trait_target.impl_def_id));
+            rap_info!(
+                "  impl: {}",
+                self.tcx.def_path_str(trait_target.impl_def_id)
+            );
         }
         let TraitEnsuranceKind::Unsafe(ensures) = &trait_target.kind else {
             return;
@@ -1373,9 +1423,15 @@ impl<'tcx> PrepareTargets<'tcx> {
             return path_map;
         }
 
-        let tree = PathExtractor::new_with_body(self.tcx, Rc::clone(&self.config), target.def_id, 0, target.body)
-            .with_callee_bodies(target.callee_bodies.clone())
-            .run();
+        let tree = PathExtractor::new_with_body(
+            self.tcx,
+            Rc::clone(&self.config),
+            target.def_id,
+            0,
+            target.body,
+        )
+        .with_callee_bodies(target.callee_bodies.clone())
+        .run();
 
         for checkpoint in &target.checkpoints {
             if let Some(callee_def_id) = checkpoint.callee {

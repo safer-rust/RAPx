@@ -4,7 +4,7 @@ use crate::contract::{ContractExpr, ContractPlace, ContractProjection, PlaceBase
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::vm::state::{AllocId, AllocBoundFact, VmExecutor, VmValue};
+use crate::vm::state::{AllocBoundFact, AllocId, VmExecutor, VmValue};
 use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{Local, Operand},
@@ -14,9 +14,16 @@ use z3::ast::{Ast, Int};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Resolve a property's target using the checkpoint's call arguments.
-    pub(crate) fn callsite_contract_target_value(&self, args: &[Operand<'tcx>], property: &Property<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
+    pub(crate) fn callsite_contract_target_value(
+        &self,
+        args: &[Operand<'tcx>],
+        property: &Property<'tcx>,
+    ) -> Option<VmValue<'z3, 'tcx>> {
         let place = match property.args().first()?.expr()? {
-            ContractExpr::Const(index) => ContractPlace { base: PlaceBase::Arg(usize::try_from(*index).ok()?), projections: vec![] },
+            ContractExpr::Const(index) => ContractPlace {
+                base: PlaceBase::Arg(usize::try_from(*index).ok()?),
+                projections: vec![],
+            },
             ContractExpr::Place(place) => place.clone(),
             ContractExpr::IndexAccess { slice, .. } => match slice.as_ref() {
                 ContractExpr::Place(place) => place.clone(),
@@ -28,7 +35,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Resolve a bound place, including its enum payload, at a call site.
-    pub(crate) fn callsite_contract_place_value(&self, args: &[Operand<'tcx>], place: &ContractPlace) -> Option<VmValue<'z3, 'tcx>> {
+    pub(crate) fn callsite_contract_place_value(
+        &self,
+        args: &[Operand<'tcx>],
+        place: &ContractPlace,
+    ) -> Option<VmValue<'z3, 'tcx>> {
         if place.projections.is_empty() {
             return match place.base {
                 PlaceBase::Return => self.local_value(Local::from_usize(0)).cloned(),
@@ -56,22 +67,34 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }?;
                     let mut payload_path = fields.clone();
                     payload_path.push(0);
-                    let TyKind::Adt(adt, adt_args) = enum_value.ty.kind() else { return None };
-                    if !adt.is_enum() { return None; }
+                    let TyKind::Adt(adt, adt_args) = enum_value.ty.kind() else {
+                        return None;
+                    };
+                    if !adt.is_enum() {
+                        return None;
+                    }
                     let variant = adt.variants().get(VariantIdx::from_usize(*variant_index))?;
-                    let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, adt_args);
-                    let payload = self.field_value(local, &payload_path)
+                    let payload_ty =
+                        mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, adt_args);
+                    let payload = self
+                        .field_value(local, &payload_path)
                         .filter(|field| field.ty == payload_ty)
                         .cloned()
-                        .or_else(|| self.transparent_enum_payload_value(enum_value, *variant_index))?;
-                    if position + 1 == place.projections.len() { return Some(payload); }
+                        .or_else(|| {
+                            self.transparent_enum_payload_value(enum_value, *variant_index)
+                        })?;
+                    if position + 1 == place.projections.len() {
+                        return Some(payload);
+                    }
                     fields.push(0);
                 }
                 ContractProjection::ForEach => {
                     if let Some(value) = self.field_value(local, &fields) {
                         return Some(value.clone());
                     }
-                    if let Some(base_value) = self.local_value(local) && base_value.provenance.is_some() {
+                    if let Some(base_value) = self.local_value(local)
+                        && base_value.provenance.is_some()
+                    {
                         return Some(VmValue {
                             z3_term: base_value.z3_term.clone(),
                             ty: base_value.ty,
@@ -94,7 +117,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let (target, value) = &**assign;
                         if let rustc_middle::mir::Rvalue::Aggregate(_, operands) = value
                             && target.local == local
-                            && let Some(operand) = operands.get(rustc_abi::FieldIdx::from_usize(fields[0]))
+                            && let Some(operand) =
+                                operands.get(rustc_abi::FieldIdx::from_usize(fields[0]))
                             && fields.len() == 1
                         {
                             return Some(self.value_of_operand(operand));
@@ -111,8 +135,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             TyKind::Ref(_, inner, _) => *inner,
             _ => return None,
         };
-        let TyKind::Adt(adt, _) = struct_ty.kind() else { return None };
-        if !adt.is_struct() || !adt.repr().transparent() || adt.non_enum_variant().fields.len() != 1 || fields != [0] {
+        let TyKind::Adt(adt, _) = struct_ty.kind() else {
+            return None;
+        };
+        if !adt.is_struct()
+            || !adt.repr().transparent()
+            || adt.non_enum_variant().fields.len() != 1
+            || fields != [0]
+        {
             return None;
         }
         let pointee = self.transparent_struct_ptr_pointee(struct_ty)?;
@@ -157,7 +187,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.assert_path_constraints(&solver);
         let end = Int::add(self.z3_ctx, &[address, bytes]);
         ranges.iter().any(|bound| {
-            let AllocBoundFact::Bytes { address: start, size } = bound else {
+            let AllocBoundFact::Bytes {
+                address: start,
+                size,
+            } = bound
+            else {
                 return false;
             };
             let limit = Int::add(self.z3_ctx, &[start, size]);
@@ -259,7 +293,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         value.facts.align_n.is_some()
             || value.provenance.as_ref().is_some_and(|p| {
                 p.offset.simplify().as_u64() == Some(0)
-                    && self.alloc(p.alloc_id).align.simplify().as_u64().is_some_and(|align| align > 1)
+                    && self
+                        .alloc(p.alloc_id)
+                        .align
+                        .simplify()
+                        .as_u64()
+                        .is_some_and(|align| align > 1)
             })
     }
 
@@ -348,5 +387,4 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         Int::mul(self.z3_ctx, &[&elem_size, &count])
     }
-
 }

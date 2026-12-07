@@ -1,15 +1,20 @@
-use crate::compat::MirTerminatorExt as _;
 use crate::analysis::path::PathTree;
 use crate::check::safedrop::bug_records::{BugRecords, BugType, LocalSpot, TyBug};
 use crate::compat::FxHashMap;
+use crate::compat::MirTerminatorExt as _;
 use crate::def_ids::type_ids;
 use crate::util::source::{get_filename, get_name};
 use crate::vm::{
-    RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode, diagnostics::Diagnostics,
+    RelevantItem, VmExecutor,
+    constructor_policy::ConstructorMirMode,
+    diagnostics::Diagnostics,
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::{BasicBlock, Local, TerminatorKind}, ty::{TyCtxt, TyKind}};
+use rustc_middle::{
+    mir::{BasicBlock, Local, TerminatorKind},
+    ty::{TyCtxt, TyKind},
+};
 use rustc_span::{Span, Symbol};
 use z3::{Config, Context, Params, SatResult, Solver, ast::Int};
 
@@ -46,15 +51,22 @@ fn classify_event(event: &MemoryEvent) -> Option<SafeDropEvent> {
 }
 
 /// Execute one MIR item and recover only the opaque calls SafeDrop can safely continue past.
-fn execute_item<'z3, 'tcx>(states: Vec<VmExecutor<'z3, 'tcx>>, item: &RelevantItem<'tcx>) -> Vec<VmExecutor<'z3, 'tcx>> {
+fn execute_item<'z3, 'tcx>(
+    states: Vec<VmExecutor<'z3, 'tcx>>,
+    item: &RelevantItem<'tcx>,
+) -> Vec<VmExecutor<'z3, 'tcx>> {
     let mut next = Vec::new();
     for state in states {
         let recovery = if let RelevantItem::Terminator { def_id, block, .. } = item {
             let terminator = &state.body_for(*def_id).basic_blocks[*block].rapx_terminator();
-            if let TerminatorKind::Call { args, destination, .. } = &terminator.kind {
+            if let TerminatorKind::Call {
+                args, destination, ..
+            } = &terminator.kind
+            {
                 let scalar_args = args.iter().all(|arg| {
                     let value = state.value_of_operand(&arg.node);
-                    value.provenance.is_none() && !matches!(value.ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+                    value.provenance.is_none()
+                        && !matches!(value.ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
                 });
                 Some((state.diagnostics().clone(), destination.local, scalar_args))
             } else {
@@ -68,7 +80,12 @@ fn execute_item<'z3, 'tcx>(states: Vec<VmExecutor<'z3, 'tcx>>, item: &RelevantIt
                 recover_opaque_call(&mut state, before, *destination, *scalar_args);
             }
             if let RelevantItem::Terminator { def_id, block, .. } = item
-                && matches!(state.body_for(*def_id).basic_blocks[*block].rapx_terminator().kind, TerminatorKind::SwitchInt { .. })
+                && matches!(
+                    state.body_for(*def_id).basic_blocks[*block]
+                        .rapx_terminator()
+                        .kind,
+                    TerminatorKind::SwitchInt { .. }
+                )
             {
                 let solver = Solver::new(state.z3_ctx);
                 let mut params = Params::new(state.z3_ctx);
@@ -86,9 +103,16 @@ fn execute_item<'z3, 'tcx>(states: Vec<VmExecutor<'z3, 'tcx>>, item: &RelevantIt
     next
 }
 
-fn recover_opaque_call<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, before: &Diagnostics, destination: Local, scalar_args: bool) {
+fn recover_opaque_call<'z3, 'tcx>(
+    state: &mut VmExecutor<'z3, 'tcx>,
+    before: &Diagnostics,
+    destination: Local,
+    scalar_args: bool,
+) {
     let ty = state.frame_body().local_decls[destination].ty;
-    if state.diagnostics().only_copy_memory_target_unavailable_since(before)
+    if state
+        .diagnostics()
+        .only_copy_memory_target_unavailable_since(before)
         && matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_string(def.did()))
     {
         if state.try_materialize_struct_result(destination) {
@@ -96,7 +120,10 @@ fn recover_opaque_call<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, before: &Di
         }
     } else if scalar_args && state.diagnostics().only_missing_mir_since(before) {
         if !state.try_materialize_struct_result(destination) {
-            state.set_local(destination, VmValue::new(Int::fresh_const(state.z3_ctx, "opaque_result"), ty));
+            state.set_local(
+                destination,
+                VmValue::new(Int::fresh_const(state.z3_ctx, "opaque_result"), ty),
+            );
         }
         state.recover_missing_mir(before);
     }
@@ -108,7 +135,13 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
     let body = tcx.optimized_mir(def_id);
     let mut bugs = BugRecords::new();
     for path in paths.to_vecs() {
-        let mut state = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::InvariantFirst);
+        let mut state = VmExecutor::new(
+            &context,
+            tcx,
+            def_id,
+            None,
+            ConstructorMirMode::InvariantFirst,
+        );
         state.enable_memory_events();
         state.init_parameters();
         let mut states = vec![state];

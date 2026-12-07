@@ -16,8 +16,12 @@ pub fn is_intrinsic(tcx: TyCtxt<'_>, callee: DefId) -> bool {
 pub(crate) fn is_atomic_update(tcx: TyCtxt<'_>, callee: DefId) -> bool {
     intrinsic_name(tcx, Some(callee)).is_some_and(|name| {
         name.as_str().strip_prefix("atomic_").is_some_and(|op| {
-            ["store", "xchg", "cxchg", "xadd", "xsub", "and", "or", "xor", "nand", "min", "max", "umin", "umax"]
-                .iter().any(|prefix| op.starts_with(prefix))
+            [
+                "store", "xchg", "cxchg", "xadd", "xsub", "and", "or", "xor", "nand", "min", "max",
+                "umin", "umax",
+            ]
+            .iter()
+            .any(|prefix| op.starts_with(prefix))
         })
     })
 }

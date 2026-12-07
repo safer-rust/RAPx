@@ -12,17 +12,17 @@ use rustc_middle::{
 };
 
 use crate::analysis::path::PathTree;
-use crate::def_ids;
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
+use crate::def_ids;
 use crate::util::mir_utils;
-use crate::vm::VmExecutor;
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
-    property_checker::PropertyChecker,
     proof_cache::{ProofGoal, VmCache},
+    property_checker::PropertyChecker,
     report::{CheckResult, UnknownReason},
     slicer::{RelevantItem, SlicedPath},
 };
+use crate::vm::VmExecutor;
 
 use super::FunctionVerifier;
 
@@ -47,7 +47,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         for mut conjunct_results in path_results {
             let mut next_conjunct = 0;
             for (property_index, property) in properties.iter().enumerate() {
-                if let Some((result, path_desc)) = Self::combine_conjuncts_on_path(property, &mut conjunct_results, &mut next_conjunct) {
+                if let Some((result, path_desc)) = Self::combine_conjuncts_on_path(
+                    property,
+                    &mut conjunct_results,
+                    &mut next_conjunct,
+                ) {
                     results.push((path_desc, property_index, result));
                 }
             }
@@ -82,13 +86,22 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         next_conjunct: &mut usize,
     ) -> Option<(CheckResult, String)> {
         if let Property::And(and) = property {
-            let children: Vec<_> = and.conjuncts.iter().map(|child| {
-                Self::combine_conjuncts_on_path(child, conjunct_results, next_conjunct)
-            }).collect();
-            let description = children.iter().find_map(|child| child.as_ref().map(|(_, path)| path.clone()))?;
-            let result = children.into_iter()
+            let children: Vec<_> = and
+                .conjuncts
+                .iter()
+                .map(|child| {
+                    Self::combine_conjuncts_on_path(child, conjunct_results, next_conjunct)
+                })
+                .collect();
+            let description = children
+                .iter()
+                .find_map(|child| child.as_ref().map(|(_, path)| path.clone()))?;
+            let result = children
+                .into_iter()
                 .map(|child| child.expect("each path checks every conjunct"))
-                .fold(CheckResult::ProvedByRule, |acc, (result, _)| acc.and(result));
+                .fold(CheckResult::ProvedByRule, |acc, (result, _)| {
+                    acc.and(result)
+                });
             return Some((result, description));
         }
         let result = conjunct_results[*next_conjunct].take();
@@ -104,25 +117,46 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         properties: &[&Property<'tcx>],
     ) -> Vec<Vec<Option<(CheckResult, String)>>> {
         let manual_drop = def_ids::is_manually_drop_drop(self.tcx, checkpoint.callee);
-        let drop_alias = manual_drop && properties.iter().any(|property| property.kind() == Some(PropertyKind::Alias));
-        let selected: Vec<_> = properties.iter().enumerate()
+        let drop_alias = manual_drop
+            && properties
+                .iter()
+                .any(|property| property.kind() == Some(PropertyKind::Alias));
+        let selected: Vec<_> = properties
+            .iter()
+            .enumerate()
             .filter(|(_, property)| !(manual_drop && property.kind() == Some(PropertyKind::Alias)))
             .collect();
         let mut results = Vec::new();
         if !selected.is_empty() || drop_alias {
             let tree = &self.path_tree;
-            let selected_properties: Vec<_> = selected.iter().map(|(_, property)| **property).collect();
-            let bound: Vec<_> = selected_properties.iter()
+            let selected_properties: Vec<_> =
+                selected.iter().map(|(_, property)| **property).collect();
+            let bound: Vec<_> = selected_properties
+                .iter()
                 .map(|property| Self::bind_property_to_checkpoint(property, checkpoint))
                 .collect();
-            let entry_facts: Vec<_> = self.target.caller_requires.iter()
+            let entry_facts: Vec<_> = self
+                .target
+                .caller_requires
+                .iter()
                 .filter(|property| property.kind() != Some(PropertyKind::Unknown))
                 .cloned()
                 .collect();
             let needs_post_deref = checkpoint.kind == CheckpointKind::RawPtrDeref
-                && selected_properties.iter().any(|property| property.kind() == Some(PropertyKind::Alias));
-            let slice_properties = if selected_properties.is_empty() { properties.to_vec() } else { selected_properties };
-            for goal in self.slicer.visit_path_tree_batch(tree, checkpoint, &slice_properties).into_iter().rev() {
+                && selected_properties
+                    .iter()
+                    .any(|property| property.kind() == Some(PropertyKind::Alias));
+            let slice_properties = if selected_properties.is_empty() {
+                properties.to_vec()
+            } else {
+                selected_properties
+            };
+            for goal in self
+                .slicer
+                .visit_path_tree_batch(tree, checkpoint, &slice_properties)
+                .into_iter()
+                .rev()
+            {
                 let mut path_results = vec![None; properties.len()];
                 let description = goal.path.describe_caller_indices(tree);
                 if drop_alias {
@@ -138,28 +172,54 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     continue;
                 }
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
-                let deref_position = needs_post_deref.then(|| goal.items.iter().rposition(|item| {
-                    matches!(item, RelevantItem::Statement { def_id, block, stmt_index, .. }
+                let deref_position = needs_post_deref
+                    .then(|| {
+                        goal.items.iter().rposition(|item| {
+                            matches!(item, RelevantItem::Statement { def_id, block, stmt_index, .. }
                         if *def_id == checkpoint.caller && *block == checkpoint.block
                             && *stmt_index == checkpoint.stmt_index)
-                })).flatten();
+                        })
+                    })
+                    .flatten();
                 let split = deref_position.unwrap_or(goal.items.len());
-                let pre_goal = ProofGoal { items: goal.items[..split].to_vec(), entry_facts: goal.entry_facts.clone() };
-                let cached = cache.states_for(self.tcx, self.target.def_id, self.target.body, pre_goal);
-                let post_states = deref_position.map(|_| VmExecutor::execute_items(cached.states.as_ref().clone(), &goal.items[split..], false));
-                let post_reachability = post_states.as_ref().map(|states| states.iter().map(|_| Cell::new(None)).collect::<Vec<_>>());
+                let pre_goal = ProofGoal {
+                    items: goal.items[..split].to_vec(),
+                    entry_facts: goal.entry_facts.clone(),
+                };
+                let cached =
+                    cache.states_for(self.tcx, self.target.def_id, self.target.body, pre_goal);
+                let post_states = deref_position.map(|_| {
+                    VmExecutor::execute_items(
+                        cached.states.as_ref().clone(),
+                        &goal.items[split..],
+                        false,
+                    )
+                });
+                let post_reachability = post_states
+                    .as_ref()
+                    .map(|states| states.iter().map(|_| Cell::new(None)).collect::<Vec<_>>());
                 for ((index, property), bound_property) in selected.iter().zip(&bound) {
-                    let post_deref = needs_post_deref && property.kind() == Some(PropertyKind::Alias);
+                    let post_deref =
+                        needs_post_deref && property.kind() == Some(PropertyKind::Alias);
                     if post_deref && post_states.is_none() {
-                        path_results[*index] = Some((CheckResult::Unknown(UnknownReason::Unimplemented), description.clone()));
+                        path_results[*index] = Some((
+                            CheckResult::Unknown(UnknownReason::Unimplemented),
+                            description.clone(),
+                        ));
                         continue;
                     }
                     let (states, reachability) = match (&post_states, &post_reachability) {
-                        (Some(states), Some(reachability)) if post_deref => (states.as_slice(), reachability.as_slice()),
+                        (Some(states), Some(reachability)) if post_deref => {
+                            (states.as_slice(), reachability.as_slice())
+                        }
                         _ => (cached.states.as_slice(), cached.reachability.as_slice()),
                     };
-                    let result = states.iter().zip(reachability)
-                        .map(|(state, reachability)| PropertyChecker.check(state, checkpoint, bound_property, reachability))
+                    let result = states
+                        .iter()
+                        .zip(reachability)
+                        .map(|(state, reachability)| {
+                            PropertyChecker.check(state, checkpoint, bound_property, reachability)
+                        })
                         .fold(CheckResult::ProvedByRule, CheckResult::and);
                     path_results[*index] = Some((result, description.clone()));
                 }
@@ -186,12 +246,21 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 return CheckResult::Failed;
             }
         }
-        if found { CheckResult::ProvedByRule } else { CheckResult::Unknown(UnknownReason::Unimplemented) }
+        if found {
+            CheckResult::ProvedByRule
+        } else {
+            CheckResult::Unknown(UnknownReason::Unimplemented)
+        }
     }
 
     /// Follow the borrow passed to `ManuallyDrop::drop` on the current path.
     /// A reference temporary can point at different slots on different paths.
-    fn drop_referent_local(&self, tree: &PathTree, checkpoint: &Checkpoint<'tcx>, prefix: &[usize]) -> Option<Local> {
+    fn drop_referent_local(
+        &self,
+        tree: &PathTree,
+        checkpoint: &Checkpoint<'tcx>,
+        prefix: &[usize],
+    ) -> Option<Local> {
         let arg = checkpoint.args.first()?;
         let place = mir_utils::operand_mir_place(arg)?;
         let mut cur = place.local;
@@ -237,7 +306,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     return Some(referent.local);
                 }
                 Rvalue::Ref(_, _, referent)
-                    if matches!(referent.projection.first(), Some(rustc_middle::mir::ProjectionElem::Deref)) =>
+                    if matches!(
+                        referent.projection.first(),
+                        Some(rustc_middle::mir::ProjectionElem::Deref)
+                    ) =>
                 {
                     cur = referent.local;
                 }
@@ -252,7 +324,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Classify the first access to `local` in `block` after a manual drop.
-    fn block_local_access(tcx: TyCtxt<'tcx>, caller: DefId, block: usize, local: Local) -> LocalAccess {
+    fn block_local_access(
+        tcx: TyCtxt<'tcx>,
+        caller: DefId,
+        block: usize,
+        local: Local,
+    ) -> LocalAccess {
         let body = tcx.optimized_mir(caller);
         let data = &body.basic_blocks[BasicBlock::from(block)];
         for stmt in &data.statements {
@@ -273,7 +350,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         {
             let terminator = &data.rapx_terminator();
             match &terminator.kind {
-                TerminatorKind::Call { args, destination, .. } => {
+                TerminatorKind::Call {
+                    args, destination, ..
+                } => {
                     if args.iter().any(|a| match &a.node {
                         Operand::Copy(p) | Operand::Move(p) => p.local == local,
                         Operand::Constant(_) => false,
@@ -318,7 +397,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Whether a suffix reads the dropped slot before reinitializing it.
-    fn drop_suffix_reads(&self, tree: &PathTree, caller: DefId, slot: Local, suffix: &[usize]) -> bool {
+    fn drop_suffix_reads(
+        &self,
+        tree: &PathTree,
+        caller: DefId,
+        slot: Local,
+        suffix: &[usize],
+    ) -> bool {
         for &block in suffix {
             let Some((def_id, local_block)) = tree.block_fn_of(block) else {
                 continue;
@@ -336,26 +421,46 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Insert callee boundaries from each retained item's callsite ancestry.
-    fn inject_inline_boundaries(&self, items: Vec<RelevantItem<'tcx>>, tree: &PathTree) -> Vec<RelevantItem<'tcx>> {
+    fn inject_inline_boundaries(
+        &self,
+        items: Vec<RelevantItem<'tcx>>,
+        tree: &PathTree,
+    ) -> Vec<RelevantItem<'tcx>> {
         let mut out = Vec::new();
         let mut active: Vec<(usize, usize)> = Vec::new();
 
         for item in items {
             let entry = match &item {
-                RelevantItem::Statement { block, global_block, .. }
-                | RelevantItem::Terminator { block, global_block, .. } =>
-                    Some(global_block.expect("sliced MIR item has no global block") - block.as_usize()),
+                RelevantItem::Statement {
+                    block,
+                    global_block,
+                    ..
+                }
+                | RelevantItem::Terminator {
+                    block,
+                    global_block,
+                    ..
+                } => Some(
+                    global_block.expect("sliced MIR item has no global block") - block.as_usize(),
+                ),
                 _ => None,
             };
             if let Some(mut entry) = entry {
-                if active.last().map(|(active_entry, _)| *active_entry).unwrap_or(0) == entry {
+                if active
+                    .last()
+                    .map(|(active_entry, _)| *active_entry)
+                    .unwrap_or(0)
+                    == entry
+                {
                     out.push(item);
                     continue;
                 }
                 let mut ancestry = Vec::new();
                 while entry != 0 {
                     ancestry.push(entry);
-                    entry = tree.call_parent_entry(entry).expect("inlined callee has no parent entry");
+                    entry = tree
+                        .call_parent_entry(entry)
+                        .expect("inlined callee has no parent entry");
                 }
                 ancestry.reverse();
 
@@ -369,8 +474,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     out.push(RelevantItem::CalleeExit { dest });
                 }
                 for entry in ancestry.into_iter().skip(shared) {
-                    let (callee, _) = tree.block_fn_of(entry).expect("inlined callee entry has no block metadata");
-                    let binding = tree.call_binding(entry).expect("inlined callee entry has no call binding");
+                    let (callee, _) = tree
+                        .block_fn_of(entry)
+                        .expect("inlined callee entry has no block metadata");
+                    let binding = tree
+                        .call_binding(entry)
+                        .expect("inlined callee entry has no call binding");
                     out.push(RelevantItem::CalleeEntry {
                         callee,
                         body: self.slicer.body_for_entry(entry, callee),
@@ -392,15 +501,25 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// argument positions at `checkpoint` rather than the callee's local
     /// numbering. Recurses through `Atom`/`And`/`Or` nodes and clears `origin`
     /// metadata (which only applies to the source-level property).
-    fn bind_property_to_checkpoint(property: &Property<'tcx>, checkpoint: &Checkpoint<'tcx>) -> Property<'tcx> {
+    fn bind_property_to_checkpoint(
+        property: &Property<'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+    ) -> Property<'tcx> {
         match property {
             Property::Atom(atom) => {
-                let new_args: Vec<contract::PropertyArg<'tcx>> = atom.args.iter()
+                let new_args: Vec<contract::PropertyArg<'tcx>> = atom
+                    .args
+                    .iter()
                     .map(|a| match a {
-                        contract::PropertyArg::Expr(expr) => contract::PropertyArg::Expr(Self::rebind_contract_expr(expr, checkpoint)),
-                        contract::PropertyArg::ForEach(expr) => contract::PropertyArg::ForEach(Self::rebind_contract_expr(expr, checkpoint)),
+                        contract::PropertyArg::Expr(expr) => contract::PropertyArg::Expr(
+                            Self::rebind_contract_expr(expr, checkpoint),
+                        ),
+                        contract::PropertyArg::ForEach(expr) => contract::PropertyArg::ForEach(
+                            Self::rebind_contract_expr(expr, checkpoint),
+                        ),
                         contract::PropertyArg::Predicates(predicates) => {
-                            let rebound: Vec<_> = predicates.iter()
+                            let rebound: Vec<_> = predicates
+                                .iter()
                                 .map(|p| {
                                     let lhs = Self::rebind_contract_expr(&p.lhs, checkpoint);
                                     let rhs = Self::rebind_contract_expr(&p.rhs, checkpoint);
@@ -420,13 +539,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 })
             }
             Property::And(and) => Property::And(AndProperty {
-                conjuncts: and.conjuncts.iter()
+                conjuncts: and
+                    .conjuncts
+                    .iter()
                     .map(|p| Self::bind_property_to_checkpoint(p, checkpoint))
                     .collect(),
                 origin: None,
             }),
             Property::Or(or) => Property::Or(OrProperty {
-                disjuncts: or.disjuncts.iter()
+                disjuncts: or
+                    .disjuncts
+                    .iter()
                     .map(|p| Self::bind_property_to_checkpoint(p, checkpoint))
                     .collect(),
                 origin: None,
@@ -439,7 +562,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// `Return` and `Arg` bases are unchanged; a `Local(n)` that falls within
     /// the checkpoint's argument range is remapped to `Arg(n - 1)` (locals
     /// 1..=k correspond to the callee's arguments in order).
-    fn rebind_base(base: &contract::PlaceBase, checkpoint: &Checkpoint<'tcx>) -> contract::PlaceBase {
+    fn rebind_base(
+        base: &contract::PlaceBase,
+        checkpoint: &Checkpoint<'tcx>,
+    ) -> contract::PlaceBase {
         match *base {
             contract::PlaceBase::Return => contract::PlaceBase::Return,
             contract::PlaceBase::Arg(n) => contract::PlaceBase::Arg(n),
@@ -454,7 +580,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Rebind the place base while retaining its projections.
-    fn rebind_place(place: &contract::ContractPlace, checkpoint: &Checkpoint<'tcx>) -> contract::ContractPlace {
+    fn rebind_place(
+        place: &contract::ContractPlace,
+        checkpoint: &Checkpoint<'tcx>,
+    ) -> contract::ContractPlace {
         contract::ContractPlace {
             base: Self::rebind_base(&place.base, checkpoint),
             projections: place.projections.clone(),
@@ -463,30 +592,46 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
 
     /// Recursively rewrite every place embedded in a contract expression,
     /// rebinding `Local` bases via [`Self::rebind_place`].
-    fn rebind_contract_expr(expr: &contract::ContractExpr<'tcx>, checkpoint: &Checkpoint<'tcx>) -> contract::ContractExpr<'tcx> {
+    fn rebind_contract_expr(
+        expr: &contract::ContractExpr<'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+    ) -> contract::ContractExpr<'tcx> {
         match expr {
             contract::ContractExpr::Place(place) => {
                 contract::ContractExpr::Place(Self::rebind_place(place, checkpoint))
             }
-            contract::ContractExpr::Len(inner, method) => {
-                contract::ContractExpr::Len(Box::new(Self::rebind_contract_expr(inner, checkpoint)), *method)
+            contract::ContractExpr::Len(inner, method) => contract::ContractExpr::Len(
+                Box::new(Self::rebind_contract_expr(inner, checkpoint)),
+                *method,
+            ),
+            contract::ContractExpr::StrongRefCount { ptr, field_path } => {
+                contract::ContractExpr::StrongRefCount {
+                    ptr: Box::new(Self::rebind_contract_expr(ptr, checkpoint)),
+                    field_path: field_path.clone(),
+                }
             }
-            contract::ContractExpr::StrongRefCount { ptr, field_path } => contract::ContractExpr::StrongRefCount {
-                ptr: Box::new(Self::rebind_contract_expr(ptr, checkpoint)), field_path: field_path.clone(),
-            },
-            contract::ContractExpr::RcOwnerCount { ptr, owner } => contract::ContractExpr::RcOwnerCount {
-                ptr: Box::new(Self::rebind_contract_expr(ptr, checkpoint)), owner: *owner,
-            },
-            contract::ContractExpr::MethodCall { receiver, method, args } => contract::ContractExpr::MethodCall {
+            contract::ContractExpr::RcOwnerCount { ptr, owner } => {
+                contract::ContractExpr::RcOwnerCount {
+                    ptr: Box::new(Self::rebind_contract_expr(ptr, checkpoint)),
+                    owner: *owner,
+                }
+            }
+            contract::ContractExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => contract::ContractExpr::MethodCall {
                 receiver: Box::new(Self::rebind_contract_expr(receiver, checkpoint)),
                 method: *method,
-                args: args.iter()
+                args: args
+                    .iter()
                     .map(|arg| Self::rebind_contract_expr(arg, checkpoint))
                     .collect(),
             },
-            contract::ContractExpr::IsEmpty(inner, method) => {
-                contract::ContractExpr::IsEmpty(Box::new(Self::rebind_contract_expr(inner, checkpoint)), *method)
-            }
+            contract::ContractExpr::IsEmpty(inner, method) => contract::ContractExpr::IsEmpty(
+                Box::new(Self::rebind_contract_expr(inner, checkpoint)),
+                *method,
+            ),
             contract::ContractExpr::SizeOf(_)
             | contract::ContractExpr::AlignOf(_)
             | contract::ContractExpr::Const(_)
@@ -498,20 +643,20 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     index: Box::new(Self::rebind_contract_expr(index, checkpoint)),
                 }
             }
-            contract::ContractExpr::Binary { op, lhs, rhs } => {
-                contract::ContractExpr::Binary {
-                    op: *op,
-                    lhs: Box::new(Self::rebind_contract_expr(lhs, checkpoint)),
-                    rhs: Box::new(Self::rebind_contract_expr(rhs, checkpoint)),
-                }
-            }
-            contract::ContractExpr::Unary { op, expr: inner } => {
-                contract::ContractExpr::Unary {
-                    op: *op,
-                    expr: Box::new(Self::rebind_contract_expr(inner, checkpoint)),
-                }
-            }
-            contract::ContractExpr::If { cond, then_expr, else_expr } => contract::ContractExpr::If {
+            contract::ContractExpr::Binary { op, lhs, rhs } => contract::ContractExpr::Binary {
+                op: *op,
+                lhs: Box::new(Self::rebind_contract_expr(lhs, checkpoint)),
+                rhs: Box::new(Self::rebind_contract_expr(rhs, checkpoint)),
+            },
+            contract::ContractExpr::Unary { op, expr: inner } => contract::ContractExpr::Unary {
+                op: *op,
+                expr: Box::new(Self::rebind_contract_expr(inner, checkpoint)),
+            },
+            contract::ContractExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => contract::ContractExpr::If {
                 cond: Box::new(contract::NumericPredicate::new(
                     Self::rebind_contract_expr(&cond.lhs, checkpoint),
                     cond.op,
@@ -547,15 +692,28 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         };
         let goal = self.prepare_goal(tree, goal, entry_facts);
         let cached = cache.states_for(self.tcx, self.target.def_id, self.target.body, goal);
-        properties.iter().map(|property| {
-            cached.states.iter().zip(&cached.reachability)
-                .map(|(state, reachability)| PropertyChecker.check(state, &fake_checkpoint, property, reachability))
-                .fold(CheckResult::ProvedByRule, CheckResult::and)
-        }).collect()
+        properties
+            .iter()
+            .map(|property| {
+                cached
+                    .states
+                    .iter()
+                    .zip(&cached.reachability)
+                    .map(|(state, reachability)| {
+                        PropertyChecker.check(state, &fake_checkpoint, property, reachability)
+                    })
+                    .fold(CheckResult::ProvedByRule, CheckResult::and)
+            })
+            .collect()
     }
 
     /// Add inline frame boundaries and entry facts to a sliced path.
-    fn prepare_goal(&self, tree: &PathTree, goal: SlicedPath<'tcx>, entry_facts: &[Property<'tcx>]) -> ProofGoal<'tcx> {
+    fn prepare_goal(
+        &self,
+        tree: &PathTree,
+        goal: SlicedPath<'tcx>,
+        entry_facts: &[Property<'tcx>],
+    ) -> ProofGoal<'tcx> {
         ProofGoal {
             items: self.inject_inline_boundaries(goal.items, tree),
             entry_facts: entry_facts.to_vec(),

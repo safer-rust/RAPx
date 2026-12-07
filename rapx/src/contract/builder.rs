@@ -116,12 +116,13 @@ impl<'tcx> Property<'tcx> {
                     return Self::new_simple(PropertyKind::Unknown);
                 };
                 if let Some((ident, _)) = access_ident_recursive(const_expr)
-                    && (ident == "sized" || ident == "unsized") {
-                        return Self::new_atom(
-                            PropertyKind::Size,
-                            vec![PropertyArg::Ty(ty), PropertyArg::Ident(ident)],
-                        );
-                    }
+                    && (ident == "sized" || ident == "unsized")
+                {
+                    return Self::new_atom(
+                        PropertyKind::Size,
+                        vec![PropertyArg::Ty(ty), PropertyArg::Ident(ident)],
+                    );
+                }
                 let c = super::resolve::expr_to_pest(tcx, def_id, const_expr);
                 Self::new_atom(
                     PropertyKind::Size,
@@ -149,10 +150,7 @@ impl<'tcx> Property<'tcx> {
                 let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "Allocated") else {
                     return Self::new_simple(PropertyKind::Unknown);
                 };
-                Self::new_atom(
-                    PropertyKind::Allocated,
-                    vec![target, PropertyArg::Ty(ty)],
-                )
+                Self::new_atom(PropertyKind::Allocated, vec![target, PropertyArg::Ty(ty)])
             }
             [target_expr, ty_expr, len_expr] => {
                 let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
@@ -240,8 +238,7 @@ impl<'tcx> Property<'tcx> {
                     super::place::parse_expr_into_local_and_ty(tcx, def_id, target_expr)
                     && !matches!(
                         ty.peel_refs().kind(),
-                        rustc_middle::ty::TyKind::Slice(..)
-                            | rustc_middle::ty::TyKind::Array(..)
+                        rustc_middle::ty::TyKind::Slice(..) | rustc_middle::ty::TyKind::Array(..)
                     )
                 {
                     rap_error!(
@@ -256,8 +253,15 @@ impl<'tcx> Property<'tcx> {
                     return Self::new_simple(PropertyKind::Unknown);
                 }
                 let for_each = super::place::is_array_for_each(tcx, def_id, second_expr);
-                let expr = ContractExpr::IndexAccess { slice: Box::new(slice), index: Box::new(index) };
-                let arg = if for_each { PropertyArg::ForEach(expr) } else { PropertyArg::Expr(expr) };
+                let expr = ContractExpr::IndexAccess {
+                    slice: Box::new(slice),
+                    index: Box::new(index),
+                };
+                let arg = if for_each {
+                    PropertyArg::ForEach(expr)
+                } else {
+                    PropertyArg::Expr(expr)
+                };
                 Self::new_atom(PropertyKind::InBound, vec![arg])
             }
             [target_expr] => {
@@ -340,7 +344,10 @@ impl<'tcx> Property<'tcx> {
                 };
                 let left = super::resolve::parse_target_arg(tcx, def_id, a);
                 let right = super::resolve::parse_target_arg(tcx, def_id, b);
-                Self::new_atom(PropertyKind::NonOverlap, vec![left, right, PropertyArg::Ty(ty)])
+                Self::new_atom(
+                    PropertyKind::NonOverlap,
+                    vec![left, right, PropertyArg::Ty(ty)],
+                )
             }
             [a, b] => {
                 let left = super::resolve::parse_target_arg(tcx, def_id, a);
@@ -486,15 +493,20 @@ impl<'tcx> Property<'tcx> {
         };
         for prop in &mut props {
             if let Property::Atom(atom) = prop
-                && !atom.args.iter().any(|arg| matches!(arg, PropertyArg::ForEach(_))) {
-                    for arg in &mut atom.args {
-                        if super::place::strip_for_each(arg)
-                            && let PropertyArg::Expr(expr) = arg {
-                            *arg = PropertyArg::ForEach(expr.clone());
-                            break;
-                        }
+                && !atom
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, PropertyArg::ForEach(_)))
+            {
+                for arg in &mut atom.args {
+                    if super::place::strip_for_each(arg)
+                        && let PropertyArg::Expr(expr) = arg
+                    {
+                        *arg = PropertyArg::ForEach(expr.clone());
+                        break;
                     }
                 }
+            }
         }
         props
     }

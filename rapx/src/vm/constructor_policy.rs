@@ -24,12 +24,23 @@ pub(crate) enum ConstructorMirMode {
 /// Select how this constructor is handled by both path expansion and the VM.
 /// `Default` usually selects `Expand` when MIR is available; `InvariantFirst`
 /// selects `Skip` only when the result has an invariant.
-pub(crate) fn effective_constructor_mir_mode(tcx: TyCtxt<'_>, callee: DefId, mode: ConstructorMirMode) -> ConstructorMirMode {
+pub(crate) fn effective_constructor_mir_mode(
+    tcx: TyCtxt<'_>,
+    callee: DefId,
+    mode: ConstructorMirMode,
+) -> ConstructorMirMode {
     debug_assert_eq!(fn_info::get_type(tcx, callee), FnKind::Constructor);
     match mode {
-        ConstructorMirMode::Default if tcx.is_mir_available(callee) && !uses_constructor_result_model(tcx, callee) => ConstructorMirMode::Expand,
+        ConstructorMirMode::Default
+            if tcx.is_mir_available(callee) && !uses_constructor_result_model(tcx, callee) =>
+        {
+            ConstructorMirMode::Expand
+        }
         ConstructorMirMode::Default | ConstructorMirMode::InvariantFirst
-            if constructor_result_has_invariant(tcx, callee) => ConstructorMirMode::Skip,
+            if constructor_result_has_invariant(tcx, callee) =>
+        {
+            ConstructorMirMode::Skip
+        }
         ConstructorMirMode::InvariantFirst => ConstructorMirMode::Default,
         mode => mode,
     }

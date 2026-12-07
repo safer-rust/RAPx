@@ -31,9 +31,9 @@ fn find_downside_hash_insert_node(graph: &Graph, node_idx: Local) -> Option<Loca
                     && (*def_id == def_paths.hashmap_insert.last_def_id()
                         || *def_id == def_paths.hashset_insert.last_def_id()
                         || *def_id == def_paths.entry.last_def_id())
-                    {
-                        return true;
-                    }
+                {
+                    return true;
+                }
             }
             false
         },
@@ -55,11 +55,11 @@ impl OptCheck for UnreservedHashCheck {
                     def_paths.hashmap_new.last_def_id(),
                     def_paths.hashset_new.last_def_id(),
                 ],
-            )
-                && let Some(insert_idx) = find_downside_hash_insert_node(graph, node_idx) {
-                    let insert_node = &graph.nodes[insert_idx];
-                    self.record.push((node.span, insert_node.span));
-                }
+            ) && let Some(insert_idx) = find_downside_hash_insert_node(graph, node_idx)
+            {
+                let insert_node = &graph.nodes[insert_idx];
+                self.record.push((node.span, insert_node.span));
+            }
         }
     }
 

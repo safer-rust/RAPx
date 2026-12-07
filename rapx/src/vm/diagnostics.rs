@@ -1,10 +1,10 @@
 //! Path-scoped diagnostic evidence and its current MIR source location.
 
+use super::VmExecutor;
 use crate::compat::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
-use super::VmExecutor;
 
 /// Source location of the MIR item currently being replayed.
 #[derive(Clone, Copy, Debug)]
@@ -84,14 +84,18 @@ impl Diagnostics {
 
     pub(crate) fn record_unsupported(&mut self, location: Option<&str>, operation: &str) {
         self.unsupported_mir = true;
-        self.unsupported_details
-            .insert(format!("{}: {operation}", location.unwrap_or("unknown location")));
+        self.unsupported_details.insert(format!(
+            "{}: {operation}",
+            location.unwrap_or("unknown location")
+        ));
     }
 
     pub(crate) fn record_unsupported_effect(&mut self, location: Option<&str>, effect: &str) {
         self.unsupported_mir = true;
-        self.unsupported_effects
-            .insert(format!("{}: {effect}", location.unwrap_or("unknown location")));
+        self.unsupported_effects.insert(format!(
+            "{}: {effect}",
+            location.unwrap_or("unknown location")
+        ));
     }
 
     pub(crate) fn record_missing_mir(&mut self, location: Option<&str>, callee: &str) {
@@ -159,7 +163,8 @@ impl Diagnostics {
     }
 
     pub(crate) fn merge_inline_fallback(&mut self, explored: &Self) {
-        self.missing_mir.extend(explored.missing_mir.iter().cloned());
+        self.missing_mir
+            .extend(explored.missing_mir.iter().cloned());
         self.incomplete_inline_branch = true;
     }
 }
@@ -170,7 +175,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     pub(crate) fn recover_copy_memory_target(&mut self, before: &Diagnostics) {
-        self.path_state.diagnostics.recover_copy_memory_target(before);
+        self.path_state
+            .diagnostics
+            .recover_copy_memory_target(before);
     }
 
     pub(crate) fn recover_missing_mir(&mut self, before: &Diagnostics) {
@@ -181,16 +188,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn record_unsupported(&mut self, operation: &str) {
         let location = self.path_state.diagnostics.location_label(self.tcx);
-        self.path_state.diagnostics.record_unsupported(location.as_deref(), operation);
+        self.path_state
+            .diagnostics
+            .record_unsupported(location.as_deref(), operation);
     }
 
     pub(crate) fn record_unsupported_effect(&mut self, effect: &str) {
         let location = self.path_state.diagnostics.location_label(self.tcx);
-        self.path_state.diagnostics.record_unsupported_effect(location.as_deref(), effect);
+        self.path_state
+            .diagnostics
+            .record_unsupported_effect(location.as_deref(), effect);
     }
 
     pub(crate) fn record_missing_mir(&mut self, callee: DefId) {
         let location = self.path_state.diagnostics.location_label(self.tcx);
-        self.path_state.diagnostics.record_missing_mir(location.as_deref(), &self.tcx.def_path_str(callee));
+        self.path_state
+            .diagnostics
+            .record_missing_mir(location.as_deref(), &self.tcx.def_path_str(callee));
     }
 }

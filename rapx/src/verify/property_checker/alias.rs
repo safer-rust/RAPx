@@ -4,7 +4,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::contract::{Property, PropertyArg};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
-use crate::verify::alias::{check_alias_vm, VmAliasResult, VmOriginKind};
+use crate::verify::alias::{VmAliasResult, VmOriginKind, check_alias_vm};
 use crate::verify::checkpoint::Checkpoint;
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
@@ -26,7 +26,10 @@ impl PropertyChecker {
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let count = property.args().get(1).and_then(|arg| self.resolve_arg_term(vm_state, checkpoint, arg));
+        let count = property
+            .args()
+            .get(1)
+            .and_then(|arg| self.resolve_arg_term(vm_state, checkpoint, arg));
         if vm_state.permits_write(&value, count.as_ref(), checkpoint.caller) {
             CheckResult::ProvedByRule
         } else {
@@ -44,13 +47,17 @@ impl PropertyChecker {
         let Some(PropertyArg::Ty(expected_ty)) = property.args().get(1) else {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         };
-        let Some(owner) = checkpoint.callee
+        let Some(owner) = checkpoint
+            .callee
             .and_then(|did| crate::util::name::get_adt_self_ty(vm_state.tcx, did))
             .and_then(|ty| ty.ty_adt_def())
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if expected_ty.ty_adt_def().is_none_or(|expected| expected.did() != owner.did()) {
+        if expected_ty
+            .ty_adt_def()
+            .is_none_or(|expected| expected.did() != owner.did())
+        {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         }
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
@@ -58,7 +65,13 @@ impl PropertyChecker {
         };
         let value = vm_state.resolve_pointer_provenance(value);
         match vm_state.ownership_share(&value, owner.did()) {
-            Some(0) if checkpoint.callee.is_some_and(|did| crate::analysis::alias::hazard::reconstructed_owner(vm_state.tcx, did).is_some()) => CheckResult::Failed,
+            Some(0)
+                if checkpoint.callee.is_some_and(|did| {
+                    crate::analysis::alias::hazard::reconstructed_owner(vm_state.tcx, did).is_some()
+                }) =>
+            {
+                CheckResult::Failed
+            }
             Some(_) => CheckResult::ProvedByRule,
             None => CheckResult::Failed,
         }
@@ -73,9 +86,7 @@ impl PropertyChecker {
         match check_alias_vm(vm_state, checkpoint) {
             VmAliasResult::Proved => CheckResult::ProvedByRule,
             VmAliasResult::Failed(_msg) => CheckResult::Failed,
-            VmAliasResult::Unknown => {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            }
+            VmAliasResult::Unknown => CheckResult::Unknown(UnknownReason::Unimplemented),
         }
     }
 
@@ -143,23 +154,22 @@ impl PropertyChecker {
         });
         let owns_field_by_invariant = owning_invariant_field.is_some_and(|(adt_id, field)| {
             crate::contract::annotation::get_struct_invariants_from_annotation(vm_state.tcx, adt_id)
-            .iter()
-            .any(|p| {
-                p.kind() == Some(crate::contract::PropertyKind::Owning)
-                    && p.target_place().is_some_and(|place| {
-                        place
-                            .projections
-                            .iter()
-                            .find_map(|projection| match projection {
-                                crate::contract::ContractProjection::Field {
-                                    index,
-                                    ..
-                                } => Some(*index),
-                                _ => None,
-                            })
-                            == Some(field)
-                    })
-            })
+                .iter()
+                .any(|p| {
+                    p.kind() == Some(crate::contract::PropertyKind::Owning)
+                        && p.target_place().is_some_and(|place| {
+                            place
+                                .projections
+                                .iter()
+                                .find_map(|projection| match projection {
+                                    crate::contract::ContractProjection::Field {
+                                        index, ..
+                                    } => Some(*index),
+                                    _ => None,
+                                })
+                                == Some(field)
+                        })
+                })
         });
         let internal_alloc = !vm_state.alloc(alloc_id).is_raw_storage();
         let local_alloc = vm_state.local_allocations().any(|(_, id)| id == alloc_id);
@@ -213,7 +223,8 @@ impl PropertyChecker {
                 return CheckResult::Failed;
             }
         }
-        let matches_owning_precondition = vm_state.alloc(alloc_id)
+        let matches_owning_precondition = vm_state
+            .alloc(alloc_id)
             .owning
             .as_ref()
             .is_some_and(|owner| owner == &value.z3_term);
@@ -230,10 +241,7 @@ impl PropertyChecker {
                     && internal_alloc
                     && local_alloc
                     && origin.as_ref().is_some_and(|origin| {
-                        matches!(
-                            origin.kind,
-                            VmOriginKind::MutRef | VmOriginKind::Owned(_)
-                        )
+                        matches!(origin.kind, VmOriginKind::MutRef | VmOriginKind::Owned(_))
                     });
             if fresh_internal || local_manually_drop {
                 CheckResult::ProvedByRule
@@ -251,7 +259,6 @@ fn owning_field_source(
     caller: rustc_hir::def_id::DefId,
     local: rustc_middle::mir::Local,
 ) -> bool {
-
     let body = tcx.optimized_mir(caller);
     let mut source = None;
     let mut written_fields = Vec::new();
@@ -308,13 +315,20 @@ fn owning_field_source(
     }
     let invariants =
         crate::contract::annotation::get_struct_invariants_from_annotation(tcx, adt_id);
-    [crate::contract::PropertyKind::Allocated, crate::contract::PropertyKind::Typed, crate::contract::PropertyKind::Owning]
-        .into_iter()
-        .all(|kind| invariants.iter().any(|property| {
-            property.kind() == Some(kind)
-                && property.target_place().is_some_and(|place| matches!(
+    [
+        crate::contract::PropertyKind::Allocated,
+        crate::contract::PropertyKind::Typed,
+        crate::contract::PropertyKind::Owning,
+    ]
+    .into_iter()
+    .all(|kind| {
+        invariants.iter().any(|property| {
+            property.kind() == Some(kind) && property.target_place().is_some_and(|place| {
+                matches!(
                     place.projections.first(),
                     Some(crate::contract::ContractProjection::Field { index }) if *index == field
-                ))
-        }))
+                )
+            })
+        })
+    })
 }

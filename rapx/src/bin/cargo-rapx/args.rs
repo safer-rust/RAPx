@@ -34,7 +34,8 @@ impl Arguments {
         let args: Vec<_> = env::args().collect();
         let path = env::current_exe().expect("Current executable path invalid.");
         rap_trace!("Current exe: {path:?}\tReceived args: {args:?}");
-        let [args_group1, args_group2] = split_args_by_double_dash(&args);
+        let [mut args_group1, args_group2] = split_args_by_double_dash(&args);
+        rapx::cli::normalize_deslopify_flags(&mut args_group1);
 
         Arguments {
             args,
@@ -59,7 +60,9 @@ fn split_args_by_double_dash(args: &[String]) -> [Vec<String>; 2] {
 
 static ARGS: LazyLock<Arguments> = LazyLock::new(Arguments::new);
 static CLI: LazyLock<CargoCli> = LazyLock::new(|| {
-    let cli = CargoCli::parse_from(env::args().take_while(|arg| *arg != "--"));
+    let mut args: Vec<_> = env::args().take_while(|arg| arg != "--").collect();
+    rapx::cli::normalize_deslopify_flags(&mut args);
+    let cli = CargoCli::parse_from(args);
     cli
 });
 

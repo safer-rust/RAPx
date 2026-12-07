@@ -11,8 +11,8 @@ use rustc_middle::{
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 
-use crate::analysis::dataflow::closure;
 use crate::analysis::dataflow::call::CallDependencies;
+use crate::analysis::dataflow::closure;
 use crate::compat::Spanned;
 
 pub(super) fn estimate<'tcx>(
@@ -63,8 +63,13 @@ fn may_write_reachable(ty: Ty<'_>) -> bool {
         TyKind::Ref(_, inner, Mutability::Not) => may_contain_interior_mutability(*inner),
         TyKind::Tuple(fields) => fields.iter().any(may_write_reachable),
         TyKind::Array(inner, _) | TyKind::Slice(inner) => may_write_reachable(*inner),
-        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Never | TyKind::Str => false,
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Never
+        | TyKind::Str => false,
         // A generic/ADT argument can carry references or interior mutability.
         _ => true,
     }
@@ -72,8 +77,13 @@ fn may_write_reachable(ty: Ty<'_>) -> bool {
 
 fn may_contain_interior_mutability(ty: Ty<'_>) -> bool {
     match ty.kind() {
-        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Never | TyKind::Str => false,
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Never
+        | TyKind::Str => false,
         TyKind::Tuple(fields) => fields.iter().any(may_contain_interior_mutability),
         TyKind::Array(inner, _) | TyKind::Slice(inner) => may_contain_interior_mutability(*inner),
         TyKind::Ref(_, inner, Mutability::Not) => may_contain_interior_mutability(*inner),

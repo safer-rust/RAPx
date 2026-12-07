@@ -4,12 +4,10 @@
 //! invariants, or an SMT coverage check over allocation base/size.
 //! `NonOverlap` uses provenance-distinctness and range-overlap reasoning.
 
+use crate::contract::{BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, RelOp};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{
-    ContractExpr, ContractKind, BinOp, PlaceBase, Property, PropertyArg, RelOp,
-};
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{
@@ -30,10 +28,16 @@ impl PropertyChecker {
         _checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let locals: Option<Vec<Local>> = property.args().iter().map(|arg| {
-            let Some(ContractExpr::Place(place)) = arg.expr() else { return None };
-            place.projections.is_empty().then(|| place.base.to_local())
-        }).collect();
+        let locals: Option<Vec<Local>> = property
+            .args()
+            .iter()
+            .map(|arg| {
+                let Some(ContractExpr::Place(place)) = arg.expr() else {
+                    return None;
+                };
+                place.projections.is_empty().then(|| place.base.to_local())
+            })
+            .collect();
         let Some(locals) = locals else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -89,7 +93,10 @@ impl PropertyChecker {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat
                 if actual.z3_term == base.z3_term
-                    && matches!(index.ty.kind(), TyKind::Uint(rustc_middle::ty::UintTy::Usize)) =>
+                    && matches!(
+                        index.ty.kind(),
+                        TyKind::Uint(rustc_middle::ty::UintTy::Usize)
+                    ) =>
             {
                 CheckResult::Failed
             }
@@ -110,7 +117,8 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        if let Some(ContractExpr::IndexAccess { .. }) = property.args().first().and_then(PropertyArg::expr)
+        if let Some(ContractExpr::IndexAccess { .. }) =
+            property.args().first().and_then(PropertyArg::expr)
         {
             return self.check_in_bound_slice(vm_state, &solver, checkpoint, property);
         }
@@ -123,7 +131,10 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if let Some(PropertyArg::Ty(ty)) = property.args().get(1)
-            && matches!(ty.kind(), TyKind::Alias(..) | TyKind::Slice(..) | TyKind::Str)
+            && matches!(
+                ty.kind(),
+                TyKind::Alias(..) | TyKind::Slice(..) | TyKind::Str
+            )
         {
             let concrete_ty = if matches!(ty.kind(), TyKind::Alias(..)) {
                 mir_utils::pointee_ty(value.ty).unwrap_or(*ty)
@@ -171,9 +182,13 @@ impl PropertyChecker {
         let base = vm_state.allocation_base(alloc_id).clone();
         let size = vm_state.allocation_size(alloc_id).clone();
 
-        let pointer_sub = checkpoint.callee.and_then(|callee| {
-            crate::analysis::dataflow::pointer_offset::pointer_offset_direction(vm_state.tcx, callee)
-        }) == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Backward);
+        let pointer_sub =
+            checkpoint.callee.and_then(|callee| {
+                crate::analysis::dataflow::pointer_offset::pointer_offset_direction(
+                    vm_state.tcx,
+                    callee,
+                )
+            }) == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Backward);
         let alloc = vm_state.alloc(alloc_id);
         // Element-level bounds fast-path: when the allocation materializes a
         // slice length and the pointer was derived by element-strided arithmetic
@@ -202,37 +217,39 @@ impl PropertyChecker {
                         Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
                         _ => None,
                     }),
-            ) {
-                let count_term = property
-                    .args()
-                    .get(2)
-                    .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
-                    .unwrap_or_else(|| vm_state.int(1));
-                let count_term = match &slice_len {
-                    Some(len) => Int::mul(vm_state.z3_ctx, &[&count_term, len]),
-                    None => count_term,
-                };
-                let covered = Int::add(vm_state.z3_ctx, &[&k, &count_term]);
-                solver.push();
-                solver.assert(&z3::ast::Bool::or(
-                    vm_state.z3_ctx,
-                    &[&covered.gt(&len), &k.lt(&vm_state.int(0))],
-                ));
-                // A zero-sized element covers no bytes, like `zst_guard`. Its
-                // index can exceed `isize::MAX` and look negative here.
-                if let Some(size) = vm_state.generic_elem_size(alloc_id) {
-                    solver.assert(&size.gt(&vm_state.int(0)));
-                }
-                let r = match solver.check() {
-                    SatResult::Unsat => CheckResult::ProvedBySmt,
-                    SatResult::Sat => CheckResult::Failed,
-                    _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-                };
-                solver.pop(1);
-                return r;
+            )
+        {
+            let count_term = property
+                .args()
+                .get(2)
+                .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a))
+                .unwrap_or_else(|| vm_state.int(1));
+            let count_term = match &slice_len {
+                Some(len) => Int::mul(vm_state.z3_ctx, &[&count_term, len]),
+                None => count_term,
+            };
+            let covered = Int::add(vm_state.z3_ctx, &[&k, &count_term]);
+            solver.push();
+            solver.assert(&z3::ast::Bool::or(
+                vm_state.z3_ctx,
+                &[&covered.gt(&len), &k.lt(&vm_state.int(0))],
+            ));
+            // A zero-sized element covers no bytes, like `zst_guard`. Its
+            // index can exceed `isize::MAX` and look negative here.
+            if let Some(size) = vm_state.generic_elem_size(alloc_id) {
+                solver.assert(&size.gt(&vm_state.int(0)));
             }
+            let r = match solver.check() {
+                SatResult::Unsat => CheckResult::ProvedBySmt,
+                SatResult::Sat => CheckResult::Failed,
+                _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
+            };
+            solver.pop(1);
+            return r;
+        }
 
-        let alloc_elem_is_generic = vm_state.alloc(alloc_id)
+        let alloc_elem_is_generic = vm_state
+            .alloc(alloc_id)
             .element_ty
             .as_ty()
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)));
@@ -339,9 +356,7 @@ impl PropertyChecker {
         let Operand::Constant(c) = operand else {
             return false;
         };
-        let Some(container) =
-            mir_utils::offset_of_container(vm_state.tcx, &c.const_)
-        else {
+        let Some(container) = mir_utils::offset_of_container(vm_state.tcx, &c.const_) else {
             return false;
         };
         // The pointer must be the base of its allocation (offset 0), otherwise
@@ -360,7 +375,8 @@ impl PropertyChecker {
     pub(super) fn resolve_index_access_args(
         property: &Property<'_>,
     ) -> (Option<usize>, Option<usize>) {
-        if let Some(ContractExpr::IndexAccess { slice, index }) = property.args().first().and_then(PropertyArg::expr)
+        if let Some(ContractExpr::IndexAccess { slice, index }) =
+            property.args().first().and_then(PropertyArg::expr)
         {
             let slice_idx = Self::extract_place_arg_index(slice);
             let index_idx = Self::extract_place_arg_index(index);
@@ -399,7 +415,9 @@ impl PropertyChecker {
                 return CheckResult::ProvedByRule;
             }
         }
-        let (index_val, range_start, is_range, inclusive) = match index_arg_idx.and_then(|idx| checkpoint.args.get(idx)) {
+        let (index_val, range_start, is_range, inclusive) = match index_arg_idx
+            .and_then(|idx| checkpoint.args.get(idx))
+        {
             Some(op) => {
                 if let Some(end_val) = self.extract_range_end(vm_state, op) {
                     let index_ty = vm_state.value_of_operand(op).ty;
@@ -407,8 +425,11 @@ impl PropertyChecker {
                         TyKind::Adt(def, _) => {
                             let kind = mir_utils::range_kind(vm_state.tcx, def.did());
                             (
-                                matches!(kind, mir_utils::RangeKind::Range | mir_utils::RangeKind::RangeInclusive)
-                                    || type_ids::is_index_range(def.did()),
+                                matches!(
+                                    kind,
+                                    mir_utils::RangeKind::Range
+                                        | mir_utils::RangeKind::RangeInclusive
+                                ) || type_ids::is_index_range(def.did()),
                                 matches!(kind, mir_utils::RangeKind::RangeInclusive),
                             )
                         }
@@ -471,17 +492,16 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
-        let len = vm_state
-            .len_from_value(&slice_val)
-            .unwrap_or_else(|| {
-                let size = vm_state.allocation_size(data_alloc_id).clone();
-                let elem_sz = vm_state.alloc(data_alloc_id)
-                    .element_ty
-                    .as_ty()
-                    .map(|ty| vm_state.size_sym_read(ty))
-                    .unwrap_or_else(|| vm_state.int(1));
-                size.div(&elem_sz)
-            });
+        let len = vm_state.len_from_value(&slice_val).unwrap_or_else(|| {
+            let size = vm_state.allocation_size(data_alloc_id).clone();
+            let elem_sz = vm_state
+                .alloc(data_alloc_id)
+                .element_ty
+                .as_ty()
+                .map(|ty| vm_state.size_sym_read(ty))
+                .unwrap_or_else(|| vm_state.int(1));
+            size.div(&elem_sz)
+        });
 
         solver.push();
         let valid = if let Some(start) = range_start {
@@ -490,7 +510,10 @@ impl PropertyChecker {
             } else {
                 index_val.z3_term.le(&len)
             };
-            Bool::and(vm_state.z3_ctx, &[&start.le(&index_val.z3_term), &end_valid])
+            Bool::and(
+                vm_state.z3_ctx,
+                &[&start.le(&index_val.z3_term), &end_valid],
+            )
         } else if is_range {
             if inclusive {
                 index_val.z3_term.lt(&len)
@@ -533,11 +556,8 @@ impl PropertyChecker {
         // (field 0). `RangeFrom`/`RangeFull`/`RangeToInclusive` have no usable end
         // field here and fall back to the single-index path.
         let end_idx = match mir_utils::range_kind(vm_state.tcx, adt_def.did()) {
-            mir_utils::RangeKind::RangeTo => {
-                Some(rustc_abi::FieldIdx::from_usize(0))
-            }
-            mir_utils::RangeKind::Range
-            | mir_utils::RangeKind::RangeInclusive => {
+            mir_utils::RangeKind::RangeTo => Some(rustc_abi::FieldIdx::from_usize(0)),
+            mir_utils::RangeKind::Range | mir_utils::RangeKind::RangeInclusive => {
                 Some(rustc_abi::FieldIdx::from_usize(1))
             }
             mir_utils::RangeKind::Other => {
@@ -572,11 +592,14 @@ impl PropertyChecker {
             for stmt in &block.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
-                    if dest.local == range_local && dest.projection.is_empty()
+                    if dest.local == range_local
+                        && dest.projection.is_empty()
                         && let Rvalue::Aggregate(_kind, operands) = rvalue
-                            && let Some(field_op) = operands.get(rustc_abi::FieldIdx::from_usize(field_idx)) {
-                                return Some(self.trace_value(vm_state, field_op));
-                            }
+                        && let Some(field_op) =
+                            operands.get(rustc_abi::FieldIdx::from_usize(field_idx))
+                    {
+                        return Some(self.trace_value(vm_state, field_op));
+                    }
                 }
             }
         }
@@ -602,7 +625,8 @@ impl PropertyChecker {
             .get(1)
             .and_then(|a| {
                 let cp = match a {
-                    PropertyArg::Expr(ContractExpr::Place(cp)) | PropertyArg::ForEach(ContractExpr::Place(cp)) => cp.clone(),
+                    PropertyArg::Expr(ContractExpr::Place(cp))
+                    | PropertyArg::ForEach(ContractExpr::Place(cp)) => cp.clone(),
                     _ => return None,
                 };
                 match cp.base {
@@ -628,9 +652,10 @@ impl PropertyChecker {
         // (unknown) provenance would compare unequal to any concrete `AllocId`
         // and spuriously report the pointers as non-overlapping.
         if let (Some(a), Some(b)) = (v1.provenance_alloc_id(), v2.provenance_alloc_id())
-            && a != b {
-                return CheckResult::ProvedByRule;
-            }
+            && a != b
+        {
+            return CheckResult::ProvedByRule;
+        }
 
         let Some(count_term) = checkpoint
             .args
@@ -648,10 +673,7 @@ impl PropertyChecker {
         if elem_size == 0 {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let range = Int::mul(
-            vm_state.z3_ctx,
-            &[&vm_state.int(elem_size), &count_term],
-        );
+        let range = Int::mul(vm_state.z3_ctx, &[&vm_state.int(elem_size), &count_term]);
         let src_end = Int::add(vm_state.z3_ctx, &[&v1.z3_term, &range]);
         let dst_end = Int::add(vm_state.z3_ctx, &[&v2.z3_term, &range]);
         solver.push();
@@ -685,8 +707,8 @@ impl PropertyChecker {
         let TyKind::Array(elem_ty, len) = array.ty.kind() else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(n) = mir_utils::eval_array_len(vm_state.tcx, len)
-            .and_then(|n| usize::try_from(n).ok())
+        let Some(n) =
+            mir_utils::eval_array_len(vm_state.tcx, len).and_then(|n| usize::try_from(n).ok())
         else {
             let solver = Solver::new(vm_state.z3_ctx);
             vm_state.assert_all(&solver);
@@ -714,10 +736,14 @@ impl PropertyChecker {
             && args.types().next() == Some(vm_state.tcx.types.usize)
         {
             match vm_state.tcx.def_path_str(def.did()).as_str() {
-                "core::ops::range::Range" | "core::ops::Range" | "core::range::Range"
+                "core::ops::range::Range"
+                | "core::ops::Range"
+                | "core::range::Range"
                 | "std::ops::Range" => Some(false),
-                "core::ops::range::RangeInclusive" | "core::ops::RangeInclusive"
-                | "core::range::RangeInclusive" | "std::ops::RangeInclusive" => Some(true),
+                "core::ops::range::RangeInclusive"
+                | "core::ops::RangeInclusive"
+                | "core::range::RangeInclusive"
+                | "std::ops::RangeInclusive" => Some(true),
                 _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
             }
         } else {
@@ -937,6 +963,4 @@ impl PropertyChecker {
             && vm_state.size_of_ty(b) > 0
             && vm_state.size_of_ty(a) == vm_state.size_of_ty(b)
     }
-
-
 }

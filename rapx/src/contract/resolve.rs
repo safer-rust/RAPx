@@ -118,21 +118,14 @@ pub(crate) fn parse_is_empty_call<'tcx>(
             .map(|receiver| parse_contract_expr(tcx, def_id, receiver, sp))
             .unwrap_or(ContractExpr::Unknown),
     };
-    ContractExpr::IsEmpty(
-        Box::new(inner),
-        method,
-    )
+    ContractExpr::IsEmpty(Box::new(inner), method)
 }
 
 /// Resolve an inherent method only when the receiver type selects one definition.
-fn resolve_method(
-    tcx: TyCtxt<'_>,
-    def_id: DefId,
-    receiver: &Expr,
-    name: &str,
-) -> Option<DefId> {
+fn resolve_method(tcx: TyCtxt<'_>, def_id: DefId, receiver: &Expr, name: &str) -> Option<DefId> {
     if matches!(receiver, Expr::Path(path) if path.path.is_ident("self")) {
-        return tcx.opt_associated_item(def_id)
+        return tcx
+            .opt_associated_item(def_id)
             .and_then(|assoc| assoc.impl_container(tcx))
             .and_then(|impl_id| {
                 tcx.associated_items(impl_id)
@@ -142,21 +135,36 @@ fn resolve_method(
             });
     }
     let receiver_ty = if let Expr::Path(path) = receiver
-        && let Some(index) = path.path.get_ident().and_then(|name| name.to_string().strip_prefix("Arg_")?.parse::<usize>().ok())
+        && let Some(index) = path
+            .path
+            .get_ident()
+            .and_then(|name| name.to_string().strip_prefix("Arg_")?.parse::<usize>().ok())
         && matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
     {
-        *tcx.fn_sig(def_id).skip_binder().inputs().skip_binder().get(index)?
+        *tcx.fn_sig(def_id)
+            .skip_binder()
+            .inputs()
+            .skip_binder()
+            .get(index)?
     } else {
         place::parse_expr_into_local_and_ty(tcx, def_id, receiver)?.2
     };
-    let TyKind::Adt(adt, _) = receiver_ty.peel_refs().kind() else { return None };
-    let mut methods = tcx.inherent_impls(adt.did()).iter().filter(|impl_id| {
-        tcx.type_of(**impl_id).skip_binder() == receiver_ty.peel_refs()
-    }).flat_map(|impl_id| {
-        tcx.associated_items(*impl_id).in_definition_order()
-            .filter(move |item| item.name().as_str() == name && matches!(tcx.def_kind(item.def_id), DefKind::AssocFn))
-            .map(|item| item.def_id)
-    });
+    let TyKind::Adt(adt, _) = receiver_ty.peel_refs().kind() else {
+        return None;
+    };
+    let mut methods = tcx
+        .inherent_impls(adt.did())
+        .iter()
+        .filter(|impl_id| tcx.type_of(**impl_id).skip_binder() == receiver_ty.peel_refs())
+        .flat_map(|impl_id| {
+            tcx.associated_items(*impl_id)
+                .in_definition_order()
+                .filter(move |item| {
+                    item.name().as_str() == name
+                        && matches!(tcx.def_kind(item.def_id), DefKind::AssocFn)
+                })
+                .map(|item| item.def_id)
+        });
     let method = methods.next()?;
     methods.next().is_none().then_some(method)
 }
@@ -235,7 +243,10 @@ fn parse_const_param<'tcx>(
         if let Some(param) = current.own_params.iter().find(|param| {
             matches!(param.kind, GenericParamDefKind::Const { .. }) && param.name.as_str() == ident
         }) {
-            return Some(ContractExpr::ConstParam { index: param.index, name: ident });
+            return Some(ContractExpr::ConstParam {
+                index: param.index,
+                name: ident,
+            });
         }
         generics = current.parent.map(|parent| tcx.generics_of(parent));
     }

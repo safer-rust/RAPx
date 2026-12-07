@@ -18,20 +18,38 @@ use super::{diagnostic_api, is_std_api, type_ids};
 /// Raw-pointer argument of the standard `Rc`/`Arc` reconstruction and strong-count APIs.
 pub(crate) fn shared_owner_raw_arg(tcx: TyCtxt<'_>, did: DefId) -> Option<usize> {
     if !is_std_api(tcx, did)
-        || !tcx.opt_item_name(did).is_some_and(|name| matches!(name.as_str(),
-            "from_raw" | "from_raw_in" | "increment_strong_count" | "increment_strong_count_in"
-            | "decrement_strong_count" | "decrement_strong_count_in"))
+        || !tcx.opt_item_name(did).is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "from_raw"
+                    | "from_raw_in"
+                    | "increment_strong_count"
+                    | "increment_strong_count_in"
+                    | "decrement_strong_count"
+                    | "decrement_strong_count_in"
+            )
+        })
     {
         return None;
     }
     let impl_id = tcx.inherent_impl_of_assoc(did)?;
-    let owner = tcx.type_of(impl_id).instantiate_identity().skip_norm_wip().ty_adt_def()?;
-    if !matches!(tcx.def_path_str(owner.did()).rsplit("::").next(), Some("Rc" | "Arc"))
-        || !is_std_api(tcx, owner.did())
+    let owner = tcx
+        .type_of(impl_id)
+        .instantiate_identity()
+        .skip_norm_wip()
+        .ty_adt_def()?;
+    if !matches!(
+        tcx.def_path_str(owner.did()).rsplit("::").next(),
+        Some("Rc" | "Arc")
+    ) || !is_std_api(tcx, owner.did())
     {
         return None;
     }
-    tcx.fn_sig(did).skip_binder().inputs().skip_binder().iter()
+    tcx.fn_sig(did)
+        .skip_binder()
+        .inputs()
+        .skip_binder()
+        .iter()
         .position(|ty| matches!(ty.kind(), TyKind::RawPtr(..)))
 }
 
@@ -83,7 +101,12 @@ pub fn is_nonnull_dangling(tcx: TyCtxt<'_>, did: DefId) -> bool {
     let self_ty = tcx.type_of(impl_id).instantiate_identity().skip_norm_wip();
     matches!(self_ty.kind(), TyKind::Adt(adt, _)
         if type_ids::is_std_nonnull(adt.did()))
-        && tcx.fn_sig(did).skip_binder().inputs().skip_binder().is_empty()
+        && tcx
+            .fn_sig(did)
+            .skip_binder()
+            .inputs()
+            .skip_binder()
+            .is_empty()
 }
 
 /// Identify `ManuallyDrop::drop` so verification and slicing preserve its
@@ -109,15 +132,36 @@ pub fn is_drop_fn(tcx: TyCtxt<'_>, target: DefId) -> bool {
 
 /// Identify standard `Atomic*` methods that update their stored value.
 pub(crate) fn is_atomic_update_method(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    let Some(impl_id) = tcx.inherent_impl_of_assoc(did) else { return false };
-    let Some(adt) = tcx.type_of(impl_id).skip_binder().ty_adt_def() else { return false };
+    let Some(impl_id) = tcx.inherent_impl_of_assoc(did) else {
+        return false;
+    };
+    let Some(adt) = tcx.type_of(impl_id).skip_binder().ty_adt_def() else {
+        return false;
+    };
     let owner = tcx.def_path_str(adt.did());
-    (owner.starts_with("core::sync::atomic::Atomic") || owner.starts_with("std::sync::atomic::Atomic"))
-        && matches!(tcx.item_name(did).as_str(),
-            "store" | "swap" | "compare_exchange" | "compare_exchange_weak" | "fetch_add"
-            | "fetch_sub" | "fetch_and" | "fetch_nand" | "fetch_or" | "fetch_xor"
-            | "fetch_not" | "fetch_update" | "fetch_max" | "fetch_min" | "fetch_ptr_add"
-            | "fetch_ptr_sub" | "fetch_byte_add" | "fetch_byte_sub")
+    (owner.starts_with("core::sync::atomic::Atomic")
+        || owner.starts_with("std::sync::atomic::Atomic"))
+        && matches!(
+            tcx.item_name(did).as_str(),
+            "store"
+                | "swap"
+                | "compare_exchange"
+                | "compare_exchange_weak"
+                | "fetch_add"
+                | "fetch_sub"
+                | "fetch_and"
+                | "fetch_nand"
+                | "fetch_or"
+                | "fetch_xor"
+                | "fetch_not"
+                | "fetch_update"
+                | "fetch_max"
+                | "fetch_min"
+                | "fetch_ptr_add"
+                | "fetch_ptr_sub"
+                | "fetch_byte_add"
+                | "fetch_byte_sub"
+        )
 }
 
 /// Identify `*const T::align_offset` and `*mut T::align_offset` for their call
@@ -139,7 +183,10 @@ pub fn is_align_offset(tcx: TyCtxt<'_>, did: DefId) -> bool {
     inputs.len() == 2
         && matches!(inputs[0].kind(), TyKind::RawPtr(..))
         && matches!(inputs[1].kind(), TyKind::Uint(UintTy::Usize))
-        && matches!(sig.output().skip_binder().kind(), TyKind::Uint(UintTy::Usize))
+        && matches!(
+            sig.output().skip_binder().kind(),
+            TyKind::Uint(UintTy::Usize)
+        )
 }
 
 /// Identify the standard gcd called by slice alignment's generic const block.

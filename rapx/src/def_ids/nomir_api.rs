@@ -55,7 +55,11 @@ pub fn is_global_alloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
 pub fn is_global_dealloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
     callee.is_some_and(|did| {
         has_no_mir(tcx, did)
-            && matches_path(tcx, did, &["alloc::alloc::__rust_dealloc", "std::alloc::__rust_dealloc"])
+            && matches_path(
+                tcx,
+                did,
+                &["alloc::alloc::__rust_dealloc", "std::alloc::__rust_dealloc"],
+            )
     })
 }
 
@@ -63,7 +67,11 @@ pub fn is_global_dealloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
 pub fn is_global_realloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
     callee.is_some_and(|did| {
         has_no_mir(tcx, did)
-            && matches_path(tcx, did, &["alloc::alloc::__rust_realloc", "std::alloc::__rust_realloc"])
+            && matches_path(
+                tcx,
+                did,
+                &["alloc::alloc::__rust_realloc", "std::alloc::__rust_realloc"],
+            )
     })
 }
 

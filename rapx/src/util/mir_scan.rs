@@ -1,10 +1,7 @@
 use crate::compat::MirTerminatorExt as _;
 use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::{
-    mir::{
-        Body, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
-        TerminatorKind,
-    },
+    mir::{Body, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind},
     ty::{TyCtxt, TyKind},
 };
 use std::collections::{HashMap, HashSet};
@@ -48,30 +45,33 @@ pub fn get_rawptr_deref(tcx: TyCtxt<'_>, def_id: DefId) -> HashSet<Local> {
                     if let Rvalue::Use(op, ..) = rhs {
                         match op {
                             Operand::Copy(place) | Operand::Move(place)
-                                if place_has_raw_deref(body, place) => {
-                                    raw_ptrs.insert(place.local);
-                                }
+                                if place_has_raw_deref(body, place) =>
+                            {
+                                raw_ptrs.insert(place.local);
+                            }
                             _ => {}
                         }
                     }
                     if let Rvalue::Ref(_, _, place) = rhs
-                        && place_has_raw_deref(body, place) {
-                            raw_ptrs.insert(place.local);
-                        }
+                        && place_has_raw_deref(body, place)
+                    {
+                        raw_ptrs.insert(place.local);
+                    }
                 }
             }
             let terminator = &bb.rapx_terminator();
             if let rustc_middle::mir::TerminatorKind::Call { args, .. } = &terminator.kind {
-                    for arg in args {
-                        match arg.node {
-                            Operand::Copy(place) | Operand::Move(place)
-                                if place_has_raw_deref(body, &place) => {
-                                    raw_ptrs.insert(place.local);
-                                }
-                            _ => {}
+                for arg in args {
+                    match arg.node {
+                        Operand::Copy(place) | Operand::Move(place)
+                            if place_has_raw_deref(body, &place) =>
+                        {
+                            raw_ptrs.insert(place.local);
                         }
+                        _ => {}
                     }
                 }
+            }
         }
     }
     raw_ptrs
@@ -93,9 +93,10 @@ pub fn collect_global_local_pairs(tcx: TyCtxt<'_>, def_id: DefId) -> HashMap<Def
             if let StatementKind::Assign(assign) = &stmt.kind {
                 let (lhs, rhs) = &**assign;
                 if let Rvalue::Use(Operand::Constant(c), ..) = rhs
-                    && let Some(static_def_id) = c.check_static_ptr(tcx) {
-                        globals.entry(static_def_id).or_default().push(lhs.local);
-                    }
+                    && let Some(static_def_id) = c.check_static_ptr(tcx)
+                {
+                    globals.entry(static_def_id).or_default().push(lhs.local);
+                }
             }
         }
     }
@@ -111,9 +112,10 @@ pub fn get_unsafe_callees(tcx: TyCtxt<'_>, def_id: DefId) -> HashSet<DefId> {
         for bb in body.basic_blocks.iter() {
             if let TerminatorKind::Call { func, .. } = &bb.rapx_terminator().kind
                 && let Some(callee_def_id) = dep_callee_def_id(func)
-                    && get_fn_safety(tcx, callee_def_id) == Safety::Unsafe {
-                        unsafe_callees.insert(callee_def_id);
-                    }
+                && get_fn_safety(tcx, callee_def_id) == Safety::Unsafe
+            {
+                unsafe_callees.insert(callee_def_id);
+            }
         }
     }
     unsafe_callees

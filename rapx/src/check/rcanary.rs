@@ -2,6 +2,7 @@ mod report;
 mod vm;
 
 use rustc_middle::ty::TyCtxt;
+use crate::target_filter::TargetFilter;
 
 /// Detect leaked ownership released into raw pointers or references through VM replay.
 #[allow(non_camel_case_types)]
@@ -15,7 +16,11 @@ impl<'tcx> rCanary<'tcx> {
     }
 
     pub fn start(&self) {
-        let leaks = vm::detect(self.tcx);
+        self.start_filtered(TargetFilter::default());
+    }
+
+    pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>) {
+        let leaks = vm::detect(self.tcx, filter);
         for local in self.tcx.mir_keys(()) {
             let def_id = local.to_def_id();
             if let Some(spans) = leaks.get(&def_id) {

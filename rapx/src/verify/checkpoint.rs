@@ -13,11 +13,11 @@ use crate::util::{
     name::get_cleaned_def_path_name,
 };
 
-use rustc_hir::{def_id::DefId, Safety};
+use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::{
     mir::{
-        BasicBlock, Body, CastKind, Local, NonDivergingIntrinsic, Operand, Place, ProjectionElem, Rvalue,
-        StatementKind, TerminatorKind,
+        BasicBlock, Body, CastKind, Local, NonDivergingIntrinsic, Operand, Place, ProjectionElem,
+        Rvalue, StatementKind, TerminatorKind,
     },
     ty::{self, List, Ty, TyCtxt},
 };
@@ -338,7 +338,8 @@ pub fn collect_raw_ptr_deref_checkpoints<'tcx>(
                     push_deref(place, stmt_index, RawPtrAccess::Read, destination);
                 }
                 Rvalue::Ref(_, borrow_kind, place) => {
-                    let access = if matches!(borrow_kind, rustc_middle::mir::BorrowKind::Mut { .. }) {
+                    let access = if matches!(borrow_kind, rustc_middle::mir::BorrowKind::Mut { .. })
+                    {
                         RawPtrAccess::MutRef
                     } else {
                         RawPtrAccess::SharedRef
@@ -447,7 +448,12 @@ pub fn collect_static_mut_checkpoints<'tcx>(
                     && matches!(tcx.static_mutability(static_id), Some(m) if m.is_mut())
                 {
                     checkpoints.push(static_mut_checkpoint(
-                        tcx, def_id, bb, stmt_index, op.clone(), static_id,
+                        tcx,
+                        def_id,
+                        bb,
+                        stmt_index,
+                        op.clone(),
+                        static_id,
                     ));
                 }
             }
@@ -455,7 +461,7 @@ pub fn collect_static_mut_checkpoints<'tcx>(
 
         let terminator = &data.rapx_terminator();
         if let TerminatorKind::Call { args, .. } | TerminatorKind::TailCall { args, .. } =
-                &terminator.kind
+            &terminator.kind
         {
             for arg in args {
                 if let op @ Operand::Constant(c) = &arg.node
@@ -463,7 +469,12 @@ pub fn collect_static_mut_checkpoints<'tcx>(
                     && matches!(tcx.static_mutability(static_id), Some(m) if m.is_mut())
                 {
                     checkpoints.push(static_mut_checkpoint(
-                        tcx, def_id, bb, data.statements.len(), op.clone(), static_id,
+                        tcx,
+                        def_id,
+                        bb,
+                        data.statements.len(),
+                        op.clone(),
+                        static_id,
                     ));
                 }
             }

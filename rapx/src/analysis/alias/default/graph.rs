@@ -126,9 +126,10 @@ impl<'tcx> AliasGraph<'tcx> {
                 continue;
             }
             if let Some(i_slot) = self.value_to_slot_idx(i)
-                && self.pts_graph.may_alias(e_slot, i_slot) {
-                    result.push(i);
-                }
+                && self.pts_graph.may_alias(e_slot, i_slot)
+            {
+                result.push(i);
+            }
         }
         if result.len() > 1 { Some(result) } else { None }
     }

@@ -9,9 +9,11 @@ pub mod cli;
 pub(crate) mod compat;
 pub(crate) mod contract;
 pub(crate) mod def_ids;
+pub(crate) mod deslopify;
 pub(crate) mod graphs;
 pub(crate) mod limit;
 pub(crate) mod preprocess;
+pub mod target_filter;
 pub(crate) mod verify;
 pub(crate) mod vm;
 
@@ -41,9 +43,7 @@ use crate::{
     analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
     audit::SafetyDocAudit,
     check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
-    cli::{
-        AliasStrategyKind, AnalysisKind, AuditArgs, CheckArgs, Commands, RapxArgs,
-    },
+    cli::{AliasStrategyKind, AnalysisKind, Commands, RapxArgs},
     verify::{PrepareTargets, VerifyDriver},
 };
 use analysis::{
@@ -58,13 +58,14 @@ use analysis::{
     path::{PathMapWrapper, default::PathAnalyzer},
     safety_flow::{SafetyFlowAnalysis, TargetCrate},
 };
-use util::show_mir::ShowMir;
 use rustc_ast::ast;
+use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::interface::{self, Compiler};
 use rustc_middle::{ty::TyCtxt, util::Providers};
 use std::path::PathBuf;
 use std::{rc::Rc, sync::Arc};
+use util::show_mir::ShowMir;
 
 pub static RAPX_DEFAULT_ARGS: &[&str] = &[
     "-Zalways-encode-mir",
@@ -155,12 +156,19 @@ impl Callbacks for RapCallback {
 /// Start the analysis with the features enabled.
 pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
     match &callback.args.command {
-        Commands::Check(CheckArgs { uaf, mleak }) => {
-            if uaf.is_some() {
-                SafeDrop::new(tcx).start();
+        Commands::Deslopify(args) => deslopify::run(tcx, args),
+        Commands::Check(args) => {
+            let check_all = args.uaf.is_none() && !args.mleak;
+            let filter = args.filter.as_filter();
+            if let Some(name) = filter.crate_name && !filter.crate_matches(tcx, LOCAL_CRATE) {
+                rap_warn!("[rapx::check] --crate \"{name}\" matched no targets");
+                return;
             }
-            if *mleak {
-                rCanary::new(tcx).start();
+            if args.uaf.is_some() || check_all {
+                SafeDrop::new(tcx).start_filtered(filter);
+            }
+            if args.mleak || check_all {
+                rCanary::new(tcx).start_filtered(filter);
             }
         }
 
@@ -260,10 +268,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
         }
 
-        Commands::Audit(AuditArgs { safety_doc }) => {
-            if *safety_doc {
-                SafetyDocAudit::new(tcx).run();
-            }
-        }
+        Commands::Audit(args) => SafetyDocAudit::new(tcx, args.filter.clone()).run(),
     }
 }

@@ -278,18 +278,19 @@ impl VisitMut for Subst<'_> {
     fn visit_expr_mut(&mut self, node: &mut Expr) {
         if let Expr::Path(path) = node
             && path.qself.is_none()
-                && path.path.leading_colon.is_none()
-                && path.path.segments.len() == 1
+            && path.path.leading_colon.is_none()
+            && path.path.segments.len() == 1
+        {
+            let ident = path.path.segments[0].ident.to_string();
+            if let Some(i) = self.params.iter().position(|n| *n == ident)
+                && let Some(arg) = self.args.get(i)
             {
-                let ident = path.path.segments[0].ident.to_string();
-                if let Some(i) = self.params.iter().position(|n| *n == ident)
-                    && let Some(arg) = self.args.get(i) {
-                        // The substituted argument comes from the call site and
-                        // never refers to this compound's formals, so stop recursing.
-                        *node = arg.clone();
-                        return;
-                    }
+                // The substituted argument comes from the call site and
+                // never refers to this compound's formals, so stop recursing.
+                *node = arg.clone();
+                return;
             }
+        }
         visit_mut::visit_expr_mut(self, node);
     }
 }
@@ -392,10 +393,7 @@ fn expand_compound_body<'tcx>(
                                 // params too; a literal after the omitted param
                                 // (e.g. `Size(T, 0)` with `T` omitted) has no
                                 // sensible partial form — drop the whole call.
-                                if args[idx..]
-                                    .iter()
-                                    .any(|a| matches!(a, CompoundArg::Lit(_)))
-                                {
+                                if args[idx..].iter().any(|a| matches!(a, CompoundArg::Lit(_))) {
                                     return Vec::new();
                                 }
                                 break;
@@ -474,14 +472,15 @@ pub(crate) fn subsumption_closure<'tcx>(atom: &AtomProperty<'tcx>) -> Vec<AtomPr
             continue;
         }
         if let Some(kind) = super::spec::find_spec(&tag).map(|s| s.kind)
-            && let Some(resolved) = resolve_subsumption_args(&args, atom) {
-                out.push(AtomProperty {
-                    kind,
-                    args: resolved,
-                    contract_kind: ContractKind::Precond,
-                    origin: None,
-                });
-            }
+            && let Some(resolved) = resolve_subsumption_args(&args, atom)
+        {
+            out.push(AtomProperty {
+                kind,
+                args: resolved,
+                contract_kind: ContractKind::Precond,
+                origin: None,
+            });
+        }
         // Enqueue this tag's own consequences, substituting its params with the
         // actual `args` passed to it (kept relative to `atom`).
         if let Some(spec) = builtin_subsumptions_map().get(&tag) {

@@ -5,18 +5,15 @@
 //! size assertions.
 
 use crate::analysis::dataflow::call_write;
-use crate::def_ids::type_ids;
+use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg};
 use crate::def_ids::lang_api::{self, LangItem};
+use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg};
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
 use rustc_middle::ty::{Ty, TyKind};
-use z3::{
-    SatResult, Solver,
-    ast::Ast,
-};
+use z3::{SatResult, Solver, ast::Ast};
 
 use super::PropertyChecker;
 
@@ -54,7 +51,11 @@ impl PropertyChecker {
         }
         let expected = property.try_type_arg_at(1).or(Some(value_elem_ty));
         let is_write_target = call_write::write_target_arg(vm_state.tcx, checkpoint.callee)
-            .is_some_and(|arg| property.target_place().is_some_and(|place| place.base == PlaceBase::Arg(arg)));
+            .is_some_and(|arg| {
+                property
+                    .target_place()
+                    .is_some_and(|place| place.base == PlaceBase::Arg(arg))
+            });
         if let Some(expected_ty) = expected {
             let expected_ty = vm_state.instantiate_callsite_ty(checkpoint, expected_ty);
 
@@ -71,11 +72,12 @@ impl PropertyChecker {
             if let Some(alloc_id) = value.provenance_alloc_id() {
                 if property.args().len() <= 2
                     && value.provenance.as_ref().is_some_and(|prov| {
-                    vm_state
-                        .content(alloc_id)
-                        .typed_facts
-                        .contains(&(prov.offset.clone(), expected_ty))
-                }) {
+                        vm_state
+                            .content(alloc_id)
+                            .typed_facts
+                            .contains(&(prov.offset.clone(), expected_ty))
+                    })
+                {
                     return CheckResult::ProvedByRule;
                 }
                 let alloc = vm_state.alloc(alloc_id);
@@ -99,9 +101,10 @@ impl PropertyChecker {
                     if elem_ty == expected_ty {
                         return CheckResult::ProvedByRule;
                     }
-                    if value.provenance.as_ref().is_some_and(|prov| {
-                        prov.offset.simplify().as_u64() == Some(0)
-                    })
+                    if value
+                        .provenance
+                        .as_ref()
+                        .is_some_and(|prov| prov.offset.simplify().as_u64() == Some(0))
                         && value.facts.init
                         && vm_state.content(alloc_id).facts.written_pointee_ty == Some(expected_ty)
                     {
@@ -290,7 +293,8 @@ impl PropertyChecker {
                 TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..) => CheckResult::ProvedByRule,
                 _ => CheckResult::Unknown(UnknownReason::Unimplemented),
             },
-            Some(PropertyArg::Expr(ContractExpr::Const(c))) | Some(PropertyArg::ForEach(ContractExpr::Const(c))) => {
+            Some(PropertyArg::Expr(ContractExpr::Const(c)))
+            | Some(PropertyArg::ForEach(ContractExpr::Const(c))) => {
                 let ty = resolved_ty;
                 let known_size = (!self.is_generic_ty(ty))
                     .then(|| vm_state.known_size_of_ty(ty))

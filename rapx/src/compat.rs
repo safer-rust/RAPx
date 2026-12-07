@@ -17,9 +17,15 @@ pub(crate) trait MirTerminatorExt<'tcx> {
 impl<'tcx> MirTerminatorExt<'tcx> for rustc_middle::mir::BasicBlockData<'tcx> {
     fn rapx_terminator(&self) -> &rustc_middle::mir::Terminator<'tcx> {
         #[cfg(rapx_mir_terminator_required)]
-        { &self.terminator }
+        {
+            &self.terminator
+        }
         #[cfg(not(rapx_mir_terminator_required))]
-        { self.terminator.as_ref().expect("MIR basic block has no terminator") }
+        {
+            self.terminator
+                .as_ref()
+                .expect("MIR basic block has no terminator")
+        }
     }
 }
 
@@ -55,18 +61,31 @@ pub(crate) fn infer_types_equal<'tcx>(
     rhs: Ty<'tcx>,
 ) -> bool {
     #[cfg(rapx_post_analysis_no_rigid_aliases)]
-    { infcx.eq_raw(cause, param_env, DefineOpaqueTypes::Yes, lhs, rhs).is_ok() }
+    {
+        infcx
+            .eq_raw(cause, param_env, DefineOpaqueTypes::Yes, lhs, rhs)
+            .is_ok()
+    }
     #[cfg(not(rapx_post_analysis_no_rigid_aliases))]
-    { infcx.at(cause, param_env).eq(DefineOpaqueTypes::Yes, lhs, rhs).is_ok() }
+    {
+        infcx
+            .at(cause, param_env)
+            .eq(DefineOpaqueTypes::Yes, lhs, rhs)
+            .is_ok()
+    }
 }
 
 /// Post-analysis typing environment across rustc nightly API versions.
 #[inline]
 pub fn typing_env_post_analysis<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> TypingEnv<'tcx> {
     #[cfg(rapx_post_analysis_no_rigid_aliases)]
-    { TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id) }
+    {
+        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id)
+    }
     #[cfg(not(rapx_post_analysis_no_rigid_aliases))]
-    { TypingEnv::post_analysis(tcx, def_id) }
+    {
+        TypingEnv::post_analysis(tcx, def_id)
+    }
 }
 
 // ── Attributes ────────────────────────────────────────────────────────

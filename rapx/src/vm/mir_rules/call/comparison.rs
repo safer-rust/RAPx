@@ -88,7 +88,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         };
         if args.len() != 2
-            || !matches!(self.frame_body().local_decls[destination].ty.kind(), TyKind::Bool)
+            || !matches!(
+                self.frame_body().local_decls[destination].ty.kind(),
+                TyKind::Bool
+            )
         {
             return None;
         }
@@ -111,7 +114,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(super) fn apply_comparison(&mut self, plan: ComparisonPlan<'z3>, destination: Local) {
         let ComparisonPlan { op, condition } = plan;
-        let mut result = VmValue::new(condition.ite(&self.int(1), &self.int(0)), self.tcx.types.bool);
+        let mut result = VmValue::new(
+            condition.ite(&self.int(1), &self.int(0)),
+            self.tcx.types.bool,
+        );
         result.source = ValueSource::Comparison {
             lhs: None,
             rhs: None,
@@ -219,7 +225,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // Recover it only by matching that exact symbolic constant to its MIR
         // operand in a live caller frame.
         let bodies = std::iter::once(self.target_body()).chain(
-            self.path_state.caller_frames
+            self.path_state
+                .caller_frames
                 .iter()
                 .map(|saved| &saved.frame)
                 .chain(std::iter::once(&self.path_state.current_frame))
@@ -240,7 +247,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let Rvalue::Use(Operand::Constant(constant), ..) = &assign.1 else {
                         continue;
                     };
-                    if Int::new_const(self.z3_ctx, format!("const_{:?}", constant.const_)) == value.z3_term
+                    if Int::new_const(self.z3_ctx, format!("const_{:?}", constant.const_))
+                        == value.z3_term
                         && let Some(bytes) = mir_utils::const_operand_bytes(
                             self.tcx,
                             &Operand::Constant(constant.clone()),

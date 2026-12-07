@@ -2,15 +2,15 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, NonDivergingIntrinsic, Operand, Place, ProjectionElem, Statement, StatementKind,
-    Terminator, TerminatorKind,
+    BasicBlock, Body, Local, NonDivergingIntrinsic, Operand, Place, ProjectionElem, Statement,
+    StatementKind, Terminator, TerminatorKind,
 };
 
 use crate::analysis::dataflow::types::DataflowGraph;
 use crate::util::def_use::{RelevantPlaces, operand_uses};
 
-use super::super::RelevantItem;
 use super::super::BackwardSlicer;
+use super::super::RelevantItem;
 use super::terminator;
 
 pub(super) struct StatementContext<'a, 'tcx> {
@@ -54,7 +54,10 @@ pub(super) fn apply_statement(ctx: &mut StatementContext<'_, '_>) {
             );
             "Assign"
         }
-        StatementKind::SetDiscriminant { place, variant_index } => {
+        StatementKind::SetDiscriminant {
+            place,
+            variant_index,
+        } => {
             ctx.items.push(RelevantItem::Statement {
                 global_block: None,
                 def_id: ctx.def_id,

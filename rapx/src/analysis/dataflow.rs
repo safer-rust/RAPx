@@ -1,14 +1,15 @@
+pub(crate) mod access;
 pub(crate) mod call;
 pub(crate) mod call_read;
 pub(crate) mod call_summary;
 pub(crate) mod call_write;
 pub(crate) mod closure;
-pub(crate) mod pointer_copy;
-pub(crate) mod pointer_flow;
-pub(crate) mod pointer_offset;
 pub mod debug;
 pub mod default;
 pub mod graph;
+pub(crate) mod pointer_copy;
+pub(crate) mod pointer_flow;
+pub(crate) mod pointer_offset;
 
 // Preserve the public `dataflow::types` path after moving its definitions here.
 pub mod types {
@@ -245,11 +246,17 @@ impl DataflowGraph {
     }
 
     pub fn get_upside_idx(&self, node_idx: Local, order: usize) -> Option<Local> {
-        self.nodes[node_idx].in_edges.get(order).map(|edge_idx| self.edges[*edge_idx].src)
+        self.nodes[node_idx]
+            .in_edges
+            .get(order)
+            .map(|edge_idx| self.edges[*edge_idx].src)
     }
 
     pub fn get_downside_idx(&self, node_idx: Local, order: usize) -> Option<Local> {
-        self.nodes[node_idx].out_edges.get(order).map(|edge_idx| self.edges[*edge_idx].dst)
+        self.nodes[node_idx]
+            .out_edges
+            .get(order)
+            .map(|edge_idx| self.edges[*edge_idx].dst)
     }
 
     pub fn is_connected(&self, idx_1: Local, idx_2: Local) -> bool {
@@ -645,7 +652,10 @@ impl DataflowGraph {
             if !self.is_marker(current) {
                 return Some(current);
             }
-            current = self.nodes[current].in_edges.first().map(|&ei| self.edges[ei].src)?;
+            current = self.nodes[current]
+                .in_edges
+                .first()
+                .map(|&ei| self.edges[ei].src)?;
         }
         None
     }

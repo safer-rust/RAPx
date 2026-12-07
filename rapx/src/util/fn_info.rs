@@ -102,13 +102,22 @@ pub fn wrapped_self_variant(tcx: TyCtxt<'_>, def_id: DefId) -> Option<(usize, Sy
     }
     let fn_sig = tcx.fn_sig(def_id).skip_binder();
     let output = fn_sig.output().skip_binder();
-    let TyKind::Adt(adt, args) = output.kind() else { return None };
-    if !adt.is_enum() { return None; }
-    let mut matches = adt.variants().iter_enumerated().filter_map(|(index, variant)| {
-        if variant.fields.len() != 1 { return None; }
-        let field_ty = mir_utils::field_ty(tcx, variant.fields.iter().next()?, args);
-        is_self_ty(tcx, &assoc_item, field_ty).then_some((index.as_usize(), variant.name))
-    });
+    let TyKind::Adt(adt, args) = output.kind() else {
+        return None;
+    };
+    if !adt.is_enum() {
+        return None;
+    }
+    let mut matches = adt
+        .variants()
+        .iter_enumerated()
+        .filter_map(|(index, variant)| {
+            if variant.fields.len() != 1 {
+                return None;
+            }
+            let field_ty = mir_utils::field_ty(tcx, variant.fields.iter().next()?, args);
+            is_self_ty(tcx, &assoc_item, field_ty).then_some((index.as_usize(), variant.name))
+        });
     let matched = matches.next();
     matched.filter(|_| matches.next().is_none())
 }
@@ -172,9 +181,10 @@ fn public_field_indices(tcx: TyCtxt<'_>, adt_def: ty::AdtDef<'_>) -> HashSet<usi
 /// parse expr into number.
 pub fn parse_expr_into_number(expr: &Expr) -> Option<usize> {
     if let Expr::Lit(expr_lit) = expr
-        && let syn::Lit::Int(lit_int) = &expr_lit.lit {
-            return lit_int.base10_parse::<usize>().ok();
-        }
+        && let syn::Lit::Int(lit_int) = &expr_lit.lit
+    {
+        return lit_int.base10_parse::<usize>().ok();
+    }
     None
 }
 

@@ -15,10 +15,8 @@ use crate::compat::FxHashMap;
 use crate::contract::{ContractExpr, Property, PropertyArg};
 use crate::util::mir_utils::{self, dep_callee_def_id};
 use crate::verify::checkpoint::Checkpoint;
+use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::{AllocId, VmExecutor};
-use crate::verify::{
-    report::{CheckResult, UnknownReason},
-};
 
 use super::PropertyChecker;
 
@@ -78,7 +76,6 @@ fn body_parents<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> FxHashMap<Local, 
 }
 
 impl PropertyChecker {
-
     pub(super) fn check_valid_cstr<'z3, 'tcx>(
         &self,
         vm_state: &VmExecutor<'z3, 'tcx>,
@@ -101,7 +98,9 @@ impl PropertyChecker {
         if let Some(alloc_id) = value.provenance_alloc_id() {
             // A container exposes its byte buffer through a pointer field; use
             // that allocation rather than the container's own allocation.
-            let alloc_id = vm_state.container_data_alloc(alloc_id, value.ty).unwrap_or(alloc_id);
+            let alloc_id = vm_state
+                .container_data_alloc(alloc_id, value.ty)
+                .unwrap_or(alloc_id);
             if vm_state.allocation_is_dead(alloc_id) {
                 return CheckResult::Failed;
             }
@@ -118,12 +117,11 @@ impl PropertyChecker {
             // constant length carries no known terminator position, so use
             // the tracked allocation instead.
             let n_term = property.args().get(1).and_then(|a| match a {
-                PropertyArg::Expr(ContractExpr::Const(_)) | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
+                PropertyArg::Expr(ContractExpr::Const(_))
+                | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
                 a => self.resolve_arg_term(vm_state, checkpoint, a),
             });
-            let buffer_size = n_term
-                .filter(|t| t.as_u64().is_some())
-                .or(Some(alloc_size));
+            let buffer_size = n_term.filter(|t| t.as_u64().is_some()).or(Some(alloc_size));
 
             // Starting offset within the allocation (for pointer arithmetic like .add(2))
             let start_offset = value
@@ -144,9 +142,9 @@ impl PropertyChecker {
                 && let Some(size) = buffer_size
                 && let Some(r) =
                     self.check_valid_cstr_from_byte_values(vm_state, &solver, alloc_id, &size)
-                {
-                    return r;
-                }
+            {
+                return r;
+            }
         }
 
         if let Some(r) = self.check_valid_cstr_from_mir_constants(vm_state, checkpoint) {
@@ -189,9 +187,10 @@ impl PropertyChecker {
             // No NUL in tracked range — might be in untracked region.
             let size = vm_state.allocation_size(alloc_id);
             if let Some(size_val) = size.as_u64()
-                && max_known + 1 < size_val as usize {
-                    return None;
-                }
+                && max_known + 1 < size_val as usize
+            {
+                return None;
+            }
             return Some(CheckResult::Failed);
         }
 
@@ -267,9 +266,10 @@ impl PropertyChecker {
             // A valid C string's NUL is the *last* byte; an interior NUL at an
             // earlier offset is a violation, not a candidate terminator.
             if let Some(size) = size_u64
-                && *nul_off + 1 != size as usize {
-                    continue;
-                }
+                && *nul_off + 1 != size as usize
+            {
+                continue;
+            }
             solver.push();
             solver.assert(&nul_term._eq(&vm_state.int(0)));
 
@@ -315,9 +315,10 @@ impl PropertyChecker {
         if !has_nul_in_tracked {
             let last_off = byte_pairs.last().map(|(off, _)| *off).unwrap_or(0);
             if let Some(size) = size_u64
-                && last_off + 1 >= size as usize {
-                    return Some(CheckResult::Failed);
-                }
+                && last_off + 1 >= size as usize
+            {
+                return Some(CheckResult::Failed);
+            }
         }
 
         // The final byte is definitely NUL, but some *interior* byte may also be
@@ -325,25 +326,26 @@ impl PropertyChecker {
         // byte is 0), not an incomplete proof.
         if let Some(size) = size_u64
             && let Some((last_off, last_term)) = byte_pairs.last()
-                && *last_off + 1 == size as usize {
-                    solver.push();
-                    solver.assert(&last_term._eq(&vm_state.int(0)).not());
-                    let last_not_nul = solver.check();
-                    solver.pop(1);
-                    if last_not_nul == z3::SatResult::Unsat {
-                        for (off, term) in &byte_pairs {
-                            if *off < *last_off {
-                                solver.push();
-                                solver.assert(&term._eq(&vm_state.int(0)));
-                                let r = solver.check();
-                                solver.pop(1);
-                                if r == z3::SatResult::Sat {
-                                    return Some(CheckResult::Failed);
-                                }
-                            }
+            && *last_off + 1 == size as usize
+        {
+            solver.push();
+            solver.assert(&last_term._eq(&vm_state.int(0)).not());
+            let last_not_nul = solver.check();
+            solver.pop(1);
+            if last_not_nul == z3::SatResult::Unsat {
+                for (off, term) in &byte_pairs {
+                    if *off < *last_off {
+                        solver.push();
+                        solver.assert(&term._eq(&vm_state.int(0)));
+                        let r = solver.check();
+                        solver.pop(1);
+                        if r == z3::SatResult::Sat {
+                            return Some(CheckResult::Failed);
                         }
                     }
                 }
+            }
+        }
 
         None
     }
@@ -385,9 +387,10 @@ impl PropertyChecker {
                         work.push(p.local);
                     }
                     if let Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), _) = rvalue
-                        && p.projection.is_empty() {
-                            work.push(p.local);
-                        }
+                        && p.projection.is_empty()
+                    {
+                        work.push(p.local);
+                    }
                 }
             }
         }
@@ -440,8 +443,7 @@ impl PropertyChecker {
         let body = vm_state.frame_body();
         let tcx = vm_state.tcx;
 
-        let all_bytes =
-            mir_utils::collect_all_const_bytes_worklist(tcx, body, target_local);
+        let all_bytes = mir_utils::collect_all_const_bytes_worklist(tcx, body, target_local);
         if !all_bytes.is_empty() {
             let any_invalid = all_bytes.iter().any(|bytes| {
                 !(bytes.last() == Some(&0) && !bytes[..bytes.len().saturating_sub(1)].contains(&0))
@@ -457,9 +459,7 @@ impl PropertyChecker {
             }
         }
 
-        if let Some(bytes) =
-            mir_utils::const_bytes_for_local(tcx, body, target_local)
-        {
+        if let Some(bytes) = mir_utils::const_bytes_for_local(tcx, body, target_local) {
             let valid =
                 bytes.last() == Some(&0) && !bytes[..bytes.len().saturating_sub(1)].contains(&0);
             return if valid {

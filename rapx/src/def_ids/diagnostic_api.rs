@@ -15,8 +15,7 @@ use rustc_span::Symbol;
 
 /// Whether `did` is `mem::size_of` or `mem::align_of`.
 pub fn is_mem_size_or_align_of(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    is_mem_size_of(tcx, did)
-        || tcx.is_diagnostic_item(Symbol::intern("mem_align_of"), did)
+    is_mem_size_of(tcx, did) || tcx.is_diagnostic_item(Symbol::intern("mem_align_of"), did)
 }
 
 /// Whether `did` is `mem::size_of`.
@@ -26,13 +25,19 @@ pub fn is_mem_size_of(tcx: TyCtxt<'_>, did: DefId) -> bool {
 
 pub fn is_ptr_read(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.get_diagnostic_name(did).is_some_and(|name| {
-        matches!(name.as_str(), "ptr_read" | "ptr_read_unaligned" | "ptr_read_volatile")
+        matches!(
+            name.as_str(),
+            "ptr_read" | "ptr_read_unaligned" | "ptr_read_volatile"
+        )
     })
 }
 
 pub fn is_ptr_write(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.get_diagnostic_name(did).is_some_and(|name| {
-        matches!(name.as_str(), "ptr_write" | "ptr_write_unaligned" | "ptr_write_volatile" | "ptr_write_bytes")
+        matches!(
+            name.as_str(),
+            "ptr_write" | "ptr_write_unaligned" | "ptr_write_volatile" | "ptr_write_bytes"
+        )
     })
 }
 

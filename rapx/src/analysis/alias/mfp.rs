@@ -5,7 +5,10 @@ pub mod transfer;
 use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::{Operand, TerminatorKind}, ty::{self, TyCtxt}};
+use rustc_middle::{
+    mir::{Operand, TerminatorKind},
+    ty::{self, TyCtxt},
+};
 use rustc_mir_dataflow::Analysis;
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
@@ -36,9 +39,10 @@ impl<'tcx> MfpAliasAnalyzer<'tcx> {
         }
         // Skip const contexts (only applicable to local functions)
         if let Some(local_def_id) = def_id.as_local()
-            && self.tcx.hir_body_const_context(local_def_id).is_some() {
-                return None;
-            }
+            && self.tcx.hir_body_const_context(local_def_id).is_some()
+        {
+            return None;
+        }
         let body = self.tcx.optimized_mir(def_id);
         Some(body.arg_count)
     }
@@ -58,9 +62,10 @@ impl<'tcx> MfpAliasAnalyzer<'tcx> {
 
         // Skip const contexts (only applicable to local functions)
         if let Some(local_def_id) = def_id.as_local()
-            && self.tcx.hir_body_const_context(local_def_id).is_some() {
-                return;
-            }
+            && self.tcx.hir_body_const_context(local_def_id).is_some()
+        {
+            return;
+        }
 
         // Skip dummy functions
         if fn_name.contains("__raw_ptr_deref_dummy") {
@@ -74,7 +79,9 @@ impl<'tcx> MfpAliasAnalyzer<'tcx> {
         let analyzer = FnAliasAnalyzer::new(self.tcx, def_id, body, fn_summaries.clone());
 
         // Run the dataflow analysis
-        let mut results = analyzer.iterate_to_fixpoint(self.tcx, body, None).into_results_cursor(body);
+        let mut results = analyzer
+            .iterate_to_fixpoint(self.tcx, body, None)
+            .into_results_cursor(body);
 
         // (Debug)
         let iter_cnt = *results.analysis().bb_iter_cnt.borrow();
@@ -118,11 +125,12 @@ impl<'tcx> MfpAliasAnalyzer<'tcx> {
         for bb_data in body.basic_blocks.iter() {
             let terminator = &bb_data.rapx_terminator();
             if let TerminatorKind::Call { func, .. } = &terminator.kind
-                    && let Operand::Constant(c) = func
-                        && let ty::FnDef(callee_def_id, _) = c.ty().kind() {
-                            // Recursively collect called functions
-                            self.collect_reachable_functions(*callee_def_id, reachable);
-                        }
+                && let Operand::Constant(c) = func
+                && let ty::FnDef(callee_def_id, _) = c.ty().kind()
+            {
+                // Recursively collect called functions
+                self.collect_reachable_functions(*callee_def_id, reachable);
+            }
         }
     }
 }

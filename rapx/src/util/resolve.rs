@@ -11,9 +11,9 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::Operand,
     ty::{
-        fast_reject::DeepRejectCtxt, ImplPolarity,
-        Const, ConstKind, EarlyBinder, GenericParamDefKind, Instance, InstanceKind, ShimKind, TyCtxt, TyKind,
-        TypeFlags, TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor,
+        Const, ConstKind, EarlyBinder, GenericParamDefKind, ImplPolarity, Instance, InstanceKind,
+        ShimKind, TyCtxt, TyKind, TypeFlags, TypeSuperVisitable, TypeVisitable, TypeVisitableExt,
+        TypeVisitor, fast_reject::DeepRejectCtxt,
     },
 };
 use std::ops::ControlFlow;
@@ -147,8 +147,12 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
     is_virtual: bool,
 ) -> Option<Vec<TraitCallTarget<'tcx>>> {
     let trait_id = tcx.trait_of_assoc(method)?;
-    let Operand::Constant(constant) = func else { return None };
-    let TyKind::FnDef(def_id, args) = constant.const_.ty().kind() else { return None };
+    let Operand::Constant(constant) = func else {
+        return None;
+    };
+    let TyKind::FnDef(def_id, args) = constant.const_.ty().kind() else {
+        return None;
+    };
     if *def_id != method {
         return None;
     }
@@ -157,7 +161,11 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
     if args.len() < trait_arg_count {
         return None;
     }
-    let requested = tcx.mk_args_from_iter(args.iter().take(trait_arg_count).skip(usize::from(is_virtual)));
+    let requested = tcx.mk_args_from_iter(
+        args.iter()
+            .take(trait_arg_count)
+            .skip(usize::from(is_virtual)),
+    );
     let reject = DeepRejectCtxt::relate_infer_infer(tcx);
     let mut candidates = Vec::new();
     for impl_id in tcx.all_impls(trait_id) {
@@ -165,29 +173,43 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
             continue;
         }
         let implemented = tcx.impl_trait_ref(impl_id).skip_binder();
-        let available = tcx.mk_args_from_iter(implemented.args.iter().skip(usize::from(is_virtual)));
+        let available =
+            tcx.mk_args_from_iter(implemented.args.iter().skip(usize::from(is_virtual)));
         if !reject.args_may_unify(requested, available) {
             continue;
         }
         let target = if let Some(&def_id) = tcx.impl_item_implementor_ids(impl_id).get(&method) {
-            TraitCallTarget { def_id, instance: None }
+            TraitCallTarget {
+                def_id,
+                instance: None,
+            }
         } else {
             // An impl without an override calls the trait's provided method.
             if !tcx.is_mir_available(method) {
                 return None;
             }
-            let method_args = tcx.mk_args_from_iter(implemented.args.iter().chain(args.iter().skip(trait_arg_count)));
+            let method_args = tcx.mk_args_from_iter(
+                implemented
+                    .args
+                    .iter()
+                    .chain(args.iter().skip(trait_arg_count)),
+            );
             let instance = resolve_instance(tcx, impl_id, method, method_args)?;
             if !matches!(instance.def, InstanceKind::Item(def_id) if def_id == method)
-                || instance.try_instantiate_mir_and_normalize_erasing_regions(
-                    tcx,
-                    crate::compat::typing_env_post_analysis(tcx, caller),
-                    EarlyBinder::bind(tcx, tcx.optimized_mir(method).clone()),
-                ).is_err()
+                || instance
+                    .try_instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        crate::compat::typing_env_post_analysis(tcx, caller),
+                        EarlyBinder::bind(tcx, tcx.optimized_mir(method).clone()),
+                    )
+                    .is_err()
             {
                 return None;
             }
-            TraitCallTarget { def_id: method, instance: Some(instance) }
+            TraitCallTarget {
+                def_id: method,
+                instance: Some(instance),
+            }
         };
         if !tcx.is_mir_available(target.def_id) {
             return None;
@@ -197,7 +219,10 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
     // With no known implementor, the provided method is still one possible
     // target for a future impl that does not override it.
     if candidates.is_empty() && tcx.is_mir_available(method) {
-        candidates.push(TraitCallTarget { def_id: method, instance: None });
+        candidates.push(TraitCallTarget {
+            def_id: method,
+            instance: None,
+        });
     }
     candidates.sort_by_cached_key(|target| tcx.def_path_str(target.def_id));
     Some(candidates)
@@ -253,4 +278,3 @@ pub(crate) fn resolve_callee_def_id<'tcx>(
         });
     Some(resolved.unwrap_or(callee_def_id))
 }
-

@@ -57,20 +57,21 @@ pub fn get_cleaned_def_path_name(tcx: TyCtxt<'_>, def_id: DefId) -> String {
 /// associated item (method / associated function).
 fn get_struct_name(tcx: TyCtxt<'_>, def_id: DefId) -> Option<String> {
     if let Some(assoc_item) = tcx.opt_associated_item(def_id)
-        && let Some(impl_id) = assoc_item.impl_container(tcx) {
-            let ty = tcx.type_of(impl_id).skip_binder();
-            let type_name = ty.to_string();
-            let struct_name = type_name
-                .split('<')
-                .next()
-                .unwrap_or("")
-                .split("::")
-                .last()
-                .unwrap_or("")
-                .to_string();
+        && let Some(impl_id) = assoc_item.impl_container(tcx)
+    {
+        let ty = tcx.type_of(impl_id).skip_binder();
+        let type_name = ty.to_string();
+        let struct_name = type_name
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .split("::")
+            .last()
+            .unwrap_or("")
+            .to_string();
 
-            return Some(struct_name);
-        }
+        return Some(struct_name);
+    }
     None
 }
 
@@ -203,7 +204,10 @@ fn parse_outside_signature<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> (Vec<Strin
     let param_tys: Vec<Ty<'tcx>> = sig.inputs().skip_binder().to_vec();
     let idents = tcx.fn_arg_idents(def_id);
     let args_name = if idents.len() == param_tys.len() && idents.iter().all(Option::is_some) {
-        idents.iter().map(|ident| ident.unwrap().name.to_string()).collect()
+        idents
+            .iter()
+            .map(|ident| ident.unwrap().name.to_string())
+            .collect()
     } else {
         (0..param_tys.len()).map(|i| i.to_string()).collect()
     };
@@ -418,9 +422,10 @@ fn find_generic_param<'tcx>(
     }
 
     if let Some(struct_ty) = get_adt_self_ty(tcx, def_id)
-        && let Some(found) = find_generic_in_ty(tcx, struct_ty, type_ident) {
-            return Some(found);
-        }
+        && let Some(found) = find_generic_in_ty(tcx, struct_ty, type_ident)
+    {
+        return Some(found);
+    }
 
     // Search the return type as well, so generic types that only appear there
     // (e.g. `NonZero<T>` / `Option<NonZero<T>>` in a generic fn) resolve to the
@@ -473,9 +478,10 @@ fn find_generic_in_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, type_ident: &str) -
             }
             for subst in substs.iter() {
                 if let GenericArgKind::Type(subst_ty) = subst.kind()
-                    && let Some(found) = find_generic_in_ty(tcx, subst_ty, type_ident) {
-                        return Some(found);
-                    }
+                    && let Some(found) = find_generic_in_ty(tcx, subst_ty, type_ident)
+                {
+                    return Some(found);
+                }
             }
         }
         _ => {}

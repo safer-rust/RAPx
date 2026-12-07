@@ -4,7 +4,6 @@ use super::dep_node::DepNode;
 use super::transform::TransformKind;
 use super::ty_wrapper::TyWrapper;
 use crate::analysis::api_dependency::ApiDependencyGraph;
-use crate::compat::GenericArgsRef;
 use crate::analysis::api_dependency::graph::std_tys;
 use crate::analysis::api_dependency::mono::{Mono, get_mono_complexity};
 use crate::analysis::api_dependency::utils::{
@@ -12,8 +11,9 @@ use crate::analysis::api_dependency::utils::{
 };
 use crate::analysis::api_dependency::visit::FnVisitor;
 use crate::analysis::api_dependency::{mono, utils};
-use crate::util::def_path::path_str_def_id;
+use crate::compat::GenericArgsRef;
 use crate::limit::MAX_TY_COMPLX;
+use crate::util::def_path::path_str_def_id;
 use crate::util::fs::rap_create_file;
 use crate::{rap_debug, rap_info, rap_trace};
 use petgraph::Direction::{self, Incoming};
@@ -294,9 +294,11 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
                     let fn_sig = utils::fn_sig_with_generic_args(*fn_did, &mono.value, tcx);
                     let output_ty = fn_sig.output();
                     if generic_map.entry(*fn_did).or_default().insert(mono)
-                        && !output_ty.is_unit() && ty_complexity(output_ty) <= MAX_TY_COMPLX {
-                            current_tys.insert(output_ty);
-                        }
+                        && !output_ty.is_unit()
+                        && ty_complexity(output_ty) <= MAX_TY_COMPLX
+                    {
+                        current_tys.insert(output_ty);
+                    }
                 }
             }
 
@@ -442,9 +444,10 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         // all non-generic API should be reserved
         for idx in self.graph.node_indices() {
             if let DepNode::Api(fn_did, _) = self.graph[idx]
-                && !utils::fn_requires_monomorphization(fn_did, self.tcx) {
-                    reserved[idx.index()] = true;
-                }
+                && !utils::fn_requires_monomorphization(fn_did, self.tcx)
+            {
+                reserved[idx.index()] = true;
+            }
         }
 
         // minimal set cover strategy

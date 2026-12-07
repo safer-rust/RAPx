@@ -1,7 +1,7 @@
 //! Symbolic VM state and execution rules.
 
-pub(crate) mod constructor_policy;
 mod constraints;
+pub(crate) mod constructor_policy;
 mod contract;
 pub(crate) mod diagnostics;
 pub(crate) mod display;
@@ -10,17 +10,17 @@ mod frame;
 pub(crate) mod inline;
 pub(crate) mod integer;
 mod iterator;
+pub(crate) mod liveness;
 pub(crate) mod materialize;
 pub(crate) mod memory;
 pub(crate) mod method_cache;
 mod mir_rules;
 pub(crate) mod parameters;
 mod pointer;
-mod slice;
-pub(crate) mod liveness;
-pub(crate) mod state;
 mod relevant_item;
+mod slice;
 pub(crate) mod solver;
+pub(crate) mod state;
 mod value;
 pub(crate) use integer::u128_term;
 pub(crate) use iterator::ByteOrder;
@@ -31,12 +31,18 @@ use rustc_middle::{mir::Body, ty::TyCtxt};
 use std::cell::RefCell;
 use z3::{Context, ast::Int};
 
-use crate::{compat::{FxHashMap, FxHashSet}, vm::constructor_policy::ConstructorMirMode};
+use crate::{
+    compat::{FxHashMap, FxHashSet},
+    vm::constructor_policy::ConstructorMirMode,
+};
 
 use self::{
     diagnostics::Diagnostics,
     method_cache::CachedMethodResult,
-    state::{AllocId, Constraints, FrameState, InlineCtx, MemoryEvent, MemoryUnit, RawOwnerShare, SavedCallerFrame},
+    state::{
+        AllocId, Constraints, FrameState, InlineCtx, MemoryEvent, MemoryUnit, RawOwnerShare,
+        SavedCallerFrame,
+    },
 };
 
 /// Executes MIR using an immutable context and a path-local symbolic state.
@@ -94,7 +100,9 @@ struct VmState<'z3, 'tcx> {
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Whether a declared alias contract accepts this allocation's root.
     pub(crate) fn has_alias_hazard(&self, alloc_id: AllocId) -> bool {
-        self.path_state.alias_hazard_allocs.contains(&self.root_alloc(alloc_id))
+        self.path_state
+            .alias_hazard_allocs
+            .contains(&self.root_alloc(alloc_id))
     }
 
     /// Create an executor with fresh state for one path.
@@ -111,7 +119,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut constraints = Constraints::default();
         let uninit = Int::fresh_const(z3_ctx, "uninit_byte");
         constraints.term_caches.uninit_byte = Some(uninit.clone());
-        constraints.assertions.push(uninit.ge(&Int::from_u64(z3_ctx, 256)));
+        constraints
+            .assertions
+            .push(uninit.ge(&Int::from_u64(z3_ctx, 256)));
         Self {
             target_def_id,
             instantiated_target_body,

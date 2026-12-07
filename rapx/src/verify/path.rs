@@ -137,7 +137,8 @@ impl<'tcx> PathExtractor<'tcx> {
         call_index.collect();
         let bodies = call_index.unambiguous_bodies();
         let entry_bodies = call_index.entry_bodies();
-        let mut tree = PathComposer::new(&call_index, self.allow_repeat, self.config.path_limit()).compose(&caller_paths);
+        let mut tree = PathComposer::new(&call_index, self.allow_repeat, self.config.path_limit())
+            .compose(&caller_paths);
         call_index.attach_metadata(&mut tree);
         (tree, bodies, entry_bodies)
     }
@@ -217,7 +218,10 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             if path.get(position + 1).copied() != self.call_index.normal_successor(block) {
                 continue;
             }
-            let choices = entries.into_iter().map(|entry| self.callee_paths(entry)).collect::<Vec<_>>();
+            let choices = entries
+                .into_iter()
+                .map(|entry| self.callee_paths(entry))
+                .collect::<Vec<_>>();
             let mut next_paths = Vec::new();
             for prefix in &paths {
                 for group in &choices {
@@ -260,7 +264,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         for path in local_paths.to_vecs() {
             let Some(&last) = path.last() else { continue };
             if !matches!(
-                body.basic_blocks[BasicBlock::from(last)].rapx_terminator().kind,
+                body.basic_blocks[BasicBlock::from(last)]
+                    .rapx_terminator()
+                    .kind,
                 TerminatorKind::Return | TerminatorKind::TailCall { .. }
             ) {
                 continue;

@@ -2,10 +2,8 @@
 
 use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
 use crate::verify::checkpoint::Checkpoint;
+use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
-use crate::verify::{
-    report::{CheckResult, UnknownReason},
-};
 
 mod alias;
 mod auto_trait;
@@ -191,18 +189,34 @@ impl PropertyChecker {
         reachability_cache: &std::cell::Cell<Option<z3::SatResult>>,
     ) -> CheckResult {
         if vm_state.diagnostics().is_unsupported() {
-            let mut details: Vec<_> = vm_state.diagnostics().unsupported_details().iter().cloned().collect();
+            let mut details: Vec<_> = vm_state
+                .diagnostics()
+                .unsupported_details()
+                .iter()
+                .cloned()
+                .collect();
             details.sort();
-            let mut effect_details: Vec<_> = vm_state.diagnostics().unsupported_effects().iter().cloned().collect();
+            let mut effect_details: Vec<_> = vm_state
+                .diagnostics()
+                .unsupported_effects()
+                .iter()
+                .cloned()
+                .collect();
             effect_details.sort();
-            let mut missing_mir: Vec<_> = vm_state.diagnostics().missing_mir().iter().cloned().collect();
+            let mut missing_mir: Vec<_> = vm_state
+                .diagnostics()
+                .missing_mir()
+                .iter()
+                .cloned()
+                .collect();
             missing_mir.sort();
             let mut reasons = Vec::new();
             if !missing_mir.is_empty() {
                 reasons.push(UnknownReason::MissingMir(missing_mir));
             }
             if details.is_empty() && effect_details.is_empty() && reasons.is_empty() {
-                details.push("MIR operation could not be modeled (location unavailable)".to_string());
+                details
+                    .push("MIR operation could not be modeled (location unavailable)".to_string());
             }
             if !details.is_empty() {
                 reasons.push(UnknownReason::UnsupportedMir(details));
@@ -298,28 +312,31 @@ impl PropertyChecker {
                     )));
                 }
                 let target_arg = property.args().first().and_then(|arg| match arg {
-                    PropertyArg::Expr(ContractExpr::Place(place)) | PropertyArg::ForEach(ContractExpr::Place(place)) => match place.base {
+                    PropertyArg::Expr(ContractExpr::Place(place))
+                    | PropertyArg::ForEach(ContractExpr::Place(place)) => match place.base {
                         PlaceBase::Arg(index) => Some(index),
                         _ => None,
                     },
-                    PropertyArg::Expr(ContractExpr::Const(index)) | PropertyArg::ForEach(ContractExpr::Const(index)) => usize::try_from(*index).ok(),
+                    PropertyArg::Expr(ContractExpr::Const(index))
+                    | PropertyArg::ForEach(ContractExpr::Const(index)) => {
+                        usize::try_from(*index).ok()
+                    }
                     _ => None,
                 });
                 let target_alloc_id = self
                     .target_value(vm_state, checkpoint, property)
                     .and_then(|value| value.provenance_alloc_id());
-                if target_alloc_id
-                    .is_some_and(|id| {
-                        vm_state.alloc(vm_state.root_alloc(id)).function_var_may_free
-                    })
-                {
+                if target_alloc_id.is_some_and(|id| {
+                    vm_state
+                        .alloc(vm_state.root_alloc(id))
+                        .function_var_may_free
+                }) {
                     return CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![
                         "unresolved function variable call may free allocation".to_string(),
                     ]));
                 }
                 if atom.kind == PropertyKind::Init
-                    && (target_alloc_id
-                        .is_some_and(|id| vm_state.content(id).facts.may_be_uninit)
+                    && (target_alloc_id.is_some_and(|id| vm_state.content(id).facts.may_be_uninit)
                         || target_arg
                             .and_then(|index| checkpoint.args.get(index))
                             .and_then(|arg| arg.place())
@@ -338,7 +355,9 @@ impl PropertyChecker {
                 };
                 crate::rap_debug!("property rule: {}", rule.name);
                 let result = (rule.apply)(self, vm_state, checkpoint, property);
-                if vm_state.diagnostics().has_incomplete_inline_branch() && result == CheckResult::Failed {
+                if vm_state.diagnostics().has_incomplete_inline_branch()
+                    && result == CheckResult::Failed
+                {
                     CheckResult::Unknown(UnknownReason::IncompleteInline)
                 } else {
                     result
@@ -363,15 +382,15 @@ impl PropertyChecker {
                 return result;
             }
         }
-        CheckResult::disjunction_with_guards(
-            property.disjuncts().iter().zip(results).map(|(disjunct, result)| {
+        CheckResult::disjunction_with_guards(property.disjuncts().iter().zip(results).map(
+            |(disjunct, result)| {
                 let false_guard = matches!(
                     disjunct.kind(),
                     Some(PropertyKind::Size | PropertyKind::Null | PropertyKind::Trait)
                 );
                 (result, false_guard)
-            }),
-        )
+            },
+        ))
     }
 
     fn check_and<'z3, 'tcx>(

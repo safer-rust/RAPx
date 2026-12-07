@@ -21,19 +21,14 @@ mod target;
 mod trait_ensurance;
 mod vm;
 
-pub(crate) use crate::analysis::dataflow::call_summary;
 pub(crate) use self::target::PrepareTargets;
+pub(crate) use crate::analysis::dataflow::call_summary;
 
 use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericParamDefKind, TyCtxt};
 
-use crate::analysis::Analysis;
-use crate::compat::{FxHashMap, FxHashSet};
-use crate::contract::{
-    compound::register_compound_properties, ensures::get_trait_method_ensures,
-};
 use self::{
     config::{PostfixRepeat, VerifyConfig},
     display::{
@@ -48,6 +43,9 @@ use self::{
     target::{FunctionTarget, VerifyTargetCollector},
     trait_ensurance::TraitEnsuranceKind,
 };
+use crate::analysis::Analysis;
+use crate::compat::{FxHashMap, FxHashSet};
+use crate::contract::{compound::register_compound_properties, ensures::get_trait_method_ensures};
 
 /// Collects verification targets, schedules checks, and emits their summaries.
 pub(crate) struct VerifyDriver<'tcx> {
@@ -88,7 +86,13 @@ impl<'tcx> VerifyDriver<'tcx> {
         let z3_ctx = new_z3_context();
         let mut cache = VmCache::new(&z3_ctx);
         for repeat in 0..=max_repeat {
-            let (results, round_limits) = FunctionVerifier::verify_checkpoints(self.tcx, target, repeat, Rc::clone(&self.config), &mut cache);
+            let (results, round_limits) = FunctionVerifier::verify_checkpoints(
+                self.tcx,
+                target,
+                repeat,
+                Rc::clone(&self.config),
+                &mut cache,
+            );
             limits.merge(round_limits);
             all_results.extend(results);
         }
@@ -106,7 +110,11 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         register_compound_properties(self.tcx);
         let mut collector = VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config));
         if self.config.debug_contracts {
-            print_contracts_debug(self.tcx, &collector.function_targets, &collector.trait_targets);
+            print_contracts_debug(
+                self.tcx,
+                &collector.function_targets,
+                &collector.trait_targets,
+            );
             return;
         }
 
@@ -121,22 +129,33 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
 
             // Recheck collected invariants at function exits after checkpoint verification.
             if !target.invariants.is_empty() {
-                let verifier = FunctionVerifier::new(self.tcx, target, max_repeat, None, Rc::clone(&self.config));
+                let verifier = FunctionVerifier::new(
+                    self.tcx,
+                    target,
+                    max_repeat,
+                    None,
+                    Rc::clone(&self.config),
+                );
                 limits.merge(verifier.limits());
                 all_results.extend(verifier.verify_invariants());
             }
 
             let no_obligations = all_results.is_empty()
-                && target.checkpoints.iter().all(|ckpt| ckpt.callee.is_some() && target.properties_for_callsite(ckpt).is_empty())
+                && target.checkpoints.iter().all(|ckpt| {
+                    ckpt.callee.is_some() && target.properties_for_callsite(ckpt).is_empty()
+                })
                 && target.raw_ptr_deref_checks.is_empty()
                 && target.static_mut_checks.is_empty()
                 && target.invariants.is_empty();
 
             let type_limited = target.array_length_limited
-                && std::iter::successors(Some(target.def_id), |id| self.tcx.generics_of(*id).parent)
-                    .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
-                    .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
-            limits.mono_limited |= target.body.is_some() && (!target.array_length_limited || type_limited);
+                && std::iter::successors(Some(target.def_id), |id| {
+                    self.tcx.generics_of(*id).parent
+                })
+                .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
+                .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
+            limits.mono_limited |=
+                target.body.is_some() && (!target.array_length_limited || type_limited);
             limits.array_length_limited |= target.array_length_limited;
             let entry = function_verdicts.entry(target.def_id).or_default();
             entry.results.extend(all_results);
@@ -147,8 +166,11 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();
         ordered.sort_by_key(|d| self.tcx.def_path_str(*d));
         for def_id in ordered {
-            let FunctionVerdicts { results: all_results, has_obligations, limits } =
-                function_verdicts.remove(&def_id).unwrap();
+            let FunctionVerdicts {
+                results: all_results,
+                has_obligations,
+                limits,
+            } = function_verdicts.remove(&def_id).unwrap();
             let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
 
             if all_results.is_empty() && !limits.path_limited {
@@ -172,23 +194,36 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 continue;
             };
             rap_info!("============================================================");
-            rap_info!("[rapx::verify] unsafe trait impl: {}", self.tcx.def_path_str(trait_target.def_id));
+            rap_info!(
+                "[rapx::verify] unsafe trait impl: {}",
+                self.tcx.def_path_str(trait_target.def_id)
+            );
             rap_info!("============================================================");
             if let Some(self_ty) = trait_target.self_ty_def_id {
                 rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
             } else {
-                rap_info!("  impl: {}", self.tcx.def_path_str(trait_target.impl_def_id));
+                rap_info!(
+                    "  impl: {}",
+                    self.tcx.def_path_str(trait_target.impl_def_id)
+                );
             }
             if ensures.is_empty() {
                 rap_info!("  ensures: <none>");
             } else {
                 rap_info!("  ensures (implementor must satisfy):");
                 let mut checked_methods = FxHashSet::default();
-                for item in self.tcx.associated_items(trait_target.impl_def_id).in_definition_order() {
+                for item in self
+                    .tcx
+                    .associated_items(trait_target.impl_def_id)
+                    .in_definition_order()
+                {
                     let Some(trait_method) = item.trait_item_def_id() else {
                         continue;
                     };
-                    if !ensures.iter().any(|(name, _)| *name == self.tcx.def_path_str(trait_method)) {
+                    if !ensures
+                        .iter()
+                        .any(|(name, _)| *name == self.tcx.def_path_str(trait_method))
+                    {
                         continue;
                     }
                     checked_methods.insert(self.tcx.def_path_str(trait_method));
@@ -196,7 +231,10 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     rap_info!("    fn {}:", item.name());
                     for property in dedup_compound_props(postconditions.iter()) {
                         let (call, _) = fmt_contract_expanded(
-                            self.tcx, property, trait_target.self_ty_def_id, Some(item.def_id),
+                            self.tcx,
+                            property,
+                            trait_target.self_ty_def_id,
+                            Some(item.def_id),
                         );
                         rap_info!("      - {call}");
                     }
@@ -209,7 +247,13 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     let mut results = Vec::new();
                     let mut limits = VerificationLimits::default();
                     for repeat in 0..=max_repeat {
-                        let verifier = FunctionVerifier::new(self.tcx, &target, repeat, None, Rc::clone(&self.config));
+                        let verifier = FunctionVerifier::new(
+                            self.tcx,
+                            &target,
+                            repeat,
+                            None,
+                            Rc::clone(&self.config),
+                        );
                         limits.merge(verifier.limits());
                         results.extend(verifier.verify_postconditions(&postconditions));
                     }
@@ -221,7 +265,12 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     }
                     rap_info!("    fn {method_name}:");
                     for property in dedup_compound_props(contracts.iter()) {
-                        let (call, _) = fmt_contract_expanded(self.tcx, property, trait_target.self_ty_def_id, None);
+                        let (call, _) = fmt_contract_expanded(
+                            self.tcx,
+                            property,
+                            trait_target.self_ty_def_id,
+                            None,
+                        );
                         rap_info!("      - {call}");
                     }
                     rap_warn!("      result: UNKNOWN (default method body not checked)");

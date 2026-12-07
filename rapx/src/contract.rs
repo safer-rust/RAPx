@@ -39,7 +39,10 @@ pub(crate) mod spec;
 pub(crate) mod type_invariants;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::Local, ty::{Region, Ty}};
+use rustc_middle::{
+    mir::Local,
+    ty::{Region, Ty},
+};
 
 /// The `Ident` a contract uses for the `'static` lifetime. `'static` is a Rust
 /// keyword, so after the leading `'` is stripped it cannot be a plain ident
@@ -81,7 +84,10 @@ pub(crate) enum ContractProjection {
     /// Select a struct/tuple field by index; its type is derived when needed.
     Field { index: usize },
     /// Select the single payload field of an enum variant.
-    Downcast { variant_index: usize, variant_name: String },
+    Downcast {
+        variant_index: usize,
+        variant_name: String,
+    },
     /// Treat `iter()` or `each_element()` syntax as a per-element projection.
     ForEach,
 }
@@ -99,8 +105,15 @@ pub(crate) struct ContractPlace {
 impl ContractPlace {
     pub(crate) fn local(base: usize, fields: Vec<usize>) -> Self {
         Self {
-            base: if base == 0 { PlaceBase::Return } else { PlaceBase::Local(base) },
-            projections: fields.into_iter().map(|index| ContractProjection::Field { index }).collect(),
+            base: if base == 0 {
+                PlaceBase::Return
+            } else {
+                PlaceBase::Local(base)
+            },
+            projections: fields
+                .into_iter()
+                .map(|index| ContractProjection::Field { index })
+                .collect(),
         }
     }
 
@@ -158,20 +171,47 @@ pub(crate) enum UnaryOp {
 pub(crate) enum ContractExpr<'tcx> {
     Place(ContractPlace),
     Const(u128),
-    ConstParam { index: u32, name: String },
+    ConstParam {
+        index: u32,
+        name: String,
+    },
     SizeOf(Ty<'tcx>),
     AlignOf(Ty<'tcx>),
     Len(Box<ContractExpr<'tcx>>, Option<DefId>),
     /// Strong count at a field path in the allocation containing the pointer.
-    StrongRefCount { ptr: Box<ContractExpr<'tcx>>, field_path: Vec<String> },
+    StrongRefCount {
+        ptr: Box<ContractExpr<'tcx>>,
+        field_path: Vec<String>,
+    },
     /// Owner instances visible from this verification entry, keyed by owner type.
-    RcOwnerCount { ptr: Box<ContractExpr<'tcx>>, owner: DefId },
-    MethodCall { receiver: Box<ContractExpr<'tcx>>, method: DefId, args: Vec<ContractExpr<'tcx>> },
+    RcOwnerCount {
+        ptr: Box<ContractExpr<'tcx>>,
+        owner: DefId,
+    },
+    MethodCall {
+        receiver: Box<ContractExpr<'tcx>>,
+        method: DefId,
+        args: Vec<ContractExpr<'tcx>>,
+    },
     IsEmpty(Box<ContractExpr<'tcx>>, Option<DefId>),
-    IndexAccess { slice: Box<ContractExpr<'tcx>>, index: Box<ContractExpr<'tcx>> },
-    Binary { op: BinOp, lhs: Box<ContractExpr<'tcx>>, rhs: Box<ContractExpr<'tcx>> },
-    Unary { op: UnaryOp, expr: Box<ContractExpr<'tcx>> },
-    If { cond: Box<NumericPredicate<'tcx>>, then_expr: Box<ContractExpr<'tcx>>, else_expr: Box<ContractExpr<'tcx>> },
+    IndexAccess {
+        slice: Box<ContractExpr<'tcx>>,
+        index: Box<ContractExpr<'tcx>>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<ContractExpr<'tcx>>,
+        rhs: Box<ContractExpr<'tcx>>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<ContractExpr<'tcx>>,
+    },
+    If {
+        cond: Box<NumericPredicate<'tcx>>,
+        then_expr: Box<ContractExpr<'tcx>>,
+        else_expr: Box<ContractExpr<'tcx>>,
+    },
     Unknown,
 }
 
@@ -343,12 +383,18 @@ impl<'tcx> Property<'tcx> {
 
     /// Build a conjunction (`And`) of already-expanded conjuncts.
     pub(crate) fn new_and(conjuncts: Vec<Property<'tcx>>) -> Self {
-        Self::And(AndProperty { conjuncts, origin: None })
+        Self::And(AndProperty {
+            conjuncts,
+            origin: None,
+        })
     }
 
     /// Build a disjunction (`Or`) of already-expanded disjuncts.
     pub(crate) fn new_or(disjuncts: Vec<Property<'tcx>>) -> Self {
-        Self::Or(OrProperty { disjuncts, origin: None })
+        Self::Or(OrProperty {
+            disjuncts,
+            origin: None,
+        })
     }
 
     /// Normalize a list of conjuncts into a single `Property`: a singleton is
@@ -374,8 +420,14 @@ impl<'tcx> Property<'tcx> {
     pub(crate) fn contains_kind(&self, kind: PropertyKind) -> bool {
         match self {
             Property::Atom(atom) => atom.kind == kind,
-            Property::And(and) => and.conjuncts.iter().any(|property| property.contains_kind(kind)),
-            Property::Or(or) => or.disjuncts.iter().any(|property| property.contains_kind(kind)),
+            Property::And(and) => and
+                .conjuncts
+                .iter()
+                .any(|property| property.contains_kind(kind)),
+            Property::Or(or) => or
+                .disjuncts
+                .iter()
+                .any(|property| property.contains_kind(kind)),
         }
     }
 
@@ -433,8 +485,14 @@ impl<'tcx> Property<'tcx> {
 
     fn shared_contract_kind(children: &[Property<'tcx>]) -> ContractKind {
         let mut kinds = children.iter().map(Property::contract_kind);
-        let Some(first) = kinds.next() else { return ContractKind::Precond };
-        if kinds.all(|kind| kind == first) { first } else { ContractKind::Precond }
+        let Some(first) = kinds.next() else {
+            return ContractKind::Precond;
+        };
+        if kinds.all(|kind| kind == first) {
+            first
+        } else {
+            ContractKind::Precond
+        }
     }
 
     /// Defer `ContractKind::Hazard` properties to the use point. A hazard
@@ -448,7 +506,11 @@ impl<'tcx> Property<'tcx> {
             Property::Atom(atom) if atom.contract_kind == ContractKind::Hazard => None,
             Property::Atom(_) => Some(self.clone()),
             Property::And(and) => {
-                let conjuncts: Vec<Property<'tcx>> = and.conjuncts.iter().filter_map(Property::strip_hazards).collect();
+                let conjuncts: Vec<Property<'tcx>> = and
+                    .conjuncts
+                    .iter()
+                    .filter_map(Property::strip_hazards)
+                    .collect();
                 match conjuncts.len() {
                     0 => None,
                     1 => conjuncts.into_iter().next(),
@@ -462,7 +524,11 @@ impl<'tcx> Property<'tcx> {
             Property::Or(or) => {
                 // A removed disjunct is vacuously true, so the whole OR gives
                 // no usable entry fact.
-                let disjuncts: Vec<Property<'tcx>> = or.disjuncts.iter().map(Property::strip_hazards).collect::<Option<_>>()?;
+                let disjuncts: Vec<Property<'tcx>> = or
+                    .disjuncts
+                    .iter()
+                    .map(Property::strip_hazards)
+                    .collect::<Option<_>>()?;
                 match disjuncts.len() {
                     0 => None,
                     1 => disjuncts.into_iter().next(),
@@ -480,10 +546,12 @@ impl<'tcx> Property<'tcx> {
         match self {
             Property::Atom(a) => a.args.iter().find_map(|arg| match arg {
                 PropertyArg::ForEach(ContractExpr::Place(place)) => Some(&place.base),
-                PropertyArg::ForEach(ContractExpr::IndexAccess { index, .. }) => match index.as_ref() {
-                    ContractExpr::Place(place) => Some(&place.base),
-                    _ => None,
-                },
+                PropertyArg::ForEach(ContractExpr::IndexAccess { index, .. }) => {
+                    match index.as_ref() {
+                        ContractExpr::Place(place) => Some(&place.base),
+                        _ => None,
+                    }
+                }
                 _ => None,
             }),
             Property::And(_) | Property::Or(_) => None,
@@ -512,7 +580,11 @@ impl<'tcx> Property<'tcx> {
     /// Tag a property (atom, `And`, or `Or`) with the display name, full
     /// call-site arguments, and meaning of the compound property it expanded from.
     pub(crate) fn set_origin(&mut self, name: String, args: Vec<String>, meaning: Option<String>) {
-        let origin = ContractOrigin { name, args, meaning };
+        let origin = ContractOrigin {
+            name,
+            args,
+            meaning,
+        };
         match self {
             Property::Atom(a) => a.origin = Some(origin),
             Property::And(a) => a.origin = Some(origin),
@@ -533,8 +605,14 @@ impl<'tcx> Property<'tcx> {
     pub(crate) fn set_contract_kind(&mut self, k: ContractKind) {
         match self {
             Property::Atom(a) => a.contract_kind = k,
-            Property::And(and) => and.conjuncts.iter_mut().for_each(|child| child.set_contract_kind(k)),
-            Property::Or(or) => or.disjuncts.iter_mut().for_each(|child| child.set_contract_kind(k)),
+            Property::And(and) => and
+                .conjuncts
+                .iter_mut()
+                .for_each(|child| child.set_contract_kind(k)),
+            Property::Or(or) => or
+                .disjuncts
+                .iter_mut()
+                .for_each(|child| child.set_contract_kind(k)),
         }
     }
 }

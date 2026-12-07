@@ -6,6 +6,7 @@ use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::def_ids::{diagnostic_api, type_ids};
 use crate::util::mir_scan::collect_global_local_pairs;
 use crate::util::resolve::resolve_callee_def_id;
+use crate::target_filter::TargetFilter;
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode, state::AllocId};
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
@@ -26,12 +27,15 @@ struct LeakPath<'z3, 'tcx> {
 }
 
 /// Find owned allocations released into raw pointers on completed, supported paths.
-pub(super) fn detect(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Span>> {
+pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<DefId, Vec<Span>> {
     let functions: Vec<_> = tcx
         .mir_keys(())
         .iter()
         .map(|local| local.to_def_id())
         .filter(|&def_id| {
+            if !filter.matches(tcx, def_id) {
+                return false;
+            }
             if !matches!(
                 tcx.def_kind(def_id),
                 DefKind::Fn | DefKind::AssocFn | DefKind::Closure
@@ -152,7 +156,10 @@ fn external_places_are_unrelated<'tcx>(
         .keys()
         .any(|&static_id| {
             !matches!(
-                tcx.type_of(static_id).instantiate_identity().skip_norm_wip().kind(),
+                tcx.type_of(static_id)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    .kind(),
                 TyKind::Bool
                     | TyKind::Char
                     | TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32)
@@ -232,12 +239,14 @@ fn execute<'z3, 'tcx>(
                             (vm.alloc(header).owning.is_some() || is_std_owner_type(value.ty))
                                 .then_some(header)
                         })
-                        .filter(|id| {
-                            vm.alloc(*id).owning.is_some() || is_std_owner_type(value.ty)
-                        })
+                        .filter(|id| vm.alloc(*id).owning.is_some() || is_std_owner_type(value.ty))
                         .filter(|id| {
                             vm.alloc(*id).size.simplify().as_u64() != Some(0)
-                                && vm.alloc(*id).element_ty.as_ty().is_none_or(|ty| vm.size_of_ty(ty) != 0)
+                                && vm
+                                    .alloc(*id)
+                                    .element_ty
+                                    .as_ty()
+                                    .is_none_or(|ty| vm.size_of_ty(ty) != 0)
                         })
                         .map(|id| (id, destination.local, terminator.source_info.span))
                 });
@@ -270,7 +279,9 @@ fn execute<'z3, 'tcx>(
             RelevantItem::Terminator { def_id, block, .. } => {
                 if let TerminatorKind::Call {
                     func, destination, ..
-                } = &vm.body_for(def_id).basic_blocks[block].rapx_terminator().kind
+                } = &vm.body_for(def_id).basic_blocks[block]
+                    .rapx_terminator()
+                    .kind
                 {
                     constant_format_args.remove(&destination.local);
                     if is_constant_format_constructor(tcx, def_id, func) {

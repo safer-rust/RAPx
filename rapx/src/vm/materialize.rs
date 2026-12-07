@@ -5,8 +5,7 @@ use rustc_middle::{
         Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
     },
     ty::{
-        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Ty, TyKind,
-        UintTy,
+        Const as TyConst, GenericParamDefKind, IntTy, Mutability, ParamConst, Ty, TyKind, UintTy,
     },
 };
 use z3::ast::{Ast, Bool, Int};
@@ -16,7 +15,10 @@ use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
-use super::state::{shared_ref_is_read_only, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+use super::state::{
+    AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    shared_ref_is_read_only,
+};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Materialize a struct parameter or a modeled constructor result.
@@ -24,13 +26,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ty = self.frame_body().local_decls[local].ty;
         let local_idx = local.as_usize();
         self.materialize_fields(local, ty);
-        self.set_local(local, VmValue {
-            z3_term: Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx)),
-            ty,
-            provenance: None,
-            facts: ValueFacts { init: true, ..Default::default() },
-            source: ValueSource::None,
-        });
+        self.set_local(
+            local,
+            VmValue {
+                z3_term: Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx)),
+                ty,
+                provenance: None,
+                facts: ValueFacts {
+                    init: true,
+                    ..Default::default()
+                },
+                source: ValueSource::None,
+            },
+        );
     }
 
     /// Represent an enum parameter as an opaque symbolic value.
@@ -46,7 +54,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// fields alone do not establish ownership: only an `Owning` invariant does.
     pub(crate) fn try_materialize_struct_result(&mut self, local: Local) -> bool {
         let ty = self.frame_body().local_decls[local].ty;
-        let TyKind::Adt(adt, _) = ty.kind() else { return false };
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return false;
+        };
         if !adt.is_struct()
             || !(crate::contract::annotation::has_rapx_struct_invariant(self.tcx, adt.did())
                 || crate::contract::type_invariants::has_json_type_invariants(self.tcx, ty))
@@ -70,7 +80,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         _ => None,
                     };
                     if let Some(elem) = elem {
-                        let len = self.fresh_integer_input("result_slice_len", self.tcx.types.usize);
+                        let len =
+                            self.fresh_integer_input("result_slice_len", self.tcx.types.usize);
                         let bytes = Int::mul(self.z3_ctx, &[&len, &self.size_sym(elem)]);
                         let allocation = self.alloc_mut(alloc_id);
                         allocation.size = bytes;
@@ -83,7 +94,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // Preserve the whole-value representation for a unique declared owner.
         // Multiple owners remain represented by their separate pointer fields.
         if let Some(path) = self.container_ptr_field(ty)
-            && self.pointer_ownership_at_path(ty, &path).is_some_and(|(_, owning)| owning)
+            && self
+                .pointer_ownership_at_path(ty, &path)
+                .is_some_and(|(_, owning)| owning)
             && let Some(mut value) = self.field_value(local, &path).cloned()
         {
             value.ty = ty;
@@ -97,21 +110,40 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Temporarily bind the pointer local to a separate field view so the ordinary
     /// contract evaluator can populate the pointee without overwriting the pointer.
     pub(crate) fn materialize_typed_pointee_fields(&mut self, local: Local, pointee: Ty<'tcx>) {
-        let Some(pointer) = self.local_value(local).cloned() else { return };
-        let Some(prov) = pointer.provenance.as_ref() else { return };
-        let TyKind::Adt(adt, _) = pointee.kind() else { return };
+        let Some(pointer) = self.local_value(local).cloned() else {
+            return;
+        };
+        let Some(prov) = pointer.provenance.as_ref() else {
+            return;
+        };
+        let TyKind::Adt(adt, _) = pointee.kind() else {
+            return;
+        };
         if !adt.is_struct()
             || prov.offset.simplify().as_u64() != Some(0)
-            || !matches!(self.alloc(prov.alloc_id).kind, AllocKind::External { len: None })
+            || !matches!(
+                self.alloc(prov.alloc_id).kind,
+                AllocKind::External { len: None }
+            )
             || self.allocation_is_dead(prov.alloc_id)
             || self.content(prov.alloc_id).indexed_elements_modified
-            || !self.content(prov.alloc_id).typed_facts.contains(&(prov.offset.clone(), pointee))
-            || self.content(prov.alloc_id).values.keys().any(|(ty, _)| *ty == pointee)
+            || !self
+                .content(prov.alloc_id)
+                .typed_facts
+                .contains(&(prov.offset.clone(), pointee))
+            || self
+                .content(prov.alloc_id)
+                .values
+                .keys()
+                .any(|(ty, _)| *ty == pointee)
         {
             return;
         }
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt.did());
-        if invariants.is_empty() { return; }
+        let invariants =
+            crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt.did());
+        if invariants.is_empty() {
+            return;
+        }
         let saved = self.path_state.current_frame.local_alloc.remove(&local);
         self.set_local(local, pointer.clone());
         self.materialize_fields(local, pointee);
@@ -119,11 +151,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             crate::contract::place::rebind_property_place(&mut invariant, local);
             self.assert_contract_fact(&invariant);
         }
-        let fields: Vec<_> = self.field_paths(local).into_iter().filter_map(|path| {
-            self.field_value(local, &path).cloned().map(|value| (path, value))
-        }).collect();
+        let fields: Vec<_> = self
+            .field_paths(local)
+            .into_iter()
+            .filter_map(|path| {
+                self.field_value(local, &path)
+                    .cloned()
+                    .map(|value| (path, value))
+            })
+            .collect();
         self.path_state.current_frame.local_alloc.remove(&local);
-        if let Some(saved) = saved { self.path_state.current_frame.local_alloc.insert(local, saved); }
+        if let Some(saved) = saved {
+            self.path_state
+                .current_frame
+                .local_alloc
+                .insert(local, saved);
+        }
         for (path, value) in fields {
             self.store_value(prov.alloc_id, pointee, path, value);
         }
@@ -175,7 +218,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             _ => {
                 let align = self.align_sym(pointee_ty);
-                let size = self.struct_size_sym(pointee_ty).unwrap_or_else(|| self.size_sym(pointee_ty));
+                let size = self
+                    .struct_size_sym(pointee_ty)
+                    .unwrap_or_else(|| self.size_sym(pointee_ty));
                 self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object)
             }
         }
@@ -191,7 +236,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             TyKind::Adt(adt, args)
                 if type_ids::is_std_box(adt.did()) || type_ids::is_std_vec(adt.did()) =>
             {
-                let Some(pointee) = args.first().and_then(|arg| arg.as_type()) else { return false };
+                let Some(pointee) = args.first().and_then(|arg| arg.as_type()) else {
+                    return false;
+                };
                 (pointee, None)
             }
             _ => return false,
@@ -204,8 +251,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.allocate_typed_referent(pointee_ty)
         } else {
             let align = self.align_sym(elem_ty);
-            let max_size = self.isize_max();
-            self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External { len: None })
+            self.allocate_with_kind(
+                self.isize_max(),
+                align,
+                Some(elem_ty),
+                AllocKind::External { len: None },
+            )
         };
         let initialized = !crate::def_ids::strips_to_maybe_uninit(pointee_ty);
         self.content_mut(alloc_id).facts.init = initialized;
@@ -237,9 +288,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// The length metadata of a raw slice pointer input. A raw pointer may
     /// carry any `usize` length, so it gets a fresh `usize` term.
-    pub(crate) fn raw_slice_len_source(&mut self, pointee: Ty<'tcx>, prefix: &str) -> ValueSource<'z3> {
+    pub(crate) fn raw_slice_len_source(
+        &mut self,
+        pointee: Ty<'tcx>,
+        prefix: &str,
+    ) -> ValueSource<'z3> {
         match pointee.kind() {
-            TyKind::Slice(_) => ValueSource::SliceLen(self.fresh_integer_input(prefix, self.tcx.types.usize)),
+            TyKind::Slice(_) => {
+                ValueSource::SliceLen(self.fresh_integer_input(prefix, self.tcx.types.usize))
+            }
             _ => ValueSource::None,
         }
     }
@@ -253,7 +310,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.set_field_value(local, field_path, value);
             return true;
         }
-        let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) else { return false };
+        let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) else {
+            return false;
+        };
         let source = self.symbolic_enum_pointer_field_source(field_ty);
         let tail = self.unsized_tail_layout(pointee);
         let tail_len = tail.map(|_| Int::fresh_const(self.z3_ctx, "field_len"));
@@ -267,23 +326,35 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.isize_max()
         };
-        let (alloc_id, _) = self.allocate_with_kind(size, self.int(1), Some(pointee), AllocKind::External { len: None });
+        let (alloc_id, _) = self.allocate_with_kind(
+            size,
+            self.int(1),
+            Some(pointee),
+            AllocKind::External { len: None },
+        );
         if let Some(len) = tail_len {
             self.alloc_mut(alloc_id).set_slice_len(len);
         }
         self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
         self.assert_alloc_pointee_invariants(alloc_id, pointee);
-        self.set_field_value(local, field_path, VmValue {
-            z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
-            ty: field_ty,
-            provenance: Some(Provenance {
-                alloc_id,
-                offset: self.int(0),
-                offset_kind: None,
-            }),
-            facts: ValueFacts { init: true, ..Default::default() },
-            source,
-        });
+        self.set_field_value(
+            local,
+            field_path,
+            VmValue {
+                z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
+                ty: field_ty,
+                provenance: Some(Provenance {
+                    alloc_id,
+                    offset: self.int(0),
+                    offset_kind: None,
+                }),
+                facts: ValueFacts {
+                    init: true,
+                    ..Default::default()
+                },
+                source,
+            },
+        );
         true
     }
 
@@ -304,7 +375,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => return None,
         };
         let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty)?;
-        Some((elem, layout.fields.offset(index).bytes(), mir_utils::layout_align_bytes(&layout)))
+        Some((
+            elem,
+            layout.fields.offset(index).bytes(),
+            mir_utils::layout_align_bytes(&layout),
+        ))
     }
 
     /// Materialize fields across the nested ADT.
@@ -329,9 +404,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             if let TyKind::Adt(inner_adt, _) = field_ty.kind()
-                && !inner_adt.is_enum() {
-                    self.materialize_fields_inner(local, path, field_ty);
-                    continue;
+                && !inner_adt.is_enum()
+            {
+                self.materialize_fields_inner(local, path, field_ty);
+                continue;
             }
             self.materialize_symbolic_field(local, path, field_ty, "field");
         }
@@ -339,8 +415,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Materialize the direct fields of a struct read through a reference.
     pub(super) fn materialize_referent_fields(&mut self, local: Local, pointee_ty: Ty<'tcx>) {
-        let TyKind::Adt(adt, args) = pointee_ty.kind() else { return };
-        if adt.is_enum() { return; }
+        let TyKind::Adt(adt, args) = pointee_ty.kind() else {
+            return;
+        };
+        if adt.is_enum() {
+            return;
+        }
         for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field, args);
             if self.init_ptr_field(local, vec![index], field_ty) {
@@ -356,14 +436,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn materialize_symbolic_field(&mut self, local: Local, path: Vec<usize>, ty: Ty<'tcx>, name: &str) {
-        self.set_field_value(local, path, VmValue {
-            z3_term: Int::fresh_const(self.z3_ctx, name),
-            ty,
-            provenance: None,
-            facts: ValueFacts { init: true, ..Default::default() },
-            source: ValueSource::None,
-        });
+    fn materialize_symbolic_field(
+        &mut self,
+        local: Local,
+        path: Vec<usize>,
+        ty: Ty<'tcx>,
+        name: &str,
+    ) {
+        self.set_field_value(
+            local,
+            path,
+            VmValue {
+                z3_term: Int::fresh_const(self.z3_ctx, name),
+                ty,
+                provenance: None,
+                facts: ValueFacts {
+                    init: true,
+                    ..Default::default()
+                },
+                source: ValueSource::None,
+            },
+        );
     }
 
     /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
@@ -416,7 +509,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let align = self.int(1);
                 let size = self.isize_max();
-                let (field_alloc, _) = self.allocate_with_kind(size, align, Some(pointee), AllocKind::External { len: None });
+                let (field_alloc, _) = self.allocate_with_kind(
+                    size,
+                    align,
+                    Some(pointee),
+                    AllocKind::External { len: None },
+                );
                 self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
                 let mut value = VmValue::new(term, field_ty);
@@ -426,21 +524,40 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     offset_kind: None,
                 });
                 value.source = source;
-                self.decompose_pointee_fields(field_alloc, Vec::new(), pointee, pointee, depth + 1, 0);
+                self.decompose_pointee_fields(
+                    field_alloc,
+                    Vec::new(),
+                    pointee,
+                    pointee,
+                    depth + 1,
+                    0,
+                );
                 value
             } else {
                 match field_ty.kind() {
                     TyKind::Adt(_, _) | TyKind::Tuple(_) => {
                         self.decompose_pointee_fields(
-                            alloc_id, field_path, field_ty, root_ty, depth + 1, field_off,
+                            alloc_id,
+                            field_path,
+                            field_ty,
+                            root_ty,
+                            depth + 1,
+                            field_off,
                         );
                         continue;
                     }
-                    TyKind::Uint(_) | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => {
+                    TyKind::Uint(_)
+                    | TyKind::Int(_)
+                    | TyKind::Float(_)
+                    | TyKind::Bool
+                    | TyKind::Char => {
                         // Reuse bytes written through another view when available.
                         let size = self.size_of_ty(field_ty) as usize;
-                        let term = self.term_from_bytes(alloc_id, field_off, size)
-                            .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("pointee_field_{idx}")));
+                        let term = self
+                            .term_from_bytes(alloc_id, field_off, size)
+                            .unwrap_or_else(|| {
+                                Int::fresh_const(self.z3_ctx, &format!("pointee_field_{idx}"))
+                            });
                         VmValue::new(term, field_ty)
                     }
                     TyKind::Array(elem_ty, const_len) => {
@@ -448,7 +565,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let size = self.size_sym(*elem_ty);
                         // Retain the array length even when the element size is zero.
                         let (field_alloc, base) = self.allocate_slice(
-                            self.const_len_term(const_len), size, align, Some(*elem_ty),
+                            self.const_len_term(const_len),
+                            size,
+                            align,
+                            Some(*elem_ty),
                         );
                         self.content_mut(field_alloc).facts.init = true;
                         let mut value = VmValue::new(base, field_ty);
@@ -480,30 +600,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => return,
         };
         match pointee_ty.kind() {
-            TyKind::Array(elem_ty, _)
-            | TyKind::Slice(elem_ty) => {
+            TyKind::Array(elem_ty, _) | TyKind::Slice(elem_ty) => {
                 let is_byte = matches!(
                     elem_ty.kind(),
-                    TyKind::Uint(UintTy::U8)
-                        | TyKind::Int(IntTy::I8)
+                    TyKind::Uint(UintTy::U8) | TyKind::Int(IntTy::I8)
                 );
                 if is_byte {
-                    let bytes_opt =
-                        mir_utils::const_operand_bytes(self.tcx, operand)
-                            .or_else(|| self.trace_to_const_bytes(operand));
+                    let bytes_opt = mir_utils::const_operand_bytes(self.tcx, operand)
+                        .or_else(|| self.trace_to_const_bytes(operand));
                     if let Some(bytes) = bytes_opt {
                         let size = self.int(bytes.len() as u64);
                         let align = self.align_sym(pointee_ty);
-                        let (alloc_id, base) = self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
+                        let (alloc_id, base) = self.allocate_with_kind(
+                            size,
+                            align,
+                            Some(pointee_ty),
+                            AllocKind::Object,
+                        );
                         self.content_mut(alloc_id).facts.init = true;
-                        self.alloc_mut(alloc_id).liveness =
-                            Some(self.tcx.lifetimes.re_static);
+                        self.alloc_mut(alloc_id).liveness = Some(self.tcx.lifetimes.re_static);
                         for (i, &b) in bytes.iter().enumerate() {
-                            self.record_byte_value(
-                                alloc_id,
-                                i,
-                                self.int(b as u64),
-                            );
+                            self.record_byte_value(alloc_id, i, self.int(b as u64));
                         }
                         val.z3_term = base;
                         val.provenance = Some(Provenance {
@@ -535,8 +652,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 && matches!(
                     place.projection.first().map(|p| p.kind()),
                     Some(ProjectionElem::Deref)
-                ))
-        {
+                )) {
             place.local
         } else {
             return None;
@@ -572,17 +688,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// path `[0, 1]` becomes available at `_3`'s path `[1]`, so an inlined
     /// callee that dereferences `_3` and reads its `node` field sees the
     /// provenance of the underlying allocation.
-    pub(crate) fn propagate_field_values_to_ref(&mut self, source_place: &Place<'tcx>, dest: Local) {
+    pub(crate) fn propagate_field_values_to_ref(
+        &mut self,
+        source_place: &Place<'tcx>,
+        dest: Local,
+    ) {
         // Support both `&(local.field...)` (Field projection prefix) and
         // `&(*local)` (reborrow of a reference, pure Deref).  In the latter
         // case the reference's own per-field values already describe the
         // pointee, so they are copied unchanged.
-        let only_field_deref = source_place.projection.iter().all(|p| {
-            matches!(
-                p.kind(),
-                ProjectionElem::Field(..) | ProjectionElem::Deref
-            )
-        });
+        let only_field_deref = source_place
+            .projection
+            .iter()
+            .all(|p| matches!(p.kind(), ProjectionElem::Field(..) | ProjectionElem::Deref));
         if !only_field_deref {
             return;
         }
@@ -597,8 +715,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // ADT borrows expose stable scalar fields to inlined methods.
         let empty_proj = source_place.projection.is_empty();
         let (mutable_adt, shared_adt) = match self.frame_body().local_decls[dest].ty.kind() {
-            TyKind::Ref(_, inner, mutability) if matches!(inner.kind(), TyKind::Adt(..)) =>
-                (*mutability == Mutability::Mut, *mutability == Mutability::Not),
+            TyKind::Ref(_, inner, mutability) if matches!(inner.kind(), TyKind::Adt(..)) => (
+                *mutability == Mutability::Mut,
+                *mutability == Mutability::Not,
+            ),
             _ => (false, false),
         };
         let keys: Vec<Vec<usize>> = self.field_paths(source_place.local);
@@ -636,7 +756,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         source_place: &Place<'tcx>,
         ref_val: &VmValue<'z3, 'tcx>,
     ) {
-        let Some(src_alloc_id) = self.path_state.current_frame.local_alloc.get(&source_place.local).copied() else {
+        let Some(src_alloc_id) = self
+            .path_state
+            .current_frame
+            .local_alloc
+            .get(&source_place.local)
+            .copied()
+        else {
             return;
         };
         let Some(ref_alloc_id) = ref_val.provenance_alloc_id() else {
@@ -684,28 +810,47 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .container_ptr_field(ty)
             .expect("materialize_vec_fields: container has no owning pointer field");
         self.set_field_value(local, ptr_path, ptr);
-        self.materialize_scalar_field_by_name(local, "len", VmValue::new(len.clone(), self.tcx.types.usize));
+        self.materialize_scalar_field_by_name(
+            local,
+            "len",
+            VmValue::new(len.clone(), self.tcx.types.usize),
+        );
         self.push_path_constraint(len.ge(&self.int(0)));
         // This modeled Vec has capacity equal to its source slice length.
         self.push_path_constraint(Int::mul(self.z3_ctx, &[&len, &elem_size]).le(&self.isize_max()));
     }
 
     /// Store a modeled scalar in its actual ADT field, descending through single-field wrappers.
-    pub(crate) fn materialize_scalar_field_by_name(&mut self, local: Local, name: &str, value: VmValue<'z3, 'tcx>) {
+    pub(crate) fn materialize_scalar_field_by_name(
+        &mut self,
+        local: Local,
+        name: &str,
+        value: VmValue<'z3, 'tcx>,
+    ) {
         let mut ty = self.frame_body().local_decls[local].ty;
         let mut path = Vec::new();
         for _ in 0..MAX_FIELD_DEPTH {
-            let TyKind::Adt(adt, args) = ty.kind() else { return };
-            if !adt.is_struct() { return; }
+            let TyKind::Adt(adt, args) = ty.kind() else {
+                return;
+            };
+            if !adt.is_struct() {
+                return;
+            }
             let fields = &adt.non_enum_variant().fields;
-            if let Some((index, field)) = fields.iter().enumerate().find(|(_, field)| field.name.as_str() == name) {
+            if let Some((index, field)) = fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name.as_str() == name)
+            {
                 if mir_utils::field_ty(self.tcx, field, args) == value.ty {
                     path.push(index);
                     self.set_field_value(local, path, value);
                 }
                 return;
             }
-            if fields.len() != 1 { return; }
+            if fields.len() != 1 {
+                return;
+            }
             let field = fields.iter().next().unwrap();
             ty = mir_utils::field_ty(self.tcx, field, args);
             path.push(0);
@@ -714,7 +859,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Return the symbolic term and Rust type of a const generic parameter.
     pub(crate) fn symbolic_const_generic(&self, index: u32) -> Option<(Int<'z3>, Ty<'tcx>)> {
-        let generics = self.tcx.generics_of(self.path_state.current_frame.current_def_id);
+        let generics = self
+            .tcx
+            .generics_of(self.path_state.current_frame.current_def_id);
         if index as usize >= generics.count() {
             return None;
         }
@@ -722,7 +869,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !matches!(param.kind, GenericParamDefKind::Const { .. }) {
             return None;
         }
-        let ty = self.tcx.type_of(param.def_id).instantiate_identity().skip_norm_wip();
+        let ty = self
+            .tcx
+            .type_of(param.def_id)
+            .instantiate_identity()
+            .skip_norm_wip();
         let value = TyConst::new_param(self.tcx, ParamConst::new(index, param.name));
         let term = Int::new_const(self.z3_ctx, format!("const_{:?}", MirConst::Ty(ty, value)));
         Some((term, ty))
@@ -784,7 +935,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 return term;
             }
         }
-        let name = format!("const_field_{}", format!("{val:?}").replace([':', '#', ' '], "_"));
+        let name = format!(
+            "const_field_{}",
+            format!("{val:?}").replace([':', '#', ' '], "_")
+        );
         Int::new_const(self.z3_ctx, name.as_str())
     }
 }

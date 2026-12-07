@@ -8,7 +8,10 @@ use crate::analysis::dataflow::graph::build_dataflow_graph_from_body;
 use crate::analysis::dataflow::*;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::{Body, Local}, ty::TyCtxt};
+use rustc_middle::{
+    mir::{Body, Local},
+    ty::TyCtxt,
+};
 
 pub struct DataflowAnalyzer<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -83,10 +86,11 @@ impl<'tcx> DataflowAnalyzer<'tcx> {
         for local_def_id in self.tcx.iter_local_def_id() {
             let def_kind = self.tcx.def_kind(local_def_id);
             if (matches!(def_kind, DefKind::Fn) || matches!(def_kind, DefKind::AssocFn))
-                && self.tcx.hir_maybe_body_owned_by(local_def_id).is_some() {
-                    let def_id = local_def_id.to_def_id();
-                    self.build_graph(def_id);
-                }
+                && self.tcx.hir_maybe_body_owned_by(local_def_id).is_some()
+            {
+                let def_id = local_def_id.to_def_id();
+                self.build_graph(def_id);
+            }
         }
     }
 

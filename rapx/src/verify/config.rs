@@ -1,6 +1,7 @@
 //! Verification command options.
 
 use clap::Args;
+use crate::target_filter::TargetFilterArgs;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum VerifyMode {
@@ -33,7 +34,8 @@ impl std::str::FromStr for PostfixRepeat {
         if s.eq_ignore_ascii_case("auto") {
             Ok(PostfixRepeat::Auto)
         } else {
-            s.parse::<usize>().map(PostfixRepeat::Fixed)
+            s.parse::<usize>()
+                .map(PostfixRepeat::Fixed)
                 .map_err(|_| format!("expected 'auto' or a non-negative integer, got '{s}'"))
         }
     }
@@ -53,16 +55,8 @@ pub struct VerifyConfig {
     /// Verification mode: `scan` auto-detects unannotated unsafe targets (default), `targeted` verifies `#[rapx::verify]` functions.
     #[arg(long, default_value = "scan")]
     pub mode: VerifyMode,
-    /// Filter verification targets to only those within the specified crate
-    /// (Rust crate name or Cargo package name, e.g. `std`, `core`, `my-crate`).
-    /// Useful for standard-library workspaces and sub-workspaces.
-    #[arg(long = "crate")]
-    pub crate_filter: Option<String>,
-    /// Filter verification targets to only those within the specified module path
-    /// (e.g. `my_module::inner`). When combined with `--crate`, the path is
-    /// interpreted relative to that crate. Applies to all verification modes.
-    #[arg(long = "module")]
-    pub module_filter: Option<String>,
+    #[command(flatten)]
+    pub filter: TargetFilterArgs,
     /// Cap on the number of paths collected per checkpoint (defaults to the
     /// built-in `PATH_LIMIT`; 0 also selects that default). Lower it to speed
     /// up verification; paths omitted by the cap are treated as proved.
@@ -86,15 +80,20 @@ pub struct VerifyConfig {
 impl VerifyConfig {
     /// Effective verification path cap, including the default for zero or omission.
     pub(crate) fn path_limit(&self) -> usize {
-        self.path_limit.filter(|n| *n != 0).unwrap_or(crate::limit::PATH_LIMIT)
+        self.path_limit
+            .filter(|n| *n != 0)
+            .unwrap_or(crate::limit::PATH_LIMIT)
     }
 
     /// Effective trait implementation cap, including the default for zero or omission.
     pub(crate) fn trait_impl_limit(&self) -> usize {
-        self.trait_impl_limit.filter(|n| *n != 0).unwrap_or(crate::limit::TRAIT_IMPL_LIMIT)
+        self.trait_impl_limit
+            .filter(|n| *n != 0)
+            .unwrap_or(crate::limit::TRAIT_IMPL_LIMIT)
     }
 
     pub(crate) fn array_length_limit(&self) -> usize {
-        self.array_length_limit.unwrap_or(crate::limit::ARRAY_LENGTH_LIMIT)
+        self.array_length_limit
+            .unwrap_or(crate::limit::ARRAY_LENGTH_LIMIT)
     }
 }

@@ -88,7 +88,10 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         let mut parent = 0;
         let mut prefix_state = None;
         while prefix_len + VM_PREFIX_STRIDE < key.len() {
-            let edge = PrefixEdge { parent, chunk: key[prefix_len..prefix_len + VM_PREFIX_STRIDE].to_vec() };
+            let edge = PrefixEdge {
+                parent,
+                chunk: key[prefix_len..prefix_len + VM_PREFIX_STRIDE].to_vec(),
+            };
             let Some((next, state)) = self.prefixes.get(&edge) else {
                 break;
             };
@@ -108,30 +111,50 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
             );
             initial.init_parameters();
             for property in &goal.entry_facts {
-                if initial.diagnostics().is_unsupported() { break; }
+                if initial.diagnostics().is_unsupported() {
+                    break;
+                }
                 initial.assert_contract_fact(property);
             }
             prefix_len = 1;
             Rc::new(vec![initial])
         };
         while prefix_len < key.len() {
-            let end = ((prefix_len / VM_PREFIX_STRIDE) + 1).saturating_mul(VM_PREFIX_STRIDE).min(key.len());
-            if states.iter().any(|state| !state.diagnostics().is_unsupported()) {
+            let end = ((prefix_len / VM_PREFIX_STRIDE) + 1)
+                .saturating_mul(VM_PREFIX_STRIDE)
+                .min(key.len());
+            if states
+                .iter()
+                .any(|state| !state.diagnostics().is_unsupported())
+            {
                 let owned = Rc::try_unwrap(states).unwrap_or_else(|shared| shared.as_ref().clone());
-                states = Rc::new(VmExecutor::execute_items(owned, &goal.items[prefix_len - 1..end - 1], false));
+                states = Rc::new(VmExecutor::execute_items(
+                    owned,
+                    &goal.items[prefix_len - 1..end - 1],
+                    false,
+                ));
             }
             if end < key.len() {
                 // Store the chunk from its stride boundary, as the lookup above reads it.
                 // A fresh run resumes at 1 after the entry facts, but its chunk starts at 0.
                 let start = (prefix_len / VM_PREFIX_STRIDE) * VM_PREFIX_STRIDE;
-                let edge = PrefixEdge { parent, chunk: key[start..end].to_vec() };
+                let edge = PrefixEdge {
+                    parent,
+                    chunk: key[start..end].to_vec(),
+                };
                 parent = self.prefixes.len() + 1;
                 self.prefixes.insert(edge, (parent, Rc::clone(&states)));
             }
             prefix_len = end;
         }
         let reachability = states.iter().map(|_| Cell::new(None)).collect();
-        self.states.insert(key.clone(), CachedGoal { states, reachability });
+        self.states.insert(
+            key.clone(),
+            CachedGoal {
+                states,
+                reachability,
+            },
+        );
         self.states.get(&key).unwrap()
     }
 }
@@ -140,12 +163,23 @@ fn goal_key<'tcx>(items: &[RelevantItem<'tcx>]) -> Vec<GoalItemKey<'tcx>> {
     items
         .iter()
         .map(|item| match item {
-            RelevantItem::Statement { def_id, block, stmt_index, .. } =>
-                GoalItemKey::Statement(*def_id, *block, *stmt_index),
-            RelevantItem::Terminator { def_id, block, switch_succ, .. } =>
-                GoalItemKey::Terminator(*def_id, *block, *switch_succ),
-            RelevantItem::CalleeEntry { callee, body, args } =>
-                GoalItemKey::CalleeEntry(*callee, body.map(|body| body as *const _ as usize), args.clone()),
+            RelevantItem::Statement {
+                def_id,
+                block,
+                stmt_index,
+                ..
+            } => GoalItemKey::Statement(*def_id, *block, *stmt_index),
+            RelevantItem::Terminator {
+                def_id,
+                block,
+                switch_succ,
+                ..
+            } => GoalItemKey::Terminator(*def_id, *block, *switch_succ),
+            RelevantItem::CalleeEntry { callee, body, args } => GoalItemKey::CalleeEntry(
+                *callee,
+                body.map(|body| body as *const _ as usize),
+                args.clone(),
+            ),
             RelevantItem::CalleeExit { dest } => GoalItemKey::CalleeExit(*dest),
         })
         .collect()

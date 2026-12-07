@@ -1,19 +1,16 @@
 //! Transmute / trait / size property checking for the symbolic VM.
 
-use crate::util::mir_utils;
 use crate::contract::{Property, PropertyArg};
+use crate::util::mir_utils;
 use rustc_middle::ty::{GenericArgKind, Ty, TyKind};
 
 use crate::verify::checkpoint::Checkpoint;
+use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
-use crate::verify::{
-    report::{CheckResult, UnknownReason},
-};
 
 use super::PropertyChecker;
 
 impl PropertyChecker {
-
     pub(super) fn check_valid_transmute<'z3, 'tcx>(
         &self,
         vm_state: &VmExecutor<'z3, 'tcx>,
@@ -35,7 +32,6 @@ impl PropertyChecker {
             _ => CheckResult::ProvedByRule,
         }
     }
-
 
     pub(super) fn check_trait<'z3, 'tcx>(
         &self,
@@ -79,12 +75,13 @@ impl PropertyChecker {
         let pred_iter = predicates.clauses.iter();
         for (predicate, _span) in pred_iter {
             if let rustc_middle::ty::ClauseKind::Trait(trait_ref) = predicate.kind().skip_binder()
-                && trait_ref.self_ty() == ty {
-                    let short_name = crate::util::name::short_fn_name(tcx, trait_ref.def_id());
-                    if short_name == trait_name {
-                        return CheckResult::ProvedByRule;
-                    }
+                && trait_ref.self_ty() == ty
+            {
+                let short_name = crate::util::name::short_fn_name(tcx, trait_ref.def_id());
+                if short_name == trait_name {
+                    return CheckResult::ProvedByRule;
                 }
+            }
         }
 
         // A `Copy` obligation that none of the fast-paths discharged is a
@@ -96,7 +93,6 @@ impl PropertyChecker {
         }
         CheckResult::Unknown(UnknownReason::Unimplemented)
     }
-
 
     pub(super) fn check_split_transmute<'z3, 'tcx>(
         &self,
@@ -146,17 +142,19 @@ impl PropertyChecker {
 
                 if Self::is_simd_vector(vm_state, d)
                     && let TyKind::Adt(_, args) = d.kind()
-                        && args
-                            .iter()
-                            .any(|a| matches!(a.kind(), GenericArgKind::Type(t) if t == s))
-                        {
-                            return CheckResult::ProvedByRule;
-                        }
+                    && args
+                        .iter()
+                        .any(|a| matches!(a.kind(), GenericArgKind::Type(t) if t == s))
+                {
+                    return CheckResult::ProvedByRule;
+                }
 
                 if !Self::all_bit_patterns_valid(d) {
                     return CheckResult::Failed;
                 }
-                let (Some(src_sz), Some(dst_sz)) = (Self::ty_size(vm_state, s), Self::ty_size(vm_state, d)) else {
+                let (Some(src_sz), Some(dst_sz)) =
+                    (Self::ty_size(vm_state, s), Self::ty_size(vm_state, d))
+                else {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 };
                 if src_sz == 0 || dst_sz == 0 {

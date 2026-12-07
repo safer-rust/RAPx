@@ -78,215 +78,216 @@ pub fn extract_summary<'tcx>(
     for (block_id, block_data) in body.basic_blocks.iter_enumerated() {
         let terminator = &block_data.rapx_terminator();
         if matches!(terminator.kind, TerminatorKind::Return) {
-                // Seek to the end of this block (before the terminator)
-                results.seek_to_block_end(block_id);
+            // Seek to the end of this block (before the terminator)
+            results.seek_to_block_end(block_id);
 
-                let state = results.get();
-                let analyzer = results.analysis();
-                let place_info = analyzer.place_info();
+            let state = results.get();
+            let analyzer = results.analysis();
+            let place_info = analyzer.place_info();
 
-                // Step 1: Collect all alias pairs at this return point
-                // We need to examine all aliases, not just those directly involving args/return
-                let mut all_pairs = Vec::new();
-                for (idx_i, idx_j) in state.get_all_alias_pairs() {
-                    if let (Some(place_i), Some(place_j)) =
-                        (place_info.get_place(idx_i), place_info.get_place(idx_j))
-                    {
-                        all_pairs.push((idx_i, idx_j, place_i, place_j));
+            // Step 1: Collect all alias pairs at this return point
+            // We need to examine all aliases, not just those directly involving args/return
+            let mut all_pairs = Vec::new();
+            for (idx_i, idx_j) in state.get_all_alias_pairs() {
+                if let (Some(place_i), Some(place_j)) =
+                    (place_info.get_place(idx_i), place_info.get_place(idx_j))
+                {
+                    all_pairs.push((idx_i, idx_j, place_i, place_j));
+                }
+            }
+
+            // Step 2: Initialize relevant_places with all places whose root is a parameter or return value
+            // Index 0 is return value, indices 1..=arg_count are arguments
+            let mut relevant_places = HashSet::new();
+            for idx in 0..place_info.num_places() {
+                if let Some(place) = place_info.get_place(idx)
+                    && place.root_local() <= arg_count
+                {
+                    relevant_places.insert(idx);
+                }
+            }
+
+            // Step 3: Expand relevant_places using transitive closure
+            // If a place aliases to a relevant place, it becomes relevant too
+            // This captures aliases that flow through temporary variables
+            // Example: _0 aliases _2, and _2 aliases _1.0, then _2 is relevant
+            const MAX_ITERATIONS: usize = 10;
+            for _iteration in 0..MAX_ITERATIONS {
+                let mut changed = false;
+                for &(idx_i, idx_j, _, _) in &all_pairs {
+                    // If one place is relevant and the other isn't, make the other relevant
+                    if relevant_places.contains(&idx_i) && !relevant_places.contains(&idx_j) {
+                        relevant_places.insert(idx_j);
+                        changed = true;
+                    }
+                    if relevant_places.contains(&idx_j) && !relevant_places.contains(&idx_i) {
+                        relevant_places.insert(idx_i);
+                        changed = true;
                     }
                 }
+                // Converged when no more places become relevant
+                if !changed {
+                    break;
+                }
+            }
 
-                // Step 2: Initialize relevant_places with all places whose root is a parameter or return value
-                // Index 0 is return value, indices 1..=arg_count are arguments
-                let mut relevant_places = HashSet::new();
-                for idx in 0..place_info.num_places() {
-                    if let Some(place) = place_info.get_place(idx)
-                        && place.root_local() <= arg_count {
-                            relevant_places.insert(idx);
-                        }
+            // Step 4: Collect candidate aliases from two sources
+            //
+            // We collect all potential aliases between parameters and return values into
+            // a candidate set, which will be filtered and compressed in Step 5.
+            //
+            // Two sources of candidates:
+            //   4.1: Aliases derived through bridge variables (indirect connections)
+            //   4.2: Aliases directly present in all_pairs (direct connections)
+            //
+            let mut candidate_aliases = std::collections::HashSet::new();
+
+            // Step 4.1: Derive aliases through bridge variables
+            //
+            // Problem: When analyzing complex nested structures (e.g., Vec::from_raw_parts_in),
+            // we may have aliases like:
+            //   - _0.0.0.0 ≈ _15 (deeply nested field aliases with temporary variable)
+            //   - _1 ≈ _15.0 (parameter aliases with field of temporary variable)
+            //
+            // Both sides are connected through the bridge variable _15, but:
+            //   1. _15 is a temporary (root > arg_count), so it won't appear in final summary
+            //   2. There's no direct alias between _0.x and _1 in all_pairs
+            //   3. Union-Find guarantees transitivity within all_pairs, but the connection
+            //      happens at different structural levels (parent vs child fields)
+            //
+            // Solution: For alias pairs connected through the same bridge variable where one
+            // side references the bridge's parent and the other references a child field,
+            // we derive a direct alias between the parameter/return places, compressing
+            // deep field paths to maintain precision while avoiding temporary variables.
+            //
+            // Example derivation:
+            //   Input:  _0.0.0.0 ≈ _15 (place_i ≈ place_j)
+            //           _1 ≈ _15.0 (place_k ≈ place_m)
+            //   Check:  place_j.root (15) == place_m.root (15) ✓ (same bridge)
+            //           _15 is prefix of _15.0 ✓ (parent-child relation)
+            //   Output: _0.0 ≈ _1 (compress _0's deep fields to first level)
+            //
+            for &(idx_i, idx_j, place_i, place_j) in &all_pairs {
+                if !relevant_places.contains(&idx_i) || !relevant_places.contains(&idx_j) {
+                    continue;
                 }
 
-                // Step 3: Expand relevant_places using transitive closure
-                // If a place aliases to a relevant place, it becomes relevant too
-                // This captures aliases that flow through temporary variables
-                // Example: _0 aliases _2, and _2 aliases _1.0, then _2 is relevant
-                const MAX_ITERATIONS: usize = 10;
-                for _iteration in 0..MAX_ITERATIONS {
-                    let mut changed = false;
-                    for &(idx_i, idx_j, _, _) in &all_pairs {
-                        // If one place is relevant and the other isn't, make the other relevant
-                        if relevant_places.contains(&idx_i) && !relevant_places.contains(&idx_j) {
-                            relevant_places.insert(idx_j);
-                            changed = true;
-                        }
-                        if relevant_places.contains(&idx_j) && !relevant_places.contains(&idx_i) {
-                            relevant_places.insert(idx_i);
-                            changed = true;
-                        }
-                    }
-                    // Converged when no more places become relevant
-                    if !changed {
-                        break;
-                    }
-                }
-
-                // Step 4: Collect candidate aliases from two sources
-                //
-                // We collect all potential aliases between parameters and return values into
-                // a candidate set, which will be filtered and compressed in Step 5.
-                //
-                // Two sources of candidates:
-                //   4.1: Aliases derived through bridge variables (indirect connections)
-                //   4.2: Aliases directly present in all_pairs (direct connections)
-                //
-                let mut candidate_aliases = std::collections::HashSet::new();
-
-                // Step 4.1: Derive aliases through bridge variables
-                //
-                // Problem: When analyzing complex nested structures (e.g., Vec::from_raw_parts_in),
-                // we may have aliases like:
-                //   - _0.0.0.0 ≈ _15 (deeply nested field aliases with temporary variable)
-                //   - _1 ≈ _15.0 (parameter aliases with field of temporary variable)
-                //
-                // Both sides are connected through the bridge variable _15, but:
-                //   1. _15 is a temporary (root > arg_count), so it won't appear in final summary
-                //   2. There's no direct alias between _0.x and _1 in all_pairs
-                //   3. Union-Find guarantees transitivity within all_pairs, but the connection
-                //      happens at different structural levels (parent vs child fields)
-                //
-                // Solution: For alias pairs connected through the same bridge variable where one
-                // side references the bridge's parent and the other references a child field,
-                // we derive a direct alias between the parameter/return places, compressing
-                // deep field paths to maintain precision while avoiding temporary variables.
-                //
-                // Example derivation:
-                //   Input:  _0.0.0.0 ≈ _15 (place_i ≈ place_j)
-                //           _1 ≈ _15.0 (place_k ≈ place_m)
-                //   Check:  place_j.root (15) == place_m.root (15) ✓ (same bridge)
-                //           _15 is prefix of _15.0 ✓ (parent-child relation)
-                //   Output: _0.0 ≈ _1 (compress _0's deep fields to first level)
-                //
-                for &(idx_i, idx_j, place_i, place_j) in &all_pairs {
-                    if !relevant_places.contains(&idx_i) || !relevant_places.contains(&idx_j) {
+                for &(idx_k, idx_m, place_k, place_m) in &all_pairs {
+                    if !relevant_places.contains(&idx_k) || !relevant_places.contains(&idx_m) {
                         continue;
                     }
 
-                    for &(idx_k, idx_m, place_k, place_m) in &all_pairs {
-                        if !relevant_places.contains(&idx_k) || !relevant_places.contains(&idx_m) {
-                            continue;
-                        }
+                    // Check if both alias pairs share the same bridge variable (by root)
+                    if place_j.root_local() != place_m.root_local() {
+                        continue;
+                    }
 
-                        // Check if both alias pairs share the same bridge variable (by root)
-                        if place_j.root_local() != place_m.root_local() {
-                            continue;
-                        }
+                    // Extract field paths for prefix checking
+                    let j_fields = extract_field_path(place_j);
+                    let m_fields = extract_field_path(place_m);
 
-                        // Extract field paths for prefix checking
-                        let j_fields = extract_field_path(place_j);
-                        let m_fields = extract_field_path(place_m);
+                    // Verify parent-child relationship (proper prefix, not sibling fields)
+                    // E.g., [] is prefix of [0], but [0] is NOT prefix of [1]
+                    if !is_field_prefix(&j_fields, &m_fields)
+                        && !is_field_prefix(&m_fields, &j_fields)
+                    {
+                        continue;
+                    }
 
-                        // Verify parent-child relationship (proper prefix, not sibling fields)
-                        // E.g., [] is prefix of [0], but [0] is NOT prefix of [1]
-                        if !is_field_prefix(&j_fields, &m_fields)
-                            && !is_field_prefix(&m_fields, &j_fields)
-                        {
-                            continue;
-                        }
+                    // Extract roots and fields from both sides
+                    let (root_i, mut fields_i) = extract_fields(place_i);
+                    let (root_k, fields_k) = extract_fields(place_k);
 
-                        // Extract roots and fields from both sides
-                        let (root_i, mut fields_i) = extract_fields(place_i);
-                        let (root_k, fields_k) = extract_fields(place_k);
+                    // Only derive aliases between parameters and return value
+                    if root_i > arg_count || root_k > arg_count {
+                        continue;
+                    }
 
-                        // Only derive aliases between parameters and return value
-                        if root_i > arg_count || root_k > arg_count {
-                            continue;
-                        }
+                    // Compress deep field paths to first level only
+                    // This balances precision (distinguishing struct fields) with
+                    // generality (avoiding over-specification)
+                    fields_i.reverse(); // extract_fields returns reversed order
+                    if fields_i.len() > 1 {
+                        fields_i = vec![fields_i[0]];
+                    }
 
-                        // Compress deep field paths to first level only
-                        // This balances precision (distinguishing struct fields) with
-                        // generality (avoiding over-specification)
-                        fields_i.reverse(); // extract_fields returns reversed order
-                        if fields_i.len() > 1 {
-                            fields_i = vec![fields_i[0]];
-                        }
+                    let mut fields_k_reversed = fields_k.clone();
+                    fields_k_reversed.reverse();
 
-                        let mut fields_k_reversed = fields_k.clone();
-                        fields_k_reversed.reverse();
+                    // Create the derived alias and add to candidates
+                    let mut alias = AliasPair::new(root_i, root_k);
+                    alias.lhs_fields = fields_i;
+                    alias.rhs_fields = fields_k_reversed;
 
-                        // Create the derived alias and add to candidates
-                        let mut alias = AliasPair::new(root_i, root_k);
+                    candidate_aliases.insert(alias);
+                }
+            }
+
+            // Step 4.2: Direct aliases from all_pairs
+            //
+            // Collect aliases that are directly present between parameters and return values
+            // in the Union-Find analysis results. These may overlap with derived aliases from
+            // Step 4.1, but duplicates are automatically handled by the HashSet.
+            //
+            for (idx_i, idx_j, place_i, place_j) in all_pairs {
+                if relevant_places.contains(&idx_i) && relevant_places.contains(&idx_j) {
+                    let (root_i, mut fields_i) = extract_fields(place_i);
+                    let (root_j, mut fields_j) = extract_fields(place_j);
+
+                    // Only include if both roots are parameters or return value
+                    if root_i <= arg_count && root_j <= arg_count {
+                        // Fields were collected from leaf to root, reverse them
+                        fields_i.reverse();
+                        fields_j.reverse();
+
+                        // Create field-sensitive AliasPair and add to candidates
+                        let mut alias = AliasPair::new(root_i, root_j);
                         alias.lhs_fields = fields_i;
-                        alias.rhs_fields = fields_k_reversed;
-
+                        alias.rhs_fields = fields_j;
                         candidate_aliases.insert(alias);
                     }
                 }
-
-                // Step 4.2: Direct aliases from all_pairs
-                //
-                // Collect aliases that are directly present between parameters and return values
-                // in the Union-Find analysis results. These may overlap with derived aliases from
-                // Step 4.1, but duplicates are automatically handled by the HashSet.
-                //
-                for (idx_i, idx_j, place_i, place_j) in all_pairs {
-                    if relevant_places.contains(&idx_i) && relevant_places.contains(&idx_j) {
-                        let (root_i, mut fields_i) = extract_fields(place_i);
-                        let (root_j, mut fields_j) = extract_fields(place_j);
-
-                        // Only include if both roots are parameters or return value
-                        if root_i <= arg_count && root_j <= arg_count {
-                            // Fields were collected from leaf to root, reverse them
-                            fields_i.reverse();
-                            fields_j.reverse();
-
-                            // Create field-sensitive AliasPair and add to candidates
-                            let mut alias = AliasPair::new(root_i, root_j);
-                            alias.lhs_fields = fields_i;
-                            alias.rhs_fields = fields_j;
-                            candidate_aliases.insert(alias);
-                        }
-                    }
-                }
-
-                // Step 5: Normalize and filter redundant aliases
-                //
-                // Step 5.1: Normalize alias order for consistent comparison
-                //
-                // Alias relationships are symmetric: (A, B) ≡ (B, A)
-                // However, without normalization, (3, 0.0.0) and (0.0, 3) would be
-                // treated as having different local pairs and cannot be compared for
-                // subsumption relationships.
-                //
-                // We normalize by ensuring left_local <= right_local, which allows
-                // the filter to recognize that (0.0, 3) subsumes (0.0.0, 3) even if
-                // the latter was originally collected as (3, 0.0.0).
-                //
-                let normalized_aliases: std::collections::HashSet<_> = candidate_aliases
-                    .iter()
-                    .map(|alias| {
-                        let mut normalized = alias.clone();
-                        if normalized.left_local > normalized.right_local {
-                            normalized.swap(); // Swap both locals and fields
-                        }
-                        normalized
-                    })
-                    .collect();
-
-                // Step 5.2: Filter redundant aliases
-                //
-                // The normalized candidate set may contain redundant aliases such as:
-                //   - Self-aliases: (0, 0), (1, 1)
-                //   - Prefix-subsumed aliases: (0.0, 1) subsumes (0.0.0, 1), (0.0.0.0, 1)
-                //   - Reversed but equivalent: (3, 0.0.0) and (0.0, 3) after normalization
-                //
-                // We filter these to produce a minimal, canonical summary that retains
-                // precision while avoiding over-specification.
-                //
-                let filtered_aliases = filter_redundant_aliases(normalized_aliases);
-                for alias in filtered_aliases.clone() {
-                    summary.add_alias(alias);
-                }
             }
+
+            // Step 5: Normalize and filter redundant aliases
+            //
+            // Step 5.1: Normalize alias order for consistent comparison
+            //
+            // Alias relationships are symmetric: (A, B) ≡ (B, A)
+            // However, without normalization, (3, 0.0.0) and (0.0, 3) would be
+            // treated as having different local pairs and cannot be compared for
+            // subsumption relationships.
+            //
+            // We normalize by ensuring left_local <= right_local, which allows
+            // the filter to recognize that (0.0, 3) subsumes (0.0.0, 3) even if
+            // the latter was originally collected as (3, 0.0.0).
+            //
+            let normalized_aliases: std::collections::HashSet<_> = candidate_aliases
+                .iter()
+                .map(|alias| {
+                    let mut normalized = alias.clone();
+                    if normalized.left_local > normalized.right_local {
+                        normalized.swap(); // Swap both locals and fields
+                    }
+                    normalized
+                })
+                .collect();
+
+            // Step 5.2: Filter redundant aliases
+            //
+            // The normalized candidate set may contain redundant aliases such as:
+            //   - Self-aliases: (0, 0), (1, 1)
+            //   - Prefix-subsumed aliases: (0.0, 1) subsumes (0.0.0, 1), (0.0.0.0, 1)
+            //   - Reversed but equivalent: (3, 0.0.0) and (0.0, 3) after normalization
+            //
+            // We filter these to produce a minimal, canonical summary that retains
+            // precision while avoiding over-specification.
+            //
+            let filtered_aliases = filter_redundant_aliases(normalized_aliases);
+            for alias in filtered_aliases.clone() {
+                summary.add_alias(alias);
+            }
+        }
     }
 
     summary

@@ -93,10 +93,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         if self.method_snapshot_matches(&snapshot) {
-            self.path_state.method_result_cache.push(CachedMethodResult {
-                snapshot,
-                result: result.z3_term.clone(),
-            });
+            self.path_state
+                .method_result_cache
+                .push(CachedMethodResult {
+                    snapshot,
+                    result: result.z3_term.clone(),
+                });
         }
     }
 
@@ -106,14 +108,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         receiver: &VmValue<'z3, 'tcx>,
     ) -> Option<Int<'z3>> {
         let provenance = receiver.provenance.as_ref()?;
-        self.path_state.method_result_cache.iter().rev().find_map(|entry| {
-            (entry.snapshot.method == method
-                && entry.snapshot.caller == self.path_state.current_frame.current_def_id
-                && entry.snapshot.receiver_alloc == provenance.alloc_id
-                && entry.snapshot.receiver_offset == provenance.offset
-                && self.method_snapshot_matches(&entry.snapshot))
-            .then(|| entry.result.clone())
-        })
+        self.path_state
+            .method_result_cache
+            .iter()
+            .rev()
+            .find_map(|entry| {
+                (entry.snapshot.method == method
+                    && entry.snapshot.caller == self.path_state.current_frame.current_def_id
+                    && entry.snapshot.receiver_alloc == provenance.alloc_id
+                    && entry.snapshot.receiver_offset == provenance.offset
+                    && self.method_snapshot_matches(&entry.snapshot))
+                .then(|| entry.result.clone())
+            })
     }
 
     fn method_snapshot_matches(&self, snapshot: &MethodSnapshot<'z3, 'tcx>) -> bool {
@@ -164,7 +170,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     fn method_owner_local(&self, receiver: &VmValue<'z3, 'tcx>) -> Option<Local> {
         let alloc = receiver.provenance_alloc_id()?;
-        self.path_state.current_frame
+        self.path_state
+            .current_frame
             .local_alloc
             .keys()
             .copied()
@@ -211,8 +218,13 @@ pub(super) fn stable_contract_query(tcx: TyCtxt<'_>, method: DefId) -> bool {
     let inputs = sig.inputs().skip_binder();
     if inputs.is_empty()
         || !matches!(inputs[0].kind(), TyKind::Ref(_, pointee, rustc_middle::ty::Mutability::Not) if matches!(pointee.kind(), TyKind::Adt(..)))
-        || inputs[1..].iter().any(|ty| !matches!(ty.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool))
-        || !matches!(sig.output().skip_binder().kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool)
+        || inputs[1..]
+            .iter()
+            .any(|ty| !matches!(ty.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool))
+        || !matches!(
+            sig.output().skip_binder().kind(),
+            TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool
+        )
     {
         return false;
     }

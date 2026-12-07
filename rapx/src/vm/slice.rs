@@ -3,20 +3,35 @@
 use rustc_middle::{mir::Local, ty::TyKind};
 use z3::ast::{Ast, Int};
 
-use crate::def_ids::{lang_api::{self, LangItem}, type_ids};
+use crate::def_ids::{
+    lang_api::{self, LangItem},
+    type_ids,
+};
 use crate::util::mir_utils;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Whether a declared index bound applies to this slice and index value.
-    pub(crate) fn has_matching_index_access_fact(&self, slice_val: &VmValue<'z3, 'tcx>, index_val: &VmValue<'z3, 'tcx>) -> bool {
-        let Some(slice_len) = self.len_from_value(slice_val) else { return false };
-        index_val.facts.index_bounds.as_deref().is_some_and(|facts| facts.iter().any(|fact| {
-            fact.slice_addr == slice_val.z3_term
-                && fact.slice_len == slice_len
-                && fact.index_term == index_val.z3_term
-        }))
+    pub(crate) fn has_matching_index_access_fact(
+        &self,
+        slice_val: &VmValue<'z3, 'tcx>,
+        index_val: &VmValue<'z3, 'tcx>,
+    ) -> bool {
+        let Some(slice_len) = self.len_from_value(slice_val) else {
+            return false;
+        };
+        index_val
+            .facts
+            .index_bounds
+            .as_deref()
+            .is_some_and(|facts| {
+                facts.iter().any(|fact| {
+                    fact.slice_addr == slice_val.z3_term
+                        && fact.slice_len == slice_len
+                        && fact.index_term == index_val.z3_term
+                })
+            })
     }
 
     /// Give a returned slice reference its own bounds while sharing its parent's storage.
@@ -82,21 +97,37 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(len.clone());
         }
         let elem_ty = alloc.element_ty.as_ty()?;
-        let TyKind::Array(_, count) = elem_ty.kind() else { return None };
+        let TyKind::Array(_, count) = elem_ty.kind() else {
+            return None;
+        };
         Some(self.const_len_term(count))
     }
 
     /// Resolve `core::ops::IndexRange::len()` as `end - start`.
     pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        let TyKind::Adt(adt_def, _) = val.ty.kind() else { return None };
+        let TyKind::Adt(adt_def, _) = val.ty.kind() else {
+            return None;
+        };
         if !type_ids::is_index_range(adt_def.did()) {
             return None;
         }
         let alloc_id = val.provenance_alloc_id()?;
-        let field_index = |name| adt_def.non_enum_variant().fields.iter().position(|field| field.name.as_str() == name);
+        let field_index = |name| {
+            adt_def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .position(|field| field.name.as_str() == name)
+        };
         let values = &self.content(alloc_id).values;
-        let start = values.get(&(val.ty, vec![field_index("start")?]))?.z3_term.clone();
-        let end = values.get(&(val.ty, vec![field_index("end")?]))?.z3_term.clone();
+        let start = values
+            .get(&(val.ty, vec![field_index("start")?]))?
+            .z3_term
+            .clone();
+        let end = values
+            .get(&(val.ty, vec![field_index("end")?]))?
+            .z3_term
+            .clone();
         Some(Int::sub(self.z3_ctx, &[&end, &start]))
     }
 
@@ -112,7 +143,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
             ty = *inner;
         }
-        if matches!(ty.kind(), TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)) {
+        if matches!(
+            ty.kind(),
+            TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)
+        ) {
             self.slice_len_of_alloc(val.provenance_alloc_id()?)
         } else {
             None

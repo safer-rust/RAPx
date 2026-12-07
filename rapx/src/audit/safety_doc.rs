@@ -7,29 +7,37 @@ use crate::audit::safety_doc::{
     model::AuditReport,
     output::output_console,
 };
+use crate::target_filter::TargetFilterArgs;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
 
-/// Audits `# Safety` documentation coverage for all unsafe APIs (`unsafe fn`, `unsafe method`,
-/// `unsafe trait fn`, and `unsafe trait`) in the target crate and logs a Markdown report.
+/// Audit `# Safety` documentation for unsafe APIs in the selected crate and module.
 pub struct SafetyDocAudit<'tcx> {
     tcx: TyCtxt<'tcx>,
+    filter: TargetFilterArgs,
 }
 
 impl<'tcx> SafetyDocAudit<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
-        Self { tcx }
+    pub fn new(tcx: TyCtxt<'tcx>, filter: TargetFilterArgs) -> Self {
+        Self { tcx, filter }
     }
 
     pub fn run(&mut self) {
+        if let Some(filter) = self.filter.crate_filter.as_deref()
+            && !self.filter.as_filter().crate_matches(self.tcx, LOCAL_CRATE)
+        {
+            rap_warn!("[rapx::audit] --crate \"{filter}\" matched no targets");
+            return;
+        }
         let crate_name = self.tcx.crate_name(LOCAL_CRATE).as_str().to_string();
-        let mut visitor = DocAuditVisitor::new(self.tcx);
+        let mut visitor = DocAuditVisitor::new(self.tcx, self.filter.module_filter.clone());
         self.tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
+        let entries = visitor.into_entries();
+        if let Some(filter) = self.filter.module_filter.as_deref() && entries.is_empty() {
+            rap_warn!("[rapx::audit] --module \"{filter}\" matched no unsafe APIs in the crate");
+        }
 
-        let report = AuditReport {
-            crate_name,
-            entries: visitor.into_entries(),
-        };
+        let report = AuditReport { crate_name, entries };
 
         let summary = report.summarize();
         output_console(&summary);

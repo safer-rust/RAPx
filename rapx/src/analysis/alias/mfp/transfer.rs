@@ -61,12 +61,13 @@ pub fn transfer_assign<'tcx>(
     // Gen: add alias lv ≈ rv if rv is a place
     if let Some(rv_id) = operand_to_place_id(rv)
         && let Some(rv_idx) = place_info.get_index(&rv_id)
-            && place_info.may_drop(rv_idx) {
-                state.union(lv_idx, rv_idx);
+        && place_info.may_drop(rv_idx)
+    {
+        state.union(lv_idx, rv_idx);
 
-                // Sync fields if both have fields
-                sync_fields(state, &lv_id, &rv_id, place_info);
-            }
+        // Sync fields if both have fields
+        sync_fields(state, &lv_id, &rv_id, place_info);
+    }
 }
 
 /// Transfer function for reference: lv = &rv
@@ -123,22 +124,20 @@ pub fn transfer_aggregate<'tcx>(
 
             if let Some(lv_field_idx) = place_info.get_index(&lv_field_id)
                 && let Some(rv_idx) = place_info.get_index(&rv_id)
-                    && place_info.may_drop(lv_field_idx) && place_info.may_drop(rv_idx) {
-                        state.union(lv_field_idx, rv_idx);
+                && place_info.may_drop(lv_field_idx)
+                && place_info.may_drop(rv_idx)
+            {
+                state.union(lv_field_idx, rv_idx);
 
-                        // Sync nested fields
-                        sync_fields(state, &lv_field_id, &rv_id, place_info);
-                    }
+                // Sync nested fields
+                sync_fields(state, &lv_field_id, &rv_id, place_info);
+            }
         }
     }
 }
 
 /// Transfer function for function call
-pub fn transfer_call<'tcx>(
-    state: &mut AliasDomain,
-    ret: Place<'tcx>,
-    place_info: &PlaceInfo,
-) {
+pub fn transfer_call<'tcx>(state: &mut AliasDomain, ret: Place<'tcx>, place_info: &PlaceInfo) {
     let ret_id = mir_place_to_place_id(ret);
 
     // Kill: remove old aliases for return value and all its fields
@@ -151,12 +150,7 @@ pub fn transfer_call<'tcx>(
 
 /// Synchronize field aliases
 /// If lv and rv are aliased, ensure all their corresponding fields are also aliased
-pub fn sync_fields(
-    state: &mut AliasDomain,
-    lv: &PlaceId,
-    rv: &PlaceId,
-    place_info: &PlaceInfo,
-) {
+pub fn sync_fields(state: &mut AliasDomain, lv: &PlaceId, rv: &PlaceId, place_info: &PlaceInfo) {
     // Recursively sync fields up to a reasonable depth
     const MAX_SYNC_DEPTH: usize = 3;
     sync_fields_recursive(state, lv, rv, place_info, 0, MAX_SYNC_DEPTH);
@@ -187,18 +181,20 @@ fn sync_fields_recursive(
             place_info.get_index(&rv_field),
         ) {
             // Both fields exist and may drop, union them
-            if place_info.may_drop(lv_field_idx) && place_info.may_drop(rv_field_idx)
-                && state.union(lv_field_idx, rv_field_idx) {
-                    // If union succeeded (they weren't already aliased), recurse
-                    sync_fields_recursive(
-                        state,
-                        &lv_field,
-                        &rv_field,
-                        place_info,
-                        depth + 1,
-                        max_depth,
-                    );
-                }
+            if place_info.may_drop(lv_field_idx)
+                && place_info.may_drop(rv_field_idx)
+                && state.union(lv_field_idx, rv_field_idx)
+            {
+                // If union succeeded (they weren't already aliased), recurse
+                sync_fields_recursive(
+                    state,
+                    &lv_field,
+                    &rv_field,
+                    place_info,
+                    depth + 1,
+                    max_depth,
+                );
+            }
         } else {
             // If either field doesn't exist, no more fields to sync
             break;

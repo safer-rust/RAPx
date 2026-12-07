@@ -2,7 +2,9 @@ use super::chain::*;
 use super::{
     SafetyFlowAnalysis, safetyflow_graph::SafetyFlowGraph, safetyflow_unit::BasicUnitCounts,
 };
-use crate::util::{draw_dot::render_dot_graphs, fn_info::*, name::get_cleaned_def_path_name, show_mir::display_mir};
+use crate::util::{
+    draw_dot::render_dot_graphs, fn_info::*, name::get_cleaned_def_path_name, show_mir::display_mir,
+};
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::ty::Visibility;
 use rustc_span::Symbol;
@@ -54,10 +56,9 @@ impl<'tcx> SafetyFlowAnalysis<'tcx> {
                     if chain.len() > 1 {
                         return true;
                     }
-                    if chain.len() == 1
-                        && get_fn_safety(self.tcx, def_id) == Safety::Unsafe {
-                            return true;
-                        }
+                    if chain.len() == 1 && get_fn_safety(self.tcx, def_id) == Safety::Unsafe {
+                        return true;
+                    }
                     false
                 })
                 .collect();

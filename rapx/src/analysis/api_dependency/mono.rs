@@ -4,8 +4,8 @@ use super::graph::TyWrapper;
 use super::utils::{self, fn_sig_with_generic_args};
 use crate::compat;
 use crate::compat::GenericArgsRef;
-use crate::util::def_path::path_str_def_id;
 use crate::limit::MAX_STEP_SET_SIZE;
+use crate::util::def_path::path_str_def_id;
 use crate::{rap_debug, rap_trace};
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -14,9 +14,7 @@ use crate::def_ids::lang_api::{self, LangItem};
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
 use rustc_infer::traits::{ImplSource, Obligation, ObligationCause};
-use rustc_middle::ty::{
-    self, GenericArgKind, Ty, TyCtxt, TypeVisitableExt, TypingEnv,
-};
+use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
 use rustc_type_ir::InferCtxtLike;

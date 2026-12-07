@@ -18,10 +18,12 @@ pub(crate) struct CopyFlow {
 
 /// The fixed argument flow of compiler and standard-library copy functions.
 pub(crate) fn direct_copy_flow(tcx: TyCtxt<'_>, callee: DefId) -> Option<CopyFlow> {
-    (intrinsic_api::is_ptr_copy(tcx, callee) || diagnostic_api::is_ptr_copy(tcx, callee)).then_some(CopyFlow {
-        source_arg: 0,
-        destination_arg: 1,
-    })
+    (intrinsic_api::is_ptr_copy(tcx, callee) || diagnostic_api::is_ptr_copy(tcx, callee)).then_some(
+        CopyFlow {
+            source_arg: 0,
+            destination_arg: 1,
+        },
+    )
 }
 
 /// Copy flow at this callee, including wrappers whose source and destination

@@ -7,14 +7,17 @@ use rustc_middle::{
 };
 use z3::ast::{Array, Ast, Int};
 
-use crate::compat::{FxHashMap, FxHashSet};
 pub(crate) use super::VmExecutor;
 use super::diagnostics::ActiveMirLocation;
 pub(crate) use super::{
     constraints::Constraints,
     frame::{FrameState, InlineCtx, SavedCallerFrame},
-    value::{IndexBoundFact, OffsetKind, Provenance, ValueFacts, ValueSource, VmValue, shared_ref_is_read_only},
+    value::{
+        IndexBoundFact, OffsetKind, Provenance, ValueFacts, ValueSource, VmValue,
+        shared_ref_is_read_only,
+    },
 };
+use crate::compat::{FxHashMap, FxHashSet};
 
 /// Reserved field-path index for array repeats, not a valid element bound.
 pub(crate) const ARRAY_INDEX_MAX: usize = usize::MAX;
@@ -79,7 +82,6 @@ impl<'tcx> ElementTy<'tcx> {
             ElementTy::Generic => None,
         }
     }
-
 }
 
 impl<'tcx> From<Option<Ty<'tcx>>> for ElementTy<'tcx> {
@@ -108,7 +110,11 @@ pub(crate) struct ElementPointerFacts<'z3, 'tcx> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AllocBoundFact<'z3, 'tcx> {
     /// Object bound; `len` is present only for slices and strings.
-    Object { address: Int<'z3>, ty: Ty<'tcx>, len: Option<Int<'z3>> },
+    Object {
+        address: Int<'z3>,
+        ty: Ty<'tcx>,
+        len: Option<Int<'z3>>,
+    },
     /// Byte range beginning at `address` with length `size`.
     Bytes { address: Int<'z3>, size: Int<'z3> },
 }
@@ -293,8 +299,15 @@ pub(crate) struct RawOwnerShare {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    pub(crate) fn ownership_share(&self, value: &VmValue<'z3, 'tcx>, owner: DefId) -> Option<usize> {
-        let transfer = self.path_state.raw_owner_shares.get(value.facts.into_raw_id?)?;
+    pub(crate) fn ownership_share(
+        &self,
+        value: &VmValue<'z3, 'tcx>,
+        owner: DefId,
+    ) -> Option<usize> {
+        let transfer = self
+            .path_state
+            .raw_owner_shares
+            .get(value.facts.into_raw_id?)?;
         (transfer.owner == owner
             && value
                 .provenance_alloc_id()
@@ -304,13 +317,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn has_available_transfer(&self, alloc_id: AllocId) -> bool {
         let root = self.root_alloc(alloc_id);
-        self.path_state.raw_owner_shares
+        self.path_state
+            .raw_owner_shares
             .iter()
             .any(|transfer| transfer.alloc_id == root && transfer.remaining_shares > 0)
     }
 
     pub(crate) fn begin_ownership_transfer(&mut self, local: Local, owner: DefId) {
-        let Some(alloc_id) = self.local_value(local).and_then(|value| value.provenance_alloc_id()) else {
+        let Some(alloc_id) = self
+            .local_value(local)
+            .and_then(|value| value.provenance_alloc_id())
+        else {
             return;
         };
         let id = self.path_state.raw_owner_shares.len();
@@ -343,7 +360,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let Some(id) = value.facts.into_raw_id
         {
             self.path_state.raw_owner_shares[id].remaining_shares =
-                self.path_state.raw_owner_shares[id].remaining_shares.saturating_sub(1);
+                self.path_state.raw_owner_shares[id]
+                    .remaining_shares
+                    .saturating_sub(1);
         }
         if may_free && let Some(alloc_id) = value.provenance_alloc_id() {
             let root = self.root_alloc(alloc_id);
@@ -400,7 +419,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> (AllocId, Int<'z3>) {
         let id = AllocId(self.path_state.mem_units.len());
         let base = {
-            let prefix = if matches!(kind, AllocKind::External { .. } | AllocKind::Allocator { .. }) { "ext" } else { "heap" };
+            let prefix = if matches!(
+                kind,
+                AllocKind::External { .. } | AllocKind::Allocator { .. }
+            ) {
+                "ext"
+            } else {
+                "heap"
+            };
             let name = format!("{prefix}_{}", id.0);
             Int::new_const(self.z3_ctx, name.as_str())
         };
@@ -440,9 +466,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Whether a contract established UTF-8 validity for this exact byte range.
     pub(crate) fn is_utf8_trusted(&self, id: AllocId, start: &Int<'z3>, len: &Int<'z3>) -> bool {
-        self.content(id).facts.utf8_trusted.iter().any(|(trusted_start, trusted_len)| {
-            self.path_implies(&start._eq(trusted_start)) && self.path_implies(&len._eq(trusted_len))
-        })
+        self.content(id)
+            .facts
+            .utf8_trusted
+            .iter()
+            .any(|(trusted_start, trusted_len)| {
+                self.path_implies(&start._eq(trusted_start))
+                    && self.path_implies(&len._eq(trusted_len))
+            })
     }
 
     /// The ultimate root allocation, following `parent` chains (sub-allocations
@@ -468,8 +499,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut current = id;
         for _ in 0..self.path_state.mem_units.len() {
             let alloc = self.alloc(current);
-            if alloc.dead { return true; }
-            let Some(parent) = alloc.parent else { return false };
+            if alloc.dead {
+                return true;
+            }
+            let Some(parent) = alloc.parent else {
+                return false;
+            };
             current = parent;
         }
         false

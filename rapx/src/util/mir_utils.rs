@@ -1,6 +1,6 @@
-use crate::compat::MirTerminatorExt as _;
-use crate::analysis::dataflow::closure;
 use crate::analysis::dataflow::call_summary::effects::has_registered_effect;
+use crate::analysis::dataflow::closure;
+use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, GenericArgsRef};
 use crate::def_ids::{
     diagnostic_api, intrinsic_api,
@@ -20,8 +20,9 @@ use rustc_middle::{
         TerminatorKind,
     },
     ty::{
-        ConstKind, FieldDef, GenericArgKind, GenericArgs, GenericParamDefKind,
-        Instance, PseudoCanonicalInput, ScalarInt, Ty, TyCtxt, TyKind, TypeFlags, TypeVisitableExt, TypingEnv,
+        ConstKind, FieldDef, GenericArgKind, GenericArgs, GenericParamDefKind, Instance,
+        PseudoCanonicalInput, ScalarInt, Ty, TyCtxt, TyKind, TypeFlags, TypeVisitableExt,
+        TypingEnv,
     },
 };
 use rustc_span::{DUMMY_SP, Symbol};
@@ -36,9 +37,7 @@ pub(crate) fn pointee_ty<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         TyKind::RawPtr(ty, _) | TyKind::Ref(_, ty, _) => Some(*ty),
         // `NonNull<T>` is a raw-pointer wrapper; unwrap it so pointer-arith
         // effects (`NonNull::add`/`sub`/`offset`) keep their provenance.
-        TyKind::Adt(adt, args) if type_ids::is_std_nonnull(adt.did()) => {
-            args.types().next()
-        }
+        TyKind::Adt(adt, args) if type_ids::is_std_nonnull(adt.did()) => args.types().next(),
         _ => None,
     }
 }
@@ -193,10 +192,22 @@ pub(crate) fn type_param_impl_tys<'tcx>(
                     && requested_args
                         .iter()
                         .skip(1)
-                        .zip(tcx.impl_trait_ref(*impl_def_id).skip_binder().args.iter().skip(1))
+                        .zip(
+                            tcx.impl_trait_ref(*impl_def_id)
+                                .skip_binder()
+                                .args
+                                .iter()
+                                .skip(1),
+                        )
                         .all(|(requested, implemented)| match implemented.kind() {
-                            GenericArgKind::Type(ty) if matches!(ty.kind(), TyKind::Param(_)) => true,
-                            GenericArgKind::Const(ct) if matches!(ct.kind(), ConstKind::Param(_)) => true,
+                            GenericArgKind::Type(ty) if matches!(ty.kind(), TyKind::Param(_)) => {
+                                true
+                            }
+                            GenericArgKind::Const(ct)
+                                if matches!(ct.kind(), ConstKind::Param(_)) =>
+                            {
+                                true
+                            }
                             _ => requested == implemented,
                         })
             })
@@ -443,7 +454,9 @@ pub(crate) fn has_rapx_attr(tcx: TyCtxt<'_>, def_id: LocalDefId, name: Symbol) -
     let rapx = Symbol::intern("rapx");
     let attrs = tcx.hir_attrs(hir_id);
 
-    attrs.iter().any(|attr| crate::compat::attribute_path_matches(attr, &[rapx, name]))
+    attrs
+        .iter()
+        .any(|attr| crate::compat::attribute_path_matches(attr, &[rapx, name]))
 }
 
 pub fn has_rapx_verify_attr(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
@@ -550,7 +563,8 @@ pub fn blocks_reachable_after_call(
 ) -> HashSet<BasicBlock> {
     let body = tcx.optimized_mir(caller);
     let mut starts = Vec::new();
-    if let TerminatorKind::Call { target, .. } = &body.basic_blocks[call_block].rapx_terminator().kind
+    if let TerminatorKind::Call { target, .. } =
+        &body.basic_blocks[call_block].rapx_terminator().kind
         && let Some(target) = target
     {
         starts.push(*target);
@@ -966,8 +980,12 @@ pub(crate) fn eval_array_len<'tcx>(
 /// Whether an array nested in this type has a const-generic length.
 pub(crate) fn has_symbolic_array_length(ty: Ty<'_>) -> bool {
     match ty.kind() {
-        TyKind::Array(element, len) => len.has_type_flags(TypeFlags::HAS_CT_PARAM) || has_symbolic_array_length(*element),
-        TyKind::Slice(element) | TyKind::Ref(_, element, _) | TyKind::RawPtr(element, _) => has_symbolic_array_length(*element),
+        TyKind::Array(element, len) => {
+            len.has_type_flags(TypeFlags::HAS_CT_PARAM) || has_symbolic_array_length(*element)
+        }
+        TyKind::Slice(element) | TyKind::Ref(_, element, _) | TyKind::RawPtr(element, _) => {
+            has_symbolic_array_length(*element)
+        }
         TyKind::Tuple(fields) => fields.iter().any(has_symbolic_array_length),
         _ => false,
     }
@@ -1085,18 +1103,27 @@ pub fn field_ty<'tcx>(
 }
 
 /// Resolve a field-index path against its root type, including `Some`/`Ok` wrappers.
-pub(crate) fn projected_field_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>, path: &[usize]) -> Option<Ty<'tcx>> {
+pub(crate) fn projected_field_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut ty: Ty<'tcx>,
+    path: &[usize],
+) -> Option<Ty<'tcx>> {
     for &index in path {
         ty = match ty.peel_refs().kind() {
             TyKind::Adt(adt, args) => {
                 let variant = if adt.is_enum() {
                     adt.variants().iter().find(|variant| {
-                        matches!(variant.name.as_str(), "Some" | "Ok") && variant.fields.len() > index
+                        matches!(variant.name.as_str(), "Some" | "Ok")
+                            && variant.fields.len() > index
                     })?
                 } else {
                     adt.non_enum_variant()
                 };
-                field_ty(tcx, variant.fields.get(rustc_abi::FieldIdx::from_usize(index))?, args)
+                field_ty(
+                    tcx,
+                    variant.fields.get(rustc_abi::FieldIdx::from_usize(index))?,
+                    args,
+                )
             }
             TyKind::Tuple(fields) => *fields.get(index)?,
             _ => return None,
@@ -1300,11 +1327,11 @@ pub fn collect_all_const_bytes_worklist<'tcx>(
         for data in body.basic_blocks.iter() {
             let terminator = &data.rapx_terminator();
             if let TerminatorKind::Call {
-                    destination,
-                    func,
-                    args,
-                    ..
-                } = &terminator.kind
+                destination,
+                func,
+                args,
+                ..
+            } = &terminator.kind
             {
                 let dlocal = destination.local;
                 if dlocal != local {
@@ -1315,8 +1342,7 @@ pub fn collect_all_const_bytes_worklist<'tcx>(
                 }
                 if dep_callee_def_id(func).is_some_and(|d| {
                     tcx.is_diagnostic_item(Symbol::intern("box_assume_init_into_vec_unsafe"), d)
-                })
-                    && let Some(box_op) = args.first()
+                }) && let Some(box_op) = args.first()
                     && let Operand::Copy(p) | Operand::Move(p) = &box_op.node
                     && p.projection.is_empty()
                 {
@@ -1434,8 +1460,8 @@ fn aggregate_op_is_nonzero<'tcx>(
             for data in body.basic_blocks.iter() {
                 let terminator = &data.rapx_terminator();
                 if let TerminatorKind::Call {
-                        destination, func, ..
-                    } = &terminator.kind
+                    destination, func, ..
+                } = &terminator.kind
                     && destination.local == p.local
                     && destination.projection.is_empty()
                 {
@@ -1465,8 +1491,7 @@ fn fn_always_returns_nonzero<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> b
     let mut has_return = false;
     for bb_data in callee_body.basic_blocks.iter() {
         let terminator = &bb_data.rapx_terminator();
-        if matches!(terminator.kind, TerminatorKind::Return)
-        {
+        if matches!(terminator.kind, TerminatorKind::Return) {
             has_return = true;
         }
         for stmt in &bb_data.statements {

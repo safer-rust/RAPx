@@ -34,8 +34,8 @@ use self::slot::{AbstractLoc, Slot};
 
 use crate::analysis::alias::default::types::ValueKind;
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::util::def_use::{PlaceBaseKey, PlaceKey};
 use crate::limit::MAX_VALUES_PER_PATH;
+use crate::util::def_use::{PlaceBaseKey, PlaceKey};
 
 /// Unified points-to and value-flow graph.
 ///
@@ -470,7 +470,8 @@ impl PtsGraph {
                     continue;
                 }
                 if self.may_alias(*idx_a, *idx_b) {
-                    let mut pair = crate::analysis::alias::AliasPair::new(slot_a.local, slot_b.local);
+                    let mut pair =
+                        crate::analysis::alias::AliasPair::new(slot_a.local, slot_b.local);
                     pair.lhs_fields = fields_a.clone();
                     pair.rhs_fields = fields_b.clone();
                     pairs.add_alias(pair);
@@ -605,9 +606,10 @@ impl PtsGraph {
         loop {
             if let Some(idx) = self.slot_index.get(&slot)
                 && let Some(first_loc) = self.points_to.get(*idx).and_then(|set| set.iter().next())
-                    && let AbstractLoc::Slot(target) = first_loc {
-                        return Some(Self::slot_to_place_key(target));
-                    }
+                && let AbstractLoc::Slot(target) = first_loc
+            {
+                return Some(Self::slot_to_place_key(target));
+            }
             if slot.fields.is_empty() {
                 return None;
             }

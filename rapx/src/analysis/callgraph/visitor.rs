@@ -1,5 +1,5 @@
-use crate::compat::MirTerminatorExt as _;
 use super::default::CallGraph;
+use crate::compat::MirTerminatorExt as _;
 use crate::util::mir_utils::dep_callee_def_id;
 use crate::util::resolve::{self, instance_def_id, resolve_callee_instance};
 use rustc_hir::def_id::DefId;
@@ -29,11 +29,8 @@ impl<'b, 'tcx> CallGraphVisitor<'b, 'tcx> {
 
     fn add_fn_call(&mut self, callee_def_id: DefId, terminator: &'tcx mir::Terminator<'tcx>) {
         self.call_graph_info.register_fn(callee_def_id);
-        self.call_graph_info.add_function_call(
-            self.def_id,
-            callee_def_id,
-            Some(terminator),
-        );
+        self.call_graph_info
+            .add_function_call(self.def_id, callee_def_id, Some(terminator));
     }
 
     fn handle_fn_call(

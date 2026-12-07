@@ -1,7 +1,10 @@
 //! Solver strategies for VM and property queries.
 
 use crate::compat::FxHashSet;
-use z3::{AstKind, Config, Context, DeclKind, Params, SatResult, Solver, Tactic, ast::{Ast, Bool, Dynamic}};
+use z3::{
+    AstKind, Config, Context, DeclKind, Params, SatResult, Solver, Tactic,
+    ast::{Ast, Bool, Dynamic},
+};
 
 /// First try a weaker formula for a proof and a stronger, specialized
 /// formula for a witness. All inconclusive attempts fall through to the

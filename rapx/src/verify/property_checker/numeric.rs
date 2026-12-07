@@ -4,12 +4,10 @@
 //! `assert_all` plus guarded Euclidean-division identities for mathematical
 //! contract expressions. Machine-integer relations come from the VM itself.
 
+use crate::contract::{BinOp, ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp};
 use crate::def_ids::intrinsic_api;
 use crate::verify::call_summary;
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{
-    ContractExpr, BinOp, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,
-};
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::Operand;
@@ -96,7 +94,11 @@ impl PropertyChecker {
             .is_some_and(|name| name.as_str() == "float_to_int_unchecked")
             && let (Some(input), Some(dest)) = (checkpoint.args.first(), checkpoint.destination)
             && call_summary::constant_float_to_int(
-                vm_state.tcx, input, vm_state.frame_body().local_decls[dest].ty).is_some()
+                vm_state.tcx,
+                input,
+                vm_state.frame_body().local_decls[dest].ty,
+            )
+            .is_some()
         {
             return CheckResult::ProvedByRule;
         }
@@ -152,22 +154,31 @@ impl PropertyChecker {
         if !place.projection.is_empty() {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let Some((elem_ty, len)) = vm_state.simd_lane_type(vm_state.frame_body().local_decls[place.local].ty) else {
+        let Some((elem_ty, len)) =
+            vm_state.simd_lane_type(vm_state.frame_body().local_decls[place.local].ty)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let Some(layout) = vm_state.integer_layout(elem_ty) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let all_ones = if layout.signed { Int::from_i64(vm_state.z3_ctx, -1) } else { layout.max(vm_state.z3_ctx) };
+        let all_ones = if layout.signed {
+            Int::from_i64(vm_state.z3_ctx, -1)
+        } else {
+            layout.max(vm_state.z3_ctx)
+        };
         let mut invalid = Vec::with_capacity(len);
         for index in 0..len {
             let Some(lane) = vm_state.field_value(place.local, &[0, index]) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            invalid.push(Bool::and(vm_state.z3_ctx, &[
-                &lane.z3_term._eq(&vm_state.int(0)).not(),
-                &lane.z3_term._eq(&all_ones).not(),
-            ]));
+            invalid.push(Bool::and(
+                vm_state.z3_ctx,
+                &[
+                    &lane.z3_term._eq(&vm_state.int(0)).not(),
+                    &lane.z3_term._eq(&all_ones).not(),
+                ],
+            ));
         }
         let solver = Solver::new(vm_state.z3_ctx);
         vm_state.assert_all(&solver);
@@ -285,10 +296,7 @@ impl PropertyChecker {
 
     fn expr_has_mul<'tcx>(&self, expr: &ContractExpr<'tcx>) -> bool {
         match expr {
-            ContractExpr::Binary {
-                op: BinOp::Mul,
-                ..
-            } => true,
+            ContractExpr::Binary { op: BinOp::Mul, .. } => true,
             ContractExpr::Binary { lhs, rhs, .. } => {
                 self.expr_has_mul(lhs) || self.expr_has_mul(rhs)
             }

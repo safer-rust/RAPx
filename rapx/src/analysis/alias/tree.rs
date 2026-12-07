@@ -12,9 +12,9 @@
 //! chain (`flow_xor_violation` in `vm/alias.rs`), so this static forest is not
 //! consulted for live-value grouping.
 
+use super::hazard as alias_hazard;
 use crate::compat::MirTerminatorExt as _;
 use crate::util::mir_utils;
-use super::hazard as alias_hazard;
 use rustc_hash::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -107,7 +107,10 @@ impl AliasTree {
             // An owned result is a fresh root. For pointer/reference results,
             // resolve the source argument from the callee MIR when available.
             if let rustc_middle::mir::TerminatorKind::Call {
-                func, args, destination, ..
+                func,
+                args,
+                destination,
+                ..
             } = &block.rapx_terminator().kind
             {
                 let dest_local = destination.local;
@@ -190,9 +193,10 @@ fn call_source_arg<'tcx>(
         return (source_arg < args.len()).then_some(source_arg);
     }
     let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
-    let mut pointer_args = inputs.iter().enumerate().filter(|(index, ty)| {
-        *index < args.len() && classify(**ty).is_some()
-    });
+    let mut pointer_args = inputs
+        .iter()
+        .enumerate()
+        .filter(|(index, ty)| *index < args.len() && classify(**ty).is_some());
     let (source_arg, _) = pointer_args.next()?;
     pointer_args.next().is_none().then_some(source_arg)
 }

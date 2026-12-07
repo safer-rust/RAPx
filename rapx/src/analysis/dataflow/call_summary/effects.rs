@@ -59,7 +59,10 @@ static REGISTRY: &[Entry] = &[
     ED!(nomir_api::is_global_alloc_shim, eff_nullable_allocation),
     ED!(nomir_api::is_global_dealloc_shim, eff_deallocate),
     ED!(nomir_api::is_global_realloc_shim, eff_nullable_reallocation),
-    ED!(nomir_api::is_global_alloc_zeroed_shim, eff_nullable_zeroed_allocation),
+    ED!(
+        nomir_api::is_global_alloc_zeroed_shim,
+        eff_nullable_zeroed_allocation
+    ),
     ED!(nomir_api::is_alloc_shim_marker, eff_no_effect),
     ED!(nomir_api::is_convert_vec_to_vec, eff_vec_from_slice),
 ];
@@ -163,10 +166,7 @@ fn model_builder(model: &EffectModel) -> EffectBuilder {
 fn validate_model_effects() {
     static VALIDATED: OnceLock<()> = OnceLock::new();
     VALIDATED.get_or_init(|| {
-        for model in intrinsic_effects()
-            .values()
-            .chain(ffi_effects().values())
-        {
+        for model in intrinsic_effects().values().chain(ffi_effects().values()) {
             model_builder(model);
         }
     });
@@ -176,17 +176,12 @@ fn lookup_builder(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<EffectBuilde
     let id = callee?;
     if let Some(name) = intrinsic_api::intrinsic_name(tcx, Some(id)) {
         validate_model_effects();
-        return intrinsic_effects()
-            .get(name.as_str())
-            .map(model_builder);
+        return intrinsic_effects().get(name.as_str()).map(model_builder);
     }
     if tcx.is_foreign_item(id) {
         validate_model_effects();
         let path = canonical_std_def_path(tcx, id).unwrap_or_else(|| public_def_path(tcx, id));
-        if let Some(builder) = ffi_effects()
-            .get(&path)
-            .map(model_builder)
-        {
+        if let Some(builder) = ffi_effects().get(&path).map(model_builder) {
             return Some(builder);
         }
     }
@@ -215,21 +210,13 @@ pub(crate) fn lookup_effect<'tcx>(
     func: &Operand<'tcx>,
 ) -> Option<CallEffectSummary> {
     if let Some(builder) = lookup_builder(tcx, callee) {
-        let ctx = EffCtx {
-            tcx,
-            caller,
-            func,
-        };
+        let ctx = EffCtx { tcx, caller, func };
         return Some(builder(&ctx));
     }
     if callee.is_some_and(|id| {
         pointer_copy::direct_copy_flow(tcx, id).is_some() && !tcx.is_mir_available(id)
     }) {
-        return Some(eff_copy_memory(&EffCtx {
-            tcx,
-            caller,
-            func,
-        }));
+        return Some(eff_copy_memory(&EffCtx { tcx, caller, func }));
     }
     None
 }
@@ -298,27 +285,51 @@ fn eff_ptr_mask(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
 }
 
 fn eff_simd_lt(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdCompare { lhs_arg: 0, rhs_arg: 1, op: SimdCmpOp::Lt }]
+    vec![CallEffect::SimdCompare {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdCmpOp::Lt,
+    }]
 }
 
 fn eff_simd_eq(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdCompare { lhs_arg: 0, rhs_arg: 1, op: SimdCmpOp::Eq }]
+    vec![CallEffect::SimdCompare {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdCmpOp::Eq,
+    }]
 }
 
 fn eff_simd_gt(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdCompare { lhs_arg: 0, rhs_arg: 1, op: SimdCmpOp::Gt }]
+    vec![CallEffect::SimdCompare {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdCmpOp::Gt,
+    }]
 }
 
 fn eff_simd_ne(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdCompare { lhs_arg: 0, rhs_arg: 1, op: SimdCmpOp::Ne }]
+    vec![CallEffect::SimdCompare {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdCmpOp::Ne,
+    }]
 }
 
 fn eff_simd_le(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdCompare { lhs_arg: 0, rhs_arg: 1, op: SimdCmpOp::Le }]
+    vec![CallEffect::SimdCompare {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdCmpOp::Le,
+    }]
 }
 
 fn eff_simd_ge(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdCompare { lhs_arg: 0, rhs_arg: 1, op: SimdCmpOp::Ge }]
+    vec![CallEffect::SimdCompare {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdCmpOp::Ge,
+    }]
 }
 
 fn eff_simd_bitmask(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
@@ -358,47 +369,86 @@ fn eff_simd_splat(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
 }
 
 fn eff_simd_extract(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdExtract { vector_arg: 0, index_arg: 1 }]
+    vec![CallEffect::SimdExtract {
+        vector_arg: 0,
+        index_arg: 1,
+    }]
 }
 
 fn eff_simd_insert(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdInsert { vector_arg: 0, index_arg: 1, value_arg: 2 }]
+    vec![CallEffect::SimdInsert {
+        vector_arg: 0,
+        index_arg: 1,
+        value_arg: 2,
+    }]
 }
 
 fn eff_simd_scatter(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdHavocMemory { pointer_arg: 1, mask_arg: 2 }]
+    vec![CallEffect::SimdHavocMemory {
+        pointer_arg: 1,
+        mask_arg: 2,
+    }]
 }
 
 fn eff_simd_masked_store(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdHavocMemory { pointer_arg: 1, mask_arg: 0 }]
+    vec![CallEffect::SimdHavocMemory {
+        pointer_arg: 1,
+        mask_arg: 0,
+    }]
 }
 
 fn eff_simd_gather(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdMaskedFallback { mask_arg: 2, fallback_arg: 0 }]
+    vec![CallEffect::SimdMaskedFallback {
+        mask_arg: 2,
+        fallback_arg: 0,
+    }]
 }
 
 fn eff_simd_masked_load(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdMaskedFallback { mask_arg: 0, fallback_arg: 2 }]
+    vec![CallEffect::SimdMaskedFallback {
+        mask_arg: 0,
+        fallback_arg: 2,
+    }]
 }
 
 fn eff_simd_add(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdArithmetic { lhs_arg: 0, rhs_arg: 1, op: SimdArithOp::Add }]
+    vec![CallEffect::SimdArithmetic {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdArithOp::Add,
+    }]
 }
 
 fn eff_simd_sub(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdArithmetic { lhs_arg: 0, rhs_arg: 1, op: SimdArithOp::Sub }]
+    vec![CallEffect::SimdArithmetic {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdArithOp::Sub,
+    }]
 }
 
 fn eff_simd_mul(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdArithmetic { lhs_arg: 0, rhs_arg: 1, op: SimdArithOp::Mul }]
+    vec![CallEffect::SimdArithmetic {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdArithOp::Mul,
+    }]
 }
 
 fn eff_simd_saturating_add(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdArithmetic { lhs_arg: 0, rhs_arg: 1, op: SimdArithOp::SaturatingAdd }]
+    vec![CallEffect::SimdArithmetic {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdArithOp::SaturatingAdd,
+    }]
 }
 
 fn eff_simd_saturating_sub(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::SimdArithmetic { lhs_arg: 0, rhs_arg: 1, op: SimdArithOp::SaturatingSub }]
+    vec![CallEffect::SimdArithmetic {
+        lhs_arg: 0,
+        rhs_arg: 1,
+        op: SimdArithOp::SaturatingSub,
+    }]
 }
 
 fn eff_raw_eq(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
@@ -563,7 +613,12 @@ fn eff_deallocate(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
 }
 
 fn eff_nullable_reallocation(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
-    vec![CallEffect::ReturnNullableReallocation { pointer_arg: 0, old_size_arg: 1, size_arg: 3, align_arg: 2 }]
+    vec![CallEffect::ReturnNullableReallocation {
+        pointer_arg: 0,
+        old_size_arg: 1,
+        size_arg: 3,
+        align_arg: 2,
+    }]
 }
 
 fn eff_nullable_zeroed_allocation(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {

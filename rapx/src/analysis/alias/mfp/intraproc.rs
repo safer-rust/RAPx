@@ -1,6 +1,6 @@
-use crate::util::mir_utils;
 use crate::compat::FxHashMap;
 use crate::compat::Spanned;
+use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
@@ -109,13 +109,14 @@ fn apply_conservative_alias_for_call<'tcx>(
     for arg in args.iter() {
         if let Some(arg_id) = transfer::operand_to_place_id(&arg.node)
             && let Some(arg_idx) = place_info.get_index(&arg_id)
-                && place_info.may_drop(arg_idx) {
-                    // Create conservative alias
-                    state.union(dest_idx, arg_idx);
+            && place_info.may_drop(arg_idx)
+        {
+            // Create conservative alias
+            state.union(dest_idx, arg_idx);
 
-                    // Sync fields for more precision
-                    transfer::sync_fields(state, &dest_id, &arg_id, place_info);
-                }
+            // Sync fields for more precision
+            transfer::sync_fields(state, &dest_id, &arg_id, place_info);
+        }
     }
 }
 
@@ -452,9 +453,10 @@ impl AliasDomain {
 
         for idx in 0..self.parent.len() {
             if let Some(pid) = place_info.get_place(idx)
-                && pid.has_prefix(place_id) {
-                    indices_to_remove.push(idx);
-                }
+                && pid.has_prefix(place_id)
+            {
+                indices_to_remove.push(idx);
+            }
         }
 
         // Remove aliases for all collected indices
@@ -633,26 +635,27 @@ fn apply_terminator_effect<'tcx, 'mir>(
             transfer::transfer_call(state, *destination, &analyzer.place_info);
 
             if let Operand::Constant(c) = func
-                && let ty::FnDef(callee_def_id, _) = c.ty().kind() {
-                    let fn_summaries = analyzer.fn_summaries.borrow();
-                    if let Some(summary) = fn_summaries.get(callee_def_id) {
-                        apply_function_summary(
-                            state,
-                            *destination,
-                            &operand_slice,
-                            summary,
-                            &analyzer.place_info,
-                        );
-                    } else {
-                        drop(fn_summaries);
-                        apply_conservative_alias_for_call(
-                            state,
-                            *destination,
-                            args,
-                            &analyzer.place_info,
-                        );
-                    }
+                && let ty::FnDef(callee_def_id, _) = c.ty().kind()
+            {
+                let fn_summaries = analyzer.fn_summaries.borrow();
+                if let Some(summary) = fn_summaries.get(callee_def_id) {
+                    apply_function_summary(
+                        state,
+                        *destination,
+                        &operand_slice,
+                        summary,
+                        &analyzer.place_info,
+                    );
+                } else {
+                    drop(fn_summaries);
+                    apply_conservative_alias_for_call(
+                        state,
+                        *destination,
+                        args,
+                        &analyzer.place_info,
+                    );
                 }
+            }
 
             if let Some(target_bb) = target {
                 TerminatorEdges::Single(*target_bb)

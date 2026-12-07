@@ -237,7 +237,9 @@ fn strip_lifetime_ticks(s: &str) -> String {
                 // non-keyword token that `resolve_region_name` recognises.
                 let rest: String = chars[i + 1..].iter().collect();
                 if rest.starts_with("static")
-                    && chars.get(i + 1 + "static".len()).is_none_or(|&c| !c.is_ascii_alphanumeric() && c != '_')
+                    && chars
+                        .get(i + 1 + "static".len())
+                        .is_none_or(|&c| !c.is_ascii_alphanumeric() && c != '_')
                 {
                     out.push_str(super::STATIC_LIFETIME_IDENT);
                     i += 1 + "static".len();

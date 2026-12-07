@@ -35,14 +35,24 @@ impl UnknownReason {
             Self::MissingContract(callee) => format!("missing safety contract: {callee}"),
             Self::UnsupportedProperty => "unsupported property".to_string(),
             Self::Unimplemented => "unresolved value or unsupported shape".to_string(),
-            Self::Multiple(reasons) => reasons.iter().map(Self::description).collect::<Vec<_>>().join("; "),
+            Self::Multiple(reasons) => reasons
+                .iter()
+                .map(Self::description)
+                .collect::<Vec<_>>()
+                .join("; "),
         }
     }
 
     pub(super) fn unsupported_details(&self, out: &mut Vec<String>) {
         match self {
-            Self::UnsupportedMir(details) | Self::UnsupportedEffect(details) => out.extend(details.iter().cloned()),
-            Self::MissingMir(callees) => out.extend(callees.iter().map(|callee| format!("MIR unavailable: {callee}"))),
+            Self::UnsupportedMir(details) | Self::UnsupportedEffect(details) => {
+                out.extend(details.iter().cloned())
+            }
+            Self::MissingMir(callees) => out.extend(
+                callees
+                    .iter()
+                    .map(|callee| format!("MIR unavailable: {callee}")),
+            ),
             Self::MissingContract(callee) => out.push(format!("missing contract: {callee}")),
             Self::Multiple(reasons) => {
                 for reason in reasons {

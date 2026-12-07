@@ -59,7 +59,11 @@ pub(crate) enum UnknownReason {
 
 impl UnknownReason {
     pub(crate) fn from_solver(solver: &z3::Solver<'_>) -> Self {
-        Self::SmtUnknown(solver.get_reason_unknown().unwrap_or_else(|| "reason unavailable".to_string()))
+        Self::SmtUnknown(
+            solver
+                .get_reason_unknown()
+                .unwrap_or_else(|| "reason unavailable".to_string()),
+        )
     }
 
     pub(crate) fn merge(self, other: UnknownReason) -> UnknownReason {
@@ -175,12 +179,18 @@ impl CheckResult {
     ) -> CheckResult {
         let results: Vec<_> = results.into_iter().collect();
         if !results.is_empty()
-            && results.iter().all(|(result, _)| matches!(result, CheckResult::Failed))
+            && results
+                .iter()
+                .all(|(result, _)| matches!(result, CheckResult::Failed))
             && results.iter().filter(|(_, guard)| *guard).count() + 1 >= results.len()
         {
             return CheckResult::Failed;
         }
-        results.into_iter().map(|(result, _)| result).reduce(CheckResult::or).unwrap_or(CheckResult::Failed)
+        results
+            .into_iter()
+            .map(|(result, _)| result)
+            .reduce(CheckResult::or)
+            .unwrap_or(CheckResult::Failed)
     }
 }
 

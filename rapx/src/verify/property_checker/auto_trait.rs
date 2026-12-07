@@ -1,11 +1,11 @@
 //! VM adapters for type-level `Send`/`Sync` property checks.
 
+use crate::contract::{Property, PropertyArg};
 use crate::verify::auto_trait::{
     atomic_update_check, contain_no_type_check, no_internal_mut_check, no_raw_ptr_check,
     ref_send_check, uni_internal_mut_check,
 };
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{Property, PropertyArg};
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
 

@@ -44,6 +44,7 @@ fn main() {
 
     // parse arguments from RAPXFLAGS
     cli_args.insert(0, "rapx".to_owned());
+    cli::normalize_deslopify_flags(&mut cli_args);
     let cli = RapCli::parse_from(cli_args);
     let rapx_args = cli.args;
     rapx_args.init_env();

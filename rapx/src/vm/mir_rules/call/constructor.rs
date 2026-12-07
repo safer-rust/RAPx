@@ -4,8 +4,8 @@ use rustc_middle::{
 };
 use z3::ast::Int;
 
-use crate::def_ids::type_ids;
 use crate::def_ids::other_api;
+use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 
 use super::super::super::state::{AllocKind, Provenance, VmExecutor, VmValue};
@@ -53,12 +53,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let Some(inner_ty) = self.transparent_struct_ptr_pointee(field_ty)
             && let TyKind::Adt(inner, inner_args) = inner_ty.kind()
             && !inner.is_enum()
-            && let Some((value_field, field)) = inner
-                .non_enum_variant()
-                .fields
-                .iter()
-                .enumerate()
-                .last()
+            && let Some((value_field, field)) =
+                inner.non_enum_variant().fields.iter().enumerate().last()
             && mir_utils::field_ty(self.tcx, field, inner_args) == *data_ty
         {
             let offset = mir_utils::layout_of_ty(self.tcx, callee, inner_ty)
@@ -174,6 +170,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return;
         }
-        self.set_local(destination, VmValue::new(Int::fresh_const(self.z3_ctx, "ctor_unknown"), ty));
+        self.set_local(
+            destination,
+            VmValue::new(Int::fresh_const(self.z3_ctx, "ctor_unknown"), ty),
+        );
     }
 }

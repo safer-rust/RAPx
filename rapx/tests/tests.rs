@@ -71,7 +71,10 @@ fn run_with_args(dir: &str, args: &[&str]) -> String {
     command.env("CARGO_TERM_COLOR", "never");
     if args.first() == Some(&"verify") && !args.contains(&"--path-limit") {
         if let Ok(limit) = std::env::var("VERIFY_PATH_LIMIT") {
-            let separator = args.iter().position(|arg| *arg == "--").unwrap_or(args.len());
+            let separator = args
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(args.len());
             command.args(&args[..separator]);
             command.arg("--path-limit").arg(&limit);
             command.args(&args[separator..]);
@@ -413,6 +416,7 @@ include!("suites/analyze.rs");
 include!("suites/verify_units.rs");
 include!("suites/verify_cases.rs");
 include!("suites/opt.rs");
+include!("suites/deslopify.rs");
 
 #[test]
 fn all_fixture_dirs_tested() {
@@ -422,11 +426,12 @@ fn all_fixture_dirs_tested() {
         include_str!("suites/verify_units.rs"),
         include_str!("suites/verify_cases.rs"),
         include_str!("suites/opt.rs"),
+        include_str!("suites/deslopify.rs"),
     ]
     .concat();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let categories: &[&str] = &["check", "analyze", "verify_units", "verify_cases", "opt"];
+    let categories: &[&str] = &["check", "analyze", "verify_units", "verify_cases", "opt", "deslopify"];
 
     let mut missing = Vec::new();
     for cat in categories {

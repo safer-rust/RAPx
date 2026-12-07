@@ -75,20 +75,32 @@ pub(super) fn build_marker_trait_obligations<'tcx>(
         return Vec::new();
     };
 
-    json::query_trait_ensures(tcx, trait_def_id).iter()
-        .filter_map(|entry| build_type_atom(tcx, self_ty_def_id, entry, self_ty)).collect()
+    json::query_trait_ensures(tcx, trait_def_id)
+        .iter()
+        .filter_map(|entry| build_type_atom(tcx, self_ty_def_id, entry, self_ty))
+        .collect()
 }
 
 /// Build a single type-level obligation from a `std-trait.json` entry,
 /// substituting `ty:Self` with `self_ty`.  Supports the `any` disjunction and
 /// falls back to named compound properties (`expand_compound`) for tags that are
 /// not built-in primitives.
-fn build_type_atom<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, entry: &JsonProperty, self_ty: Ty<'tcx>) -> Option<Property<'tcx>> {
+fn build_type_atom<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    entry: &JsonProperty,
+    self_ty: Ty<'tcx>,
+) -> Option<Property<'tcx>> {
     if let Some(items) = &entry.any {
-        let disjuncts: Vec<Property<'tcx>> = items.iter().filter_map(|item| match item {
+        let disjuncts: Vec<Property<'tcx>> = items
+            .iter()
+            .filter_map(|item| match item {
                 AnyItem::Single(e) => build_type_atom(tcx, def_id, e, self_ty),
                 AnyItem::And(es) => {
-                    let conjuncts: Vec<_> = es.iter().filter_map(|e| build_type_atom(tcx, def_id, e, self_ty)).collect();
+                    let conjuncts: Vec<_> = es
+                        .iter()
+                        .filter_map(|e| build_type_atom(tcx, def_id, e, self_ty))
+                        .collect();
                     (!conjuncts.is_empty()).then(|| Property::new_and(conjuncts))
                 }
             })
@@ -99,22 +111,31 @@ fn build_type_atom<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, entry: &JsonProperty,
     match entry.tag.as_str() {
         "ContainNoType" => {
             let mut args = vec![PropertyArg::Ty(self_ty)];
-            args.extend(entry.args.iter().skip(1)
-                .map(|s| PropertyArg::Ident(s.strip_prefix("ty:").unwrap_or(s).to_string())));
+            args.extend(
+                entry
+                    .args
+                    .iter()
+                    .skip(1)
+                    .map(|s| PropertyArg::Ident(s.strip_prefix("ty:").unwrap_or(s).to_string())),
+            );
             Some(Property::new_atom(PropertyKind::ContainNoType, args))
         }
-        "NoRawPtr" | "NoInternalMut" | "UniInternalMut" | "AtomicUpdate" | "RefSend" => {
-            Some(Property::new_atom(find_spec(&entry.tag)?.kind, vec![PropertyArg::Ty(self_ty)]))
-        }
+        "NoRawPtr" | "NoInternalMut" | "UniInternalMut" | "AtomicUpdate" | "RefSend" => Some(
+            Property::new_atom(find_spec(&entry.tag)?.kind, vec![PropertyArg::Ty(self_ty)]),
+        ),
         // Fall back to a named compound property (e.g. `TamedRawPtr` defined in
         // `std-compound-properties.rs`).  The `ty:Self` placeholder is normalized
         // to `Self` and resolved by the compound's `Ty` parameter; a `Ptr`
         // parameter not supplied by the JSON template is filled in from the
         // struct's own `Allocated`/`Owning` invariant field.
         _ => {
-            let mut exprs: Vec<syn::Expr> = entry.args.iter().filter_map(|s| {
-                syn::parse_str::<syn::Expr>(&json::normalize_json_contract_arg(s)).ok()
-            }).collect();
+            let mut exprs: Vec<syn::Expr> = entry
+                .args
+                .iter()
+                .filter_map(|s| {
+                    syn::parse_str::<syn::Expr>(&json::normalize_json_contract_arg(s)).ok()
+                })
+                .collect();
             if exprs.len() != entry.args.len() {
                 return None;
             }
@@ -159,8 +180,14 @@ fn build_type_atom<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, entry: &JsonProperty,
 /// `Ptr` parameter.
 fn extract_tamed_field<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<String> {
     let invariants = get_struct_invariants_from_annotation(tcx, def_id);
-    invariants.iter()
-        .find(|p| matches!(p.kind(), Some(PropertyKind::Allocated | PropertyKind::Owning)))
+    invariants
+        .iter()
+        .find(|p| {
+            matches!(
+                p.kind(),
+                Some(PropertyKind::Allocated | PropertyKind::Owning)
+            )
+        })
         .and_then(|p| p.args().first())
         .and_then(|a| crate::contract::place::field_name_from_arg(tcx, def_id, a))
 }

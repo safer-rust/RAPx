@@ -1,5 +1,6 @@
-use crate::compat;
 use crate::audit::safety_doc::model::{DocStatus, UnsafeApiEntry, UnsafeApiKind, VisibilityKind};
+use crate::compat;
+use crate::target_filter;
 use rustc_hir::{
     ImplItem, ImplItemKind, Item, ItemKind, Safety, TraitItem, TraitItemKind,
     def_id::{LOCAL_CRATE, LocalDefId},
@@ -11,15 +12,17 @@ use rustc_span::Span;
 pub struct DocAuditVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     crate_name: String,
+    module_filter: Option<String>,
     entries: Vec<UnsafeApiEntry>,
 }
 
 impl<'tcx> DocAuditVisitor<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>, module_filter: Option<String>) -> Self {
         let crate_name = tcx.crate_name(LOCAL_CRATE).as_str().to_string();
         Self {
             tcx,
             crate_name,
+            module_filter,
             entries: Vec::new(),
         }
     }
@@ -74,6 +77,11 @@ impl<'tcx> DocAuditVisitor<'tcx> {
             return;
         }
         let def_id = local_id.to_def_id();
+        if self.module_filter.as_deref().is_some_and(|filter| {
+            !target_filter::module_path_matches(self.tcx, def_id, filter)
+        }) {
+            return;
+        }
         let docs = compat::doc_strings(self.tcx, def_id);
         let status = analyze_safety_doc(&docs);
         let def_path = self.tcx.def_path_str(def_id);

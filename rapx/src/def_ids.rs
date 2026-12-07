@@ -39,7 +39,10 @@ pub(crate) fn is_manually_drop_drop(tcx: TyCtxt<'_>, callee: Option<DefId>) -> b
 /// Whether `callee` is the `ptr_offset_from` or `ptr_offset_from_unsigned` intrinsic.
 pub(crate) fn is_intrinsic_ptr_offset_from(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
     intrinsic_api::intrinsic_name(tcx, callee).is_some_and(|name| {
-        matches!(name.as_str(), "ptr_offset_from" | "ptr_offset_from_unsigned")
+        matches!(
+            name.as_str(),
+            "ptr_offset_from" | "ptr_offset_from_unsigned"
+        )
     })
 }
 

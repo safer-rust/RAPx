@@ -7,19 +7,29 @@ mod debug_contracts;
 mod result;
 pub(super) use debug_contracts::print_contracts_debug;
 
+use indexmap::IndexMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, ClauseKind, TyCtxt};
-use indexmap::IndexMap;
 
 use crate::compat::FxHashMap;
-use crate::contract::{ContractExpr, ContractKind, Property, PropertyArg, PropertyKind, render::display_expr_user_friendly};
+use crate::contract::{
+    ContractExpr, ContractKind, Property, PropertyArg, PropertyKind,
+    render::display_expr_user_friendly,
+};
 
 use super::{
     checkpoint::CheckpointLocation,
     report::{CheckResult, PropertyCheckResult, Soundness, VerificationLimits},
 };
 
-type CountEntry = (Option<PropertyKind>, Option<(String, Vec<String>)>, bool, bool, CheckResult, usize);
+type CountEntry = (
+    Option<PropertyKind>,
+    Option<(String, Vec<String>)>,
+    bool,
+    bool,
+    CheckResult,
+    usize,
+);
 
 /// Format a function name with its argument names and optional return type.
 pub(crate) fn fmt_fn_with_params(path: &str, arg_names: &[String], ret_ty: Option<&str>) -> String {
@@ -35,7 +45,11 @@ pub(crate) fn fmt_fn_with_params(path: &str, arg_names: &[String], ret_ty: Optio
 pub(crate) fn fmt_fn_path_with_generics(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let path = tcx.def_path_str(def_id);
     let generics = tcx.generics_of(def_id);
-    let params: Vec<_> = generics.own_params.iter().map(|p| p.name.to_string()).collect();
+    let params: Vec<_> = generics
+        .own_params
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
     if params.is_empty() {
         path
     } else {
@@ -176,7 +190,11 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
         );
     }
     let kind = property.kind().expect("atom property");
-    let args: Vec<String> = property.args().iter().map(|a| a.display_for_report(tcx, struct_def_id, fn_def_id)).collect();
+    let args: Vec<String> = property
+        .args()
+        .iter()
+        .map(|a| a.display_for_report(tcx, struct_def_id, fn_def_id))
+        .collect();
     let tag = format!("{}{kind:?}", contract_kind_prefix(property.contract_kind()));
     let call = match kind {
         PropertyKind::SplitTransmute => {
@@ -193,7 +211,11 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
         PropertyKind::Alive if args.len() >= 2 => format!("{tag}({}, '{})", args[0], args[1]),
         PropertyKind::ValidNum => match property.args().first() {
             Some(PropertyArg::Predicates(preds)) => {
-                let inner = preds.iter().map(|p| p.display_user_friendly(tcx, struct_def_id, fn_def_id)).collect::<Vec<_>>().join(", ");
+                let inner = preds
+                    .iter()
+                    .map(|p| p.display_user_friendly(tcx, struct_def_id, fn_def_id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 format!("{tag}({inner})")
             }
             _ => format!("{tag}({})", args.join(", ")),
@@ -270,7 +292,10 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
                 None => format!("{p1} aliases another live place (hazard)"),
             }
         }
-        PropertyKind::WriteAccess => format!("{} cannot be written through this pointer", args.first().map(String::as_str).unwrap_or("pointer")),
+        PropertyKind::WriteAccess => format!(
+            "{} cannot be written through this pointer",
+            args.first().map(String::as_str).unwrap_or("pointer")
+        ),
         _ => fmt_meaning_template(crate::contract::spec::kind_meaning(kind), &args),
     };
     (call, meaning)
@@ -311,18 +336,43 @@ pub(crate) fn dedup_compound_props<'a, 'tcx>(
 }
 
 /// Print checkpoint results and return the non-optional failed and unknown counts.
-pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(all_results: &[PropertyCheckResult<'tcx>]) -> (usize, usize) {
-    let failed = all_results.iter().filter(|r| r.property.contract_kind() != ContractKind::Option_ && r.result == CheckResult::Failed).count();
-    let unknown = all_results.iter().filter(|r| r.property.contract_kind() != ContractKind::Option_ && matches!(r.result, CheckResult::Unknown(_))).count();
+pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
+    all_results: &[PropertyCheckResult<'tcx>],
+) -> (usize, usize) {
+    let failed = all_results
+        .iter()
+        .filter(|r| {
+            r.property.contract_kind() != ContractKind::Option_ && r.result == CheckResult::Failed
+        })
+        .count();
+    let unknown = all_results
+        .iter()
+        .filter(|r| {
+            r.property.contract_kind() != ContractKind::Option_
+                && matches!(r.result, CheckResult::Unknown(_))
+        })
+        .count();
 
-    let mut groups: IndexMap<(usize, CheckpointLocation, String), Vec<&PropertyCheckResult<'_>>> = IndexMap::new();
+    let mut groups: IndexMap<(usize, CheckpointLocation, String), Vec<&PropertyCheckResult<'_>>> =
+        IndexMap::new();
     for r in all_results {
-        groups.entry((r.checkpoint_index, r.checkpoint, r.callee_name.clone())).or_default().push(r);
+        groups
+            .entry((r.checkpoint_index, r.checkpoint, r.callee_name.clone()))
+            .or_default()
+            .push(r);
     }
 
-    let exit_sections = [("invariants(", "invariants"), ("postconditions(", "postconditions")];
-    let checkpoint_groups: Vec<_> = groups.iter()
-        .filter(|((_, _, name), _)| !exit_sections.iter().any(|(prefix, _)| name.starts_with(prefix)))
+    let exit_sections = [
+        ("invariants(", "invariants"),
+        ("postconditions(", "postconditions"),
+    ];
+    let checkpoint_groups: Vec<_> = groups
+        .iter()
+        .filter(|((_, _, name), _)| {
+            !exit_sections
+                .iter()
+                .any(|(prefix, _)| name.starts_with(prefix))
+        })
         .collect();
 
     if !checkpoint_groups.is_empty() {
@@ -337,7 +387,10 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(all_results: &[PropertyC
     }
 
     for (prefix, title) in exit_sections {
-        let exit_groups: Vec<_> = groups.iter().filter(|((_, _, name), _)| name.starts_with(prefix)).collect();
+        let exit_groups: Vec<_> = groups
+            .iter()
+            .filter(|((_, _, name), _)| name.starts_with(prefix))
+            .collect();
         if exit_groups.is_empty() {
             continue;
         }
@@ -365,7 +418,10 @@ pub(crate) fn emit_verify_summary<'tcx>(
 }
 
 /// Print checkpoint results, the overall verdict, and any unknown diagnostics.
-pub(crate) fn emit_results_and_verdict<'tcx>(all_results: &[PropertyCheckResult<'tcx>], limits: VerificationLimits) {
+pub(crate) fn emit_results_and_verdict<'tcx>(
+    all_results: &[PropertyCheckResult<'tcx>],
+    limits: VerificationLimits,
+) {
     let (failed, unknown) = emit_results_counts_and_checkpoints(all_results);
     if failed == 0 && unknown == 0 {
         let mut labels = Vec::new();
@@ -435,7 +491,9 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
         entries
     };
     for (path_desc, props) in &path_groups {
-        let verdict = props.iter().filter(|r| r.property.contract_kind() != ContractKind::Option_)
+        let verdict = props
+            .iter()
+            .filter(|r| r.property.contract_kind() != ContractKind::Option_)
             .fold(Soundness::Sound, |acc, r| acc.join(r.result.soundness()));
         rap_info!("        path {path_desc} | {}:", verdict.label());
         let mut counts: Vec<CountEntry> = Vec::new();
@@ -446,12 +504,9 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
             if let Some(origin) = r.property.origin() {
                 // Combine only primitives from the same compound invocation.
                 let key = (origin.name.clone(), origin.args.clone());
-                if let Some(entry) = counts
-                    .iter_mut()
-                    .find(|(_, o, h, opt, _, _)| {
-                        o.as_ref() == Some(&key) && *h == is_hazard && *opt == is_option
-                    })
-                {
+                if let Some(entry) = counts.iter_mut().find(|(_, o, h, opt, _, _)| {
+                    o.as_ref() == Some(&key) && *h == is_hazard && *opt == is_option
+                }) {
                     entry.4 = entry.4.clone().and(result);
                 } else {
                     counts.push((None, Some(key), is_hazard, is_option, result, 1usize));
@@ -466,7 +521,14 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
                 }) {
                     entry.5 += 1;
                 } else {
-                    counts.push((r.property.kind(), None, is_hazard, is_option, result, 1usize));
+                    counts.push((
+                        r.property.kind(),
+                        None,
+                        is_hazard,
+                        is_option,
+                        result,
+                        1usize,
+                    ));
                 }
             }
         }

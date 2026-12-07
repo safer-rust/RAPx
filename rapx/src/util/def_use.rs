@@ -221,7 +221,12 @@ pub fn terminator_use_def<'tcx>(terminator: &Terminator<'tcx>) -> DefUse {
         TerminatorKind::Drop { place, .. } => {
             use_def.uses.extend(place_uses(place));
         }
-        TerminatorKind::Call { func, args, destination, .. } => {
+        TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } => {
             use_def.defs.insert_mir_place(destination);
             use_def.uses.extend(operand_uses(func));
             for arg in args.iter() {

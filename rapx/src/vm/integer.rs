@@ -6,8 +6,14 @@
 use super::state::VmExecutor;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
-use rustc_middle::{mir::BinOp, ty::{Ty, TyKind}};
-use z3::{Context, DeclKind, ast::{Ast, BV, Bool, Int}};
+use rustc_middle::{
+    mir::BinOp,
+    ty::{Ty, TyKind},
+};
+use z3::{
+    Context, DeclKind,
+    ast::{Ast, BV, Bool, Int},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IntLayout {
@@ -45,7 +51,10 @@ impl IntLayout {
     }
 
     pub(crate) fn modulus<'z3>(self, ctx: &'z3 Context) -> Int<'z3> {
-        let unsigned = Self { signed: false, ..self };
+        let unsigned = Self {
+            signed: false,
+            ..self
+        };
         Int::add(ctx, &[&unsigned.max(ctx), &Int::from_u64(ctx, 1)])
     }
 
@@ -134,11 +143,12 @@ pub(crate) fn boost_known_nonnegative(value: &Int<'_>, depth: usize) -> bool {
                 .or_else(|| divisor.to_string().parse().ok())
                 .is_some_and(|divisor| divisor > 0)
         }),
-        DeclKind::ADD | DeclKind::MUL => (0..value.num_children())
-            .all(|index| child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))),
-        DeclKind::ITE => [1, 2]
-            .into_iter()
-            .all(|index| child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))),
+        DeclKind::ADD | DeclKind::MUL => (0..value.num_children()).all(|index| {
+            child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))
+        }),
+        DeclKind::ITE => [1, 2].into_iter().all(|index| {
+            child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))
+        }),
         _ => false,
     }
 }
@@ -160,7 +170,10 @@ pub(crate) fn boost_integer_eq<'z3>(lhs: &Int<'z3>, rhs: &Int<'z3>) -> Bool<'z3>
 }
 
 /// Select an ITE arm when its guard or 0/1 flag is asserted on this path.
-pub(crate) fn boost_known_ite_arm<'z3>(term: &Int<'z3>, assertions: &[Bool<'z3>]) -> Option<Int<'z3>> {
+pub(crate) fn boost_known_ite_arm<'z3>(
+    term: &Int<'z3>,
+    assertions: &[Bool<'z3>],
+) -> Option<Int<'z3>> {
     if term.decl().kind() != DeclKind::ITE {
         return None;
     }
@@ -169,10 +182,16 @@ pub(crate) fn boost_known_ite_arm<'z3>(term: &Int<'z3>, assertions: &[Bool<'z3>]
     let one = Int::from_u64(term.get_ctx(), 1);
     let flag = guard.ite(&one, &zero);
     for assertion in assertions.iter().rev() {
-        if *assertion == guard || *assertion == flag._eq(&one) || *assertion == flag._eq(&zero).not() {
+        if *assertion == guard
+            || *assertion == flag._eq(&one)
+            || *assertion == flag._eq(&zero).not()
+        {
             return term.nth_child(1)?.as_int();
         }
-        if *assertion == guard.not() || *assertion == flag._eq(&zero) || *assertion == flag._eq(&one).not() {
+        if *assertion == guard.not()
+            || *assertion == flag._eq(&zero)
+            || *assertion == flag._eq(&one).not()
+        {
             return term.nth_child(2)?.as_int();
         }
     }
@@ -185,7 +204,12 @@ pub(crate) struct OverflowResult<'z3> {
 }
 
 pub(crate) fn binop_with_overflow<'z3>(
-    ctx: &'z3 Context, layout: IntLayout, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> OverflowResult<'z3> {
+    ctx: &'z3 Context,
+    layout: IntLayout,
+    op: BinOp,
+    lhs: &Int<'z3>,
+    rhs: &Int<'z3>,
+) -> OverflowResult<'z3> {
     let raw = match op {
         BinOp::AddWithOverflow => Int::add(ctx, &[lhs, rhs]),
         BinOp::SubWithOverflow => Int::sub(ctx, &[lhs, rhs]),
@@ -207,14 +231,20 @@ pub(crate) fn binop_with_overflow<'z3>(
 ///
 /// The caller handles division by zero and `MIN / -1` / `MIN % -1` definedness.
 /// This helper adds no assumptions and does not normalize an invalid quotient.
-pub(crate) fn signed_div_rem<'z3>(ctx: &'z3 Context, lhs: &Int<'z3>, rhs: &Int<'z3>) -> (Int<'z3>, Int<'z3>) {
+pub(crate) fn signed_div_rem<'z3>(
+    ctx: &'z3 Context,
+    lhs: &Int<'z3>,
+    rhs: &Int<'z3>,
+) -> (Int<'z3>, Int<'z3>) {
     let zero = Int::from_u64(ctx, 0);
     let lhs_negative = lhs.lt(&zero);
     let rhs_negative = rhs.lt(&zero);
     let lhs_abs = lhs_negative.ite(&(-lhs.clone()), lhs);
     let rhs_abs = rhs_negative.ite(&(-rhs.clone()), rhs);
     let magnitude = lhs_abs.div(&rhs_abs);
-    let quotient = lhs_negative.xor(&rhs_negative).ite(&(-magnitude.clone()), &magnitude);
+    let quotient = lhs_negative
+        .xor(&rhs_negative)
+        .ite(&(-magnitude.clone()), &magnitude);
     let remainder = Int::sub(ctx, &[lhs, &Int::mul(ctx, &[&quotient, rhs])]);
     (quotient, remainder)
 }
@@ -257,7 +287,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn integer_limits(&self, ty: Ty<'tcx>) -> Option<(Int<'z3>, Int<'z3>, Int<'z3>, bool)> {
+    pub(crate) fn integer_limits(
+        &self,
+        ty: Ty<'tcx>,
+    ) -> Option<(Int<'z3>, Int<'z3>, Int<'z3>, bool)> {
         let layout = self.integer_layout(ty)?;
         Some((
             layout.min(self.z3_ctx),
@@ -287,7 +320,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Target `isize::MAX` in this VM's Z3 context.
     pub(crate) fn isize_max(&self) -> Int<'z3> {
         let pointer_bits = self.tcx.data_layout.pointer_size().bits() as u16;
-        IntLayout::new(pointer_bits, true).expect("supported pointer width").max(self.z3_ctx)
+        IntLayout::new(pointer_bits, true)
+            .expect("supported pointer width")
+            .max(self.z3_ctx)
     }
 
     /// Resolve integer width from the analysis target, including `isize`/`usize`.
@@ -297,7 +332,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             TyKind::Uint(_) => false,
             _ => return None,
         };
-        let (_, bytes) = mir_utils::type_layout(self.tcx, self.path_state.current_frame.current_def_id, ty)?;
+        let (_, bytes) =
+            mir_utils::type_layout(self.tcx, self.path_state.current_frame.current_def_id, ty)?;
         let bits = u16::try_from(bytes.checked_mul(8)?).ok()?;
         IntLayout::new(bits, signed)
     }
@@ -305,8 +341,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Convert a scalar's raw bits to a Z3 value using its type's layout.
     pub(crate) fn scalar_bits_term(&self, ty: Ty<'tcx>, bits: u128) -> Option<Int<'z3>> {
         if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
-            return self.integer_layout(ty)
-                .map(|layout| layout.wrap(self.z3_ctx, &u128_term(self.z3_ctx, bits)).simplify());
+            return self.integer_layout(ty).map(|layout| {
+                layout
+                    .wrap(self.z3_ctx, &u128_term(self.z3_ctx, bits))
+                    .simplify()
+            });
         }
         let bytes = self.size_of_ty(ty);
         if bytes == 0 || bytes > 16 {
@@ -319,7 +358,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Encode a variant's discriminant as a Z3 integer.
-    pub(crate) fn variant_discriminant_term(&self, ty: Ty<'tcx>, variant: VariantIdx) -> Option<Int<'z3>> {
+    pub(crate) fn variant_discriminant_term(
+        &self,
+        ty: Ty<'tcx>,
+        variant: VariantIdx,
+    ) -> Option<Int<'z3>> {
         let TyKind::Adt(adt, _) = ty.kind() else {
             return None;
         };

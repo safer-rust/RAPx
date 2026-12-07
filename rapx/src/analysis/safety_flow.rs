@@ -10,8 +10,8 @@ pub mod safetyflow_unit;
 pub mod std_analysis;
 
 use crate::{
-    util::{draw_dot::render_dot_graphs, fn_info::*},
     util::source::{get_fn_name_byid, get_module_name},
+    util::{draw_dot::render_dot_graphs, fn_info::*},
 };
 use fn_collector::FnCollector;
 use root::hir_contains_unsafe;
@@ -162,7 +162,8 @@ impl<'tcx> SafetyFlowAnalysis<'tcx> {
                 }
 
                 if !unit.raw_ptrs.is_empty() {
-                    let locals: Vec<String> = unit.raw_ptrs.iter().map(|l| format!("{:?}", l)).collect();
+                    let locals: Vec<String> =
+                        unit.raw_ptrs.iter().map(|l| format!("{:?}", l)).collect();
                     rap_info!("    *raw* ptr deref: {}", locals.join(", "));
                     total_rawptrs += 1;
                 }
@@ -267,11 +268,17 @@ impl<'tcx> SafetyFlowAnalysis<'tcx> {
 
             rap_debug!("raw ptrs: {:?}", unit.raw_ptrs);
             if !unit.raw_ptrs.is_empty() {
-                let all_raw_ptrs = unit.raw_ptrs.iter().map(|p| format!("{:?}", p)).collect::<Vec<_>>().join(", ");
+                let all_raw_ptrs = unit
+                    .raw_ptrs
+                    .iter()
+                    .map(|p| format!("{:?}", p))
+                    .collect::<Vec<_>>()
+                    .join(", ");
 
                 match get_ptr_deref_dummy_def_id(self.tcx) {
                     Some(dummy_fn_def_id) => {
-                        let rawptr_deref_fn = FnInfo::new(dummy_fn_def_id, Safety::Unsafe, FnKind::Intrinsic);
+                        let rawptr_deref_fn =
+                            FnInfo::new(dummy_fn_def_id, Safety::Unsafe, FnKind::Intrinsic);
                         module_data.add_node(
                             self.tcx,
                             rawptr_deref_fn,

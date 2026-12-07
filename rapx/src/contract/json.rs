@@ -132,9 +132,10 @@ pub(crate) fn get_std_contracts_from_json(
 /// trait method's [`DefId`]; otherwise returns `def_id` unchanged.
 fn resolve_trait_method(tcx: TyCtxt<'_>, def_id: DefId) -> DefId {
     if let Some(assoc_item) = tcx.opt_associated_item(def_id)
-        && let Some(trait_def_id) = assoc_item.trait_item_def_id() {
-            return trait_def_id;
-        }
+        && let Some(trait_def_id) = assoc_item.trait_item_def_id()
+    {
+        return trait_def_id;
+    }
     def_id
 }
 
@@ -366,7 +367,11 @@ pub(crate) fn resolve_json_args(
                     .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_alphabetic() || c == '_'));
                 match lifetime {
                     Some(lifetime) => {
-                        let ident = if lifetime == "static" { super::STATIC_LIFETIME_IDENT } else { lifetime };
+                        let ident = if lifetime == "static" {
+                            super::STATIC_LIFETIME_IDENT
+                        } else {
+                            lifetime
+                        };
                         match syn::parse_str::<Expr>(ident) {
                             Ok(expr) => exprs.push(expr),
                             Err(_) => rap_error!(

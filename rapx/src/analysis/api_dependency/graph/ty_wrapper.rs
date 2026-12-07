@@ -4,7 +4,10 @@ use std::ops::Deref;
 use super::transform::TransformKind;
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_infer::traits::{Obligation, ObligationCause};
-use rustc_middle::{traits, ty::{self, Ty, TyCtxt}};
+use rustc_middle::{
+    traits,
+    ty::{self, Ty, TyCtxt},
+};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
 
@@ -29,13 +32,10 @@ impl<'tcx> TyWrapper<'tcx> {
 
     pub fn transform(&self, kind: TransformKind, tcx: TyCtxt<'tcx>) -> TyWrapper<'tcx> {
         match kind {
-            TransformKind::Ref(mutability) => {
-                
-                match mutability {
-                    ty::Mutability::Not => self.into_ref(tcx),
-                    ty::Mutability::Mut => self.into_ref_mut(tcx),
-                }
-            }
+            TransformKind::Ref(mutability) => match mutability {
+                ty::Mutability::Not => self.into_ref(tcx),
+                ty::Mutability::Mut => self.into_ref_mut(tcx),
+            },
             _ => {
                 todo!();
             }

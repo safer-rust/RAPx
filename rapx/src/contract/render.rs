@@ -9,8 +9,8 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
 use super::{
-    ContractExpr, ContractPlace, ContractProjection, BinOp, NumericPredicate,
-    UnaryOp, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,
+    BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase, Property,
+    PropertyArg, PropertyKind, RelOp, UnaryOp,
 };
 
 /// Best-effort source snippet for a MIR local's declaration, if its function
@@ -76,7 +76,8 @@ impl ContractPlace {
         for projection in &self.projections {
             match projection {
                 ContractProjection::Field { index } => {
-                    let field_name = crate::util::name::resolve_field_name(tcx, index, struct_def_id);
+                    let field_name =
+                        crate::util::name::resolve_field_name(tcx, index, struct_def_id);
                     if result.is_empty() {
                         result = field_name;
                     } else {
@@ -244,7 +245,8 @@ impl<'tcx> Property<'tcx> {
         };
 
         if matches!(self.kind(), Some(PropertyKind::InBound))
-            && let Some(ContractExpr::IndexAccess { slice, index }) = self.args().first().and_then(PropertyArg::expr)
+            && let Some(ContractExpr::IndexAccess { slice, index }) =
+                self.args().first().and_then(PropertyArg::expr)
         {
             let slice_str = display_expr_user_friendly(slice, tcx, struct_def_id, fn_def_id);
             let index_str = display_expr_user_friendly(index, tcx, struct_def_id, fn_def_id);

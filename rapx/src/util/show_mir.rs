@@ -1,5 +1,5 @@
-use crate::compat::MirTerminatorExt as _;
 use crate::compat::FxHashSet;
+use crate::compat::MirTerminatorExt as _;
 use crate::def_ids::other_api::is_drop_fn;
 use crate::util::draw_dot::render_dot_string;
 use crate::util::name::get_cleaned_def_path_name;
@@ -48,9 +48,13 @@ impl<'tcx> MirDisplay for TerminatorKind<'tcx> {
             TerminatorKind::UnwindResume => s += "UnwindResume",
             TerminatorKind::UnwindTerminate(..) => s += "UnwindTerminate",
             TerminatorKind::CoroutineDrop => s += "CoroutineDrop",
-            TerminatorKind::Call { func, .. } => if let Operand::Constant(constant) = func && let ty::FnDef(id, ..) = constant.ty().kind() {
-                s += format!("Call: FnDid: {}", id.index.as_usize()).as_str()
-            },
+            TerminatorKind::Call { func, .. } => {
+                if let Operand::Constant(constant) = func
+                    && let ty::FnDef(id, ..) = constant.ty().kind()
+                {
+                    s += format!("Call: FnDid: {}", id.index.as_usize()).as_str()
+                }
+            }
             TerminatorKind::TailCall { .. } => todo!(),
         };
         s
@@ -134,11 +138,7 @@ impl<'tcx> MirDisplay for BasicBlockData<'tcx> {
         for stmt in self.statements.iter() {
             s += &format!("{}{}", stmt.display(), NEXT_LINE);
         }
-        s += &format!(
-            "{}{}",
-            self.rapx_terminator().clone().display(),
-            NEXT_LINE
-        );
+        s += &format!("{}{}", self.rapx_terminator().clone().display(), NEXT_LINE);
         s
     }
 }

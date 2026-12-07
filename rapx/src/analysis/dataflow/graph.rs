@@ -92,9 +92,11 @@ impl DataflowGraph {
                     graph.add_node_edge(
                         src,
                         dst,
-                        EdgeOp::Downcast(symbol.map(|name| name.to_string()).unwrap_or_else(|| {
-                            format!("variant#{}", variant.as_usize())
-                        })),
+                        EdgeOp::Downcast(
+                            symbol
+                                .map(|name| name.to_string())
+                                .unwrap_or_else(|| format!("variant#{}", variant.as_usize())),
+                        ),
                         block,
                         stmt_idx,
                     );
@@ -234,12 +236,13 @@ impl DataflowGraph {
         stmt_idx: usize,
     ) {
         let (func, args, dst) = match &terminator.kind {
-            TerminatorKind::Call { func, args, destination, .. } => {
-                (func, args, destination.local)
-            }
-            TerminatorKind::TailCall { func, args, .. } => {
-                (func, args, Local::from_usize(0))
-            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } => (func, args, destination.local),
+            TerminatorKind::TailCall { func, args, .. } => (func, args, Local::from_usize(0)),
             _ => return,
         };
         let seq = self.nodes[dst].seq;

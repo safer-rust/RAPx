@@ -4,12 +4,10 @@
 //! `smt_check` "negate and prove" primitive, and size/byte-width utilities used
 //! by every checker family.
 
+use crate::contract::{ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg};
 use crate::def_ids::type_ids;
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{
-    ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg,
-};
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::{VmExecutor, VmValue};
 use rustc_abi::VariantIdx;
@@ -24,31 +22,70 @@ use z3::{
 
 use super::PropertyChecker;
 
-fn place_has_absent_variant<'z3, 'tcx>(vm: &VmExecutor<'z3, 'tcx>, checkpoint: &Checkpoint<'tcx>, place: &ContractPlace) -> bool {
+fn place_has_absent_variant<'z3, 'tcx>(
+    vm: &VmExecutor<'z3, 'tcx>,
+    checkpoint: &Checkpoint<'tcx>,
+    place: &ContractPlace,
+) -> bool {
     for (index, projection) in place.projections.iter().enumerate() {
-        let ContractProjection::Downcast { variant_index, .. } = projection else { continue };
+        let ContractProjection::Downcast { variant_index, .. } = projection else {
+            continue;
+        };
         let mut container = place.clone();
         container.projections.truncate(index);
-        let Some(value) = vm.callsite_contract_place_value(&checkpoint.args, &container) else { continue };
-        let TyKind::Adt(adt, _) = value.ty.kind() else { continue };
-        if !adt.is_enum() { continue; }
-        let Some(discr) = value.discriminant() else { continue };
-        let Some(target) = vm.variant_discriminant_term(value.ty, VariantIdx::from_usize(*variant_index)) else { continue };
-        if vm.path_implies(&discr._eq(&target).not()) { return true; }
+        let Some(value) = vm.callsite_contract_place_value(&checkpoint.args, &container) else {
+            continue;
+        };
+        let TyKind::Adt(adt, _) = value.ty.kind() else {
+            continue;
+        };
+        if !adt.is_enum() {
+            continue;
+        }
+        let Some(discr) = value.discriminant() else {
+            continue;
+        };
+        let Some(target) =
+            vm.variant_discriminant_term(value.ty, VariantIdx::from_usize(*variant_index))
+        else {
+            continue;
+        };
+        if vm.path_implies(&discr._eq(&target).not()) {
+            return true;
+        }
     }
     false
 }
 
-fn expr_has_absent_variant<'z3, 'tcx>(vm: &VmExecutor<'z3, 'tcx>, checkpoint: &Checkpoint<'tcx>, expr: &ContractExpr<'tcx>) -> bool {
+fn expr_has_absent_variant<'z3, 'tcx>(
+    vm: &VmExecutor<'z3, 'tcx>,
+    checkpoint: &Checkpoint<'tcx>,
+    expr: &ContractExpr<'tcx>,
+) -> bool {
     match expr {
         ContractExpr::Place(place) => place_has_absent_variant(vm, checkpoint, place),
-        ContractExpr::Len(inner, _) | ContractExpr::IsEmpty(inner, _) | ContractExpr::Unary { expr: inner, .. }
-        | ContractExpr::StrongRefCount { ptr: inner, .. } | ContractExpr::RcOwnerCount { ptr: inner, .. } =>
-            expr_has_absent_variant(vm, checkpoint, inner),
-        ContractExpr::IndexAccess { slice, index } | ContractExpr::Binary { lhs: slice, rhs: index, .. } =>
-            expr_has_absent_variant(vm, checkpoint, slice) || expr_has_absent_variant(vm, checkpoint, index),
-        ContractExpr::MethodCall { receiver, args, .. } =>
-            expr_has_absent_variant(vm, checkpoint, receiver) || args.iter().any(|arg| expr_has_absent_variant(vm, checkpoint, arg)),
+        ContractExpr::Len(inner, _)
+        | ContractExpr::IsEmpty(inner, _)
+        | ContractExpr::Unary { expr: inner, .. }
+        | ContractExpr::StrongRefCount { ptr: inner, .. }
+        | ContractExpr::RcOwnerCount { ptr: inner, .. } => {
+            expr_has_absent_variant(vm, checkpoint, inner)
+        }
+        ContractExpr::IndexAccess { slice, index }
+        | ContractExpr::Binary {
+            lhs: slice,
+            rhs: index,
+            ..
+        } => {
+            expr_has_absent_variant(vm, checkpoint, slice)
+                || expr_has_absent_variant(vm, checkpoint, index)
+        }
+        ContractExpr::MethodCall { receiver, args, .. } => {
+            expr_has_absent_variant(vm, checkpoint, receiver)
+                || args
+                    .iter()
+                    .any(|arg| expr_has_absent_variant(vm, checkpoint, arg))
+        }
         // Conditional expressions select one branch; an absent variant in an
         // unselected branch does not make the whole expression vacuous.
         ContractExpr::If { .. } => false,
@@ -74,7 +111,9 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> bool {
         if property.args().iter().any(|arg| match arg {
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => expr_has_absent_variant(vm_state, checkpoint, expr),
+            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+                expr_has_absent_variant(vm_state, checkpoint, expr)
+            }
             PropertyArg::Predicates(predicates) => predicates.iter().any(|pred| {
                 expr_has_absent_variant(vm_state, checkpoint, &pred.lhs)
                     || expr_has_absent_variant(vm_state, checkpoint, &pred.rhs)
@@ -83,11 +122,20 @@ impl PropertyChecker {
         }) {
             return true;
         }
-        let Some(PropertyArg::Expr(ContractExpr::Place(cp)) | PropertyArg::ForEach(ContractExpr::Place(cp))) = property.args().first() else {
+        let Some(
+            PropertyArg::Expr(ContractExpr::Place(cp))
+            | PropertyArg::ForEach(ContractExpr::Place(cp)),
+        ) = property.args().first()
+        else {
             return false;
         };
-        if cp.projections.iter().any(|p| matches!(p, ContractProjection::ForEach)) {
-            return self.target_value(vm_state, checkpoint, property)
+        if cp
+            .projections
+            .iter()
+            .any(|p| matches!(p, ContractProjection::ForEach))
+        {
+            return self
+                .target_value(vm_state, checkpoint, property)
                 .is_none_or(|value| value.provenance.is_none());
         }
         false
@@ -188,10 +236,7 @@ impl PropertyChecker {
         vm_state.assert_all(&solver);
         solver.assert(&elem_size.ge(&vm_state.int(1)));
         solver.assert(goal_negated);
-        let r_non_zst = if crate::vm::solver::prove_symbolic_division_bound(
-            &solver,
-            goal_negated,
-        ) {
+        let r_non_zst = if crate::vm::solver::prove_symbolic_division_bound(&solver, goal_negated) {
             SatResult::Unsat
         } else {
             crate::vm::solver::check(&solver)
@@ -218,14 +263,19 @@ impl PropertyChecker {
         arg: &PropertyArg<'tcx>,
     ) -> Option<Int<'z3>> {
         match arg {
-            PropertyArg::Expr(ContractExpr::Const(n)) | PropertyArg::ForEach(ContractExpr::Const(n))
-                if *n <= u64::MAX as u128 => {
+            PropertyArg::Expr(ContractExpr::Const(n))
+            | PropertyArg::ForEach(ContractExpr::Const(n))
+                if *n <= u64::MAX as u128 =>
+            {
                 Some(vm_state.int(*n as u64))
             }
-            PropertyArg::Expr(ContractExpr::Place(cp)) | PropertyArg::ForEach(ContractExpr::Place(cp)) => {
+            PropertyArg::Expr(ContractExpr::Place(cp))
+            | PropertyArg::ForEach(ContractExpr::Place(cp)) => {
                 vm_state.contract_place_term_at(checkpoint, cp)
             }
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => self.eval_contract_expr(vm_state, Some(checkpoint), expr),
+            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+                self.eval_contract_expr(vm_state, Some(checkpoint), expr)
+            }
             _ => None,
         }
     }

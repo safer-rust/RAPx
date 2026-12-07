@@ -33,8 +33,8 @@
 //! Constant `Range` bounds can also supply an exact repeat count; variable
 //! bounds fall back to the general hints.
 
-use crate::compat::MirTerminatorExt as _;
 use crate::analysis::path::graph::PathGraph;
+use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{ContractExpr, NumericPredicate, Property, PropertyArg, PropertyKind, RelOp};
 use crate::util::{mir_utils, resolve};
@@ -47,10 +47,7 @@ use rustc_middle::{
     ty::{TyCtxt, TyKind},
 };
 
-use super::{
-    slicer::bind_callsite_roots,
-    target::FunctionTarget,
-};
+use super::{slicer::bind_callsite_roots, target::FunctionTarget};
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::Checkpoint;
 
@@ -152,7 +149,9 @@ impl<'tcx> LoopSensitivityAnalyzer<'tcx> {
             return 0;
         }
 
-        let body = target.body.unwrap_or_else(|| self.tcx.optimized_mir(target.def_id));
+        let body = target
+            .body
+            .unwrap_or_else(|| self.tcx.optimized_mir(target.def_id));
         let mut graph = PathGraph::new_with_body(self.tcx, target.def_id, body);
         graph.find_scc();
         let dependencies = LocalDependencyIndex::new(body);
@@ -220,7 +219,8 @@ impl<'tcx> LoopSensitivityAnalyzer<'tcx> {
         let mut hints = Vec::new();
 
         for sink in sinks {
-            if matches!(sink.property, Property::Or(_)) || matches!(sink.property.kind(), Some(PropertyKind::Unknown))
+            if matches!(sink.property, Property::Or(_))
+                || matches!(sink.property.kind(), Some(PropertyKind::Unknown))
             {
                 continue;
             }

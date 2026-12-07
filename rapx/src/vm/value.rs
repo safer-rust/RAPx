@@ -1,11 +1,14 @@
 //! Symbolic values, provenance, and facts carried by a VM value.
 
-use rustc_middle::{mir::{BinOp, Local}, ty::{Mutability, Ty, TyKind}};
+use rustc_middle::{
+    mir::{BinOp, Local},
+    ty::{Mutability, Ty, TyKind},
+};
 use z3::ast::{Bool, Int};
 
-use crate::util::def_use::PlaceKey;
-use crate::def_ids::type_ids;
 use super::state::AllocId;
+use crate::def_ids::type_ids;
+use crate::util::def_use::PlaceKey;
 
 /// The structure of a pointer's byte offset, when it has one.
 ///
@@ -152,7 +155,6 @@ impl<'z3, 'tcx> VmValue<'z3, 'tcx> {
             _ => None,
         }
     }
-
 }
 
 /// The extra semantics attached to a value, beyond its term/type/provenance.
@@ -175,7 +177,10 @@ pub(crate) enum ValueSource<'z3> {
     /// A compile-time `offset_of!` field offset.
     FieldOffset,
     /// Original pointer relation for address checks; integer arithmetic grants no provenance.
-    ExposedAddress { address: Int<'z3>, provenance: Provenance<'z3> },
+    ExposedAddress {
+        address: Int<'z3>,
+        provenance: Provenance<'z3>,
+    },
     /// Borrow of a field path rooted at a caller local.
     FieldBorrow { base: Local, fields: Vec<usize> },
     /// A known enum discriminant.

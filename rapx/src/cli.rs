@@ -10,6 +10,34 @@ pub use analyze::*;
 pub use audit::*;
 pub use check::*;
 
+/// Select checks for `cargo rapx deslopify`.
+#[derive(Args, Debug, Clone)]
+pub struct DeslopifyArgs {
+    /// Report struct fields that are never read.
+    #[arg(long, short = 'f')]
+    pub field: bool,
+    /// Report function parameters that are never read.
+    #[arg(long, short = 'p')]
+    pub param: bool,
+    /// Report provably unreachable MIR blocks.
+    #[arg(long, short = 'b')]
+    pub bogus: bool,
+    #[command(flatten)]
+    pub filter: crate::target_filter::TargetFilterArgs,
+}
+
+/// Accept the documented single-dash spellings alongside normal long flags.
+pub fn normalize_deslopify_flags(args: &mut [String]) {
+    for arg in args {
+        *arg = match arg.as_str() {
+            "-field" => "--field".to_string(),
+            "-param" => "--param".to_string(),
+            "-bogus" => "--bogus".to_string(),
+            _ => continue,
+        };
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct RapxArgs {
     #[command(subcommand)]
@@ -39,6 +67,8 @@ pub enum Commands {
     Verify(VerifyConfig),
     /// audit safety and documentation metrics on the crate, e.g., safety documentation coverage
     Audit(AuditArgs),
+    /// Find redundant fields, unused parameters, and unreachable MIR blocks.
+    Deslopify(DeslopifyArgs),
 }
 
 impl RapxArgs {

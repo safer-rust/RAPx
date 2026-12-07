@@ -15,7 +15,11 @@ use crate::compat::{FxHashMap, FxHashSet, Spanned};
 use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH};
 use crate::util::{mir_utils, resolve};
 
-type InlineWorkItem<'z3, 'tcx> = (VmExecutor<'z3, 'tcx>, BasicBlock, FxHashMap<BasicBlock, usize>);
+type InlineWorkItem<'z3, 'tcx> = (
+    VmExecutor<'z3, 'tcx>,
+    BasicBlock,
+    FxHashMap<BasicBlock, usize>,
+);
 
 enum InlineStep<'z3, 'tcx> {
     Complete(bool),
@@ -52,16 +56,30 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     fn concrete_array_length(&self, ty: Ty<'tcx>) -> Option<usize> {
         match ty.kind() {
-            TyKind::Array(element, len) => len.try_to_target_usize(self.tcx).and_then(|length| usize::try_from(length).ok())
+            TyKind::Array(element, len) => len
+                .try_to_target_usize(self.tcx)
+                .and_then(|length| usize::try_from(length).ok())
                 .or_else(|| self.concrete_array_length(*element)),
-            TyKind::Slice(element) | TyKind::Ref(_, element, _) | TyKind::RawPtr(element, _) => self.concrete_array_length(*element),
-            TyKind::Tuple(fields) => fields.iter().filter_map(|field| self.concrete_array_length(field)).max(),
+            TyKind::Slice(element) | TyKind::Ref(_, element, _) | TyKind::RawPtr(element, _) => {
+                self.concrete_array_length(*element)
+            }
+            TyKind::Tuple(fields) => fields
+                .iter()
+                .filter_map(|field| self.concrete_array_length(field))
+                .max(),
             _ => None,
         }
     }
 
-    fn instantiated_array_length(&self, generic: &Body<'tcx>, instance: &Body<'tcx>) -> Option<usize> {
-        generic.local_decls.iter().zip(instance.local_decls.iter())
+    fn instantiated_array_length(
+        &self,
+        generic: &Body<'tcx>,
+        instance: &Body<'tcx>,
+    ) -> Option<usize> {
+        generic
+            .local_decls
+            .iter()
+            .zip(instance.local_decls.iter())
             .filter(|(original, _)| mir_utils::has_symbolic_array_length(original.ty))
             .filter_map(|(_, concrete)| self.concrete_array_length(concrete.ty))
             .max()
@@ -70,12 +88,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn array_inline_visit_budget(&self) -> Option<usize> {
         let instance = self.instantiated_target_body?;
         let generic = self.tcx.optimized_mir(self.target_def_id);
-        if !generic.local_decls.iter().any(|decl| mir_utils::has_symbolic_array_length(decl.ty)) {
+        if !generic
+            .local_decls
+            .iter()
+            .any(|decl| mir_utils::has_symbolic_array_length(decl.ty))
+        {
             return None;
         }
         // Array length only raises the fallback budget; other loops in a callee may run longer.
-        Some(self.instantiated_array_length(generic, instance)
-            .map_or(MAX_INLINE_BLOCK_VISITS, |length| length.saturating_add(1).max(MAX_INLINE_BLOCK_VISITS)))
+        Some(
+            self.instantiated_array_length(generic, instance)
+                .map_or(MAX_INLINE_BLOCK_VISITS, |length| {
+                    length.saturating_add(1).max(MAX_INLINE_BLOCK_VISITS)
+                }),
+        )
     }
     pub(crate) fn eval_contract_method(
         &self,
@@ -108,15 +134,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         receiver_local: Option<Local>,
     ) -> Option<Int<'z3>> {
         let mut state = self.clone();
-        let input_ty = state.tcx.fn_sig(method).skip_binder().inputs().skip_binder()[0];
+        let input_ty = state
+            .tcx
+            .fn_sig(method)
+            .skip_binder()
+            .inputs()
+            .skip_binder()[0];
         let same_receiver = values[0].ty == input_ty
             || matches!((values[0].ty.kind(), input_ty.kind()),
                 (TyKind::Ref(_, actual, _), TyKind::Ref(_, expected, _)) if actual == expected);
         let receiver_ref = if same_receiver {
             None
         } else {
-            let TyKind::Ref(_, pointee, _) = input_ty.kind() else { return None };
-            if *pointee != values[0].ty { return None; }
+            let TyKind::Ref(_, pointee, _) = input_ty.kind() else {
+                return None;
+            };
+            if *pointee != values[0].ty {
+                return None;
+            }
             let source = receiver_local?;
             // Contract arguments can own the ADT while its getter expects `&self`.
             let mut address = state.address_of_place(&Place::from(source))?;
@@ -127,7 +162,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         for (index, value) in values.iter().enumerate() {
             let local = Local::from_usize(index + 1);
             state.ensure_local_allocation(local);
-            let bound = if index == 0 { receiver_ref.clone().unwrap_or_else(|| value.clone()) } else { value.clone() };
+            let bound = if index == 0 {
+                receiver_ref.clone().unwrap_or_else(|| value.clone())
+            } else {
+                value.clone()
+            };
             state.set_local(local, bound);
         }
         if let Some(source) = receiver_local.filter(|_| receiver_ref.is_none()) {
@@ -154,7 +193,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let terminator = &data.rapx_terminator();
             match &terminator.kind {
                 TerminatorKind::Return => {
-                    if state.path_state.diagnostics.is_unsupported() || state.path_state.diagnostics.has_incomplete_inline_branch() {
+                    if state.path_state.diagnostics.is_unsupported()
+                        || state.path_state.diagnostics.has_incomplete_inline_branch()
+                    {
                         return None;
                     }
                     let term = state.local_value(Local::from_usize(0))?.z3_term.clone();
@@ -170,7 +211,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             &mut branch,
                             terminator,
                             Some(target),
-                        ).continues() {
+                        )
+                        .continues()
+                        {
                             pending.push((branch, target, visited.clone()));
                         }
                     }
@@ -244,10 +287,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let before_inline = self.clone();
         self.path_state.inline.inline_depth += 1;
-        self.path_state.inline.symbolic_generic_const_inline |= instance.as_ref().is_some_and(|instance| {
-            instance.args.types().any(mir_utils::ty_has_type_param)
-                && mir_utils::has_generic_const_call_argument(self.tcx, callee_def_id)
-        });
+        self.path_state.inline.symbolic_generic_const_inline |=
+            instance.as_ref().is_some_and(|instance| {
+                instance.args.types().any(mir_utils::ty_has_type_param)
+                    && mir_utils::has_generic_const_call_argument(self.tcx, callee_def_id)
+            });
 
         // Resolve each arg's referent local (for `&self`/`&mut self` reborrow
         // temps) *before* the caller's address map is saved away, so that
@@ -314,9 +358,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             })
             .collect();
         let frame = self.enter_frame(callee_def_id, instantiated_body);
-        let saved_inline_arg_referents =
-            std::mem::replace(&mut self.path_state.inline.arg_referents, inline_arg_referents);
-        let saved_deferred_field_writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
+        let saved_inline_arg_referents = std::mem::replace(
+            &mut self.path_state.inline.arg_referents,
+            inline_arg_referents,
+        );
+        let saved_deferred_field_writes =
+            std::mem::take(&mut self.path_state.inline.deferred_field_writes);
 
         for (i, arg_val) in arg_values.iter().enumerate() {
             let callee_local = Local::from_usize(i + 1);
@@ -368,17 +415,25 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .iter()
             .flatten()
             .filter(|local| {
-                crate::def_ids::strips_to_maybe_uninit(before_inline.frame_body().local_decls[**local].ty)
+                crate::def_ids::strips_to_maybe_uninit(
+                    before_inline.frame_body().local_decls[**local].ty,
+                )
             })
-            .filter_map(|local| before_inline.path_state.current_frame.local_alloc.get(local).copied())
+            .filter_map(|local| {
+                before_inline
+                    .path_state
+                    .current_frame
+                    .local_alloc
+                    .get(local)
+                    .copied()
+            })
             .filter(|id| before_inline.allocation_needs_write(*id))
             .collect();
         let may_recurse = self.frame_body().basic_blocks.iter().any(|block| {
             let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
                 return false;
             };
-            resolve::resolve_callee_def_id(self.tcx, callee_def_id, func)
-                == Some(callee_def_id)
+            resolve::resolve_callee_def_id(self.tcx, callee_def_id, func) == Some(callee_def_id)
         });
         let mut returns = self.inline_execute_body(&pre_uninit);
         let return_ty = self.frame_body().local_decls[Local::from_usize(0)].ty;
@@ -398,7 +453,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .iter()
                 .any(|state| state.local_value(Local::from_usize(0)).is_none())
         }) {
-            let witnessed: Vec<_> = self.path_state
+            let witnessed: Vec<_> = self
+                .path_state
                 .mem_units
                 .iter()
                 .enumerate()
@@ -413,7 +469,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     unit.content.facts.may_be_uninit = true;
                 }
             }
-            self.path_state.diagnostics.merge_inline_fallback(&explored_diagnostics);
+            self.path_state
+                .diagnostics
+                .merge_inline_fallback(&explored_diagnostics);
             let dest_ty = self.frame_body().local_decls[dest].ty;
             let unknown_term = Int::fresh_const(self.z3_ctx, "inline_branch_unknown");
             if may_recurse {
@@ -442,14 +500,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     _ => unknown_effect = true,
                 }
             }
-            self.path_state.diagnostics.mark_unsupported_if(unknown_effect);
+            self.path_state
+                .diagnostics
+                .mark_unsupported_if(unknown_effect);
             return true;
         }
         let mut completed = Vec::new();
         for mut state in returns.unwrap() {
             state.recover_leaked_owner_shares(callee_def_id);
             let return_val = state.local_value(Local::from_usize(0)).cloned();
-            let return_inner_uninit = state.path_state
+            let return_inner_uninit = state
+                .path_state
                 .current_frame
                 .local_alloc
                 .get(&Local::from_usize(0))
@@ -489,12 +550,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 state.set_field_value(dest, path, fv);
             }
             state.materialize_slice_ref_return(dest);
-            if let Some(dest_alloc_id) = state.path_state.current_frame.local_alloc.get(&dest).copied() {
+            if let Some(dest_alloc_id) = state
+                .path_state
+                .current_frame
+                .local_alloc
+                .get(&dest)
+                .copied()
+            {
                 state.content_mut(dest_alloc_id).facts.init = true;
             }
             state.path_state.inline.inline_depth -= 1;
-            state.path_state.inline.symbolic_generic_const_inline =
-                before_inline.path_state.inline.symbolic_generic_const_inline;
+            state.path_state.inline.symbolic_generic_const_inline = before_inline
+                .path_state
+                .inline
+                .symbolic_generic_const_inline;
             completed.push(state);
         }
         if completed.is_empty() {
@@ -502,12 +571,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return false;
         }
         *self = completed.remove(0);
-        self.path_state.inline.pending_states.extend(completed.into_iter().map(Box::new));
+        self.path_state
+            .inline
+            .pending_states
+            .extend(completed.into_iter().map(Box::new));
         true
     }
 
     fn forget_inline_referent(&mut self, local: Local) {
-        let Some(alloc_id) = self.path_state.current_frame.local_alloc.get(&local).copied() else {
+        let Some(alloc_id) = self
+            .path_state
+            .current_frame
+            .local_alloc
+            .get(&local)
+            .copied()
+        else {
             self.path_state.diagnostics.mark_unsupported();
             return;
         };
@@ -546,7 +624,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let visits = visited.entry(block).or_insert(0);
             *visits += 1;
             if *visits > visit_limit {
-                if array_limit.is_some() { return InlineStep::Incomplete; }
+                if array_limit.is_some() {
+                    return InlineStep::Incomplete;
+                }
                 continue;
             }
             let bb_data = &self.frame_body().basic_blocks[block];
@@ -583,7 +663,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             &mut candidate,
                             terminator,
                             Some(target),
-                        ).continues() {
+                        )
+                        .continues()
+                        {
                             continue;
                         }
                         let solver = Solver::new(self.z3_ctx);
@@ -614,7 +696,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     queue.push(target);
                 }
                 TerminatorKind::Call { target, .. } => {
-                    let viable = crate::vm::mir_rules::exec_terminator(self, terminator, None).continues();
+                    let viable =
+                        crate::vm::mir_rules::exec_terminator(self, terminator, None).continues();
                     if !self.path_state.inline.pending_states.is_empty() {
                         let Some(target) = target else {
                             return InlineStep::Complete(false);
@@ -662,7 +745,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let visits = visited.entry(block).or_insert(0);
             *visits += 1;
             if *visits > visit_limit {
-                if array_limit.is_some() { return None; }
+                if array_limit.is_some() {
+                    return None;
+                }
                 continue;
             }
             let bb_data = &state.frame_body().basic_blocks[block];
@@ -686,7 +771,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 }
                 TerminatorKind::Assert { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None).continues() {
+                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
+                        .continues()
+                    {
                         pending.push((state, *target, visited));
                     }
                 }
@@ -700,7 +787,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         pending.push((state, target, visited));
                         continue;
                     }
-                    if mir_utils::switch_targets_unreachable(state.tcx, state.frame_body(), targets) {
+                    if mir_utils::switch_targets_unreachable(state.tcx, state.frame_body(), targets)
+                    {
                         pending.push((state, targets.otherwise(), visited));
                         continue;
                     }
@@ -710,7 +798,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             &mut candidate,
                             terminator,
                             Some(target),
-                        ).continues() {
+                        )
+                        .continues()
+                        {
                             continue;
                         }
                         let solver = Solver::new(self.z3_ctx);
@@ -740,9 +830,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 TerminatorKind::Call { target, .. } => {
                     let viable =
-                        crate::vm::mir_rules::exec_terminator(&mut state, terminator, None).continues();
+                        crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
+                            .continues();
                     if let Some(target) = target {
-                        for alternative in std::mem::take(&mut state.path_state.inline.pending_states) {
+                        for alternative in
+                            std::mem::take(&mut state.path_state.inline.pending_states)
+                        {
                             pending.push((*alternative, *target, visited.clone()));
                         }
                         if viable {
@@ -751,7 +844,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 }
                 TerminatorKind::Drop { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None).continues() {
+                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
+                        .continues()
+                    {
                         pending.push((state, *target, visited));
                     }
                 }
@@ -816,13 +911,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             &mut branch,
                             terminator,
                             Some(target),
-                        ).continues() {
+                        )
+                        .continues()
+                        {
                             stack.push((branch, target, visited.clone()));
                         }
                     }
                 }
                 TerminatorKind::Assert { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None).continues() {
+                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
+                        .continues()
+                    {
                         stack.push((state, *target, visited));
                     }
                 }
@@ -837,12 +936,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         func,
                     );
                     if callee.is_some_and(|def_id| state.tcx.is_mir_available(def_id)) {
-                        let incomplete = state.path_state.diagnostics.has_incomplete_inline_branch();
+                        let incomplete =
+                            state.path_state.diagnostics.has_incomplete_inline_branch();
                         let viable =
-                            crate::vm::mir_rules::exec_terminator(&mut state, terminator, None).continues();
+                            crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
+                                .continues();
                         if viable
                             && !state.path_state.diagnostics.is_unsupported()
-                            && state.path_state.diagnostics.has_incomplete_inline_branch() == incomplete
+                            && state.path_state.diagnostics.has_incomplete_inline_branch()
+                                == incomplete
                             && !state.path_state.inline.inline_truncated
                         {
                             stack.push((state, *target, visited));
@@ -867,7 +969,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         for (local, path, value) in writes {
             let arg_idx = local.as_usize().checked_sub(1);
             let outer_referent = arg_idx
-                .and_then(|i| self.path_state.inline.arg_referents.get(i).copied().flatten())
+                .and_then(|i| {
+                    self.path_state
+                        .inline
+                        .arg_referents
+                        .get(i)
+                        .copied()
+                        .flatten()
+                })
                 .filter(|_| {
                     matches!(
                         self.frame_body().local_decls[local].ty.kind(),
@@ -877,15 +986,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let Some(referent) = outer_referent {
                 let mut path = path;
                 // Restore a field-borrow prefix only when the outer field type identifies it uniquely.
-                if let Some(outer_ty) = self.frame_body().local_decls.get(referent).map(|decl| decl.ty)
+                if let Some(outer_ty) = self
+                    .frame_body()
+                    .local_decls
+                    .get(referent)
+                    .map(|decl| decl.ty)
                     && mir_utils::projected_field_ty(self.tcx, outer_ty, &path) != Some(value.ty)
                     && let TyKind::Adt(adt, _) = outer_ty.peel_refs().kind()
                     && !adt.is_enum()
                 {
                     let mut match_path = None;
                     for index in 0..adt.non_enum_variant().fields.len() {
-                        let candidate: Vec<_> = std::iter::once(index).chain(path.iter().copied()).collect();
-                        if mir_utils::projected_field_ty(self.tcx, outer_ty, &candidate) == Some(value.ty) {
+                        let candidate: Vec<_> =
+                            std::iter::once(index).chain(path.iter().copied()).collect();
+                        if mir_utils::projected_field_ty(self.tcx, outer_ty, &candidate)
+                            == Some(value.ty)
+                        {
                             if match_path.is_some() {
                                 match_path = None;
                                 break;
@@ -897,7 +1013,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         path = candidate;
                     }
                 }
-                self.path_state.inline
+                self.path_state
+                    .inline
                     .deferred_field_writes
                     .push((referent, path, value));
             } else {

@@ -1,14 +1,14 @@
 //! MIR-level alias hazard analysis independent of VM state and Z3 terms.
 
-use crate::compat::MirTerminatorExt as _;
-use crate::def_ids::type_ids;
-use crate::analysis::dataflow::{call_read, call_write, pointer_copy};
-use crate::analysis::dataflow::pointer_flow::{self, trace_source_arg};
-use crate::util::mir_utils;
 use crate::analysis::dataflow::call_summary::VerifierCallSemantics;
 use crate::analysis::dataflow::call_summary::pointer_semantics;
+use crate::analysis::dataflow::pointer_flow::{self, trace_source_arg};
+use crate::analysis::dataflow::{call_read, call_write, pointer_copy};
+use crate::compat::MirTerminatorExt as _;
 use crate::contract::PropertyKind;
 use crate::contract::type_invariants::get_type_invariants_from_json;
+use crate::def_ids::type_ids;
+use crate::util::mir_utils;
 use std::collections::{HashMap, HashSet};
 
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
@@ -94,7 +94,12 @@ pub(crate) fn reconstructed_owner(tcx: TyCtxt<'_>, callee: DefId) -> Option<(usi
     let ty::Adt(adt, _) = output.kind() else {
         return None;
     };
-    if !sig.inputs().skip_binder().iter().any(|ty| matches!(ty.kind(), ty::RawPtr(..))) {
+    if !sig
+        .inputs()
+        .skip_binder()
+        .iter()
+        .any(|ty| matches!(ty.kind(), ty::RawPtr(..)))
+    {
         return None;
     }
     let AliasProducer::OwnershipTransfer(source) = alias_producer(tcx, callee)? else {
@@ -194,18 +199,19 @@ fn opaque_ownership_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> 
         alias.tag == "Alias"
             && alias.kind.as_deref() == Some("hazard")
             && alias.args.first().is_some_and(|source| {
-                contracts.iter().any(|owning| {
-                    owning.tag == "Owning" && owning.args.first() == Some(source)
-                })
+                contracts
+                    .iter()
+                    .any(|owning| owning.tag == "Owning" && owning.args.first() == Some(source))
             })
     });
     if !has_transfer_hazard {
         return None;
     }
     let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
-    let mut raw_args = inputs.iter().enumerate().filter_map(|(index, ty)| {
-        matches!(ty.kind(), ty::RawPtr(..)).then_some(index)
-    });
+    let mut raw_args = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, ty)| matches!(ty.kind(), ty::RawPtr(..)).then_some(index));
     let source_arg = raw_args.next()?;
     raw_args.next().is_none().then_some(source_arg)
 }
@@ -237,7 +243,14 @@ fn trace_owned_field<'tcx>(
             let candidate = match value {
                 Rvalue::Aggregate(_, operands) if !path.is_empty() => {
                     let source_local = operands.iter().nth(path[0]).and_then(operand_local)?;
-                    trace_owned_field(tcx, body, source_local, &path[1..], &mut seen.clone(), depth)
+                    trace_owned_field(
+                        tcx,
+                        body,
+                        source_local,
+                        &path[1..],
+                        &mut seen.clone(),
+                        depth,
+                    )
                 }
                 Rvalue::Aggregate(_, operands) => {
                     let mut source = None;
@@ -300,9 +313,10 @@ fn trace_owned_field<'tcx>(
                 &mut HashSet::new(),
                 depth - 1,
             )?;
-            let source_local = args.get(arg_index).and_then(|arg| operand_local(&arg.node))?;
-            let candidate =
-                trace_source_arg(tcx, body, source_local, &mut HashSet::new(), depth)?;
+            let source_local = args
+                .get(arg_index)
+                .and_then(|arg| operand_local(&arg.node))?;
+            let candidate = trace_source_arg(tcx, body, source_local, &mut HashSet::new(), depth)?;
             if source.is_some_and(|old| old != candidate) {
                 return None;
             }
@@ -323,7 +337,8 @@ fn trace_returned_ref<'tcx>(
         return None;
     }
     let index = local.as_usize();
-    if index > 0 && index <= body.arg_count
+    if index > 0
+        && index <= body.arg_count
         && matches!(body.local_decls[local].ty.kind(), ty::Ref(..))
     {
         return Some(index - 1);
@@ -342,15 +357,17 @@ fn trace_returned_ref<'tcx>(
                 Rvalue::Ref(_, _, place)
                     if place.projection.first() == Some(&ProjectionElem::Deref) =>
                 {
-                    trace_source_arg(tcx, body, place.local, &mut HashSet::new(), 4)
-                        .or_else(|| {
-                            matches!(body.local_decls[place.local].ty.kind(), ty::Ref(..))
-                                .then(|| trace_returned_ref(tcx, body, place.local, &mut seen.clone(), depth))
-                                .flatten()
-                        })
+                    trace_source_arg(tcx, body, place.local, &mut HashSet::new(), 4).or_else(|| {
+                        matches!(body.local_decls[place.local].ty.kind(), ty::Ref(..))
+                            .then(|| {
+                                trace_returned_ref(tcx, body, place.local, &mut seen.clone(), depth)
+                            })
+                            .flatten()
+                    })
                 }
-                Rvalue::Use(operand, _) => operand_local(operand)
-                    .and_then(|local| trace_returned_ref(tcx, body, local, &mut seen.clone(), depth)),
+                Rvalue::Use(operand, _) => operand_local(operand).and_then(|local| {
+                    trace_returned_ref(tcx, body, local, &mut seen.clone(), depth)
+                }),
                 _ => None,
             }?;
             if source.is_some_and(|old| old != candidate) {
@@ -359,7 +376,12 @@ fn trace_returned_ref<'tcx>(
             source = Some(candidate);
         }
         if depth > 0
-            && let TerminatorKind::Call { func, args, destination, .. } = &data.rapx_terminator().kind
+            && let TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } = &data.rapx_terminator().kind
             && destination.local == local
             && destination.projection.is_empty()
         {
@@ -375,10 +397,16 @@ fn trace_returned_ref<'tcx>(
                 &mut HashSet::new(),
                 depth - 1,
             )?;
-            let arg_local = args.get(arg_index).and_then(|arg| operand_local(&arg.node))?;
+            let arg_local = args
+                .get(arg_index)
+                .and_then(|arg| operand_local(&arg.node))?;
             let candidate = match body.local_decls[arg_local].ty.kind() {
-                ty::Ref(..) => trace_returned_ref(tcx, body, arg_local, &mut seen.clone(), depth - 1),
-                ty::RawPtr(..) => trace_source_arg(tcx, body, arg_local, &mut HashSet::new(), depth - 1),
+                ty::Ref(..) => {
+                    trace_returned_ref(tcx, body, arg_local, &mut seen.clone(), depth - 1)
+                }
+                ty::RawPtr(..) => {
+                    trace_source_arg(tcx, body, arg_local, &mut HashSet::new(), depth - 1)
+                }
                 _ => None,
             }?;
             if source.is_some_and(|old| old != candidate) {
@@ -532,10 +560,10 @@ pub(crate) fn destination_flows_to_return(
                 continue;
             };
             let (target, rvalue) = assign.as_ref();
-            if target.local.as_usize() == 0
-                && rvalue_mentions_local(rvalue, destination, &aliases) {
-                    return true;
-                }
+            if target.local.as_usize() == 0 && rvalue_mentions_local(rvalue, destination, &aliases)
+            {
+                return true;
+            }
             if rvalue_mentions_local(rvalue, destination, &aliases) {
                 aliases.insert(target.local, aliases[&destination].clone());
             }
@@ -701,8 +729,7 @@ fn public_raw_field(tcx: TyCtxt<'_>, origin: &FieldOrigin) -> bool {
 }
 
 fn impls_for_struct(tcx: TyCtxt<'_>, struct_def_id: DefId) -> Vec<DefId> {
-    let mut impls = tcx
-        .inherent_impls(struct_def_id).to_vec();
+    let mut impls = tcx.inherent_impls(struct_def_id).to_vec();
 
     for item_id in tcx.hir_crate_items(()).free_items() {
         let item = tcx.hir_item(item_id);
@@ -1106,7 +1133,13 @@ fn local_hazard_violation_with(
             }
             if kind == HazardKind::UniqueView
                 && !vec_owners.is_empty()
-                && terminator_invalidates_vec_owner(tcx, caller, &terminator.kind, &vec_owners, &tree)
+                && terminator_invalidates_vec_owner(
+                    tcx,
+                    caller,
+                    &terminator.kind,
+                    &vec_owners,
+                    &tree,
+                )
                 && hazard_used_after_block(tcx, caller, block_index, &hazard_locals)
             {
                 return Some(
@@ -1206,9 +1239,10 @@ pub(crate) fn live_locals_at(
                     // `_x = move data`) consumes it even without a `StorageDead`.
                     let (_, rvalue) = &**assign;
                     if let rustc_middle::mir::Rvalue::Use(operand, ..) = rvalue
-                        && let Operand::Move(place) = operand {
-                            live.remove(&place.local);
-                        }
+                        && let Operand::Move(place) = operand
+                    {
+                        live.remove(&place.local);
+                    }
                 }
                 _ => {}
             }
@@ -1218,14 +1252,13 @@ pub(crate) fn live_locals_at(
         }
         // A call that *moves* a local out (`Box::into_raw(value)`) consumes it,
         // even though its `StorageDead` may only appear at the end of the body.
-        if track_moves
-            && let TerminatorKind::Call { args, .. } = &data.rapx_terminator().kind {
-                for arg in args {
-                    if let Operand::Move(place) = &arg.node {
-                        live.remove(&place.local);
-                    }
+        if track_moves && let TerminatorKind::Call { args, .. } = &data.rapx_terminator().kind {
+            for arg in args {
+                if let Operand::Move(place) = &arg.node {
+                    live.remove(&place.local);
                 }
             }
+        }
     }
     live
 }
@@ -1319,7 +1352,10 @@ fn hazard_used_after_block(
 ) -> bool {
     let body = tcx.optimized_mir(caller);
     let mut seen = HashSet::new();
-    let mut stack: Vec<_> = body.basic_blocks[start].rapx_terminator().successors().collect();
+    let mut stack: Vec<_> = body.basic_blocks[start]
+        .rapx_terminator()
+        .successors()
+        .collect();
 
     while let Some(block) = stack.pop() {
         if !seen.insert(block) {
@@ -1508,9 +1544,7 @@ fn terminator_is_benign_origin_use<'tcx>(
     let TerminatorKind::Call { func, .. } = terminator else {
         return true;
     };
-    pointer_semantics::is_benign_origin_use(tcx, mir_utils::dep_callee_def_id(
-        func,
-    ))
+    pointer_semantics::is_benign_origin_use(tcx, mir_utils::dep_callee_def_id(func))
 }
 
 fn terminator_invalidates_vec_owner<'tcx>(
@@ -1624,16 +1658,16 @@ fn is_ptr_add_offset_eq(
             if ptr_key != *ptr_place {
                 continue;
             }
-            if mir_utils::dep_callee_def_id(func)
-                .and_then(|callee| {
-                    crate::analysis::dataflow::pointer_offset::pointer_offset_direction(tcx, callee)
-                })
-                == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Forward)
-                && args.len() >= 2
-                && let Some(offset_place) = operand_place(&args[1].node) {
-                    let offset_root = offset_place.local().map(|l| tree.resolve_local_to_root(l));
-                    return offset_root == view_len_root;
-                }
+            if mir_utils::dep_callee_def_id(func).and_then(|callee| {
+                crate::analysis::dataflow::pointer_offset::pointer_offset_direction(tcx, callee)
+            }) == Some(
+                crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Forward,
+            ) && args.len() >= 2
+                && let Some(offset_place) = operand_place(&args[1].node)
+            {
+                let offset_root = offset_place.local().map(|l| tree.resolve_local_to_root(l));
+                return offset_root == view_len_root;
+            }
         }
     }
     false
@@ -1650,11 +1684,11 @@ fn is_ptr_from_ptr_add(tcx: TyCtxt<'_>, caller: DefId, ptr_place: &PlaceKey) -> 
             if ptr_key != *ptr_place {
                 continue;
             }
-            return mir_utils::dep_callee_def_id(func)
-                .and_then(|callee| {
-                    crate::analysis::dataflow::pointer_offset::pointer_offset_direction(tcx, callee)
-                })
-                == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Forward);
+            return mir_utils::dep_callee_def_id(func).and_then(|callee| {
+                crate::analysis::dataflow::pointer_offset::pointer_offset_direction(tcx, callee)
+            }) == Some(
+                crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Forward,
+            );
         }
     }
     false
@@ -1688,7 +1722,11 @@ pub(crate) fn ownership_transfer_violation(
     };
 
     let mut entry_states: HashMap<(BasicBlock, Vec<usize>), Vec<PlaceKey>> = HashMap::new();
-    let mut worklist = vec![(start, origins, destination.into_iter().collect::<HashSet<_>>())];
+    let mut worklist = vec![(
+        start,
+        origins,
+        destination.into_iter().collect::<HashSet<_>>(),
+    )];
 
     while let Some((block_index, incoming, mut owners)) = worklist.pop() {
         let mut owner_key: Vec<_> = owners.iter().map(|local| local.as_usize()).collect();
@@ -1800,7 +1838,9 @@ pub(crate) fn ownership_transfer_violation(
                 };
                 place.projection.is_empty()
                     && owners.contains(&place.local)
-                    && callee.is_some_and(|did| pointer_semantics::returns_undropped_arg(tcx, did, index))
+                    && callee.is_some_and(|did| {
+                        pointer_semantics::returns_undropped_arg(tcx, did, index)
+                    })
             });
             for arg in args {
                 if let Operand::Move(place) = &arg.node {
@@ -1903,14 +1943,14 @@ fn places_holding_transferred_pointer(
                 && holders.iter().any(|h| destination_key.overlaps(h))
                 && pointer_flow::return_traces_first_arg(tcx, mir_utils::dep_callee_def_id(func))
                 && let Some(arg) = args.first()
-                    && let Operand::Copy(place) | Operand::Move(place) = &arg.node
-                    && !killed.contains(&place.local)
-                {
-                    let key = PlaceKey::from_mir_place(place);
-                    if !holders.contains(&key) {
-                        holders.push(key);
-                    }
+                && let Operand::Copy(place) | Operand::Move(place) = &arg.node
+                && !killed.contains(&place.local)
+            {
+                let key = PlaceKey::from_mir_place(place);
+                if !holders.contains(&key) {
+                    holders.push(key);
                 }
+            }
             killed.insert(call_destination.local);
         }
     }
@@ -2041,25 +2081,22 @@ fn pre_existing_view_on_origin(
                 .and_then(|callee| pointer_flow::nonnull_ref_return(tcx, callee))
                 .is_some()
                 && let Some(arg) = args.first()
-                    && let Some(place) = operand_mir_place(&arg.node)
+                && let Some(place) = operand_mir_place(&arg.node)
+            {
+                let arg_resolved =
+                    resolve_via_tree(&tree, place.local, &PlaceKey::from_mir_place(place).fields);
+                if arg_resolved.0 == 1
+                    && !arg_resolved.1.is_empty()
+                    && holder_origins
+                        .iter()
+                        .any(|(h, hf)| *h == arg_resolved.0 && *hf == arg_resolved.1)
                 {
-                    let arg_resolved = resolve_via_tree(
-                        &tree,
-                        place.local,
-                        &PlaceKey::from_mir_place(place).fields,
-                    );
-                    if arg_resolved.0 == 1
-                        && !arg_resolved.1.is_empty()
-                        && holder_origins
-                            .iter()
-                            .any(|(h, hf)| *h == arg_resolved.0 && *hf == arg_resolved.1)
-                    {
-                        return Some(format!(
-                            "pre-existing view from {} aliases the ownership-transferred pointer",
-                            callee_name,
-                        ));
-                    }
+                    return Some(format!(
+                        "pre-existing view from {} aliases the ownership-transferred pointer",
+                        callee_name,
+                    ));
                 }
+            }
         }
 
         for statement in &data.statements {

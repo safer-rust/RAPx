@@ -116,7 +116,10 @@ macro_rules! statement_registry {
     };
 }
 
-fn noop_statement_rule<'z3, 'tcx>(_state: &mut VmExecutor<'z3, 'tcx>, stmt: &Statement<'tcx>) -> bool {
+fn noop_statement_rule<'z3, 'tcx>(
+    _state: &mut VmExecutor<'z3, 'tcx>,
+    stmt: &Statement<'tcx>,
+) -> bool {
     matches!(
         stmt.kind,
         StatementKind::FakeRead(..)
@@ -241,7 +244,11 @@ pub(super) fn exec_statement<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, stmt:
         .find(|rule| (rule.apply)(state, stmt))
         .map(|rule| rule.name)
         .unwrap_or_else(|| unsupported_statement(state, stmt));
-    if state.path_state.diagnostics.needs_statement_fallback(was_unsupported) {
+    if state
+        .path_state
+        .diagnostics
+        .needs_statement_fallback(was_unsupported)
+    {
         state.record_unsupported(&format!(
             "StatementKind::{name} (model incomplete): {:?}",
             stmt.kind
@@ -264,7 +271,8 @@ pub(super) fn exec_terminator<'z3, 'tcx>(
     if flow == RuleFlow::Pruned {
         return flow;
     }
-    if state.path_state
+    if state
+        .path_state
         .diagnostics
         .needs_terminator_fallback(was_unsupported, previous_missing_mir)
     {
@@ -294,7 +302,11 @@ pub(super) fn eval_rvalue<'z3, 'tcx>(
                 rvalue::eval_fresh_value(state, place, "unsupported_rvalue"),
             )
         });
-    if state.path_state.diagnostics.needs_statement_fallback(was_unsupported) {
+    if state
+        .path_state
+        .diagnostics
+        .needs_statement_fallback(was_unsupported)
+    {
         state.record_unsupported(&format!("Rvalue::{name} (model incomplete): {rv:?}"));
     }
     log::trace!("vm rvalue rule: {name}");

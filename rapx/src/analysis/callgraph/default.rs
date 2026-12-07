@@ -99,7 +99,12 @@ impl<'tcx> CallGraph<'tcx> {
 
     /// Register a function to the call graph. Return true on insert, false if that DefId already exists.
     pub fn register_fn(&mut self, def_id: DefId) -> bool {
-        if self.functions.iter().find(|func_id| **func_id == def_id).is_some() {
+        if self
+            .functions
+            .iter()
+            .find(|func_id| **func_id == def_id)
+            .is_some()
+        {
             false
         } else {
             self.functions.insert(def_id);

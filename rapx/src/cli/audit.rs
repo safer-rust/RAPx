@@ -2,9 +2,10 @@ use clap::Args;
 
 /// Arguments for the `audit` command.
 #[derive(Debug, Clone, Args)]
-#[command(arg_required_else_help = true)]
 pub struct AuditArgs {
-    /// audit `# Safety` documentation coverage for unsafe APIs and print a Markdown report
+    /// explicitly select `# Safety` documentation coverage (the default)
     #[arg(short = 's', long = "safety-doc")]
     pub safety_doc: bool,
+    #[command(flatten)]
+    pub filter: crate::target_filter::TargetFilterArgs,
 }

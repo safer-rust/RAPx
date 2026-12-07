@@ -169,8 +169,11 @@ pub(crate) fn trace_source_arg<'tcx>(
                     .and_then(|place| {
                         trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
                     }),
-                Rvalue::BinaryOp(BinOp::Offset, operands) => mir_utils::operand_mir_place(&operands.0)
-                    .and_then(|place| trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)),
+                Rvalue::BinaryOp(BinOp::Offset, operands) => {
+                    mir_utils::operand_mir_place(&operands.0).and_then(|place| {
+                        trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
+                    })
+                }
                 Rvalue::RawPtr(_, place) | Rvalue::Ref(_, _, place) => {
                     trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
                 }

@@ -257,7 +257,7 @@ impl<'tcx> HeapOwnershipAnalyzer<'tcx> {
         let mut v_res = self.adt_heap_mut().get_mut(&did).unwrap().clone();
 
         for (variant_index, variant) in adt_def.variants().iter().enumerate() {
-            let res = v_res[variant_index ].clone();
+            let res = v_res[variant_index].clone();
 
             let mut raw_generic_prop = IsolatedParamPropagation::new(
                 self.tcx,
@@ -270,8 +270,7 @@ impl<'tcx> HeapOwnershipAnalyzer<'tcx> {
                 let field_ty = mir_utils::field_ty(self.tcx, field, substs);
                 let _ = field_ty.visit_with(&mut raw_generic_prop);
             }
-            v_res[variant_index] =
-                (HeapOwnership::False, raw_generic_prop.record_mut().clone());
+            v_res[variant_index] = (HeapOwnership::False, raw_generic_prop.record_mut().clone());
         }
 
         self.adt_heap_mut().insert(did, v_res);
@@ -316,10 +315,9 @@ impl<'tcx> HeapOwnershipAnalyzer<'tcx> {
                                                 // pointer to store T
                                                 let mut has_ptr = false;
                                                 for field in adt_def.all_fields() {
-                                                    let field_ty =
-                                                        mir_utils::field_ty(
-                                                            self.tcx, field, substs,
-                                                        );
+                                                    let field_ty = mir_utils::field_ty(
+                                                        self.tcx, field, substs,
+                                                    );
                                                     let mut find_ptr = FindPtr::new(self.tcx);
                                                     let _ = field_ty.visit_with(&mut find_ptr);
                                                     if find_ptr.has_ptr() {
@@ -365,7 +363,7 @@ impl<'tcx> HeapOwnershipAnalyzer<'tcx> {
         let mut v_res = self.adt_heap_mut().get_mut(&did).unwrap().clone();
 
         for (variant_index, variant) in adt_def.variants().iter().enumerate() {
-            let res = v_res[variant_index ].clone();
+            let res = v_res[variant_index].clone();
 
             let mut heap_prop = HeapPropagation::new(self.tcx, res.0, self.adt_heap());
 
@@ -393,11 +391,15 @@ impl<'tcx> Visitor<'tcx> for HeapOwnershipAnalyzer<'tcx> {
 
     fn visit_basic_block_data(&mut self, _block: BasicBlock, data: &BasicBlockData<'tcx>) {
         let term = &data.rapx_terminator();
-        if let TerminatorKind::Call { func, .. } = &term.kind && let Operand::Constant(constant) = func && let ty::FnDef(def_id, ..) = constant.ty().kind()
-            && self.tcx.is_mir_available(*def_id) && self.fn_set_mut().insert(*def_id) {
-                let body = self.tcx.instance_mir(Item(*def_id));
-                self.visit_body(body);
-            }
+        if let TerminatorKind::Call { func, .. } = &term.kind
+            && let Operand::Constant(constant) = func
+            && let ty::FnDef(def_id, ..) = constant.ty().kind()
+            && self.tcx.is_mir_available(*def_id)
+            && self.fn_set_mut().insert(*def_id)
+        {
+            let body = self.tcx.instance_mir(Item(*def_id));
+            self.visit_body(body);
+        }
     }
 
     fn visit_ty(&mut self, ty: Ty<'tcx>, ty_context: TyContext) {
@@ -514,8 +516,7 @@ impl<'tcx, 'a> TypeVisitor<TyCtxt<'tcx>> for IsolatedParamPropagation<'tcx, 'a> 
                             if !raw_generic_field_subst.contains_param() {
                                 continue;
                             }
-                            map_raw_generic_field_subst
-                                .insert(index, raw_generic_field_subst);
+                            map_raw_generic_field_subst.insert(index, raw_generic_field_subst);
                         }
                     }
                 }
