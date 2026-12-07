@@ -24,6 +24,7 @@ use crate::{
     def_ids::type_ids,
     util::mir_utils,
     vm::{
+        ByteOrder,
         integer::boost_integer_eq,
         state::{
             AllocBoundFact, AllocId, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
@@ -312,14 +313,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         Some((prov.alloc_id, prov.offset, len))
                     })
                 } else {
-                    let iter_range = || {
-                        let local = self.contract_target_local(property)?;
-                        let value = self.local_value(local)?;
-                        let iter_local = self.find_local_by_address(&value.z3_term)?;
-                        self.iter_utf8_buffer(iter_local)
-                            .map(|(id, start, end)| (id, start.clone(), end - start))
-                    };
-                    iter_range()
+                    self.contract_target_local(property)
+                        .and_then(|local| self.local_value(local))
+                        .and_then(|value| self.iter_byte_range(value))
+                        .and_then(|(id, start, len, order)| (order == ByteOrder::Forward).then_some((id, start, len)))
                 };
                 if let Some((id, start, len)) = range {
                     self.content_mut(id).facts.utf8_trusted.push((start, len));

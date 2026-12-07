@@ -13,7 +13,7 @@ use rustc_middle::{
 use z3::{Context, Sort, ast::{Array, Ast, Bool, Int}};
 
 use super::state::{AllocId, AllocKind, Allocation, AllocBoundFact, ElementTy, MemoryContent, MemoryEvent, MemoryUnit, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, ARRAY_INDEX_MAX};
-use super::integer;
+use super::{ByteOrder, integer};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn enable_memory_events(&mut self) {
@@ -1500,17 +1500,28 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.mem_units[alloc_id.0].content.values.insert((view_ty, path), value);
     }
 
-    /// Encode UTF-8 validity for a contiguous byte range. Return `None` if any
+    /// Encode UTF-8 validity for a contiguous byte range in the requested order. Return `None` if any
     /// requested byte is untracked; the checker then reports `UNKNOWN`.
-    pub(crate) fn utf8_validity(&self, alloc_id: AllocId, start: usize, len: usize) -> Option<Bool<'z3>> {
+    pub(crate) fn utf8_validity(
+        &self,
+        alloc_id: AllocId,
+        start: usize,
+        len: usize,
+        order: ByteOrder,
+    ) -> Option<Bool<'z3>> {
         let end = start.checked_add(len)?;
         let content = self.content(alloc_id);
-        if len > content.byte_written.len() || !(start..end).all(|i| content.byte_written.contains(&i)) {
+        if len > content.byte_written.len()
+            || !(start..end).all(|i| content.byte_written.contains(&i))
+        {
             return None;
         }
-        let bytes: Vec<Int<'z3>> = (start..end)
+        let mut bytes: Vec<Int<'z3>> = (start..end)
             .map(|i| self.byte_read(alloc_id, &self.int(i as u64)))
             .collect();
+        if order == ByteOrder::Reverse {
+            bytes.reverse();
+        }
         Some(utf8_validity_dfa(self.z3_ctx, &bytes))
     }
 }

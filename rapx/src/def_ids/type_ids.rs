@@ -68,6 +68,7 @@ pub(crate) enum StdAdtType {
     AsciiChar,
     Arc,
     Box,
+    BytePreservingIterAdapter,
     Cell,
     CStr,
     CString,
@@ -82,6 +83,7 @@ pub(crate) enum StdAdtType {
     Ref,
     RefCell,
     RefMut,
+    ReverseIterAdapter,
     RwLockWriteGuard,
     String,
     SyncPrimitive,
@@ -125,6 +127,11 @@ fn classify_type(
         | "core::slice::iter::IterMut"
         | "std::slice::Iter"
         | "std::slice::IterMut" => StdAdtType::Iter,
+        "core::iter::adapters::cloned::Cloned"
+        | "core::iter::adapters::copied::Copied"
+        | "std::iter::Cloned"
+        | "std::iter::Copied" => StdAdtType::BytePreservingIterAdapter,
+        "core::iter::adapters::rev::Rev" | "std::iter::Rev" => StdAdtType::ReverseIterAdapter,
         "core::ptr::non_null::NonNull" | "std::ptr::NonNull" => StdAdtType::NonNull,
         "core::ops::index_range::IndexRange"
         | "std::ops::index_range::IndexRange"
@@ -204,6 +211,10 @@ type_predicates! {
     is_std_ordering => Ordering,
     /// Whether this is `core::slice::Iter` or `IterMut`.
     is_std_iter_or_itermut => Iter,
+    /// Whether this is `Copied` or `Cloned`, which preserves `u8` items.
+    is_std_byte_preserving_iter_adapter => BytePreservingIterAdapter,
+    /// Whether this is `Rev`, which reverses the order of iterator items.
+    is_std_reverse_iter_adapter => ReverseIterAdapter,
     /// Whether this is `alloc::rc::Rc`.
     is_std_rc => Rc,
     /// Whether this is a standard `Mutex`, `RwLock`, `OnceLock`, or atomic type.

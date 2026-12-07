@@ -1,9 +1,26 @@
+//! Slice iterator lengths and byte ranges with known item order.
+
 use rustc_middle::{mir::Local, ty::{Ty, TyKind}};
 use z3::ast::Int;
 
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
-use super::state::{AllocId, VmExecutor};
+use super::state::{AllocId, VmExecutor, VmValue};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByteOrder {
+    Forward,
+    Reverse,
+}
+
+impl ByteOrder {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Forward => Self::Reverse,
+            Self::Reverse => Self::Forward,
+        }
+    }
+}
 
 fn is_std_slice_iter(ty: Ty<'_>) -> bool {
     matches!(ty.peel_refs().kind(), TyKind::Adt(adt, _)
@@ -21,18 +38,41 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.pointer_element_distance(ptr, end)
     }
 
-    /// The byte range of a unique `Iter`/`IterMut` nested in an iterator adapter.
-    pub(crate) fn iter_utf8_buffer(&self, local: Local) -> Option<(AllocId, Int<'z3>, Int<'z3>)> {
+    /// Byte range and order yielded by a slice iterator with known adapters.
+    pub(crate) fn iter_byte_range(&self, value: &VmValue<'z3, 'tcx>) -> Option<(AllocId, Int<'z3>, Int<'z3>, ByteOrder)> {
+        let local = self.find_local_by_address(&value.z3_term)?;
         let mut range = None;
         let local_ty = self.frame_body().local_decls[local].ty;
-        for path in self.field_paths(local) {
+        'candidate: for path in self.field_paths(local) {
             if path.last() != Some(&1) {
                 continue;
+            }
+            let mut order = ByteOrder::Forward;
+            for depth in 0..path.len() - 1 {
+                let Some(adapter_ty) = mir_utils::projected_field_ty(self.tcx, local_ty, &path[..depth]) else {
+                    continue 'candidate;
+                };
+                let TyKind::Adt(adapter, _) = adapter_ty.peel_refs().kind() else {
+                    continue 'candidate;
+                };
+                if path[depth] != 0 {
+                    continue 'candidate;
+                }
+                if type_ids::is_std_reverse_iter_adapter(adapter.did()) {
+                    order = order.reversed();
+                } else if !type_ids::is_std_byte_preserving_iter_adapter(adapter.did()) {
+                    continue 'candidate;
+                }
             }
             let Some(owner_ty) = mir_utils::projected_field_ty(self.tcx, local_ty, &path[..path.len() - 1]) else {
                 continue;
             };
-            if !is_std_slice_iter(owner_ty) {
+            let TyKind::Adt(adt, args) = owner_ty.peel_refs().kind() else {
+                continue;
+            };
+            if !type_ids::is_std_iter_or_itermut(adt.did())
+                || args.iter().find_map(|arg| arg.as_type()) != Some(self.tcx.types.u8)
+            {
                 continue;
             }
             let Some(v) = self.field_value(local, &path) else {
@@ -55,7 +95,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if range.is_some() {
                 return None;
             }
-            range = Some((prov.alloc_id, start.offset.clone(), prov.offset.clone()));
+            let len = &prov.offset - &start.offset;
+            range = Some((prov.alloc_id, start.offset.clone(), len, order));
         }
         range
     }

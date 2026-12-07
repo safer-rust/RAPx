@@ -23,6 +23,7 @@ mod relevant_item;
 pub(crate) mod solver;
 mod value;
 pub(crate) use integer::u128_term;
+pub(crate) use iterator::ByteOrder;
 pub(crate) use relevant_item::RelevantItem;
 
 use rustc_hir::def_id::DefId;

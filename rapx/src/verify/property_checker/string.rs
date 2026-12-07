@@ -1,16 +1,23 @@
 //! Checker for `ValidString`: UTF-8 validity of specified byte ranges.
 
-use crate::verify::checkpoint::Checkpoint;
 use crate::contract::Property;
+use crate::verify::checkpoint::Checkpoint;
 use crate::verify::report::{CheckResult, UnknownReason};
-use crate::vm::state::VmExecutor;
-use z3::{Context, SatResult, Solver, ast::{Ast, Int}};
+use crate::vm::{ByteOrder, state::VmExecutor};
+use z3::{
+    Context, SatResult, Solver,
+    ast::{Ast, Int},
+};
 
 use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Use a model value only when every state on this path has the same value.
-    fn path_unique_u64<'z3>(solver: &Solver<'z3>, ctx: &'z3 Context, term: &Int<'z3>) -> Option<u64> {
+    fn path_unique_u64<'z3>(
+        solver: &Solver<'z3>,
+        ctx: &'z3 Context,
+        term: &Int<'z3>,
+    ) -> Option<u64> {
         if let Some(value) = term.simplify().as_u64() {
             return Some(value);
         }
@@ -34,11 +41,12 @@ impl PropertyChecker {
         alloc_id: crate::vm::state::AllocId,
         start: &Int<'z3>,
         len: &Int<'z3>,
+        order: ByteOrder,
     ) -> CheckResult {
         if vm_state.allocation_is_dead(alloc_id) {
             return CheckResult::Failed;
         }
-        if vm_state.is_utf8_trusted(alloc_id, start, len) {
+        if order == ByteOrder::Forward && vm_state.is_utf8_trusted(alloc_id, start, len) {
             return CheckResult::ProvedByRule;
         }
         let (Some(start), Some(len)) = (
@@ -50,7 +58,7 @@ impl PropertyChecker {
         let (Ok(start), Ok(len)) = (usize::try_from(start), usize::try_from(len)) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(valid) = vm_state.utf8_validity(alloc_id, start, len) else {
+        let Some(valid) = vm_state.utf8_validity(alloc_id, start, len, order) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
@@ -86,7 +94,10 @@ impl PropertyChecker {
         let solver = Solver::new(vm_state.z3_ctx);
         vm_state.assert_all(&solver);
         // Empty byte range: trivially valid UTF-8.
-        let count = property.args().get(2).and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a));
+        let count = property
+            .args()
+            .get(2)
+            .and_then(|a| self.resolve_arg_term(vm_state, checkpoint, a));
         if count.as_ref().and_then(|count| count.simplify().as_u64()) == Some(0) {
             return CheckResult::ProvedByRule;
         }
@@ -98,15 +109,12 @@ impl PropertyChecker {
             let (Some(prov), Some(count)) = (value.provenance.as_ref(), count.as_ref()) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            return self.check_utf8_alloc(vm_state, &solver, prov.alloc_id, &prov.offset, count);
+            return self.check_utf8_alloc(vm_state, &solver, prov.alloc_id, &prov.offset, count, ByteOrder::Forward);
         }
 
-        // A one-argument `ValidString(iter)` targets an `Iterator<Item = u8>`:
-        // trace the (possibly `Cloned`/`Rev`-wrapped) iterator to the backing
-        // byte buffer of its innermost `Iter`/`IterMut` and UTF-8-check that.
-        if let Some(local) = vm_state.find_local_by_address(&value.z3_term)
-            && let Some((alloc_id, start, end)) = vm_state.iter_utf8_buffer(local) {
-            return self.check_utf8_alloc(vm_state, &solver, alloc_id, &start, &(end - start.clone()));
+        // Decode the bytes in the order produced by the iterator.
+        if let Some((alloc_id, start, len, order)) = vm_state.iter_byte_range(&value) {
+            return self.check_utf8_alloc(vm_state, &solver, alloc_id, &start, &len, order);
         }
         CheckResult::Unknown(UnknownReason::Unimplemented)
     }
