@@ -204,7 +204,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.allocate_typed_referent(pointee_ty)
         } else {
             let align = self.align_sym(elem_ty);
-            let max_size = self.int(i64::MAX as u64);
+            let max_size = self.isize_max();
             self.allocate_with_kind(max_size, align, Some(elem_ty), AllocKind::External { len: None })
         };
         let initialized = !crate::def_ids::strips_to_maybe_uninit(pointee_ty);
@@ -265,7 +265,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let align = self.int(align);
             Int::mul(self.z3_ctx, &[&rounded.div(&align), &align])
         } else {
-            self.int(i64::MAX as u64)
+            self.isize_max()
         };
         let (alloc_id, _) = self.allocate_with_kind(size, self.int(1), Some(pointee), AllocKind::External { len: None });
         if let Some(len) = tail_len {
@@ -415,7 +415,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let mut value = if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let align = self.int(1);
-                let size = self.int(i64::MAX as u64);
+                let size = self.isize_max();
                 let (field_alloc, _) = self.allocate_with_kind(size, align, Some(pointee), AllocKind::External { len: None });
                 self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(self.z3_ctx, &format!("pointee_nn_{idx}"));
@@ -475,19 +475,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         val: &mut VmValue<'z3, 'tcx>,
         operand: &Operand<'tcx>,
     ) {
-        let operand_val = self.value_of_operand(operand);
-        let op_ty = operand_val.ty;
-        let (pointee_ty, _is_ref) = match op_ty.kind() {
-            TyKind::Ref(_, inner_ty, _) => (*inner_ty, true),
-            TyKind::RawPtr(inner_ty, _) => (*inner_ty, false),
-            _ => {
-                let val_ty = val.ty;
-                match val_ty.kind() {
-                    TyKind::Ref(_, inner_ty, _) => (*inner_ty, true),
-                    TyKind::RawPtr(inner_ty, _) => (*inner_ty, false),
-                    _ => return,
-                }
-            }
+        let pointee_ty = match val.ty.kind() {
+            TyKind::Ref(_, inner_ty, _) | TyKind::RawPtr(inner_ty, _) => *inner_ty,
+            _ => return,
         };
         match pointee_ty.kind() {
             TyKind::Array(elem_ty, _)
@@ -521,15 +511,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             offset: self.int(0),
                             offset_kind: None,
                         });
+                        // Constant bytes remain immutable after a raw-pointer cast.
                         val.facts = ValueFacts {
                             non_null: true,
-                            read_only: false,
+                            read_only: true,
                             init: true,
-                            in_bounds: false,
-                            index_bounds: None,
-                            align_n: None,
-                            dangling: false,
-                            into_raw_id: None,
+                            ..Default::default()
                         };
                     }
                 }
@@ -616,27 +603,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let keys: Vec<Vec<usize>> = self.field_paths(source_place.local);
         for path in keys {
-            let matches_prefix = field_prefix.is_empty()
-                || (path.len() >= field_prefix.len()
-                    && path[..field_prefix.len()] == field_prefix[..]);
-            if matches_prefix {
-                let rest = if field_prefix.is_empty() {
-                    path.clone()
-                } else {
-                    path[field_prefix.len()..].to_vec()
-                };
-                if rest.is_empty() {
+            let Some(rest) = path.strip_prefix(field_prefix.as_slice()) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some(v) = self.field_value(source_place.local, &path).cloned() {
+                if v.provenance.is_none()
+                    && ((empty_proj && !mutable_adt && !shared_adt)
+                        || (shared_adt && !self.shared_field_is_stable(source_place.local, &path)))
+                {
                     continue;
                 }
-                if let Some(v) = self.field_value(source_place.local, &path).cloned() {
-                    if v.provenance.is_none()
-                        && ((empty_proj && !mutable_adt && !shared_adt)
-                            || (shared_adt && !self.shared_field_is_stable(source_place.local, &path)))
-                    {
-                        continue;
-                    }
-                    self.set_field_value(dest, rest, v);
-                }
+                self.set_field_value(dest, rest.to_vec(), v);
             }
         }
     }
@@ -696,7 +676,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &mut self,
         local: Local,
         ptr: VmValue<'z3, 'tcx>,
-        cap: Int<'z3>,
         len: Int<'z3>,
     ) {
         let elem_size = self.size_sym(ptr.ty);
@@ -706,7 +685,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .expect("materialize_vec_fields: container has no owning pointer field");
         self.set_field_value(local, ptr_path, ptr);
         self.materialize_scalar_field_by_name(local, "len", VmValue::new(len.clone(), self.tcx.types.usize));
-        self.materialize_vec_len_cap(cap, len, elem_size);
+        self.push_path_constraint(len.ge(&self.int(0)));
+        // This modeled Vec has capacity equal to its source slice length.
+        self.push_path_constraint(Int::mul(self.z3_ctx, &[&len, &elem_size]).le(&self.isize_max()));
     }
 
     /// Store a modeled scalar in its actual ADT field, descending through single-field wrappers.
@@ -729,20 +710,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ty = mir_utils::field_ty(self.tcx, field, args);
             path.push(0);
         }
-    }
-
-    /// Assert the Vec length and byte-size bounds, including symbolic and zero-sized elements.
-    pub(crate) fn materialize_vec_len_cap(
-        &mut self,
-        cap: Int<'z3>,
-        len: Int<'z3>,
-        elem_size: Int<'z3>,
-    ) {
-        self.push_path_constraint(len.ge(&self.int(0)));
-        self.push_path_constraint(len.le(&cap));
-        self.push_path_constraint(cap.ge(&self.int(0)));
-        // A Vec's capacity in bytes cannot exceed isize::MAX.
-        self.push_path_constraint(Int::mul(self.z3_ctx, &[&cap, &elem_size]).le(&self.isize_max()));
     }
 
     /// Return the symbolic term and Rust type of a const generic parameter.

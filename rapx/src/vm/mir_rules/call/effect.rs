@@ -481,7 +481,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .unwrap_or_else(|| self.int(1));
                     Int::mul(self.z3_ctx, &[len, &elem_size])
                 } else {
-                    self.int(i64::MAX as u64)
+                    self.isize_max()
                 };
                 let (alloc_id, base) = self.allocate_with_kind(size, heap_align, elem_ty, AllocKind::External { len: None });
                 if let Some(len) = &known_len {
@@ -495,7 +495,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let len_term = known_len
                         .clone()
                         .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, &format!("vec_len_{}", dest.as_usize())));
-                    self.materialize_vec_fields(dest, ptr_field, len_term.clone(), len_term);
+                    self.materialize_vec_fields(dest, ptr_field, len_term);
                 }
             }
         }
