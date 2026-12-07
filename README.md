@@ -1,25 +1,11 @@
 # <img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/logo.png" width="50%">
 RAPx (Rust Agentic Programming eXtensions) is a framework that empowers coding agents with Rust-specific program analysis, safety verification, and automated code reasoning capabilities.
 
-[![license: MPL 2.0](https://img.shields.io/badge/license-MPL%202.0-brightgreen)](./LICENSE-MPL) [![docs.rs](https://img.shields.io/badge/docs-docs.rs-blue)](https://docs.rs/rapx)
-
-RAPx is available on crates.io. [![crates.io](https://img.shields.io/badge/crates.io-latest-orange)](https://crates.io/crates/rapx)
+[![license: MPL 2.0](https://img.shields.io/badge/license-MPL%202.0-brightgreen)](./LICENSE-MPL) [![crates.io](https://img.shields.io/badge/crates.io-latest-orange)](https://crates.io/crates/rapx) [![docs.rs](https://img.shields.io/badge/docs-docs.rs-blue)](https://docs.rs/rapx)
 
 ## Features
 
-![RAPx features](./feature.png)
-
-The project is still under heavy development. For further details, please refer to the [RAPx-Book](https://safer-rust.github.io/RAPx-Book/).
-
-## Quick Start
-
-Install the latest `nightly` toolchain, on which rapx is compiled. This just needs to be done once on your machine. If the toolchain exists,
-this will do nothing.
-
-```shell
-rustup toolchain install nightly --profile minimal --component rustc-dev,rust-src,llvm-tools-preview
-cargo +nightly install rapx --git https://github.com/safer-rust/RAPx.git
-```
+<p align="center"><img src="./feature.png" alt="RAPx features" width="80%"></p>
 
 ## Usage
 
@@ -35,3 +21,15 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 | `cargo rapx verify` | Verifies safety obligations; user-defined unsafe APIs may need additional contract annotations. |
 
 Use `--crate` or `--module` to narrow the targets of any command above.
+
+## Quick Start
+
+Install the latest `nightly` toolchain, on which rapx is compiled. This just needs to be done once on your machine. If the toolchain exists,
+this will do nothing.
+
+```shell
+rustup toolchain install nightly --profile minimal --component rustc-dev,rust-src,llvm-tools-preview
+cargo +nightly install rapx --git https://github.com/safer-rust/RAPx.git
+```
+
+The project is still under heavy development. For further details, please refer to the [RAPx-Book](https://safer-rust.github.io/RAPx-Book/).
