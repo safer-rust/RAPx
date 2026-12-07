@@ -1,10 +1,13 @@
 //! Path constraints and caches for symbolic terms.
 
 use rustc_middle::{mir::Local, ty::Ty};
-use z3::{SatResult, Solver, ast::{Ast, Bool, Int}};
+use z3::{
+    SatResult, Solver,
+    ast::{Ast, Bool, Int},
+};
 
+use super::{VmExecutor, integer, value::VmValue};
 use crate::compat::{FxHashMap, FxHashSet};
-use super::{integer, state::AllocId, value::VmValue, VmExecutor};
 
 /// Accumulated solver state for the current path.
 ///
@@ -35,9 +38,6 @@ pub(crate) struct TermCaches<'z3, 'tcx> {
     pub(crate) non_zst: FxHashSet<Int<'z3>>,
     /// Shared symbolic `align_T` term for each generic type.
     pub(crate) aligns: FxHashMap<Ty<'tcx>, Int<'z3>>,
-    /// Iterator offset and optional length, keyed by backing buffer and pointer.
-    pub(crate) iter_ptr_offset:
-        FxHashMap<(AllocId, Int<'z3>), (AllocId, Int<'z3>, Option<Int<'z3>>)>,
     /// Shared byte-array sentinel outside the `u8` range.
     pub(crate) uninit_byte: Option<Int<'z3>>,
 }
@@ -70,7 +70,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // live in the memory-contents layer.  Field paths exclude the whole
         // value (see [`Self::field_paths`]), so assert the whole value and the
         // fields separately.
-        let local_ids: Vec<Local> = self.path_state.current_frame.local_alloc.keys().copied().collect();
+        let local_ids: Vec<Local> = self
+            .path_state
+            .current_frame
+            .local_alloc
+            .keys()
+            .copied()
+            .collect();
         for local in local_ids {
             if let Some(value) = self.local_value(local) {
                 self.assert_value_constraints(solver, value);

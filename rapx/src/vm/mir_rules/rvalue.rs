@@ -10,7 +10,8 @@ use z3::ast::{Ast, Bool, Int};
 use super::super::integer::{IntLayout, binop_with_overflow, signed_div_rem};
 
 use super::super::state::{
-    AllocId, AllocKind, Provenance, ARRAY_INDEX_MAX, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
+    ARRAY_INDEX_MAX, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    shared_ref_is_read_only,
 };
 
 use crate::def_ids::type_ids;
@@ -45,10 +46,22 @@ pub(crate) fn eval_use<'z3, 'tcx>(
 }
 
 /// Constrain symbolic MIR alignment to at least 1 and size to at least 0.
-fn constrain_layout_constant<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, operand: &Operand<'tcx>, val: &VmValue<'z3, 'tcx>) {
-    let Operand::Constant(constant) = operand else { return; };
+fn constrain_layout_constant<'z3, 'tcx>(
+    state: &mut VmExecutor<'z3, 'tcx>,
+    operand: &Operand<'tcx>,
+    val: &VmValue<'z3, 'tcx>,
+) {
+    let Operand::Constant(constant) = operand else {
+        return;
+    };
     let text = format!("{:?}", constant.const_);
-    let minimum = if text.starts_with("AlignOf(") { 1 } else if text.starts_with("SizeOf(") { 0 } else { return; };
+    let minimum = if text.starts_with("AlignOf(") {
+        1
+    } else if text.starts_with("SizeOf(") {
+        0
+    } else {
+        return;
+    };
     state.push_path_constraint(val.z3_term.ge(&state.int(minimum)));
 }
 
@@ -59,7 +72,10 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
 ) -> VmValue<'z3, 'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
-        if place.projection.iter().any(|projection| matches!(projection.kind(), ProjectionElem::Field(..)))
+        if place
+            .projection
+            .iter()
+            .any(|projection| matches!(projection.kind(), ProjectionElem::Field(..)))
             && let Some(value) = state.value_of_place(place)
             && let Some(alloc_id) = value.provenance_alloc_id()
         {
@@ -114,7 +130,9 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         // A reference formed without a raw-pointer dereference is aligned to
         // its pointee type, even when its backing allocation's alignment is unknown.
         let ref_align = match dest_ty.kind() {
-            TyKind::Ref(_, pointee, _) if !mir_scan::place_has_raw_deref(state.frame_body(), place) => {
+            TyKind::Ref(_, pointee, _)
+                if !mir_scan::place_has_raw_deref(state.frame_body(), place) =>
+            {
                 Some(state.align_sym(*pointee))
             }
             _ => None,
@@ -206,9 +224,14 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
         let alloc_align = state.alloc_align_of(&addr);
-        let source_align = (place.projection.len() == 1 && matches!(place.projection[0], ProjectionElem::Deref))
-            .then(|| state.local_value(place.local).and_then(|value| value.facts.align_n.clone()))
-            .flatten();
+        let source_align = (place.projection.len() == 1
+            && matches!(place.projection[0], ProjectionElem::Deref))
+        .then(|| {
+            state
+                .local_value(place.local)
+                .and_then(|value| value.facts.align_n.clone())
+        })
+        .flatten();
         let source_in_bounds = state
             .local_value(place.local)
             .is_some_and(|v| v.facts.in_bounds);
@@ -233,7 +256,9 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
             provenance: None,
             facts: ValueFacts {
                 non_null: true,
-                read_only: state.local_value(place.local).is_some_and(|value| value.facts.read_only),
+                read_only: state
+                    .local_value(place.local)
+                    .is_some_and(|value| value.facts.read_only),
                 ..Default::default()
             },
             source: ValueSource::None,
@@ -261,7 +286,11 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
         // different type after a pointer cast, so that type cannot supply the stride.
         let pointee = mir_utils::pointee_ty(lhs.ty);
         let stride = pointee.and_then(|p| {
-            let (_, s) = mir_utils::type_layout(state.tcx, state.path_state.current_frame.current_def_id, p)?;
+            let (_, s) = mir_utils::type_layout(
+                state.tcx,
+                state.path_state.current_frame.current_def_id,
+                p,
+            )?;
             if s == 0 && mir_utils::ty_has_type_param(p) {
                 None
             } else {
@@ -298,13 +327,8 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
                 value.source = lhs.source.clone();
             }
             state.set_field_value(dest_place.local, vec![0], value);
-            let mut overflow = VmValue::new(
-                result.overflow.ite(
-                    &state.int(1),
-                    &state.int(0),
-                ),
-                fields[1],
-            );
+            let mut overflow =
+                VmValue::new(result.overflow.ite(&state.int(1), &state.int(0)), fields[1]);
             overflow.facts.init = true;
             state.set_field_value(dest_place.local, vec![1], overflow);
             // Like ordinary tuples, the aggregate has a placeholder term;
@@ -312,15 +336,24 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             return VmValue::new(Int::fresh_const(state.z3_ctx, "overflow_tuple"), dest_ty);
         }
         state.record_unsupported("checked arithmetic destination");
-        return VmValue::new(Int::fresh_const(state.z3_ctx, "checked_arithmetic"), dest_ty);
+        return VmValue::new(
+            Int::fresh_const(state.z3_ctx, "checked_arithmetic"),
+            dest_ty,
+        );
     }
     if matches!(lhs.ty.kind(), TyKind::Float(_)) || matches!(rhs.ty.kind(), TyKind::Float(_)) {
         // Integer comparisons do not preserve IEEE floating-point ordering.
         state.record_unsupported("floating-point binary operation");
         return VmValue::new(Int::fresh_const(state.z3_ctx, "float_binary"), dest_ty);
     }
-    let bitwise_bool = matches!(lhs.ty.kind(), TyKind::Bool) && matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
-    if let Some(layout) = state.integer_layout(lhs.ty).or_else(|| bitwise_bool.then_some(IntLayout { signed: false, bits: 1 })) {
+    let bitwise_bool = matches!(lhs.ty.kind(), TyKind::Bool)
+        && matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+    if let Some(layout) = state.integer_layout(lhs.ty).or_else(|| {
+        bitwise_bool.then_some(IntLayout {
+            signed: false,
+            bits: 1,
+        })
+    }) {
         let term = match op {
             BinOp::Div | BinOp::Rem => {
                 let nonzero = rhs.z3_term._eq(&state.int(0)).not();
@@ -351,16 +384,22 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
                 };
                 // MIR Assert constrains the normal successor. Do not silently
                 // assume definedness here if that control-flow fact is absent.
-                Some(defined.ite(&normal, &Int::fresh_const(state.z3_ctx, "undefined_div_rem")))
+                Some(defined.ite(
+                    &normal,
+                    &Int::fresh_const(state.z3_ctx, "undefined_div_rem"),
+                ))
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 Some(layout.bitwise(op, &lhs.z3_term, &rhs.z3_term))
             }
             BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked => {
-                let valid = Bool::and(state.z3_ctx, &[
-                    &rhs.z3_term.ge(&state.int(0)),
-                    &rhs.z3_term.lt(&state.int(u64::from(layout.bits))),
-                ]);
+                let valid = Bool::and(
+                    state.z3_ctx,
+                    &[
+                        &rhs.z3_term.ge(&state.int(0)),
+                        &rhs.z3_term.lt(&state.int(u64::from(layout.bits))),
+                    ],
+                );
                 if !state.path_implies(&valid) {
                     state.record_unsupported("shift amount outside operand width");
                     return VmValue::new(Int::fresh_const(state.z3_ctx, "shift"), dest_ty);
@@ -379,9 +418,18 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             return value;
         }
     }
-    if matches!(op, BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
-        | BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked)
-    {
+    if matches!(
+        op,
+        BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::ShlUnchecked
+            | BinOp::ShrUnchecked
+    ) {
         state.record_unsupported("numeric operand layout");
         return VmValue::new(Int::fresh_const(state.z3_ctx, "numeric"), dest_ty);
     }
@@ -400,7 +448,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
     // `offset <= len - 16`) instead of `ite(cond, 1, 0) != 0`, which the SMT
     // solver often fails to unfold.
     let cmp_cond = state
-        .iter_ptr_comparison(op, &lhs, &rhs)
+        .pointer_index_comparison(op, &lhs, &rhs)
         .or_else(|| match op {
             BinOp::Le => Some(lhs.z3_term.le(&rhs.z3_term)),
             BinOp::Lt => Some(lhs.z3_term.lt(&rhs.z3_term)),
@@ -475,7 +523,9 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
             Int::fresh_const(state.z3_ctx, "ptr_metadata")
         }
     } else if op == UnOp::Not && matches!(val.ty.kind(), TyKind::Bool) {
-        val.z3_term._eq(&state.int(0)).ite(&state.int(1), &state.int(0))
+        val.z3_term
+            ._eq(&state.int(0))
+            .ite(&state.int(1), &state.int(0))
     } else {
         state.record_unsupported("unary operation operand type");
         Int::fresh_const(state.z3_ctx, "unary")
@@ -526,10 +576,14 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     let src_val = if matches!(kind, CastKind::BoxDerefTransmute) {
         mir_utils::operand_mir_place(operand)
             .and_then(|place| {
-                let mut path = place.projection.iter().map(|projection| match projection.kind() {
-                    ProjectionElem::Field(field, _) => Some(field.as_usize()),
-                    _ => None,
-                }).collect::<Option<Vec<_>>>()?;
+                let mut path = place
+                    .projection
+                    .iter()
+                    .map(|projection| match projection.kind() {
+                        ProjectionElem::Field(field, _) => Some(field.as_usize()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
                 let ty = place.ty(state.frame_body(), state.tcx).ty;
                 path.extend(state.container_ptr_field(ty)?);
                 state.field_value(place.local, &path).cloned()
@@ -585,7 +639,10 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     }
     // Array-to-slice coercion preserves the array length, including for ZSTs.
     let unsized_array_len = if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _))
-        && let (Some(src), Some(dst)) = (mir_utils::pointee_ty(src_ty), mir_utils::pointee_ty(cast_ty))
+        && let (Some(src), Some(dst)) = (
+            mir_utils::pointee_ty(src_ty),
+            mir_utils::pointee_ty(cast_ty),
+        )
         && let (TyKind::Array(src_elem, count), TyKind::Slice(dst_elem)) = (src.kind(), dst.kind())
         && src_elem == dst_elem
     {
@@ -631,9 +688,8 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
             // A cast to a different pointee type may need more bytes than the
             // source element, so its element-bound fact does not transfer.
             in_bounds: src_val.facts.in_bounds
-                && mir_utils::pointee_ty(src_ty).is_some_and(|src| {
-                    mir_utils::pointee_ty(cast_ty) == Some(src)
-                }),
+                && mir_utils::pointee_ty(src_ty)
+                    .is_some_and(|src| mir_utils::pointee_ty(cast_ty) == Some(src)),
             index_bounds: None,
             into_raw_id: src_val.facts.into_raw_id,
             align_n: if mir_utils::pointee_ty(src_ty).is_some_and(|t| t.is_unit()) {
@@ -726,7 +782,9 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
 
     // Preserve the operand's value and provenance when constructing a
     // transparent ADT from one field, including NonNull and MaybeUninit.
-    if operands.len() == 1 && matches!(dest_ty.kind(), TyKind::Adt(adt, _) if adt.repr().transparent()) {
+    if operands.len() == 1
+        && matches!(dest_ty.kind(), TyKind::Adt(adt, _) if adt.repr().transparent())
+    {
         let operand = operands.iter().next().unwrap();
         let field_val = state.value_of_operand(operand);
         let dest_local = dest_place.local;
@@ -750,7 +808,13 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
                 state.set_field_value(dest_local, dest_path, value);
             }
         }
-        if let Some(alloc_id) = state.path_state.current_frame.local_alloc.get(&dest_local).copied() {
+        if let Some(alloc_id) = state
+            .path_state
+            .current_frame
+            .local_alloc
+            .get(&dest_local)
+            .copied()
+        {
             state.content_mut(alloc_id).facts.init = true;
         }
         return VmValue {
@@ -787,7 +851,14 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
     let dest_alloc_id = state
         .local_value(dest_local)
         .and_then(|v| v.provenance_alloc_id())
-        .or_else(|| state.path_state.current_frame.local_alloc.get(&dest_local).copied());
+        .or_else(|| {
+            state
+                .path_state
+                .current_frame
+                .local_alloc
+                .get(&dest_local)
+                .copied()
+        });
     let is_byte_array = mir_utils::is_u8_array_or_slice(dest_ty);
     let field_types: Vec<_> = state.aggregate_field_tys(dest_ty);
     let mut byte_offset = 0usize;
@@ -841,28 +912,16 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
                 if field_sz == 1 {
                     if int_val == 0 {
                         if !is_byte_array {
-                            state.record_byte_value(
-                                alloc_id,
-                                byte_offset,
-                                state.int(0),
-                            );
+                            state.record_byte_value(alloc_id, byte_offset, state.int(0));
                         }
                     } else if !is_byte_array {
-                        state.record_byte_value(
-                            alloc_id,
-                            byte_offset,
-                            state.int(int_val),
-                        );
+                        state.record_byte_value(alloc_id, byte_offset, state.int(int_val));
                     }
                 }
                 for b in 0..field_sz.min(8) {
                     let byte_off = byte_offset + b;
                     let byte_val = (int_val >> (b * 8)) & 0xFF;
-                    state.record_byte_value(
-                        alloc_id,
-                        byte_off,
-                        state.int(byte_val),
-                    );
+                    state.record_byte_value(alloc_id, byte_off, state.int(byte_val));
                 }
             }
         }
@@ -1158,7 +1217,8 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
         };
         field_path.push(index);
     }
-    if let Some(alloc_id) = state.path_state
+    if let Some(alloc_id) = state
+        .path_state
         .current_frame
         .local_alloc
         .get(&dest_place.local)
@@ -1197,7 +1257,8 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     state: &VmExecutor<'z3, 'tcx>,
     place: &Place<'tcx>,
 ) -> Option<(AllocId, Int<'z3>, u64)> {
-    let TyKind::Array(element_ty, length) = place.ty(state.frame_body(), state.tcx).ty.kind() else {
+    let TyKind::Array(element_ty, length) = place.ty(state.frame_body(), state.tcx).ty.kind()
+    else {
         return None;
     };
     if !matches!(
@@ -1210,7 +1271,8 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     let rustc_middle::mir::ProjectionElem::Index(index_local) = place.projection[0] else {
         return None;
     };
-    let TyKind::Array(outer_element, _) = state.frame_body().local_decls[place.local].ty.kind() else {
+    let TyKind::Array(outer_element, _) = state.frame_body().local_decls[place.local].ty.kind()
+    else {
         return None;
     };
     if *outer_element != place.ty(state.frame_body(), state.tcx).ty {
@@ -1227,7 +1289,11 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     if index.simplify().as_u64().is_some() {
         return None;
     }
-    let alloc_id = *state.path_state.current_frame.local_alloc.get(&place.local)?;
+    let alloc_id = *state
+        .path_state
+        .current_frame
+        .local_alloc
+        .get(&place.local)?;
     Some((alloc_id, index, count))
 }
 
@@ -1312,8 +1378,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         rhs: &VmValue<'z3, 'tcx>,
         result: &Int<'z3>,
     ) -> Option<Provenance<'z3>> {
-        if rhs.provenance.is_some() || !matches!(op, BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked
-            | BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked) {
+        if rhs.provenance.is_some()
+            || !matches!(
+                op,
+                BinOp::Add
+                    | BinOp::AddWithOverflow
+                    | BinOp::AddUnchecked
+                    | BinOp::Sub
+                    | BinOp::SubWithOverflow
+                    | BinOp::SubUnchecked
+            )
+        {
             return None;
         }
         let origin = lhs.provenance.as_ref()?;
@@ -1379,7 +1454,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => None,
         };
 
-        ValueFacts { align_n, ..Default::default() }
+        ValueFacts {
+            align_n,
+            ..Default::default()
+        }
     }
 
     /// Check if a value is known to be a multiple of `align` (e.g. the result

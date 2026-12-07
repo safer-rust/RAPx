@@ -11,6 +11,8 @@ use z3::ast::{Ast, Bool, Int};
 use crate::{
     compat::FxHashSet,
     contract::{
+        BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
+        PropertyArg, PropertyKind, RelOp, UnaryOp,
         annotation::get_struct_invariants_from_annotation,
         ensures::get_call_ensures,
         place::{
@@ -18,15 +20,13 @@ use crate::{
             slice_offset_literal, slice_offset_locals,
         },
         type_invariants::get_type_invariants_from_json,
-        BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
-        PropertyArg, PropertyKind, RelOp, UnaryOp,
     },
     def_ids::type_ids,
     util::mir_utils,
     vm::{
         integer::boost_integer_eq,
         state::{
-            AllocId, AllocBoundFact, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
+            AllocBoundFact, AllocId, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
             ValueSource, VmExecutor, VmValue,
         },
     },
@@ -87,7 +87,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if atom.kind != PropertyKind::Alias {
                     return;
                 }
-                let Some(ContractExpr::Place(cp)) = atom.args.first().and_then(PropertyArg::expr) else {
+                let Some(ContractExpr::Place(cp)) = atom.args.first().and_then(PropertyArg::expr)
+                else {
                     return;
                 };
                 if let Some(alloc_id) = self.place_root_alloc(cp) {
@@ -135,11 +136,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         match kind {
             PropertyKind::SliceOffset => {
                 let offset = slice_offset_locals(property)
-                    .and_then(|(dest, base, index)| self.local_value(index).cloned().map(|value| (dest, base, index, value)))
-                    .or_else(|| slice_offset_literal(property).and_then(|(dest, base, index)| {
-                        let index = u64::try_from(index).ok()?;
-                        Some((dest, base, dest, VmValue::new(self.int(index), self.tcx.types.usize)))
-                    }));
+                    .and_then(|(dest, base, index)| {
+                        self.local_value(index)
+                            .cloned()
+                            .map(|value| (dest, base, index, value))
+                    })
+                    .or_else(|| {
+                        slice_offset_literal(property).and_then(|(dest, base, index)| {
+                            let index = u64::try_from(index).ok()?;
+                            Some((
+                                dest,
+                                base,
+                                dest,
+                                VmValue::new(self.int(index), self.tcx.types.usize),
+                            ))
+                        })
+                    });
                 if let Some((dest, base_local, index_local, index)) = offset
                     && let Some(base) = self.local_value(base_local).cloned()
                 {
@@ -150,7 +162,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             self.push_path_constraint(previous.z3_term._eq(&expected.z3_term));
                         }
                         let indexed_in_bounds = self.has_matching_index_access_fact(&base, &index)
-                            || self.len_from_value(&base)
+                            || self
+                                .len_from_value(&base)
                                 .is_some_and(|len| self.path_implies(&index.z3_term.lt(&len)));
                         if indexed_in_bounds {
                             self.record_bounded_result_span(dest);
@@ -231,8 +244,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             PropertyKind::Typed => {
                 if let Some(val) = self.contract_target_value(property)
-                    && let Some(expected_ty) =
-                        property.try_type_arg_at(1).or_else(|| mir_utils::pointee_ty(val.ty))
+                    && let Some(expected_ty) = property
+                        .try_type_arg_at(1)
+                        .or_else(|| mir_utils::pointee_ty(val.ty))
                 {
                     if let Some(alloc_id) = val.provenance_alloc_id() {
                         if property.for_each().is_none()
@@ -373,7 +387,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // the explicit length expression could not be resolved.
         self.push_path_constraint(self.alloc(id).size.ge(&self.int(1)));
         if let Some(n) = property.args().get(1).and_then(|a| match a {
-            PropertyArg::Expr(ContractExpr::Const(_)) | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
+            PropertyArg::Expr(ContractExpr::Const(_))
+            | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
             a => self.resolve_contract_count(a),
         }) {
             self.push_path_constraint(n.ge(&self.int(1)));
@@ -418,12 +433,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // assert_allocated_fact records the contract's finite byte range;
             // the placeholder itself supplies no coverage evidence.
             let max_size = self.int(i64::MAX as u64);
-            self.allocate_with_kind(max_size, heap_align.clone(), Some(elem_ty), AllocKind::External { len: None })
+            self.allocate_with_kind(
+                max_size,
+                heap_align.clone(),
+                Some(elem_ty),
+                AllocKind::External { len: None },
+            )
         } else {
             let elem_sz = self.int(elem_sz_raw);
             let count = count_term.unwrap_or_else(|| self.int(1));
             let total = Int::mul(self.z3_ctx, &[&count, &elem_sz]);
-            self.allocate_with_kind(total, heap_align, Some(elem_ty), AllocKind::External { len: None })
+            self.allocate_with_kind(
+                total,
+                heap_align,
+                Some(elem_ty),
+                AllocKind::External { len: None },
+            )
         };
         self.content_mut(heap_id).facts.init = true;
         VmValue {
@@ -462,7 +487,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(value) = self.contract_target_value(property) else {
             return;
         };
-        let (Some(alloc_id), Some(elem_ty)) = (value.provenance_alloc_id(), property.try_type_arg_at(1))
+        let (Some(alloc_id), Some(elem_ty)) =
+            (value.provenance_alloc_id(), property.try_type_arg_at(1))
         else {
             return;
         };
@@ -472,10 +498,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 None => return,
             },
             // One `[E]` object covers as many elements as its length.
-            None if matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Slice(_)) => match self.len_from_value(&value) {
-                Some(len) => len,
-                None => return,
-            },
+            None if matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Slice(_)) => {
+                match self.len_from_value(&value) {
+                    Some(len) => len,
+                    None => return,
+                }
+            }
             None => self.int(1),
         };
         // Preserve only the range supplied by the contract. It does not
@@ -483,7 +511,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);
         // The range lies in one allocation, which is at most `isize::MAX` bytes.
         self.push_path_constraint(bytes.le(&self.isize_max()));
-        let range = AllocBoundFact::Bytes { address: value.z3_term, size: bytes };
+        let range = AllocBoundFact::Bytes {
+            address: value.z3_term,
+            size: bytes,
+        };
         self.alloc_mut(alloc_id).record_bound(range);
     }
 
@@ -498,9 +529,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let has_nonfield = property
             .target_place()
             .map(|cp| {
-                cp.projections.iter().any(|p| {
-                    !matches!(p, crate::contract::ContractProjection::Field { .. })
-                })
+                cp.projections
+                    .iter()
+                    .any(|p| !matches!(p, crate::contract::ContractProjection::Field { .. }))
             })
             .unwrap_or(false);
 
@@ -548,8 +579,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if val.provenance_alloc_id().is_some_and(|id| {
                     self.alloc(id).slice_len().is_some()
                         && self.alloc(id).element_ty.as_ty() == Some(elem_ty)
-                })
-                {
+                }) {
                     return;
                 }
                 if let Some(alloc_id) = val.provenance_alloc_id() {
@@ -626,15 +656,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => return None,
         };
         cp.plain_field_path()?;
-        self.bound_contract_place_value(cp)?
-            .provenance_alloc_id()
+        self.bound_contract_place_value(cp)?.provenance_alloc_id()
     }
 
     /// Resolve a contract count argument to a Z3 term by looking up
     /// the corresponding function parameter in the VM state.
     fn resolve_contract_count(&self, arg: &PropertyArg<'tcx>) -> Option<Int<'z3>> {
         match arg {
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => self.eval_contract_expr_simple(expr),
+            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+                self.eval_contract_expr_simple(expr)
+            }
             _ => None,
         }
     }
@@ -660,11 +691,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.set_contract_target_value(property, val);
     }
 
-    fn assert_in_bound_for_each(
-        &mut self,
-        property: &Property<'tcx>,
-        fe_base: &PlaceBase,
-    ) {
+    fn assert_in_bound_for_each(&mut self, property: &Property<'tcx>, fe_base: &PlaceBase) {
         if matches!(fe_base, PlaceBase::Return) {
             return;
         }
@@ -682,17 +709,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let slice_local = match property.args().first().and_then(PropertyArg::expr) {
-            Some(ContractExpr::IndexAccess { slice, .. }) => {
-                match slice.as_ref() {
-                    ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => Some(cp.base.to_local()),
-                    _ => None,
+            Some(ContractExpr::IndexAccess { slice, .. }) => match slice.as_ref() {
+                ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => {
+                    Some(cp.base.to_local())
                 }
+                _ => None,
+            },
+            Some(ContractExpr::Place(cp)) if !matches!(cp.base, PlaceBase::Return) => {
+                Some(cp.base.to_local())
             }
-            Some(ContractExpr::Place(cp)) if !matches!(cp.base, PlaceBase::Return) => Some(cp.base.to_local()),
             _ => None,
         };
         let slice_val = slice_local.and_then(|loc| self.local_value(loc));
-        let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else { return };
+        let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else {
+            return;
+        };
         for (_, term) in &byte_vals {
             self.push_path_constraint(term.ge(&self.int(0)));
             self.push_path_constraint(term.lt(&len));
@@ -705,7 +736,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `in_bounds` flag. Range indices (`start..end`) are left to the checker's
     /// `extract_range_end` (`end <= len`).
     fn assert_in_bound_single(&mut self, property: &Property<'tcx>) {
-        let Some(ContractExpr::IndexAccess { slice, index }) = property.args().first().and_then(PropertyArg::expr)
+        let Some(ContractExpr::IndexAccess { slice, index }) =
+            property.args().first().and_then(PropertyArg::expr)
         else {
             return;
         };
@@ -720,13 +752,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let slice_local = match slice.as_ref() {
-            ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => Some(cp.base.to_local()),
+            ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => {
+                Some(cp.base.to_local())
+            }
             _ => None,
         };
         let Some(slice_local) = slice_local else {
             return;
         };
-        let Some(len) = self.local_value(slice_local).and_then(|val| self.len_from_value(val)) else {
+        let Some(len) = self
+            .local_value(slice_local)
+            .and_then(|val| self.len_from_value(val))
+        else {
             return;
         };
         let Some(index_term) = self.eval_contract_expr_simple(index) else {
@@ -736,16 +773,28 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
-        let Some((slice_local, index_local)) = index_access_locals(property) else { return };
-        let Some(slice) = self.local_value(slice_local) else { return };
-        let Some(slice_len) = self.len_from_value(slice) else { return };
+        let Some((slice_local, index_local)) = index_access_locals(property) else {
+            return;
+        };
+        let Some(slice) = self.local_value(slice_local) else {
+            return;
+        };
+        let Some(slice_len) = self.len_from_value(slice) else {
+            return;
+        };
         let slice_addr = slice.z3_term.clone();
-        let Some(mut index) = self.local_value(index_local).cloned() else { return };
-        index.facts.index_bounds.get_or_insert_with(|| Box::new(Vec::new())).push(IndexBoundFact {
-            slice_addr,
-            slice_len,
-            index_term: index.z3_term.clone(),
-        });
+        let Some(mut index) = self.local_value(index_local).cloned() else {
+            return;
+        };
+        index
+            .facts
+            .index_bounds
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(IndexBoundFact {
+                slice_addr,
+                slice_len,
+                index_term: index.z3_term.clone(),
+            });
         self.set_local(index_local, index);
     }
 
@@ -766,7 +815,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             rustc_middle::ty::TyKind::Adt(adt_def, _) => *adt_def,
             _ => return,
         };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt_def.did());
+        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(
+            self.tcx,
+            adt_def.did(),
+        );
         for inv in &invariants {
             let mut rebound = inv.clone();
             rebind_property_place(&mut rebound, dest_local);
@@ -789,7 +841,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let rustc_middle::ty::TyKind::Adt(adt_def, _) = pointee_ty.kind() else {
             return;
         };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt_def.did());
+        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(
+            self.tcx,
+            adt_def.did(),
+        );
         for inv in &invariants {
             let Property::Atom(atom) = inv else {
                 continue;
@@ -915,7 +970,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // capacity can exceed their initialized length (for example Vec).
             if prov.offset.simplify().as_u64() == Some(0)
                 && let Some(elem) = property.try_type_arg_at(1)
-                && let Some(count) = property.args().get(2).and_then(|arg| self.resolve_contract_count(arg))
+                && let Some(count) = property
+                    .args()
+                    .get(2)
+                    .and_then(|arg| self.resolve_contract_count(arg))
             {
                 self.content_mut(prov.alloc_id).copied_prefix = Some((elem, count));
             }
@@ -1008,7 +1066,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .fields
             .iter()
             .position(|field| field.name.as_str() == "strong")?;
-        let count_path = if is_rc { vec![strong_field, 0, 0] } else { vec![strong_field] };
+        let count_path = if is_rc {
+            vec![strong_field, 0, 0]
+        } else {
+            vec![strong_field]
+        };
         let alloc_id = self.root_alloc(pointer.provenance_alloc_id()?);
         if self.alloc(alloc_id).dead {
             return None;
@@ -1017,22 +1079,31 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let generic_pointee = matches!(pointee_ty.kind(), TyKind::Param(_))
             || matches!(pointee_ty.kind(), TyKind::Adt(_, args)
                 if args.types().any(|ty| matches!(ty.kind(), TyKind::Param(_))));
-        let mut counts = self.content(alloc_id).values.iter().filter_map(|((view_ty, path), value)| {
-            let TyKind::Adt(view_adt, view_args) = view_ty.kind() else {
-                return None;
-            };
-            let matching_pointee = if generic_pointee {
-                view_args.first().and_then(|arg| arg.as_type())
-                    .is_some_and(|ty| !matches!(ty.kind(), TyKind::Param(_)))
-            } else {
-                view_ty == &pointee_ty
-                    || view_args.first().and_then(|arg| arg.as_type()) == Some(pointee_ty)
-            };
-            (path == &count_path && view_adt.did() == inner_adt.did() && matching_pointee)
-                .then_some((*view_ty, path.clone(), value.z3_term.clone()))
-        });
+        let mut counts =
+            self.content(alloc_id)
+                .values
+                .iter()
+                .filter_map(|((view_ty, path), value)| {
+                    let TyKind::Adt(view_adt, view_args) = view_ty.kind() else {
+                        return None;
+                    };
+                    let matching_pointee = if generic_pointee {
+                        view_args
+                            .first()
+                            .and_then(|arg| arg.as_type())
+                            .is_some_and(|ty| !matches!(ty.kind(), TyKind::Param(_)))
+                    } else {
+                        view_ty == &pointee_ty
+                            || view_args.first().and_then(|arg| arg.as_type()) == Some(pointee_ty)
+                    };
+                    (path == &count_path && view_adt.did() == inner_adt.did() && matching_pointee)
+                        .then_some((*view_ty, path.clone(), value.z3_term.clone()))
+                });
         let count = counts.next()?;
-        counts.next().is_none().then_some((alloc_id, count.0, count.1, count.2))
+        counts
+            .next()
+            .is_none()
+            .then_some((alloc_id, count.0, count.1, count.2))
     }
 
     /// Resolve a named or numbered field path against a materialized header view.
@@ -1067,7 +1138,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field = adt.non_enum_variant().fields.iter().nth(index)?;
             ty = mir_utils::field_ty(self.tcx, field, args);
         }
-        self.transparent_struct_ptr_pointee(ty).or_else(|| mir_utils::pointee_ty(ty))
+        self.transparent_struct_ptr_pointee(ty)
+            .or_else(|| mir_utils::pointee_ty(ty))
     }
 
     /// Read the explicit count field from the pointer's backing allocation.
@@ -1089,17 +1161,31 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let header_ty = self.owner_header_ty(owner_ty)?;
         let header = header_ty.ty_adt_def()?;
-        let mut counts = self.content(alloc_id).values.iter().filter_map(|((view_ty, path), value)| {
-            let matching_header = view_ty.ty_adt_def().is_some_and(|adt| adt.did() == header.did());
-            let matching_path = self.count_field_path(*view_ty, fields).as_deref() == Some(path.as_slice());
-            (matching_header && matching_path).then_some(value.z3_term.clone())
-        });
+        let mut counts =
+            self.content(alloc_id)
+                .values
+                .iter()
+                .filter_map(|((view_ty, path), value)| {
+                    let matching_header = view_ty
+                        .ty_adt_def()
+                        .is_some_and(|adt| adt.did() == header.did());
+                    let matching_path =
+                        self.count_field_path(*view_ty, fields).as_deref() == Some(path.as_slice());
+                    (matching_header && matching_path).then_some(value.z3_term.clone())
+                });
         let count = counts.next()?;
         counts.next().is_none().then_some(count)
     }
 
     /// Locate owner pointer fields inside a local or a struct field of that local.
-    fn owner_ptr_paths(&self, ty: Ty<'tcx>, owner: DefId, prefix: Vec<usize>, depth: usize, out: &mut Vec<Vec<usize>>) {
+    fn owner_ptr_paths(
+        &self,
+        ty: Ty<'tcx>,
+        owner: DefId,
+        prefix: Vec<usize>,
+        depth: usize,
+        out: &mut Vec<Vec<usize>>,
+    ) {
         if ty.ty_adt_def().is_some_and(|adt| adt.did() == owner) {
             if let Some(mut path) = self.container_ptr_field(ty) {
                 let mut full = prefix;
@@ -1108,13 +1194,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return;
         }
-        if depth >= 4 { return; }
+        if depth >= 4 {
+            return;
+        }
         match ty.kind() {
             TyKind::Adt(adt, args) if !adt.is_enum() => {
                 for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
                     let mut path = prefix.clone();
                     path.push(index);
-                    self.owner_ptr_paths(mir_utils::field_ty(self.tcx, field, args), owner, path, depth + 1, out);
+                    self.owner_ptr_paths(
+                        mir_utils::field_ty(self.tcx, field, args),
+                        owner,
+                        path,
+                        depth + 1,
+                        out,
+                    );
                 }
             }
             TyKind::Tuple(fields) => {
@@ -1129,20 +1223,35 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Count materialized owner slots in the caller and its inlined frames.
-    pub(crate) fn rc_owner_count(&self, pointer: &VmValue<'z3, 'tcx>, owner: DefId) -> Option<Int<'z3>> {
+    pub(crate) fn rc_owner_count(
+        &self,
+        pointer: &VmValue<'z3, 'tcx>,
+        owner: DefId,
+    ) -> Option<Int<'z3>> {
         let root = self.root_alloc(pointer.provenance_alloc_id()?);
         let mut slots = FxHashSet::default();
-        let frames = std::iter::once(&self.path_state.current_frame)
-            .chain(self.path_state.caller_frames.iter().map(|saved| &saved.frame));
+        let frames = std::iter::once(&self.path_state.current_frame).chain(
+            self.path_state
+                .caller_frames
+                .iter()
+                .map(|saved| &saved.frame),
+        );
         for frame in frames {
             for (&local, &slot) in &frame.local_alloc {
-                if self.alloc(slot).dead { continue; }
+                if self.alloc(slot).dead {
+                    continue;
+                }
                 let ty = self.frame_local_ty(frame, local);
                 let mut paths = Vec::new();
                 self.owner_ptr_paths(ty, owner, Vec::new(), 0, &mut paths);
                 for path in paths {
-                    let Some(value) = self.load_value(slot, ty, &path) else { continue; };
-                    if value.provenance_alloc_id().is_some_and(|id| self.root_alloc(id) == root) {
+                    let Some(value) = self.load_value(slot, ty, &path) else {
+                        continue;
+                    };
+                    if value
+                        .provenance_alloc_id()
+                        .is_some_and(|id| self.root_alloc(id) == root)
+                    {
                         slots.insert((slot, path));
                     }
                 }
@@ -1152,38 +1261,69 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Update the materialized header when a shared owner is dropped.
-    pub(crate) fn decrement_strong_ref_count(&mut self, pointer: &VmValue<'z3, 'tcx>, owner_ty: Ty<'tcx>) {
-        let Some((alloc_id, view_ty, path, count)) = self.strong_ref_count_field(pointer, owner_ty) else { return; };
-        let Some(mut value) = self.load_value(alloc_id, view_ty, &path).cloned() else { return; };
+    pub(crate) fn decrement_strong_ref_count(
+        &mut self,
+        pointer: &VmValue<'z3, 'tcx>,
+        owner_ty: Ty<'tcx>,
+    ) {
+        let Some((alloc_id, view_ty, path, count)) = self.strong_ref_count_field(pointer, owner_ty)
+        else {
+            return;
+        };
+        let Some(mut value) = self.load_value(alloc_id, view_ty, &path).cloned() else {
+            return;
+        };
         value.z3_term = &count - self.int(1);
         self.store_value(alloc_id, view_ty, path, value);
     }
 
     /// Resolve a contract place already bound to this frame's locals.
-    pub(crate) fn bound_contract_place_value(&self, place: &ContractPlace) -> Option<VmValue<'z3, 'tcx>> {
+    pub(crate) fn bound_contract_place_value(
+        &self,
+        place: &ContractPlace,
+    ) -> Option<VmValue<'z3, 'tcx>> {
         let local = place.base.to_local();
-        if place.projections.is_empty() { return self.local_value(local).cloned() }
+        if place.projections.is_empty() {
+            return self.local_value(local).cloned();
+        }
         let mut fields = Vec::new();
         for (position, projection) in place.projections.iter().enumerate() {
             match projection {
                 ContractProjection::Field { index } => fields.push(*index),
                 ContractProjection::Downcast { variant_index, .. } => {
                     if position + 1 != place.projections.len() {
-                        let container = if fields.is_empty() { self.local_value(local) } else { self.field_value(local, &fields) }?;
+                        let container = if fields.is_empty() {
+                            self.local_value(local)
+                        } else {
+                            self.field_value(local, &fields)
+                        }?;
                         let discr = container.discriminant()?;
-                        let target = self.variant_discriminant_term(container.ty, VariantIdx::from_usize(*variant_index))?;
-                        if !self.path_implies(&discr._eq(&target)) { return None; }
+                        let target = self.variant_discriminant_term(
+                            container.ty,
+                            VariantIdx::from_usize(*variant_index),
+                        )?;
+                        if !self.path_implies(&discr._eq(&target)) {
+                            return None;
+                        }
                         fields.push(0);
                         continue;
                     }
                     let mut payload_path = fields.clone();
                     payload_path.push(0);
                     return self.field_value(local, &payload_path).cloned().or_else(|| {
-                        if fields.is_empty() { self.local_value(local).cloned() } else { self.field_value(local, &fields).cloned() }
+                        if fields.is_empty() {
+                            self.local_value(local).cloned()
+                        } else {
+                            self.field_value(local, &fields).cloned()
+                        }
                     });
                 }
                 ContractProjection::ForEach => {
-                    return if fields.is_empty() { self.local_value(local).cloned() } else { self.field_value(local, &fields).cloned() };
+                    return if fields.is_empty() {
+                        self.local_value(local).cloned()
+                    } else {
+                        self.field_value(local, &fields).cloned()
+                    };
                 }
             }
         }
@@ -1213,13 +1353,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn eval_contract_expr_simple_leaf(&self, expr: &ContractExpr<'tcx>) -> Option<Int<'z3>> {
         match expr {
             ContractExpr::StrongRefCount { ptr, field_path } => {
-                let ContractExpr::Place(place) = ptr.as_ref() else { return None; };
+                let ContractExpr::Place(place) = ptr.as_ref() else {
+                    return None;
+                };
                 let owner_ty = self.frame_body().local_decls[place.base.to_local()].ty;
                 let pointer = self.bound_contract_place_value(place)?;
                 self.strong_ref_count_at(&pointer, owner_ty, field_path)
             }
             ContractExpr::RcOwnerCount { ptr, owner } => {
-                let ContractExpr::Place(place) = ptr.as_ref() else { return None; };
+                let ContractExpr::Place(place) = ptr.as_ref() else {
+                    return None;
+                };
                 let pointer = self.bound_contract_place_value(place)?;
                 self.rc_owner_count(&pointer, *owner)
             }
@@ -1243,19 +1387,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             ContractExpr::Len(inner, method) => {
                 let val = self.eval_contract_expr_simple_value(inner)?;
+                let local = match &**inner {
+                    ContractExpr::Place(cp) if cp.projections.is_empty() => Some(cp.base.to_local()),
+                    _ => None,
+                };
                 if let Some(method) = method {
-                    let local = match &**inner {
-                        ContractExpr::Place(cp) if cp.projections.is_empty() => Some(cp.base.to_local()),
-                        _ => None,
-                    };
-                    if let Some(result) = self.eval_contract_method(*method, val.clone(), local, Vec::new()) {
+                    if let Some(result) =
+                        self.eval_contract_method(*method, val.clone(), local, Vec::new())
+                    {
                         return Some(result);
                     }
                 }
                 if self.is_local_adt_receiver(&val) {
                     return None;
                 }
-                if let Some(term) = self.try_simple_iter_len(&val) {
+                if let Some(term) = local.and_then(|local| self.std_slice_iter_len(local)) {
                     return Some(term);
                 }
                 self.len_from_value(&val)
@@ -1270,7 +1416,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     ContractExpr::Place(cp) => Some(cp.base.to_local()),
                     _ => None,
                 };
-                let args = args.iter().map(|arg| self.eval_contract_fact_tree(arg)).collect::<Option<Vec<_>>>()?;
+                let args = args
+                    .iter()
+                    .map(|arg| self.eval_contract_fact_tree(arg))
+                    .collect::<Option<Vec<_>>>()?;
                 self.eval_contract_method(*method, value, local, args)
             }
             ContractExpr::ConstParam { index, .. } => {
@@ -1280,7 +1429,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn eval_contract_expr_simple_value(&self, expr: &ContractExpr<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
+    fn eval_contract_expr_simple_value(
+        &self,
+        expr: &ContractExpr<'tcx>,
+    ) -> Option<VmValue<'z3, 'tcx>> {
         match expr {
             ContractExpr::Place(cp) => match cp.base {
                 PlaceBase::Local(_) => self.bound_contract_place_value(cp),
@@ -1288,16 +1440,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             },
             _ => None,
         }
-    }
-
-    fn try_simple_iter_len(&self, arg_val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
-        if !self.is_iter_ref(arg_val) {
-            return None;
-        }
-        let local = Local::from_usize(1);
-        let ptr = self.field_value(local, &[0])?;
-        let end = self.field_value(local, &[1])?;
-        self.iter_len_from_ptrs(ptr, end)
     }
 
     pub(crate) fn is_local_adt_receiver(&self, value: &VmValue<'z3, 'tcx>) -> bool {
@@ -1325,7 +1467,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if matches!(op, BinOp::Div) {
                     return Some(quotient);
                 }
-                Some(Int::sub(self.z3_ctx, &[left, &Int::mul(self.z3_ctx, &[&quotient, right])]))
+                Some(Int::sub(
+                    self.z3_ctx,
+                    &[left, &Int::mul(self.z3_ctx, &[&quotient, right])],
+                ))
             }
             BinOp::Min => Some(left.le(right).ite(left, right)),
             BinOp::Max => Some(left.ge(right).ite(left, right)),
@@ -1358,13 +1503,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Assert declared and JSON invariants of a valid input or modeled result.
     pub(crate) fn assert_value_invariants(&mut self, destination: Local) {
-        if self.path_state.inline.inline_truncated { return; }
-        let Some(result) = self.local_value(destination) else { return };
+        if self.path_state.inline.inline_truncated {
+            return;
+        }
+        let Some(result) = self.local_value(destination) else {
+            return;
+        };
         let mut invariants = match result.ty.kind() {
             TyKind::Adt(adt, _) => get_struct_invariants_from_annotation(self.tcx, adt.did()),
             _ => Vec::new(),
         };
-        invariants.extend(get_type_invariants_from_json(self.tcx, result.ty, PlaceBase::Local(destination.as_usize())));
+        invariants.extend(get_type_invariants_from_json(
+            self.tcx,
+            result.ty,
+            PlaceBase::Local(destination.as_usize()),
+        ));
         for mut invariant in invariants {
             rebind_property_place(&mut invariant, destination);
             self.assert_contract_fact(&invariant);
@@ -1372,7 +1525,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Bind and assert trait or foreign-call postconditions in the caller state.
-    pub(crate) fn assert_call_postconditions(&mut self, callee: DefId, args: &[CallArgBinding], destination: Local) {
+    pub(crate) fn assert_call_postconditions(
+        &mut self,
+        callee: DefId,
+        args: &[CallArgBinding],
+        destination: Local,
+    ) {
         let ensures = get_call_ensures(self.tcx, callee);
         if ensures.is_empty() {
             return;
@@ -1382,7 +1540,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 property.set_contract_kind(ContractKind::Precond);
                 self.assert_contract_fact(&property);
             } else {
-                self.record_unsupported(&format!("postcondition argument binding for {}", self.tcx.def_path_str(callee)));
+                self.record_unsupported(&format!(
+                    "postcondition argument binding for {}",
+                    self.tcx.def_path_str(callee)
+                ));
             }
         }
     }

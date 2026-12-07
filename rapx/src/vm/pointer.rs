@@ -1,23 +1,118 @@
 //! Pointer fields, transparent wrappers, and provenance-preserving arithmetic.
 
 use rustc_abi::VariantIdx;
-use rustc_middle::{mir::Local, ty::{Ty, TyKind}};
-use z3::ast::{Ast, Int};
+use rustc_middle::{
+    mir::{BinOp, Local},
+    ty::{Ty, TyKind},
+};
+use z3::ast::{Ast, Bool, Int};
 
+use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 use crate::{
     contract::{PropertyKind, type_invariants::has_owner_ptr_invariant},
     def_ids::type_ids,
     limit::MAX_FIELD_DEPTH,
     util::mir_utils,
 };
-use super::state::{
-    AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
-};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Pointee size, using a concrete allocation type when the pointer is generic.
+    fn pointer_element_size(&self, ptr: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+        let pointee = mir_utils::pointee_ty(ptr.ty)?;
+        let ty = if matches!(pointee.kind(), TyKind::Param(_)) {
+            ptr.provenance_alloc_id()
+                .and_then(|id| self.alloc(id).element_ty.as_ty())
+                .filter(|ty| !matches!(ty.kind(), TyKind::Param(_)))
+                .unwrap_or(pointee)
+        } else {
+            pointee
+        };
+        Some(self.size_sym_read(ty))
+    }
+
+    /// Distance in elements between pointers into one allocation.
+    /// Use tracked element indices before dividing byte offsets by element size.
+    pub(crate) fn pointer_element_distance(&self, ptr: &VmValue<'z3, 'tcx>, end: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+        let pp = ptr.provenance.as_ref()?;
+        let ep = end.provenance.as_ref()?;
+        if pp.alloc_id != ep.alloc_id {
+            return None;
+        }
+        if mir_utils::pointee_ty(ptr.ty)? != mir_utils::pointee_ty(end.ty)? {
+            return None;
+        }
+        let elem_of = |p: &Provenance<'z3>| -> Option<Int<'z3>> {
+            match &p.offset_kind {
+                Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
+                Some(OffsetKind::Field) | None if p.offset.simplify().as_u64() == Some(0) => Some(self.int(0)),
+                _ => None,
+            }
+        };
+        let same_stride = match (&pp.offset_kind, &ep.offset_kind) {
+            (Some(OffsetKind::Element { stride: left, .. }), Some(OffsetKind::Element { stride: right, .. })) => {
+                left.simplify() == right.simplify()
+            }
+            _ => true,
+        };
+        if same_stride && let (Some(pe), Some(ee)) = (elem_of(pp), elem_of(ep)) {
+            return Some(Int::sub(self.z3_ctx, &[&ee, &pe]));
+        }
+        let size = self.pointer_element_size(ptr)?;
+        let positive = size.simplify().as_u64().is_some_and(|size| size > 0)
+            || self.path_state.constraints.term_caches.non_zst.contains(&size)
+            || self.path_implies(&size.gt(&self.int(0)));
+        if !positive {
+            return None;
+        }
+        let diff = Int::sub(self.z3_ctx, &[&ep.offset, &pp.offset]);
+        Some(diff.div(&size))
+    }
+
+    /// Compare same-allocation pointers through their element indices when the stride is positive.
+    pub(crate) fn pointer_index_comparison(&mut self, op: BinOp, lhs: &VmValue<'z3, 'tcx>, rhs: &VmValue<'z3, 'tcx>) -> Option<Bool<'z3>> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return None;
+        }
+        let lp = lhs.provenance.as_ref()?;
+        let rp = rhs.provenance.as_ref()?;
+        if lp.alloc_id != rp.alloc_id {
+            return None;
+        }
+        let pointee = mir_utils::pointee_ty(lhs.ty)?;
+        if Some(pointee) != mir_utils::pointee_ty(rhs.ty)
+            || !pointee.is_sized(self.tcx, crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id()))
+        {
+            return None;
+        }
+        let element = |prov: &Provenance<'z3>| match &prov.offset_kind {
+            Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
+            None | Some(OffsetKind::Field) if prov.offset.simplify().as_u64() == Some(0) => Some(self.int(0)),
+            _ => None,
+        };
+        let stride = match (&lp.offset_kind, &rp.offset_kind) {
+            (Some(OffsetKind::Element { stride: left, .. }), Some(OffsetKind::Element { stride: right, .. }))
+                if left.simplify() == right.simplify() => Some(left.clone()),
+            (Some(OffsetKind::Element { stride, .. }), None | Some(OffsetKind::Field)) if element(rp).is_some() => Some(stride.clone()),
+            (None | Some(OffsetKind::Field), Some(OffsetKind::Element { stride, .. })) if element(lp).is_some() => Some(stride.clone()),
+            _ => None,
+        };
+        let stride = stride?;
+        let (left, right) = element(lp).zip(element(rp))?;
+        let positive = self.path_state.constraints.term_caches.non_zst.contains(&stride)
+            || self.path_implies(&stride.gt(&self.int(0)));
+        if !positive {
+            return None;
+        }
+        self.path_state.constraints.term_caches.non_zst.insert(stride);
+        let eq = left._eq(&right);
+        Some(if matches!(op, BinOp::Eq) { eq } else { eq.not() })
+    }
+
     /// Return the pointee of a direct raw-pointer field in a transparent struct.
     pub(crate) fn transparent_struct_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let TyKind::Adt(adt, args) = ty.kind() else { return None };
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return None;
+        };
         if adt.is_enum() || !adt.repr().transparent() {
             return None;
         }
@@ -47,22 +142,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !adt.is_enum() {
             return None;
         }
-        let mut candidates = adt.variants().iter_enumerated().filter_map(|(index, variant)| {
-            if variant.fields.len() != 1 {
-                return None;
-            }
-            let field_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
-            self.transparent_struct_ptr_pointee(field_ty)
-                .map(|pointee| (index.as_usize(), pointee))
-        });
+        let mut candidates = adt
+            .variants()
+            .iter_enumerated()
+            .filter_map(|(index, variant)| {
+                if variant.fields.len() != 1 {
+                    return None;
+                }
+                let field_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
+                self.transparent_struct_ptr_pointee(field_ty)
+                    .map(|pointee| (index.as_usize(), pointee))
+            });
         let candidate = candidates.next()?;
         candidates.next().is_none().then_some(candidate)
     }
 
     /// Return the pointee of a transparent pointer struct or an enum containing one.
     pub(crate) fn transparent_wrapped_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        self.transparent_struct_ptr_pointee(ty)
-            .or_else(|| self.transparent_enum_ptr_pointee(ty).map(|(_, pointee)| pointee))
+        self.transparent_struct_ptr_pointee(ty).or_else(|| {
+            self.transparent_enum_ptr_pointee(ty)
+                .map(|(_, pointee)| pointee)
+        })
     }
 
     /// Recover a transparent pointer payload when its field was not stored.
@@ -93,7 +193,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Select a unique declared ownership pointer, or a unique pointer field.
     pub(crate) fn container_ptr_field(&self, ty: Ty<'tcx>) -> Option<Vec<usize>> {
         let mut paths = self.container_ptr_fields(ty);
-        let mut owned = paths.iter().filter(|path| self.pointer_ownership_at_path(ty, path).is_some());
+        let mut owned = paths
+            .iter()
+            .filter(|path| self.pointer_ownership_at_path(ty, path).is_some());
         if let Some(path) = owned.next() {
             return owned.next().is_none().then(|| path.clone());
         }
@@ -108,7 +210,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Find the nested owner declared by `Owning`, or a shared Rc/Arc owner.
-    pub(crate) fn pointer_ownership_at_path(&self, ty: Ty<'tcx>, path: &[usize]) -> Option<(Ty<'tcx>, bool)> {
+    pub(crate) fn pointer_ownership_at_path(
+        &self,
+        ty: Ty<'tcx>,
+        path: &[usize],
+    ) -> Option<(Ty<'tcx>, bool)> {
         for prefix_len in (0..path.len()).rev() {
             let owner_ty = mir_utils::projected_field_ty(self.tcx, ty, &path[..prefix_len])?;
             let field = &path[prefix_len..];
@@ -124,10 +230,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         None
     }
 
-    fn collect_container_ptr_fields(&self, ty: Ty<'tcx>, prefix: Vec<usize>, depth: usize, paths: &mut Vec<Vec<usize>>) {
-        if depth >= MAX_FIELD_DEPTH { return; }
-        let TyKind::Adt(adt, substs) = ty.kind() else { return };
-        if adt.is_enum() { return; }
+    fn collect_container_ptr_fields(
+        &self,
+        ty: Ty<'tcx>,
+        prefix: Vec<usize>,
+        depth: usize,
+        paths: &mut Vec<Vec<usize>>,
+    ) {
+        if depth >= MAX_FIELD_DEPTH {
+            return;
+        }
+        let TyKind::Adt(adt, substs) = ty.kind() else {
+            return;
+        };
+        if adt.is_enum() {
+            return;
+        }
         for (idx, field_def) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
             let mut path = prefix.clone();
@@ -143,17 +261,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Return the allocation referenced by a container's unique pointer field.
-    pub(crate) fn container_data_alloc(
-        &self,
-        header: AllocId,
-        ty: Ty<'tcx>,
-    ) -> Option<AllocId> {
+    pub(crate) fn container_data_alloc(&self, header: AllocId, ty: Ty<'tcx>) -> Option<AllocId> {
         let mut view_ty = ty;
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = view_ty.kind() {
             view_ty = *inner;
         }
         let path = self.container_ptr_field(view_ty)?;
-        self.load_value(header, view_ty, &path)?.provenance_alloc_id()
+        self.load_value(header, view_ty, &path)?
+            .provenance_alloc_id()
     }
 
     /// Return `None` for byte alignment, which adds no alignment guarantee.
@@ -180,12 +295,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if stride.simplify().as_u64() == Some(0) || offset.z3_term.simplify().as_u64() == Some(0) {
             return Some(base_align.clone());
         }
-        if let (Some(n), Some(stride_bytes)) = (base_align.simplify().as_u64(), stride.simplify().as_u64()) {
+        if let (Some(n), Some(stride_bytes)) =
+            (base_align.simplify().as_u64(), stride.simplify().as_u64())
+        {
             if n == 0 {
                 return None;
             }
             if stride_bytes.is_multiple_of(n)
-                || offset.facts.align_n.as_ref().and_then(|align| align.simplify().as_u64())
+                || offset
+                    .facts
+                    .align_n
+                    .as_ref()
+                    .and_then(|align| align.simplify().as_u64())
                     .and_then(|align| align.checked_mul(stride_bytes))
                     .is_some_and(|multiple| multiple.is_multiple_of(n))
             {
@@ -194,13 +315,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         let stride_divisible = stride.rem(base_align)._eq(&self.int(0));
-        if self.path_state.constraints.assertions.contains(&stride_divisible) || self.path_implies(&stride_divisible) {
+        if self
+            .path_state
+            .constraints
+            .assertions
+            .contains(&stride_divisible)
+            || self.path_implies(&stride_divisible)
+        {
             return Some(base_align.clone());
         }
         let offset_align = offset.facts.align_n.as_ref()?;
         let combined = Int::mul(self.z3_ctx, &[offset_align, stride]);
         let divisible = combined.rem(base_align)._eq(&self.int(0));
-        (self.path_state.constraints.assertions.contains(&divisible) || self.path_implies(&divisible)).then(|| base_align.clone())
+        (self.path_state.constraints.assertions.contains(&divisible)
+            || self.path_implies(&divisible))
+        .then(|| base_align.clone())
     }
 
     /// The byte stride for a pointer add/sub: the fixed `stride`, or the pointee's

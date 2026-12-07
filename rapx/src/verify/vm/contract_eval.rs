@@ -1,9 +1,9 @@
 //! Checkpoint-bound contract expression evaluation over symbolic VM values.
 
 use crate::compat::MirTerminatorExt as _;
+use crate::contract::{ContractExpr, ContractProjection, PlaceBase};
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
-use crate::contract::{ContractExpr, ContractProjection, PlaceBase};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, TerminatorKind},
@@ -115,7 +115,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let param_ty = param_ty.skip_norm_wip();
                 Some(match value {
                     Some(value) => self.int(value),
-                    None => Int::new_const(self.z3_ctx, format!("const_{:?}", rustc_middle::mir::Const::Ty(param_ty, actual_const))),
+                    None => Int::new_const(
+                        self.z3_ctx,
+                        format!(
+                            "const_{:?}",
+                            rustc_middle::mir::Const::Ty(param_ty, actual_const)
+                        ),
+                    ),
                 })
             }
             _ => None,
@@ -207,14 +213,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         ContractExpr::Place(cp) if cp.projections.is_empty() => match cp.base {
                             PlaceBase::Return => Some(Local::from_usize(0)),
                             PlaceBase::Local(n) => Some(Local::from_usize(n)),
-                            PlaceBase::Arg(n) => checkpoint.and_then(|ck| ck.args.get(n))
-                                .and_then(|op| op.place()).map(|place| place.local),
+                            PlaceBase::Arg(n) => checkpoint
+                                .and_then(|ck| ck.args.get(n))
+                                .and_then(|op| op.place())
+                                .map(|place| place.local),
                         },
                         _ => None,
                     };
-                    if let Some(result) = self.cached_method_result(*method, &val)
-                        .or_else(|| self.eval_contract_method(*method, val.clone(), local, Vec::new()))
-                    {
+                    if let Some(result) = self.cached_method_result(*method, &val).or_else(|| {
+                        self.eval_contract_method(*method, val.clone(), local, Vec::new())
+                    }) {
                         return Some(result);
                     }
                 }
@@ -232,12 +240,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 receiver,
                 method,
                 args,
-            } => self.eval_contract_method_call(
-                receiver,
-                *method,
-                args,
-                checkpoint,
-            ),
+            } => self.eval_contract_method_call(receiver, *method, args, checkpoint),
             ContractExpr::IsEmpty(inner, method) => {
                 let method = (*method)?;
                 let receiver = self.eval_contract_expr_to_value(checkpoint, inner)?;
@@ -258,7 +261,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> Option<VmValue<'z3, 'tcx>> {
         match expr {
             ContractExpr::Place(cp) => {
-                if cp.projections.iter().any(|projection| matches!(projection, ContractProjection::Downcast { .. })) {
+                if cp
+                    .projections
+                    .iter()
+                    .any(|projection| matches!(projection, ContractProjection::Downcast { .. }))
+                {
                     let args = checkpoint.map_or(&[][..], |ck| ck.args.as_slice());
                     return self.callsite_contract_place_value(args, cp);
                 }
@@ -300,9 +307,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         checkpoint: Option<&Checkpoint<'tcx>>,
         cp: &crate::contract::ContractPlace,
     ) -> Option<Int<'z3>> {
-        if cp.projections.iter().any(|projection| matches!(projection, ContractProjection::Downcast { .. })) {
+        if cp
+            .projections
+            .iter()
+            .any(|projection| matches!(projection, ContractProjection::Downcast { .. }))
+        {
             let args = checkpoint.map_or(&[][..], |ck| ck.args.as_slice());
-            return self.callsite_contract_place_value(args, cp).map(|value| value.z3_term);
+            return self
+                .callsite_contract_place_value(args, cp)
+                .map(|value| value.z3_term);
         }
         let field_path = cp.plain_field_path()?;
 
@@ -364,7 +377,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(
                     mir_utils::const_int_from_debug(&const_text)
                         .map(|v| self.int(v))
-                        .unwrap_or_else(|| Int::new_const(self.z3_ctx, format!("const_{:?}", c.const_))),
+                        .unwrap_or_else(|| {
+                            Int::new_const(self.z3_ctx, format!("const_{:?}", c.const_))
+                        }),
                 )
             }
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
@@ -397,13 +412,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let local = place.local;
         let local_val = self.local_value(local)?;
-        if !self.is_iter_ref(local_val) {
-            return None;
-        }
-        if let (Some(ptr), Some(end)) =
-            (self.field_value(local, &[0]), self.field_value(local, &[1]))
-            && let Some(len) = self.iter_len_from_ptrs(ptr, end)
-        {
+        if let Some(len) = self.std_slice_iter_len(local) {
             return Some(len);
         }
         let target_alloc = local_val.provenance_alloc_id()?;
@@ -411,16 +420,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if scan_val.provenance_alloc_id() != Some(target_alloc) {
                 continue;
             }
-            if let (Some(ptr), Some(end)) = (
-                self.field_value(scan_local, &[0]),
-                self.field_value(scan_local, &[1]),
-            ) && let Some(len) = self.iter_len_from_ptrs(ptr, end)
-            {
+            if let Some(len) = self.std_slice_iter_len(scan_local) {
                 return Some(len);
             }
         }
         None
     }
-
-
 }
