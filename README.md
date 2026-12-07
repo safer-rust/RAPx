@@ -224,6 +224,29 @@ unsafe fn read_byte(ptr: *const u8, len: usize) -> u8 { unsafe { *ptr } }
 
 The verifier is exercised against safe abstractions built on unsafe code — for example `core::slice`-style methods such as `split_at`, `as_chunks`/`as_rchunks`, `as_flattened`, `binary_search`, `partition_dedup`, and `get_disjoint_mut`. RAPx reports `SOUND` when it discharges the collected obligations, `UNSOUND` when it finds a possible violation, and `UNKNOWN` when it cannot complete a proof. Each SMT query has a timeout, so unresolved goals can return `UNKNOWN`.
 
+### `audit` command
+
+The `audit` command evaluates crate-level safety and documentation metrics. Currently it provides `--safety-doc` (`-s`), which audits `# Safety` documentation coverage for unsafe APIs (`unsafe fn`, `unsafe method`, `unsafe trait fn`, and `unsafe trait`), distinguishes `pub` vs `private` visibility, and logs a column-aligned Markdown report (including the list of APIs missing `# Safety` docs).
+
+```
+Usage: cargo rapx audit [OPTIONS]
+
+Options:
+  -s, --safety-doc  audit `# Safety` documentation coverage for unsafe APIs and print a Markdown report
+  -h, --help        Print help
+```
+
+```bash
+# Audit the current crate
+cargo rapx audit --safety-doc
+
+# Audit a specific crate in a workspace
+cargo rapx audit -s -- -p my_crate
+
+# Audit all workspace members sequentially
+cargo rapx audit --safety-doc -- --workspace -j 1
+```
+
 ### Environment Variables (values are case insensitive)
 
 | var             | default when absent | possible values     | description                  |

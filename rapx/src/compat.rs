@@ -111,3 +111,28 @@ pub fn attribute_path_matches(attr: &Attribute, path: &[rustc_span::Symbol]) -> 
                 && segment.ident == symbol.as_str()
         })
 }
+
+/// Extract all doc comment strings attached to `def_id`.
+pub fn doc_strings(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<String> {
+    use syn::parse::Parser;
+
+    let mut docs = Vec::new();
+    for attr in get_all_attrs(tcx, def_id) {
+        let text = attribute_to_string(attr);
+        let Ok(parsed) = syn::Attribute::parse_outer.parse_str(&text) else {
+            continue;
+        };
+        for syn_attr in parsed {
+            if let syn::Meta::NameValue(nv) = syn_attr.meta
+                && nv.path.is_ident("doc")
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit_str),
+                    ..
+                }) = nv.value
+            {
+                docs.push(lit_str.value());
+            }
+        }
+    }
+    docs
+}

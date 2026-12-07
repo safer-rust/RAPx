@@ -1,4 +1,5 @@
 mod analyze;
+mod audit;
 mod check;
 pub mod help;
 
@@ -6,6 +7,7 @@ use clap::{Args, Subcommand};
 
 pub use crate::verify::config::{PostfixRepeat, VerifyConfig, VerifyMode};
 pub use analyze::*;
+pub use audit::*;
 pub use check::*;
 
 #[derive(Args, Debug, Clone)]
@@ -35,6 +37,8 @@ pub enum Commands {
     Opt,
     /// verify annotated functions in the crate, e.g., identify `#[rapx::verify]` targets
     Verify(VerifyConfig),
+    /// audit safety and documentation metrics on the crate, e.g., safety documentation coverage
+    Audit(AuditArgs),
 }
 
 impl RapxArgs {

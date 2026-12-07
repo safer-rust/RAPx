@@ -3,6 +3,7 @@
 #[macro_use]
 pub mod util;
 pub mod analysis;
+pub mod audit;
 pub mod check;
 pub mod cli;
 pub(crate) mod compat;
@@ -38,9 +39,10 @@ extern crate thin_vec;
 
 use crate::{
     analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
+    audit::SafetyDocAudit,
     check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
     cli::{
-        AliasStrategyKind, AnalysisKind, CheckArgs, Commands, RapxArgs,
+        AliasStrategyKind, AnalysisKind, AuditArgs, CheckArgs, Commands, RapxArgs,
     },
     verify::{PrepareTargets, VerifyDriver},
 };
@@ -274,6 +276,12 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 PrepareTargets::new(tcx, config).run();
             } else {
                 VerifyDriver::new(tcx, config).run();
+            }
+        }
+
+        Commands::Audit(AuditArgs { safety_doc }) => {
+            if *safety_doc {
+                SafetyDocAudit::new(tcx).run();
             }
         }
     }
