@@ -56,9 +56,7 @@ use analysis::{
         HeapOwnershipAnalysis, HeapOwnershipResultMapWrapper, default::HeapOwnershipAnalyzer,
     },
     path::{PathMapWrapper, default::PathAnalyzer},
-    range::{PathConstraintMapWrapper, RAResultMapWrapper, RangeAnalysis, default::RangeAnalyzer},
     safety_flow::{SafetyFlowAnalysis, TargetCrate},
-    ssa_transform::SSATrans,
 };
 use util::show_mir::ShowMir;
 use rustc_ast::ast;
@@ -132,7 +130,6 @@ impl Callbacks for RapCallback {
             .unwrap_or(false);
 
         preprocess::dummy_fns::create_dummy_fns(krate, build_std);
-        preprocess::ssa_preprocess::create_ssa_struct(krate, build_std);
         Compilation::Continue
     }
 
@@ -243,19 +240,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 let result = analyzer.get_all_paths();
                 rap_info!("{}", PathMapWrapper(result, &analyzer.graphs));
             }
-            AnalysisKind::Pathcond => {
-                let mut analyzer = RangeAnalyzer::<i64>::new(tcx, false);
-                analyzer.start_path_constraints_analysis();
-                let result = analyzer.get_all_path_constraints();
-                rap_info!("{}", PathConstraintMapWrapper(result));
-            }
-            &AnalysisKind::Range { debug } => {
-                let mut analyzer = RangeAnalyzer::<i64>::new(tcx, debug);
-                analyzer.run();
-                let result = analyzer.get_all_fn_ranges();
-                rap_info!("{}", RAResultMapWrapper(result));
-            }
-
             AnalysisKind::Scan => {
                 ScanAnalysis::new(tcx).run();
             }
@@ -264,9 +248,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
             AnalysisKind::DotMir => {
                 ShowMir::new(tcx).start_generate_dot();
-            }
-            AnalysisKind::Ssa => {
-                SSATrans::new(tcx, false).start();
             }
         },
 

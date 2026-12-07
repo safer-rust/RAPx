@@ -58,7 +58,6 @@ Commands:
   dataflow    dataflow graphs
   heapowner   analyze heap-owning types
   paths       path-sensitive CFG paths
-  range       range analysis
   scan        basic crate info
   mir         print MIR
   dot-mir     print MIR as DOT

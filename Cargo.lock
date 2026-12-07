@@ -820,7 +820,6 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "log",
- "num-traits",
  "once_cell",
  "pest",
  "pest_derive",
@@ -828,8 +827,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rand",
- "regex",
- "rust_intervals",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -876,12 +873,6 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
-
-[[package]]
-name = "rust_intervals"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "994f92311abb71a820e646e4d9d54b9d0dd7f62f7a211298d3316e891bbaac41"
 
 [[package]]
 name = "rustc-hash"

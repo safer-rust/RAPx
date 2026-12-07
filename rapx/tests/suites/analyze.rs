@@ -328,53 +328,6 @@ fn align_unsound_05_paths() {
     assert_eq!(path_count_for(&output, "unsound_iteration_count_can_leave_unaligned"), 4);
 }
 
-// ===============Range Analysis Tests==============
-
-#[test]
-fn range_1() {
-    let output = run_with_args("analyze/range_1", CMD_ANALYZE_RANGE);
-
-    let expected_ranges = vec![
-        "_1 => Regular [0, 0]",
-        "_2 => Regular [Min, Max]",
-        "_4 => Regular [0, 100]",
-        "_6 => Regular [0, 99]",
-        "_11 => Regular [1, 99]",
-        "_12 => Regular [0, 98]",
-        "_34 => Regular [1, 100]",
-    ];
-
-    for expected in expected_ranges {
-        assert!(
-            output.contains(expected),
-            "Missing expected range: '{}'\nFull output:\n{}",
-            expected,
-            output
-        );
-    }
-}
-
-#[test]
-fn interprocedural_range() {
-    let output = run_with_args("analyze/range_2", CMD_ANALYZE_RANGE);
-
-    let expected_ranges = vec![
-        "_1 => Regular [42, 42]",
-        "_2 => Regular [Min, Max]",
-        "_4 => Regular [52, 52]",
-        "_5 => Regular [100, 100]",
-    ];
-
-    for expected in expected_ranges {
-        assert!(
-            output.contains(expected),
-            "Missing expected range: '{}'\nFull output:\n{}",
-            expected,
-            output
-        );
-    }
-}
-
 #[test]
 fn callgraph_dynamic_dispatch() {
     let output = run_with_args("analyze/callgraph_dynamic", CMD_ANALYZE_CALLGRAPH);
@@ -385,26 +338,6 @@ fn callgraph_dynamic_dispatch() {
         assert!(
             output.contains(expected),
             "Missing dynamic call '{}'\nFull output:\n{}",
-            expected,
-            output
-        );
-    }
-}
-
-#[test]
-fn symbolic_interval() {
-    let output = run_with_args("analyze/range_symbolic", CMD_ANALYZE_RANGE);
-
-    let expected_ranges = vec![
-        "Var: (_5.0: i32). [ Binary(AddWithOverflow, Place(_1), Constant(Val(Scalar(0x00000001), i32))) , Binary(AddWithOverflow, Place(_1), Constant(Val(Scalar(0x00000001), i32))) ]",
-        "Var: _6. [ Place(_1) , Place(_1) ]",
-        "Var: _8. [ Constant(Val(Scalar(0x00000001), i32)) , Constant(Val(Scalar(0x00000001), i32)) ]",
-    ];
-
-    for expected in expected_ranges {
-        assert!(
-            output.contains(expected),
-            "Missing expected symbolic interval: '{}'\nFull output:\n{}",
             expected,
             output
         );
@@ -438,12 +371,6 @@ fn adg_simple_graph() {
     assert_contain(&graph_str, "to: 2");
     assert_contain(&graph_str, "from: 3");
     assert_contain(&graph_str, "to: 4");
-}
-
-#[test]
-fn ssa_transform() {
-    let output = run_with_args("analyze/ssa_transform", CMD_ANALYZE_SSA);
-    assert_contain(&output, "ssa lvalue check true");
 }
 
 #[test]

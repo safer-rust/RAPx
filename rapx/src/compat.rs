@@ -12,7 +12,6 @@ pub type GenericArgsRef<'tcx> = rustc_middle::ty::GenericArgs<'tcx>;
 /// Access a MIR terminator across rustc versions that store it directly or in `Option`.
 pub(crate) trait MirTerminatorExt<'tcx> {
     fn rapx_terminator(&self) -> &rustc_middle::mir::Terminator<'tcx>;
-    fn rapx_terminator_mut(&mut self) -> &mut rustc_middle::mir::Terminator<'tcx>;
 }
 
 impl<'tcx> MirTerminatorExt<'tcx> for rustc_middle::mir::BasicBlockData<'tcx> {
@@ -21,13 +20,6 @@ impl<'tcx> MirTerminatorExt<'tcx> for rustc_middle::mir::BasicBlockData<'tcx> {
         { &self.terminator }
         #[cfg(not(rapx_mir_terminator_required))]
         { self.terminator.as_ref().expect("MIR basic block has no terminator") }
-    }
-
-    fn rapx_terminator_mut(&mut self) -> &mut rustc_middle::mir::Terminator<'tcx> {
-        #[cfg(rapx_mir_terminator_required)]
-        { &mut self.terminator }
-        #[cfg(not(rapx_mir_terminator_required))]
-        { self.terminator.as_mut().expect("MIR basic block has no terminator") }
     }
 }
 

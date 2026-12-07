@@ -1,5 +1,4 @@
 pub mod dummy_fns;
-pub mod ssa_preprocess;
 
 use rustc_ast::{
     token::{CommentKind, Delimiter, Lit, Token, TokenKind},

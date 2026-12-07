@@ -76,18 +76,8 @@ pub enum AnalysisKind {
         #[arg(long, default_value_t = DEFAULT_POSTFIX_REPEAT)]
         postfix_repeat: usize,
     },
-    /// extract path constraints
-    Pathcond,
-    /// perform range analysis
-    Range {
-        /// print debug information during range analysis
-        #[arg(short, long)]
-        debug: bool,
-    },
     /// print basic information of the crate, e.g., the number of APIs
     Scan,
-    /// print the SSA form of the crate
-    Ssa,
     /// print the MIR of the crate
     Mir,
     /// print the MIR of the crate in dot format
