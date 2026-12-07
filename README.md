@@ -5,7 +5,7 @@ RAPx (Rust Agentic Programming eXtensions) is a framework that empowers coding a
 
 ## Features
 
-<p align="center"><img src="./feature.png" alt="RAPx features" width="80%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/feature.png" alt="RAPx features" width="80%"></p>
 
 ## Usage
 
