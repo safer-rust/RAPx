@@ -35,3 +35,27 @@ fn feasible_bounds(value: usize) -> usize {
     }
     value
 }
+
+fn cfg_only() -> usize {
+    if cfg!(any()) {
+        1
+    } else if cfg!(all()) {
+        2
+    } else {
+        3
+    }
+}
+
+fn cfg_negated() -> usize {
+    if !cfg!(all()) { 1 } else { 2 }
+}
+
+fn cfg_combined(flag: bool) -> usize {
+    if cfg!(any()) && flag { 1 } else if cfg!(all()) || flag { 2 } else { 3 }
+}
+
+fn cfg_and_dead() -> usize {
+    let platform = if cfg!(target_os = "windows") { 1 } else { 2 };
+    let value = 0usize;
+    if value == 1 { 9 } else { platform }
+}

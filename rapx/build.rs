@@ -4,6 +4,7 @@ fn main() {
     emit_check_cfg("rapx_error_output_in_output");
     emit_check_cfg("rapx_post_analysis_no_rigid_aliases");
     emit_check_cfg("rapx_mir_terminator_required");
+    emit_check_cfg("rapx_trait_required_params");
 
     emit_cfg(
         "rapx_intrinsic_enum",
@@ -35,6 +36,14 @@ fn main() {
             &sysroot,
             "compiler/rustc_middle/src/mir/mod.rs",
             "pub terminator: Terminator<'tcx>",
+        ),
+    );
+    emit_cfg(
+        "rapx_trait_required_params",
+        rustc_src_contains_path(
+            &sysroot,
+            "compiler/rustc_hir/src/hir.rs",
+            "Required(&'hir [Param<'hir>])",
         ),
     );
 }

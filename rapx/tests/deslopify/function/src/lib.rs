@@ -10,6 +10,12 @@ pub(crate) fn unused_crate_visible() {}
 
 pub fn public_api() {}
 
+#[unsafe(no_mangle)]
+extern "C" fn exported_function() {}
+
+#[unsafe(export_name = "deslopify_exported_name")]
+extern "C" fn renamed_function() {}
+
 fn used_directly() {}
 
 fn used_as_value() {}

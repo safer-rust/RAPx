@@ -23,6 +23,12 @@ pub(crate) const PATH_LIMIT: usize = 256;
 /// Maximum complete paths checked for unreachable code in one function.
 pub(crate) const DESLOPIFY_BOGUS_PATH_LIMIT: usize = 32;
 
+/// SMT timeout for one unreachable-edge query.
+pub(crate) const DESLOPIFY_BOGUS_Z3_TIMEOUT_MS: u64 = 1_000;
+
+/// Maximum cached VM prefixes while checking unreachable edges in one function.
+pub(crate) const DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT: usize = 128;
+
 /// Path cap for MIR call-write tracing, independent of verify's `--path-limit`.
 pub(crate) const DATAFLOW_CALL_WRITE_PATH_LIMIT: usize = 256;
 

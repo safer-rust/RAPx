@@ -4,6 +4,8 @@ fn deslopify_field() {
     assert_contain(&output, "[deslopify] Fields contains redundant fields:");
     assert_contain(&output, "write_only is written but never read");
     assert_contain(&output, "unused is not used");
+    assert_contain(&output, "write_only: usize,");
+    assert_contain(&output, "unused: usize,");
     assert_not_contain(&output, "read is not used");
     assert_not_contain(&output, "ClosureField contains redundant fields:");
     assert_contain(
@@ -36,6 +38,9 @@ fn deslopify_param() {
     );
     assert_contain(&output, "argument #1 is written but never read");
     assert_contain(&output, "argument #2 is not used");
+    assert_contain(&output, "fn use_params(mut write_only: usize, unused: usize, read: usize)");
+    assert_contain(&output, "fn inspect(&self, value: usize);");
+    assert_contain(&output, "type UnusedCallback = fn(usize, usize) -> usize;");
     assert_not_contain(&output, "argument #3 is not used");
     assert_not_contain(&output, "DerivedEq as std::cmp::Eq");
     assert_contain(&output, "UnusedParamTrait::inspect contains redundant parameters:");
@@ -96,9 +101,13 @@ fn deslopify_bogus() {
     assert_contain(&output, "if value > 10 {");
     assert_contain(&output, "bb2: unreachable code");
     assert_not_contain(&output, "feasible_bounds contains unreachable blocks");
-    assert_eq!(output.matches("contains unreachable blocks").count(), 4);
+    assert_not_contain(&output, "cfg_only contains unreachable blocks");
+    assert_not_contain(&output, "cfg_negated contains unreachable blocks");
+    assert_not_contain(&output, "cfg_combined contains unreachable blocks");
+    assert_contain(&output, "cfg_and_dead contains unreachable blocks");
+    assert_eq!(output.matches("contains unreachable blocks").count(), 5);
     assert!(
-        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 5 unreachable blocks"),
+        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 6 unreachable blocks"),
         "{output}"
     );
 }
@@ -109,7 +118,9 @@ fn deslopify_function() {
     for name in ["unused_private", "unused_recursive", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
         assert_contain(&output, &format!("{name} is an unused function"));
     }
-    for name in ["public_api", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run", "macro_generated_unused"] {
+    assert_contain(&output, "fn unused_private() {}");
+    assert_contain(&output, "fn unused_method(&self) {}");
+    for name in ["public_api", "exported_function", "renamed_function", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run", "macro_generated_unused"] {
         assert_not_contain(&output, &format!("{name} is an unused function"));
     }
     assert_contain(&output, "[deslopify] 0 redundant fields, 5 unused functions, 0 parameters, 0 unreachable blocks");

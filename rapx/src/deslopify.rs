@@ -4,22 +4,26 @@ use crate::analysis::dataflow::access::{self, Access};
 use crate::analysis::path::graph::{PathEnumerator, PathGraph};
 use crate::cli::DeslopifyArgs;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
-use crate::limit::DESLOPIFY_BOGUS_PATH_LIMIT;
-use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_number};
+use crate::limit::{
+    DESLOPIFY_BOGUS_PATH_LIMIT, DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT, DESLOPIFY_BOGUS_Z3_TIMEOUT_MS,
+};
 use crate::target_filter::TargetFilter;
+use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_number};
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode};
 use annotate_snippets::{Level, Renderer, Snippet};
+use rustc_ast::ast::{BinOpKind, LitKind, UnOp};
 use rustc_hir::{
-    Expr, ExprKind, HirId, ItemKind,
+    Expr, ExprKind, HirId, ItemKind, TraitFn, TraitItemKind, TyKind as HirTyKind,
     def::DefKind,
     def_id::{DefId, LOCAL_CRATE},
     intravisit::{self, Visitor},
 };
 use rustc_middle::{
-    mir::{BasicBlock, Body, Local, TerminatorKind},
+    middle::codegen_fn_attrs::CodegenFnAttrFlags,
+    mir::{BasicBlock, Body, TerminatorKind},
     ty::{AssocKind, Ty, TyCtxt, TyKind, TypeckResults},
 };
-use rustc_span::{Span, Symbol};
+use rustc_span::{ExpnKind, MacroKind, Pos, Span, sym};
 use z3::{Config, Context, SatResult, Solver};
 
 fn source_location(tcx: TyCtxt<'_>, span: Span) -> String {
@@ -33,6 +37,36 @@ fn redundant_reason(access: Access) -> &'static str {
     } else {
         "is not used"
     }
+}
+
+fn report_source_span(tcx: TyCtxt<'_>, title: &str, reason: &str, span: Span) {
+    let source_map = tcx.sess.source_map();
+    let line_number = span_to_line_number(span);
+    let file = source_map.lookup_source_file(span.lo());
+    let Some(source) = file.get_line(line_number - 1) else {
+        rap_warn!("{title} ({})", source_location(tcx, span));
+        return;
+    };
+    let start = (span.lo() - file.line_begin_pos(span.lo())).to_usize();
+    let end = (start + (span.hi() - span.lo()).to_usize()).min(source.len());
+    if start >= end {
+        rap_warn!("{title} ({})", source_location(tcx, span));
+        return;
+    }
+    let filename = span_to_filename(span);
+    let snippet = Snippet::source(&source)
+        .line_start(line_number)
+        .origin(&filename)
+        .annotation(Level::Warning.span(start..end).label(reason));
+    rap_warn!(
+        "{}",
+        Renderer::styled().render(Level::Warning.title(&title).snippet(snippet))
+    );
+}
+
+fn report_parameter(tcx: TyCtxt<'_>, index: usize, reason: &str, span: Span) {
+    let title = format!("argument #{} {reason}", index + 1);
+    report_source_span(tcx, &title, reason, span);
 }
 
 fn collect_fields(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Access>> {
@@ -51,7 +85,11 @@ fn collect_fields(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Access>> {
     fields
 }
 
-fn report_fields(tcx: TyCtxt<'_>, fields: &FxHashMap<DefId, Vec<Access>>, filter: TargetFilter<'_>) -> usize {
+fn report_fields(
+    tcx: TyCtxt<'_>,
+    fields: &FxHashMap<DefId, Vec<Access>>,
+    filter: TargetFilter<'_>,
+) -> usize {
     let mut found = 0;
     let mut defs: Vec<_> = fields.keys().copied().collect();
     defs.sort_by_key(|did| tcx.def_path_str(*did));
@@ -80,12 +118,10 @@ fn report_fields(tcx: TyCtxt<'_>, fields: &FxHashMap<DefId, Vec<Access>>, filter
             tcx.def_path_str(did)
         );
         for (field, usage) in redundant {
-            rap_warn!(
-                "  {} {} ({})",
-                field.name,
-                redundant_reason(*usage),
-                source_location(tcx, tcx.def_span(field.did))
-            );
+            let span = tcx.def_span(field.did);
+            let reason = redundant_reason(*usage);
+            let title = format!("{} {reason}", field.name);
+            report_source_span(tcx, &title, reason, span);
             found += 1;
         }
     }
@@ -94,8 +130,11 @@ fn report_fields(tcx: TyCtxt<'_>, fields: &FxHashMap<DefId, Vec<Access>>, filter
 
 fn report_params(tcx: TyCtxt<'_>, def_id: DefId, args: &[Access]) -> usize {
     let mut found = 0;
-    let body = tcx.optimized_mir(def_id);
-    let has_self = matches!(tcx.opt_associated_item(def_id).map(|item| item.kind), Some(AssocKind::Fn { has_self: true, .. }));
+    let body = tcx.hir_body_owned_by(def_id.expect_local());
+    let has_self = matches!(
+        tcx.opt_associated_item(def_id).map(|item| item.kind),
+        Some(AssocKind::Fn { has_self: true, .. })
+    );
     for (index, usage) in args.iter().enumerate() {
         if usage.read || (index == 0 && has_self) {
             continue;
@@ -106,14 +145,11 @@ fn report_params(tcx: TyCtxt<'_>, def_id: DefId, args: &[Access]) -> usize {
                 tcx.def_path_str(def_id)
             );
         }
-        let span = body.local_decls[Local::from_usize(index + 1)]
-            .source_info
-            .span;
-        rap_warn!(
-            "  argument #{} {} ({})",
-            index + 1,
+        report_parameter(
+            tcx,
+            index,
             redundant_reason(*usage),
-            source_location(tcx, span)
+            body.params[index].span,
         );
         found += 1;
     }
@@ -121,30 +157,50 @@ fn report_params(tcx: TyCtxt<'_>, def_id: DefId, args: &[Access]) -> usize {
 }
 
 /// Report unused parameter positions only when every local impl of a private trait ignores them.
-fn report_trait_params(tcx: TyCtxt<'_>, params: &FxHashMap<DefId, Vec<Access>>, filter: TargetFilter<'_>) -> usize {
+fn report_trait_params(
+    tcx: TyCtxt<'_>,
+    params: &FxHashMap<DefId, Vec<Access>>,
+    filter: TargetFilter<'_>,
+) -> usize {
     let mut methods: FxHashMap<DefId, (Vec<bool>, bool)> = FxHashMap::default();
     for local in tcx.iter_local_def_id() {
         let impl_id = local.to_def_id();
         if !matches!(tcx.def_kind(impl_id), DefKind::Impl { .. }) {
             continue;
         }
-        let ItemKind::Impl(impl_block) = &tcx.hir_expect_item(local).kind else { continue };
+        let ItemKind::Impl(impl_block) = &tcx.hir_expect_item(local).kind else {
+            continue;
+        };
         if impl_block.of_trait.is_none() {
             continue;
         }
         let trait_id = tcx.impl_trait_id(impl_id);
-        if !trait_id.is_local() || tcx.effective_visibilities(()).is_reachable(trait_id.expect_local()) {
+        if !trait_id.is_local()
+            || tcx
+                .effective_visibilities(())
+                .is_reachable(trait_id.expect_local())
+        {
             continue;
         }
         let impl_items = tcx.associated_items(impl_id);
         for item in tcx.associated_items(trait_id).in_definition_order() {
-            let AssocKind::Fn { .. } = item.kind else { continue };
+            let AssocKind::Fn { .. } = item.kind else {
+                continue;
+            };
             let method_id = item.def_id;
-            let selected = impl_items.in_definition_order()
+            let selected = impl_items
+                .in_definition_order()
                 .find(|impl_item| impl_item.trait_item_def_id() == Some(method_id))
                 .map_or(method_id, |impl_item| impl_item.def_id);
-            let arg_count = tcx.fn_sig(method_id).skip_binder().inputs().skip_binder().len();
-            let (read, complete) = methods.entry(method_id).or_insert_with(|| (vec![false; arg_count], true));
+            let arg_count = tcx
+                .fn_sig(method_id)
+                .skip_binder()
+                .inputs()
+                .skip_binder()
+                .len();
+            let (read, complete) = methods
+                .entry(method_id)
+                .or_insert_with(|| (vec![false; arg_count], true));
             let Some(accesses) = params.get(&selected) else {
                 *complete = false;
                 continue;
@@ -170,17 +226,45 @@ fn report_trait_params(tcx: TyCtxt<'_>, params: &FxHashMap<DefId, Vec<Access>>, 
         if !complete {
             continue;
         }
-        let has_self = matches!(tcx.opt_associated_item(method_id).map(|item| item.kind), Some(AssocKind::Fn { has_self: true, .. }));
+        let has_self = matches!(
+            tcx.opt_associated_item(method_id).map(|item| item.kind),
+            Some(AssocKind::Fn { has_self: true, .. })
+        );
+        let item = tcx.hir_expect_trait_item(method_id.expect_local());
+        let TraitItemKind::Fn(_, trait_fn) = item.kind else {
+            continue;
+        };
+        let parameter_span = |index: usize| match trait_fn {
+            TraitFn::Required(params) => {
+                #[cfg(rapx_trait_required_params)]
+                { params.get(index).map(|param| param.span) }
+                #[cfg(not(rapx_trait_required_params))]
+                { params.get(index).and_then(|param| param.as_ref().map(|ident| ident.span)) }
+            }
+            TraitFn::Provided(body_id) => tcx
+                .hir_body(body_id)
+                .params
+                .get(index)
+                .map(|param| param.span),
+        };
         let mut reported = false;
         for (index, used) in read.iter().enumerate() {
             if *used || (index == 0 && has_self) {
                 continue;
             }
             if !reported {
-                rap_warn!("[deslopify] {} contains redundant parameters:", tcx.def_path_str(method_id));
+                rap_warn!(
+                    "[deslopify] {} contains redundant parameters:",
+                    tcx.def_path_str(method_id)
+                );
                 reported = true;
             }
-            rap_warn!("  argument #{} is not used ({})", index + 1, source_location(tcx, tcx.def_span(method_id)));
+            report_parameter(
+                tcx,
+                index,
+                "is not used",
+                parameter_span(index).unwrap_or(item.span),
+            );
             found += 1;
         }
     }
@@ -214,7 +298,11 @@ impl<'tcx> Visitor<'tcx> for CallbackReferences<'tcx> {
             self.uses.value_uses.insert(did);
             let signature = self.typeck.expr_ty_adjusted(expr);
             if matches!(signature.kind(), TyKind::FnPtr(..)) {
-                self.uses.by_signature.entry(signature).or_default().insert(did);
+                self.uses
+                    .by_signature
+                    .entry(signature)
+                    .or_default()
+                    .insert(did);
             } else {
                 self.uses.untyped_uses.insert(did);
             }
@@ -234,7 +322,10 @@ fn callback_references<'tcx>(tcx: TyCtxt<'tcx>) -> CallbackUses<'tcx> {
         };
         visitor.visit_body(body);
         for (signature, functions) in visitor.uses.by_signature {
-            all.by_signature.entry(signature).or_default().extend(functions);
+            all.by_signature
+                .entry(signature)
+                .or_default()
+                .extend(functions);
         }
         all.value_uses.extend(visitor.uses.value_uses);
         all.untyped_uses.extend(visitor.uses.untyped_uses);
@@ -261,7 +352,10 @@ fn report_callback_params<'tcx>(
     filter: TargetFilter<'_>,
 ) -> usize {
     let mut found = 0;
-    let mut aliases: Vec<_> = tcx.iter_local_def_id().filter(|&local| tcx.def_kind(local) == DefKind::TyAlias).collect();
+    let mut aliases: Vec<_> = tcx
+        .iter_local_def_id()
+        .filter(|&local| tcx.def_kind(local) == DefKind::TyAlias)
+        .collect();
     aliases.sort_by_key(|&local| tcx.def_path_str(local.to_def_id()));
     let mut seen_signatures = FxHashSet::default();
     for local in aliases {
@@ -269,31 +363,59 @@ fn report_callback_params<'tcx>(
             continue;
         }
         let alias = local.to_def_id();
-        if !filter.matches(tcx, alias) || tcx.def_span(alias).from_expansion() || tcx.generics_of(alias).count() != 0 {
+        if !filter.matches(tcx, alias)
+            || tcx.def_span(alias).from_expansion()
+            || tcx.generics_of(alias).count() != 0
+        {
             continue;
         }
         let signature = tcx.type_of(alias).instantiate_identity().skip_norm_wip();
         if !seen_signatures.insert(signature) || callback_signature_is_open(tcx, signature) {
             continue;
         }
-        let Some(functions) = callbacks.by_signature.get(&signature) else { continue };
-        if functions.is_empty() || functions.iter().any(|did| !params.contains_key(did) || callbacks.untyped_uses.contains(did)) {
+        let Some(functions) = callbacks.by_signature.get(&signature) else {
+            continue;
+        };
+        if functions
+            .iter()
+            .any(|did| !params.contains_key(did) || callbacks.untyped_uses.contains(did))
+        {
             continue;
         }
-        let count = tcx.fn_sig(*functions.iter().next().unwrap()).skip_binder().inputs().skip_binder().len();
+        let count = tcx
+            .fn_sig(*functions.iter().next().unwrap())
+            .skip_binder()
+            .inputs()
+            .skip_binder()
+            .len();
         if functions.iter().any(|did| params[did].len() != count) {
             continue;
         }
         let mut reported = false;
+        let item = tcx.hir_expect_item(local);
+        let ItemKind::TyAlias(_, _, ty) = item.kind else {
+            continue;
+        };
+        let HirTyKind::FnPtr(fn_ty) = ty.kind else {
+            continue;
+        };
         for index in 0..count {
             if functions.iter().any(|did| params[did][index].read) {
                 continue;
             }
             if !reported {
-                rap_warn!("[deslopify] {} contains redundant callback parameters:", tcx.def_path_str(alias));
+                rap_warn!(
+                    "[deslopify] {} contains redundant callback parameters:",
+                    tcx.def_path_str(alias)
+                );
                 reported = true;
             }
-            rap_warn!("  argument #{} is not used by any callback ({})", index + 1, source_location(tcx, tcx.def_span(alias)));
+            let span = fn_ty
+                .decl
+                .inputs
+                .get(index)
+                .map_or(item.span, |input| input.span);
+            report_parameter(tcx, index, "is not used by any callback", span);
             found += 1;
         }
     }
@@ -314,7 +436,9 @@ impl<'tcx> Visitor<'tcx> for FunctionReferences<'tcx> {
             ExprKind::MethodCall(..) => self.typeck.type_dependent_def_id(expr.hir_id),
             _ => None,
         };
-        if let Some(callee) = callee && callee != self.owner {
+        if let Some(callee) = callee
+            && callee != self.owner
+        {
             self.used.insert(callee);
         }
         intravisit::walk_expr(self, expr);
@@ -339,23 +463,36 @@ fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashSet<DefId> {
 /// A function may be used by generated code, trait dispatch, or another crate.
 fn externally_used_function(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let local = def_id.expect_local();
-    if tcx.entry_fn(()).is_some_and(|(entry, _)| entry == def_id)
-        || (tcx.entry_fn(()).is_none() && tcx.effective_visibilities(()).is_reachable(local))
+    let entry = tcx.entry_fn(());
+    let codegen = tcx.codegen_fn_attrs(def_id);
+    if entry.is_some_and(|(entry, _)| entry == def_id)
+        || (entry.is_none() && tcx.effective_visibilities(()).is_reachable(local))
+        || tcx.is_reachable_non_generic(def_id)
+        || codegen.symbol_name.is_some()
+        || codegen.linkage.is_some()
+        || !codegen.foreign_item_symbol_aliases.is_empty()
+        || codegen
+            .flags
+            .intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)
         || tcx.trait_impl_of_assoc(def_id).is_some()
-        || tcx.opt_associated_item(def_id).is_some_and(|item| item.trait_container(tcx).is_some())
+        || tcx
+            .opt_associated_item(def_id)
+            .is_some_and(|item| item.trait_container(tcx).is_some())
     {
         return true;
     }
-    ["test", "bench", "no_mangle", "export_name", "used"]
+    crate::compat::get_all_attrs(tcx, def_id)
         .iter()
-        .any(|name| crate::compat::get_all_attrs(tcx, def_id).iter().any(|attr| {
-            crate::compat::attribute_path_matches(attr, &[Symbol::intern(name)])
-        }))
+        .any(|attr| {
+            crate::compat::attribute_path_matches(attr, &[sym::test])
+                || crate::compat::attribute_path_matches(attr, &[sym::bench])
+        })
 }
 
 fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
     let used = collect_function_references(tcx);
-    let mut candidates: Vec<_> = tcx.iter_local_def_id()
+    let mut candidates: Vec<_> = tcx
+        .iter_local_def_id()
         .filter(|&local| matches!(tcx.def_kind(local), DefKind::Fn | DefKind::AssocFn))
         .map(|local| local.to_def_id())
         .filter(|&did| {
@@ -369,20 +506,83 @@ fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
         .collect();
     candidates.sort_by_key(|&did| tcx.def_path_str(did));
     for did in &candidates {
-        rap_warn!("[deslopify] {} is an unused function ({})", tcx.def_path_str(*did), source_location(tcx, tcx.def_span(*did)));
+        let span = tcx.def_span(*did);
+        let title = format!(
+            "[deslopify] {} is an unused function",
+            tcx.def_path_str(*did)
+        );
+        report_source_span(tcx, &title, "unused function", span);
     }
     candidates.len()
 }
 
+fn block_items<'tcx>(
+    def_id: DefId,
+    body: &Body<'tcx>,
+    block: usize,
+    next: usize,
+) -> Vec<RelevantItem<'tcx>> {
+    let bb = BasicBlock::from_usize(block);
+    let mut items = Vec::with_capacity(body.basic_blocks[bb].statements.len() + 1);
+    for stmt_index in 0..body.basic_blocks[bb].statements.len() {
+        items.push(RelevantItem::Statement {
+            def_id,
+            block: bb,
+            global_block: None,
+            stmt_index,
+        });
+    }
+    items.push(RelevantItem::Terminator {
+        def_id,
+        block: bb,
+        global_block: None,
+        switch_succ: Some(BasicBlock::from_usize(next)),
+    });
+    items
+}
+
+/// Replay shared path prefixes once, stopping before the last block.
+fn states_before_block<'z3, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    body: &'tcx Body<'tcx>,
+    path: &[usize],
+    context: &'z3 Context,
+    cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'z3, 'tcx>>>,
+) -> Vec<VmExecutor<'z3, 'tcx>> {
+    let cached_len = (1..=path.len())
+        .rev()
+        .find(|&len| cache.contains_key(&path[..len]));
+    let (mut states, start) = if let Some(len) = cached_len {
+        (cache[&path[..len]].clone(), len - 1)
+    } else {
+        let mut vm = VmExecutor::new(context, tcx, def_id, None, ConstructorMirMode::Expand);
+        vm.init_parameters();
+        let initial = vec![vm];
+        cache.insert(path[..1].to_vec(), initial.clone());
+        (initial, 0)
+    };
+    for index in start..path.len() - 1 {
+        let items = block_items(def_id, body, path[index], path[index + 1]);
+        states = VmExecutor::execute_items(states, &items, true);
+        if cache.len() >= DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(path[..=index + 1].to_vec(), states.clone());
+    }
+    states
+}
+
 /// Prove a CFG edge infeasible under every enumerated prefix reaching its source.
-fn edge_is_unreachable<'tcx>(
+fn edge_is_unreachable<'z3, 'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &'tcx Body<'tcx>,
     prefixes: &[Vec<usize>],
     from: usize,
     to: usize,
-    context: &Context,
+    context: &'z3 Context,
+    cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'z3, 'tcx>>>,
 ) -> bool {
     let mut examined = false;
     for path in prefixes {
@@ -391,39 +591,20 @@ fn edge_is_unreachable<'tcx>(
                 continue;
             }
             // Calls can expand into arbitrarily large VM traces; leave their edges unproved.
-            if path[..=position].iter().any(|&bb| matches!(
-                body.basic_blocks[BasicBlock::from_usize(bb)].rapx_terminator().kind,
-                TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. }
-            )) {
+            if path[..=position].iter().any(|&bb| {
+                matches!(
+                    body.basic_blocks[BasicBlock::from_usize(bb)]
+                        .rapx_terminator()
+                        .kind,
+                    TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. }
+                )
+            }) {
                 return false;
             }
             examined = true;
-            let mut items = Vec::new();
-            for (index, &bb_index) in path[..=position].iter().enumerate() {
-                let bb = BasicBlock::from_usize(bb_index);
-                for stmt_index in 0..body.basic_blocks[bb].statements.len() {
-                    items.push(RelevantItem::Statement {
-                        def_id,
-                        block: bb,
-                        global_block: None,
-                        stmt_index,
-                    });
-                }
-                let next = if index == position {
-                    to
-                } else {
-                    path[index + 1]
-                };
-                items.push(RelevantItem::Terminator {
-                    def_id,
-                    block: bb,
-                    global_block: None,
-                    switch_succ: Some(BasicBlock::from_usize(next)),
-                });
-            }
-            let mut vm = VmExecutor::new(context, tcx, def_id, None, ConstructorMirMode::Expand);
-            vm.init_parameters();
-            let states = VmExecutor::execute_items(vec![vm], &items, true);
+            let states = states_before_block(tcx, def_id, body, &path[..=position], context, cache);
+            let items = block_items(def_id, body, from, to);
+            let states = VmExecutor::execute_items(states, &items, true);
             for state in states {
                 let diagnostics = state.diagnostics();
                 if diagnostics.is_unsupported()
@@ -445,13 +626,82 @@ fn edge_is_unreachable<'tcx>(
     examined
 }
 
+fn cfg_bool(expr: &Expr<'_>) -> Option<bool> {
+    match expr.kind {
+        ExprKind::Lit(lit) => match lit.node {
+            LitKind::Bool(value)
+                if expr.span.macro_backtrace().any(|expansion| {
+                    matches!(expansion.kind, ExpnKind::Macro(MacroKind::Bang, sym::cfg))
+                }) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        },
+        ExprKind::Unary(UnOp::Not, inner) => cfg_bool(inner).map(|value| !value),
+        ExprKind::Binary(op, left, right) => {
+            let lhs = cfg_bool(left);
+            let rhs = cfg_bool(right);
+            match op.node {
+                BinOpKind::And if lhs == Some(false) || rhs == Some(false) => Some(false),
+                BinOpKind::And if lhs == Some(true) && rhs == Some(true) => Some(true),
+                BinOpKind::Or if lhs == Some(true) || rhs == Some(true) => Some(true),
+                BinOpKind::Or if lhs == Some(false) && rhs == Some(false) => Some(false),
+                _ => None,
+            }
+        }
+        ExprKind::DropTemps(inner) => cfg_bool(inner),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct InactiveCfgArms(Vec<Span>);
+
+impl<'tcx> Visitor<'tcx> for InactiveCfgArms {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        if let ExprKind::Binary(op, left, right) = expr.kind
+            && matches!(
+                (op.node, cfg_bool(left)),
+                (BinOpKind::And, Some(false)) | (BinOpKind::Or, Some(true))
+            )
+        {
+            self.0.push(right.span);
+        }
+        if let ExprKind::If(condition, then, otherwise) = expr.kind
+            && let Some(value) = cfg_bool(condition)
+        {
+            if value {
+                if let Some(otherwise) = otherwise {
+                    self.0.push(otherwise.span);
+                }
+            } else {
+                self.0.push(then.span);
+            }
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
+
+fn inactive_cfg_arms(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<Span> {
+    let body = tcx.hir_body_owned_by(def_id.expect_local());
+    let mut visitor = InactiveCfgArms::default();
+    visitor.visit_body(body);
+    visitor.0
+}
+
 fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     // This pass does not enumerate generic instantiations.
     if tcx.generics_of(def_id).requires_monomorphization(tcx) {
         return 0;
     }
     let body = tcx.optimized_mir(def_id);
-    if !body.basic_blocks.iter().any(|data| matches!(data.rapx_terminator().kind, TerminatorKind::SwitchInt { .. })) {
+    if !body.basic_blocks.iter().any(|data| {
+        matches!(
+            data.rapx_terminator().kind,
+            TerminatorKind::SwitchInt { .. }
+        )
+    }) {
         return 0;
     }
     let mut graph = PathGraph::new(tcx, def_id);
@@ -466,7 +716,9 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     {
         return 0;
     }
-    let tree = PathEnumerator::new(&graph).with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT).enumerate_paths_repeat(0);
+    let tree = PathEnumerator::new(&graph)
+        .with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT)
+        .enumerate_paths_repeat(0);
     if tree.is_truncated() || tree.is_empty() {
         return 0;
     }
@@ -476,8 +728,9 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
         reached.extend(path.iter().copied());
     }
     let mut config = Config::new();
-    config.set_timeout_msec(1_000);
+    config.set_timeout_msec(DESLOPIFY_BOGUS_Z3_TIMEOUT_MS);
     let context = Context::new(&config);
+    let mut prefix_cache = FxHashMap::default();
     let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
     let mut impossible_edges = FxHashSet::default();
     for (from, block) in graph.cfg.blocks.iter().enumerate() {
@@ -487,7 +740,16 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
                 && !graph.cfg.blocks[to].is_cleanup
                 && reached.contains(&from)
                 && block.next.len() > 1
-                && edge_is_unreachable(tcx, def_id, body, &prefixes, from, to, &context)
+                && edge_is_unreachable(
+                    tcx,
+                    def_id,
+                    body,
+                    &prefixes,
+                    from,
+                    to,
+                    &context,
+                    &mut prefix_cache,
+                )
             {
                 impossible_edges.insert((from, to));
             }
@@ -516,11 +778,81 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     }
     let mut blocks: Vec<_> = unreachable.into_iter().collect();
     blocks.sort_unstable();
+    if blocks.is_empty() {
+        return 0;
+    }
+    let inactive_cfg = inactive_cfg_arms(tcx, def_id);
+    if inactive_cfg.is_empty() {
+        return report_unreachable_blocks(tcx, def_id, body, &blocks);
+    }
+    let mut cfg_blocks: FxHashSet<_> = blocks
+        .iter()
+        .copied()
+        .filter(|&bb| {
+            block_source_span(tcx, body, bb).is_some_and(|span| {
+                inactive_cfg
+                    .iter()
+                    .any(|arm| arm.lo() <= span.lo() && span.hi() <= arm.hi())
+            })
+        })
+        .collect();
+    // Join blocks inherit the inactive arm when all their predecessors do.
+    loop {
+        let mut changed = false;
+        for &bb in &blocks {
+            if cfg_blocks.contains(&bb) {
+                continue;
+            }
+            let follows_cfg_arm = !incoming[bb].is_empty()
+                && incoming[bb].iter().all(|from| cfg_blocks.contains(from));
+            if follows_cfg_arm {
+                cfg_blocks.insert(bb);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    blocks.retain(|bb| !cfg_blocks.contains(bb));
     report_unreachable_blocks(tcx, def_id, body, &blocks)
 }
 
+fn block_source_span(tcx: TyCtxt<'_>, body: &Body<'_>, bb: usize) -> Option<Span> {
+    let data = &body.basic_blocks[BasicBlock::from_usize(bb)];
+    if data.statements.is_empty()
+        && matches!(data.rapx_terminator().kind, TerminatorKind::Unreachable)
+    {
+        return None;
+    }
+    let source_map = tcx.sess.source_map();
+    let in_body = |span: Span| {
+        span.lo() < span.hi() && span.lo() >= body.span.lo() && span.hi() <= body.span.hi()
+    };
+    let has_source = |span: Span| {
+        in_body(span)
+            && source_map
+                .span_to_snippet(span)
+                .is_ok_and(|code| code.chars().any(|c| c.is_alphanumeric()))
+    };
+    data.statements
+        .iter()
+        .rev()
+        .map(|stmt| stmt.source_info.span)
+        .find(|&span| has_source(span))
+        .or_else(|| {
+            has_source(data.rapx_terminator().source_info.span)
+                .then_some(data.rapx_terminator().source_info.span)
+        })
+}
+
 /// Highlight the source locations represented by unreachable MIR blocks.
-fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, blocks: &[usize]) -> usize {
+fn report_unreachable_blocks(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    body: &Body<'_>,
+    blocks: &[usize],
+) -> usize {
     if blocks.is_empty() {
         return 0;
     }
@@ -531,28 +863,7 @@ fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, bl
     let annotations: Vec<_> = blocks
         .iter()
         .filter_map(|&bb| {
-            let data = &body.basic_blocks[BasicBlock::from_usize(bb)];
-            if data.statements.is_empty() && matches!(data.rapx_terminator().kind, TerminatorKind::Unreachable) {
-                return None;
-            }
-            let in_body = |span: Span| {
-                span.lo() < span.hi() && span.lo() >= body.span.lo() && span.hi() <= body.span.hi()
-            };
-            let span = data
-                .statements
-                .iter()
-                .rev()
-                .map(|stmt| stmt.source_info.span)
-                .find(|&span| {
-                    in_body(span)
-                        && source_map
-                            .span_to_snippet(span)
-                            .is_ok_and(|code| code.chars().any(|c| c.is_alphanumeric()))
-                })
-                .or_else(|| {
-                    let span = data.rapx_terminator().source_info.span;
-                    (in_body(span) && source_map.span_to_snippet(span).is_ok_and(|code| code.chars().any(|c| c.is_alphanumeric()))).then_some(span)
-                })?;
+            let span = block_source_span(tcx, body, bb)?;
             Some((bb, span, format!("bb{bb}: unreachable code")))
         })
         .collect();
@@ -584,7 +895,9 @@ fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, bl
 
 pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     let filter = args.filter.as_filter();
-    if let Some(name) = filter.crate_name && !filter.crate_matches(tcx, LOCAL_CRATE) {
+    if let Some(name) = filter.crate_name
+        && !filter.crate_matches(tcx, LOCAL_CRATE)
+    {
         rap_warn!("[deslopify] --crate \"{name}\" matched no targets");
         return;
     }
@@ -615,10 +928,12 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
                 _ => continue,
             };
             let summary = access::collect(tcx, body);
-            for (did, accesses) in summary.fields {
-                if let Some(merged) = fields.get_mut(&did) {
-                    for (target, access) in merged.iter_mut().zip(accesses) {
-                        target.merge(access);
+            if fields_enabled {
+                for (did, accesses) in summary.fields {
+                    if let Some(merged) = fields.get_mut(&did) {
+                        for (target, access) in merged.iter_mut().zip(accesses) {
+                            target.merge(access);
+                        }
                     }
                 }
             }
@@ -637,7 +952,11 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
         param_ids.sort_by_key(|&did| tcx.def_path_str(did));
         for def_id in param_ids {
             let args = &param_accesses[&def_id];
-            if !filter.matches(tcx, def_id) || tcx.def_span(def_id).from_expansion() || args.iter().all(|access| access.read) || callbacks.value_uses.contains(&def_id) {
+            if !filter.matches(tcx, def_id)
+                || tcx.def_span(def_id).from_expansion()
+                || args.iter().all(|access| access.read)
+                || callbacks.value_uses.contains(&def_id)
+            {
                 continue;
             }
             if tcx.opt_associated_item(def_id).is_some_and(|item| {
@@ -655,7 +974,11 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         0
     };
-    let function_count = if functions_enabled { report_unused_functions(tcx, filter) } else { 0 };
+    let function_count = if functions_enabled {
+        report_unused_functions(tcx, filter)
+    } else {
+        0
+    };
     rap_info!(
         "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks",
         field_count,
