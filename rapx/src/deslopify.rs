@@ -23,7 +23,7 @@ use rustc_hir::{
 };
 use rustc_middle::{
     middle::codegen_fn_attrs::CodegenFnAttrFlags,
-    mir::{BasicBlock, Body, TerminatorKind},
+    mir::{BasicBlock, BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind},
     ty::{AssocKind, Ty, TyCtxt, TyKind, TypeckResults},
 };
 use rustc_span::{ExpnKind, MacroKind, Pos, Span, sym};
@@ -744,6 +744,67 @@ fn edge_is_unreachable<'z3, 'tcx>(
     examined
 }
 
+/// Evaluate only MIR values whose unique, pure definition holds on every loop iteration.
+fn constant_operand<'tcx>(
+    tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>, operand: &Operand<'tcx>, seen: &mut FxHashSet<usize>,
+) -> Option<u128> {
+    match operand {
+        Operand::Constant(c) => {
+            let env = crate::compat::typing_env_post_analysis(tcx, def_id);
+            match c.const_.ty().kind() {
+                TyKind::Bool => c.const_.try_eval_bool(tcx, env).map(u128::from),
+                TyKind::Int(_) | TyKind::Uint(_) | TyKind::Char => c.const_.try_eval_bits(tcx, env),
+                _ => None,
+            }
+        }
+        Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
+            let local = place.local;
+            if !matches!(body.local_decls[local].ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Char) {
+                return None;
+            }
+            if !seen.insert(local.as_usize()) { return None; }
+            let mut definition = None;
+            for data in body.basic_blocks.iter() {
+                for stmt in &data.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind {
+                        let (target, value) = &**assign;
+                        if matches!(value, Rvalue::Ref(_, _, source) | Rvalue::RawPtr(_, source) if source.local == local) {
+                            return None;
+                        }
+                        if target.local == local {
+                            if !target.projection.is_empty() || definition.replace(value).is_some() { return None; }
+                        }
+                    }
+                }
+                if let TerminatorKind::Call { destination, .. } = &data.rapx_terminator().kind
+                    && destination.local == local { return None; }
+                if matches!(data.rapx_terminator().kind, TerminatorKind::InlineAsm { .. }) { return None; }
+            }
+            let result = match definition? {
+                Rvalue::Use(source, ..) => constant_operand(tcx, def_id, body, source, seen),
+                Rvalue::BinaryOp(op, operands) if matches!(op, BinOp::Eq | BinOp::Ne) => {
+                    let lhs = constant_operand(tcx, def_id, body, &operands.0, seen)?;
+                    let rhs = constant_operand(tcx, def_id, body, &operands.1, seen)?;
+                    Some(u128::from(if *op == BinOp::Eq { lhs == rhs } else { lhs != rhs }))
+                }
+                _ => None,
+            };
+            seen.remove(&local.as_usize());
+            result
+        }
+        _ => None,
+    }
+}
+
+fn constant_switch_target<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>, from: usize) -> Option<usize> {
+    let TerminatorKind::SwitchInt { discr, targets } = &body.basic_blocks[BasicBlock::from_usize(from)].rapx_terminator().kind else {
+        return None;
+    };
+    let value = constant_operand(tcx, def_id, body, discr, &mut FxHashSet::default())?;
+    let target = targets.iter().find_map(|(case, target)| (case == value).then_some(target)).unwrap_or_else(|| targets.otherwise());
+    Some(target.as_usize())
+}
+
 fn cfg_bool(expr: &Expr<'_>) -> Option<bool> {
     match expr.kind {
         ExprKind::Lit(lit) => match lit.node {
@@ -822,7 +883,7 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     let mut graph = PathGraph::new(tcx, def_id);
     graph.conservative_origins = true;
     graph.find_scc();
-    // Bounded loop paths cannot prove reachability in or after a loop.
+    // VM proofs from bounded prefixes are excluded in and after loops.
     let mut loop_affected = FxHashSet::default();
     let mut pending = Vec::new();
     for block in &graph.cfg.blocks {
@@ -836,19 +897,16 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
             pending.extend(graph.cfg.blocks[bb].next.iter().copied());
         }
     }
-    if !body.basic_blocks.iter_enumerated().any(|(bb, data)| {
+    let has_vm_candidate = body.basic_blocks.iter_enumerated().any(|(bb, data)| {
         matches!(data.rapx_terminator().kind, TerminatorKind::SwitchInt { .. })
             && !loop_affected.contains(&bb.as_usize())
-    }) {
-        return 0;
-    }
-    let tree = PathEnumerator::new(&graph)
-        .with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT)
-        .enumerate_paths_repeat(0);
-    if tree.is_truncated() || tree.is_empty() {
-        return 0;
-    }
-    let prefixes = tree.to_vecs();
+    });
+    let prefixes = if has_vm_candidate {
+        let tree = PathEnumerator::new(&graph).with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT).enumerate_paths_repeat(0);
+        if tree.is_truncated() { Vec::new() } else { tree.to_vecs() }
+    } else {
+        Vec::new()
+    };
     let mut reached = FxHashSet::default();
     for path in &prefixes {
         reached.extend(path.iter().copied());
@@ -860,23 +918,16 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
     let mut impossible_edges = FxHashSet::default();
     for (from, block) in graph.cfg.blocks.iter().enumerate() {
+        let constant_target = constant_switch_target(tcx, def_id, body, from);
         for &to in &block.next {
             incoming[to].push(from);
             if !block.is_cleanup
                 && !graph.cfg.blocks[to].is_cleanup
-                && !loop_affected.contains(&from)
-                && reached.contains(&from)
                 && block.next.len() > 1
-                && edge_is_unreachable(
-                    tcx,
-                    def_id,
-                    body,
-                    &prefixes,
-                    from,
-                    to,
-                    &context,
-                    &mut prefix_cache,
-                )
+                && (constant_target.is_some_and(|target| target != to)
+                    || (!loop_affected.contains(&from)
+                        && reached.contains(&from)
+                        && edge_is_unreachable(tcx, def_id, body, &prefixes, from, to, &context, &mut prefix_cache)))
             {
                 impossible_edges.insert((from, to));
             }
@@ -888,7 +939,7 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     loop {
         let mut changed = false;
         for bb in 1..incoming.len() {
-            if graph.cfg.blocks[bb].is_cleanup || loop_affected.contains(&bb) || unreachable.contains(&bb) {
+            if graph.cfg.blocks[bb].is_cleanup || unreachable.contains(&bb) {
                 continue;
             }
             if incoming[bb]

@@ -64,6 +64,31 @@ fn branch_reached_on_later_iteration(mut count: usize) -> usize {
     2
 }
 
+fn dead_branch_inside_loop(mut count: usize) -> usize {
+    let fixed = 0usize;
+    while count > 0 {
+        if fixed == 1 { return 9; }
+        count -= 1;
+    }
+    2
+}
+
+fn dead_branch_after_loop(mut count: usize) -> usize {
+    let fixed = 0usize;
+    while count > 0 { count -= 1; }
+    if fixed == 1 { 9 } else { 2 }
+}
+
+fn loop_branch_written_through_borrow(mut count: usize) -> usize {
+    let mut value = 0usize;
+    while count > 0 {
+        if count == 1 { *(&mut value) = 1; }
+        if value == 1 { return 9; }
+        count -= 1;
+    }
+    2
+}
+
 fn cfg_only() -> usize {
     if cfg!(any()) {
         1

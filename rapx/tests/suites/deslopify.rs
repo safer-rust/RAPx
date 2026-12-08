@@ -112,14 +112,17 @@ fn deslopify_bogus() {
     assert_contain(&output, "generic_constant_branch contains unreachable blocks");
     assert_not_contain(&output, "generic_size_branch contains unreachable blocks");
     assert_contain(&output, "dead_branch_before_loop contains unreachable blocks");
+    assert_contain(&output, "dead_branch_inside_loop contains unreachable blocks");
+    assert_contain(&output, "dead_branch_after_loop contains unreachable blocks");
     assert_not_contain(&output, "branch_reached_on_later_iteration contains unreachable blocks");
+    assert_not_contain(&output, "loop_branch_written_through_borrow contains unreachable blocks");
     assert_not_contain(&output, "cfg_only contains unreachable blocks");
     assert_not_contain(&output, "cfg_negated contains unreachable blocks");
     assert_not_contain(&output, "cfg_combined contains unreachable blocks");
     assert_contain(&output, "cfg_and_dead contains unreachable blocks");
-    assert_eq!(output.matches("contains unreachable blocks").count(), 7);
+    assert_eq!(output.matches("contains unreachable blocks").count(), 9);
     assert!(
-        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 8 unreachable blocks"),
+        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 10 unreachable blocks"),
         "{output}"
     );
 }
