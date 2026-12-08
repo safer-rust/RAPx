@@ -1,8 +1,7 @@
 use crate::args;
 use cargo_metadata::camino::Utf8Path;
 use rapx::util::log::rap_error_and_exit;
-use std::{env, process::Command, time::Duration};
-use wait_timeout::ChildExt;
+use std::{env, process::Command};
 
 mod workspace;
 
@@ -28,8 +27,6 @@ fn cargo_check(dir: &Utf8Path) {
     rap_trace!("cargo check in package folder {dir}");
 
     let [rap_args, cargo_args] = args::rap_and_cargo_args();
-    let timeout = args::cargo_cli().args().timeout;
-
     rap_trace!("rap_args={rap_args:?}\tcargo_args={cargo_args:?}");
 
     /* Here we prepare the cargo command as cargo check, which is similar to build, but much faster */
@@ -65,23 +62,7 @@ fn cargo_check(dir: &Utf8Path) {
     rap_trace!("Command is: {:?}.", cmd);
 
     let mut child = cmd.spawn().expect("Could not run cargo check.");
-    if let Some(timeout) = timeout {
-        match child
-            .wait_timeout(Duration::from_secs(timeout))
-            .expect("Failed to wait for subprocess.")
-        {
-            Some(status) => {
-                if !status.success() {
-                    rap_error_and_exit("Finished with non-zero exit code.");
-                }
-            }
-            None => {
-                child.kill().expect("Failed to kill subprocess.");
-                child.wait().expect("Failed to wait for subprocess.");
-                rap_error_and_exit("Process killed due to timeout.");
-            }
-        };
-    } else if !child.wait().unwrap().success() {
+    if !child.wait().unwrap().success() {
         rap_error_and_exit("Finished with non-zero exit code.");
     }
 

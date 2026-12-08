@@ -56,14 +56,6 @@ enum CargoCli {
     Rapx(cli::RapxArgs),
 }
 
-impl CargoCli {
-    fn args(&self) -> &cli::RapxArgs {
-        match self {
-            CargoCli::Rapx(args) => args,
-        }
-    }
-}
-
 fn main() {
     /* This function will be enteredd twice:
        1. When we run `cargo rapx ...`, cargo dispatches the execution to cargo-rapx.

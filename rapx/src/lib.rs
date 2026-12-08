@@ -86,18 +86,6 @@ impl RapCallback {
     pub fn new(args: RapxArgs) -> Self {
         Self { args }
     }
-
-    fn is_building_test_crate(&self) -> bool {
-        match &self.args.test_crate {
-            None => true,
-            Some(test_crate) => {
-                let test_crate: &str = test_crate;
-                let package_name = std::env::var("CARGO_PKG_NAME")
-                    .expect("cannot capture env var `CARGO_PKG_NAME`");
-                package_name == test_crate
-            }
-        }
-    }
 }
 
 impl Callbacks for RapCallback {
@@ -138,13 +126,7 @@ impl Callbacks for RapCallback {
         rap_trace!("Execute after_analysis() of compiler callbacks");
         rustc_public::rustc_internal::run(tcx, || {
             def_ids::type_ids::init(tcx);
-            if self.is_building_test_crate() {
-                start_analyzer(tcx, self);
-            } else {
-                let package_name = std::env::var("CARGO_PKG_NAME")
-                    .expect("cannot capture env var `CARGO_PKG_NAME`");
-                rap_trace!("skip analyzing package `{}`", package_name);
-            }
+            start_analyzer(tcx, self);
         })
         .expect("Failed to run rustc_public.");
 

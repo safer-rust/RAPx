@@ -46,10 +46,6 @@ pub fn normalize_deslopify_flags(args: &mut [String]) {
 pub struct RapxArgs {
     #[command(subcommand)]
     pub command: Commands,
-    #[arg(long, help = "specify the timeout seconds in running rapx")]
-    pub timeout: Option<u64>,
-    #[arg(long, help = "specify the tested package in the workspace")]
-    pub test_crate: Option<String>,
 }
 
 // NOTE: docstring is automatically used to generate help messages,
@@ -62,17 +58,16 @@ pub enum Commands {
         #[command(subcommand)]
         kind: AnalysisKind,
     },
-    /// check potential vulnerabilities in the crate,
-    /// e.g., use-after-free, memory leak
+    /// Audit unsafe APIs and their # Safety documentation
+    Audit(AuditArgs),
+    /// Check use-after-free, double-free, and memory leaks
     Check(CheckArgs),
+    /// Find redundant code and unreachable blocks
+    Deslopify(DeslopifyArgs),
     /// detect code optimization opportunities
     Opt,
-    /// verify annotated functions in the crate, e.g., identify `#[rapx::verify]` targets
+    /// Verify safety obligations using contracts
     Verify(VerifyConfig),
-    /// audit safety and documentation metrics on the crate, e.g., safety documentation coverage
-    Audit(AuditArgs),
-    /// Find redundant fields, functions, parameters, and unreachable MIR blocks.
-    Deslopify(DeslopifyArgs),
 }
 
 impl RapxArgs {

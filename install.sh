@@ -8,4 +8,4 @@ cargo fmt -q
 # Install the rapx and cargo-rapx binaries.
 cargo install --path rapx
 
-cargo rapx -help
+cargo rapx --help

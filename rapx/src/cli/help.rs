@@ -6,40 +6,8 @@ use clap::builder::{
 };
 
 pub const RAPX_AFTER_HELP: &str = color_print::cstr!(
-    r#"<bold>NOTE:</bold> multiple detections can be processed in single run by 
-appending the options to the arguments. Like `cargo rapx -f -m`
-will perform two kinds of detection in a row.
-
-<underline>Examples:</underline>
-
-1. detect use-after-free and memory leak for a riscv target:
-   cargo rapx check -f -m -- --target riscv64gc-unknown-none-elf
-2. detect use-after-free and memory leak for tests:
-   cargo rapx check -f -m -- --tests
-3. detect use-after-free and memory leak for all members:
-   cargo rapx check -f -m -- --workspace
-
-<underline>Environment Variables (Values are case insensitive):</underline>
-
-    RAPX_LOG          verbosity of logging: trace, debug, info, warn
-                     trace: print all the detailed RAPx execution traces.
-                     debug: display intermediate analysis results.
-                     warn: show bugs detected only.
-                     RAPX_LOG supports both global and module level settings. For example:
-                     * Global level: `RAPX_LOG=TRACE`
-                     * Module level: `RAPX_LOG=some::module:DEBUG`
-                     * Mixed: `RAPX_LOG=TRACE,some::module:INFO,other::module:DEBUG`
-
-    RAPX_CLEAN        run cargo clean before check: true, false
-                      * true is the default value except that false is set
-
-    RAPX_RECURSIVE    scope of packages to check: none, shallow, deep
-                     * none or the variable not set: check for current folder
-                     * shallow: check for current workpace members
-                     * deep: check for all workspaces from current folder
-                      
-                     NOTE: for shallow or deep, rapx will enter each member
-                     folder to do the check.
+    r#"Use --crate or --module with audit, check, deslopify, or verify to narrow targets.
+Arguments after -- go to cargo check.
 "#
 );
 
