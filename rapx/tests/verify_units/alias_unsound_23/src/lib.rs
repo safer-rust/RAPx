@@ -100,3 +100,61 @@ pub fn unsound_nonzero_copy_through_shared() {
     let p = s.as_ptr() as *mut u32;
     unsafe { std::ptr::copy(p, p, 1) }
 }
+
+#[rapx::verify]
+pub fn unsound_swap_nonoverlapping_through_shared(s: &[u32]) {
+    if s.len() > 1 {
+        let p = s.as_ptr() as *mut u32;
+        unsafe { std::ptr::swap_nonoverlapping(p, p.add(1), 1) }
+    }
+}
+
+#[rapx::verify]
+pub fn unsound_mut_ref_through_shared_borrow(s: &mut [u32]) {
+    if !s.is_empty() {
+        let r = unsafe { &mut *(s.as_ptr() as *mut u32) };
+        *r = 7;
+    }
+}
+
+#[rapx::verify]
+pub fn sound_write_through_cell_slice(s: &[std::cell::Cell<u32>]) {
+    if !s.is_empty() {
+        unsafe { s.as_ptr().cast_mut().cast::<u32>().write(7) }
+    }
+}
+
+pub struct CellField {
+    pub plain: u32,
+    pub cell: std::cell::Cell<u32>,
+}
+
+#[rapx::verify]
+pub fn sound_write_through_cell_field(w: &CellField) {
+    let p = &raw const w.cell as *mut u32;
+    unsafe { std::ptr::write(p, 7) }
+}
+
+#[rapx::verify]
+pub fn unsound_write_plain_field_next_to_cell(w: &CellField) {
+    let p = &raw const w.plain as *mut u32;
+    unsafe { std::ptr::write(p, 7) }
+}
+
+#[rapx::verify]
+pub fn sound_nonnull_write_shared_value<'a>(slot: &mut &'a u32, r: &'a u32) {
+    unsafe { std::ptr::NonNull::from(slot).write(r) }
+}
+
+#[repr(C)]
+pub struct PaddedCells {
+    pub byte: std::cell::Cell<u8>,
+    pub word: std::cell::Cell<u32>,
+}
+
+/// UNSOUND: bytes 1..4 are padding, which is outside any `UnsafeCell`.
+#[rapx::verify]
+pub fn unsound_write_padding_between_cells(w: &PaddedCells) {
+    let p = w as *const PaddedCells as *mut u32;
+    unsafe { std::ptr::write(p, 7) }
+}

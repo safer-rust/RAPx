@@ -83,8 +83,8 @@ fn trace_local_to_callee_args<'tcx>(
                 let StatementKind::Assign(assign) = &stmt.kind else {
                     continue;
                 };
-                let dest = assign.0.local;
-                if dest != current {
+                // `*current = v` stores `v` in memory; it does not define `current`.
+                if assign.0.local != current || assign.0.is_indirect() {
                     continue;
                 }
                 let sources: Vec<_> = match &assign.1 {

@@ -17,7 +17,7 @@ use crate::contract::{
     ensures::get_trait_method_ensures, type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
-    intrinsic_api,
+    diagnostic_api, intrinsic_api,
     lang_api::{self, LangItem},
 };
 use crate::util::name::short_fn_name;
@@ -507,6 +507,12 @@ fn call_write_access_properties<'tcx>(
     if let Some(index) = call_write::write_target_arg(tcx, Some(callee)) {
         writes.insert(index);
     }
+    // `ptr::swap_nonoverlapping` writes both pointers, but its byte-chunk
+    // implementation hides the writes from MIR tracing.
+    let swaps_nonoverlapping = diagnostic_api::is_ptr_swap_nonoverlapping(tcx, callee);
+    if swaps_nonoverlapping {
+        writes.extend([0, 1]);
+    }
     if writes.is_empty() {
         writes.extend(
             call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func)
@@ -554,7 +560,8 @@ fn call_write_access_properties<'tcx>(
                     pointer_copy::copy_flow(tcx, callee)
                         .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
                         .map(|_| 2)
-                });
+                })
+                .or_else(|| swaps_nonoverlapping.then_some(2));
             write_access_property(pointer_arg, count_arg)
         })
         .collect()

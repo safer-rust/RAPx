@@ -46,6 +46,10 @@ pub fn is_ptr_write_to_uninit(tcx: TyCtxt<'_>, did: DefId) -> bool {
         .is_some_and(|name| matches!(name.as_str(), "ptr_write" | "ptr_write_bytes"))
 }
 
+pub fn is_ptr_swap_nonoverlapping(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("ptr_swap_nonoverlapping"), did)
+}
+
 pub fn is_ptr_copy(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.get_diagnostic_name(did)
         .is_some_and(|name| matches!(name.as_str(), "ptr_copy" | "ptr_copy_nonoverlapping"))
