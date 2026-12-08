@@ -4,6 +4,7 @@ use crate::analysis::dataflow::access::{self, Access};
 use crate::analysis::path::graph::{PathEnumerator, PathGraph};
 use crate::cli::DeslopifyArgs;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
+use crate::def_ids::type_ids;
 use crate::limit::{
     DESLOPIFY_BOGUS_PATH_LIMIT, DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT, DESLOPIFY_BOGUS_Z3_TIMEOUT_MS,
 };
@@ -155,7 +156,11 @@ fn report_fields(
             continue;
         }
         let adt = tcx.adt_def(did);
-        // External crates may read a public field without local MIR evidence.
+        let repr = adt.repr();
+        if !repr.rust() || repr.packed() || repr.align.is_some() {
+            continue;
+        }
+        // External crates may read fields of reachable types without local MIR evidence.
         let redundant: Vec<_> = adt
             .non_enum_variant()
             .fields
@@ -164,7 +169,12 @@ fn report_fields(
             .filter(|(field, usage)| {
                 !tcx.def_span(field.did).from_expansion()
                     && !usage.read
-                    && !tcx.visibility(field.did).is_public()
+                    && !tcx.effective_visibilities(()).is_reachable(field.did.expect_local())
+                    && !matches!(
+                        tcx.type_of(field.did).instantiate_identity().skip_norm_wip().kind(),
+                        TyKind::Adt(field_adt, _)
+                            if field_adt.is_phantom_data() || type_ids::is_phantom_pinned(field_adt.did())
+                    )
             })
             .collect();
         if redundant.is_empty() {
@@ -395,6 +405,25 @@ fn callback_references<'tcx>(tcx: TyCtxt<'tcx>) -> CallbackUses<'tcx> {
 
 fn callback_signature_is_open<'tcx>(tcx: TyCtxt<'tcx>, signature: Ty<'tcx>) -> bool {
     tcx.iter_local_def_id().any(|local| {
+        if matches!(tcx.def_kind(local), DefKind::Struct | DefKind::Union) {
+            let adt = tcx.adt_def(local);
+            if adt.non_enum_variant().fields.iter().any(|field| {
+                tcx.effective_visibilities(()).is_reachable(field.did.expect_local())
+                    && tcx.type_of(field.did).instantiate_identity().skip_norm_wip() == signature
+            }) {
+                return true;
+            }
+        }
+        if tcx.def_kind(local) == DefKind::Enum
+            && tcx.effective_visibilities(()).is_reachable(local)
+            && tcx.adt_def(local).variants().iter().any(|variant| {
+                variant.fields.iter().any(|field| {
+                    tcx.type_of(field.did).instantiate_identity().skip_norm_wip() == signature
+                })
+            })
+        {
+            return true;
+        }
         if !matches!(tcx.def_kind(local), DefKind::Fn | DefKind::AssocFn) {
             return false;
         }

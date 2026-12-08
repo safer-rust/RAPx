@@ -1,4 +1,4 @@
-//! Resolved `DefId`s of standard-library types used by verification.
+//! Resolved `DefId`s of standard-library types used across RAPx.
 //!
 //! # Agent Rules
 //!
@@ -79,6 +79,7 @@ pub(crate) enum StdAdtType {
     MutexGuard,
     NonNull,
     Ordering,
+    PhantomPinned,
     Rc,
     Ref,
     RefCell,
@@ -133,6 +134,7 @@ fn classify_type(
         | "std::iter::Copied" => StdAdtType::BytePreservingIterAdapter,
         "core::iter::adapters::rev::Rev" | "std::iter::Rev" => StdAdtType::ReverseIterAdapter,
         "core::ptr::non_null::NonNull" | "std::ptr::NonNull" => StdAdtType::NonNull,
+        "core::marker::PhantomPinned" | "std::marker::PhantomPinned" => StdAdtType::PhantomPinned,
         "core::ops::index_range::IndexRange"
         | "std::ops::index_range::IndexRange"
         | "std::ops::IndexRange" => StdAdtType::IndexRange,
@@ -189,6 +191,8 @@ macro_rules! type_predicates {
 }
 
 type_predicates! {
+    /// Whether this is `core::marker::PhantomPinned`.
+    is_phantom_pinned => PhantomPinned,
     /// Whether this is `core::ffi::CStr`.
     is_std_cstr => CStr,
     /// Whether this is `alloc::sync::Arc`.

@@ -94,6 +94,16 @@ fn open_callback(_: i32) -> i32 { 0 }
 fn accepts_callback(callback: OpenCallback) -> i32 { callback(1) }
 fn use_open_callback() -> i32 { accepts_callback(open_callback) }
 
+type FieldCallback = fn(isize) -> isize;
+fn field_callback(_: isize) -> isize { 0 }
+pub struct CallbackHolder { pub callback: FieldCallback }
+pub fn default_callback_holder() -> CallbackHolder { CallbackHolder { callback: field_callback } }
+
+type VariantCallback = fn(i16) -> i16;
+fn variant_callback(_: i16) -> i16 { 0 }
+pub enum CallbackVariant { Active(VariantCallback), Empty }
+pub fn default_callback_variant() -> CallbackVariant { CallbackVariant::Active(variant_callback) }
+
 fn always_accept(_: usize, _: usize) -> bool { true }
 fn run_predicate<F: FnMut(usize, usize) -> bool>(mut predicate: F) -> bool { predicate(1, 2) }
 fn use_predicate() -> bool { run_predicate(&mut always_accept) }

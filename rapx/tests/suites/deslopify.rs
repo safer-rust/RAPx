@@ -23,9 +23,13 @@ fn deslopify_field() {
     assert_not_contain(&output, "read_via_ref is written but never read");
     assert_not_contain(&output, "RefField contains redundant fields:");
     assert_not_contain(&output, "Generated contains redundant fields:");
+    assert_contain(&output, "PrivatePublicField contains redundant fields:");
+    assert_not_contain(&output, "LifetimeMarker contains redundant fields:");
+    assert_not_contain(&output, "PinMarker contains redundant fields:");
+    assert_not_contain(&output, "StableLayout contains redundant fields:");
     assert_contain(
         &output,
-        "[deslopify] 5 redundant fields, 0 unused functions, 0 parameters, 0 unreachable blocks",
+        "[deslopify] 6 redundant fields, 0 unused functions, 0 parameters, 0 unreachable blocks",
     );
 }
 
@@ -51,6 +55,8 @@ fn deslopify_param() {
     assert_not_contain(&output, "MixedCallback contains redundant callback parameters:");
     assert_not_contain(&output, "open_callback contains redundant parameters:");
     assert_not_contain(&output, "OpenCallback contains redundant callback parameters:");
+    assert_not_contain(&output, "FieldCallback contains redundant callback parameters:");
+    assert_not_contain(&output, "VariantCallback contains redundant callback parameters:");
     assert_not_contain(&output, "always_accept contains redundant parameters:");
     assert_contain(&output, "Receiver::inspect contains redundant parameters:");
     assert_contain(

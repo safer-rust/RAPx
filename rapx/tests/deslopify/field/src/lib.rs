@@ -70,3 +70,20 @@ macro_rules! generated_struct {
     };
 }
 generated_struct!();
+
+struct PrivatePublicField {
+    pub unused: usize,
+}
+
+struct LifetimeMarker<'a> {
+    marker: std::marker::PhantomData<&'a ()>,
+}
+
+struct PinMarker {
+    pin: std::marker::PhantomPinned,
+}
+
+#[repr(C)]
+struct StableLayout {
+    unused: usize,
+}
