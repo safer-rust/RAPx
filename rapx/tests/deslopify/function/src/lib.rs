@@ -6,6 +6,9 @@ fn unused_recursive(n: usize) {
     if n > 0 { unused_recursive(n - 1); }
 }
 
+fn unused_cycle_a() { unused_cycle_b(); }
+fn unused_cycle_b() { unused_cycle_a(); }
+
 pub(crate) fn unused_crate_visible() {}
 
 pub fn public_api() {}

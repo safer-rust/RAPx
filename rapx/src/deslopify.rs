@@ -513,7 +513,6 @@ fn report_callback_params<'tcx>(
 
 /// Collect function references, including calls through method syntax and function values.
 struct FunctionReferences<'tcx> {
-    owner: DefId,
     typeck: &'tcx TypeckResults<'tcx>,
     used: FxHashSet<DefId>,
 }
@@ -525,28 +524,26 @@ impl<'tcx> Visitor<'tcx> for FunctionReferences<'tcx> {
             ExprKind::MethodCall(..) => self.typeck.type_dependent_def_id(expr.hir_id),
             _ => None,
         };
-        if let Some(callee) = callee
-            && callee != self.owner
-        {
+        if let Some(callee) = callee {
             self.used.insert(callee);
         }
         intravisit::walk_expr(self, expr);
     }
 }
 
-fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashSet<DefId> {
-    let mut used = FxHashSet::default();
+/// Map each HIR body to the functions it references.
+fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashMap<DefId, FxHashSet<DefId>> {
+    let mut references = FxHashMap::default();
     for owner in tcx.hir_body_owners() {
         let body = tcx.hir_body_owned_by(owner);
         let mut visitor = FunctionReferences {
-            owner: owner.to_def_id(),
             typeck: tcx.typeck_body(body.id()),
             used: FxHashSet::default(),
         };
         visitor.visit_body(body);
-        used.extend(visitor.used);
+        references.insert(owner.to_def_id(), visitor.used);
     }
-    used
+    references
 }
 
 /// A function may be used by generated code, trait dispatch, or another crate.
@@ -579,7 +576,30 @@ fn externally_used_function(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 }
 
 fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
-    let used = collect_function_references(tcx);
+    let references = collect_function_references(tcx);
+    let mut reachable = FxHashSet::default();
+    let mut roots = FxHashSet::default();
+    let mut pending = Vec::new();
+    // Non-function bodies and externally callable functions seed the reference graph.
+    for (&owner, callees) in &references {
+        if !matches!(tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn) {
+            pending.extend(callees.iter().copied());
+        }
+    }
+    for local in tcx.iter_local_def_id() {
+        let did = local.to_def_id();
+        if matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn)
+            && externally_used_function(tcx, did)
+        {
+            roots.insert(did);
+            pending.push(did);
+        }
+    }
+    while let Some(did) = pending.pop() {
+        if reachable.insert(did) {
+            pending.extend(references.get(&did).into_iter().flatten().copied());
+        }
+    }
     let mut candidates: Vec<_> = tcx
         .iter_local_def_id()
         .filter(|&local| matches!(tcx.def_kind(local), DefKind::Fn | DefKind::AssocFn))
@@ -589,8 +609,8 @@ fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
                 && !tcx.def_span(did).is_dummy()
                 && !tcx.def_span(did).from_expansion()
                 && filter.matches(tcx, did)
-                && !used.contains(&did)
-                && !externally_used_function(tcx, did)
+                && !reachable.contains(&did)
+                && !roots.contains(&did)
         })
         .collect();
     candidates.sort_by_key(|&did| tcx.def_path_str(did));
@@ -780,10 +800,7 @@ fn inactive_cfg_arms(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<Span> {
 }
 
 fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
-    // This pass does not enumerate generic instantiations.
-    if tcx.generics_of(def_id).requires_monomorphization(tcx) {
-        return 0;
-    }
+    // Generic type-dependent values stay symbolic, so only universally impossible edges are reported.
     let body = tcx.optimized_mir(def_id);
     if !body.basic_blocks.iter().any(|data| {
         matches!(
@@ -796,13 +813,24 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     let mut graph = PathGraph::new(tcx, def_id);
     graph.conservative_origins = true;
     graph.find_scc();
-    // A finite loop expansion cannot prove a block unreachable.
-    if graph
-        .cfg
-        .blocks
-        .iter()
-        .any(|block| !block.scc.backedges.is_empty() || !block.scc.nodes.is_empty())
-    {
+    // Bounded loop paths cannot prove reachability in or after a loop.
+    let mut loop_affected = FxHashSet::default();
+    let mut pending = Vec::new();
+    for block in &graph.cfg.blocks {
+        if !block.scc.is_trivial() {
+            pending.push(block.scc.enter);
+            pending.extend(block.scc.nodes.iter().copied());
+        }
+    }
+    while let Some(bb) = pending.pop() {
+        if loop_affected.insert(bb) {
+            pending.extend(graph.cfg.blocks[bb].next.iter().copied());
+        }
+    }
+    if !body.basic_blocks.iter_enumerated().any(|(bb, data)| {
+        matches!(data.rapx_terminator().kind, TerminatorKind::SwitchInt { .. })
+            && !loop_affected.contains(&bb.as_usize())
+    }) {
         return 0;
     }
     let tree = PathEnumerator::new(&graph)
@@ -827,6 +855,7 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
             incoming[to].push(from);
             if !block.is_cleanup
                 && !graph.cfg.blocks[to].is_cleanup
+                && !loop_affected.contains(&from)
                 && reached.contains(&from)
                 && block.next.len() > 1
                 && edge_is_unreachable(
@@ -850,7 +879,7 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     loop {
         let mut changed = false;
         for bb in 1..incoming.len() {
-            if graph.cfg.blocks[bb].is_cleanup || unreachable.contains(&bb) {
+            if graph.cfg.blocks[bb].is_cleanup || loop_affected.contains(&bb) || unreachable.contains(&bb) {
                 continue;
             }
             if incoming[bb]

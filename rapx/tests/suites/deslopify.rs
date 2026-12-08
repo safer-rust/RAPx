@@ -109,13 +109,17 @@ fn deslopify_bogus() {
     assert_contain(&output, "if value > 10 {");
     assert_contain(&output, "bb2: unreachable code");
     assert_not_contain(&output, "feasible_bounds contains unreachable blocks");
+    assert_contain(&output, "generic_constant_branch contains unreachable blocks");
+    assert_not_contain(&output, "generic_size_branch contains unreachable blocks");
+    assert_contain(&output, "dead_branch_before_loop contains unreachable blocks");
+    assert_not_contain(&output, "branch_reached_on_later_iteration contains unreachable blocks");
     assert_not_contain(&output, "cfg_only contains unreachable blocks");
     assert_not_contain(&output, "cfg_negated contains unreachable blocks");
     assert_not_contain(&output, "cfg_combined contains unreachable blocks");
     assert_contain(&output, "cfg_and_dead contains unreachable blocks");
-    assert_eq!(output.matches("contains unreachable blocks").count(), 5);
+    assert_eq!(output.matches("contains unreachable blocks").count(), 7);
     assert!(
-        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 6 unreachable blocks"),
+        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 8 unreachable blocks"),
         "{output}"
     );
 }
@@ -123,7 +127,7 @@ fn deslopify_bogus() {
 #[test]
 fn deslopify_function() {
     let output = run_with_args("deslopify/function", &["deslopify", "-fn"]);
-    for name in ["unused_private", "unused_recursive", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
+    for name in ["unused_private", "unused_recursive", "unused_cycle_a", "unused_cycle_b", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
         assert_contain(&output, &format!("{name} is an unused function"));
     }
     assert_contain(&output, "fn unused_private() {}");
@@ -131,7 +135,7 @@ fn deslopify_function() {
     for name in ["public_api", "exported_function", "renamed_function", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run", "macro_generated_unused"] {
         assert_not_contain(&output, &format!("{name} is an unused function"));
     }
-    assert_contain(&output, "[deslopify] 0 redundant fields, 5 unused functions, 0 parameters, 0 unreachable blocks");
+    assert_contain(&output, "[deslopify] 0 redundant fields, 7 unused functions, 0 parameters, 0 unreachable blocks");
 }
 
 #[test]

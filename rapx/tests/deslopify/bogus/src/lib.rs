@@ -36,6 +36,34 @@ fn feasible_bounds(value: usize) -> usize {
     value
 }
 
+fn generic_constant_branch<T>(_value: T) -> usize {
+    let value = 0usize;
+    if value == 1 { 9 } else { 2 }
+}
+
+fn generic_size_branch<T>() -> usize {
+    if std::mem::size_of::<T>() == 0 { 9 } else { 2 }
+}
+
+fn dead_branch_before_loop(mut count: usize) -> usize {
+    let value = 0usize;
+    let result = if value == 1 { 9 } else { 2 };
+    while count > 0 {
+        count -= 1;
+    }
+    result
+}
+
+fn branch_reached_on_later_iteration(mut count: usize) -> usize {
+    let mut iteration = 0;
+    while count > 0 {
+        if iteration == 1 { return 9; }
+        iteration += 1;
+        count -= 1;
+    }
+    2
+}
+
 fn cfg_only() -> usize {
     if cfg!(any()) {
         1
