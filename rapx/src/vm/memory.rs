@@ -944,7 +944,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         _ => current_ty,
                     };
                     if matches!(field_ty.kind(), TyKind::Adt(adt, _)
-                        if type_ids::is_unsafe_cell_type(adt.did()))
+                        if type_ids::is_unsafe_cell_type(adt.did())
+                            || type_ids::is_cell_type(adt.did()))
                     {
                         read_only = false;
                     }

@@ -72,6 +72,7 @@ pub(crate) struct ValueFacts<'z3> {
 }
 
 /// Shared references restrict writes except within an `UnsafeCell` element.
+/// `Cell<T>` counts too: it is a transparent wrapper of `UnsafeCell<T>`.
 pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
     let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind() else {
         return false;
@@ -81,7 +82,11 @@ pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
         _ => *pointee,
     };
     match element.kind() {
-        TyKind::Adt(adt, _) if type_ids::is_unsafe_cell_type(adt.did()) => false,
+        TyKind::Adt(adt, _)
+            if type_ids::is_unsafe_cell_type(adt.did()) || type_ids::is_cell_type(adt.did()) =>
+        {
+            false
+        }
         _ => true,
     }
 }
