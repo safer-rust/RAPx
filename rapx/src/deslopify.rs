@@ -1,16 +1,17 @@
 //! Conservative local checks for code that has no observable use.
 
 use crate::analysis::dataflow::access::{self, Access};
-use crate::analysis::path::default::PathAnalyzer;
+use crate::analysis::path::graph::{PathEnumerator, PathGraph};
 use crate::cli::DeslopifyArgs;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
+use crate::limit::DESLOPIFY_BOGUS_PATH_LIMIT;
 use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_number};
 use crate::target_filter::TargetFilter;
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode};
 use annotate_snippets::{Level, Renderer, Snippet};
 use rustc_hir::{Expr, ExprKind, def::DefKind, def_id::{DefId, LOCAL_CRATE}, intravisit::{self, Visitor}};
 use rustc_middle::{
-    mir::{BasicBlock, Body, Local},
+    mir::{BasicBlock, Body, Local, TerminatorKind},
     ty::{TyCtxt, TypeckResults},
 };
 use rustc_span::{Span, Symbol};
@@ -195,6 +196,13 @@ fn edge_is_unreachable<'tcx>(
             if block != from {
                 continue;
             }
+            // Calls can expand into arbitrarily large VM traces; leave their edges unproved.
+            if path[..=position].iter().any(|&bb| matches!(
+                body.basic_blocks[BasicBlock::from_usize(bb)].rapx_terminator().kind,
+                TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. }
+            )) {
+                return false;
+            }
             examined = true;
             let mut items = Vec::new();
             for (index, &bb_index) in path[..=position].iter().enumerate() {
@@ -243,16 +251,18 @@ fn edge_is_unreachable<'tcx>(
     examined
 }
 
-fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId, paths: &mut PathAnalyzer<'_>) -> usize {
-    let Some(tree) = paths.analyze(def_id) else {
-        return 0;
-    };
-    if tree.is_truncated() || tree.is_empty() {
+fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
+    // This pass does not enumerate generic instantiations.
+    if tcx.generics_of(def_id).requires_monomorphization(tcx) {
         return 0;
     }
-    let Some(graph) = paths.graphs.get(&def_id) else {
+    let body = tcx.optimized_mir(def_id);
+    if !body.basic_blocks.iter().any(|data| matches!(data.rapx_terminator().kind, TerminatorKind::SwitchInt { .. })) {
         return 0;
-    };
+    }
+    let mut graph = PathGraph::new(tcx, def_id);
+    graph.conservative_origins = true;
+    graph.find_scc();
     // A finite loop expansion cannot prove a block unreachable.
     if graph
         .cfg
@@ -260,6 +270,10 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId, paths: &mut PathAnalyzer<'_>) ->
         .iter()
         .any(|block| !block.scc.backedges.is_empty() || !block.scc.nodes.is_empty())
     {
+        return 0;
+    }
+    let tree = PathEnumerator::new(&graph).with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT).enumerate_paths_repeat(0);
+    if tree.is_truncated() || tree.is_empty() {
         return 0;
     }
     let prefixes = tree.to_vecs();
@@ -270,7 +284,6 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId, paths: &mut PathAnalyzer<'_>) ->
     let mut config = Config::new();
     config.set_timeout_msec(1_000);
     let context = Context::new(&config);
-    let body = tcx.optimized_mir(def_id);
     let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
     let mut impossible_edges = FxHashSet::default();
     for (from, block) in graph.cfg.blocks.iter().enumerate() {
@@ -407,7 +420,6 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         FxHashMap::default()
     };
-    let mut paths = bogus_enabled.then(|| PathAnalyzer::new(tcx, false));
     let mut param_count = 0;
     let mut bogus_count = 0;
 
@@ -436,8 +448,8 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
                 param_count += report_params(tcx, def_id, body, &summary.locals);
             }
         }
-        if is_function && filter.matches(tcx, def_id) && let Some(paths) = paths.as_mut() {
-            bogus_count += report_bogus(tcx, def_id, paths);
+        if bogus_enabled && is_function && filter.matches(tcx, def_id) {
+            bogus_count += report_bogus(tcx, def_id);
         }
     }
     let field_count = if fields_enabled {

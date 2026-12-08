@@ -20,6 +20,9 @@
 /// CLI flag.
 pub(crate) const PATH_LIMIT: usize = 256;
 
+/// Maximum complete paths checked for unreachable code in one function.
+pub(crate) const DESLOPIFY_BOGUS_PATH_LIMIT: usize = 32;
+
 /// Path cap for MIR call-write tracing, independent of verify's `--path-limit`.
 pub(crate) const DATAFLOW_CALL_WRITE_PATH_LIMIT: usize = 256;
 
