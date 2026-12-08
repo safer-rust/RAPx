@@ -587,7 +587,6 @@ fn externally_used_function(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
     let references = collect_function_references(tcx);
     let mut reachable = FxHashSet::default();
-    let mut roots = FxHashSet::default();
     let mut pending = Vec::new();
     // Non-function bodies and externally callable functions seed the reference graph.
     for (&owner, callees) in &references {
@@ -600,7 +599,6 @@ fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
         if matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn)
             && externally_used_function(tcx, did)
         {
-            roots.insert(did);
             pending.push(did);
         }
     }
@@ -619,7 +617,6 @@ fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
                 && !tcx.def_span(did).from_expansion()
                 && filter.matches(tcx, did)
                 && !reachable.contains(&did)
-                && !roots.contains(&did)
         })
         .collect();
     candidates.sort_by_key(|&did| tcx.def_path_str(did));
@@ -744,9 +741,43 @@ fn edge_is_unreachable<'z3, 'tcx>(
     examined
 }
 
+#[derive(Clone, Copy)]
+enum Definition<'a, 'tcx> {
+    Missing,
+    Unique(&'a Rvalue<'tcx>),
+    Invalid,
+}
+
+/// Index unique MIR assignments and reject locals whose address escapes or whose value changes.
+fn constant_definitions<'a, 'tcx>(body: &'a Body<'tcx>) -> Option<Vec<Definition<'a, 'tcx>>> {
+    let mut definitions = vec![Definition::Missing; body.local_decls.len()];
+    for data in body.basic_blocks.iter() {
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (target, value) = &**assign;
+                if let Rvalue::Ref(_, _, source) | Rvalue::RawPtr(_, source) = value {
+                    definitions[source.local.as_usize()] = Definition::Invalid;
+                }
+                let slot = &mut definitions[target.local.as_usize()];
+                let previous = std::mem::replace(slot, Definition::Invalid);
+                if target.projection.is_empty() && matches!(previous, Definition::Missing) {
+                    *slot = Definition::Unique(value);
+                }
+            }
+        }
+        match &data.rapx_terminator().kind {
+            TerminatorKind::Call { destination, .. } => definitions[destination.local.as_usize()] = Definition::Invalid,
+            TerminatorKind::InlineAsm { .. } => return None,
+            _ => {}
+        }
+    }
+    Some(definitions)
+}
+
 /// Evaluate only MIR values whose unique, pure definition holds on every loop iteration.
 fn constant_operand<'tcx>(
-    tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>, operand: &Operand<'tcx>, seen: &mut FxHashSet<usize>,
+    tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>, definitions: &[Definition<'_, 'tcx>],
+    operand: &Operand<'tcx>, seen: &mut FxHashSet<usize>,
 ) -> Option<u128> {
     match operand {
         Operand::Constant(c) => {
@@ -763,28 +794,12 @@ fn constant_operand<'tcx>(
                 return None;
             }
             if !seen.insert(local.as_usize()) { return None; }
-            let mut definition = None;
-            for data in body.basic_blocks.iter() {
-                for stmt in &data.statements {
-                    if let StatementKind::Assign(assign) = &stmt.kind {
-                        let (target, value) = &**assign;
-                        if matches!(value, Rvalue::Ref(_, _, source) | Rvalue::RawPtr(_, source) if source.local == local) {
-                            return None;
-                        }
-                        if target.local == local {
-                            if !target.projection.is_empty() || definition.replace(value).is_some() { return None; }
-                        }
-                    }
-                }
-                if let TerminatorKind::Call { destination, .. } = &data.rapx_terminator().kind
-                    && destination.local == local { return None; }
-                if matches!(data.rapx_terminator().kind, TerminatorKind::InlineAsm { .. }) { return None; }
-            }
-            let result = match definition? {
-                Rvalue::Use(source, ..) => constant_operand(tcx, def_id, body, source, seen),
+            let Definition::Unique(value) = definitions.get(local.as_usize())? else { return None };
+            let result = match value {
+                Rvalue::Use(source, ..) => constant_operand(tcx, def_id, body, definitions, source, seen),
                 Rvalue::BinaryOp(op, operands) if matches!(op, BinOp::Eq | BinOp::Ne) => {
-                    let lhs = constant_operand(tcx, def_id, body, &operands.0, seen)?;
-                    let rhs = constant_operand(tcx, def_id, body, &operands.1, seen)?;
+                    let lhs = constant_operand(tcx, def_id, body, definitions, &operands.0, seen)?;
+                    let rhs = constant_operand(tcx, def_id, body, definitions, &operands.1, seen)?;
                     Some(u128::from(if *op == BinOp::Eq { lhs == rhs } else { lhs != rhs }))
                 }
                 _ => None,
@@ -796,11 +811,11 @@ fn constant_operand<'tcx>(
     }
 }
 
-fn constant_switch_target<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>, from: usize) -> Option<usize> {
+fn constant_switch_target<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>, definitions: &[Definition<'_, 'tcx>], from: usize) -> Option<usize> {
     let TerminatorKind::SwitchInt { discr, targets } = &body.basic_blocks[BasicBlock::from_usize(from)].rapx_terminator().kind else {
         return None;
     };
-    let value = constant_operand(tcx, def_id, body, discr, &mut FxHashSet::default())?;
+    let value = constant_operand(tcx, def_id, body, definitions, discr, &mut FxHashSet::default())?;
     let target = targets.iter().find_map(|(case, target)| (case == value).then_some(target)).unwrap_or_else(|| targets.otherwise());
     Some(target.as_usize())
 }
@@ -917,8 +932,9 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     let mut prefix_cache = FxHashMap::default();
     let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
     let mut impossible_edges = FxHashSet::default();
+    let definitions = constant_definitions(body);
     for (from, block) in graph.cfg.blocks.iter().enumerate() {
-        let constant_target = constant_switch_target(tcx, def_id, body, from);
+        let constant_target = definitions.as_ref().and_then(|defs| constant_switch_target(tcx, def_id, body, defs, from));
         for &to in &block.next {
             incoming[to].push(from);
             if !block.is_cleanup
