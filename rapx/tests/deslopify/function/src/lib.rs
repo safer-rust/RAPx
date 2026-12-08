@@ -1,0 +1,45 @@
+#![allow(dead_code)]
+
+fn unused_private() {}
+
+fn unused_recursive(n: usize) {
+    if n > 0 { unused_recursive(n - 1); }
+}
+
+pub(crate) fn unused_crate_visible() {}
+
+pub fn public_api() {}
+
+fn used_directly() {}
+
+fn used_as_value() {}
+
+pub fn call_local() {
+    used_directly();
+    let callback: fn() = used_as_value;
+    callback();
+}
+
+struct Worker;
+
+impl Worker {
+    fn unused_method(&self) {}
+
+    fn used_method(&self) {}
+}
+
+pub fn call_method() {
+    Worker.used_method();
+}
+
+mod private_module {
+    pub fn unused_public_inside_private_module() {}
+}
+
+trait Action {
+    fn run(&self);
+}
+
+impl Action for Worker {
+    fn run(&self) {}
+}

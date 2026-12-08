@@ -8,12 +8,12 @@ use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_numbe
 use crate::target_filter::TargetFilter;
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode};
 use annotate_snippets::{Level, Renderer, Snippet};
-use rustc_hir::{def::DefKind, def_id::{DefId, LOCAL_CRATE}};
+use rustc_hir::{Expr, ExprKind, def::DefKind, def_id::{DefId, LOCAL_CRATE}, intravisit::{self, Visitor}};
 use rustc_middle::{
     mir::{BasicBlock, Body, Local},
-    ty::TyCtxt,
+    ty::{TyCtxt, TypeckResults},
 };
-use rustc_span::Span;
+use rustc_span::{Span, Symbol};
 use z3::{Config, Context, SatResult, Solver};
 
 fn source_location(tcx: TyCtxt<'_>, span: Span) -> String {
@@ -106,6 +106,77 @@ fn report_params(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, locals: &[Acce
         found += 1;
     }
     found
+}
+
+/// Collect function references, including calls through method syntax and function values.
+struct FunctionReferences<'tcx> {
+    owner: DefId,
+    typeck: &'tcx TypeckResults<'tcx>,
+    used: FxHashSet<DefId>,
+}
+
+impl<'tcx> Visitor<'tcx> for FunctionReferences<'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        let callee = match &expr.kind {
+            ExprKind::Path(path) => self.typeck.qpath_res(path, expr.hir_id).opt_def_id(),
+            ExprKind::MethodCall(..) => self.typeck.type_dependent_def_id(expr.hir_id),
+            _ => None,
+        };
+        if let Some(callee) = callee && callee != self.owner {
+            self.used.insert(callee);
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
+
+fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashSet<DefId> {
+    let mut used = FxHashSet::default();
+    for owner in tcx.hir_body_owners() {
+        let body = tcx.hir_body_owned_by(owner);
+        let mut visitor = FunctionReferences {
+            owner: owner.to_def_id(),
+            typeck: tcx.typeck_body(body.id()),
+            used: FxHashSet::default(),
+        };
+        visitor.visit_body(body);
+        used.extend(visitor.used);
+    }
+    used
+}
+
+/// A function may be used by generated code, trait dispatch, or another crate.
+fn externally_used_function(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    let local = def_id.expect_local();
+    if tcx.entry_fn(()).is_some_and(|(entry, _)| entry == def_id)
+        || (tcx.entry_fn(()).is_none() && tcx.effective_visibilities(()).is_reachable(local))
+        || tcx.trait_impl_of_assoc(def_id).is_some()
+        || tcx.opt_associated_item(def_id).is_some_and(|item| item.trait_container(tcx).is_some())
+    {
+        return true;
+    }
+    ["test", "bench", "no_mangle", "export_name", "used"]
+        .iter()
+        .any(|name| crate::compat::get_all_attrs(tcx, def_id).iter().any(|attr| {
+            crate::compat::attribute_path_matches(attr, &[Symbol::intern(name)])
+        }))
+}
+
+fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
+    let used = collect_function_references(tcx);
+    let mut candidates: Vec<_> = tcx.iter_local_def_id()
+        .filter(|&local| matches!(tcx.def_kind(local), DefKind::Fn | DefKind::AssocFn))
+        .map(|local| local.to_def_id())
+        .filter(|&did| tcx.hir_maybe_body_owned_by(did.expect_local()).is_some()
+            && !tcx.def_span(did).is_dummy()
+            && filter.matches(tcx, did)
+            && !used.contains(&did)
+            && !externally_used_function(tcx, did))
+        .collect();
+    candidates.sort_by_key(|&did| tcx.def_path_str(did));
+    for did in &candidates {
+        rap_warn!("[deslopify] {} is an unused function ({})", tcx.def_path_str(*did), source_location(tcx, tcx.def_span(*did)));
+    }
+    candidates.len()
 }
 
 /// Prove a CFG edge infeasible under every enumerated prefix reaching its source.
@@ -326,8 +397,9 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
         rap_warn!("[deslopify] --crate \"{name}\" matched no targets");
         return;
     }
-    let all = !args.field && !args.param && !args.bogus;
+    let all = !args.field && !args.function && !args.param && !args.bogus;
     let fields_enabled = all || args.field;
+    let functions_enabled = all || args.function;
     let params_enabled = all || args.param;
     let bogus_enabled = all || args.bogus;
     let mut fields = if fields_enabled {
@@ -373,9 +445,11 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         0
     };
+    let function_count = if functions_enabled { report_unused_functions(tcx, filter) } else { 0 };
     rap_info!(
-        "[deslopify] {} redundant fields, {} parameters, {} unreachable blocks",
+        "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks",
         field_count,
+        function_count,
         param_count,
         bogus_count
     );

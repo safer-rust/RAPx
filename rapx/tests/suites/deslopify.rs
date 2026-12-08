@@ -22,7 +22,7 @@ fn deslopify_field() {
     assert_not_contain(&output, "RefField contains redundant fields:");
     assert_contain(
         &output,
-        "[deslopify] 5 redundant fields, 0 parameters, 0 unreachable blocks",
+        "[deslopify] 5 redundant fields, 0 unused functions, 0 parameters, 0 unreachable blocks",
     );
 }
 
@@ -54,7 +54,7 @@ fn deslopify_param() {
     );
     assert_contain(
         &output,
-        "[deslopify] 0 redundant fields, 5 parameters, 0 unreachable blocks",
+        "[deslopify] 0 redundant fields, 0 unused functions, 5 parameters, 0 unreachable blocks",
     );
 }
 
@@ -85,7 +85,28 @@ fn deslopify_bogus() {
     assert_not_contain(&output, "feasible_bounds contains unreachable blocks");
     assert_eq!(output.matches("contains unreachable blocks").count(), 4);
     assert!(
-        output.contains("[deslopify] 0 redundant fields, 0 parameters, 5 unreachable blocks"),
+        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 5 unreachable blocks"),
         "{output}"
     );
+}
+
+#[test]
+fn deslopify_function() {
+    let output = run_with_args("deslopify/function", &["deslopify", "-fn"]);
+    for name in ["unused_private", "unused_recursive", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
+        assert_contain(&output, &format!("{name} is an unused function"));
+    }
+    for name in ["public_api", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run"] {
+        assert_not_contain(&output, &format!("{name} is an unused function"));
+    }
+    assert_contain(&output, "[deslopify] 0 redundant fields, 5 unused functions, 0 parameters, 0 unreachable blocks");
+}
+
+#[test]
+fn deslopify_function_bin() {
+    let output = run_with_args("deslopify/function_bin", &["deslopify", "--fn"]);
+    assert_contain(&output, "unused_public is an unused function");
+    assert_not_contain(&output, "] used_public is an unused function");
+    assert_not_contain(&output, "main is an unused function");
+    assert_contain(&output, "[deslopify] 0 redundant fields, 1 unused functions, 0 parameters, 0 unreachable blocks");
 }

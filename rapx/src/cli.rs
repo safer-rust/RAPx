@@ -16,6 +16,9 @@ pub struct DeslopifyArgs {
     /// Report struct fields that are never read.
     #[arg(long, short = 'f')]
     pub field: bool,
+    /// Report unused crate-local functions and methods.
+    #[arg(long = "fn")]
+    pub function: bool,
     /// Report function parameters that are never read.
     #[arg(long, short = 'p')]
     pub param: bool,
@@ -31,6 +34,7 @@ pub fn normalize_deslopify_flags(args: &mut [String]) {
     for arg in args {
         *arg = match arg.as_str() {
             "-field" => "--field".to_string(),
+            "-fn" => "--fn".to_string(),
             "-param" => "--param".to_string(),
             "-bogus" => "--bogus".to_string(),
             _ => continue,
@@ -67,7 +71,7 @@ pub enum Commands {
     Verify(VerifyConfig),
     /// audit safety and documentation metrics on the crate, e.g., safety documentation coverage
     Audit(AuditArgs),
-    /// Find redundant fields, unused parameters, and unreachable MIR blocks.
+    /// Find redundant fields, functions, parameters, and unreachable MIR blocks.
     Deslopify(DeslopifyArgs),
 }
 
