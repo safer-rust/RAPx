@@ -26,6 +26,26 @@ fn write_through_mut_borrow_param(mut value: usize) {
     *target = 1;
 }
 
+fn cfg_body_fallback(key: &str, fallback: &str) -> String {
+    #[cfg(test)]
+    { fallback.to_string() }
+    #[cfg(not(test))]
+    { key.to_string() }
+}
+
+fn cfg_mixed_unused(key: &str, fallback: &str, unused: usize) -> String {
+    #[cfg(test)]
+    { fallback.to_string() }
+    #[cfg(not(test))]
+    { key.to_string() }
+}
+
+#[cfg(not(test))]
+fn cfg_test_seam(_value: usize) {}
+#[cfg(test)]
+fn cfg_test_seam(value: usize) { let _ = value; }
+fn use_cfg_test_seam() { cfg_test_seam(1); }
+
 trait UnusedParamTrait {
     fn inspect(&self, value: usize);
 }

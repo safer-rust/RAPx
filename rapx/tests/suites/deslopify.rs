@@ -41,7 +41,6 @@ fn deslopify_param() {
     assert_contain(&output, "fn use_params(mut write_only: usize, unused: usize, read: usize)");
     assert_contain(&output, "fn inspect(&self, value: usize);");
     assert_contain(&output, "type UnusedCallback = fn(usize, usize) -> usize;");
-    assert_not_contain(&output, "argument #3 is not used");
     assert_not_contain(&output, "DerivedEq as std::cmp::Eq");
     assert_contain(&output, "UnusedParamTrait::inspect contains redundant parameters:");
     assert_contain(&output, "DefaultUnusedParamTrait::inspect contains redundant parameters:");
@@ -66,13 +65,16 @@ fn deslopify_param() {
         &output,
         "write_through_ref_param contains redundant parameters:",
     );
+    assert_not_contain(&output, "cfg_body_fallback contains redundant parameters:");
+    assert_not_contain(&output, "cfg_test_seam contains redundant parameters:");
+    assert_contain(&output, "cfg_mixed_unused contains redundant parameters:");
     assert_contain(
         &output,
         "[deslopify] write_through_mut_borrow_param contains redundant parameters:",
     );
     assert_contain(
         &output,
-        "[deslopify] 0 redundant fields, 0 unused functions, 9 parameters, 0 unreachable blocks",
+        "[deslopify] 0 redundant fields, 0 unused functions, 10 parameters, 0 unreachable blocks",
     );
 }
 

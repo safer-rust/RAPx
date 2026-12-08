@@ -11,6 +11,8 @@ use crate::target_filter::TargetFilter;
 use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_number};
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode};
 use annotate_snippets::{Level, Renderer, Snippet};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_ast::ast::{BinOpKind, LitKind, UnOp};
 use rustc_hir::{
     Expr, ExprKind, HirId, ItemKind, TraitFn, TraitItemKind, TyKind as HirTyKind,
@@ -67,6 +69,61 @@ fn report_source_span(tcx: TyCtxt<'_>, title: &str, reason: &str, span: Span) {
 fn report_parameter(tcx: TyCtxt<'_>, index: usize, reason: &str, span: Span) {
     let title = format!("argument #{} {reason}", index + 1);
     report_source_span(tcx, &title, reason, span);
+}
+
+/// Whether a parameter that looks unused may be read in another `cfg` build.
+fn cfg_sensitive_parameter(tcx: TyCtxt<'_>, def_id: DefId, index: usize) -> bool {
+    if crate::compat::get_all_attrs(tcx, def_id)
+        .iter()
+        .any(|attr| matches!(attr, Attribute::Parsed(AttributeKind::CfgTrace(..) | AttributeKind::CfgAttrTrace(..))))
+    {
+        return true;
+    }
+    let Some(body) = tcx.hir_maybe_body_owned_by(def_id.expect_local()) else {
+        return false;
+    };
+    let Some(name) = body.params.get(index).and_then(|param| param.pat.simple_ident()) else {
+        return false;
+    };
+    let Ok(source) = tcx.sess.source_map().span_to_snippet(body.value.span) else {
+        return true;
+    };
+    let Ok(tokens) = source.parse::<TokenStream>() else {
+        return true;
+    };
+    fn contains_cfg(tokens: TokenStream) -> bool {
+        let mut tokens = tokens.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            match token {
+                TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                    if let Some(TokenTree::Group(group)) = tokens.peek()
+                        && group.delimiter() == Delimiter::Bracket
+                        && group.stream().into_iter().next().is_some_and(|first| {
+                            matches!(first, TokenTree::Ident(name) if name == "cfg" || name == "cfg_attr")
+                        })
+                    {
+                        return true;
+                    }
+                }
+                TokenTree::Ident(name) if name == "cfg" => {
+                    if matches!(tokens.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!') {
+                        return true;
+                    }
+                }
+                TokenTree::Group(group) if contains_cfg(group.stream()) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    fn contains_ident(tokens: TokenStream, name: &str) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Ident(ident) => ident == name,
+            TokenTree::Group(group) => contains_ident(group.stream(), name),
+            _ => false,
+        })
+    }
+    contains_cfg(tokens.clone()) && contains_ident(tokens, name.name.as_str())
 }
 
 fn collect_fields(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Access>> {
@@ -136,7 +193,7 @@ fn report_params(tcx: TyCtxt<'_>, def_id: DefId, args: &[Access]) -> usize {
         Some(AssocKind::Fn { has_self: true, .. })
     );
     for (index, usage) in args.iter().enumerate() {
-        if usage.read || (index == 0 && has_self) {
+        if usage.read || (index == 0 && has_self) || cfg_sensitive_parameter(tcx, def_id, index) {
             continue;
         }
         if found == 0 {
@@ -209,8 +266,8 @@ fn report_trait_params(
                 *complete = false;
                 continue;
             }
-            for (seen, access) in read.iter_mut().zip(accesses) {
-                *seen |= access.read;
+            for (index, (seen, access)) in read.iter_mut().zip(accesses).enumerate() {
+                *seen |= access.read || cfg_sensitive_parameter(tcx, selected, index);
             }
         }
     }
@@ -219,7 +276,10 @@ fn report_trait_params(
     method_ids.sort_by_key(|did| tcx.def_path_str(*did));
     let mut found = 0;
     for method_id in method_ids {
-        if !filter.matches(tcx, method_id) || tcx.def_span(method_id).from_expansion() {
+        if !filter.matches(tcx, method_id)
+            || tcx.def_span(method_id).from_expansion()
+            || (0..methods[&method_id].0.len()).all(|index| cfg_sensitive_parameter(tcx, method_id, index))
+        {
             continue;
         }
         let (read, complete) = &methods[&method_id];
@@ -400,7 +460,7 @@ fn report_callback_params<'tcx>(
             continue;
         };
         for index in 0..count {
-            if functions.iter().any(|did| params[did][index].read) {
+            if functions.iter().any(|did| params[did][index].read || cfg_sensitive_parameter(tcx, *did, index)) {
                 continue;
             }
             if !reported {
