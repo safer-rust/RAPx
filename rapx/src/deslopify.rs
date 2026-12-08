@@ -167,11 +167,14 @@ fn report_unused_functions(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
     let mut candidates: Vec<_> = tcx.iter_local_def_id()
         .filter(|&local| matches!(tcx.def_kind(local), DefKind::Fn | DefKind::AssocFn))
         .map(|local| local.to_def_id())
-        .filter(|&did| tcx.hir_maybe_body_owned_by(did.expect_local()).is_some()
-            && !tcx.def_span(did).is_dummy()
-            && filter.matches(tcx, did)
-            && !used.contains(&did)
-            && !externally_used_function(tcx, did))
+        .filter(|&did| {
+            tcx.hir_maybe_body_owned_by(did.expect_local()).is_some()
+                && !tcx.def_span(did).is_dummy()
+                && !tcx.def_span(did).from_expansion()
+                && filter.matches(tcx, did)
+                && !used.contains(&did)
+                && !externally_used_function(tcx, did)
+        })
         .collect();
     candidates.sort_by_key(|&did| tcx.def_path_str(did));
     for did in &candidates {

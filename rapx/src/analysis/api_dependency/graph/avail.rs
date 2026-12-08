@@ -8,7 +8,6 @@ use super::ty_wrapper::TyWrapper;
 use super::utils;
 use crate::rap_debug;
 use crate::rap_trace;
-use crate::util::def_path::path_str_def_id;
 use petgraph::Direction;
 use petgraph::visit::EdgeRef;
 use rustc_middle::ty::{self, Ty, TyCtxt};

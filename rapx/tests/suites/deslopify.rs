@@ -96,7 +96,7 @@ fn deslopify_function() {
     for name in ["unused_private", "unused_recursive", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
         assert_contain(&output, &format!("{name} is an unused function"));
     }
-    for name in ["public_api", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run"] {
+    for name in ["public_api", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run", "macro_generated_unused"] {
         assert_not_contain(&output, &format!("{name} is an unused function"));
     }
     assert_contain(&output, "[deslopify] 0 redundant fields, 5 unused functions, 0 parameters, 0 unreachable blocks");

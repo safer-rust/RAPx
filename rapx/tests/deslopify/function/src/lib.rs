@@ -36,6 +36,13 @@ mod private_module {
     pub fn unused_public_inside_private_module() {}
 }
 
+macro_rules! generated_function {
+    () => {
+        fn macro_generated_unused() {}
+    };
+}
+generated_function!();
+
 trait Action {
     fn run(&self);
 }

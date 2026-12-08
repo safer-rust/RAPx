@@ -6,17 +6,6 @@ use rustc_hir::{ImplItemId, ItemKind, Mutability, Node, OwnerId, TraitItemId};
 use rustc_middle::ty::{FloatTy, IntTy, TyCtxt, UintTy, fast_reject::SimplifiedType};
 use rustc_span::symbol::{Ident, Symbol};
 
-pub fn path_str_def_id<'tcx>(tcx: TyCtxt<'tcx>, path_str: &str) -> DefId {
-    let path: Vec<&str> = path_str.split("::").collect();
-    def_path_last_def_id(&tcx, &path)
-}
-
-fn def_path_last_def_id<'tcx>(tcx: &TyCtxt<'tcx>, path: &[&str]) -> DefId {
-    def_path_def_ids(tcx, path)
-        .last()
-        .unwrap_or_else(|| panic!("can not resolve {:?}", path))
-}
-
 pub struct DefPath {
     def_ids: Vec<DefId>,
 }
