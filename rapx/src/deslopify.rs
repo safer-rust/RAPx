@@ -9,10 +9,15 @@ use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_numbe
 use crate::target_filter::TargetFilter;
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode};
 use annotate_snippets::{Level, Renderer, Snippet};
-use rustc_hir::{Expr, ExprKind, def::DefKind, def_id::{DefId, LOCAL_CRATE}, intravisit::{self, Visitor}};
+use rustc_hir::{
+    Expr, ExprKind, HirId, ItemKind,
+    def::DefKind,
+    def_id::{DefId, LOCAL_CRATE},
+    intravisit::{self, Visitor},
+};
 use rustc_middle::{
     mir::{BasicBlock, Body, Local, TerminatorKind},
-    ty::{TyCtxt, TypeckResults},
+    ty::{AssocKind, Ty, TyCtxt, TyKind, TypeckResults},
 };
 use rustc_span::{Span, Symbol};
 use z3::{Config, Context, SatResult, Solver};
@@ -87,10 +92,12 @@ fn report_fields(tcx: TyCtxt<'_>, fields: &FxHashMap<DefId, Vec<Access>>, filter
     found
 }
 
-fn report_params(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, locals: &[Access]) -> usize {
+fn report_params(tcx: TyCtxt<'_>, def_id: DefId, args: &[Access]) -> usize {
     let mut found = 0;
-    for (index, usage) in locals[1..=body.arg_count].iter().enumerate() {
-        if usage.read {
+    let body = tcx.optimized_mir(def_id);
+    let has_self = matches!(tcx.opt_associated_item(def_id).map(|item| item.kind), Some(AssocKind::Fn { has_self: true, .. }));
+    for (index, usage) in args.iter().enumerate() {
+        if usage.read || (index == 0 && has_self) {
             continue;
         }
         if found == 0 {
@@ -109,6 +116,186 @@ fn report_params(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, locals: &[Acce
             source_location(tcx, span)
         );
         found += 1;
+    }
+    found
+}
+
+/// Report unused parameter positions only when every local impl of a private trait ignores them.
+fn report_trait_params(tcx: TyCtxt<'_>, params: &FxHashMap<DefId, Vec<Access>>, filter: TargetFilter<'_>) -> usize {
+    let mut methods: FxHashMap<DefId, (Vec<bool>, bool)> = FxHashMap::default();
+    for local in tcx.iter_local_def_id() {
+        let impl_id = local.to_def_id();
+        if !matches!(tcx.def_kind(impl_id), DefKind::Impl { .. }) {
+            continue;
+        }
+        let ItemKind::Impl(impl_block) = &tcx.hir_expect_item(local).kind else { continue };
+        if impl_block.of_trait.is_none() {
+            continue;
+        }
+        let trait_id = tcx.impl_trait_id(impl_id);
+        if !trait_id.is_local() || tcx.effective_visibilities(()).is_reachable(trait_id.expect_local()) {
+            continue;
+        }
+        let impl_items = tcx.associated_items(impl_id);
+        for item in tcx.associated_items(trait_id).in_definition_order() {
+            let AssocKind::Fn { .. } = item.kind else { continue };
+            let method_id = item.def_id;
+            let selected = impl_items.in_definition_order()
+                .find(|impl_item| impl_item.trait_item_def_id() == Some(method_id))
+                .map_or(method_id, |impl_item| impl_item.def_id);
+            let arg_count = tcx.fn_sig(method_id).skip_binder().inputs().skip_binder().len();
+            let (read, complete) = methods.entry(method_id).or_insert_with(|| (vec![false; arg_count], true));
+            let Some(accesses) = params.get(&selected) else {
+                *complete = false;
+                continue;
+            };
+            if accesses.len() != read.len() {
+                *complete = false;
+                continue;
+            }
+            for (seen, access) in read.iter_mut().zip(accesses) {
+                *seen |= access.read;
+            }
+        }
+    }
+
+    let mut method_ids: Vec<_> = methods.keys().copied().collect();
+    method_ids.sort_by_key(|did| tcx.def_path_str(*did));
+    let mut found = 0;
+    for method_id in method_ids {
+        if !filter.matches(tcx, method_id) || tcx.def_span(method_id).from_expansion() {
+            continue;
+        }
+        let (read, complete) = &methods[&method_id];
+        if !complete {
+            continue;
+        }
+        let has_self = matches!(tcx.opt_associated_item(method_id).map(|item| item.kind), Some(AssocKind::Fn { has_self: true, .. }));
+        let mut reported = false;
+        for (index, used) in read.iter().enumerate() {
+            if *used || (index == 0 && has_self) {
+                continue;
+            }
+            if !reported {
+                rap_warn!("[deslopify] {} contains redundant parameters:", tcx.def_path_str(method_id));
+                reported = true;
+            }
+            rap_warn!("  argument #{} is not used ({})", index + 1, source_location(tcx, tcx.def_span(method_id)));
+            found += 1;
+        }
+    }
+    found
+}
+
+/// Find functions coerced to a function pointer, including registry entries.
+#[derive(Default)]
+struct CallbackUses<'tcx> {
+    by_signature: FxHashMap<Ty<'tcx>, FxHashSet<DefId>>,
+    value_uses: FxHashSet<DefId>,
+    untyped_uses: FxHashSet<DefId>,
+}
+
+struct CallbackReferences<'tcx> {
+    typeck: &'tcx TypeckResults<'tcx>,
+    uses: CallbackUses<'tcx>,
+    direct_calls: FxHashSet<HirId>,
+}
+
+impl<'tcx> Visitor<'tcx> for CallbackReferences<'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        if let ExprKind::Call(callee, _) = &expr.kind {
+            self.direct_calls.insert(callee.hir_id);
+        }
+        if let ExprKind::Path(path) = &expr.kind
+            && let Some(did) = self.typeck.qpath_res(path, expr.hir_id).opt_def_id()
+            && matches!(self.typeck.expr_ty(expr).kind(), TyKind::FnDef(..))
+            && !self.direct_calls.contains(&expr.hir_id)
+        {
+            self.uses.value_uses.insert(did);
+            let signature = self.typeck.expr_ty_adjusted(expr);
+            if matches!(signature.kind(), TyKind::FnPtr(..)) {
+                self.uses.by_signature.entry(signature).or_default().insert(did);
+            } else {
+                self.uses.untyped_uses.insert(did);
+            }
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
+
+fn callback_references<'tcx>(tcx: TyCtxt<'tcx>) -> CallbackUses<'tcx> {
+    let mut all = CallbackUses::default();
+    for owner in tcx.hir_body_owners() {
+        let body = tcx.hir_body_owned_by(owner);
+        let mut visitor = CallbackReferences {
+            typeck: tcx.typeck_body(body.id()),
+            uses: CallbackUses::default(),
+            direct_calls: FxHashSet::default(),
+        };
+        visitor.visit_body(body);
+        for (signature, functions) in visitor.uses.by_signature {
+            all.by_signature.entry(signature).or_default().extend(functions);
+        }
+        all.value_uses.extend(visitor.uses.value_uses);
+        all.untyped_uses.extend(visitor.uses.untyped_uses);
+    }
+    all
+}
+
+fn callback_signature_is_open<'tcx>(tcx: TyCtxt<'tcx>, signature: Ty<'tcx>) -> bool {
+    tcx.iter_local_def_id().any(|local| {
+        if !matches!(tcx.def_kind(local), DefKind::Fn | DefKind::AssocFn) {
+            return false;
+        }
+        let sig = tcx.fn_sig(local).skip_binder();
+        sig.inputs().skip_binder().iter().any(|ty| *ty == signature)
+            || sig.output().skip_binder() == signature
+    })
+}
+
+/// A private function pointer alias is reportable only when every known callback ignores the position.
+fn report_callback_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    params: &FxHashMap<DefId, Vec<Access>>,
+    callbacks: &CallbackUses<'tcx>,
+    filter: TargetFilter<'_>,
+) -> usize {
+    let mut found = 0;
+    let mut aliases: Vec<_> = tcx.iter_local_def_id().filter(|&local| tcx.def_kind(local) == DefKind::TyAlias).collect();
+    aliases.sort_by_key(|&local| tcx.def_path_str(local.to_def_id()));
+    let mut seen_signatures = FxHashSet::default();
+    for local in aliases {
+        if tcx.effective_visibilities(()).is_reachable(local) {
+            continue;
+        }
+        let alias = local.to_def_id();
+        if !filter.matches(tcx, alias) || tcx.def_span(alias).from_expansion() || tcx.generics_of(alias).count() != 0 {
+            continue;
+        }
+        let signature = tcx.type_of(alias).instantiate_identity().skip_norm_wip();
+        if !seen_signatures.insert(signature) || callback_signature_is_open(tcx, signature) {
+            continue;
+        }
+        let Some(functions) = callbacks.by_signature.get(&signature) else { continue };
+        if functions.is_empty() || functions.iter().any(|did| !params.contains_key(did) || callbacks.untyped_uses.contains(did)) {
+            continue;
+        }
+        let count = tcx.fn_sig(*functions.iter().next().unwrap()).skip_binder().inputs().skip_binder().len();
+        if functions.iter().any(|did| params[did].len() != count) {
+            continue;
+        }
+        let mut reported = false;
+        for index in 0..count {
+            if functions.iter().any(|did| params[did][index].read) {
+                continue;
+            }
+            if !reported {
+                rap_warn!("[deslopify] {} contains redundant callback parameters:", tcx.def_path_str(alias));
+                reported = true;
+            }
+            rap_warn!("  argument #{} is not used by any callback ({})", index + 1, source_location(tcx, tcx.def_span(alias)));
+            found += 1;
+        }
     }
     found
 }
@@ -329,30 +516,25 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     }
     let mut blocks: Vec<_> = unreachable.into_iter().collect();
     blocks.sort_unstable();
-    report_unreachable_blocks(tcx, def_id, body, &blocks);
-    blocks.len()
+    report_unreachable_blocks(tcx, def_id, body, &blocks)
 }
 
 /// Highlight the source locations represented by unreachable MIR blocks.
-fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, blocks: &[usize]) {
+fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, blocks: &[usize]) -> usize {
     if blocks.is_empty() {
-        return;
+        return 0;
     }
     let source_map = tcx.sess.source_map();
     let Ok(source) = source_map.span_to_snippet(body.span) else {
-        rap_warn!(
-            "[deslopify] {} contains unreachable blocks:",
-            tcx.def_path_str(def_id)
-        );
-        for bb in blocks {
-            rap_warn!("  bb{bb} is unreachable");
-        }
-        return;
+        return 0;
     };
     let annotations: Vec<_> = blocks
         .iter()
         .filter_map(|&bb| {
             let data = &body.basic_blocks[BasicBlock::from_usize(bb)];
+            if data.statements.is_empty() && matches!(data.rapx_terminator().kind, TerminatorKind::Unreachable) {
+                return None;
+            }
             let in_body = |span: Span| {
                 span.lo() < span.hi() && span.lo() >= body.span.lo() && span.hi() <= body.span.hi()
             };
@@ -368,21 +550,14 @@ fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, bl
                             .is_ok_and(|code| code.chars().any(|c| c.is_alphanumeric()))
                 })
                 .or_else(|| {
-                    in_body(data.rapx_terminator().source_info.span)
-                        .then_some(data.rapx_terminator().source_info.span)
+                    let span = data.rapx_terminator().source_info.span;
+                    (in_body(span) && source_map.span_to_snippet(span).is_ok_and(|code| code.chars().any(|c| c.is_alphanumeric()))).then_some(span)
                 })?;
             Some((bb, span, format!("bb{bb}: unreachable code")))
         })
         .collect();
     if annotations.is_empty() {
-        rap_warn!(
-            "[deslopify] {} contains unreachable blocks:",
-            tcx.def_path_str(def_id)
-        );
-        for bb in blocks {
-            rap_warn!("  bb{bb} is unreachable (source span unavailable)");
-        }
-        return;
+        return 0;
     }
     let filename = span_to_filename(body.span);
     let mut snippet = Snippet::source(&source)
@@ -404,11 +579,7 @@ fn report_unreachable_blocks(tcx: TyCtxt<'_>, def_id: DefId, body: &Body<'_>, bl
         "{}",
         Renderer::styled().render(Level::Warning.title(&title).snippet(snippet))
     );
-    for bb in blocks {
-        if !annotations.iter().any(|(annotated, _, _)| annotated == bb) {
-            rap_warn!("  bb{bb} is unreachable (source span unavailable)");
-        }
-    }
+    annotations.len()
 }
 
 pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
@@ -427,7 +598,7 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         FxHashMap::default()
     };
-    let mut param_count = 0;
+    let mut param_accesses = FxHashMap::default();
     let mut bogus_count = 0;
 
     for local in tcx.mir_keys(()) {
@@ -451,13 +622,33 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
                     }
                 }
             }
-            if params_enabled && is_function && filter.matches(tcx, def_id) {
-                param_count += report_params(tcx, def_id, body, &summary.locals);
+            if params_enabled && is_function {
+                param_accesses.insert(def_id, summary.locals[1..=body.arg_count].to_vec());
             }
         }
         if bogus_enabled && is_function && filter.matches(tcx, def_id) {
             bogus_count += report_bogus(tcx, def_id);
         }
+    }
+    let mut param_count = 0;
+    if params_enabled {
+        let callbacks = callback_references(tcx);
+        let mut param_ids: Vec<_> = param_accesses.keys().copied().collect();
+        param_ids.sort_by_key(|&did| tcx.def_path_str(did));
+        for def_id in param_ids {
+            let args = &param_accesses[&def_id];
+            if !filter.matches(tcx, def_id) || tcx.def_span(def_id).from_expansion() || args.iter().all(|access| access.read) || callbacks.value_uses.contains(&def_id) {
+                continue;
+            }
+            if tcx.opt_associated_item(def_id).is_some_and(|item| {
+                item.trait_container(tcx).is_some() || item.trait_item_def_id().is_some()
+            }) {
+                continue;
+            }
+            param_count += report_params(tcx, def_id, args);
+        }
+        param_count += report_trait_params(tcx, &param_accesses, filter);
+        param_count += report_callback_params(tcx, &param_accesses, &callbacks, filter);
     }
     let field_count = if fields_enabled {
         report_fields(tcx, &fields, filter)

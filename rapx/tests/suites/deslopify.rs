@@ -37,6 +37,18 @@ fn deslopify_param() {
     assert_contain(&output, "argument #1 is written but never read");
     assert_contain(&output, "argument #2 is not used");
     assert_not_contain(&output, "argument #3 is not used");
+    assert_not_contain(&output, "DerivedEq as std::cmp::Eq");
+    assert_contain(&output, "UnusedParamTrait::inspect contains redundant parameters:");
+    assert_contain(&output, "DefaultUnusedParamTrait::inspect contains redundant parameters:");
+    assert_not_contain(&output, "MixedParamTrait::inspect contains redundant parameters:");
+    assert_not_contain(&output, "FromValue as core::convert::From");
+    assert_contain(&output, "UnusedCallback contains redundant callback parameters:");
+    assert_not_contain(&output, "callback_a contains redundant parameters:");
+    assert_not_contain(&output, "MixedCallback contains redundant callback parameters:");
+    assert_not_contain(&output, "open_callback contains redundant parameters:");
+    assert_not_contain(&output, "OpenCallback contains redundant callback parameters:");
+    assert_not_contain(&output, "always_accept contains redundant parameters:");
+    assert_contain(&output, "Receiver::inspect contains redundant parameters:");
     assert_contain(
         &output,
         "[deslopify] ignored_generic contains redundant parameters:",
@@ -55,7 +67,7 @@ fn deslopify_param() {
     );
     assert_contain(
         &output,
-        "[deslopify] 0 redundant fields, 0 unused functions, 5 parameters, 0 unreachable blocks",
+        "[deslopify] 0 redundant fields, 0 unused functions, 9 parameters, 0 unreachable blocks",
     );
 }
 

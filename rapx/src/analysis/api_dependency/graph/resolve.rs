@@ -20,7 +20,6 @@ use petgraph::Graph;
 use petgraph::dot;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::{EdgeRef, NodeIndexable, Visitable};
-use rand::Rng;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, TraitRef, Ty, TyCtxt};
 use rustc_span::sym::{self, require};
@@ -401,7 +400,6 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         reserved: &mut [bool],
         generic_map: &HashMap<DefId, HashSet<Mono<'tcx>>>,
     ) {
-        let mut rng = rand::rng();
         let mut reserved_map: HashMap<DefId, Vec<(GenericArgsRef<'tcx>, bool)>> = HashMap::new();
 
         // transform into reserved map
@@ -414,7 +412,7 @@ impl<'tcx> ApiDependencyGraph<'tcx> {
         }
         // add all monomorphic APIs to API Graph, but select minimal set cover to be reserved
         for (fn_did, monos) in &mut reserved_map {
-            select_minimal_set_cover(self.tcx, *fn_did, monos, &mut rng);
+            select_minimal_set_cover(self.tcx, *fn_did, monos);
             for (args, r) in monos {
                 if *r {
                     let idx = self.get_index(DepNode::Api(*fn_did, *args)).unwrap();
@@ -534,7 +532,6 @@ fn select_minimal_set_cover<'tcx>(
     tcx: TyCtxt<'tcx>,
     fn_did: DefId,
     monos: &mut Vec<(GenericArgsRef<'tcx>, bool)>,
-    rng: &mut impl Rng,
 ) {
     rap_debug!("select minimal set for: {}", tcx.def_path_str(fn_did));
     let mut impl_vec = Vec::new();
@@ -572,10 +569,4 @@ fn select_minimal_set_cover<'tcx>(
             complete.insert(*did);
         });
     }
-
-    // if selected_cnt == 0 {
-    //     let idx = rng.random_range(0..impl_vec.len());
-    //     rap_debug!("random select: {:?}", monos[idx].0);
-    //     monos[idx].1 = true;
-    // }
 }

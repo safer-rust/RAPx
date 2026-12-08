@@ -39,14 +39,7 @@ impl<'tcx> FnVisitor<'tcx> {
     pub fn statistic(self) -> Statistics<'tcx> {
         self.stats
     }
-    fn work_at_fn<'v>(
-        &mut self,
-        fk: FnKind<'v>,
-        _: &'v FnDecl<'v>,
-        _: BodyId,
-        _: Span,
-        id: LocalDefId,
-    ) {
+    fn work_at_fn(&mut self, fk: FnKind<'_>, id: LocalDefId) {
         let fn_did = id.to_def_id();
         rap_debug!("API path: {}", self.tcx.def_path_str(fn_did));
         rap_debug!(
@@ -129,10 +122,10 @@ impl<'tcx> Visitor<'tcx> for FnVisitor<'tcx> {
         fk: FnKind<'tcx>,
         fd: &'tcx FnDecl<'tcx>,
         b: BodyId,
-        span: Span,
+        _: Span,
         id: LocalDefId,
     ) -> Self::Result {
-        self.work_at_fn(fk, fd, b, span, id);
+        self.work_at_fn(fk, id);
         walk_fn(self, fk, fd, b, id);
     }
 

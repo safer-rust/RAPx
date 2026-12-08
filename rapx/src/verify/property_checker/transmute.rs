@@ -140,7 +140,7 @@ impl PropertyChecker {
                     return CheckResult::ProvedByRule;
                 }
 
-                if Self::is_simd_vector(vm_state, d)
+                if Self::is_simd_vector(d)
                     && let TyKind::Adt(_, args) = d.kind()
                     && args
                         .iter()
@@ -174,7 +174,7 @@ impl PropertyChecker {
 
     /// Return true if `ty` is a SIMD vector (a `#[repr(simd)]` ADT such as
     /// `core::simd::Simd<T, N>`).
-    fn is_simd_vector<'z3, 'tcx>(_vm_state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>) -> bool {
+    fn is_simd_vector(ty: Ty<'_>) -> bool {
         if let TyKind::Adt(adt_def, _) = ty.kind() {
             return adt_def.repr().simd();
         }

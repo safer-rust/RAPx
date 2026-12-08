@@ -29,7 +29,7 @@ fn is_fuzzable_std_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bo
     }
 }
 
-fn is_non_fuzzable_std_ty<'tcx>(ty: Ty<'tcx>, _tcx: TyCtxt<'tcx>) -> bool {
+fn is_non_fuzzable_std_ty(ty: Ty<'_>) -> bool {
     let name = format!("{}", ty);
     name.as_str() == "core::alloc::LayoutError"
 }
@@ -83,7 +83,7 @@ pub fn is_fuzzable_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bo
         return true;
     }
 
-    if is_non_fuzzable_std_ty(ty, tcx) {
+    if is_non_fuzzable_std_ty(ty) {
         return false;
     }
 
