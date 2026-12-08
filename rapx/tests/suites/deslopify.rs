@@ -127,15 +127,15 @@ fn deslopify_bogus() {
 #[test]
 fn deslopify_function() {
     let output = run_with_args("deslopify/function", &["deslopify", "-fn"]);
-    for name in ["unused_private", "unused_recursive", "unused_cycle_a", "unused_cycle_b", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
+    for name in ["unused_private", "unused_recursive", "unused_cycle_a", "unused_cycle_b", "helper_only_in_dead_closure", "dead_closure_owner", "unused_crate_visible", "unused_method", "unused_public_inside_private_module"] {
         assert_contain(&output, &format!("{name} is an unused function"));
     }
     assert_contain(&output, "fn unused_private() {}");
     assert_contain(&output, "fn unused_method(&self) {}");
-    for name in ["public_api", "exported_function", "renamed_function", "call_local", "call_method", "used_directly", "used_as_value", "Worker::used_method", "Action::run", "macro_generated_unused"] {
+    for name in ["public_api", "exported_function", "renamed_function", "call_local", "call_method", "used_directly", "used_as_value", "live_closure_owner", "helper_in_live_closure", "Worker::used_method", "Action::run", "macro_generated_unused"] {
         assert_not_contain(&output, &format!("{name} is an unused function"));
     }
-    assert_contain(&output, "[deslopify] 0 redundant fields, 7 unused functions, 0 parameters, 0 unreachable blocks");
+    assert_contain(&output, "[deslopify] 0 redundant fields, 9 unused functions, 0 parameters, 0 unreachable blocks");
 }
 
 #[test]

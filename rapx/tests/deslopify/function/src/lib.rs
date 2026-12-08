@@ -9,6 +9,18 @@ fn unused_recursive(n: usize) {
 fn unused_cycle_a() { unused_cycle_b(); }
 fn unused_cycle_b() { unused_cycle_a(); }
 
+fn helper_only_in_dead_closure() {}
+fn dead_closure_owner() {
+    let callback = || helper_only_in_dead_closure();
+    callback();
+}
+
+fn helper_in_live_closure() {}
+pub fn live_closure_owner() {
+    let callback = || helper_in_live_closure();
+    callback();
+}
+
 pub(crate) fn unused_crate_visible() {}
 
 pub fn public_api() {}

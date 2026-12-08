@@ -541,7 +541,16 @@ fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashMap<DefId, FxHashSet<De
             used: FxHashSet::default(),
         };
         visitor.visit_body(body);
-        references.insert(owner.to_def_id(), visitor.used);
+        // A nested closure or inline const runs only when its enclosing body runs.
+        let mut root = owner.to_def_id();
+        while !matches!(
+            tcx.def_kind(root),
+            DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static { .. }
+        ) {
+            let Some(parent) = tcx.opt_parent(root) else { break };
+            root = parent;
+        }
+        references.entry(root).or_insert_with(FxHashSet::default).extend(visitor.used);
     }
     references
 }
