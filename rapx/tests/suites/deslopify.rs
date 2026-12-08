@@ -20,6 +20,7 @@ fn deslopify_field() {
     );
     assert_not_contain(&output, "read_via_ref is written but never read");
     assert_not_contain(&output, "RefField contains redundant fields:");
+    assert_not_contain(&output, "Generated contains redundant fields:");
     assert_contain(
         &output,
         "[deslopify] 5 redundant fields, 0 unused functions, 0 parameters, 0 unreachable blocks",

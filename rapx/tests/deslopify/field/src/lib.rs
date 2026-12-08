@@ -61,3 +61,12 @@ struct RefField<'a> {
 fn write_through_ref_field(value: RefField<'_>) {
     *value.target = 1;
 }
+
+macro_rules! generated_struct {
+    () => {
+        struct Generated {
+            private_marker: (),
+        }
+    };
+}
+generated_struct!();

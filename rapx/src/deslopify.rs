@@ -61,7 +61,11 @@ fn report_fields(tcx: TyCtxt<'_>, fields: &FxHashMap<DefId, Vec<Access>>, filter
             .fields
             .iter()
             .zip(&fields[&did])
-            .filter(|(field, usage)| !usage.read && !tcx.visibility(field.did).is_public())
+            .filter(|(field, usage)| {
+                !tcx.def_span(field.did).from_expansion()
+                    && !usage.read
+                    && !tcx.visibility(field.did).is_public()
+            })
             .collect();
         if redundant.is_empty() {
             continue;
