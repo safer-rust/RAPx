@@ -158,3 +158,25 @@ pub fn unsound_write_padding_between_cells(w: &PaddedCells) {
     let p = w as *const PaddedCells as *mut u32;
     unsafe { std::ptr::write(p, 7) }
 }
+
+/// UNSOUND: `as_ptr` reborrows `s` as shared, so the `&mut` view cannot write.
+#[rapx::verify]
+pub unsafe fn unsound_mut_view_through_shared_borrow<T>(s: &mut [T]) -> &mut [T] {
+    unsafe { std::slice::from_raw_parts_mut(s.as_ptr().cast_mut(), s.len()) }
+}
+
+#[rapx::verify]
+pub fn sound_mut_view_through_cell_slice(s: &mut [std::cell::Cell<u32>]) {
+    let v = unsafe { std::slice::from_raw_parts_mut(s.as_ptr().cast_mut(), s.len()) };
+    if let Some(x) = v.first_mut() {
+        *x = std::cell::Cell::new(7);
+    }
+}
+
+#[rapx::verify]
+pub fn sound_zero_sized_mut_view_through_shared(s: &mut [()]) {
+    let v = unsafe { std::slice::from_raw_parts_mut(s.as_ptr().cast_mut(), s.len()) };
+    if let Some(x) = v.first_mut() {
+        *x = ();
+    }
+}
