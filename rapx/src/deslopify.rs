@@ -1030,8 +1030,8 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
             }
         }
     }
-    // A block is unreachable only when every incoming edge is impossible or
-    // comes from an already unreachable block.
+    // Require an incoming edge before propagating unreachability; optimized MIR
+    // may retain isolated blocks that have no corresponding source branch.
     let mut unreachable = FxHashSet::default();
     loop {
         let mut changed = false;
@@ -1039,9 +1039,10 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
             if graph.cfg.blocks[bb].is_cleanup || unreachable.contains(&bb) {
                 continue;
             }
-            if incoming[bb]
-                .iter()
-                .all(|&from| unreachable.contains(&from) || impossible_edges.contains(&(from, bb)))
+            if !incoming[bb].is_empty()
+                && incoming[bb].iter().all(|&from| {
+                    unreachable.contains(&from) || impossible_edges.contains(&(from, bb))
+                })
             {
                 unreachable.insert(bb);
                 changed = true;
@@ -1157,7 +1158,7 @@ impl<'tcx> Visitor<'tcx> for SourceBranches<'tcx> {
     }
 }
 
-/// Report a whole unreachable source branch, or identify blocks that have no such source region.
+/// Report only MIR blocks that establish an unreachable source branch.
 fn report_unreachable_blocks(
     tcx: TyCtxt<'_>,
     def_id: DefId,
@@ -1203,30 +1204,23 @@ fn report_unreachable_blocks(
         covered.extend(branch_blocks);
         annotations.push(branch);
     }
-    let unmapped: Vec<_> = blocks.iter().filter(|bb| !covered.contains(bb)).collect();
+    if annotations.is_empty() {
+        return 0;
+    }
     let filename = span_to_filename(body.span);
     let title = format!(
         "[deslopify] {} contains unreachable blocks",
         tcx.def_path_str(def_id)
     );
-    let mut message = Level::Warning.title(&title);
-    if !annotations.is_empty() {
-        let mut snippet = Snippet::source(&source)
-            .line_start(span_to_line_number(body.span))
-            .origin(&filename)
-            .fold(true);
-        for span in annotations {
-            snippet = snippet.annotation(Level::Warning.span(relative_pos_range(body.span, span)).label("unreachable branch in this build"));
-        }
-        message = message.snippet(snippet);
+    let mut snippet = Snippet::source(&source)
+        .line_start(span_to_line_number(body.span))
+        .origin(&filename)
+        .fold(true);
+    for span in annotations {
+        snippet = snippet.annotation(Level::Warning.span(relative_pos_range(body.span, span)).label("unreachable branch in this build"));
     }
-    let mut rendered = Renderer::styled().render(message).to_string();
-    if !unmapped.is_empty() {
-        let blocks = unmapped.iter().map(|bb| format!("bb{bb}")).collect::<Vec<_>>().join(", ");
-        rendered.push_str(&format!("\n  MIR-only blocks: {blocks}"));
-    }
-    rap_warn!("{rendered}");
-    blocks.len()
+    rap_warn!("{}", Renderer::styled().render(Level::Warning.title(&title).snippet(snippet)));
+    covered.len()
 }
 
 pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
