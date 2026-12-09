@@ -468,7 +468,13 @@ impl PropertyChecker {
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let value = vm_state.resolve_pointer_provenance(value);
+        // Ordinary pointer accesses use the pointed-to allocation. The
+        // ManuallyDrop model additionally checks the owner's backing storage.
+        let value = if crate::def_ids::is_manually_drop_drop(vm_state.tcx, checkpoint.callee) {
+            vm_state.resolve_pointer_provenance(value)
+        } else {
+            value
+        };
 
         if value.provenance_alloc_id().is_some_and(|id| {
             let root = vm_state.root_alloc(id);
@@ -791,41 +797,39 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        // `Init(p, MaybeUninit<T>, n)` reduces to `Typed(p, MaybeUninit<T>)`:
-        // `MaybeUninit<T>` carries no validity invariant (any bit pattern is a
-        // valid `MaybeUninit<T>`), so there is nothing to "initialize" — the
-        // content need only be of type `MaybeUninit<T>`.  Mirrors the
-        // `ty_is_maybe_uninit` fast-path in `check_typed`; this is what lets a
-        // `&[MaybeUninit<T>]` slice satisfy `Init` without its contents being
-        // initialized.
-        if let Some(required_ty) = property.try_type_arg_at(1)
-            && Self::ty_is_maybe_uninit(required_ty)
-        {
-            return CheckResult::ProvedByRule;
+        let contract_ty = property
+            .try_type_arg_at(1)
+            .map(|ty| vm_state.instantiate_callsite_ty(checkpoint, ty));
+        if let Some(mut payload_ty) = contract_ty {
+            // MaybeUninit accepts uninitialized contents. Arrays and slices
+            // of it do too, while reading a pointer still needs a valid value.
+            while let TyKind::Array(inner, _) | TyKind::Slice(inner) = payload_ty.kind() {
+                payload_ty = *inner;
+            }
+            if maybe_uninit_inner(payload_ty).is_some() {
+                return CheckResult::ProvedByRule;
+            }
         }
 
         let access = self.access_bytes(vm_state, property, 1, 2, checkpoint, &value);
-        let requested_ty = property
-            .try_type_arg_at(1)
-            .map(|ty| vm_state.instantiate_callsite_ty(checkpoint, ty))
-            .and_then(|ty| {
-                if !matches!(ty.kind(), TyKind::Param(_)) {
-                    return Some(ty);
-                }
-                if let TyKind::Adt(def, args) = value.ty.kind()
-                    && type_ids::is_maybe_uninit_type(def.did())
-                {
-                    return args.first().and_then(|arg| arg.as_type());
-                }
-                mir_utils::pointee_ty(value.ty)
-                    .and_then(|pointee| match pointee.kind() {
-                        TyKind::Adt(def, args) if type_ids::is_maybe_uninit_type(def.did()) => {
-                            args.first().and_then(|arg| arg.as_type())
-                        }
-                        _ => Some(pointee),
-                    })
-                    .or(Some(ty))
-            });
+        let requested_ty = contract_ty.and_then(|ty| {
+            if !matches!(ty.kind(), TyKind::Param(_)) {
+                return Some(ty);
+            }
+            if let TyKind::Adt(def, args) = value.ty.kind()
+                && type_ids::is_maybe_uninit_type(def.did())
+            {
+                return args.first().and_then(|arg| arg.as_type());
+            }
+            mir_utils::pointee_ty(value.ty)
+                .and_then(|pointee| match pointee.kind() {
+                    TyKind::Adt(def, args) if type_ids::is_maybe_uninit_type(def.did()) => {
+                        args.first().and_then(|arg| arg.as_type())
+                    }
+                    _ => Some(pointee),
+                })
+                .or(Some(ty))
+        });
 
         if Self::ty_is_maybe_uninit(value.ty)
             && let Some(Operand::Copy(place) | Operand::Move(place)) = checkpoint.args.first()
@@ -872,15 +876,27 @@ impl PropertyChecker {
                     return CheckResult::Failed;
                 }
             }
-            if let Some(prov) = &value.provenance
-                && prov.offset.simplify().as_u64() == Some(0)
-                && let Some((copied_ty, copied_count)) = &vm_state.content(id).copied_prefix
-                && vm_state.path_implies(&access.le(&Int::mul(
-                    vm_state.z3_ctx,
-                    &[copied_count, &vm_state.size_sym_read(*copied_ty)],
-                )))
-            {
-                return CheckResult::ProvedByRule;
+            if let Some(prov) = &value.provenance {
+                let count = property.args().get(2).map_or_else(
+                    || Some(vm_state.int(1)),
+                    |arg| self.resolve_arg_term(vm_state, checkpoint, arg),
+                );
+                if let Some((ty, count)) = requested_ty.zip(count) {
+                    if vm_state.initialized_prefix_covers(prov, ty, &count) {
+                        return CheckResult::ProvedByRule;
+                    }
+                    // Other type views of a byte prefix still require Typed.
+                    if prov.offset.simplify().as_u64() == Some(0)
+                        && let Some((ty, len)) = &vm_state.content(id).copied_prefix
+                        && *ty == vm_state.tcx.types.u8
+                        && vm_state.path_implies(&z3::ast::Bool::and(
+                            vm_state.z3_ctx,
+                            &[&count.ge(&vm_state.int(0)), &access.le(len)],
+                        ))
+                    {
+                        return CheckResult::ProvedByRule;
+                    }
+                }
             }
             let backing_maybe_uninit = vm_state
                 .alloc(id)
