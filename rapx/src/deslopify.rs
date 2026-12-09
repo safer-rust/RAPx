@@ -24,7 +24,7 @@ use rustc_hir::{
 use rustc_middle::{
     hir::nested_filter,
     middle::codegen_fn_attrs::CodegenFnAttrFlags,
-    mir::{BasicBlock, BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind},
+    mir::{BasicBlock, BinOp, Body, ConstValue, Operand, Rvalue, StatementKind, TerminatorKind},
     ty::{AssocKind, Ty, TyCtxt, TyKind, TypeckResults},
 };
 use rustc_span::{ExpnKind, MacroKind, Pos, Span, sym};
@@ -963,6 +963,9 @@ fn inactive_cfg_arms(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<Span> {
 }
 
 fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
+    if tcx.def_span(def_id).from_expansion() {
+        return 0;
+    }
     // Generic type-dependent values stay symbolic, so only universally impossible edges are reported.
     let body = tcx.optimized_mir(def_id);
     if !body.basic_blocks.iter().any(|data| {
@@ -1118,7 +1121,43 @@ fn block_source_span(tcx: TyCtxt<'_>, body: &Body<'_>, bb: usize) -> Option<Span
         })
 }
 
-/// Highlight the source locations represented by unreachable MIR blocks.
+fn const_bool_expr(tcx: TyCtxt<'_>, expr: &Expr<'_>) -> Option<bool> {
+    match expr.kind {
+        ExprKind::Path(path) => {
+            let did = tcx.typeck(expr.hir_id.owner.def_id).qpath_res(&path, expr.hir_id).opt_def_id()?;
+            if tcx.def_kind(did) != DefKind::Const { return None; }
+            let ConstValue::Scalar(value) = tcx.const_eval_poly(did).ok()? else { return None };
+            value.to_bool().discard_err()
+        }
+        ExprKind::Unary(UnOp::Not, inner) => const_bool_expr(tcx, inner).map(|value| !value),
+        ExprKind::DropTemps(inner) => const_bool_expr(tcx, inner),
+        _ => None,
+    }
+}
+
+struct SourceBranches<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    branches: Vec<(Span, bool)>,
+}
+
+impl<'tcx> Visitor<'tcx> for SourceBranches<'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        match expr.kind {
+            ExprKind::If(condition, then, otherwise) => {
+                let condition = const_bool_expr(self.tcx, condition);
+                self.branches.push((then.span, condition == Some(false)));
+                if let Some(otherwise) = otherwise {
+                    self.branches.push((otherwise.span, condition == Some(true)));
+                }
+            }
+            ExprKind::Match(_, arms, _) => self.branches.extend(arms.iter().map(|arm| (arm.body.span, false))),
+            _ => {}
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
+
+/// Report a whole unreachable source branch, or identify blocks that have no such source region.
 fn report_unreachable_blocks(
     tcx: TyCtxt<'_>,
     def_id: DefId,
@@ -1132,37 +1171,62 @@ fn report_unreachable_blocks(
     let Ok(source) = source_map.span_to_snippet(body.span) else {
         return 0;
     };
-    let annotations: Vec<_> = blocks
-        .iter()
-        .filter_map(|&bb| {
-            let span = block_source_span(tcx, body, bb)?;
-            Some((bb, span, format!("bb{bb}: unreachable code")))
-        })
+    let block_spans: Vec<_> = (0..body.basic_blocks.len())
+        .map(|bb| block_source_span(tcx, body, bb))
         .collect();
-    if annotations.is_empty() {
-        return 0;
+    let unreachable: FxHashSet<_> = blocks.iter().copied().collect();
+    let mut visitor = SourceBranches { tcx, branches: Vec::new() };
+    visitor.visit_body(tcx.hir_body_owned_by(def_id.expect_local()));
+    visitor.branches.retain(|(branch, constant_dead)| {
+        !branch.from_expansion()
+            && branch.lo() >= body.span.lo()
+            && branch.hi() <= body.span.hi()
+            && block_spans.iter().enumerate().any(|(bb, span)| {
+                unreachable.contains(&bb)
+                    && span.is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
+            })
+            && (*constant_dead || !block_spans.iter().enumerate().any(|(bb, span)| {
+                !unreachable.contains(&bb)
+                    && span.is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
+            }))
+    });
+    visitor.branches.sort_by_key(|(span, _)| std::cmp::Reverse(span.hi() - span.lo()));
+    let mut covered = FxHashSet::default();
+    let mut annotations = Vec::new();
+    for (branch, _) in visitor.branches {
+        let branch_blocks: Vec<_> = blocks.iter().copied().filter(|&bb| {
+            block_spans[bb].is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
+        }).collect();
+        if branch_blocks.iter().all(|bb| covered.contains(bb)) {
+            continue;
+        }
+        covered.extend(branch_blocks);
+        annotations.push(branch);
     }
+    let unmapped: Vec<_> = blocks.iter().filter(|bb| !covered.contains(bb)).collect();
     let filename = span_to_filename(body.span);
-    let mut snippet = Snippet::source(&source)
-        .line_start(span_to_line_number(body.span))
-        .origin(&filename)
-        .fold(false);
-    for (_, span, label) in &annotations {
-        snippet = snippet.annotation(
-            Level::Warning
-                .span(relative_pos_range(body.span, *span))
-                .label(label),
-        );
-    }
     let title = format!(
         "[deslopify] {} contains unreachable blocks",
         tcx.def_path_str(def_id)
     );
-    rap_warn!(
-        "{}",
-        Renderer::styled().render(Level::Warning.title(&title).snippet(snippet))
-    );
-    annotations.len()
+    let mut message = Level::Warning.title(&title);
+    if !annotations.is_empty() {
+        let mut snippet = Snippet::source(&source)
+            .line_start(span_to_line_number(body.span))
+            .origin(&filename)
+            .fold(true);
+        for span in annotations {
+            snippet = snippet.annotation(Level::Warning.span(relative_pos_range(body.span, span)).label("unreachable branch in this build"));
+        }
+        message = message.snippet(snippet);
+    }
+    let mut rendered = Renderer::styled().render(message).to_string();
+    if !unmapped.is_empty() {
+        let blocks = unmapped.iter().map(|bb| format!("bb{bb}")).collect::<Vec<_>>().join(", ");
+        rendered.push_str(&format!("\n  MIR-only blocks: {blocks}"));
+    }
+    rap_warn!("{rendered}");
+    blocks.len()
 }
 
 pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {

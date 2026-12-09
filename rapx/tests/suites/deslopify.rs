@@ -108,7 +108,7 @@ fn deslopify_bogus() {
         "[deslopify] constant_branch contains unreachable blocks",
     );
     assert_contain(&output, "if value == 1 { 9 } else { 2 }");
-    assert_contain(&output, "bb1: unreachable code");
+    assert_contain(&output, "unreachable branch in this build");
     assert_contain(
         &output,
         "[deslopify] repeated_boolean_gate contains unreachable blocks",
@@ -122,8 +122,6 @@ fn deslopify_bogus() {
         "[deslopify] contradictory_bounds contains unreachable blocks",
     );
     assert_contain(&output, "return 99;");
-    assert_contain(&output, "if value > 10 {");
-    assert_contain(&output, "bb2: unreachable code");
     assert_not_contain(&output, "feasible_bounds contains unreachable blocks");
     assert_contain(&output, "generic_constant_branch contains unreachable blocks");
     assert_not_contain(&output, "generic_size_branch contains unreachable blocks");

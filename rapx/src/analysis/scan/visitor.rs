@@ -74,7 +74,7 @@ impl<'tcx> FnVisitor<'tcx> {
         for input in inputs.iter() {
             rap_debug!("param: {:?}", input);
             if let TyKind::Ref(r, _ty, _) = input.skip_binder().kind() {
-                rap_debug!("region kind: {:?} {:?}", r.type_flags(), r.kind());
+                rap_debug!("region kind: {:?}", r.kind());
                 match r.kind() {
                     ty::ReEarlyParam(re) => {
                         rap_debug!("ReEarlyParam: {:?}", re);
