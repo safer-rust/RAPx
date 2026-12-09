@@ -836,6 +836,8 @@ sound_tests! {
     alias_sound_23_cell_slice_write: "verify_units/alias_unsound_23" => "sound_write_through_cell_slice",
     alias_sound_23_cell_field_write: "verify_units/alias_unsound_23" => "sound_write_through_cell_field",
     alias_sound_23_nonnull_write_shared_value: "verify_units/alias_unsound_23" => "sound_nonnull_write_shared_value",
+    alias_sound_23_cell_slice_mut_view: "verify_units/alias_unsound_23" => "sound_mut_view_through_cell_slice",
+    alias_sound_23_zst_mut_view: "verify_units/alias_unsound_23" => "sound_zero_sized_mut_view_through_shared",
     // A shared view re-borrowed from `x: &'a str` and returned as `&'a str`
     // keeps the same region, so the escape is lifetime-safe.
     lifetime_escape_sound_01: "verify_units/lifetime_escape_sound_01" => "return_longer",
@@ -867,6 +869,7 @@ unsound_hazard_tests! {
     alias_unsound_23_shared_mut_ref: "verify_units/alias_unsound_23" => "unsound_mut_ref_through_shared_borrow" => "WriteAccess",
     alias_unsound_23_plain_field_next_to_cell: "verify_units/alias_unsound_23" => "unsound_write_plain_field_next_to_cell" => "WriteAccess",
     alias_unsound_23_padding_between_cells: "verify_units/alias_unsound_23" => "unsound_write_padding_between_cells" => "WriteAccess",
+    alias_unsound_23_shared_mut_view: "verify_units/alias_unsound_23" => "unsound_mut_view_through_shared_borrow" => "WriteAccess",
     alias_unsound_27: "verify_units/alias_unsound_27" => "Outer::get" => "Alias",
     alias_unsound_29: "verify_units/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
     // Re-borrowing `y: &'b str` and returning it as `&'a str` (`'a: 'b`)

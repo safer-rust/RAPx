@@ -5,6 +5,7 @@
 //! obligations from unsafe trait implementations.
 
 use crate::analysis::Analysis;
+use crate::analysis::alias::hazard::{AliasProducer, HazardKind, alias_producer};
 use crate::analysis::dataflow::{
     call_summary::{CallEffect, VerifierCallSemantics, effects},
     call_write, pointer_copy,
@@ -518,6 +519,14 @@ fn call_write_access_properties<'tcx>(
             call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func)
                 .unwrap_or_default(),
         );
+    }
+    // A call that returns `&mut` from a raw-pointer argument
+    // (`slice::from_raw_parts_mut`) reborrows it like `&mut *p`, so it needs
+    // write permission even before it writes.
+    if let Some(AliasProducer::View(HazardKind::UniqueView, source_arg)) =
+        alias_producer(tcx, callee)
+    {
+        writes.insert(source_arg);
     }
     let input_tys = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
     let mut writes: Vec<_> = writes
