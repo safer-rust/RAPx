@@ -48,10 +48,6 @@ impl AdtInfo {
     }
 }
 
-pub fn check_visibility(tcx: TyCtxt, func_defid: DefId) -> bool {
-    tcx.visibility(func_defid).is_public()
-}
-
 /// Returns true when `ty` denotes `Self`: either the generic `Self` param
 /// (`ty.is_param(0)`) or a type equal to the impl's self type.
 fn is_self_ty<'tcx>(tcx: TyCtxt<'tcx>, assoc_item: &ty::AssocItem, ty: ty::Ty<'tcx>) -> bool {

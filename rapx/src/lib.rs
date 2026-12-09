@@ -56,7 +56,7 @@ use analysis::{
         HeapOwnershipAnalysis, HeapOwnershipResultMapWrapper, default::HeapOwnershipAnalyzer,
     },
     path::{PathMapWrapper, default::PathAnalyzer},
-    safety_flow::{SafetyFlowAnalysis, TargetCrate},
+    safety_flow::SafetyFlowAnalysis,
 };
 use rustc_ast::ast;
 use rustc_hir::def_id::LOCAL_CRATE;
@@ -193,12 +193,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             &AnalysisKind::SafetyFlow { draw } => {
                 SafetyFlowAnalysis::new(tcx)
                     .with_draw(draw)
-                    .start(TargetCrate::Other);
-            }
-            &AnalysisKind::SafetyFlowStd { draw } => {
-                SafetyFlowAnalysis::new(tcx)
-                    .with_draw(draw)
-                    .start(TargetCrate::Std);
+                    .start();
             }
             AnalysisKind::Callgraph => {
                 let mut analyzer = CallGraphAnalyzer::new(tcx);

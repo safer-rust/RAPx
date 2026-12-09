@@ -1,26 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt::{self, Write},
+    fmt::Write,
 };
 
 use crate::{util::fn_info::*, util::source::get_adt_name};
 use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
-
-use super::safetyflow_unit::SafetyFlowUnit;
-use petgraph::{
-    Graph,
-    dot::{Config, Dot},
-    graph::{DiGraph, EdgeReference, NodeIndex},
-};
-
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
-pub enum SafetyFlowNode {
-    SafeFn(DefId),
-    UnsafeFn(DefId),
-    MergedCallerCons(Vec<DefId>),
-    MutMethods(Vec<DefId>),
-}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum SafetyFlowEdge {
@@ -29,50 +14,12 @@ pub enum SafetyFlowEdge {
     MutToCaller,
 }
 
-impl SafetyFlowNode {
-    pub fn from(node: FnInfo) -> Self {
-        match node.fn_safety {
-            Safety::Unsafe => SafetyFlowNode::UnsafeFn(node.def_id),
-            Safety::Safe => SafetyFlowNode::SafeFn(node.def_id),
-        }
-    }
-}
-
-impl fmt::Display for SafetyFlowNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SafetyFlowNode::SafeFn(_) => write!(f, "Safe"),
-            SafetyFlowNode::UnsafeFn(_) => write!(f, "Unsafe"),
-            SafetyFlowNode::MergedCallerCons(_) => write!(f, "MergedCallerCons"),
-            SafetyFlowNode::MutMethods(_) => write!(f, "MutMethods"),
-        }
-    }
-}
-
-impl fmt::Display for SafetyFlowEdge {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SafetyFlowEdge::CallerToCallee => write!(f, "CallerToCallee"),
-            SafetyFlowEdge::ConsToMethod => write!(f, "ConsToMethod"),
-            SafetyFlowEdge::MutToCaller => write!(f, "MutToCaller"),
-        }
-    }
-}
-
 fn shape_for_fn_kind(kind: FnKind) -> &'static str {
     match kind {
         FnKind::Constructor => "septagon",
         FnKind::Method => "ellipse",
         _ => "box",
     }
-}
-
-fn def_ids_to_label(tcx: TyCtxt<'_>, def_ids: &[DefId]) -> String {
-    def_ids
-        .iter()
-        .map(|did| tcx.def_path_str(*did))
-        .collect::<Vec<_>>()
-        .join("\\n")
 }
 
 /// Holds graph data for a single module before DOT generation.
@@ -103,8 +50,7 @@ impl SafetyFlowGraph {
                     label, shape
                 )
             } else {
-                let sf_node = SafetyFlowNode::from(node);
-                Self::node_to_dot_attr(tcx, &sf_node, node.fn_kind)
+                Self::node_to_dot_attr(tcx, node)
             };
 
             self.nodes.insert(node.def_id, attr);
@@ -168,90 +114,13 @@ impl SafetyFlowGraph {
         dot
     }
 
-    fn node_to_dot_attr(tcx: TyCtxt<'_>, node: &SafetyFlowNode, kind: FnKind) -> String {
-        let shape = shape_for_fn_kind(kind);
-        match node {
-            SafetyFlowNode::SafeFn(def_id) => {
-                let label = tcx.def_path_str(*def_id);
-                format!("label=\"{}\", color=black, shape=\"{}\"", label, shape)
-            }
-            SafetyFlowNode::UnsafeFn(def_id) => {
-                let label = tcx.def_path_str(*def_id);
-                format!("label=\"{}\", shape=\"{}\", color=red", label, shape)
-            }
-            _ => "label=\"Unknown\"".to_string(),
+    fn node_to_dot_attr(tcx: TyCtxt<'_>, node: FnInfo) -> String {
+        let label = tcx.def_path_str(node.def_id);
+        let shape = shape_for_fn_kind(node.fn_kind);
+        match node.fn_safety {
+            Safety::Safe => format!("label=\"{}\", color=black, shape=\"{}\"", label, shape),
+            Safety::Unsafe => format!("label=\"{}\", shape=\"{}\", color=red", label, shape),
         }
-    }
-
-    pub fn generate_dot_from_unit(tcx: TyCtxt<'_>, unit: &SafetyFlowUnit) -> String {
-        let mut graph: Graph<SafetyFlowNode, SafetyFlowEdge> = DiGraph::new();
-
-        let get_edge_attr =
-            |_graph: &Graph<SafetyFlowNode, SafetyFlowEdge>,
-             edge_ref: EdgeReference<'_, SafetyFlowEdge>| {
-                match edge_ref.weight() {
-                    SafetyFlowEdge::CallerToCallee => "color=black, style=solid",
-                    SafetyFlowEdge::ConsToMethod => "color=black, style=dotted",
-                    SafetyFlowEdge::MutToCaller => "color=blue, style=dashed",
-                }
-                .to_owned()
-            };
-
-        let get_node_attr = |_graph: &Graph<SafetyFlowNode, SafetyFlowEdge>,
-                             node_ref: (NodeIndex, &SafetyFlowNode)| {
-            match node_ref.1 {
-                SafetyFlowNode::SafeFn(def_id) => {
-                    let label = tcx.def_path_str(*def_id);
-                    format!(
-                        "label=\"{}\", color=black, shape=\"{}\"",
-                        label,
-                        shape_for_fn_kind(unit.caller.fn_kind)
-                    )
-                }
-                SafetyFlowNode::UnsafeFn(def_id) => {
-                    let label = tcx.def_path_str(*def_id);
-                    format!("label=\"{}\\n \", shape=\"box\", color=red", label)
-                }
-                SafetyFlowNode::MergedCallerCons(def_ids) => {
-                    let label = def_ids_to_label(tcx, def_ids);
-                    format!(
-                        "label=\"Caller Constructors\\n{}\", shape=box, style=filled, fillcolor=lightgrey",
-                        label
-                    )
-                }
-                SafetyFlowNode::MutMethods(def_ids) => {
-                    let label = def_ids_to_label(tcx, def_ids);
-                    format!(
-                        "label=\"Mutable Methods\\n{}\", shape=octagon, style=filled, fillcolor=lightyellow",
-                        label
-                    )
-                }
-            }
-        };
-
-        let caller_node = graph.add_node(SafetyFlowNode::from(unit.caller));
-        if !unit.caller_cons.is_empty() {
-            let cons_def_ids: Vec<DefId> = unit.caller_cons.iter().map(|con| con.def_id).collect();
-            let merged_cons_node = graph.add_node(SafetyFlowNode::MergedCallerCons(cons_def_ids));
-            graph.add_edge(merged_cons_node, caller_node, SafetyFlowEdge::ConsToMethod);
-        }
-
-        if !unit.mut_methods.is_empty() {
-            let def_ids: Vec<DefId> = unit.mut_methods.iter().copied().collect();
-            let mut_methods_node = graph.add_node(SafetyFlowNode::MutMethods(def_ids));
-            graph.add_edge(mut_methods_node, caller_node, SafetyFlowEdge::MutToCaller);
-        }
-
-        let mut dot_str = String::new();
-        let dot = Dot::with_attr_getters(
-            &graph,
-            &[Config::NodeNoLabel],
-            &get_edge_attr,
-            &get_node_attr,
-        );
-
-        write!(dot_str, "{}", dot).unwrap();
-        dot_str
     }
 }
 

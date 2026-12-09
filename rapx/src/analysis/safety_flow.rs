@@ -1,13 +1,11 @@
 /*
  * This module generates the unsafety propagation graph for each Rust module in the target crate.
  */
-pub mod chain;
 pub mod fn_collector;
 pub mod hir_visitor;
 pub mod root;
 pub mod safetyflow_graph;
 pub mod safetyflow_unit;
-pub mod std_analysis;
 
 use crate::{
     util::source::{get_fn_name_byid, get_module_name},
@@ -20,12 +18,6 @@ use rustc_middle::ty::TyCtxt;
 use safetyflow_graph::{SafetyFlowEdge, SafetyFlowGraph};
 use safetyflow_unit::SafetyFlowUnit;
 use std::collections::{HashMap, HashSet};
-
-#[derive(PartialEq)]
-pub enum TargetCrate {
-    Std,
-    Other,
-}
 
 pub struct SafetyFlowAnalysis<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -47,30 +39,21 @@ impl<'tcx> SafetyFlowAnalysis<'tcx> {
         self
     }
 
-    pub fn start(&mut self, ins: TargetCrate) {
-        // SafetyFlowAnalysis does not implement Analysis directly because
-        // std analysis has a different pipeline. This method is called from lib.rs.
-        match ins {
-            TargetCrate::Std => {
-                self.audit_std_unsafe();
-            }
-            _ => {
-                let fns = FnCollector::collect(self.tcx);
-                for vec in fns.values() {
-                    for (body_id, _span) in vec {
-                        let def_id = self.tcx.hir_body_owner_def_id(*body_id).to_def_id();
-                        if hir_contains_unsafe(self.tcx, *body_id) {
-                            self.insert_upg(def_id);
-                        }
-                    }
-                }
-                self.display_summary();
-                if self.draw {
-                    let final_dots = self.collect_dots();
-                    rap_info!("{:?}", final_dots);
-                    render_dot_graphs(final_dots);
+    pub fn start(&mut self) {
+        let fns = FnCollector::collect(self.tcx);
+        for vec in fns.values() {
+            for (body_id, _span) in vec {
+                let def_id = self.tcx.hir_body_owner_def_id(*body_id).to_def_id();
+                if hir_contains_unsafe(self.tcx, *body_id) {
+                    self.insert_upg(def_id);
                 }
             }
+        }
+        self.display_summary();
+        if self.draw {
+            let final_dots = self.collect_dots();
+            rap_info!("{:?}", final_dots);
+            render_dot_graphs(final_dots);
         }
     }
 
