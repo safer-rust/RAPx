@@ -991,8 +991,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         _ => current_ty,
                     };
                     if matches!(field_ty.kind(), TyKind::Adt(adt, _)
-                        if type_ids::is_unsafe_cell_type(adt.did())
-                            || type_ids::is_cell_type(adt.did()))
+                        if type_ids::is_unsafe_cell_type(adt.did()))
                     {
                         read_only = false;
                     }
@@ -2220,7 +2219,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         content.indexed_elements = elements;
     }
 
-    fn stored_indexed_value(&self, alloc_id: AllocId, index: &Int<'z3>) -> Option<VmValue<'z3, 'tcx>> {
+    fn stored_indexed_value(
+        &self,
+        alloc_id: AllocId,
+        index: &Int<'z3>,
+    ) -> Option<VmValue<'z3, 'tcx>> {
         let elements = &self.content(alloc_id).indexed_elements;
         if let Some((_, value)) = elements
             .iter()
@@ -2238,9 +2241,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Give repeated reads of an immutable slice input the same symbolic scalar.
-    fn shared_input_scalar(&self, alloc_id: AllocId, offset: &Int<'z3>, ty: Ty<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
-        if !matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char)
-            || !matches!(self.alloc(alloc_id).kind, AllocKind::Slice { .. })
+    fn shared_input_scalar(
+        &self,
+        alloc_id: AllocId,
+        offset: &Int<'z3>,
+        ty: Ty<'tcx>,
+    ) -> Option<VmValue<'z3, 'tcx>> {
+        if !matches!(
+            ty.kind(),
+            TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
+        ) || !matches!(self.alloc(alloc_id).kind, AllocKind::Slice { .. })
             || self.content(alloc_id).indexed_elements_modified
             || !self.content(alloc_id).values.is_empty()
         {
@@ -2249,12 +2259,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let body = self.frame_body();
         let shared_input = (1..=body.arg_count).any(|index| {
             let local = Local::from_usize(index);
-            matches!(body.local_decls[local].ty.kind(), TyKind::Ref(_, _, Mutability::Not))
-                && self.local_value(local).is_some_and(|value| {
-                    value.facts.read_only && value.provenance_alloc_id() == Some(alloc_id)
-                })
+            matches!(
+                body.local_decls[local].ty.kind(),
+                TyKind::Ref(_, _, Mutability::Not)
+            ) && self.local_value(local).is_some_and(|value| {
+                value.facts.read_only && value.provenance_alloc_id() == Some(alloc_id)
+            })
         });
-        if !shared_input { return None; }
+        if !shared_input {
+            return None;
+        }
         let size = self.size_of_ty(ty);
         let term = if matches!(ty.kind(), TyKind::Uint(UintTy::U8))
             && let Some(byte) = offset.simplify().as_u64()
@@ -2263,11 +2277,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.byte_read(alloc_id, offset)
         } else {
             let bits = u32::try_from(size.checked_mul(8)?).ok()?;
-            if bits == 0 || bits > 128 { return None; }
+            if bits == 0 || bits > 128 {
+                return None;
+            }
             let domain = Sort::int(self.z3_ctx);
             let range = Sort::bitvector(self.z3_ctx, bits);
-            let read = FuncDecl::new(self.z3_ctx, format!("shared_slice_{}_{}", alloc_id.0, ty), &[&domain], &range);
-            read.apply(&[offset]).as_bv()?.to_int(matches!(ty.kind(), TyKind::Int(_)))
+            let read = FuncDecl::new(
+                self.z3_ctx,
+                format!("shared_slice_{}_{}", alloc_id.0, ty),
+                &[&domain],
+                &range,
+            );
+            read.apply(&[offset])
+                .as_bv()?
+                .to_int(matches!(ty.kind(), TyKind::Int(_)))
         };
         let mut value = VmValue::new(term, ty);
         value.facts.init = true;
@@ -2523,7 +2546,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 || indexed_target_modified);
         if last_is_index
             && let Some((alloc_id, index)) = self.indexed_element_target(place)
-            && let Some(root) = self.local_value(place.local).and_then(|value| value.provenance.as_ref())
+            && let Some(root) = self
+                .local_value(place.local)
+                .and_then(|value| value.provenance.as_ref())
         {
             let step = Int::mul(self.z3_ctx, &[&index, &self.int(self.size_of_ty(place_ty))]);
             let offset = Int::add(self.z3_ctx, &[&root.offset, &step]);
@@ -2532,7 +2557,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
         if indexed_value {
-            if let Some(value) = self.indexed_element_target(place)
+            if let Some(value) = self
+                .indexed_element_target(place)
                 .and_then(|(alloc_id, index)| self.stored_indexed_value(alloc_id, &index))
             {
                 return Some(value);
@@ -2625,9 +2651,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && let Some(provenance) = &pointer.provenance
             && provenance.offset.simplify().as_u64() == Some(0)
             && let Some(stored_ty) = self.alloc(provenance.alloc_id).element_ty.as_ty()
-            && (stored_ty == place_ty || matches!((stored_ty.kind(), place_ty.kind()),
+            && (stored_ty == place_ty
+                || matches!((stored_ty.kind(), place_ty.kind()),
                 (TyKind::Adt(stored, _), TyKind::Adt(expected, _)) if stored.did() == expected.did()))
-            && let Some(mut value) = self.load_value(provenance.alloc_id, stored_ty, &[]).cloned()
+            && let Some(mut value) = self
+                .load_value(provenance.alloc_id, stored_ty, &[])
+                .cloned()
         {
             value.ty = place_ty;
             return Some(value);
@@ -2644,11 +2673,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // Match a slice iterator's dereference with earlier indexed writes.
                 let size = self.size_of_ty(place_ty);
                 if size > 0
-                    && !self.content(provenance.alloc_id).indexed_elements.is_empty()
+                    && !self
+                        .content(provenance.alloc_id)
+                        .indexed_elements
+                        .is_empty()
                     && self.path_implies(&provenance.offset.rem(&self.int(size))._eq(&self.int(0)))
                 {
                     let index = provenance.offset.div(&self.int(size));
-                    if let Some(value) = self.stored_indexed_value(provenance.alloc_id, &index).filter(|value| value.ty == place_ty) {
+                    if let Some(value) = self
+                        .stored_indexed_value(provenance.alloc_id, &index)
+                        .filter(|value| value.ty == place_ty)
+                    {
                         return Some(value);
                     }
                 }
@@ -2663,7 +2698,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 return Some(value.clone());
             }
             if let Some(provenance) = &pointer.provenance
-                && let Some(value) = self.shared_input_scalar(provenance.alloc_id, &provenance.offset, place_ty)
+                && let Some(value) =
+                    self.shared_input_scalar(provenance.alloc_id, &provenance.offset, place_ty)
             {
                 return Some(value);
             }

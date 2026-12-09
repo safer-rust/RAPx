@@ -1,8 +1,8 @@
 mod report;
 mod vm;
 
-use rustc_middle::ty::TyCtxt;
 use crate::target_filter::TargetFilter;
+use rustc_middle::ty::TyCtxt;
 
 /// Detect leaked ownership released into raw pointers or references through VM replay.
 #[allow(non_camel_case_types)]

@@ -17,7 +17,11 @@ pub fn output_console(summary: &AuditSummary<'_>) {
     let pub_stats = &summary.public;
     let priv_stats = &summary.private;
 
-    let _ = writeln!(out, "# Safety Documentation Audit: `{}`\n", summary.crate_name);
+    let _ = writeln!(
+        out,
+        "# Safety Documentation Audit: `{}`\n",
+        summary.crate_name
+    );
     let _ = writeln!(out, "- Total Unsafe APIs: {}", overall.total);
     let _ = writeln!(
         out,
@@ -210,7 +214,11 @@ fn write_table(out: &mut String, headers: &[&str], aligns: &[Align], rows: &[Vec
                 let _ = write!(out, " {} |", "-".repeat(widths[i]));
             }
             Align::Right => {
-                let _ = write!(out, " {}: |", "-".repeat(widths[i].saturating_sub(1).max(2)));
+                let _ = write!(
+                    out,
+                    " {}: |",
+                    "-".repeat(widths[i].saturating_sub(1).max(2))
+                );
             }
         }
     }

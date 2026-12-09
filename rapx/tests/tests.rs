@@ -431,7 +431,14 @@ fn all_fixture_dirs_tested() {
     .concat();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let categories: &[&str] = &["check", "analyze", "verify_units", "verify_cases", "opt", "deslopify"];
+    let categories: &[&str] = &[
+        "check",
+        "analyze",
+        "verify_units",
+        "verify_cases",
+        "opt",
+        "deslopify",
+    ];
 
     let mut missing = Vec::new();
     for cat in categories {

@@ -3,9 +3,7 @@ pub mod model;
 pub mod output;
 
 use crate::audit::safety_doc::{
-    collector::DocAuditVisitor,
-    model::AuditReport,
-    output::output_console,
+    collector::DocAuditVisitor, model::AuditReport, output::output_console,
 };
 use crate::target_filter::TargetFilterArgs;
 use rustc_hir::def_id::LOCAL_CRATE;
@@ -33,11 +31,16 @@ impl<'tcx> SafetyDocAudit<'tcx> {
         let mut visitor = DocAuditVisitor::new(self.tcx, self.filter.module_filter.clone());
         self.tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
         let entries = visitor.into_entries();
-        if let Some(filter) = self.filter.module_filter.as_deref() && entries.is_empty() {
+        if let Some(filter) = self.filter.module_filter.as_deref()
+            && entries.is_empty()
+        {
             rap_warn!("[rapx::audit] --module \"{filter}\" matched no unsafe APIs in the crate");
         }
 
-        let report = AuditReport { crate_name, entries };
+        let report = AuditReport {
+            crate_name,
+            entries,
+        };
 
         let summary = report.summarize();
         output_console(&summary);

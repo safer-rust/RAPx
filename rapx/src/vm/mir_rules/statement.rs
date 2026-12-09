@@ -788,9 +788,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 )
             })
             .count();
-        let slice_root = matches!(self.frame_body().local_decls[place.local].ty.peel_refs().kind(), TyKind::Slice(..));
+        let slice_root = matches!(
+            self.frame_body().local_decls[place.local]
+                .ty
+                .peel_refs()
+                .kind(),
+            TyKind::Slice(..)
+        );
         if let Some((alloc_id, index)) = self.indexed_element_target(place)
-            && (slice_root || index_count > 1
+            && (slice_root
+                || index_count > 1
                 || matches!(value.ty.kind(), TyKind::RawPtr(..))
                 || self.content(alloc_id).indexed_elements_modified)
         {

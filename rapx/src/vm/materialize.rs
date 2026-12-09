@@ -11,12 +11,14 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 
 use crate::compat::typing_env_post_analysis;
+use crate::contract::Property;
+use crate::contract::type_invariants::has_json_type_invariants;
 use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::mir_utils;
 
 use super::state::{
-    AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    AllocBoundFact, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
     shared_ref_is_read_only,
 };
 
@@ -59,7 +61,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         if !adt.is_struct()
             || !(crate::contract::annotation::has_rapx_struct_invariant(self.tcx, adt.did())
-                || crate::contract::type_invariants::has_json_type_invariants(self.tcx, ty))
+                || has_json_type_invariants(self.tcx, ty))
         {
             return false;
         }
@@ -144,13 +146,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if invariants.is_empty() {
             return;
         }
+        self.materialize_invariant_pointee(local, &pointer, pointee, invariants);
+    }
+
+    /// Apply pointee invariants through a temporary local view of its allocation.
+    fn materialize_invariant_pointee(&mut self, local: Local, pointer: &VmValue<'z3, 'tcx>, pointee: Ty<'tcx>, invariants: Vec<Property<'tcx>>) {
+        let Some(alloc_id) = pointer.provenance_alloc_id() else { return };
+        let existing_fields: Vec<_> = self.content(alloc_id).values.iter()
+            .filter(|((ty, path), _)| *ty == pointee && !path.is_empty())
+            .map(|((_, path), value)| (path.clone(), value.clone()))
+            .collect();
         let saved = self.path_state.current_frame.local_alloc.remove(&local);
         self.set_local(local, pointer.clone());
         self.materialize_fields(local, pointee);
-        for mut invariant in invariants {
-            crate::contract::place::rebind_property_place(&mut invariant, local);
-            self.assert_contract_fact(&invariant);
+        for (path, value) in existing_fields {
+            self.set_field_value(local, path, value);
         }
+        self.assert_invariants_on_local(local, invariants);
+        self.assert_nested_bounded_init_invariants_for_value(local, pointee);
         let fields: Vec<_> = self
             .field_paths(local)
             .into_iter()
@@ -168,7 +181,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .insert(local, saved);
         }
         for (path, value) in fields {
-            self.store_value(prov.alloc_id, pointee, path, value);
+            self.store_value(alloc_id, pointee, path, value);
         }
     }
 
@@ -276,7 +289,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }),
                 facts: ValueFacts {
                     non_null: true,
-                    read_only: shared_ref_is_read_only(field_ty),
+                    read_only: shared_ref_is_read_only(self.tcx, field_ty),
                     init: initialized,
                     ..Default::default()
                 },
@@ -337,10 +350,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
         self.assert_alloc_pointee_invariants(alloc_id, pointee);
-        self.set_field_value(
-            local,
-            field_path,
-            VmValue {
+        let value = VmValue {
                 z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
                 ty: field_ty,
                 provenance: Some(Provenance {
@@ -353,9 +363,33 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     ..Default::default()
                 },
                 source,
-            },
-        );
+            };
+        self.set_field_value(local, field_path, value);
         true
+    }
+
+    /// Apply pointee invariants only after contracts establish a complete initialized object.
+    pub(crate) fn assert_initialized_pointee_invariants(&mut self, local: Local) {
+        let pointers: Vec<_> = self.field_paths(local).into_iter()
+            .filter_map(|path| self.field_value(local, &path).cloned())
+            .collect();
+        for pointer in pointers {
+            let Some(alloc_id) = pointer.provenance_alloc_id() else { continue };
+            let Some(pointee) = self.alloc(alloc_id).element_ty.as_ty() else { continue };
+            if self.allocation_is_dead(alloc_id) || !self.content(alloc_id).facts.init { continue }
+            if !self.contains_bounded_init_invariants(pointee, 0) { continue }
+            let invariants = self.bounded_init_invariants(pointee);
+            let size = self.size_sym_read(pointee);
+            let whole_object = self.alloc(alloc_id).bounds.iter().any(|bound| match bound {
+                AllocBoundFact::Object { address, ty, .. } =>
+                    address == &pointer.z3_term && *ty == pointee,
+                AllocBoundFact::Bytes { address, size: bound_size } =>
+                    address == &pointer.z3_term && self.path_implies(&bound_size._eq(&size)),
+            });
+            if whole_object {
+                self.materialize_invariant_pointee(local, &pointer, pointee, invariants);
+            }
+        }
     }
 
     /// Element type, tail offset, and aggregate alignment for a slice/str-tailed DST.
@@ -413,7 +447,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Materialize the direct fields of a struct read through a reference.
+    /// Materialize a referenced struct's fields, including nested JSON invariant targets.
     pub(super) fn materialize_referent_fields(&mut self, local: Local, pointee_ty: Ty<'tcx>) {
         let TyKind::Adt(adt, args) = pointee_ty.kind() else {
             return;
@@ -421,9 +455,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if adt.is_enum() {
             return;
         }
+        let has_json_invariants = has_json_type_invariants(self.tcx, pointee_ty);
         for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field, args);
             if self.init_ptr_field(local, vec![index], field_ty) {
+                continue;
+            }
+            if (has_json_invariants || self.contains_bounded_init_invariants(field_ty, 0))
+                && matches!(field_ty.kind(), TyKind::Adt(..)) {
+                // Keep nested owner fields addressable by the pointee's contracts.
+                self.materialize_fields_inner(local, vec![index], field_ty);
                 continue;
             }
             if self.materialize_external_field(local, index, field_ty) {
@@ -460,7 +501,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
-    pub(crate) fn term_from_bytes(&self, alloc_id: AllocId, offset: usize, size: usize) -> Option<Int<'z3>> {
+    pub(crate) fn term_from_bytes(
+        &self,
+        alloc_id: AllocId,
+        offset: usize,
+        size: usize,
+    ) -> Option<Int<'z3>> {
         let mut term = self.int(0);
         let radix = self.int(256);
         for j in (0..size).rev() {

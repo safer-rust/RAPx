@@ -421,7 +421,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             if let Some(len) = self.std_slice_iter_len(scan_local) {
-                if length.as_ref().is_some_and(|previous: &Int<'z3>| previous.simplify() != len.simplify()) {
+                if length
+                    .as_ref()
+                    .is_some_and(|previous: &Int<'z3>| previous.simplify() != len.simplify())
+                {
                     return None;
                 }
                 length = Some(len);

@@ -262,18 +262,23 @@ fn build_function_info<'tcx>(
                         info.origin.insert(dest, LocalOrigin::Copy(src_local));
                     }
                     Rvalue::Discriminant(rv_place) => {
-                        let src_local = rv_place.local.as_usize();
-                        disc_info.source_of.insert(dest, src_local);
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            disc_info.variant_count_of.entry(src_local)
-                        {
-                            let src_ty = body.local_decls[rv_place.local].ty;
-                            if let TyKind::Adt(adt_def, _) = src_ty.kind() {
-                                let num = adt_def.variants().len();
-                                if num > 0 {
-                                    e.insert(num);
+                        // Distinct projected enums can share a base local.
+                        if rv_place.projection.is_empty() {
+                            let src_local = rv_place.local.as_usize();
+                            disc_info.source_of.insert(dest, src_local);
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                disc_info.variant_count_of.entry(src_local)
+                            {
+                                let src_ty = body.local_decls[rv_place.local].ty;
+                                if let TyKind::Adt(adt_def, _) = src_ty.kind() {
+                                    let num = adt_def.variants().len();
+                                    if num > 0 {
+                                        e.insert(num);
+                                    }
                                 }
                             }
+                        } else {
+                            disc_info.source_of.remove(&dest);
                         }
                     }
                     Rvalue::Aggregate(kind, operands) => {

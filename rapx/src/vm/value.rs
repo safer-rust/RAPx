@@ -2,13 +2,14 @@
 
 use rustc_middle::{
     mir::{BinOp, Local},
-    ty::{Mutability, Ty, TyKind},
+    ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 use z3::ast::{Bool, Int};
 
 use super::state::AllocId;
 use crate::def_ids::type_ids;
 use crate::util::def_use::PlaceKey;
+use crate::util::mir_utils;
 
 /// The structure of a pointer's byte offset, when it has one.
 ///
@@ -72,8 +73,7 @@ pub(crate) struct ValueFacts<'z3> {
 }
 
 /// Shared references restrict writes except within an `UnsafeCell` element.
-/// `Cell<T>` counts too: it is a transparent wrapper of `UnsafeCell<T>`.
-pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
+pub(crate) fn shared_ref_is_read_only<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind() else {
         return false;
     };
@@ -81,14 +81,18 @@ pub(crate) fn shared_ref_is_read_only(ty: Ty<'_>) -> bool {
         TyKind::Slice(element) | TyKind::Array(element, _) => *element,
         _ => *pointee,
     };
-    match element.kind() {
-        TyKind::Adt(adt, _)
-            if type_ids::is_unsafe_cell_type(adt.did()) || type_ids::is_cell_type(adt.did()) =>
-        {
-            false
+    fn is_unsafe_cell_storage<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+        let TyKind::Adt(adt, args) = ty.kind() else { return false };
+        if type_ids::is_unsafe_cell_type(adt.did()) {
+            return true;
         }
-        _ => true,
+        if !adt.is_struct() || !adt.repr().transparent() || adt.non_enum_variant().fields.len() != 1 {
+            return false;
+        }
+        let field = adt.non_enum_variant().fields.iter().next().unwrap();
+        is_unsafe_cell_storage(tcx, mir_utils::field_ty(tcx, field, args))
     }
+    !is_unsafe_cell_storage(tcx, element)
 }
 
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.

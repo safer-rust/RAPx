@@ -143,7 +143,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
             provenance: addr.provenance,
             facts: ValueFacts {
                 non_null: true,
-                read_only: addr.facts.read_only || shared_ref_is_read_only(dest_ty),
+                read_only: addr.facts.read_only || shared_ref_is_read_only(state.tcx, dest_ty),
                 init: true,
                 in_bounds: src_in_bounds,
                 index_bounds: None,
@@ -208,7 +208,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
             facts: ValueFacts {
                 non_null: true,
                 init: true,
-                read_only: shared_ref_is_read_only(dest_ty),
+                read_only: shared_ref_is_read_only(state.tcx, dest_ty),
                 ..Default::default()
             },
             source: ValueSource::None,

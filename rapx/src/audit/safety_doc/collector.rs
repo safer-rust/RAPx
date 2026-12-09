@@ -77,9 +77,11 @@ impl<'tcx> DocAuditVisitor<'tcx> {
             return;
         }
         let def_id = local_id.to_def_id();
-        if self.module_filter.as_deref().is_some_and(|filter| {
-            !target_filter::module_path_matches(self.tcx, def_id, filter)
-        }) {
+        if self
+            .module_filter
+            .as_deref()
+            .is_some_and(|filter| !target_filter::module_path_matches(self.tcx, def_id, filter))
+        {
             return;
         }
         let docs = compat::doc_strings(self.tcx, def_id);

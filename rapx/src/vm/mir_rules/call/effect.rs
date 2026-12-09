@@ -293,12 +293,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let ptr = args.get(*ptr_arg).cloned();
                 let base = args.get(*base_arg).cloned();
                 let count = match (ptr.as_ref(), base.as_ref()) {
-                    (Some(p), Some(b)) => self.pointer_element_distance(b, p).unwrap_or_else(|| {
-                        Int::fresh_const(
-                            self.z3_ctx,
-                            &format!("ptr_offset_from_{}", dest.as_usize()),
-                        )
-                    }),
+                    (Some(p), Some(b)) => {
+                        self.pointer_element_distance(b, p).unwrap_or_else(|| {
+                            Int::fresh_const(
+                                self.z3_ctx,
+                                &format!("ptr_offset_from_{}", dest.as_usize()),
+                            )
+                        })
+                    }
                     _ => Int::fresh_const(
                         self.z3_ctx,
                         &format!("ptr_offset_from_{}", dest.as_usize()),

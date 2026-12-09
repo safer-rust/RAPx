@@ -8,3 +8,143 @@ pub fn param_spare_read(v: Vec<u32>) -> u32 {
     assert!(v.capacity() >= 5);
     unsafe { core::ptr::read(v.as_ptr().add(4)) }
 }
+
+// String also has allocated spare capacity beyond its initialized byte prefix.
+#[rapx::verify]
+pub fn string_spare_read(s: String) -> u8 {
+    assert!(s.len() == 3);
+    assert!(s.capacity() >= 5);
+    unsafe { core::ptr::read(s.as_ptr().add(4)) }
+}
+
+#[rapx::verify]
+pub fn mut_vec_spare_read(v: &mut Vec<u32>) -> u32 {
+    assert!(v.len() == 3);
+    assert!(v.capacity() >= 5);
+    unsafe { core::ptr::read(v.as_ptr().add(4)) }
+}
+
+#[rapx::verify]
+pub fn mut_string_spare_read(s: &mut String) -> u8 {
+    assert!(s.len() == 3);
+    assert!(s.capacity() >= 5);
+    unsafe { core::ptr::read(s.as_ptr().add(4)) }
+}
+
+#[rapx::verify]
+pub fn shared_vec_spare_read(v: &Vec<u32>) -> u32 {
+    assert!(v.len() == 3);
+    assert!(v.capacity() >= 5);
+    unsafe { core::ptr::read(v.as_ptr().add(4)) }
+}
+
+#[rapx::verify]
+pub fn shared_string_spare_read(s: &String) -> u8 {
+    assert!(s.len() == 3);
+    assert!(s.capacity() >= 5);
+    unsafe { core::ptr::read(s.as_ptr().add(4)) }
+}
+
+// Deliberately declare Init before Allocated; their order must not change the result.
+#[rapx::invariant(NonNull(ptr))]
+#[rapx::invariant(Init(ptr, u32, len))]
+#[rapx::invariant(Allocated(ptr, u32, cap))]
+#[rapx::invariant(Align(ptr, u32))]
+#[rapx::invariant(Owning(ptr))]
+pub struct MyVec {
+    ptr: *const u32,
+    len: usize,
+    cap: usize,
+}
+
+#[rapx::verify]
+pub fn my_vec_spare_read(v: MyVec) -> u32 {
+    assert!(v.len == 3);
+    assert!(v.cap >= 5);
+    unsafe { core::ptr::read(v.ptr.add(4)) }
+}
+
+#[rapx::verify]
+pub fn my_vec_mut_ref_spare_read(v: &mut MyVec) -> u32 {
+    assert!(v.len == 3);
+    assert!(v.cap >= 5);
+    unsafe { core::ptr::read(v.ptr.add(4)) }
+}
+
+#[rapx::verify]
+pub fn my_vec_shared_ref_spare_read(v: &MyVec) -> u32 {
+    assert!(v.len == 3);
+    assert!(v.cap >= 5);
+    unsafe { core::ptr::read(v.ptr.add(4)) }
+}
+
+pub struct MyVecHolder {
+    inner: MyVec,
+}
+
+#[rapx::verify]
+pub fn nested_my_vec_spare_read(holder: MyVecHolder) -> u32 {
+    assert!(holder.inner.len == 3);
+    assert!(holder.inner.cap >= 5);
+    unsafe { core::ptr::read(holder.inner.ptr.add(4)) }
+}
+
+#[rapx::verify]
+pub fn referenced_holder_spare_read(holder: &MyVecHolder) -> u32 {
+    assert!(holder.inner.len == 3);
+    assert!(holder.inner.cap >= 5);
+    unsafe { core::ptr::read(holder.inner.ptr.add(4)) }
+}
+
+#[rapx::verify]
+pub fn boxed_holder_spare_read(holder: Box<MyVecHolder>) -> u32 {
+    assert!(holder.inner.len == 3);
+    assert!(holder.inner.cap >= 5);
+    unsafe { core::ptr::read(holder.inner.ptr.add(4)) }
+}
+
+#[rapx::verify]
+pub fn boxed_my_vec_spare_read(v: Box<MyVec>) -> u32 {
+    assert!(v.len == 3);
+    assert!(v.cap >= 5);
+    unsafe { core::ptr::read(v.ptr.add(4)) }
+}
+
+#[rapx::invariant(Init(data, u8, used))]
+#[rapx::invariant(Allocated(data, u8, slots))]
+#[rapx::invariant(NonNull(data))]
+#[rapx::invariant(Align(data, u8))]
+pub struct PacketBuffer {
+    slots: usize,
+    data: *const u8,
+    used: usize,
+}
+
+#[rapx::verify]
+pub fn boxed_packet_spare_read(v: Box<PacketBuffer>) -> u8 {
+    assert!(v.used == 2);
+    assert!(v.slots >= 4);
+    unsafe { core::ptr::read(v.data.add(3)) }
+}
+
+#[rapx::verify]
+pub fn nonnull_packet_without_contract(v: core::ptr::NonNull<PacketBuffer>) -> u8 {
+    let buffer = unsafe { v.as_ref() };
+    assert!(buffer.used == 2);
+    assert!(buffer.slots >= 4);
+    unsafe { core::ptr::read(buffer.data.add(3)) }
+}
+
+#[rapx::verify]
+pub fn my_vec_initialized_read(v: MyVec) -> u32 {
+    assert!(v.len == 3);
+    assert!(v.cap >= 5);
+    unsafe { core::ptr::read(v.ptr.add(2)) }
+}
+
+#[rapx::verify]
+pub fn my_vec_full_capacity_read(v: MyVec) -> u32 {
+    assert!(v.len == 5);
+    assert!(v.cap == 5);
+    unsafe { core::ptr::read(v.ptr.add(4)) }
+}

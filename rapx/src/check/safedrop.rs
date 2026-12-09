@@ -5,8 +5,8 @@ use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 
 use crate::analysis::path::default::PathAnalyzer;
-use crate::util::source::get_fn_name;
 use crate::target_filter::TargetFilter;
+use crate::util::source::get_fn_name;
 
 pub struct SafeDrop<'tcx> {
     pub tcx: TyCtxt<'tcx>,

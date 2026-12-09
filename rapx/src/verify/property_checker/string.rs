@@ -109,7 +109,14 @@ impl PropertyChecker {
             let (Some(prov), Some(count)) = (value.provenance.as_ref(), count.as_ref()) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            return self.check_utf8_alloc(vm_state, &solver, prov.alloc_id, &prov.offset, count, ByteOrder::Forward);
+            return self.check_utf8_alloc(
+                vm_state,
+                &solver,
+                prov.alloc_id,
+                &prov.offset,
+                count,
+                ByteOrder::Forward,
+            );
         }
 
         // Decode the bytes in the order produced by the iterator.

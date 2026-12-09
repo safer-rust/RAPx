@@ -18,12 +18,12 @@ use crate::contract::{
     ensures::get_trait_method_ensures, type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
-    diagnostic_api, intrinsic_api,
+    intrinsic_api,
     lang_api::{self, LangItem},
 };
+use crate::target_filter;
 use crate::util::name::short_fn_name;
 use crate::util::resolve;
-use crate::target_filter;
 use crate::verify::checkpoint::{
     collect_raw_ptr_deref_checkpoints, collect_static_mut_checkpoints,
 };
@@ -508,12 +508,6 @@ fn call_write_access_properties<'tcx>(
     if let Some(index) = call_write::write_target_arg(tcx, Some(callee)) {
         writes.insert(index);
     }
-    // `ptr::swap_nonoverlapping` writes both pointers, but its byte-chunk
-    // implementation hides the writes from MIR tracing.
-    let swaps_nonoverlapping = diagnostic_api::is_ptr_swap_nonoverlapping(tcx, callee);
-    if swaps_nonoverlapping {
-        writes.extend([0, 1]);
-    }
     if writes.is_empty() {
         writes.extend(
             call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func)
@@ -569,8 +563,7 @@ fn call_write_access_properties<'tcx>(
                     pointer_copy::copy_flow(tcx, callee)
                         .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
                         .map(|_| 2)
-                })
-                .or_else(|| swaps_nonoverlapping.then_some(2));
+                });
             write_access_property(pointer_arg, count_arg)
         })
         .collect()
@@ -997,15 +990,19 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     }
 
     fn crate_name_matches(&self, def_id: DefId) -> bool {
-        self.config.filter.crate_filter.as_deref().is_none_or(|filter| {
-            target_filter::crate_name_matches(self.tcx, def_id.krate, filter)
-        })
+        self.config
+            .filter
+            .crate_filter
+            .as_deref()
+            .is_none_or(|filter| target_filter::crate_name_matches(self.tcx, def_id.krate, filter))
     }
 
     fn module_path_matches(&self, def_id: DefId) -> bool {
-        self.config.filter.module_filter.as_deref().is_none_or(|filter| {
-            target_filter::module_path_matches(self.tcx, def_id, filter)
-        })
+        self.config
+            .filter
+            .module_filter
+            .as_deref()
+            .is_none_or(|filter| target_filter::module_path_matches(self.tcx, def_id, filter))
     }
 
     pub(crate) fn check_module_filter_result(&self) {

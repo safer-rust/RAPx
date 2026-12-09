@@ -5,6 +5,7 @@ use rustc_middle::{
 };
 use z3::ast::Int;
 
+use crate::contract::type_invariants::has_json_type_invariants;
 use crate::def_ids::strips_to_maybe_uninit;
 use crate::limit::ARRAY_LENGTH_LIMIT;
 use crate::util::mir_utils;
@@ -209,7 +210,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
         // Reference validity is independent of whether its contents are initialized.
         let facts = ValueFacts {
-            read_only: shared_ref_is_read_only(ty),
+            read_only: shared_ref_is_read_only(self.tcx, ty),
             non_null: true,
             init: initialized,
             in_bounds: true,
@@ -263,6 +264,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
 
         self.materialize_referent_fields(local, pointee_ty);
+        if has_json_type_invariants(self.tcx, pointee_ty) {
+            // The referent's declared initialized prefix also applies through a reference.
+            self.assert_value_invariants(local);
+        }
+        let invariants = self.bounded_init_invariants(pointee_ty);
+        if !invariants.is_empty() {
+            self.assert_invariants_on_local(local, invariants);
+        }
+        self.assert_nested_bounded_init_invariants_for_value(local, pointee_ty);
         self.init_slice_iter_param(local);
     }
 }

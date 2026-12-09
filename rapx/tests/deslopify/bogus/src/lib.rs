@@ -112,3 +112,20 @@ fn cfg_and_dead() -> usize {
     let value = 0usize;
     if value == 1 { 9 } else { platform }
 }
+
+struct NestedRule { spec: NestedSpec }
+enum NestedSpec { Other, Artifact(NestedCheck) }
+enum NestedCheck { Line, Diff, Command, Unsupported }
+
+fn nested_enum_variant(rule: &NestedRule) -> usize {
+    if matches!(rule.spec, NestedSpec::Artifact(NestedCheck::Unsupported)) {
+        return 1;
+    }
+    2
+}
+
+enum ResponseError { Server { status_code: u16 }, Other }
+
+fn response_status(err: ResponseError) -> usize {
+    if matches!(err, ResponseError::Server { status_code: 409 }) { 1 } else { 0 }
+}

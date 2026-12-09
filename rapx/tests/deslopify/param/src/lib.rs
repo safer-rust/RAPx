@@ -8,6 +8,8 @@ fn use_params(mut write_only: usize, unused: usize, read: usize) -> usize {
     read
 }
 
+pub fn public_callback_arg(_prefix: &str) {}
+
 fn ignored_generic<T: Copy>(unused: T, input: usize, transform: impl Fn(usize) -> usize) -> usize {
     transform(input)
 }

@@ -22,6 +22,9 @@ pub fn run() {
 
 fn cargo_check(dir: &Utf8Path) {
     // always clean before check due to outdated except `RAPX_CLEAN` is false
+    if args::rap_clean() {
+        rap_info!("Cleaning Cargo workspace before analysis: {dir}");
+    }
     cargo_clean(dir, args::rap_clean());
 
     rap_trace!("cargo check in package folder {dir}");
@@ -61,6 +64,7 @@ fn cargo_check(dir: &Utf8Path) {
 
     rap_trace!("Command is: {:?}.", cmd);
 
+    rap_info!("Running cargo check for analysis: {dir}");
     let mut child = cmd.spawn().expect("Could not run cargo check.");
     if !child.wait().unwrap().success() {
         rap_error_and_exit("Finished with non-zero exit code.");
@@ -68,6 +72,9 @@ fn cargo_check(dir: &Utf8Path) {
 
     // Run `cargo clean` again to avoid polluting
     // the output of `cargo check`
+    if args::rap_clean() {
+        rap_info!("Cleaning Cargo workspace after analysis: {dir}");
+    }
     cargo_clean(dir, args::rap_clean());
 }
 

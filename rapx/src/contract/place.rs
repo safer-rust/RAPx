@@ -190,14 +190,15 @@ pub(crate) fn bind_call_property<'tcx>(
     }
 }
 
-/// Rebind every place in a struct invariant to a MIR local.
-pub(crate) fn rebind_property_place<'tcx>(property: &mut Property<'tcx>, local: Local) {
-    map_property_places(property, &mut |base| {
-        *base = PlaceBase::Local(local.as_usize())
+/// Rebind a nested struct invariant to a MIR local and its containing fields.
+pub(crate) fn rebind_property_place_at<'tcx>(property: &mut Property<'tcx>, local: Local, fields: &[usize]) {
+    map_property_places(property, &mut |place| {
+        place.base = PlaceBase::Local(local.as_usize());
+        place.projections.splice(0..0, fields.iter().copied().map(|index| ContractProjection::Field { index }));
     });
 }
 
-fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut(&mut PlaceBase)) {
+fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut(&mut ContractPlace)) {
     match property {
         Property::Atom(atom) => {
             for arg in &mut atom.args {
@@ -228,9 +229,9 @@ fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut
     }
 }
 
-fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mut PlaceBase)) {
+fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mut ContractPlace)) {
     match expr {
-        ContractExpr::Place(cp) => map(&mut cp.base),
+        ContractExpr::Place(cp) => map(cp),
         ContractExpr::Len(inner, _)
         | ContractExpr::IsEmpty(inner, _)
         | ContractExpr::Unary { expr: inner, .. } => map_expr_places(inner, map),

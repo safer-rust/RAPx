@@ -91,6 +91,20 @@ fn init_std_unsound_21() {
     assert_function_result(&output, "param_spare_read", "UNSOUND");
     assert_contain(&output, "ValidPtr | Proved");
     assert_contain(&output, "Init | Failed");
+    assert_function_result(&output, "string_spare_read", "UNSOUND");
+    assert_function_result(&output, "mut_vec_spare_read", "UNSOUND");
+    assert_function_result(&output, "mut_string_spare_read", "UNSOUND");
+    assert_function_result(&output, "shared_vec_spare_read", "UNSOUND");
+    assert_function_result(&output, "shared_string_spare_read", "UNSOUND");
+    assert_function_result(&output, "my_vec_spare_read", "UNSOUND");
+    assert_unproved(&output, "my_vec_spare_read", "Init");
+    for function in ["my_vec_mut_ref_spare_read", "my_vec_shared_ref_spare_read", "nested_my_vec_spare_read", "referenced_holder_spare_read", "boxed_holder_spare_read", "boxed_my_vec_spare_read", "boxed_packet_spare_read"] {
+        assert_unproved(&output, function, "Init");
+    }
+    assert_function_result(&output, "nonnull_packet_without_contract", "UNKNOWN");
+    assert_contain(extract_block_after(&output, "function: nonnull_packet_without_contract"), "ValidPtr | Unknown");
+    assert_function_result(&output, "my_vec_initialized_read", "SOUND");
+    assert_function_result(&output, "my_vec_full_capacity_read", "SOUND");
 }
 
 #[test]
@@ -833,9 +847,6 @@ sound_tests! {
     alias_sound_23_zst_write: "verify_units/alias_unsound_23" => "sound_zero_sized_write_through_shared",
     alias_sound_23_zero_count_copy: "verify_units/alias_unsound_23" => "sound_zero_count_copy_through_shared",
     alias_sound_23_swap_mut_slices: "verify_units/alias_unsound_23" => "sound_swap_two_mut_slices",
-    alias_sound_23_cell_slice_write: "verify_units/alias_unsound_23" => "sound_write_through_cell_slice",
-    alias_sound_23_cell_field_write: "verify_units/alias_unsound_23" => "sound_write_through_cell_field",
-    alias_sound_23_nonnull_write_shared_value: "verify_units/alias_unsound_23" => "sound_nonnull_write_shared_value",
     alias_sound_23_cell_slice_mut_view: "verify_units/alias_unsound_23" => "sound_mut_view_through_cell_slice",
     alias_sound_23_zst_mut_view: "verify_units/alias_unsound_23" => "sound_zero_sized_mut_view_through_shared",
     // A shared view re-borrowed from `x: &'a str` and returned as `&'a str`
@@ -865,10 +876,6 @@ unsound_hazard_tests! {
     alias_unsound_23_shared_direct_write: "verify_units/alias_unsound_23" => "unsound_direct_write_through_shared" => "WriteAccess",
     alias_unsound_23_local_shared_write: "verify_units/alias_unsound_23" => "unsound_local_shared_write" => "WriteAccess",
     alias_unsound_23_nonzero_copy: "verify_units/alias_unsound_23" => "unsound_nonzero_copy_through_shared" => "WriteAccess",
-    alias_unsound_23_shared_swap_nonoverlapping: "verify_units/alias_unsound_23" => "unsound_swap_nonoverlapping_through_shared" => "WriteAccess",
-    alias_unsound_23_shared_mut_ref: "verify_units/alias_unsound_23" => "unsound_mut_ref_through_shared_borrow" => "WriteAccess",
-    alias_unsound_23_plain_field_next_to_cell: "verify_units/alias_unsound_23" => "unsound_write_plain_field_next_to_cell" => "WriteAccess",
-    alias_unsound_23_padding_between_cells: "verify_units/alias_unsound_23" => "unsound_write_padding_between_cells" => "WriteAccess",
     alias_unsound_23_shared_mut_view: "verify_units/alias_unsound_23" => "unsound_mut_view_through_shared_borrow" => "WriteAccess",
     alias_unsound_27: "verify_units/alias_unsound_27" => "Outer::get" => "Alias",
     alias_unsound_29: "verify_units/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",

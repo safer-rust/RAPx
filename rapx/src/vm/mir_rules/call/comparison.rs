@@ -175,11 +175,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .or_else(|| self.byte_slice_const_eq(right, left))
     }
 
-    fn borrowed_comparison_value<'a>(&'a self, value: &'a VmValue<'z3, 'tcx>) -> &'a VmValue<'z3, 'tcx> {
-        if !matches!(value.ty.kind(), TyKind::Ref(..)) { return value; }
-        if value.provenance.as_ref().and_then(|p| p.offset.simplify().as_u64()) != Some(0) { return value; }
-        let Some(id) = value.provenance_alloc_id() else { return value };
-        let Some(stored_ty) = self.alloc(id).element_ty.as_ty() else { return value };
+    fn borrowed_comparison_value<'a>(
+        &'a self,
+        value: &'a VmValue<'z3, 'tcx>,
+    ) -> &'a VmValue<'z3, 'tcx> {
+        if !matches!(value.ty.kind(), TyKind::Ref(..)) {
+            return value;
+        }
+        if value
+            .provenance
+            .as_ref()
+            .and_then(|p| p.offset.simplify().as_u64())
+            != Some(0)
+        {
+            return value;
+        }
+        let Some(id) = value.provenance_alloc_id() else {
+            return value;
+        };
+        let Some(stored_ty) = self.alloc(id).element_ty.as_ty() else {
+            return value;
+        };
         self.load_value(id, stored_ty, &[]).unwrap_or(value)
     }
 

@@ -89,6 +89,7 @@ fn deslopify_param() {
     );
     assert_not_contain(&output, "cfg_body_fallback contains redundant parameters:");
     assert_not_contain(&output, "cfg_test_seam contains redundant parameters:");
+    assert_not_contain(&output, "public_callback_arg contains redundant parameters:");
     assert_contain(&output, "cfg_mixed_unused contains redundant parameters:");
     assert_contain(
         &output,
@@ -130,6 +131,8 @@ fn deslopify_bogus() {
     assert_contain(&output, "dead_branch_after_loop contains unreachable blocks");
     assert_not_contain(&output, "branch_reached_on_later_iteration contains unreachable blocks");
     assert_not_contain(&output, "loop_branch_written_through_borrow contains unreachable blocks");
+    assert_not_contain(&output, "nested_enum_variant contains unreachable blocks");
+    assert_not_contain(&output, "response_status contains unreachable blocks");
     assert_not_contain(&output, "cfg_only contains unreachable blocks");
     assert_not_contain(&output, "cfg_negated contains unreachable blocks");
     assert_not_contain(&output, "cfg_combined contains unreachable blocks");

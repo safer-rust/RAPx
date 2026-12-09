@@ -35,12 +35,15 @@ pub(crate) struct TargetFilter<'a> {
 
 impl TargetFilter<'_> {
     pub(crate) fn crate_matches(self, tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
-        self.crate_name.is_none_or(|name| crate_name_matches(tcx, krate, name))
+        self.crate_name
+            .is_none_or(|name| crate_name_matches(tcx, krate, name))
     }
 
     pub(crate) fn matches(self, tcx: TyCtxt<'_>, def_id: DefId) -> bool {
         self.crate_matches(tcx, def_id.krate)
-            && self.module_path.is_none_or(|path| module_path_matches(tcx, def_id, path))
+            && self
+                .module_path
+                .is_none_or(|path| module_path_matches(tcx, def_id, path))
     }
 }
 
@@ -54,12 +57,12 @@ pub(crate) fn module_path_matches(tcx: TyCtxt<'_>, def_id: DefId, filter: &str) 
     let matches = |path: &str| {
         path == filter
             || path.starts_with(&format!("{filter}::"))
-            || filter.strip_prefix(&crate_prefix).is_some_and(|inner| {
-                path == inner || path.starts_with(&format!("{inner}::"))
-            })
-            || path.strip_prefix(&crate_prefix).is_some_and(|inner| {
-                inner == filter || inner.starts_with(&format!("{filter}::"))
-            })
+            || filter
+                .strip_prefix(&crate_prefix)
+                .is_some_and(|inner| path == inner || path.starts_with(&format!("{inner}::")))
+            || path
+                .strip_prefix(&crate_prefix)
+                .is_some_and(|inner| inner == filter || inner.starts_with(&format!("{filter}::")))
     };
     matches(&tcx.def_path_str(def_id))
         || (matches!(tcx.def_kind(def_id), DefKind::Impl { .. })

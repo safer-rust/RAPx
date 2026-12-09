@@ -59,8 +59,8 @@ use analysis::{
     safety_flow::SafetyFlowAnalysis,
 };
 use rustc_ast::ast;
-use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_driver::{Callbacks, Compilation};
+use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface::{self, Compiler};
 use rustc_middle::{ty::TyCtxt, util::Providers};
 use std::path::PathBuf;
@@ -142,7 +142,9 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
         Commands::Check(args) => {
             let check_all = args.uaf.is_none() && !args.mleak;
             let filter = args.filter.as_filter();
-            if let Some(name) = filter.crate_name && !filter.crate_matches(tcx, LOCAL_CRATE) {
+            if let Some(name) = filter.crate_name
+                && !filter.crate_matches(tcx, LOCAL_CRATE)
+            {
                 rap_warn!("[rapx::check] --crate \"{name}\" matched no targets");
                 return;
             }

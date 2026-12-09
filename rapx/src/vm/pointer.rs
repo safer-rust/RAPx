@@ -32,7 +32,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Distance in elements between pointers into one allocation.
     /// Use tracked element indices before dividing byte offsets by element size.
-    pub(crate) fn pointer_element_distance(&self, ptr: &VmValue<'z3, 'tcx>, end: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn pointer_element_distance(
+        &self,
+        ptr: &VmValue<'z3, 'tcx>,
+        end: &VmValue<'z3, 'tcx>,
+    ) -> Option<Int<'z3>> {
         let pp = ptr.provenance.as_ref()?;
         let ep = end.provenance.as_ref()?;
         if pp.alloc_id != ep.alloc_id {
@@ -44,14 +48,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let elem_of = |p: &Provenance<'z3>| -> Option<Int<'z3>> {
             match &p.offset_kind {
                 Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
-                Some(OffsetKind::Field) | None if p.offset.simplify().as_u64() == Some(0) => Some(self.int(0)),
+                Some(OffsetKind::Field) | None if p.offset.simplify().as_u64() == Some(0) => {
+                    Some(self.int(0))
+                }
                 _ => None,
             }
         };
         let same_stride = match (&pp.offset_kind, &ep.offset_kind) {
-            (Some(OffsetKind::Element { stride: left, .. }), Some(OffsetKind::Element { stride: right, .. })) => {
-                left.simplify() == right.simplify()
-            }
+            (
+                Some(OffsetKind::Element { stride: left, .. }),
+                Some(OffsetKind::Element { stride: right, .. }),
+            ) => left.simplify() == right.simplify(),
             _ => true,
         };
         if same_stride && let (Some(pe), Some(ee)) = (elem_of(pp), elem_of(ep)) {
@@ -59,7 +66,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let size = self.pointer_element_size(ptr)?;
         let positive = size.simplify().as_u64().is_some_and(|size| size > 0)
-            || self.path_state.constraints.term_caches.non_zst.contains(&size)
+            || self
+                .path_state
+                .constraints
+                .term_caches
+                .non_zst
+                .contains(&size)
             || self.path_implies(&size.gt(&self.int(0)));
         if !positive {
             return None;
@@ -69,7 +81,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Compare same-allocation pointers through their element indices when the stride is positive.
-    pub(crate) fn pointer_index_comparison(&mut self, op: BinOp, lhs: &VmValue<'z3, 'tcx>, rhs: &VmValue<'z3, 'tcx>) -> Option<Bool<'z3>> {
+    pub(crate) fn pointer_index_comparison(
+        &mut self,
+        op: BinOp,
+        lhs: &VmValue<'z3, 'tcx>,
+        rhs: &VmValue<'z3, 'tcx>,
+    ) -> Option<Bool<'z3>> {
         if !matches!(op, BinOp::Eq | BinOp::Ne) {
             return None;
         }
@@ -80,32 +97,60 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let pointee = mir_utils::pointee_ty(lhs.ty)?;
         if Some(pointee) != mir_utils::pointee_ty(rhs.ty)
-            || !pointee.is_sized(self.tcx, crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id()))
+            || !pointee.is_sized(
+                self.tcx,
+                crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id()),
+            )
         {
             return None;
         }
         let element = |prov: &Provenance<'z3>| match &prov.offset_kind {
             Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
-            None | Some(OffsetKind::Field) if prov.offset.simplify().as_u64() == Some(0) => Some(self.int(0)),
+            None | Some(OffsetKind::Field) if prov.offset.simplify().as_u64() == Some(0) => {
+                Some(self.int(0))
+            }
             _ => None,
         };
         let stride = match (&lp.offset_kind, &rp.offset_kind) {
-            (Some(OffsetKind::Element { stride: left, .. }), Some(OffsetKind::Element { stride: right, .. }))
-                if left.simplify() == right.simplify() => Some(left.clone()),
-            (Some(OffsetKind::Element { stride, .. }), None | Some(OffsetKind::Field)) if element(rp).is_some() => Some(stride.clone()),
-            (None | Some(OffsetKind::Field), Some(OffsetKind::Element { stride, .. })) if element(lp).is_some() => Some(stride.clone()),
+            (
+                Some(OffsetKind::Element { stride: left, .. }),
+                Some(OffsetKind::Element { stride: right, .. }),
+            ) if left.simplify() == right.simplify() => Some(left.clone()),
+            (Some(OffsetKind::Element { stride, .. }), None | Some(OffsetKind::Field))
+                if element(rp).is_some() =>
+            {
+                Some(stride.clone())
+            }
+            (None | Some(OffsetKind::Field), Some(OffsetKind::Element { stride, .. }))
+                if element(lp).is_some() =>
+            {
+                Some(stride.clone())
+            }
             _ => None,
         };
         let stride = stride?;
         let (left, right) = element(lp).zip(element(rp))?;
-        let positive = self.path_state.constraints.term_caches.non_zst.contains(&stride)
+        let positive = self
+            .path_state
+            .constraints
+            .term_caches
+            .non_zst
+            .contains(&stride)
             || self.path_implies(&stride.gt(&self.int(0)));
         if !positive {
             return None;
         }
-        self.path_state.constraints.term_caches.non_zst.insert(stride);
+        self.path_state
+            .constraints
+            .term_caches
+            .non_zst
+            .insert(stride);
         let eq = left._eq(&right);
-        Some(if matches!(op, BinOp::Eq) { eq } else { eq.not() })
+        Some(if matches!(op, BinOp::Eq) {
+            eq
+        } else {
+            eq.not()
+        })
     }
 
     /// Return the pointee of a direct raw-pointer field in a transparent struct.

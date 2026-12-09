@@ -16,12 +16,13 @@ use crate::{
         annotation::get_struct_invariants_from_annotation,
         ensures::get_call_ensures,
         place::{
-            CallArgBinding, bind_call_property, index_access_locals, rebind_property_place,
+            CallArgBinding, bind_call_property, index_access_locals, rebind_property_place_at,
             slice_offset_literal, slice_offset_locals,
         },
         type_invariants::get_type_invariants_from_json,
     },
     def_ids::type_ids,
+    limit::MAX_FIELD_DEPTH,
     util::mir_utils,
     vm::{
         ByteOrder,
@@ -196,7 +197,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if property.for_each().is_none()
                     && let Some(val) = self.contract_target_value(property)
                 {
-                    self.set_owning_for_value(property, val);
+                    self.set_owning_for_value(val);
                 }
                 self.record_for_each_owning(property);
             }
@@ -316,7 +317,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.contract_target_local(property)
                         .and_then(|local| self.local_value(local))
                         .and_then(|value| self.iter_byte_range(value))
-                        .and_then(|(id, start, len, order)| (order == ByteOrder::Forward).then_some((id, start, len)))
+                        .and_then(|(id, start, len, order)| {
+                            (order == ByteOrder::Forward).then_some((id, start, len))
+                        })
                 };
                 if let Some((id, start, len)) = range {
                     self.content_mut(id).facts.utf8_trusted.push((start, len));
@@ -603,11 +606,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     v.facts.align_n = val.facts.align_n.clone();
                 }
                 v.source = val.source;
-                if self.is_vec_buffer_field(local, &field_path)
-                    && let Some(id) = v.provenance_alloc_id()
-                {
-                    self.content_mut(id).facts.init = false;
-                }
                 self.set_field_value(local, field_path, v);
             }
         }
@@ -639,10 +637,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.bound_contract_place_value(place)
     }
 
-    fn is_vec_buffer_field(&self, local: Local, path: &[usize]) -> bool {
-        let ty = self.frame_body().local_decls[local].ty;
-        matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_vec(def.did()))
-            && self.container_ptr_field(ty).as_deref() == Some(path)
+    /// Whether an `Allocated` range extends beyond an `Init` prefix for the same pointer.
+    fn has_partial_init_bound(&self, id: AllocId, address: &Int<'z3>, elem: Ty<'tcx>, count: &Int<'z3>) -> bool {
+        let init_bytes = Int::mul(self.z3_ctx, &[count, &self.size_sym_read(elem)]);
+        self.alloc(id).bounds.iter().any(|bound| match bound {
+            AllocBoundFact::Bytes { address: base, size } => {
+                base == address && !self.path_implies(&size._eq(&init_bytes))
+            }
+            _ => false,
+        })
     }
 
     /// Write a contract target value back to its (possibly field) location.
@@ -827,11 +830,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.tcx,
             adt_def.did(),
         );
-        for inv in &invariants {
-            let mut rebound = inv.clone();
-            rebind_property_place(&mut rebound, dest_local);
-            self.assert_contract_fact(&rebound);
-        }
+        self.assert_invariants_on_local(dest_local, invariants);
     }
 
     /// Assert a pointee ADT's `#[rapx::invariant]` struct invariants directly
@@ -973,21 +972,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let field = self.contract_field_path(property);
-        let vec_buffer = field
-            .as_ref()
-            .is_some_and(|(local, path)| self.is_vec_buffer_field(*local, path));
+        let prefix = property.try_type_arg_at(1).zip(
+            property.args().get(2).and_then(|arg| self.resolve_contract_count(arg)),
+        );
         if let Some(prov) = &val.provenance {
-            if !vec_buffer {
-                self.content_mut(prov.alloc_id).facts.init = true;
-            }
+            let partial = prefix.as_ref().is_some_and(|(elem, count)| {
+                self.has_partial_init_bound(prov.alloc_id, &val.z3_term, *elem, count)
+            });
+            self.content_mut(prov.alloc_id).facts.init = !partial;
             // Retain the declared prefix for bytewise copies of buffers whose
             // capacity can exceed their initialized length (for example Vec).
             if prov.offset.simplify().as_u64() == Some(0)
-                && let Some(elem) = property.try_type_arg_at(1)
-                && let Some(count) = property
-                    .args()
-                    .get(2)
-                    .and_then(|arg| self.resolve_contract_count(arg))
+                && let Some((elem, count)) = prefix.clone()
             {
                 self.content_mut(prov.alloc_id).copied_prefix = Some((elem, count));
             }
@@ -999,7 +995,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.field_value(local, &path).cloned()
             };
             if let Some(mut existing) = existing {
-                if vec_buffer {
+                if prefix.as_ref().is_some_and(|(elem, count)| {
+                    existing.provenance_alloc_id().is_some_and(|id| {
+                        self.has_partial_init_bound(id, &existing.z3_term, *elem, count)
+                    })
+                }) {
                     existing.facts.init = true;
                 } else {
                     self.mark_initialized(&mut existing);
@@ -1014,13 +1014,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Set owning invariant on the target value.
-    fn set_owning_for_value(&mut self, property: &Property<'tcx>, val: VmValue<'z3, 'tcx>) {
+    fn set_owning_for_value(&mut self, val: VmValue<'z3, 'tcx>) {
         if let Some(prov) = &val.provenance {
             self.alloc_mut(prov.alloc_id).owning = Some(val.z3_term.clone());
-            if !self
-                .contract_field_path(property)
-                .is_some_and(|(local, path)| self.is_vec_buffer_field(local, &path))
-            {
+            let partial = self.content(prov.alloc_id).copied_prefix.as_ref().is_some_and(|(elem, count)| {
+                self.has_partial_init_bound(prov.alloc_id, &val.z3_term, *elem, count)
+            });
+            if !partial {
                 self.content_mut(prov.alloc_id).facts.init = true;
             }
         }
@@ -1411,7 +1411,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             ContractExpr::Len(inner, method) => {
                 let val = self.eval_contract_expr_simple_value(inner)?;
                 let local = match &**inner {
-                    ContractExpr::Place(cp) if cp.projections.is_empty() => Some(cp.base.to_local()),
+                    ContractExpr::Place(cp) if cp.projections.is_empty() => {
+                        Some(cp.base.to_local())
+                    }
                     _ => None,
                 };
                 if let Some(method) = method {
@@ -1532,18 +1534,80 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(result) = self.local_value(destination) else {
             return;
         };
-        let mut invariants = match result.ty.kind() {
+        let ty = result.ty;
+        let mut invariants = match ty.kind() {
             TyKind::Adt(adt, _) => get_struct_invariants_from_annotation(self.tcx, adt.did()),
             _ => Vec::new(),
         };
         invariants.extend(get_type_invariants_from_json(
             self.tcx,
-            result.ty,
+            ty,
             PlaceBase::Local(destination.as_usize()),
         ));
+        self.assert_invariants_on_local(destination, invariants);
+        self.assert_nested_bounded_init_invariants_for_value(destination, ty);
+        self.assert_initialized_pointee_invariants(destination);
+    }
+
+    /// Return unconditional invariants that relate an allocation to its initialized prefix.
+    pub(crate) fn bounded_init_invariants(&self, ty: Ty<'tcx>) -> Vec<Property<'tcx>> {
+        let TyKind::Adt(adt, _) = ty.kind() else { return Vec::new() };
+        let invariants = get_struct_invariants_from_annotation(self.tcx, adt.did());
+        let has_pair = invariants.iter().filter(|property| {
+            property.kind() == Some(PropertyKind::Init) && property.args().len() >= 3
+        }).filter_map(Property::target_place).any(|place| {
+            invariants.iter().any(|property| {
+                property.kind() == Some(PropertyKind::Allocated)
+                    && property.args().len() >= 3
+                    && property.target_place() == Some(place)
+            })
+        });
+        if !has_pair { return Vec::new() }
+        invariants.into_iter().filter(|property| {
+            matches!(property, Property::Atom(atom) if atom.kind != PropertyKind::Alias)
+        }).collect()
+    }
+
+    /// Whether this struct or one of its fields declares an initialized prefix.
+    pub(crate) fn contains_bounded_init_invariants(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        if depth >= MAX_FIELD_DEPTH { return false }
+        if !self.bounded_init_invariants(ty).is_empty() { return true }
+        let TyKind::Adt(adt, args) = ty.kind() else { return false };
+        adt.is_struct() && adt.non_enum_variant().fields.iter().any(|field| {
+            self.contains_bounded_init_invariants(mir_utils::field_ty(self.tcx, field, args), depth + 1)
+        })
+    }
+
+    pub(crate) fn assert_nested_bounded_init_invariants_for_value(&mut self, local: Local, ty: Ty<'tcx>) {
+        self.assert_nested_bounded_init_invariants(local, ty, &mut Vec::new());
+    }
+
+    /// Establish allocation ranges before applying initialization guarantees.
+    pub(crate) fn assert_invariants_on_local(&mut self, destination: Local, invariants: Vec<Property<'tcx>>) {
+        self.assert_invariants_on_local_at(destination, &[], invariants);
+    }
+
+    fn assert_invariants_on_local_at(&mut self, destination: Local, fields: &[usize], mut invariants: Vec<Property<'tcx>>) {
+        invariants.sort_by_key(|invariant| invariant.kind() == Some(PropertyKind::Init));
         for mut invariant in invariants {
-            rebind_property_place(&mut invariant, destination);
+            rebind_property_place_at(&mut invariant, destination, fields);
             self.assert_contract_fact(&invariant);
+        }
+    }
+
+    fn assert_nested_bounded_init_invariants(&mut self, local: Local, ty: Ty<'tcx>, fields: &mut Vec<usize>) {
+        if fields.len() >= MAX_FIELD_DEPTH { return }
+        let TyKind::Adt(adt, args) = ty.kind() else { return };
+        if !adt.is_struct() { return }
+        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
+            let field_ty = mir_utils::field_ty(self.tcx, field, args);
+            fields.push(index);
+            let invariants = self.bounded_init_invariants(field_ty);
+            if !invariants.is_empty() {
+                self.assert_invariants_on_local_at(local, fields, invariants);
+            }
+            self.assert_nested_bounded_init_invariants(local, field_ty, fields);
+            fields.pop();
         }
     }
 

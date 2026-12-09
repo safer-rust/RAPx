@@ -12,7 +12,11 @@ use super::diagnostics::{ActiveMirItem, ActiveMirLocation};
 use super::state::{ValueSource, VmExecutor, VmValue};
 
 /// Match generic types in a callee signature with the caller types bound to them.
-fn collect_generic_type_pairs<'tcx>(caller: Ty<'tcx>, callee: Ty<'tcx>, pairs: &mut Vec<(Ty<'tcx>, Ty<'tcx>)>) {
+fn collect_generic_type_pairs<'tcx>(
+    caller: Ty<'tcx>,
+    callee: Ty<'tcx>,
+    pairs: &mut Vec<(Ty<'tcx>, Ty<'tcx>)>,
+) {
     match (caller.kind(), callee.kind()) {
         (_, TyKind::Param(_)) => pairs.push((caller, callee)),
         (TyKind::Ref(_, a, _), TyKind::Ref(_, b, _))
@@ -189,8 +193,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let callee_ty = callee_body.local_decls[Local::from_usize(index + 1)].ty;
                 // The iterator MIR names T with the callee's generic parameter;
                 // its IS_ZST branch and pointer stride must use the caller's layout.
-                let TyKind::Adt(adt, _) = callee_ty.peel_refs().kind() else { continue };
-                if !type_ids::is_std_iter_or_itermut(adt.did()) { continue; }
+                let TyKind::Adt(adt, _) = callee_ty.peel_refs().kind() else {
+                    continue;
+                };
+                if !type_ids::is_std_iter_or_itermut(adt.did()) {
+                    continue;
+                }
                 let mut pairs = Vec::new();
                 collect_generic_type_pairs(caller_ty, callee_ty, &mut pairs);
                 for (caller, callee) in pairs {
@@ -200,8 +208,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let frame = self.enter_frame(callee, body);
         for (ty, size, align) in generic_layouts {
-            self.path_state.constraints.term_caches.sizes.insert(ty, size);
-            self.path_state.constraints.term_caches.aligns.insert(ty, align);
+            self.path_state
+                .constraints
+                .term_caches
+                .sizes
+                .insert(ty, size);
+            self.path_state
+                .constraints
+                .term_caches
+                .aligns
+                .insert(ty, align);
         }
 
         // Collect the caller argument fields from the saved map, so the callee's

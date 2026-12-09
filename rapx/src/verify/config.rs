@@ -1,7 +1,7 @@
 //! Verification command options.
 
-use clap::Args;
 use crate::target_filter::TargetFilterArgs;
+use clap::Args;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum VerifyMode {
