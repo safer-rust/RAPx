@@ -15,7 +15,7 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 
 | Command | What it reports |
 | --- | --- |
-| `cargo rapx deslopify` | Redundant fields and parameters, unused crate-local functions, and unreachable code blocks. |
+| `cargo rapx deslopify` | Redundant fields and parameters, unused crate-local functions, and unreachable code blocks. `--struct` additionally lists unused private structs and single-field wrapper candidates. |
 | `cargo rapx check` | Use-after-free, double-free, and memory leaks. |
 | `cargo rapx audit` | Counts unsafe APIs and audits their `# Safety` documentation. |
 | `cargo rapx verify` | Verifies safety obligations; user-defined unsafe APIs may need additional contract annotations. |

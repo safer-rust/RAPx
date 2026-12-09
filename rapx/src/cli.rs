@@ -25,6 +25,9 @@ pub struct DeslopifyArgs {
     /// Report provably unreachable MIR blocks.
     #[arg(long, short = 'b')]
     pub bogus: bool,
+    /// Report unused private structs and single-field struct candidates.
+    #[arg(long = "struct")]
+    pub structure: bool,
     #[command(flatten)]
     pub filter: crate::target_filter::TargetFilterArgs,
 }
@@ -37,6 +40,7 @@ pub fn normalize_deslopify_flags(args: &mut [String]) {
             "-fn" => "--fn".to_string(),
             "-param" => "--param".to_string(),
             "-bogus" => "--bogus".to_string(),
+            "-struct" => "--struct".to_string(),
             _ => continue,
         };
     }

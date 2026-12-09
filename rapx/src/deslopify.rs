@@ -16,12 +16,13 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_ast::ast::{BinOpKind, LitKind, UnOp};
 use rustc_hir::{
-    Expr, ExprKind, HirId, ItemKind, TraitFn, TraitItemKind, TyKind as HirTyKind,
-    def::DefKind,
+    Expr, ExprKind, HirId, Item, ItemKind, Path as HirPath, TraitFn, TraitItemKind, TyKind as HirTyKind,
+    def::{CtorOf, DefKind, Res},
     def_id::{DefId, LOCAL_CRATE},
     intravisit::{self, Visitor},
 };
 use rustc_middle::{
+    hir::nested_filter,
     middle::codegen_fn_attrs::CodegenFnAttrFlags,
     mir::{BasicBlock, BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind},
     ty::{AssocKind, Ty, TyCtxt, TyKind, TypeckResults},
@@ -193,6 +194,83 @@ fn report_fields(
         }
     }
     found
+}
+
+/// Collect struct references in item signatures and bodies, excluding an impl's own declaration.
+struct StructReferences<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    used: FxHashSet<DefId>,
+    impl_self: Option<HirId>,
+}
+
+impl<'tcx> Visitor<'tcx> for StructReferences<'tcx> {
+    type NestedFilter = nested_filter::OnlyBodies;
+
+    fn maybe_tcx(&mut self) -> TyCtxt<'tcx> { self.tcx }
+
+    fn visit_item(&mut self, item: &'tcx Item<'tcx>) {
+        let previous = self.impl_self;
+        self.impl_self = match &item.kind {
+            ItemKind::Impl(impl_item) => Some(impl_item.self_ty.hir_id),
+            _ => None,
+        };
+        intravisit::walk_item(self, item);
+        self.impl_self = previous;
+    }
+
+    fn visit_path(&mut self, path: &HirPath<'tcx>, id: HirId) {
+        if Some(id) != self.impl_self {
+            match path.res {
+                Res::Def(DefKind::Struct, did) => { self.used.insert(did); }
+                Res::Def(DefKind::Ctor(CtorOf::Struct, _), ctor) => {
+                    if let Some(did) = self.tcx.opt_parent(ctor) { self.used.insert(did); }
+                }
+                Res::Def(DefKind::AssocFn | DefKind::AssocConst, did) => {
+                    if let Some(impl_id) = self.tcx.inherent_impl_of_assoc(did)
+                        && let TyKind::Adt(adt, _) = self.tcx.type_of(impl_id).instantiate_identity().skip_norm_wip().kind()
+                    {
+                        self.used.insert(adt.did());
+                    }
+                }
+                _ => {}
+            }
+        }
+        intravisit::walk_path(self, path);
+    }
+}
+
+fn report_structs(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> (usize, usize) {
+    let mut references = StructReferences { tcx, used: FxHashSet::default(), impl_self: None };
+    tcx.hir_visit_all_item_likes_in_crate(&mut references);
+    let mut defs: Vec<_> = tcx.iter_local_def_id()
+        .filter(|&local| tcx.def_kind(local) == DefKind::Struct)
+        .map(|local| local.to_def_id())
+        .collect();
+    defs.sort_by_key(|did| tcx.def_path_str(*did));
+    let (mut unused, mut single_field) = (0, 0);
+    for did in defs {
+        if !filter.matches(tcx, did) || tcx.def_span(did).from_expansion() { continue; }
+        let adt = tcx.adt_def(did);
+        if !references.used.contains(&did) && !tcx.effective_visibilities(()).is_reachable(did.expect_local()) {
+            let title = format!("[deslopify] {} is an unused struct in this build", tcx.def_path_str(did));
+            report_source_span(tcx, &title, "unused struct", tcx.def_span(did));
+            unused += 1;
+            continue;
+        }
+        let fields = &adt.non_enum_variant().fields;
+        let repr = adt.repr();
+        if fields.len() != 1 || !repr.rust() || repr.packed() || repr.align.is_some() { continue; }
+        let field = fields.iter().next().unwrap();
+        if matches!(tcx.type_of(field.did).instantiate_identity().skip_norm_wip().kind(),
+            TyKind::Adt(inner, _) if inner.is_phantom_data() || type_ids::is_phantom_pinned(inner.did()))
+        {
+            continue;
+        }
+        let title = format!("[deslopify] {} has one field; review the wrapper", tcx.def_path_str(did));
+        report_source_span(tcx, &title, "single-field struct candidate", tcx.def_span(field.did));
+        single_field += 1;
+    }
+    (unused, single_field)
 }
 
 fn report_params(tcx: TyCtxt<'_>, def_id: DefId, args: &[Access]) -> usize {
@@ -1095,7 +1173,7 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
         rap_warn!("[deslopify] --crate \"{name}\" matched no targets");
         return;
     }
-    let all = !args.field && !args.function && !args.param && !args.bogus;
+    let all = !args.field && !args.function && !args.param && !args.bogus && !args.structure;
     let fields_enabled = all || args.field;
     let functions_enabled = all || args.function;
     let params_enabled = all || args.param;
@@ -1173,11 +1251,14 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         0
     };
+    let (unused_structs, single_field_structs) = if args.structure { report_structs(tcx, filter) } else { (0, 0) };
     rap_info!(
-        "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks",
+        "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks, {} unused structs, {} single-field struct candidates",
         field_count,
         function_count,
         param_count,
-        bogus_count
+        bogus_count,
+        unused_structs,
+        single_field_structs
     );
 }

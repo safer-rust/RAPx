@@ -34,6 +34,22 @@ fn deslopify_field() {
 }
 
 #[test]
+fn deslopify_struct() {
+    let output = run_with_args("deslopify/structure", &["deslopify", "-struct"]);
+    assert_contain(&output, "Unused is an unused struct in this build");
+    assert_contain(&output, "UnusedWithImpl is an unused struct in this build");
+    assert_contain(&output, "Marker is an unused struct in this build");
+    assert_not_contain(&output, "SignatureUse is an unused struct");
+    for name in ["Single", "TupleSingle", "Associated", "PublicSingle"] {
+        assert_contain(&output, &format!("{name} has one field; review the wrapper"));
+    }
+    for name in ["StableLayout", "Transparent", "Marker"] {
+        assert_not_contain(&output, &format!("{name} has one field"));
+    }
+    assert_contain(&output, "3 unused structs, 4 single-field struct candidates");
+}
+
+#[test]
 fn deslopify_param() {
     let output = run_with_args("deslopify/param", &["deslopify", "-param"]);
     assert_contain(
