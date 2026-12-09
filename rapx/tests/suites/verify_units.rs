@@ -84,6 +84,33 @@ fn vm_state_precision_01() {
     }
 }
 
+// Regression coverage for issue #375.
+#[test]
+fn init_std_unsound_21() {
+    let output = run_with_args("verify_units/init_std_unsound_21", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "param_spare_read", "UNSOUND");
+    assert_contain(&output, "ValidPtr | Proved");
+    assert_contain(&output, "Init | Failed");
+}
+
+#[test]
+fn validptr_unsound_11() {
+    let release = &["verify", "--mode", "targeted", "--", "--release"];
+    for mode in [CMD_VERIFY_TARGETED, release.as_slice()] {
+        let output = run_with_args("verify_units/validptr_unsound_11", mode);
+        assert_function_result(&output, "input_drop_read", "UNSOUND");
+        assert_contain(&output, "ValidPtr | Failed");
+    }
+}
+
+#[test]
+fn init_std_sound_09() {
+    let output = run_with_args("verify_units/init_std_sound_09", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "header_read_inside", "SOUND");
+    assert_contain(&output, "ValidPtr | Proved");
+    assert_contain(&output, "Init | Proved");
+}
+
 #[test]
 fn vm_numeric_semantics_01() {
     let modes: [&[&str]; 2] = [

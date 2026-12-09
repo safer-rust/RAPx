@@ -15,11 +15,11 @@ use z3::{
     ast::{Array, Ast, Bool, Int},
 };
 
-use super::{ByteOrder, integer};
 use super::state::{
     ARRAY_INDEX_MAX, AllocBoundFact, AllocId, AllocKind, Allocation, ElementTy, MemoryContent,
-    MemoryEvent, MemoryUnit, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    MemoryEvent, MemoryUnit, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
+use super::{ByteOrder, integer};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn enable_memory_events(&mut self) {
@@ -153,13 +153,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         if type_ids::is_maybe_uninit_type(def.did()))
                 });
             (content.facts.init && !maybe_uninit)
-                || (prov.offset.simplify().as_u64() == Some(0)
-                    && content
-                        .copied_prefix
-                        .as_ref()
-                        .is_some_and(|(ty, copied_count)| {
-                            *ty == pointee_ty && self.path_implies(&count.z3_term.le(copied_count))
-                        }))
+                || self.initialized_prefix_covers(prov, pointee_ty, &count.z3_term)
         }) || source_value.as_ref().is_some_and(|value| {
             value.facts.init && (source.provenance.is_none() || concrete_count == Some(1))
         });
@@ -194,6 +188,59 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if concrete_count == Some(1) {
             self.write_through_pointer(target, Vec::new(), copied);
         }
+    }
+
+    /// Check a typed access against a guaranteed initialized prefix. Matching
+    /// element types avoids treating padding in initialized values as initialized bytes.
+    pub(crate) fn initialized_prefix_covers(
+        &self,
+        prov: &Provenance<'z3>,
+        ty: Ty<'tcx>,
+        count: &Int<'z3>,
+    ) -> bool {
+        let Some((prefix_ty, len)) = &self.content(prov.alloc_id).copied_prefix else {
+            return false;
+        };
+        if *prefix_ty != ty {
+            return false;
+        }
+        let stride = self.size_sym_read(ty).simplify();
+        let offset = prov.offset.simplify();
+        // The allocator-copy summary can describe a byte count derived from
+        // a typed copy. Its legacy base-only rule does not track padding at
+        // interior offsets.
+        if offset.as_u64() != Some(0)
+            && matches!(self.alloc(prov.alloc_id).kind, AllocKind::Allocator { .. })
+        {
+            return false;
+        }
+        let index = if offset.as_u64() == Some(0) {
+            self.int(0)
+        } else if stride.as_u64() == Some(1) {
+            offset
+        } else if let (Some(bytes), Some(width)) = (offset.as_u64(), stride.as_u64()) {
+            if width == 0 || bytes % width != 0 {
+                return false;
+            }
+            self.int(bytes / width)
+        } else if let Some(OffsetKind::Element {
+            index,
+            stride: recorded,
+        }) = &prov.offset_kind
+            && recorded.simplify() == stride
+            && (index * &stride).simplify() == offset
+        {
+            // Field projections may change the actual byte offset. Only use
+            // the index hint when it describes that same address.
+            index.clone()
+        } else {
+            return false;
+        };
+        let zero = self.int(0);
+        self.path_implies(&Bool::and(
+            self.z3_ctx,
+            &[&index.ge(&zero), &count.ge(&zero), &(index + count).le(len)],
+        ))
     }
 
     /// Copy a prefix into raw allocator storage without initializing spare capacity.

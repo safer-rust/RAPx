@@ -196,7 +196,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if property.for_each().is_none()
                     && let Some(val) = self.contract_target_value(property)
                 {
-                    self.set_owning_for_value(val);
+                    self.set_owning_for_value(property, val);
                 }
                 self.record_for_each_owning(property);
             }
@@ -603,6 +603,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     v.facts.align_n = val.facts.align_n.clone();
                 }
                 v.source = val.source;
+                if self.is_vec_buffer_field(local, &field_path)
+                    && let Some(id) = v.provenance_alloc_id()
+                {
+                    self.content_mut(id).facts.init = false;
+                }
                 self.set_field_value(local, field_path, v);
             }
         }
@@ -632,6 +637,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn contract_target_value(&self, property: &Property<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
         let place = property.target_place()?;
         self.bound_contract_place_value(place)
+    }
+
+    fn is_vec_buffer_field(&self, local: Local, path: &[usize]) -> bool {
+        let ty = self.frame_body().local_decls[local].ty;
+        matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_vec(def.did()))
+            && self.container_ptr_field(ty).as_deref() == Some(path)
     }
 
     /// Write a contract target value back to its (possibly field) location.
@@ -961,8 +972,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if is_maybe_uninit {
             return;
         }
+        let field = self.contract_field_path(property);
+        let vec_buffer = field
+            .as_ref()
+            .is_some_and(|(local, path)| self.is_vec_buffer_field(*local, path));
         if let Some(prov) = &val.provenance {
-            self.content_mut(prov.alloc_id).facts.init = true;
+            if !vec_buffer {
+                self.content_mut(prov.alloc_id).facts.init = true;
+            }
             // Retain the declared prefix for bytewise copies of buffers whose
             // capacity can exceed their initialized length (for example Vec).
             if prov.offset.simplify().as_u64() == Some(0)
@@ -975,14 +992,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 self.content_mut(prov.alloc_id).copied_prefix = Some((elem, count));
             }
         }
-        if let Some((local, path)) = self.contract_field_path(property) {
+        if let Some((local, path)) = field {
             let existing = if path.is_empty() {
                 self.local_value(local).cloned()
             } else {
                 self.field_value(local, &path).cloned()
             };
             if let Some(mut existing) = existing {
-                self.mark_initialized(&mut existing);
+                if vec_buffer {
+                    existing.facts.init = true;
+                } else {
+                    self.mark_initialized(&mut existing);
+                }
                 if path.is_empty() {
                     self.set_local(local, existing);
                 } else {
@@ -993,10 +1014,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Set owning invariant on the target value.
-    fn set_owning_for_value(&mut self, val: VmValue<'z3, 'tcx>) {
+    fn set_owning_for_value(&mut self, property: &Property<'tcx>, val: VmValue<'z3, 'tcx>) {
         if let Some(prov) = &val.provenance {
             self.alloc_mut(prov.alloc_id).owning = Some(val.z3_term.clone());
-            self.content_mut(prov.alloc_id).facts.init = true;
+            if !self
+                .contract_field_path(property)
+                .is_some_and(|(local, path)| self.is_vec_buffer_field(local, &path))
+            {
+                self.content_mut(prov.alloc_id).facts.init = true;
+            }
         }
     }
 

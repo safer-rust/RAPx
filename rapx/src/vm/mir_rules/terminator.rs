@@ -1,4 +1,5 @@
 use crate::compat::MirTerminatorExt as _;
+use crate::def_ids::{diagnostic_api, type_ids};
 use rustc_middle::mir::{
     BasicBlock, Body, Operand, Place, StatementKind, SwitchTargets, TerminatorKind,
 };
@@ -198,7 +199,19 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
         .copied()
     {
         let is_param = place.local.as_usize() <= state.frame_body().arg_count;
-        let owner = if is_param {
+        let local_ty = state.frame_body().local_decls[place.local].ty;
+        let is_vec = |ty: rustc_middle::ty::Ty<'_>| {
+            matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(def, _)
+                if type_ids::is_std_vec(def.did()))
+        };
+        let vec_param = place.projection.is_empty() && is_vec(local_ty);
+        // In the MIR for mem::drop<T>, the formal can still have type T.
+        // The actual owner recorded in the caller frame gives its concrete type.
+        let consuming_param = place.projection.is_empty()
+            && (vec_param || diagnostic_api::is_drop(state.tcx, state.current_def_id()));
+        let owner = if !is_param || vec_param {
+            Some((alloc_id, local_ty, place.local))
+        } else {
             state.path_state.caller_frames.last().and_then(|saved| {
                 let crate::contract::place::CallArgBinding::Local(source) = saved
                     .postcondition_args
@@ -211,14 +224,9 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
                 let ty = state.frame_local_ty(&saved.frame, source);
                 Some((header, ty, source))
             })
-        } else {
-            Some((
-                alloc_id,
-                state.frame_body().local_decls[place.local].ty,
-                place.local,
-            ))
         };
         if let Some((header, ty, source)) = owner {
+            let drops_vec_buffer = consuming_param && is_vec(ty);
             for path in state.container_ptr_fields(ty) {
                 let Some((owner_ty, owning)) = state.pointer_ownership_at_path(ty, &path) else {
                     continue;
@@ -237,8 +245,13 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
                         state.store_value(header, ty, path, field);
                     }
                     state.alloc_mut(header).dead = true;
-                } else if !is_param {
-                    state.record_memory_drop(data_id, source);
+                } else if !is_param || drops_vec_buffer {
+                    let backing = if drops_vec_buffer {
+                        state.root_alloc(data_id)
+                    } else {
+                        data_id
+                    };
+                    state.record_memory_drop(backing, source);
                     dropped_data = true;
                 }
             }
