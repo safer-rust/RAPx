@@ -951,6 +951,13 @@ impl<'tcx> Visitor<'tcx> for InactiveCfgArms {
                 self.0.push(then.span);
             }
         }
+        if let ExprKind::Match(_, arms, _) = expr.kind {
+            for arm in arms {
+                if arm.guard.is_some_and(|guard| cfg_bool(guard) == Some(false)) {
+                    self.0.push(arm.body.span);
+                }
+            }
+        }
         intravisit::walk_expr(self, expr);
     }
 }
