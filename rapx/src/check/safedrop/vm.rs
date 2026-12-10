@@ -130,7 +130,8 @@ fn recover_opaque_call<'z3, 'tcx>(
 }
 
 pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) {
-    let config = Config::new();
+    let mut config = Config::new();
+    config.set_timeout_msec(crate::limit::Z3_TIMEOUT_MS);
     let context = Context::new(&config);
     let body = tcx.optimized_mir(def_id);
     let mut bugs = BugRecords::new();
@@ -168,7 +169,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
         for state in &states {
             let trace = state.memory_events().expect("memory trace enabled");
             let mut events: Vec<_> = trace.iter().filter_map(classify_event).collect();
-            if let Some(&last) = path.last() {
+            if !state.inline_truncated() && let Some(&last) = path.last() {
                 record_dangling_exit(state, body, last, &mut events);
             }
             collect_events(&events, body, &mut bugs);

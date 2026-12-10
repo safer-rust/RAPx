@@ -149,9 +149,11 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 return;
             }
             if args.uaf.is_some() || check_all {
+                rap_info!("[rapx::check] Use-after-free detection");
                 SafeDrop::new(tcx).start_filtered(filter);
             }
             if args.mleak || check_all {
+                rap_info!("[rapx::check] Memory leakage detection");
                 rCanary::new(tcx).start_filtered(filter);
             }
         }

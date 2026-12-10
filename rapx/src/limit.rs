@@ -65,6 +65,9 @@ pub(crate) const MAX_INLINE_DEPTH: usize = 8;
 /// Fallback block visits when an instantiated array's length cannot be recovered.
 pub(crate) const MAX_INLINE_BLOCK_VISITS: usize = 8;
 
+/// Maximum MIR items replayed in one SafeDrop inlined callee.
+pub(crate) const MAX_INLINE_MIR_ITEMS: usize = 512;
+
 /// Maximum number of trait impls or generic type combinations analyzed.
 /// Overridable via the `--trait-impl-limit` CLI flag. A call whose trait has
 /// more impls than this is truncated to the first `n` (an under-approximation).

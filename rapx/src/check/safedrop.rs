@@ -1,10 +1,11 @@
 mod bug_records;
 mod vm;
 
-use rustc_hir::{def::DefKind, def_id::DefId};
+use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
 use crate::analysis::path::default::PathAnalyzer;
+use crate::check::target::CheckTargetCollector;
 use crate::target_filter::TargetFilter;
 use crate::util::source::get_fn_name;
 
@@ -22,15 +23,8 @@ impl<'tcx> SafeDrop<'tcx> {
 
     pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>) {
         let mut path_analyzer = PathAnalyzer::new(self.tcx, false);
-        rap_info!("================================");
-        let mir_keys = self.tcx.mir_keys(());
-        for local_def_id in mir_keys {
-            let def_id = local_def_id.to_def_id();
-            if filter.matches(self.tcx, def_id)
-                && matches!(self.tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
-            {
-                query_safedrop(self.tcx, def_id, &mut path_analyzer);
-            }
+        for def_id in CheckTargetCollector::new(self.tcx, filter).safedrop_targets() {
+            query_safedrop(self.tcx, def_id, &mut path_analyzer);
         }
     }
 }

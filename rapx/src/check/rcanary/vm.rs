@@ -2,13 +2,14 @@
 //! converted to a raw pointer or reference.
 
 use crate::analysis::path::default::PathAnalyzer;
+use crate::check::target::{CheckTargetCollector, is_ownership_release_call};
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::def_ids::{diagnostic_api, type_ids};
 use crate::target_filter::TargetFilter;
 use crate::util::mir_scan::collect_global_local_pairs;
 use crate::util::resolve::resolve_callee_def_id;
 use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode, state::AllocId};
-use rustc_hir::{def::DefKind, def_id::DefId};
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
         BasicBlock, Body, Local, Location, Operand, Place, StatementKind, TerminatorKind,
@@ -28,27 +29,7 @@ struct LeakPath<'z3, 'tcx> {
 
 /// Find owned allocations released into raw pointers on completed, supported paths.
 pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<DefId, Vec<Span>> {
-    let functions: Vec<_> = tcx
-        .mir_keys(())
-        .iter()
-        .map(|local| local.to_def_id())
-        .filter(|&def_id| {
-            if !filter.matches(tcx, def_id) {
-                return false;
-            }
-            if !matches!(
-                tcx.def_kind(def_id),
-                DefKind::Fn | DefKind::AssocFn | DefKind::Closure
-            ) || !tcx.is_mir_available(def_id)
-            {
-                return false;
-            }
-            let body = tcx.optimized_mir(def_id);
-            body.basic_blocks
-                .iter()
-                .any(|block| is_ownership_release_call(tcx, body, &block.rapx_terminator().kind))
-        })
-        .collect();
+    let functions = CheckTargetCollector::new(tcx, filter).rcanary_targets();
     if functions.is_empty() {
         return FxHashMap::default();
     }
@@ -383,27 +364,6 @@ fn is_std_owner_type(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_box(adt.did())
         || type_ids::is_std_vec(adt.did()) || type_ids::is_std_string(adt.did())
         || type_ids::is_std_cstring(adt.did()) || type_ids::is_std_rc(adt.did()))
-}
-
-fn is_ownership_release_call<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    term: &TerminatorKind<'tcx>,
-) -> bool {
-    let TerminatorKind::Call {
-        args, destination, ..
-    } = term
-    else {
-        return false;
-    };
-    let output = destination.ty(body, tcx).ty;
-    if !matches!(output.kind(), TyKind::RawPtr(..) | TyKind::Ref(..))
-        && !matches!(output.kind(), TyKind::Tuple(fields) if fields.iter().any(|field| matches!(field.kind(), TyKind::RawPtr(..) | TyKind::Ref(..))))
-    {
-        return false;
-    }
-    args.len() == 1
-        && matches!(&args[0].node, Operand::Move(place) if matches!(place.ty(body, tcx).ty.kind(), TyKind::Adt(..)))
 }
 
 fn returned_allocation(vm: &VmExecutor<'_, '_>, destination: Local, id: AllocId) -> bool {

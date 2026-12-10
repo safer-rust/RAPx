@@ -12,7 +12,7 @@ use z3::{Params, SatResult, Solver, Tactic};
 
 use super::state::{AllocId, MemoryContent, VmExecutor, VmValue};
 use crate::compat::{FxHashMap, FxHashSet, Spanned};
-use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH};
+use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
 use crate::util::{mir_utils, resolve};
 
 type InlineWorkItem<'z3, 'tcx> = (
@@ -474,7 +474,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .merge_inline_fallback(&explored_diagnostics);
             let dest_ty = self.frame_body().local_decls[dest].ty;
             let unknown_term = Int::fresh_const(self.z3_ctx, "inline_branch_unknown");
-            if may_recurse {
+            if may_recurse || self.path_state.memory_events.is_some() {
                 self.path_state.inline.inline_truncated = true;
             }
             self.set_local(dest, VmValue::new(unknown_term, dest_ty));
@@ -620,6 +620,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut visited = FxHashMap::default();
         let mut queue = vec![BasicBlock::from_usize(0)];
         let mut returned = false;
+        let mut mir_items = 0usize;
         while let Some(block) = queue.pop() {
             let visits = visited.entry(block).or_insert(0);
             *visits += 1;
@@ -630,6 +631,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             let bb_data = &self.frame_body().basic_blocks[block];
+            mir_items = mir_items.saturating_add(bb_data.statements.len() + 1);
+            if self.path_state.memory_events.is_some() && mir_items > MAX_INLINE_MIR_ITEMS {
+                return InlineStep::Incomplete;
+            }
             for stmt in &bb_data.statements {
                 crate::vm::mir_rules::exec_statement(self, stmt);
             }
@@ -741,6 +746,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let array_limit = self.array_inline_visit_budget();
         let visit_limit = array_limit.unwrap_or(1);
         let mut returns = Vec::new();
+        let mut mir_items = 0usize;
         while let Some((mut state, block, mut visited)) = pending.pop() {
             let visits = visited.entry(block).or_insert(0);
             *visits += 1;
@@ -751,6 +757,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             let bb_data = &state.frame_body().basic_blocks[block];
+            mir_items = mir_items.saturating_add(bb_data.statements.len() + 1);
+            if state.path_state.memory_events.is_some() && mir_items > MAX_INLINE_MIR_ITEMS {
+                return None;
+            }
             for stmt in &bb_data.statements {
                 crate::vm::mir_rules::exec_statement(&mut state, stmt);
             }
