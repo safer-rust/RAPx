@@ -11,6 +11,8 @@ use super::{
 };
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
 use crate::compat::Spanned;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::place::CallArgBinding;
 use crate::def_ids::{self, diagnostic_api, lang_api};
 use crate::util::{
@@ -383,7 +385,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let Operand::Constant(constant) = func else {
                             return None;
                         };
-                        let TyKind::FnDef(def_id, args) = constant.const_.ty().kind() else {
+                        let TyKind::FnDef(def_id, args) = constant.const_.ty().kind_ref() else {
                             return None;
                         };
                         let args = args.skip_binder();

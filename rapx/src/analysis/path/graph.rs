@@ -1,5 +1,7 @@
 use super::PathTree;
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::graphs::{
     cfg::{CfgBlock, ControlFlowGraph},
@@ -670,7 +672,7 @@ impl<'tcx> PathGraph<'tcx> {
         }
         let body = self.cfg.body();
         let mut ty = body.local_decls[Local::from_usize(local)].ty;
-        while let TyKind::Ref(_, inner_ty, _) | TyKind::RawPtr(inner_ty, _) = ty.kind() {
+        while let TyKind::Ref(_, inner_ty, _) | TyKind::RawPtr(inner_ty, _) = ty.kind_ref() {
             ty = *inner_ty;
         }
         match ty.kind() {
@@ -1539,7 +1541,7 @@ impl<'tcx> PathGraph<'tcx> {
     fn infer_otherwise_value(&self, targets: &SwitchTargets, discr_local: usize) -> Option<usize> {
         let body = self.cfg.body();
         let mut discr_ty = body.local_decls[Local::from_usize(discr_local)].ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = discr_ty.kind() {
+        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = discr_ty.kind_ref() {
             discr_ty = *inner;
         }
 

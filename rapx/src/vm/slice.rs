@@ -1,5 +1,7 @@
 //! Slice metadata, views, and range-based indexing.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_middle::{mir::Local, ty::TyKind};
 use z3::ast::{Ast, Int};
 
@@ -52,7 +54,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let parent_id = parent.alloc_id;
         let parent_offset = parent.offset.simplify().as_u64();
-        let elem_ty = match slice_ty.kind() {
+        let elem_ty = match slice_ty.kind_ref() {
             TyKind::Slice(elem) => *elem,
             TyKind::Alias(..) => match self.alloc(parent_id).element_ty.as_ty() {
                 Some(elem) => elem,
@@ -97,7 +99,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(len.clone());
         }
         let elem_ty = alloc.element_ty.as_ty()?;
-        let TyKind::Array(_, count) = elem_ty.kind() else {
+        let TyKind::Array(_, count) = elem_ty.kind_ref() else {
             return None;
         };
         Some(self.const_len_term(count))
@@ -140,7 +142,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(len);
         }
         let mut ty = val.ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind() {
+        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind_ref() {
             ty = *inner;
         }
         if matches!(

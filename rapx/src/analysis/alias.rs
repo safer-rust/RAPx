@@ -4,6 +4,8 @@ pub mod mfp;
 pub mod observer;
 pub(crate) mod shared_owner;
 pub(crate) mod tree;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use crate::util::source::get_fn_name_byid;
 
@@ -154,7 +156,7 @@ pub struct FieldOrigin {
 
 /// Unwrap Ref / RawPtr / Adt layers to get the innermost ADT definition.
 pub fn adt_from_ty<'tcx>(ty: Ty<'tcx>) -> Option<(DefId, GenericArgsRef<'tcx>)> {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => adt_from_ty(*inner),
         TyKind::Adt(adt, args) => Some((adt.did(), *args)),
         _ => None,

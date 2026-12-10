@@ -7,6 +7,8 @@ use crate::analysis::alias::FieldOrigin;
 use crate::analysis::alias::hazard::{self as alias_hazard, AliasProducer, HazardKind};
 use crate::analysis::dataflow::pointer_flow;
 use crate::compat::GenericArgsRef;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::type_ids;
 use crate::util::def_use::PlaceKey;
 use crate::util::mir_utils;
@@ -176,7 +178,7 @@ fn flow_xor_violation<'z3, 'tcx>(
         let Some(prov) = &val.provenance else {
             continue;
         };
-        let mutability = match body.local_decls[*local].ty.kind() {
+        let mutability = match body.local_decls[*local].ty.kind_ref() {
             rustc_middle::ty::TyKind::Ref(_, _, m) => *m,
             _ => continue,
         };
@@ -393,9 +395,9 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
             // source of the deref.
             if vm_state.frame_body().arg_count >= 1 {
                 let self_ty = vm_state.frame_body().local_decls[Local::from_usize(1)].ty;
-                let nonnull_adt = match self_ty.kind() {
+                let nonnull_adt = match self_ty.kind_ref() {
                     rustc_middle::ty::TyKind::Adt(adt_def, _) => Some(*adt_def),
-                    rustc_middle::ty::TyKind::Ref(_, pointee, _) => match pointee.kind() {
+                    rustc_middle::ty::TyKind::Ref(_, pointee, _) => match pointee.kind_ref() {
                         rustc_middle::ty::TyKind::Adt(adt_def, _) => Some(*adt_def),
                         _ => None,
                     },
@@ -732,9 +734,11 @@ fn escape_region_violation(
     // MIR `local_decls` erases lifetime regions (`ReErased`), so take the
     // precise (late-bound-liberated) regions from the function signature.
     let src_region =
-        crate::vm::liveness::fn_arg_ty(tcx, caller, local - 1).and_then(|ty| match ty.kind() {
-            rustc_middle::ty::TyKind::Ref(region, _, _) => Some(*region),
-            _ => None,
+        crate::vm::liveness::fn_arg_ty(tcx, caller, local - 1).and_then(|ty| {
+            match ty.kind_ref() {
+                rustc_middle::ty::TyKind::Ref(region, _, _) => Some(*region),
+                _ => None,
+            }
         })?;
     // Compare with the region of the returned reference the view flows into,
     // which is a tuple element when the return value is a tuple.
@@ -911,7 +915,7 @@ fn self_adt<'tcx>(
         return None;
     }
     let self_ty = body.local_decls[Local::from_usize(1)].ty;
-    let inner = match self_ty.kind() {
+    let inner = match self_ty.kind_ref() {
         rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner,
         _ => return None,
     };
@@ -970,7 +974,7 @@ fn check_read_memory_alias<'z3, 'tcx>(
         return VmAliasResult::Proved;
     }
 
-    if let rustc_middle::ty::TyKind::RawPtr(pointee, _) = origin_val.ty.kind() {
+    if let rustc_middle::ty::TyKind::RawPtr(pointee, _) = origin_val.ty.kind_ref() {
         let tcx = vm_state.tcx;
         let typing_env = crate::compat::typing_env_post_analysis(tcx, checkpoint.caller);
         if tcx.type_is_copy_modulo_regions(typing_env, *pointee) {
@@ -1003,7 +1007,7 @@ fn check_copy_memory_alias<'z3, 'tcx>(
     {
         return VmAliasResult::Proved;
     }
-    if let rustc_middle::ty::TyKind::RawPtr(pointee, _) = origin_val.ty.kind() {
+    if let rustc_middle::ty::TyKind::RawPtr(pointee, _) = origin_val.ty.kind_ref() {
         let typing_env = crate::compat::typing_env_post_analysis(vm_state.tcx, checkpoint.caller);
         if vm_state
             .tcx

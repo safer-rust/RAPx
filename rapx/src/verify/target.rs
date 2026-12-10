@@ -13,6 +13,8 @@ use crate::analysis::dataflow::{
 use crate::analysis::safety_flow::root::{function_has_trait_ensurance, hir_contains_unsafe};
 use crate::compat::FxHashMap;
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
     ensures::get_trait_method_ensures, type_invariants::build_type_invariants_for_fn_params,
@@ -439,7 +441,7 @@ fn resolve_chain_contracts<'tcx>(
         if let rustc_middle::mir::TerminatorKind::Call { func, args, .. } = &terminator.kind
             && let rustc_middle::mir::Operand::Constant(c) = func
         {
-            let rustc_middle::ty::TyKind::FnDef(sub_def_id, callee_args) = c.const_.ty().kind()
+            let rustc_middle::ty::TyKind::FnDef(sub_def_id, callee_args) = c.const_.ty().kind_ref()
             else {
                 continue;
             };

@@ -1,5 +1,7 @@
 //! Read-only queries over the symbolic VM state used by property checks.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
@@ -130,7 +132,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let base_value = self.local_value(local)?;
         // Recover an explicitly requested field only when a transparent pointer
         // wrapper already carries provenance for the field's pointee.
-        let struct_ty = match base_value.ty.kind() {
+        let struct_ty = match base_value.ty.kind_ref() {
             TyKind::Adt(..) => base_value.ty,
             TyKind::Ref(_, inner, _) => *inner,
             _ => return None,
@@ -149,7 +151,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let alloc_id = base_value.provenance_alloc_id()?;
         let stored_ty = self.alloc(alloc_id).element_ty.as_ty();
         if stored_ty != Some(pointee)
-            && !matches!(pointee.kind(), TyKind::Slice(elem) if stored_ty == Some(*elem))
+            && !matches!(pointee.kind_ref(), TyKind::Slice(elem) if stored_ty == Some(*elem))
         {
             return None;
         }
@@ -366,7 +368,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let elem_ty = required_ty
             .filter(|ty| self.size_of_ty(*ty) > 0 || matches!(ty.kind(), TyKind::Array(..)))
             .or_else(|| {
-                mir_utils::pointee_ty(value.ty).map(|ty| match ty.kind() {
+                mir_utils::pointee_ty(value.ty).map(|ty| match ty.kind_ref() {
                     TyKind::Slice(elem) | TyKind::Array(elem, _) => *elem,
                     _ => ty,
                 })

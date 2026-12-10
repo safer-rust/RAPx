@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_abi::FieldIdx;
 use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
@@ -111,7 +113,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         // type's alignment so `check_align` can discharge it.
         let slice_elem_align = if is_slice_ref_from_raw {
             if let rustc_middle::ty::TyKind::Ref(_, inner, _) = dest_ty.kind() {
-                if let rustc_middle::ty::TyKind::Slice(elem) = inner.kind() {
+                if let rustc_middle::ty::TyKind::Slice(elem) = inner.kind_ref() {
                     let a = state.align_sym(*elem);
                     if a.simplify().as_u64() != Some(1) {
                         Some(a)
@@ -129,7 +131,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         };
         // A reference formed without a raw-pointer dereference is aligned to
         // its pointee type, even when its backing allocation's alignment is unknown.
-        let ref_align = match dest_ty.kind() {
+        let ref_align = match dest_ty.kind_ref() {
             TyKind::Ref(_, pointee, _)
                 if !mir_scan::place_has_raw_deref(state.frame_body(), place) =>
             {
@@ -548,7 +550,7 @@ fn pointer_free_bits<'z3, 'tcx>(state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>, dep
     if depth > 8 {
         return false;
     }
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char => true,
         TyKind::Adt(adt, args) => adt.all_fields().all(|field| {
             pointer_free_bits(
@@ -615,24 +617,24 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
         return VmValue::new(term, cast_ty);
     }
     let nonnull_to_raw = matches!(kind, CastKind::Transmute)
-        && matches!(cast_ty.kind(), TyKind::RawPtr(..))
+        && matches!(cast_ty.kind_ref(), TyKind::RawPtr(..))
         && matches!(src_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did()));
     let numeric_transmute = matches!(kind, CastKind::Transmute)
         && mir_utils::is_std_crate_def_id(state.tcx, state.path_state.current_frame.current_def_id)
         && src_val.provenance.is_none()
         && (pointer_free_bits(state, src_ty, 0)
             || matches!(src_val.source, ValueSource::KnownDiscriminant(_)))
-        && (matches!(cast_ty.kind(), TyKind::RawPtr(..))
-            || matches!(cast_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did())));
+        && (matches!(cast_ty.kind_ref(), TyKind::RawPtr(..))
+            || matches!(cast_ty.kind_ref(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did())));
     // A raw-pointer cast to a *different* ADT pointee reinterprets the
     // allocation's fields (e.g. `NonNull<LeafNode>::as_ptr() as *mut
     // InternalNode` in `NodeRef::as_internal_ptr`).  Lazily materialize the
     // target ADT's field view (keyed by type) so a later `(*cast_ptr).field`
     // resolves to the right field instead of the original view's field at the
     // same index.
-    if let rustc_middle::ty::TyKind::RawPtr(target_ty, _) = cast_ty.kind()
+    if let rustc_middle::ty::TyKind::RawPtr(target_ty, _) = cast_ty.kind_ref()
         && (matches!(target_ty.kind(), TyKind::Tuple(_))
-            || matches!(target_ty.kind(), TyKind::Adt(adt_def, _) if adt_def.is_struct()))
+            || matches!(target_ty.kind_ref(), TyKind::Adt(adt_def, _) if adt_def.is_struct()))
         && let Some(alloc_id) = src_val.provenance_alloc_id()
     {
         state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0);
@@ -643,7 +645,8 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
             mir_utils::pointee_ty(src_ty),
             mir_utils::pointee_ty(cast_ty),
         )
-        && let (TyKind::Array(src_elem, count), TyKind::Slice(dst_elem)) = (src.kind(), dst.kind())
+        && let (TyKind::Array(src_elem, count), TyKind::Slice(dst_elem)) =
+            (src.kind_ref(), dst.kind_ref())
         && src_elem == dst_elem
     {
         Some(state.const_len_term(count))
@@ -667,7 +670,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
         rustc_middle::ty::TyKind::RawPtr(..) | rustc_middle::ty::TyKind::Ref(..)
     );
     let dest_is_int = matches!(
-        cast_ty.kind(),
+        cast_ty.kind_ref(),
         rustc_middle::ty::TyKind::Uint(_) | rustc_middle::ty::TyKind::Int(_)
     );
     if src_is_ptr && dest_is_int {
@@ -710,7 +713,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
                 .unwrap_or(ValueSource::None),
             (_, ValueSource::ExposedAddress { .. })
                 if matches!(src_ty.kind(), TyKind::Uint(_) | TyKind::Int(_))
-                    && matches!(cast_ty.kind(), TyKind::RawPtr(..)) =>
+                    && matches!(cast_ty.kind_ref(), TyKind::RawPtr(..)) =>
             {
                 src_val.source.clone()
             }
@@ -1271,7 +1274,7 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     let rustc_middle::mir::ProjectionElem::Index(index_local) = place.projection[0] else {
         return None;
     };
-    let TyKind::Array(outer_element, _) = state.frame_body().local_decls[place.local].ty.kind()
+    let TyKind::Array(outer_element, _) = state.frame_body().local_decls[place.local].ty.kind_ref()
     else {
         return None;
     };

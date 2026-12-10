@@ -4,6 +4,8 @@ fn main() {
     emit_check_cfg("rapx_error_output_in_output");
     emit_check_cfg("rapx_post_analysis_no_rigid_aliases");
     emit_check_cfg("rapx_mir_terminator_required");
+    emit_check_cfg("rapx_ty_kind_ref");
+    emit_check_cfg("rapx_mir_storage_alloc");
 
     emit_cfg(
         "rapx_intrinsic_enum",
@@ -35,6 +37,22 @@ fn main() {
             &sysroot,
             "compiler/rustc_middle/src/mir/mod.rs",
             "pub terminator: Terminator<'tcx>",
+        ),
+    );
+    emit_cfg(
+        "rapx_ty_kind_ref",
+        rustc_src_contains_path(
+            &sysroot,
+            "compiler/rustc_middle/src/ty/sty.rs",
+            "pub fn kind_ref(self)",
+        ),
+    );
+    emit_cfg(
+        "rapx_mir_storage_alloc",
+        rustc_src_contains_path(
+            &sysroot,
+            "compiler/rustc_middle/src/mir/syntax.rs",
+            "StorageAlloc(Local)",
         ),
     );
 }

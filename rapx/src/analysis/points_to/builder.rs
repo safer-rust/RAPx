@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
@@ -46,7 +48,7 @@ fn register_field_slots<'tcx>(
         return;
     }
 
-    match ty.kind() {
+    match ty.kind_ref() {
         ty::Ref(_, inner_ty, _) | ty::RawPtr(inner_ty, _) => {
             register_field_slots(
                 tcx,

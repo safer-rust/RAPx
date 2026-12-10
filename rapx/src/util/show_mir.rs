@@ -1,5 +1,7 @@
 use crate::compat::FxHashSet;
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::other_api::is_drop_fn;
 use crate::util::draw_dot::render_dot_string;
 use crate::util::name::get_cleaned_def_path_name;
@@ -264,7 +266,7 @@ fn generate_mir_cfg_dot<'tcx>(
                 TerminatorKind::Drop { .. } => is_drop_related = true,
                 TerminatorKind::Call { func, .. } => {
                     if let Operand::Constant(c) = func
-                        && let ty::FnDef(def_id, _) = *c.ty().kind()
+                        && let ty::FnDef(def_id, _) = *c.ty().kind_ref()
                         && is_drop_fn(tcx, def_id)
                     {
                         is_drop_related = true;

@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::type_ids::{self, StdAdtType};
 use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
@@ -444,7 +446,7 @@ fn find_generic_param<'tcx>(
 /// This handles parameter types, pointers, references, slices, arrays,
 /// tuples, and ADT fields.
 fn find_generic_in_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, type_ident: &str) -> Option<Ty<'tcx>> {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Param(param_ty) => {
             if param_ty.name.as_str() == type_ident {
                 return Some(ty);

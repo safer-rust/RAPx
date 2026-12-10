@@ -1,5 +1,7 @@
 //! Select functions worth replaying for each VM-backed check.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::{
     def::DefKind,
     def_id::DefId,
@@ -125,7 +127,7 @@ fn returns_raw_pointer<'tcx>(
     ty: Ty<'tcx>,
     seen: &mut HashSet<Ty<'tcx>>,
 ) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::RawPtr(..) => true,
         TyKind::Ref(_, inner, _) | TyKind::Array(inner, _) | TyKind::Slice(inner) => {
             returns_raw_pointer(tcx, *inner, seen)

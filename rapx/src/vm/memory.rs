@@ -1,5 +1,7 @@
 //! Symbolic memory model for the VM.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use std::cell::{Ref, RefCell};
 
 use crate::def_ids::type_ids;
@@ -55,7 +57,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         value: &VmValue<'z3, 'tcx>,
         ty: Ty<'tcx>,
     ) -> Option<AllocBoundFact<'z3, 'tcx>> {
-        let len = if matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str) {
+        let len = if matches!(ty.kind_ref(), TyKind::Slice(_) | TyKind::Str) {
             Some(self.len_from_value(value)?)
         } else {
             None
@@ -113,7 +115,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let scratch_target_ty = target.provenance.as_ref().and_then(|prov| {
             let alloc = self.alloc(prov.alloc_id);
             let ty = alloc.element_ty.as_ty()?;
-            match ty.kind() {
+            match ty.kind_ref() {
                 TyKind::Adt(def, args)
                     if type_ids::is_maybe_uninit_type(def.did())
                         && prov.offset.simplify().as_u64() == Some(0) =>
@@ -149,7 +151,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .element_ty
                 .as_ty()
                 .is_some_and(|ty| {
-                    matches!(ty.kind(), TyKind::Adt(def, _)
+                    matches!(ty.kind_ref(), TyKind::Adt(def, _)
                         if type_ids::is_maybe_uninit_type(def.did()))
                 });
             (content.facts.init && !maybe_uninit)
@@ -358,7 +360,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         let mut storage_ty = self.alloc(alloc_id).element_ty.as_ty();
-        while let Some(TyKind::Array(inner, _)) = storage_ty.map(|ty| ty.kind()) {
+        while let Some(TyKind::Array(inner, _)) = storage_ty.map(|ty| ty.kind_ref()) {
             storage_ty = Some(*inner);
         }
         let declared_maybe_uninit = storage_ty.is_some_and(|ty| {
@@ -383,7 +385,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let ty = self.frame_body().local_decls[left_local].ty;
             if left_local != right_local
                 && ty == self.frame_body().local_decls[right_local].ty
-                && matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                && matches!(ty.kind_ref(), TyKind::Int(_) | TyKind::Uint(_))
                 && let Some((left_value, right_value)) = self
                     .local_value(left_local)
                     .cloned()
@@ -476,7 +478,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .element_ty
                 .as_ty()
                 .is_some_and(|ty| {
-                    ty != value.ty && matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                    ty != value.ty && matches!(ty.kind_ref(), TyKind::Int(_) | TyKind::Uint(_))
                 })
         {
             return false;
@@ -561,7 +563,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .retain(|(ty, stored_path), _| {
                 *ty == root_ty && !stored_path.starts_with(&path) && !path.starts_with(stored_path)
             });
-        if matches!(pointee_ty.kind(), TyKind::Uint(UintTy::U8)) {
+        if matches!(pointee_ty.kind_ref(), TyKind::Uint(UintTy::U8)) {
             self.byte_write(provenance.alloc_id, &provenance.offset, &value.z3_term);
         } else {
             let content = self.content_mut(provenance.alloc_id);
@@ -575,7 +577,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .copied()
             .filter(|local| {
                 let local_ty = self.frame_body().local_decls[*local].ty;
-                matches!(local_ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+                matches!(local_ty.kind_ref(), TyKind::Ref(..) | TyKind::RawPtr(..))
                     && mir_utils::pointee_ty(local_ty) == Some(root_ty)
                     && self
                         .local_value(*local)
@@ -620,7 +622,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         self.load_value(provenance.alloc_id, root_ty, &path[..prefix_len])?;
                     let mut ty = stored.ty;
                     for &field_index in &path[prefix_len..] {
-                        let TyKind::Adt(adt, args) = ty.kind() else {
+                        let TyKind::Adt(adt, args) = ty.kind_ref() else {
                             return None;
                         };
                         if !adt.repr().transparent() {
@@ -673,7 +675,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let values = &content.values;
         let mut view_ty = None;
         for (ty, _) in values.keys() {
-            if let TyKind::Array(elem, len) = ty.kind()
+            if let TyKind::Array(elem, len) = ty.kind_ref()
                 && *elem == element_ty
                 && len
                     .try_to_target_usize(self.tcx)
@@ -705,7 +707,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         allow_maybe_uninit_inner: bool,
     ) -> Option<Vec<usize>> {
         // Resolve a concrete array element before looking for ADT or tuple fields.
-        if let TyKind::Array(element, length) = ty.kind() {
+        if let TyKind::Array(element, length) = ty.kind_ref() {
             let size = self.size_of_ty(*element);
             let index = offset.checked_div(size)?;
             if index >= length.try_to_target_usize(self.tcx)? {
@@ -715,7 +717,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // Only reads may reuse a materialized T value at a MaybeUninit<T>
             // element slot; writes still need byte-level initialization tracking.
             let stored_inner = allow_maybe_uninit_inner
-                && matches!(element.kind(), TyKind::Adt(adt, args)
+                && matches!(element.kind_ref(), TyKind::Adt(adt, args)
                 if type_ids::is_maybe_uninit_type(adt.did()) && args.type_at(0) == target_ty);
             let mut path = if remainder == 0 && (*element == target_ty || stored_inner) {
                 Vec::new()
@@ -725,7 +727,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             path.insert(0, index as usize);
             return Some(path);
         }
-        let fields = match ty.kind() {
+        let fields = match ty.kind_ref() {
             TyKind::Adt(def, args) if !def.is_enum() && !def.is_union() => def
                 .non_enum_variant()
                 .fields
@@ -791,7 +793,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .keys()
             .find_map(|(ty, path)| {
                 (path.is_empty()
-                    && matches!(ty.kind(), TyKind::Array(inner, _) if *inner == pointee_ty))
+                    && matches!(ty.kind_ref(), TyKind::Array(inner, _) if *inner == pointee_ty))
                 .then_some(*ty)
             })?;
         Some((provenance.alloc_id, view_ty, index as usize))
@@ -814,7 +816,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(mut element_ty) = self.alloc(provenance.alloc_id).element_ty.as_ty() else {
             return false;
         };
-        while let TyKind::Array(inner, _) = element_ty.kind() {
+        while let TyKind::Array(inner, _) = element_ty.kind_ref() {
             element_ty = *inner;
         }
         if element_ty != pointee_ty || value.ty != pointee_ty {
@@ -848,7 +850,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             && path.first() != Some(&ARRAY_INDEX_MAX)
                     })
             });
-        if element_size == 1 && matches!(pointee_ty.kind(), TyKind::Uint(UintTy::U8)) {
+        if element_size == 1 && matches!(pointee_ty.kind_ref(), TyKind::Uint(UintTy::U8)) {
             self.byte_write(provenance.alloc_id, &provenance.offset, &value.z3_term);
         } else if self.content(provenance.alloc_id).byte_array.is_some() {
             if element_size <= 256 {
@@ -927,7 +929,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // `Index` arm).  Keep `max(1)` so the stride matches the array
                 // allocation's `elem_size` (`N·max(1)`), letting the SMT cancel
                 // the factor for `idx + 1 <= N`.
-                let elem_ty = match current_ty.kind() {
+                let elem_ty = match current_ty.kind_ref() {
                     TyKind::Array(e, _) | TyKind::Slice(e) => *e,
                     _ => return None,
                 };
@@ -946,7 +948,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 offset, from_end, ..
             } = proj
             {
-                let (elem_ty, len) = match current_ty.kind() {
+                let (elem_ty, len) = match current_ty.kind_ref() {
                     TyKind::Array(elem, len) => (*elem, self.const_len_term(len)),
                     TyKind::Slice(elem) => {
                         (*elem, self.len_from_value(self.local_value(place.local)?)?)
@@ -970,7 +972,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             match proj.kind() {
                 ProjectionElem::Field(field_idx, _) => {
-                    if matches!(current_ty.kind(), TyKind::Adt(adt, _)
+                    if matches!(current_ty.kind_ref(), TyKind::Adt(adt, _)
                         if type_ids::is_unsafe_cell_type(adt.did()))
                     {
                         read_only = false;
@@ -979,7 +981,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     field_path.push(fidx);
                     let field_offset = self.field_offset_in_bytes(current_ty, fidx);
                     let field_off = self.int(field_offset);
-                    let field_ty = match current_ty.kind() {
+                    let field_ty = match current_ty.kind_ref() {
                         TyKind::Adt(adt_def, substs) => {
                             let variant = adt_def.non_enum_variant();
                             variant
@@ -990,7 +992,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         }
                         _ => current_ty,
                     };
-                    if matches!(field_ty.kind(), TyKind::Adt(adt, _)
+                    if matches!(field_ty.kind_ref(), TyKind::Adt(adt, _)
                         if type_ids::is_unsafe_cell_type(adt.did()))
                     {
                         read_only = false;
@@ -1000,7 +1002,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // allocation over the parent struct's byte-offset address,
                     // otherwise `&raw const self.inner` collapses the slice length
                     // to the struct's own (minimal) size.
-                    let field_replacement = match field_ty.kind() {
+                    let field_replacement = match field_ty.kind_ref() {
                         TyKind::Slice(_) => self
                             .field_value(place.local, &field_path)
                             .and_then(|fv| fv.provenance.clone().map(|p| (fv.z3_term.clone(), p))),
@@ -1052,7 +1054,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         provenance = field.provenance.clone();
                     }
                     if provenance.is_none()
-                        && matches!(pointed.ty.kind(), TyKind::RawPtr(..))
+                        && matches!(pointed.ty.kind_ref(), TyKind::RawPtr(..))
                         && let Some(field0) = self.field_value(place.local, &[0])
                     {
                         provenance = field0.provenance.clone();
@@ -1101,7 +1103,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // `len() = size / elem_size` equal to `N`, letting downstream
         // InBound checks (e.g. `get_unchecked_mut(idx)` where `idx < N`) be
         // discharged against the loop's `idx < N` path condition.
-        let (size_term, element_ty, slice_len) = match ty.kind() {
+        let (size_term, element_ty, slice_len) = match ty.kind_ref() {
             TyKind::Array(elem, const_len) => {
                 // Concrete element size (`.max(1)` so a generic `T` collapses to
                 // 1 byte, keeping `len() = size / elem_size` equal to the
@@ -1158,7 +1160,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(layout.size.bytes());
         }
         // An array of a zero-sized element is zero-sized for every length.
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Array(elem, _) if self.known_size_of_ty(*elem) == Some(0) => Some(0),
             _ => None,
         }
@@ -1181,11 +1183,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Get the element size (in bytes) for a pointer type, peeling
     /// through `*const T`, `*mut T`, `&T`, and `&[T]` to find `size_of(T)`.
     pub(crate) fn pointee_elem_size(&self, ty: Ty<'tcx>) -> u64 {
-        let inner = match ty.kind() {
+        let inner = match ty.kind_ref() {
             TyKind::RawPtr(inner_ty, _) | TyKind::Ref(_, inner_ty, _) => *inner_ty,
             _ => ty,
         };
-        match inner.kind() {
+        match inner.kind_ref() {
             TyKind::Slice(elem) => self.size_of_ty(*elem),
             _ => self.size_of_ty(inner),
         }
@@ -1199,7 +1201,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `InBound`.
     pub(crate) fn size_sym(&mut self, ty: Ty<'tcx>) -> Int<'z3> {
         let ty = peel_slice_elem(ty);
-        if let TyKind::Array(elem, count) = ty.kind() {
+        if let TyKind::Array(elem, count) = ty.kind_ref() {
             let count = self.const_len_term(count);
             let elem_size = self.size_sym(*elem);
             return Int::mul(self.z3_ctx, &[&count, &elem_size]);
@@ -1221,7 +1223,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .sizes
             .insert(ty, s.clone());
         self.push_path_constraint(s.ge(&self.int(0)));
-        if let TyKind::Adt(def, args) = ty.kind()
+        if let TyKind::Adt(def, args) = ty.kind_ref()
             && (def.is_struct() || def.is_union())
         {
             let min_size = def
@@ -1262,7 +1264,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// element size keeps `size / elem_size` derivations from dividing by zero.
     pub(crate) fn size_sym_read(&self, ty: Ty<'tcx>) -> Int<'z3> {
         let ty = peel_slice_elem(ty);
-        if let TyKind::Array(elem, count) = ty.kind() {
+        if let TyKind::Array(elem, count) = ty.kind_ref() {
             let count = self.const_len_term(count);
             let elem_size = self.size_sym_read(*elem);
             return Int::mul(self.z3_ctx, &[&count, &elem_size]);
@@ -1309,7 +1311,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The field whose layout a generic `repr(transparent)` type has, such as
     /// `T` in `ManuallyDrop<T>`: its only field that is not a known ZST.
     fn transparent_field_ty(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let TyKind::Adt(def, args) = ty.kind() else {
+        let TyKind::Adt(def, args) = ty.kind_ref() else {
             return None;
         };
         if def.is_enum() || !def.repr().transparent() {
@@ -1353,7 +1355,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// pointer (`(*node).value`) inherits the container's alignment.
     pub(crate) fn align_sym(&mut self, ty: Ty<'tcx>) -> Int<'z3> {
         let ty = peel_slice_elem(ty);
-        if let TyKind::Array(elem, _) = ty.kind() {
+        if let TyKind::Array(elem, _) = ty.kind_ref() {
             return self.align_sym(*elem);
         }
         let align = self.align_of_ty(ty);
@@ -1397,7 +1399,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // A struct's alignment is a multiple of each field's alignment (both
         // are powers of two).  Pointer fields have a *concrete* alignment, so
         // this terminates even for recursively-defined containers.
-        if let TyKind::Adt(adt_def, substs) = ty.kind()
+        if let TyKind::Adt(adt_def, substs) = ty.kind_ref()
             && !adt_def.is_enum()
         {
             let variant = adt_def.non_enum_variant();
@@ -1435,7 +1437,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// type).  Concrete types return their constant alignment.
     pub(crate) fn align_sym_read(&self, ty: Ty<'tcx>) -> Int<'z3> {
         let ty = peel_slice_elem(ty);
-        if let TyKind::Array(elem, _) = ty.kind() {
+        if let TyKind::Array(elem, _) = ty.kind_ref() {
             return self.align_sym_read(*elem);
         }
         let align = self.align_of_ty(ty);
@@ -1462,7 +1464,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// struct allocation (`sizeof_A <= 8 + 8 + sizeof_A`).  Returns `None` for
     /// non-ADT or enum types.
     pub(crate) fn struct_size_sym(&mut self, ty: Ty<'tcx>) -> Option<Int<'z3>> {
-        let TyKind::Adt(adt_def, substs) = ty.kind() else {
+        let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
             return None;
         };
         if adt_def.is_enum() {
@@ -1522,7 +1524,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(ty) = mir_utils::pointee_ty(pointer.ty) else {
             return false;
         };
-        let TyKind::Array(element, _) = ty.kind() else {
+        let TyKind::Array(element, _) = ty.kind_ref() else {
             return false;
         };
         if !matches!(element.kind(), TyKind::Uint(UintTy::U8)) {
@@ -1859,7 +1861,7 @@ fn utf8_validity_dfa<'z3>(z3_ctx: &'z3 Context, bytes: &[Int<'z3>]) -> Bool<'z3>
 
 /// Peel a slice type `[T]` to its element `T` (other types unchanged).
 fn peel_slice_elem(ty: Ty<'_>) -> Ty<'_> {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Slice(elem) => *elem,
         _ => ty,
     }
@@ -1887,7 +1889,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> bool {
         let full_inner_write = pointer.provenance.as_ref().and_then(|prov| {
             let ty = self.alloc(prov.alloc_id).element_ty.as_ty()?;
-            match ty.kind() {
+            match ty.kind_ref() {
                 TyKind::Adt(def, args)
                     if type_ids::is_maybe_uninit_type(def.did())
                         && path.is_empty()
@@ -1907,7 +1909,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if !path.is_empty()
                 && path.iter().all(|field| *field == 0)
                 && value.facts.init
-                && matches!(mir_utils::pointee_ty(pointer.ty).map(|ty| ty.kind()),
+                && matches!(mir_utils::pointee_ty(pointer.ty).map(|ty| ty.kind_ref()),
                     Some(TyKind::Adt(def, args))
                         if type_ids::is_maybe_uninit_type(def.did())
                             && args.first().and_then(|arg| arg.as_type()) == Some(value.ty))
@@ -1923,10 +1925,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && value.facts.init
             && let Some(prov) = &pointer.provenance
             && let Some(root_ty) = self.alloc(prov.alloc_id).element_ty.as_ty()
-            && let TyKind::Adt(def, args) = root_ty.kind()
+            && let TyKind::Adt(def, args) = root_ty.kind_ref()
             && type_ids::is_maybe_uninit_type(def.did())
             && let Some(inner_ty) = args.first().and_then(|arg| arg.as_type())
-            && let TyKind::Array(element, length) = inner_ty.kind()
+            && let TyKind::Array(element, length) = inner_ty.kind_ref()
             && *element == value.ty
             && mir_utils::pointee_ty(pointer.ty) == Some(value.ty)
             && let Some(count) = length.try_to_target_usize(self.tcx)
@@ -2058,7 +2060,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     ) -> Option<(AllocId, Int<'z3>)> {
         let element_ty = place.ty(self.frame_body(), self.tcx).ty;
         if !matches!(
-            element_ty.kind(),
+            element_ty.kind_ref(),
             TyKind::RawPtr(..)
                 | TyKind::Int(..)
                 | TyKind::Uint(..)
@@ -2089,14 +2091,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     current_ty = field_ty;
                 }
                 ProjectionElem::Deref => {
-                    current_ty = match current_ty.kind() {
+                    current_ty = match current_ty.kind_ref() {
                         TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => *inner,
                         _ => return None,
                     };
                 }
                 ProjectionElem::Downcast(..) => {}
                 ProjectionElem::Index(local) => {
-                    let inner = match current_ty.kind() {
+                    let inner = match current_ty.kind_ref() {
                         TyKind::Array(inner, _) | TyKind::Slice(inner) => *inner,
                         _ => return None,
                     };
@@ -2114,7 +2116,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 ProjectionElem::ConstantIndex {
                     offset, from_end, ..
                 } => {
-                    let (inner, length) = match current_ty.kind() {
+                    let (inner, length) = match current_ty.kind_ref() {
                         TyKind::Array(inner, length) => (*inner, Some(length)),
                         TyKind::Slice(inner) => (*inner, None),
                         _ => return None,
@@ -2143,7 +2145,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let alloc_id = if fields.is_empty() {
             let local_ty = self.frame_body().local_decls[place.local].ty;
-            if matches!(local_ty.kind(), TyKind::Array(..)) {
+            if matches!(local_ty.kind_ref(), TyKind::Array(..)) {
                 self.path_state
                     .current_frame
                     .local_alloc
@@ -2166,7 +2168,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let stored_ty = self.alloc(alloc_id).element_ty.as_ty()?;
         let mut stored_leaf_ty = stored_ty;
-        while let TyKind::Array(inner, _) = stored_leaf_ty.kind() {
+        while let TyKind::Array(inner, _) = stored_leaf_ty.kind_ref() {
             stored_leaf_ty = *inner;
         }
         (stored_leaf_ty == element_ty).then_some((alloc_id, index))
@@ -2248,7 +2250,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         ty: Ty<'tcx>,
     ) -> Option<VmValue<'z3, 'tcx>> {
         if !matches!(
-            ty.kind(),
+            ty.kind_ref(),
             TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
         ) || !matches!(self.alloc(alloc_id).kind, AllocKind::Slice { .. })
             || self.content(alloc_id).indexed_elements_modified
@@ -2260,7 +2262,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let shared_input = (1..=body.arg_count).any(|index| {
             let local = Local::from_usize(index);
             matches!(
-                body.local_decls[local].ty.kind(),
+                body.local_decls[local].ty.kind_ref(),
                 TyKind::Ref(_, _, Mutability::Not)
             ) && self.local_value(local).is_some_and(|value| {
                 value.facts.read_only && value.provenance_alloc_id() == Some(alloc_id)
@@ -2270,7 +2272,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         let size = self.size_of_ty(ty);
-        let term = if matches!(ty.kind(), TyKind::Uint(UintTy::U8))
+        let term = if matches!(ty.kind_ref(), TyKind::Uint(UintTy::U8))
             && let Some(byte) = offset.simplify().as_u64()
             && self.is_byte_init(alloc_id, byte as usize)
         {
@@ -2290,7 +2292,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             );
             read.apply(&[offset])
                 .as_bv()?
-                .to_int(matches!(ty.kind(), TyKind::Int(_)))
+                .to_int(matches!(ty.kind_ref(), TyKind::Int(_)))
         };
         let mut value = VmValue::new(term, ty);
         value.facts.init = true;
@@ -2305,7 +2307,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .value_of_place(place)
                     .unwrap_or_else(|| self.unknown_value_for_place(place));
                 if matches!(place.projection.last(), Some(ProjectionElem::Field(field, _)) if field.as_usize() == 0)
-                    && matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                    && matches!(value.ty.kind_ref(), TyKind::Int(_) | TyKind::Uint(_))
                     && let Some(arm) = integer::boost_known_ite_arm(
                         &value.z3_term,
                         &self.path_state.constraints.assertions,
@@ -2375,7 +2377,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     });
                 let ty = constant.const_.ty();
                 let wide_literal = matches!(
-                    ty.kind(),
+                    ty.kind_ref(),
                     TyKind::Int(IntTy::I128) | TyKind::Uint(UintTy::U128)
                 )
                 .then(|| {
@@ -2425,7 +2427,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// cross-view materialization.  Returns `None` when `offset` does not land
     /// inside a concrete scalar field (so the caller falls back to the base).
     fn byte_from_field(&self, alloc_id: AllocId, ty: Ty<'tcx>, offset: usize) -> Option<Int<'z3>> {
-        let TyKind::Adt(adt_def, substs) = ty.kind() else {
+        let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
             return None;
         };
         let variant = adt_def.non_enum_variant();
@@ -2541,7 +2543,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             })
             .count();
         let indexed_value = last_is_index
-            && (matches!(place_ty.kind(), TyKind::RawPtr(..))
+            && (matches!(place_ty.kind_ref(), TyKind::RawPtr(..))
                 || index_count > 1
                 || indexed_target_modified);
         if last_is_index
@@ -2635,7 +2637,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .values
                 .iter()
                 .find_map(|((ty, path), value)| {
-                    (matches!(ty.kind(), TyKind::Array(elem, _) if *elem == place_ty)
+                    (matches!(ty.kind_ref(), TyKind::Array(elem, _) if *elem == place_ty)
                         && path.as_slice() == [offset as usize / size as usize])
                     .then_some(value.clone())
                 });
@@ -2652,7 +2654,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && provenance.offset.simplify().as_u64() == Some(0)
             && let Some(stored_ty) = self.alloc(provenance.alloc_id).element_ty.as_ty()
             && (stored_ty == place_ty
-                || matches!((stored_ty.kind(), place_ty.kind()),
+                || matches!((stored_ty.kind_ref(), place_ty.kind_ref()),
                 (TyKind::Adt(stored, _), TyKind::Adt(expected, _)) if stored.did() == expected.did()))
             && let Some(mut value) = self
                 .load_value(provenance.alloc_id, stored_ty, &[])
@@ -2664,7 +2666,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if place.projection.len() == 1
             && matches!(place.projection[0], ProjectionElem::Deref)
             && matches!(
-                place_ty.kind(),
+                place_ty.kind_ref(),
                 TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_)
             )
         {
@@ -2748,7 +2750,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(base_val) = self.local_value(place.local)
                     && let Some(ref prov) = base_val.provenance
                     && !matches!(
-                        place_ty.kind(),
+                        place_ty.kind_ref(),
                         TyKind::Int(_)
                             | TyKind::Uint(_)
                             | TyKind::Bool
@@ -2854,11 +2856,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let ProjectionElem::Index(local) = proj
                 && let Some(index_value) = self.local_value(*local)
                 && matches!(
-                    place_ty.kind(),
+                    place_ty.kind_ref(),
                     TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
                 )
                 && let TyKind::Array(_, length) =
-                    self.frame_body().local_decls[place.local].ty.kind()
+                    self.frame_body().local_decls[place.local].ty.kind_ref()
                 && let Some(length) = length.try_to_target_usize(self.tcx)
             {
                 let repeated = self.field_value(place.local, &[ARRAY_INDEX_MAX]).cloned();
@@ -2906,9 +2908,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // pointee element type from the base local's declared
                 // type (`&[u8]` → `u8`, `&[T; N]` → `T`).
                 let decl_ty = self.frame_body().local_decls[place.local].ty;
-                let inner_ty = match decl_ty.kind() {
+                let inner_ty = match decl_ty.kind_ref() {
                     TyKind::Array(inner, _) => *inner,
-                    TyKind::Ref(_, inner, _) => match inner.kind() {
+                    TyKind::Ref(_, inner, _) => match inner.kind_ref() {
                         TyKind::Slice(e) => *e,
                         _ => return Some(base.clone()),
                     },
@@ -2971,7 +2973,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if has_downcast
             || (!field_path.is_empty()
                 && matches!(
-                    place_ty.kind(),
+                    place_ty.kind_ref(),
                     TyKind::Int(_)
                         | TyKind::Uint(_)
                         | TyKind::Bool
@@ -2991,8 +2993,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if field_path.is_empty() {
             return false;
         }
-        let mut view_ty = match ty.kind() {
-            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => match inner.kind() {
+        let mut view_ty = match ty.kind_ref() {
+            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => match inner.kind_ref() {
                 TyKind::Slice(_) | TyKind::Str => {
                     return field_path == [1];
                 }
@@ -3003,7 +3005,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => return false,
         };
         for (index, &field_idx) in field_path.iter().enumerate() {
-            let TyKind::Adt(adt, substs) = view_ty.kind() else {
+            let TyKind::Adt(adt, substs) = view_ty.kind_ref() else {
                 return false;
             };
             if !adt.is_struct() {

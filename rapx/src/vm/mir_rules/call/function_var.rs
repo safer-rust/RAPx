@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::Local,
@@ -51,9 +53,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.record_missing_mir(callee);
             return;
         }
-        if ty.is_unit() || matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)) {
+        if ty.is_unit()
+            || matches!(
+                ty.kind_ref(),
+                TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)
+            )
+        {
             if !self.apply_scalar_function_var_effect(args, caller_arg_locals, dest, ty) {
-                if matches!(ty.kind(), TyKind::Bool) {
+                if matches!(ty.kind_ref(), TyKind::Bool) {
                     self.apply_opaque_function_var_effect(
                         args,
                         caller_arg_locals,
@@ -83,7 +90,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // locals private. An opaque aggregate can hide such a reference.
         for (index, arg) in args.iter().enumerate().skip(1) {
             let resolved =
-                match arg.ty.kind() {
+                match arg.ty.kind_ref() {
                     TyKind::Ref(..) | TyKind::RawPtr(..) => arg.provenance.is_some(),
                     TyKind::Tuple(fields) => fields.iter().enumerate().all(|(field, ty)| match ty
                         .kind()
@@ -126,7 +133,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .iter()
             .filter_map(|(local, id)| {
                 (matches!(
-                    self.frame_body().local_decls[*local].ty.kind(),
+                    self.frame_body().local_decls[*local].ty.kind_ref(),
                     TyKind::Ref(..)
                 ) && !self.alloc(*id).dead)
                     .then(|| self.local_value(*local))
@@ -172,7 +179,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
 
         let term = Int::fresh_const(self.z3_ctx, "function_var_result");
-        if matches!(ty.kind(), TyKind::Bool) {
+        if matches!(ty.kind_ref(), TyKind::Bool) {
             self.push_path_constraint(term.ge(&self.int(0)));
             self.push_path_constraint(term.le(&self.int(1)));
         }
@@ -193,7 +200,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut targets = Vec::new();
         for (index, arg) in args.iter().enumerate().skip(1) {
             let mut fields = Vec::new();
-            match arg.ty.kind() {
+            match arg.ty.kind_ref() {
                 TyKind::Tuple(types) if types.is_empty() => {}
                 TyKind::Tuple(types) => {
                     let Some(id) =
@@ -218,10 +225,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 _ => fields.push((arg.ty, Some(arg.clone()))),
             }
             for (ty, value) in fields {
-                match ty.kind() {
+                match ty.kind_ref() {
                     TyKind::Ref(_, inner, mutability)
                         if matches!(
-                            inner.kind(),
+                            inner.kind_ref(),
                             TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)
                         ) =>
                     {
@@ -254,7 +261,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return false;
         }
         for (pointer, ty) in targets {
-            let (min, max) = if matches!(ty.kind(), TyKind::Bool) {
+            let (min, max) = if matches!(ty.kind_ref(), TyKind::Bool) {
                 (self.int(0), self.int(1))
             } else {
                 let Some((min, max, _, _)) = self.integer_limits(ty) else {
@@ -274,7 +281,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let term = if result_ty.is_unit() {
             self.int(0)
         } else {
-            let (min, max) = if matches!(result_ty.kind(), TyKind::Bool) {
+            let (min, max) = if matches!(result_ty.kind_ref(), TyKind::Bool) {
                 (self.int(0), self.int(1))
             } else {
                 let Some((min, max, _, _)) = self.integer_limits(result_ty) else {

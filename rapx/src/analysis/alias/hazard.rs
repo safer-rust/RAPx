@@ -5,6 +5,8 @@ use crate::analysis::dataflow::call_summary::pointer_semantics;
 use crate::analysis::dataflow::pointer_flow::{self, trace_source_arg};
 use crate::analysis::dataflow::{call_read, call_write, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::PropertyKind;
 use crate::contract::type_invariants::get_type_invariants_from_json;
 use crate::def_ids::type_ids;
@@ -629,7 +631,7 @@ fn self_borrow_mutability(
     self_local: Local,
 ) -> Option<ty::Mutability> {
     let body = tcx.optimized_mir(def_id);
-    match body.local_decls[self_local].ty.kind() {
+    match body.local_decls[self_local].ty.kind_ref() {
         TyKind::Ref(_, _, m) => Some(*m),
         _ => None,
     }

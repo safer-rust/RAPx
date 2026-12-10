@@ -2,6 +2,8 @@ mod memory;
 mod numeric;
 mod simd;
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Ty, TyKind},
@@ -83,7 +85,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallEffect::ReturnSizeOfVal { arg } => {
                 let size = args.get(*arg).and_then(|value| {
                     let pointee = mir_utils::pointee_ty(value.ty)?;
-                    match pointee.kind() {
+                    match pointee.kind_ref() {
                         TyKind::Slice(elem) => {
                             let len = self.len_from_value(value)?;
                             Some(Int::mul(self.z3_ctx, &[&len, &self.size_sym(*elem)]))
@@ -102,7 +104,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallEffect::ReturnAlignOfVal { arg } => {
                 let align = args.get(*arg).and_then(|value| {
                     let pointee = mir_utils::pointee_ty(value.ty)?;
-                    match pointee.kind() {
+                    match pointee.kind_ref() {
                         TyKind::Slice(elem) => Some(self.align_sym(*elem)),
                         TyKind::Str => Some(self.int(1)),
                         TyKind::Dynamic(..) => None,
@@ -497,7 +499,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             }
                             _ => source_ty,
                         };
-                        let TyKind::Array(_, count) = array_ty.kind() else {
+                        let TyKind::Array(_, count) = array_ty.kind_ref() else {
                             return None;
                         };
                         Some(self.const_len_term(count))
@@ -515,7 +517,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         {
                             source_ty = args.first()?.as_type()?;
                         }
-                        let TyKind::Array(_, count) = source_ty.kind() else {
+                        let TyKind::Array(_, count) = source_ty.kind_ref() else {
                             return None;
                         };
                         Some(self.const_len_term(count))
@@ -560,7 +562,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return None;
         }
         let field = mir_utils::field_ty(self.tcx, def.non_enum_variant().fields.raw.first()?, args);
-        let TyKind::Array(elem, len) = field.kind() else {
+        let TyKind::Array(elem, len) = field.kind_ref() else {
             return None;
         };
         let len = mir_utils::eval_array_len(self.tcx, len)? as usize;

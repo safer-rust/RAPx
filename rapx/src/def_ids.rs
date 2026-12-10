@@ -56,7 +56,11 @@ pub(crate) fn is_ptr_write(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
 pub(crate) fn strips_to_maybe_uninit(ty: Ty<'_>) -> bool {
     let mut ty = ty;
     loop {
-        match ty.kind() {
+        #[cfg(rapx_ty_kind_ref)]
+        let kind = ty.kind_ref();
+        #[cfg(not(rapx_ty_kind_ref))]
+        let kind = ty.kind();
+        match kind {
             TyKind::Slice(element) | TyKind::Array(element, _) => ty = *element,
             TyKind::RawPtr(element, _) | TyKind::Ref(_, element, _) => ty = *element,
             TyKind::Adt(adt, _) => return type_ids::is_maybe_uninit_type(adt.did()),

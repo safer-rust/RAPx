@@ -10,6 +10,8 @@
 //! facts are synthesized by the VM's `init_parameters` and re-proved at return
 //! by `FunctionVerifier::verify_invariants`.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::type_ids;
 use crate::util::{fn_info, mir_utils, name::public_def_path};
 use rustc_abi::FieldIdx;
@@ -75,7 +77,7 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(
     path: &[usize],
     kind: PropertyKind,
 ) -> bool {
-    let TyKind::Adt(adt, _) = ty.kind() else {
+    let TyKind::Adt(adt, _) = ty.kind_ref() else {
         return false;
     };
     let invariants = get_struct_invariants_from_annotation(tcx, adt.did());
@@ -125,7 +127,7 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(
                     arg.strip_prefix("$self.")?
                         .split('.')
                         .map(|name| {
-                            let TyKind::Adt(adt, substs) = field_ty.kind() else {
+                            let TyKind::Adt(adt, substs) = field_ty.kind_ref() else {
                                 return None;
                             };
                             if adt.is_enum() {
@@ -190,7 +192,7 @@ fn transparent_nonnull_path<'tcx>(
     ty: Ty<'tcx>,
     depth: usize,
 ) -> Option<Vec<usize>> {
-    let TyKind::Adt(adt, args) = ty.kind() else {
+    let TyKind::Adt(adt, args) = ty.kind_ref() else {
         return None;
     };
     if type_ids::is_std_nonnull(adt.did()) {
@@ -448,14 +450,14 @@ fn parse_expr<'tcx>(
 /// Slice references use `[T]` and carry their element type. Other types use
 /// their `Debug` representation.
 fn type_path_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (String, Option<Ty<'tcx>>) {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Adt(adt_def, substs) => {
             let key = public_def_path(tcx, adt_def.did());
             // Skip lifetime arguments, as in `Iter<'a, T>`.
             let elem_ty = substs.iter().find_map(|arg| arg.as_type());
             (key, elem_ty)
         }
-        TyKind::Ref(_, inner, mutability) => match inner.kind() {
+        TyKind::Ref(_, inner, mutability) => match inner.kind_ref() {
             TyKind::Slice(elem) => ("[T]".to_string(), Some(*elem)),
             TyKind::Adt(..) if *mutability == Mutability::Mut => type_path_key(tcx, *inner),
             TyKind::Adt(adt, _) if type_ids::is_std_cstr(adt.did()) => {

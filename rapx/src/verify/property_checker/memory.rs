@@ -6,6 +6,8 @@
 //! `value.z3_term` and allocation base/size.
 
 use crate::analysis::dataflow::call_write;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{
     ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, is_static_lifetime_ident,
     type_invariants::has_owner_ptr_invariant,
@@ -253,7 +255,7 @@ impl PropertyChecker {
                 loop {
                     if let Some(inner) = maybe_uninit_inner(local_ty) {
                         local_ty = inner;
-                    } else if let TyKind::Array(elem, _) = local_ty.kind() {
+                    } else if let TyKind::Array(elem, _) = local_ty.kind_ref() {
                         local_ty = *elem;
                     } else {
                         break;
@@ -803,7 +805,7 @@ impl PropertyChecker {
         if let Some(mut payload_ty) = contract_ty {
             // MaybeUninit accepts uninitialized contents. Arrays and slices
             // of it do too, while reading a pointer still needs a valid value.
-            while let TyKind::Array(inner, _) | TyKind::Slice(inner) = payload_ty.kind() {
+            while let TyKind::Array(inner, _) | TyKind::Slice(inner) = payload_ty.kind_ref() {
                 payload_ty = *inner;
             }
             if maybe_uninit_inner(payload_ty).is_some() {

@@ -1,4 +1,6 @@
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
@@ -55,7 +57,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     fn concrete_array_length(&self, ty: Ty<'tcx>) -> Option<usize> {
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Array(element, len) => len
                 .try_to_target_usize(self.tcx)
                 .and_then(|length| usize::try_from(length).ok())
@@ -146,7 +148,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let receiver_ref = if same_receiver {
             None
         } else {
-            let TyKind::Ref(_, pointee, _) = input_ty.kind() else {
+            let TyKind::Ref(_, pointee, _) = input_ty.kind_ref() else {
                 return None;
             };
             if *pointee != values[0].ty {

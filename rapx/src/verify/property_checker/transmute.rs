@@ -1,5 +1,7 @@
 //! Transmute / trait / size property checking for the symbolic VM.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{Property, PropertyArg};
 use crate::util::mir_utils;
 use rustc_middle::ty::{GenericArgKind, Ty, TyKind};
@@ -115,7 +117,7 @@ impl PropertyChecker {
             .and_then(|receiver| receiver.provenance)
             .and_then(|prov| vm_state.content(prov.alloc_id).facts.split_transmute_to);
         if let (Some(licensed), Some(d)) = (licensed, dst) {
-            let d_elem = match d.kind() {
+            let d_elem = match d.kind_ref() {
                 TyKind::Slice(e) => *e,
                 _ => d,
             };
@@ -129,10 +131,10 @@ impl PropertyChecker {
                 // to the element type.  `unwrap_array_expr` strips the array expr
                 // in the parser, but some paths (e.g. `parse_type` fallback) may
                 // keep the slice wrapper.
-                if let TyKind::Slice(elem) = s.kind() {
+                if let TyKind::Slice(elem) = s.kind_ref() {
                     s = *elem;
                 }
-                if let TyKind::Slice(elem) = d.kind() {
+                if let TyKind::Slice(elem) = d.kind_ref() {
                     d = *elem;
                 }
 
@@ -208,7 +210,7 @@ impl PropertyChecker {
     /// widening `SplitTransmute` such as `[u8] -> [(usize, usize)]` (used by
     /// `memrchr`) is recognised.
     pub(super) fn all_bit_patterns_valid(ty: Ty<'_>) -> bool {
-        match ty.kind() {
+        match ty.kind_ref() {
             rustc_middle::ty::TyKind::Uint(_) => true,
             rustc_middle::ty::TyKind::Int(_) => true,
             rustc_middle::ty::TyKind::Float(_) => true,

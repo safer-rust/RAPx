@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::vm::state::AllocKind;
 use rustc_middle::{
     mir::Local,
@@ -49,7 +51,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
             let invariants = ValueFacts::default();
             if local_idx <= arg_count {
-                match ty.kind() {
+                match ty.kind_ref() {
                     TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
                         self.materialize_struct(local);
                         self.init_slice_iter_param(local);
@@ -155,7 +157,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// provenance so downstream call effects can record the alloc_id.
     pub(super) fn init_array_param(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
-        let TyKind::Array(elem_ty, const_len) = ty.kind() else {
+        let TyKind::Array(elem_ty, const_len) = ty.kind_ref() else {
             return;
         };
         let local_idx = local.as_usize();
@@ -200,7 +202,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize a reference parameter and materialize its referent.
     pub(super) fn init_reference_param(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
-        let TyKind::Ref(_, pointee_ty, mutability) = ty.kind() else {
+        let TyKind::Ref(_, pointee_ty, mutability) = ty.kind_ref() else {
             return;
         };
         let local_idx = local.as_usize();
@@ -218,7 +220,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
 
         let (alloc_id, base) = self.allocate_typed_referent(pointee_ty);
-        let slice_elem_size = match pointee_ty.kind() {
+        let slice_elem_size = match pointee_ty.kind_ref() {
             TyKind::Slice(elem) => Some(self.size_of_ty(*elem)),
             _ => None,
         };
@@ -250,7 +252,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         );
         // Repeated reads of a scalar referent must observe the same initial value.
         if matches!(
-            pointee_ty.kind(),
+            pointee_ty.kind_ref(),
             TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Char
         ) {
             let scalar =

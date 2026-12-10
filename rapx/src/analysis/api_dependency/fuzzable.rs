@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::limit::FUZZABLE_MAX_DEPTH;
 use crate::util::mir_utils;
@@ -8,7 +10,7 @@ use rustc_span::sym;
 use rustc_type_ir::TypeVisitable;
 
 fn is_fuzzable_std_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         ty::Adt(def, args) => {
             if lang_api::matches(tcx, def.did(), LangItem::String) {
                 return true;
@@ -87,7 +89,7 @@ pub fn is_fuzzable_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bo
         return false;
     }
 
-    match ty.kind() {
+    match ty.kind_ref() {
         // Basical data type
         TyKind::Bool
         | TyKind::Char

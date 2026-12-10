@@ -1,6 +1,8 @@
 #![allow(warnings, unused)]
 use super::fuzzable;
 use crate::compat::GenericArgsRef;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, FnSig, GenericArgKind, Ty, TyCtxt, TyKind};
@@ -59,7 +61,7 @@ pub fn is_ty_eq<'tcx>(ty1: Ty<'tcx>, ty2: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
 }
 
 pub fn ty_complexity<'tcx>(ty: Ty<'tcx>) -> usize {
-    match ty.kind() {
+    match ty.kind_ref() {
         // Reference, Array, Slice
         TyKind::Ref(_, inner_ty, _) | TyKind::Array(inner_ty, _) | TyKind::Slice(inner_ty) => {
             ty_complexity(*inner_ty) + 1

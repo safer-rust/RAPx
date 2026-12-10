@@ -1,5 +1,7 @@
 use crate::compat::FxHashMap;
 use crate::compat::Spanned;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -217,7 +219,7 @@ impl<'tcx> PlaceInfo {
             return;
         }
 
-        match ty.kind() {
+        match ty.kind_ref() {
             // For references, recursively create fields for the inner type
             // This allows handling patterns like (*_1).0 where _1 is &T
             ty::Ref(_, inner_ty, _) => {
@@ -635,7 +637,7 @@ fn apply_terminator_effect<'tcx, 'mir>(
             transfer::transfer_call(state, *destination, &analyzer.place_info);
 
             if let Operand::Constant(c) = func
-                && let ty::FnDef(callee_def_id, _) = c.ty().kind()
+                && let ty::FnDef(callee_def_id, _) = c.ty().kind_ref()
             {
                 let fn_summaries = analyzer.fn_summaries.borrow();
                 if let Some(summary) = fn_summaries.get(callee_def_id) {

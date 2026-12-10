@@ -3,6 +3,8 @@ pub mod intraproc;
 pub mod transfer;
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -126,7 +128,7 @@ impl<'tcx> MfpAliasAnalyzer<'tcx> {
             let terminator = &bb_data.rapx_terminator();
             if let TerminatorKind::Call { func, .. } = &terminator.kind
                 && let Operand::Constant(c) = func
-                && let ty::FnDef(callee_def_id, _) = c.ty().kind()
+                && let ty::FnDef(callee_def_id, _) = c.ty().kind_ref()
             {
                 // Recursively collect called functions
                 self.collect_reachable_functions(*callee_def_id, reachable);

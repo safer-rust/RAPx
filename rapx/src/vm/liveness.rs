@@ -1,5 +1,7 @@
 //! Rust lifetime relationships used to establish VM allocation liveness.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_data_structures::{fx::FxHashSet, smallvec::SmallVec};
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_infer::infer::outlives::env::OutlivesEnvironment;
@@ -66,7 +68,7 @@ pub(crate) fn region_outlives_implied<'tcx>(
     self_ty: Ty<'tcx>,
     demand: Region<'tcx>,
 ) -> bool {
-    let TyKind::Ref(ref_region, pointee, _) = self_ty.kind() else {
+    let TyKind::Ref(ref_region, pointee, _) = self_ty.kind_ref() else {
         return false;
     };
     if *ref_region != demand {
@@ -107,12 +109,12 @@ pub(crate) fn fn_return_region_at<'tcx>(
 ) -> Option<Region<'tcx>> {
     let mut ty = liberate_fn_sig(tcx, def_id)?.output();
     for &index in path {
-        let TyKind::Tuple(fields) = ty.kind() else {
+        let TyKind::Tuple(fields) = ty.kind_ref() else {
             return None;
         };
         ty = *fields.get(index)?;
     }
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Ref(region, _, _) => Some(*region),
         _ => None,
     }

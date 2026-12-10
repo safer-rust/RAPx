@@ -1,6 +1,8 @@
 use crate::analysis::alias::default::types::ValueKind;
 use crate::analysis::alias::observer::AliasObserver;
 use crate::analysis::points_to::slot::{AbstractLoc, Slot};
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_abi::FieldIdx;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{AggregateKind, Operand, Rvalue, StatementKind, TerminatorKind};
@@ -298,7 +300,7 @@ impl<'tcx> AliasGraph<'tcx> {
         let span = terminator.source_info.span;
 
         let target_id = match func_op {
-            Operand::Constant(c) => match c.ty().kind() {
+            Operand::Constant(c) => match c.ty().kind_ref() {
                 rustc_middle::ty::FnDef(id, _) => Some(*id),
                 _ => None,
             },

@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use std::hash::Hash;
 use std::ops::Deref;
 
@@ -68,7 +70,7 @@ impl Hash for TyWrapper<'_> {
 }
 
 fn eq_ty<'tcx>(lhs: Ty<'tcx>, rhs: Ty<'tcx>) -> bool {
-    match (lhs.kind(), rhs.kind()) {
+    match (lhs.kind_ref(), rhs.kind_ref()) {
         (ty::TyKind::Adt(adt_def1, generic_arg1), ty::TyKind::Adt(adt_def2, generic_arg2)) => {
             if adt_def1.did() != adt_def2.did() {
                 return false;
@@ -122,7 +124,7 @@ fn eq_ty<'tcx>(lhs: Ty<'tcx>, rhs: Ty<'tcx>) -> bool {
 }
 
 fn traverse_ty_with_lifetime<'tcx, F: Fn(ty::Region, usize)>(ty: Ty<'tcx>, no: &mut usize, f: &F) {
-    match ty.kind() {
+    match ty.kind_ref() {
         ty::TyKind::Adt(adt_def, generic_arg) => {
             for arg in generic_arg.iter() {
                 match arg.kind() {
@@ -165,10 +167,10 @@ fn traverse_ty_with_lifetime<'tcx, F: Fn(ty::Region, usize)>(ty: Ty<'tcx>, no: &
 
 // hashing Ty<'tcx>, but ignore the difference of lifetimes
 fn hash_ty<'tcx, H: std::hash::Hasher>(ty: Ty<'tcx>, state: &mut H, no: &mut usize) {
-    std::mem::discriminant(ty.kind()).hash(state);
+    std::mem::discriminant(ty.kind_ref()).hash(state);
 
     // hash the content
-    match ty.kind() {
+    match ty.kind_ref() {
         ty::TyKind::Adt(adt_def, generic_arg) => {
             adt_def.did().hash(state);
             for arg in generic_arg.iter() {
@@ -212,7 +214,7 @@ fn hash_ty<'tcx, H: std::hash::Hasher>(ty: Ty<'tcx>, state: &mut H, no: &mut usi
 }
 
 pub fn desc_ty_str<'tcx>(ty: Ty<'tcx>, no: &mut usize, tcx: TyCtxt<'tcx>) -> String {
-    match ty.kind() {
+    match ty.kind_ref() {
         ty::TyKind::Adt(adt_def, generic_arg) => {
             let mut ty_str = tcx.def_path_str(adt_def.did());
             if !generic_arg.is_empty() {

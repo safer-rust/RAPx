@@ -1,5 +1,7 @@
 //! Materialize constants, external fields, and pointee values in symbolic memory.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_middle::{
     mir::{
         Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
@@ -76,7 +78,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     && let Some(alloc_id) = value.provenance_alloc_id()
                     && self.alloc(alloc_id).slice_len().is_none()
                 {
-                    let elem = match pointee.kind() {
+                    let elem = match pointee.kind_ref() {
                         TyKind::Slice(elem) => Some(*elem),
                         TyKind::Str => Some(self.tcx.types.u8),
                         _ => None,
@@ -213,7 +215,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Allocate the typed extent of a reference target, including slice metadata.
     /// Shared by direct reference parameters and reference fields.
     pub(super) fn allocate_typed_referent(&mut self, pointee_ty: Ty<'tcx>) -> (AllocId, Int<'z3>) {
-        match pointee_ty.kind() {
+        match pointee_ty.kind_ref() {
             TyKind::Slice(elem_ty) => {
                 let len = self.fresh_integer_input("slice_len", self.tcx.types.usize);
                 let size = self.size_sym(*elem_ty);
@@ -243,7 +245,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Derive the storage type and reference lifetime from the field type.
     /// Return false when the field needs another materialization strategy.
     fn materialize_external_field(&mut self, local: Local, idx: usize, field_ty: Ty<'tcx>) -> bool {
-        let (pointee_ty, alive_region) = match field_ty.kind() {
+        let (pointee_ty, alive_region) = match field_ty.kind_ref() {
             TyKind::Ref(region, pointee, _) => (*pointee, Some(*region)),
             TyKind::Slice(_) => (field_ty, None),
             TyKind::Adt(adt, args)
@@ -256,7 +258,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             _ => return false,
         };
-        let elem_ty = match pointee_ty.kind() {
+        let elem_ty = match pointee_ty.kind_ref() {
             TyKind::Slice(elem) => *elem,
             _ => pointee_ty,
         };
@@ -317,7 +319,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Initialize a pointer field without inferring relationships from its type.
     /// Raw pointers remain opaque until a contract or an operation establishes provenance.
     fn init_ptr_field(&mut self, local: Local, field_path: Vec<usize>, field_ty: Ty<'tcx>) -> bool {
-        if let TyKind::RawPtr(pointee, _) = field_ty.kind() {
+        if let TyKind::RawPtr(pointee, _) = field_ty.kind_ref() {
             let mut value = VmValue::new(Int::fresh_const(self.z3_ctx, "raw_field"), field_ty);
             value.source = self.raw_slice_len_source(*pointee, "slice_len");
             self.set_field_value(local, field_path, value);
@@ -403,7 +405,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let fields = &adt.non_enum_variant().fields;
         let index = fields.len().checked_sub(1)?;
         let tail_ty = mir_utils::field_ty(self.tcx, fields.iter().last()?, substs);
-        let elem = match tail_ty.kind() {
+        let elem = match tail_ty.kind_ref() {
             TyKind::Slice(elem) => *elem,
             TyKind::Str => self.tcx.types.u8,
             _ => return None,
@@ -580,7 +582,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 );
                 value
             } else {
-                match field_ty.kind() {
+                match field_ty.kind_ref() {
                     TyKind::Adt(_, _) | TyKind::Tuple(_) => {
                         self.decompose_pointee_fields(
                             alloc_id,
@@ -641,7 +643,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         val: &mut VmValue<'z3, 'tcx>,
         operand: &Operand<'tcx>,
     ) {
-        let pointee_ty = match val.ty.kind() {
+        let pointee_ty = match val.ty.kind_ref() {
             TyKind::Ref(_, inner_ty, _) | TyKind::RawPtr(inner_ty, _) => *inner_ty,
             _ => return,
         };
@@ -760,8 +762,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .collect();
         // ADT borrows expose stable scalar fields to inlined methods.
         let empty_proj = source_place.projection.is_empty();
-        let (mutable_adt, shared_adt) = match self.frame_body().local_decls[dest].ty.kind() {
-            TyKind::Ref(_, inner, mutability) if matches!(inner.kind(), TyKind::Adt(..)) => (
+        let (mutable_adt, shared_adt) = match self.frame_body().local_decls[dest].ty.kind_ref() {
+            TyKind::Ref(_, inner, mutability) if matches!(inner.kind_ref(), TyKind::Adt(..)) => (
                 *mutability == Mutability::Mut,
                 *mutability == Mutability::Not,
             ),
@@ -822,7 +824,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Return the per-field types for an aggregate's operands.
     pub(crate) fn aggregate_field_tys(&self, ty: Ty<'tcx>) -> Vec<Ty<'tcx>> {
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Array(elem_ty, _len) => {
                 vec![*elem_ty]
             }

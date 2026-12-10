@@ -4,6 +4,8 @@
 //! `smt_check` "negate and prove" primitive, and size/byte-width utilities used
 //! by every checker family.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg};
 use crate::def_ids::type_ids;
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
@@ -36,7 +38,7 @@ fn place_has_absent_variant<'z3, 'tcx>(
         let Some(value) = vm.callsite_contract_place_value(&checkpoint.args, &container) else {
             continue;
         };
-        let TyKind::Adt(adt, _) = value.ty.kind() else {
+        let TyKind::Adt(adt, _) = value.ty.kind_ref() else {
             continue;
         };
         if !adt.is_enum() {
@@ -360,7 +362,7 @@ impl PropertyChecker {
 
     pub(super) fn is_generic_ty<'tcx>(&self, ty: Ty<'tcx>) -> bool {
         matches!(
-            ty.kind(),
+            ty.kind_ref(),
             TyKind::Param(_) | TyKind::Alias(..) | TyKind::Error(_)
         )
     }
@@ -371,7 +373,7 @@ impl PropertyChecker {
         checkpoint: &Checkpoint<'tcx>,
         ty: Ty<'tcx>,
     ) -> Ty<'tcx> {
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Param(_) => vm_state.instantiate_callsite_ty(checkpoint, ty),
             TyKind::Adt(adt_def, substs) => {
                 let mut changed = false;
@@ -450,7 +452,7 @@ impl PropertyChecker {
 /// is `#[repr(transparent)]` over a union, so `MaybeUninit<T>` and `T` share
 /// size and alignment.
 pub(super) fn maybe_uninit_inner(ty: Ty<'_>) -> Option<Ty<'_>> {
-    if let TyKind::Adt(adt_def, substs) = ty.kind()
+    if let TyKind::Adt(adt_def, substs) = ty.kind_ref()
         && type_ids::is_maybe_uninit_type(adt_def.did())
         && let Some(inner) = substs.first().and_then(|s| s.as_type())
     {
@@ -466,7 +468,7 @@ pub(super) fn maybe_uninit_inner(ty: Ty<'_>) -> Option<Ty<'_>> {
 /// `p` (e.g. a `&mut ManuallyDrop<Box<T>>`) down to the `T` allocation: the
 /// box's *pointee* is what actually occupies the allocation.
 pub(super) fn smart_pointer_pointee(ty: Ty<'_>) -> Option<Ty<'_>> {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) => Some(*e),
         TyKind::Adt(adt, args) => {
             let did = adt.did();

@@ -9,6 +9,19 @@ pub use rustc_session::output::ErrorOutputType;
 
 pub type GenericArgsRef<'tcx> = rustc_middle::ty::GenericArgs<'tcx>;
 
+/// Borrow a type's kind across rustc versions that return it by reference or by value.
+#[cfg(not(rapx_ty_kind_ref))]
+pub(crate) trait TyKindRef<'tcx> {
+    fn kind_ref(self) -> &'tcx ty::TyKind<'tcx>;
+}
+
+#[cfg(not(rapx_ty_kind_ref))]
+impl<'tcx> TyKindRef<'tcx> for Ty<'tcx> {
+    fn kind_ref(self) -> &'tcx ty::TyKind<'tcx> {
+        self.kind()
+    }
+}
+
 /// Access a MIR terminator across rustc versions that store it directly or in `Option`.
 pub(crate) trait MirTerminatorExt<'tcx> {
     fn rapx_terminator(&self) -> &rustc_middle::mir::Terminator<'tcx>;

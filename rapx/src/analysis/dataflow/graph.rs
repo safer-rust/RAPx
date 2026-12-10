@@ -1,4 +1,6 @@
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
@@ -252,7 +254,7 @@ impl DataflowGraph {
         match func {
             Operand::Constant(boxed_cnst) => {
                 if let Const::Val(_, ty) = boxed_cnst.const_
-                    && let TyKind::FnDef(def_id, _) = ty.kind()
+                    && let TyKind::FnDef(def_id, _) = ty.kind_ref()
                 {
                     for op in args.iter() {
                         self.add_operand(&op.node, dst, block, stmt_idx);

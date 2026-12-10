@@ -5,6 +5,8 @@
 //! `&mut T` arguments are included. The forward VM models supported scalar
 //! returns separately and keeps unresolved argument shapes as UNKNOWN.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Body, Operand},
@@ -58,7 +60,7 @@ fn operand_ty<'tcx>(
 }
 
 fn may_write_reachable(ty: Ty<'_>) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Ref(_, _, Mutability::Mut) | TyKind::RawPtr(..) => true,
         TyKind::Ref(_, inner, Mutability::Not) => may_contain_interior_mutability(*inner),
         TyKind::Tuple(fields) => fields.iter().any(may_write_reachable),
@@ -76,7 +78,7 @@ fn may_write_reachable(ty: Ty<'_>) -> bool {
 }
 
 fn may_contain_interior_mutability(ty: Ty<'_>) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Bool
         | TyKind::Char
         | TyKind::Int(_)

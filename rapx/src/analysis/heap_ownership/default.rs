@@ -1,4 +1,6 @@
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
 use rustc_middle::{
@@ -298,7 +300,7 @@ impl<'tcx> HeapOwnershipAnalyzer<'tcx> {
             // Extract all fields in one given struct
             for field in adt_def.all_fields() {
                 let field_ty = mir_utils::field_ty(self.tcx, field, substs);
-                match field_ty.kind() {
+                match field_ty.kind_ref() {
                     // Filter the field which is also a struct due to PhantomData<T> is struct
                     TyKind::Adt(field_adt_def, field_substs) => {
                         if field_adt_def.is_phantom_data() {
@@ -393,7 +395,7 @@ impl<'tcx> Visitor<'tcx> for HeapOwnershipAnalyzer<'tcx> {
         let term = &data.rapx_terminator();
         if let TerminatorKind::Call { func, .. } = &term.kind
             && let Operand::Constant(constant) = func
-            && let ty::FnDef(def_id, ..) = constant.ty().kind()
+            && let ty::FnDef(def_id, ..) = constant.ty().kind_ref()
             && self.tcx.is_mir_available(*def_id)
             && self.fn_set_mut().insert(*def_id)
         {
@@ -403,7 +405,7 @@ impl<'tcx> Visitor<'tcx> for HeapOwnershipAnalyzer<'tcx> {
     }
 
     fn visit_ty(&mut self, ty: Ty<'tcx>, ty_context: TyContext) {
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Adt(adtdef, substs) => {
                 if self.ty_map().get(&ty).is_some() {
                     return;
@@ -714,7 +716,7 @@ pub struct TyWithIndex<'tcx>(pub Option<(usize, &'tcx TyKind<'tcx>, Option<usize
 impl<'tcx> TyWithIndex<'tcx> {
     pub fn new(ty: Ty<'tcx>, vidx: Option<VariantIdx>) -> Self {
         match &ty.kind() {
-            TyKind::Tuple(list) => TyWithIndex(Some((list.len(), ty.kind(), None, true))),
+            TyKind::Tuple(list) => TyWithIndex(Some((list.len(), ty.kind_ref(), None, true))),
             TyKind::Adt(adtdef, ..) => {
                 if adtdef.is_enum() {
                     if vidx.is_none() {
@@ -722,14 +724,14 @@ impl<'tcx> TyWithIndex<'tcx> {
                     }
                     let idx = vidx.unwrap();
                     let len = adtdef.variants()[idx].fields.len();
-                    TyWithIndex(Some((len, ty.kind(), Some(idx.index()), true)))
+                    TyWithIndex(Some((len, ty.kind_ref(), Some(idx.index()), true)))
                 } else {
                     let len = adtdef.variants()[VariantIdx::from_usize(0)].fields.len();
-                    TyWithIndex(Some((len, ty.kind(), None, true)))
+                    TyWithIndex(Some((len, ty.kind_ref(), None, true)))
                 }
             }
             TyKind::Array(..) | TyKind::Param(..) | TyKind::RawPtr(..) | TyKind::Ref(..) => {
-                TyWithIndex(Some((1, ty.kind(), None, true)))
+                TyWithIndex(Some((1, ty.kind_ref(), None, true)))
             }
             TyKind::Bool
             | TyKind::Char
@@ -737,7 +739,7 @@ impl<'tcx> TyWithIndex<'tcx> {
             | TyKind::Uint(..)
             | TyKind::Float(..)
             | TyKind::Str
-            | TyKind::Slice(..) => TyWithIndex(Some((1, ty.kind(), None, false))),
+            | TyKind::Slice(..) => TyWithIndex(Some((1, ty.kind_ref(), None, false))),
             _ => TyWithIndex(None),
         }
     }
@@ -1089,7 +1091,7 @@ pub struct IndexedTy<'tcx>(pub Option<(usize, &'tcx TyKind<'tcx>, Option<usize>,
 impl<'tcx> IndexedTy<'tcx> {
     pub fn new(ty: Ty<'tcx>, vidx: Option<VariantIdx>) -> Self {
         match &ty.kind() {
-            TyKind::Tuple(list) => IndexedTy(Some((list.len(), ty.kind(), None, true))),
+            TyKind::Tuple(list) => IndexedTy(Some((list.len(), ty.kind_ref(), None, true))),
             TyKind::Adt(adtdef, ..) => {
                 if adtdef.is_enum() {
                     if vidx.is_none() {
@@ -1097,14 +1099,14 @@ impl<'tcx> IndexedTy<'tcx> {
                     }
                     let idx = vidx.unwrap();
                     let len = adtdef.variants()[idx].fields.len();
-                    IndexedTy(Some((len, ty.kind(), Some(idx.index()), true)))
+                    IndexedTy(Some((len, ty.kind_ref(), Some(idx.index()), true)))
                 } else {
                     let len = adtdef.variants()[VariantIdx::from_usize(0)].fields.len();
-                    IndexedTy(Some((len, ty.kind(), None, true)))
+                    IndexedTy(Some((len, ty.kind_ref(), None, true)))
                 }
             }
             TyKind::Array(..) | TyKind::Param(..) | TyKind::RawPtr(..) | TyKind::Ref(..) => {
-                IndexedTy(Some((1, ty.kind(), None, true)))
+                IndexedTy(Some((1, ty.kind_ref(), None, true)))
             }
             TyKind::Bool
             | TyKind::Char
@@ -1112,7 +1114,7 @@ impl<'tcx> IndexedTy<'tcx> {
             | TyKind::Uint(..)
             | TyKind::Float(..)
             | TyKind::Str
-            | TyKind::Slice(..) => IndexedTy(Some((1, ty.kind(), None, false))),
+            | TyKind::Slice(..) => IndexedTy(Some((1, ty.kind_ref(), None, false))),
             _ => IndexedTy(None),
         }
     }

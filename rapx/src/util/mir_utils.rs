@@ -1,6 +1,8 @@
 use crate::analysis::dataflow::call_summary::effects::has_registered_effect;
 use crate::analysis::dataflow::closure;
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, GenericArgsRef};
 use crate::def_ids::{
     diagnostic_api, intrinsic_api,
@@ -33,7 +35,7 @@ use super::def_use::PlaceKey;
 use super::resolve;
 
 pub(crate) fn pointee_ty<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::RawPtr(ty, _) | TyKind::Ref(_, ty, _) => Some(*ty),
         // `NonNull<T>` is a raw-pointer wrapper; unwrap it so pointer-arith
         // effects (`NonNull::add`/`sub`/`offset`) keep their provenance.
@@ -46,7 +48,7 @@ pub(crate) fn dep_callee_def_id(func: &Operand<'_>) -> Option<DefId> {
     let Operand::Constant(c) = func else {
         return None;
     };
-    let TyKind::FnDef(def_id, _) = c.const_.ty().kind() else {
+    let TyKind::FnDef(def_id, _) = c.const_.ty().kind_ref() else {
         return None;
     };
     Some(*def_id)
@@ -759,7 +761,7 @@ fn offset_of_ty_from_func<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Opti
     let Operand::Constant(c) = func else {
         return None;
     };
-    let TyKind::FnDef(def_id, _) = c.const_.ty().kind() else {
+    let TyKind::FnDef(def_id, _) = c.const_.ty().kind_ref() else {
         return None;
     };
     if !lang_api::matches(tcx, *def_id, LangItem::OffsetOf) {
@@ -979,7 +981,7 @@ pub(crate) fn eval_array_len<'tcx>(
 
 /// Whether an array nested in this type has a const-generic length.
 pub(crate) fn has_symbolic_array_length(ty: Ty<'_>) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Array(element, len) => {
             len.has_type_flags(TypeFlags::HAS_CT_PARAM) || has_symbolic_array_length(*element)
         }
@@ -1000,12 +1002,12 @@ pub fn const_operand_bytes<'tcx>(tcx: TyCtxt<'tcx>, operand: &Operand<'tcx>) -> 
         _ => return None,
     };
     let ty = constant.const_.ty();
-    let inner_ty = match ty.kind() {
+    let inner_ty = match ty.kind_ref() {
         TyKind::Ref(_, inner, _) => *inner,
         _ => return None,
     };
     // Peel through nested references (e.g. &&[u8])
-    let inner_ty = if let TyKind::Ref(_, innermost, _) = inner_ty.kind() {
+    let inner_ty = if let TyKind::Ref(_, innermost, _) = inner_ty.kind_ref() {
         *innermost
     } else {
         inner_ty

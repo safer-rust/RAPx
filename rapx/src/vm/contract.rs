@@ -1,5 +1,7 @@
 //! Contract expression evaluation and facts established by calls and invariants.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_abi::VariantIdx;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -280,7 +282,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let (Some(src), Some(dst)) = (src, dst) {
                     // `SplitTransmute([T], [U])` licenses re-interpretation into
                     // the *element* type `U` (the `[U]` slice wrapper unwraps).
-                    let dst_elem = match dst.kind() {
+                    let dst_elem = match dst.kind_ref() {
                         rustc_middle::ty::TyKind::Slice(e) => *e,
                         _ => dst,
                     };
@@ -291,7 +293,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     for local_idx in 1..=arg_count {
                         let local = Local::from_usize(local_idx);
                         if let Some(val) = self.local_value(local).cloned() {
-                            let is_match = match val.ty.kind() {
+                            let is_match = match val.ty.kind_ref() {
                                 rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner == src,
                                 _ => false,
                             };
@@ -371,7 +373,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             } else {
                 self.local_value(local).map(|value| value.ty)
             }?;
-            match ty.kind() {
+            match ty.kind_ref() {
                 rustc_middle::ty::TyKind::Ref(region, ..) => Some(*region),
                 _ => None,
             }
@@ -818,11 +820,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         dest_ty: Ty<'tcx>,
         dest_local: Local,
     ) {
-        let pointee = match dest_ty.kind() {
+        let pointee = match dest_ty.kind_ref() {
             rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner,
             _ => return,
         };
-        let adt_def = match pointee.kind() {
+        let adt_def = match pointee.kind_ref() {
             rustc_middle::ty::TyKind::Adt(adt_def, _) => *adt_def,
             _ => return,
         };

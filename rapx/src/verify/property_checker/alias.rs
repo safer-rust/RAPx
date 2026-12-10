@@ -1,6 +1,8 @@
 //! Checkers for `Alias` and `Owning` properties.
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{Property, PropertyArg};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
@@ -143,7 +145,7 @@ impl PropertyChecker {
             })?;
             let root_ty =
                 vm_state.frame_body().local_decls[rustc_middle::mir::Local::from_usize(root)].ty;
-            let root_ty = match root_ty.kind() {
+            let root_ty = match root_ty.kind_ref() {
                 rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner,
                 _ => root_ty,
             };
@@ -297,7 +299,7 @@ fn owning_field_source(
             else {
                 return false;
             };
-            let owner_ty = match body.local_decls[place.local].ty.kind() {
+            let owner_ty = match body.local_decls[place.local].ty.kind_ref() {
                 TyKind::RawPtr(inner, _) | TyKind::Ref(_, inner, _) => *inner,
                 _ => return false,
             };

@@ -1,6 +1,8 @@
 //! Execute retained path items in the symbolic VM.
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{Ty, TyKind};
@@ -17,7 +19,7 @@ fn collect_generic_type_pairs<'tcx>(
     callee: Ty<'tcx>,
     pairs: &mut Vec<(Ty<'tcx>, Ty<'tcx>)>,
 ) {
-    match (caller.kind(), callee.kind()) {
+    match (caller.kind_ref(), callee.kind_ref()) {
         (_, TyKind::Param(_)) => pairs.push((caller, callee)),
         (TyKind::Ref(_, a, _), TyKind::Ref(_, b, _))
         | (TyKind::RawPtr(a, _), TyKind::RawPtr(b, _)) => collect_generic_type_pairs(*a, *b, pairs),

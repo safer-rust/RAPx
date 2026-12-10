@@ -6,6 +6,8 @@
 //! treat the result as possible targets, not a resolved call.
 
 use crate::compat::GenericArgsRef;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::lang_api::{self, LangItem};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -150,7 +152,7 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
     let Operand::Constant(constant) = func else {
         return None;
     };
-    let TyKind::FnDef(def_id, args) = constant.const_.ty().kind() else {
+    let TyKind::FnDef(def_id, args) = constant.const_.ty().kind_ref() else {
         return None;
     };
     if *def_id != method {
@@ -246,7 +248,7 @@ pub(crate) fn resolve_callee_instance<'tcx>(
     let Operand::Constant(c) = func else {
         return None;
     };
-    let TyKind::FnDef(def_id, callee_args) = c.const_.ty().kind() else {
+    let TyKind::FnDef(def_id, callee_args) = c.const_.ty().kind_ref() else {
         return None;
     };
     let callee_args = callee_args.skip_binder();
@@ -263,7 +265,7 @@ pub(crate) fn resolve_callee_def_id<'tcx>(
     let Operand::Constant(c) = func else {
         return None;
     };
-    let TyKind::FnDef(def_id, callee_args) = c.const_.ty().kind() else {
+    let TyKind::FnDef(def_id, callee_args) = c.const_.ty().kind_ref() else {
         return None;
     };
     let callee_def_id = *def_id;

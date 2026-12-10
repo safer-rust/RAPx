@@ -1,4 +1,6 @@
 use super::{MopFnAliasMap, graph::*};
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::lang_api::{is_call_mut, is_clone};
 use crate::limit::MAX_VALUES_PER_PATH;
 use rustc_hir::def_id::DefId;
@@ -57,7 +59,7 @@ impl<'tcx> AliasGraph<'tcx> {
             TerminatorKind::Call {
                 func: Operand::Constant(c),
                 ..
-            } => match c.ty().kind() {
+            } => match c.ty().kind_ref() {
                 ty::FnDef(id, _) => Some(*id),
                 _ => None,
             },

@@ -1,5 +1,7 @@
 //! Symbolic values, provenance, and facts carried by a VM value.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_middle::{
     mir::{BinOp, Local},
     ty::{Mutability, Ty, TyCtxt, TyKind},
@@ -74,15 +76,17 @@ pub(crate) struct ValueFacts<'z3> {
 
 /// Shared references restrict writes except within an `UnsafeCell` element.
 pub(crate) fn shared_ref_is_read_only<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind() else {
+    let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind_ref() else {
         return false;
     };
-    let element = match pointee.kind() {
+    let element = match pointee.kind_ref() {
         TyKind::Slice(element) | TyKind::Array(element, _) => *element,
         _ => *pointee,
     };
     fn is_unsafe_cell_storage<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-        let TyKind::Adt(adt, args) = ty.kind() else { return false };
+        let TyKind::Adt(adt, args) = ty.kind_ref() else {
+            return false;
+        };
         if type_ids::is_unsafe_cell_type(adt.did()) {
             return true;
         }

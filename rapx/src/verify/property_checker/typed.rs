@@ -5,6 +5,8 @@
 //! size assertions.
 
 use crate::analysis::dataflow::call_write;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg};
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::def_ids::type_ids;
@@ -27,7 +29,7 @@ impl PropertyChecker {
         let Some(value) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let value_elem_ty = match value.ty.kind() {
+        let value_elem_ty = match value.ty.kind_ref() {
             TyKind::RawPtr(inner, _) | TyKind::Ref(_, inner, _) => *inner,
             _ => value.ty,
         };
@@ -114,7 +116,7 @@ impl PropertyChecker {
                     // accessed through a slice/array pointer `[T]`/`[T; N]`
                     // (a slice is just N contiguous `T` elements, e.g. a `u8`
                     // buffer reinterpreted as `[u8]` by `slice_from_raw_parts`).
-                    let expected_elem = match expected_ty.kind() {
+                    let expected_elem = match expected_ty.kind_ref() {
                         TyKind::Slice(e) | TyKind::Array(e, _) => *e,
                         _ => expected_ty,
                     };
@@ -178,7 +180,7 @@ impl PropertyChecker {
                         }
                     }
                     if property.for_each().is_some()
-                        && let TyKind::RawPtr(inner, _) = elem_ty.kind()
+                        && let TyKind::RawPtr(inner, _) = elem_ty.kind_ref()
                         && *inner == expected_ty
                     {
                         return CheckResult::ProvedByRule;
@@ -371,7 +373,7 @@ impl PropertyChecker {
         if self.is_generic_ty(ty) {
             return None;
         }
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Bool
             | TyKind::Char
             | TyKind::Int(_)

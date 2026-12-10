@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_middle::{
     mir::{Local, Operand},
     ty::TyKind,
@@ -47,11 +49,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && adt.did() == owner
             && let Some(pointer) = args.get(source)
             && let Some(provenance) = pointer.provenance.as_ref()
-            && let TyKind::RawPtr(data_ty, _) = pointer.ty.kind()
+            && let TyKind::RawPtr(data_ty, _) = pointer.ty.kind_ref()
             && let Some(path) = self.container_ptr_field(ty)
             && let Some(field_ty) = mir_utils::projected_field_ty(self.tcx, ty, &path)
             && let Some(inner_ty) = self.transparent_struct_ptr_pointee(field_ty)
-            && let TyKind::Adt(inner, inner_args) = inner_ty.kind()
+            && let TyKind::Adt(inner, inner_args) = inner_ty.kind_ref()
             && !inner.is_enum()
             && let Some((value_field, field)) =
                 inner.non_enum_variant().fields.iter().enumerate().last()

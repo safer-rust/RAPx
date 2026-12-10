@@ -1,5 +1,7 @@
 //! Pointer fields, transparent wrappers, and provenance-preserving arithmetic.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{BinOp, Local},
@@ -155,7 +157,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Return the pointee of a direct raw-pointer field in a transparent struct.
     pub(crate) fn transparent_struct_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let TyKind::Adt(adt, args) = ty.kind() else {
+        let TyKind::Adt(adt, args) = ty.kind_ref() else {
             return None;
         };
         if adt.is_enum() || !adt.repr().transparent() {
@@ -163,10 +165,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         adt.non_enum_variant().fields.iter().find_map(|field| {
             let field_ty = mir_utils::field_ty(self.tcx, field, *args);
-            match field_ty.kind() {
+            match field_ty.kind_ref() {
                 TyKind::RawPtr(pointee, _) => Some(*pointee),
                 // Newer toolchains represent NonNull's pointer as a pattern type.
-                TyKind::Pat(inner, _) => match inner.kind() {
+                TyKind::Pat(inner, _) => match inner.kind_ref() {
                     TyKind::RawPtr(pointee, _) => Some(*pointee),
                     _ => None,
                 },
@@ -308,7 +310,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Return the allocation referenced by a container's unique pointer field.
     pub(crate) fn container_data_alloc(&self, header: AllocId, ty: Ty<'tcx>) -> Option<AllocId> {
         let mut view_ty = ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = view_ty.kind() {
+        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = view_ty.kind_ref() {
             view_ty = *inner;
         }
         let path = self.container_ptr_field(view_ty)?;
@@ -398,7 +400,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     (base_pointee.kind(), dest_pointee.kind()),
                     (TyKind::Param(_), TyKind::Param(_))
                 );
-                let pointee = match base_pointee.kind() {
+                let pointee = match base_pointee.kind_ref() {
                     TyKind::Array(element, _) | TyKind::Slice(element) => *element,
                     TyKind::Str => return self.int(1),
                     _ if generic_pointer => base_pointee,

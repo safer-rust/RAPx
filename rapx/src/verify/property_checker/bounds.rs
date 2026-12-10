@@ -4,6 +4,8 @@
 //! invariants, or an SMT coverage check over allocation base/size.
 //! `NonOverlap` uses provenance-distinctness and range-overlap reasoning.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, RelOp};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
@@ -547,7 +549,7 @@ impl PropertyChecker {
         }
         let range_local = place.local;
         let ty = vm_state.frame_body().local_decls[range_local].ty;
-        let adt_def = match ty.kind() {
+        let adt_def = match ty.kind_ref() {
             TyKind::Adt(adt_def, _) => *adt_def,
             _ => return None,
         };
@@ -704,7 +706,7 @@ impl PropertyChecker {
         let Some(array) = self.target_value(vm_state, checkpoint, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let TyKind::Array(elem_ty, len) = array.ty.kind() else {
+        let TyKind::Array(elem_ty, len) = array.ty.kind_ref() else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let Some(n) =
@@ -956,7 +958,7 @@ impl PropertyChecker {
         let rustc_middle::ty::TyKind::Ref(_, inner, _) = ty.kind() else {
             return false;
         };
-        match inner.kind() {
+        match inner.kind_ref() {
             rustc_middle::ty::TyKind::Slice(slice_elem) => {
                 let resolved = vm_state.instantiate_callsite_ty(checkpoint, *slice_elem);
                 self.same_erased_ty(vm_state, resolved, elem_ty)

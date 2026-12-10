@@ -1,5 +1,7 @@
 use super::*;
 use crate::compat::MirTerminatorExt;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::{diagnostic_api, other_api};
 use crate::vm::integer::binop_with_overflow;
 use rustc_middle::mir::{BinOp, Const, RETURN_PLACE, StatementKind, TerminatorKind};
@@ -60,7 +62,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             else {
                 return;
             };
-            let TyKind::FnDef(did, fn_args) = func.const_.ty().kind() else {
+            let TyKind::FnDef(did, fn_args) = func.const_.ty().kind_ref() else {
                 return;
             };
             if !diagnostic_api::is_mem_size_of(self.tcx, *did)
@@ -88,7 +90,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         else {
             return;
         };
-        let TyKind::FnDef(gcd, _) = func.const_.ty().kind() else {
+        let TyKind::FnDef(gcd, _) = func.const_.ty().kind_ref() else {
             return;
         };
         if !other_api::is_gcd(self.tcx, *gcd)

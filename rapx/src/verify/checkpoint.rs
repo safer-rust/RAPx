@@ -6,6 +6,8 @@
 //! the verifier consumes the resulting records.
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::def_ids::intrinsic_api;
 use crate::util::{
     mir_scan::{get_fn_safety, place_has_raw_deref},
@@ -178,8 +180,8 @@ pub fn collect_unsafe_callsites<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<C
             Operand::Copy(place) | Operand::Move(place) => place.ty(body, tcx).ty,
             Operand::RuntimeChecks(_) => continue,
         };
-        let ty::FnDef(callee_def_id, _) = func_ty.kind() else {
-            if let ty::FnPtr(_, header) = func_ty.kind()
+        let ty::FnDef(callee_def_id, _) = func_ty.kind_ref() else {
+            if let ty::FnPtr(_, header) = func_ty.kind_ref()
                 && header.safety() == Safety::Unsafe
             {
                 checkpoints.push(Checkpoint {

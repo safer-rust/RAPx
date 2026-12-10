@@ -80,13 +80,14 @@ struct StatementEntry {
 
 macro_rules! statement_registry {
     ($state:ident, $stmt:ident;
-        $( $handler:ident: $variant:ident $args:tt => $exec:expr, )*
+        $( $(#[$meta:meta])* $handler:ident: $variant:ident $args:tt => $exec:expr, )*
         ; Intrinsic($intrinsic:ident) {
             $( $inner_handler:ident: $inner_variant:ident($inner_arg:ident) => $inner_exec:expr, )*
         }
         ; NoOp => $noop:ident
     ) => {
         $(
+            $(#[$meta])*
             fn $handler<'z3, 'tcx>($state: &mut VmExecutor<'z3, 'tcx>, $stmt: &Statement<'tcx>) -> bool {
                 if let StatementKind::$variant $args = &$stmt.kind {
                     $exec;
@@ -109,7 +110,7 @@ macro_rules! statement_registry {
             }
         )*
         static STATEMENT_REGISTRY: &[StatementEntry] = &[
-            $( StatementEntry { name: stringify!($variant), apply: $handler }, )*
+            $( $(#[$meta])* StatementEntry { name: stringify!($variant), apply: $handler }, )*
             $( StatementEntry { name: stringify!($inner_variant), apply: $inner_handler }, )*
             StatementEntry { name: "NoOp", apply: $noop },
         ];
@@ -137,6 +138,8 @@ statement_registry!(state, stmt;
     rule_set_discriminant: SetDiscriminant { place, variant_index } => statement::exec_set_discriminant(state, place, *variant_index),
     rule_storage_live: StorageLive(local) => statement::exec_storage_live(state, *local),
     rule_storage_dead: StorageDead(local) => statement::exec_storage_dead(state, *local),
+    #[cfg(rapx_mir_storage_alloc)]
+    rule_storage_alloc: StorageAlloc(local) => state.ensure_local_allocation(*local),
     ; Intrinsic(intrinsic) {
         rule_assume: Assume(operand) => statement::exec_assume(state, operand),
         rule_copy_nonoverlapping: CopyNonOverlapping(copy) => statement::exec_copy_nonoverlapping(state, copy),

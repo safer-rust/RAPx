@@ -1,6 +1,8 @@
 //! Checkpoint-bound contract expression evaluation over symbolic VM values.
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{ContractExpr, ContractProjection, PlaceBase};
 use crate::util::mir_utils;
 use crate::verify::checkpoint::Checkpoint;
@@ -73,7 +75,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Operand::Constant(func_constant) = func else {
             return ty;
         };
-        let TyKind::FnDef(_, args) = func_constant.const_.ty().kind() else {
+        let TyKind::FnDef(_, args) = func_constant.const_.ty().kind_ref() else {
             return ty;
         };
         let Some(arg) = args.skip_binder().get(param.index as usize) else {
@@ -98,7 +100,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Operand::Constant(func_constant) = func else {
             return None;
         };
-        let TyKind::FnDef(callee_def_id, args) = func_constant.const_.ty().kind() else {
+        let TyKind::FnDef(callee_def_id, args) = func_constant.const_.ty().kind_ref() else {
             return None;
         };
         let arg = args.skip_binder().get(index as usize)?;

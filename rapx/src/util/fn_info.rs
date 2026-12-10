@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::ty::{self, AssocKind, Mutability, TyCtxt, TyKind};
@@ -73,7 +75,7 @@ pub fn get_type(tcx: TyCtxt<'_>, def_id: DefId) -> FnKind {
     if is_self_ty(tcx, &assoc_item, output) {
         return FnKind::Constructor;
     }
-    if matches!(output.kind(), TyKind::Ref(_, inner, _) if is_self_ty(tcx, &assoc_item, *inner))
+    if matches!(output.kind_ref(), TyKind::Ref(_, inner, _) if is_self_ty(tcx, &assoc_item, *inner))
         || wrapped_self_variant(tcx, def_id).is_some()
     {
         FnKind::Constructor

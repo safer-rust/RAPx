@@ -1,6 +1,8 @@
 //! Trace pointer-preserving return values to a callee argument.
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use std::collections::HashSet;
 
 use rustc_hir::{def::DefKind, def_id::DefId};
@@ -67,7 +69,7 @@ pub(crate) fn nonnull_ref_return(
     }
     let pointee = args.first().and_then(|arg| arg.as_type())?;
     let output = sig.output().skip_binder();
-    let TyKind::Ref(_, returned, mutability) = output.kind() else {
+    let TyKind::Ref(_, returned, mutability) = output.kind_ref() else {
         return None;
     };
     (*returned == pointee && return_reference_source_arg(tcx, callee) == Some(0))
@@ -99,7 +101,7 @@ pub(crate) fn interior_mutable_borrow_source_arg(tcx: TyCtxt<'_>, callee: DefId)
     }
     let body = tcx.optimized_mir(callee);
     let result = rustc_middle::mir::RETURN_PLACE;
-    let TyKind::Ref(_, pointee, _) = body.local_decls[result].ty.kind() else {
+    let TyKind::Ref(_, pointee, _) = body.local_decls[result].ty.kind_ref() else {
         return None;
     };
     if !contains_unsafe_cell(tcx, *pointee, 4) {

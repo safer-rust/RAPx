@@ -15,6 +15,8 @@
 //! implements the primitive type-level checks.
 
 use crate::compat::MirTerminatorExt as _;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use std::collections::HashSet;
 
 use rustc_hir::{def::DefKind, def_id::DefId};
@@ -164,7 +166,7 @@ pub(crate) fn field_invariant_check<'tcx>(
     kind: PropertyKind,
     field: Option<&str>,
 ) -> CheckResult {
-    let TyKind::Adt(adt_def, _) = ty.kind() else {
+    let TyKind::Adt(adt_def, _) = ty.kind_ref() else {
         return CheckResult::Failed;
     };
     let adt_def_id = adt_def.did();
@@ -247,7 +249,7 @@ fn any_inherent_method<'tcx>(
     ty: Ty<'tcx>,
     predicate: impl Fn(DefId) -> bool,
 ) -> bool {
-    let TyKind::Adt(adt, _) = ty.kind() else {
+    let TyKind::Adt(adt, _) = ty.kind_ref() else {
         return false;
     };
     tcx.inherent_impls(adt.did()).iter().any(|impl_id| {
@@ -357,7 +359,7 @@ fn find_raw_ptr<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> Contains {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::RawPtr(..) => Contains::Yes,
         TyKind::Pat(inner, _) => find_raw_ptr(tcx, *inner, impl_def_id, is_sync),
         TyKind::Adt(adt_def, substs) => {
@@ -407,7 +409,7 @@ fn type_structurally_contains<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> Contains {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Adt(adt_def, substs) => {
             if negative_defs.contains(&adt_def.did()) {
                 return Contains::Yes;
@@ -477,7 +479,7 @@ fn find_unsynchronized_mutation<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> Contains {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::RawPtr(..) => Contains::Yes,
         TyKind::Pat(inner, _) => find_unsynchronized_mutation(tcx, *inner, impl_def_id, is_sync),
         TyKind::Adt(adt_def, substs) => {

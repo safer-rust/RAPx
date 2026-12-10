@@ -2,6 +2,8 @@
 //!
 //! Resolve contract places against rustc types and bind them to MIR locals.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_abi::FieldIdx;
 use rustc_hir::def::DefKind;
@@ -497,7 +499,7 @@ fn resolve_next_field<'tcx>(
     field_name: &str,
 ) -> Option<(usize, Ty<'tcx>)> {
     let peeled_ty = base_ty.peel_refs();
-    if let TyKind::Adt(adt_def, arg_list) = *peeled_ty.kind() {
+    if let TyKind::Adt(adt_def, arg_list) = *peeled_ty.kind_ref() {
         if !adt_def.is_struct() && !adt_def.is_union() {
             return None;
         }

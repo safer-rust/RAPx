@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 
@@ -62,7 +64,7 @@ pub fn kind(ty: Ty<'_>) -> ValueKind {
 /// # Returns
 /// * `true` if the type and all its components are trivially "not drop", `false` otherwise.
 pub fn is_not_drop<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         // Primitive types that never require drop.
         ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => true,
         // For arrays, check element type.

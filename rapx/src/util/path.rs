@@ -1,4 +1,6 @@
 use crate::compat::GenericArgsRef;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use itertools::Itertools;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
@@ -109,7 +111,7 @@ impl<'tcx> PathResolver<'tcx> {
     }
 
     pub fn ty_str(&self, ty: Ty<'tcx>) -> String {
-        match ty.kind() {
+        match ty.kind_ref() {
             TyKind::Adt(adt_def, args) => self.path_str_with_args(adt_def.did(), *args),
             TyKind::Array(inner_ty, const_) => {
                 format!("[{};{}]", self.ty_str(*inner_ty), const_)

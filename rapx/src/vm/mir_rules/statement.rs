@@ -1,3 +1,5 @@
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{
@@ -733,7 +735,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 }
                 rustc_middle::mir::ProjectionElem::Deref => {
-                    if let rustc_middle::ty::TyKind::Ref(_, inner, _) = cur_ty.kind() {
+                    if let rustc_middle::ty::TyKind::Ref(_, inner, _) = cur_ty.kind_ref() {
                         cur_ty = *inner;
                     }
                 }
@@ -809,7 +811,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut element_ty = place.ty(self.frame_body(), self.tcx).ty;
         let array_ty = element_ty;
         let mut array_depth = 0;
-        while let rustc_middle::ty::TyKind::Array(inner, _) = element_ty.kind() {
+        while let rustc_middle::ty::TyKind::Array(inner, _) = element_ty.kind_ref() {
             element_ty = *inner;
             array_depth += 1;
         }
@@ -850,7 +852,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if place.projection.len() == 1
             && let rustc_middle::mir::ProjectionElem::Index(index_local) = place.projection[0]
             && let rustc_middle::ty::TyKind::Array(elem_ty, _) =
-                self.frame_body().local_decls[place.local].ty.kind()
+                self.frame_body().local_decls[place.local].ty.kind_ref()
             && *elem_ty == value.ty
         {
             let array_ty = self.frame_body().local_decls[place.local].ty;
