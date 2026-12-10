@@ -95,7 +95,24 @@ fn liberate_fn_sig<'tcx>(
 
 /// The reference region of `def_id`'s return type (`&'r T` → `Some('r)`).
 pub(crate) fn fn_return_region<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<Region<'tcx>> {
-    match liberate_fn_sig(tcx, def_id)?.output().kind() {
+    fn_return_region_at(tcx, def_id, &[])
+}
+
+/// The reference region at tuple `path` inside `def_id`'s return type
+/// (`(&'a T, &'b U)` with path `[1]` → `Some('b)`).
+pub(crate) fn fn_return_region_at<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    path: &[usize],
+) -> Option<Region<'tcx>> {
+    let mut ty = liberate_fn_sig(tcx, def_id)?.output();
+    for &index in path {
+        let TyKind::Tuple(fields) = ty.kind() else {
+            return None;
+        };
+        ty = *fields.get(index)?;
+    }
+    match ty.kind() {
         TyKind::Ref(region, _, _) => Some(*region),
         _ => None,
     }

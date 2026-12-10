@@ -854,6 +854,9 @@ sound_tests! {
     lifetime_escape_sound_01: "verify_units/lifetime_escape_sound_01" => "return_longer",
     // The same for a `&mut` view re-borrowed from `s: &'a mut [T]`.
     lifetime_escape_sound_02: "verify_units/lifetime_escape_sound_02" => "same_region_mut",
+    // Views returned in a tuple: each field keeps the region of its source.
+    lifetime_escape_sound_03: "verify_units/lifetime_escape_sound_03" => "split_bounded",
+    lifetime_escape_sound_03_two_sources: "verify_units/lifetime_escape_sound_03" => "two_sources",
 }
 
 // CString's unknown extent no longer proves the later raw write's bounds.
@@ -889,6 +892,10 @@ unsound_hazard_tests! {
     // through `from_raw_parts_mut`.
     lifetime_escape_unsound_03: "verify_units/lifetime_escape_unsound_03" => "extend_mut_via_call" => "Alias",
     lifetime_escape_unsound_04: "verify_units/lifetime_escape_unsound_04" => "extend_mut_view" => "Alias",
+    // The same escape when the views are returned in a tuple, as in
+    // `split_at_unchecked`: both fields, and only the second field.
+    lifetime_escape_unsound_05: "verify_units/lifetime_escape_unsound_05" => "split_unbounded" => "Alias",
+    lifetime_escape_unsound_05_second: "verify_units/lifetime_escape_unsound_05" => "split_second_unbounded" => "Alias",
 }
 
 // An *independent* `*mut T` must be assumed to alias the shared `&[T]`
