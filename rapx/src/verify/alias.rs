@@ -288,9 +288,12 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
                                         .into(),
                                 );
                             }
-                        } else if let Some(reason) =
-                            escape_region_violation(vm_state.tcx, checkpoint.caller, root)
-                        {
+                        } else if let Some(reason) = escape_region_violation(
+                            vm_state.tcx,
+                            checkpoint.caller,
+                            checkpoint.destination,
+                            root,
+                        ) {
                             // A direct reference parameter whose view escapes to
                             // the return must not claim a region that outlives its
                             // own, as in the shared-reference case below.
@@ -339,9 +342,12 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
                             // escapes to the return must not claim a region that
                             // outlives its own (e.g. returning a `&'b str` as
                             // `&'a str` when `'a: 'b`).
-                            if let Some(reason) =
-                                escape_region_violation(vm_state.tcx, checkpoint.caller, root)
-                            {
+                            if let Some(reason) = escape_region_violation(
+                                vm_state.tcx,
+                                checkpoint.caller,
+                                checkpoint.destination,
+                                root,
+                            ) {
                                 return VmAliasResult::Failed(reason);
                             }
                         }
@@ -664,7 +670,7 @@ fn check_view_alias<'z3, 'tcx>(
                 // the source reference's region: a shared view re-borrowed from
                 // `&'b str` cannot be returned as `&'a str` when `'a: 'b` (the
                 // source is only valid for the shorter `'b`).
-                if let Some(reason) = escape_region_violation(tcx, caller, local) {
+                if let Some(reason) = escape_region_violation(tcx, caller, destination, local) {
                     return VmAliasResult::Failed(reason);
                 }
                 return VmAliasResult::Proved;
@@ -712,7 +718,7 @@ fn view_escape_region_violation(
     if !alias_hazard::destination_flows_to_return(tcx, caller, destination) {
         return None;
     }
-    escape_region_violation(tcx, caller, local)
+    escape_region_violation(tcx, caller, destination, local)
 }
 
 /// Check whether the shared view's claimed return region outlives the source
@@ -720,6 +726,7 @@ fn view_escape_region_violation(
 fn escape_region_violation(
     tcx: rustc_middle::ty::TyCtxt<'_>,
     caller: DefId,
+    destination: Option<Local>,
     local: usize,
 ) -> Option<String> {
     // MIR `local_decls` erases lifetime regions (`ReErased`), so take the
@@ -729,7 +736,10 @@ fn escape_region_violation(
             rustc_middle::ty::TyKind::Ref(region, _, _) => Some(*region),
             _ => None,
         })?;
-    let ret_region = crate::vm::liveness::fn_return_region(tcx, caller)?;
+    // Compare with the region of the returned reference the view flows into,
+    // which is a tuple element when the return value is a tuple.
+    let path = alias_hazard::destination_return_path(tcx, caller, destination).unwrap_or_default();
+    let ret_region = crate::vm::liveness::fn_return_region_at(tcx, caller, &path)?;
     if !crate::vm::liveness::region_outlives(tcx, caller, src_region, ret_region) {
         return Some(format!(
             "returned region `{ret_region:?}` outlives the source reference's region `{src_region:?}`"

@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
-        BasicBlock, Body, Local, LocalDecls, Operand, Place, ProjectionElem, Rvalue, StatementKind,
-        TerminatorKind,
+        AggregateKind, BasicBlock, Body, Local, LocalDecls, Operand, Place, ProjectionElem, Rvalue,
+        StatementKind, TerminatorKind,
     },
     ty::{self, AssocKind, TyCtxt, TyKind},
 };
@@ -536,15 +536,24 @@ pub(crate) fn destination_flows_to_return(
     caller: DefId,
     destination: Option<Local>,
 ) -> bool {
-    let Some(destination) = destination else {
-        return false;
-    };
+    destination_return_path(tcx, caller, destination).is_some()
+}
+
+/// Where `destination` is stored in the return place: `[]` when it is returned
+/// as a whole, `[i]` when it is element `i` of a returned tuple. `None` when it
+/// does not flow to the return place.
+pub(crate) fn destination_return_path(
+    tcx: TyCtxt<'_>,
+    caller: DefId,
+    destination: Option<Local>,
+) -> Option<Vec<usize>> {
+    let destination = destination?;
     if destination.as_usize() == 0 {
-        return true;
+        return Some(Vec::new());
     }
     let body = tcx.optimized_mir(caller);
     if body.local_decls[Local::from_usize(0)].ty == body.local_decls[destination].ty {
-        return true;
+        return Some(Vec::new());
     }
     let mut aliases: HashMap<Local, PlaceKey> = HashMap::new();
     aliases.insert(
@@ -560,16 +569,30 @@ pub(crate) fn destination_flows_to_return(
                 continue;
             };
             let (target, rvalue) = assign.as_ref();
-            if target.local.as_usize() == 0 && rvalue_mentions_local(rvalue, destination, &aliases)
-            {
-                return true;
+            if !rvalue_mentions_local(rvalue, destination, &aliases) {
+                continue;
             }
-            if rvalue_mentions_local(rvalue, destination, &aliases) {
-                aliases.insert(target.local, aliases[&destination].clone());
+            if target.local.as_usize() == 0 {
+                return Some(match (&target.projection[..], rvalue) {
+                    ([ProjectionElem::Field(index, _)], _) => vec![index.as_usize()],
+                    ([], Rvalue::Aggregate(kind, operands))
+                        if matches!(**kind, AggregateKind::Tuple) =>
+                    {
+                        operands
+                            .iter()
+                            .position(|operand| {
+                                mir_utils::operand_mir_place(operand)
+                                    .is_some_and(|place| aliases.contains_key(&place.local))
+                            })
+                            .map_or_else(Vec::new, |index| vec![index])
+                    }
+                    _ => Vec::new(),
+                });
             }
+            aliases.insert(target.local, aliases[&destination].clone());
         }
     }
-    false
+    None
 }
 
 pub(crate) fn self_field_origin(
@@ -990,6 +1013,13 @@ fn rvalue_mentions_local(
     local: Local,
     aliases: &HashMap<Local, PlaceKey>,
 ) -> bool {
+    // A reborrow `&*view` is the same view, so it keeps flowing.
+    if let Rvalue::Ref(_, _, place) = rvalue
+        && matches!(&place.projection[..], [ProjectionElem::Deref])
+        && (place.local == local || aliases.contains_key(&place.local))
+    {
+        return true;
+    }
     mir_utils::rvalue_any_place_matching(rvalue, &mut |place| {
         // A deref of `local` reads the pointee rather than flowing `local`'s
         // value toward the return place, so it does not count as a copy.
