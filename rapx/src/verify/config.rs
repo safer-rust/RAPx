@@ -55,6 +55,9 @@ pub struct VerifyConfig {
     /// Verification mode: `scan` auto-detects unannotated unsafe targets (default), `targeted` verifies `#[rapx::verify]` functions.
     #[arg(long, default_value = "scan")]
     pub mode: VerifyMode,
+    /// Continue checking unsafe targets without entry requirements, treating their inputs as unconstrained.
+    #[arg(long)]
+    pub enforce: bool,
     #[command(flatten)]
     pub filter: TargetFilterArgs,
     /// Cap on the number of paths collected per checkpoint (defaults to the

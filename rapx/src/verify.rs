@@ -26,7 +26,7 @@ pub(crate) use crate::analysis::dataflow::call_summary;
 
 use std::rc::Rc;
 
-use rustc_hir::def_id::DefId;
+use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::ty::{GenericParamDefKind, TyCtxt};
 
 use self::{
@@ -45,7 +45,11 @@ use self::{
 };
 use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::contract::{compound::register_compound_properties, ensures::get_trait_method_ensures};
+use crate::contract::{
+    annotation::get_call_requires_from_annotation, compound::register_compound_properties,
+    ensures::get_trait_method_ensures,
+};
+use crate::util::mir_scan::get_fn_safety;
 
 /// Collects verification targets, schedules checks, and emits their summaries.
 pub(crate) struct VerifyDriver<'tcx> {
@@ -59,6 +63,7 @@ pub(crate) struct VerifyDriver<'tcx> {
 struct FunctionVerdicts<'tcx> {
     results: Vec<PropertyCheckResult<'tcx>>,
     has_obligations: bool,
+    missing_target_contract: bool,
     limits: VerificationLimits,
 }
 
@@ -121,6 +126,14 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         // Merge target results per function so monomorphized instances are reported once.
         let mut function_verdicts: FxHashMap<DefId, FunctionVerdicts<'tcx>> = FxHashMap::default();
         for target in &collector.function_targets {
+            // An unannotated unsafe target has no stated assumptions for its caller inputs.
+            if !self.config.enforce
+                && get_fn_safety(self.tcx, target.def_id) == Safety::Unsafe
+                && get_call_requires_from_annotation(self.tcx, target.def_id).is_empty()
+            {
+                function_verdicts.entry(target.def_id).or_default().missing_target_contract = true;
+                continue;
+            }
             let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
             let mut limits = VerificationLimits::default();
             let max_repeat = self.max_repeat_for_target(target);
@@ -169,9 +182,19 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
             let FunctionVerdicts {
                 results: all_results,
                 has_obligations,
+                missing_target_contract,
                 limits,
             } = function_verdicts.remove(&def_id).unwrap();
             let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
+
+            if missing_target_contract {
+                rap_info!("============================================================");
+                rap_info!("[rapx::verify] function: {target_path}");
+                rap_info!("============================================================");
+                rap_warn!("  result: UNKNOWN (missing target safety contract)");
+                rap_info!("");
+                continue;
+            }
 
             if all_results.is_empty() && !limits.path_limited {
                 if !has_obligations {

@@ -220,6 +220,12 @@ fn checkpoint_regression_01() {
     assert_contain(auto_trait, "verdict: UNSAFE");
     let mixed_update = extract_block_after(&output, "unsafe impl Send for PlainWriteWithAtomicUpdate");
     assert_contain(mixed_update, "verdict: UNSAFE");
+
+    let default_output = run_with_args("verify_units/checkpoint_regression_01", &["verify", "--mode", "targeted"]);
+    assert_function_result(&default_output, "deref_before_reassign", "UNKNOWN");
+    let missing_contract = extract_block_after(&default_output, "function: deref_before_reassign");
+    assert_contain(missing_contract, "missing target safety contract");
+    assert_not_contain(missing_contract, "unsafe checkpoint");
 }
 
 #[test]
