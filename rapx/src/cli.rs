@@ -48,6 +48,9 @@ pub fn normalize_deslopify_flags(args: &mut [String]) {
 
 #[derive(Args, Debug, Clone)]
 pub struct RapxArgs {
+    /// Enable aggressive analysis; verification continues without entry contracts.
+    #[arg(long, global = true)]
+    pub aggressive: bool,
     #[command(subcommand)]
     pub command: Commands,
 }

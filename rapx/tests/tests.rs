@@ -277,13 +277,13 @@ const CMD_ANALYZE_PATHS_REPEAT_2: &[&str] = &["analyze", "paths", "--postfix-rep
 const CMD_ANALYZE_SAFETYFLOW: &[&str] = &["analyze", "safetyflow"];
 const CMD_ANALYZE_CALLGRAPH: &[&str] = &["analyze", "callgraph"];
 const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
-const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan", "--enforce"];
+const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan", "--aggressive"];
 
 // ── Verify backend ──────────────────────────────────────────────
-const CMD_VERIFY_TARGETED: &[&str] = &["verify", "--mode", "targeted", "--enforce"];
-const CMD_VERIFY_REPEAT_0: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "0", "--enforce"];
-const CMD_VERIFY_REPEAT_1: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "1", "--enforce"];
-const CMD_VERIFY_REPEAT_2: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "2", "--enforce"];
+const CMD_VERIFY_TARGETED: &[&str] = &["verify", "--mode", "targeted", "--aggressive"];
+const CMD_VERIFY_REPEAT_0: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "0", "--aggressive"];
+const CMD_VERIFY_REPEAT_1: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "1", "--aggressive"];
+const CMD_VERIFY_REPEAT_2: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "2", "--aggressive"];
 
 macro_rules! verify_sound {
     ($dir:literal, $func:literal) => {{

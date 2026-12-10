@@ -127,7 +127,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         let mut function_verdicts: FxHashMap<DefId, FunctionVerdicts<'tcx>> = FxHashMap::default();
         for target in &collector.function_targets {
             // An unannotated unsafe target has no stated assumptions for its caller inputs.
-            if !self.config.enforce
+            if !self.config.aggressive
                 && get_fn_safety(self.tcx, target.def_id) == Safety::Unsafe
                 && get_call_requires_from_annotation(self.tcx, target.def_id).is_empty()
             {

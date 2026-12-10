@@ -241,7 +241,9 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
         },
 
         Commands::Verify(args) => {
-            let config = Rc::new(args.clone());
+            let mut config = args.clone();
+            config.aggressive = callback.args.aggressive;
+            let config = Rc::new(config);
             if config.prepare_targets {
                 PrepareTargets::new(tcx, config).run();
             } else {

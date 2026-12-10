@@ -21,7 +21,7 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 | `cargo rapx verify` | Verifies safety obligations; user-defined unsafe APIs may need additional contract annotations. |
 
 Use `--crate` or `--module` to narrow the targets of any command above.
-Use `cargo rapx verify --enforce` to check unannotated unsafe targets against unconstrained inputs when auditing `# Safety` docs.
+Use `cargo rapx verify --aggressive` to check unannotated unsafe targets against unconstrained inputs when auditing `# Safety` docs.
 
 ## Quick Start
 
