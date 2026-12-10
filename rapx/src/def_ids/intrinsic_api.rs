@@ -1,7 +1,10 @@
 //! Identity of compiler intrinsics by `DefId` or lowered MIR variant.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::NonDivergingIntrinsic, ty::TyCtxt};
+use rustc_middle::{
+    mir::{BinOp, NonDivergingIntrinsic},
+    ty::TyCtxt,
+};
 use rustc_span::Symbol;
 
 pub(crate) fn intrinsic_name(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<Symbol> {
@@ -37,6 +40,19 @@ pub(crate) fn lowered_mir_path(intrinsic: &NonDivergingIntrinsic<'_>) -> &'stati
     match intrinsic {
         NonDivergingIntrinsic::Assume(_) => "core::intrinsics::assume",
         NonDivergingIntrinsic::CopyNonOverlapping(_) => "core::intrinsics::copy_nonoverlapping",
+    }
+}
+
+/// Canonical intrinsic path for an unchecked integer operation, which rustc
+/// lowers from the intrinsic call to a MIR binary operation.
+pub(crate) fn unchecked_binop_path(op: BinOp) -> Option<&'static str> {
+    match op {
+        BinOp::AddUnchecked => Some("core::intrinsics::unchecked_add"),
+        BinOp::SubUnchecked => Some("core::intrinsics::unchecked_sub"),
+        BinOp::MulUnchecked => Some("core::intrinsics::unchecked_mul"),
+        BinOp::ShlUnchecked => Some("core::intrinsics::unchecked_shl"),
+        BinOp::ShrUnchecked => Some("core::intrinsics::unchecked_shr"),
+        _ => None,
     }
 }
 

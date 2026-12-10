@@ -47,7 +47,8 @@ pub struct CheckpointLocation {
 /// Do not add new variants to this enum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CheckpointKind {
-    /// An unsafe call, including one lowered to a MIR intrinsic statement.
+    /// An unsafe call, including one lowered to a MIR intrinsic statement or
+    /// to an unchecked binary operation.
     UnsafeCall,
     /// A raw pointer dereference.
     RawPtrDeref,
@@ -106,16 +107,21 @@ impl<'tcx> Checkpoint<'tcx> {
                 CheckpointKind::StaticMutAccess => "static-mut-access".to_string(),
                 CheckpointKind::UnsafeCall => {
                     let body = tcx.optimized_mir(self.caller);
-                    match body.basic_blocks[self.block]
+                    let path = match body.basic_blocks[self.block]
                         .statements
                         .get(self.stmt_index)
                         .map(|statement| &statement.kind)
                     {
                         Some(StatementKind::Intrinsic(intrinsic)) => {
-                            intrinsic_api::lowered_mir_path(intrinsic).to_string()
+                            Some(intrinsic_api::lowered_mir_path(intrinsic))
                         }
-                        _ => "unknown-callee".to_string(),
-                    }
+                        Some(StatementKind::Assign(assign)) => match &assign.1 {
+                            Rvalue::BinaryOp(op, _) => intrinsic_api::unchecked_binop_path(*op),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    path.unwrap_or("unknown-callee").to_string()
                 }
             },
         }
@@ -124,13 +130,15 @@ impl<'tcx> Checkpoint<'tcx> {
 
 /// Collect unsafe calls in `def_id`'s optimized MIR as verification checkpoints.
 ///
-/// This includes unsafe `Call` and `TailCall` terminators and calls to `assume`
-/// or `copy_nonoverlapping` that rustc lowered to intrinsic statements. A direct
-/// call records its `DefId`; an unsafe function-pointer call has no known callee
-/// and records `None`. Each checkpoint retains the call arguments and MIR position
-/// for later contract lookup and path analysis. Functions without MIR yield no
-/// checkpoints. Raw-pointer dereferences and `static mut` accesses are collected
-/// separately.
+/// This includes unsafe `Call` and `TailCall` terminators, calls to `assume`
+/// or `copy_nonoverlapping` that rustc lowered to intrinsic statements, and
+/// calls to `unchecked_add`, `unchecked_sub`, `unchecked_mul`, `unchecked_shl`
+/// or `unchecked_shr` that rustc lowered to binary operations. A direct call
+/// records its `DefId`; an unsafe function-pointer call has no known callee
+/// and records `None`, and so does a lowered binary operation. Each checkpoint
+/// retains the call arguments and MIR position for later contract lookup and
+/// path analysis. Functions without MIR yield no checkpoints. Raw-pointer
+/// dereferences and `static mut` accesses are collected separately.
 ///
 /// # Agent Rules
 /// Do not modify this function without human permission.
@@ -143,25 +151,42 @@ pub fn collect_unsafe_callsites<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<C
     let body = tcx.optimized_mir(def_id);
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         for (stmt_index, statement) in data.statements.iter().enumerate() {
-            if let StatementKind::Intrinsic(intrinsic) = &statement.kind {
-                let args = match &**intrinsic {
-                    NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
-                        vec![copy.src.clone(), copy.dst.clone(), copy.count.clone()]
+            let (callee, args, destination) = match &statement.kind {
+                StatementKind::Intrinsic(intrinsic) => {
+                    let args = match &**intrinsic {
+                        NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
+                            vec![copy.src.clone(), copy.dst.clone(), copy.count.clone()]
+                        }
+                        NonDivergingIntrinsic::Assume(condition) => vec![condition.clone()],
+                    };
+                    (
+                        intrinsic_api::lowered_mir_def_id(tcx, intrinsic),
+                        args,
+                        None,
+                    )
+                }
+                StatementKind::Assign(assign) => match &**assign {
+                    (place, Rvalue::BinaryOp(op, operands))
+                        if intrinsic_api::unchecked_binop_path(*op).is_some() =>
+                    {
+                        let (lhs, rhs) = &**operands;
+                        (None, vec![lhs.clone(), rhs.clone()], Some(place.local))
                     }
-                    NonDivergingIntrinsic::Assume(condition) => vec![condition.clone()],
-                };
-                checkpoints.push(Checkpoint {
-                    caller: def_id,
-                    callee: intrinsic_api::lowered_mir_def_id(tcx, intrinsic),
-                    block: bb,
-                    args,
-                    kind: CheckpointKind::UnsafeCall,
-                    requires: Vec::new(),
-                    destination: None,
-                    is_mut_ref: false,
-                    stmt_index,
-                });
-            }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            checkpoints.push(Checkpoint {
+                caller: def_id,
+                callee,
+                block: bb,
+                args,
+                kind: CheckpointKind::UnsafeCall,
+                requires: Vec::new(),
+                destination,
+                is_mut_ref: false,
+                stmt_index,
+            });
         }
 
         let (func, args, destination) = match &data.rapx_terminator().kind {

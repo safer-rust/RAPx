@@ -16,8 +16,9 @@ use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{
-    ContractExpr, ContractKind, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
-    ensures::get_trait_method_ensures, type_invariants::build_type_invariants_for_fn_params,
+    self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
+    PropertyArg, PropertyKind, RelOp, UnaryOp, ensures::get_trait_method_ensures,
+    resolve::int_type_min_max, type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
     intrinsic_api,
@@ -37,9 +38,9 @@ use rustc_hir::{
 };
 use rustc_middle::{
     hir::nested_filter,
-    mir::{Body, NonDivergingIntrinsic, Operand, StatementKind, TerminatorKind},
+    mir::{BinOp, Body, NonDivergingIntrinsic, Operand, Rvalue, StatementKind, TerminatorKind},
     ty::{
-        Const, EarlyBinder, GenericArgs, GenericParamDefKind, Instance, InstanceKind, TyCtxt,
+        Const, EarlyBinder, GenericArgs, GenericParamDefKind, Instance, InstanceKind, Ty, TyCtxt,
         TyKind,
     },
 };
@@ -497,6 +498,61 @@ fn write_access_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> 
     property
 }
 
+/// Precondition of an unchecked integer operation on `ty`: the exact result of
+/// `+`, `-` or `*` is in the range of `ty`, and a shift amount is less than the
+/// bit width of `ty`. It is built here rather than read from JSON, because the
+/// intrinsics are generic and `T::MIN` needs the concrete operand type.
+fn unchecked_binop_requirement<'tcx>(tcx: TyCtxt<'tcx>, op: BinOp, ty: Ty<'tcx>) -> Property<'tcx> {
+    let Some((min, max)) = int_type_min_max(tcx, ty) else {
+        return Property::new_atom(PropertyKind::Unknown, Vec::new());
+    };
+    let arg = |index| {
+        ContractExpr::Place(ContractPlace {
+            base: PlaceBase::Arg(index),
+            projections: Vec::new(),
+        })
+    };
+    let predicates = match op {
+        BinOp::ShlUnchecked | BinOp::ShrUnchecked => vec![
+            NumericPredicate::new(arg(1), RelOp::Ge, ContractExpr::Const(0)),
+            NumericPredicate::new(
+                arg(1),
+                RelOp::Lt,
+                ContractExpr::Const(ty.primitive_size(tcx).bits().into()),
+            ),
+        ],
+        _ => {
+            let op = match op {
+                BinOp::AddUnchecked => contract::BinOp::Add,
+                BinOp::SubUnchecked => contract::BinOp::Sub,
+                _ => contract::BinOp::Mul,
+            };
+            let result = ContractExpr::Binary {
+                op,
+                lhs: Box::new(arg(0)),
+                rhs: Box::new(arg(1)),
+            };
+            // `int_type_min_max` gives the magnitude of a signed `MIN`.
+            let min = if matches!(ty.kind(), TyKind::Int(_)) {
+                ContractExpr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(ContractExpr::Const(min)),
+                }
+            } else {
+                ContractExpr::Const(min)
+            };
+            vec![
+                NumericPredicate::new(result.clone(), RelOp::Ge, min),
+                NumericPredicate::new(result, RelOp::Le, ContractExpr::Const(max)),
+            ]
+        }
+    };
+    Property::new_atom(
+        PropertyKind::ValidNum,
+        vec![PropertyArg::Predicates(predicates)],
+    )
+}
+
 /// Determine pointer arguments written by a call, including MIR wrappers.
 fn call_write_access_properties<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -769,6 +825,14 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             else {
                 continue;
             };
+            // The only assignments collected are unchecked integer operations.
+            if let StatementKind::Assign(assign) = &statement.kind
+                && let Rvalue::BinaryOp(op, operands) = &assign.1
+            {
+                let ty = operands.0.ty(mir, self.tcx);
+                checkpoint.requires = vec![unchecked_binop_requirement(self.tcx, *op, ty)];
+                continue;
+            }
             let StatementKind::Intrinsic(intrinsic) = &statement.kind else {
                 continue;
             };
