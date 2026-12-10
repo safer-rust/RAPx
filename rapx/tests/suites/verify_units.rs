@@ -753,6 +753,27 @@ unsound_tests_multi! {
     ],
 }
 
+// Unchecked integer intrinsics that rustc lowers to MIR binary operations.
+sound_tests_multi! {
+    validnum_sound_10: "verify_units/validnum_sound_10" => [
+        "split",
+        "sub_signed",
+        "shl_in_range",
+        "shr_in_range",
+    ],
+}
+
+unsound_tests_multi! {
+    validnum_unsound_08: "verify_units/validnum_unsound_08" => [
+        "sub_unbounded" => "ValidNum",
+        "add_unbounded" => "ValidNum",
+        "mul_unbounded" => "ValidNum",
+        "sub_signed_unbounded" => "ValidNum",
+        "shl_unbounded" => "ValidNum",
+        "shr_unbounded" => "ValidNum",
+    ],
+}
+
 #[test]
 fn call_summary_cases() {
     let output = run_with_args("verify_units/call_summary_unsound", CMD_VERIFY_TARGETED);
