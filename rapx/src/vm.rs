@@ -17,6 +17,7 @@ pub(crate) mod method_cache;
 mod mir_rules;
 pub(crate) mod parameters;
 mod pointer;
+pub(crate) mod prefix_cache;
 mod relevant_item;
 mod slice;
 pub(crate) mod solver;

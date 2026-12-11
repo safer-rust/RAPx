@@ -35,7 +35,6 @@ pub struct TyBug {
     pub drop_spot: LocalSpot,
     pub trigger_info: LocalSpot,
     pub span: Span,
-    pub confidence: usize,
     pub bug_type: BugType,
 }
 
@@ -240,34 +239,19 @@ fn df_uaf_detail(
     );
     match bug.bug_type {
         BugType::UseAfterFree => format!(
-            "Use-after-free (confidence {}%): Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is used at {}.",
-            bug.confidence,
-            line,
-            drop_local,
-            trigger_local,
-            drop_local,
-            drop_bb,
-            trigger_local,
-            trigger_bb
+            "Use-after-free: Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is used at {}.",
+            line, drop_local, trigger_local, drop_local, drop_bb, trigger_local, trigger_bb
         ),
         _ => format!(
-            "Double free (confidence {}%): Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is dropped at {}.",
-            bug.confidence,
-            line,
-            drop_local,
-            trigger_local,
-            drop_local,
-            drop_bb,
-            trigger_local,
-            trigger_bb
+            "Double free: Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is dropped at {}.",
+            line, drop_local, trigger_local, drop_local, drop_bb, trigger_local, trigger_bb
         ),
     }
 }
 
 fn dp_detail(bug: &TyBug, drop_local: &str, trigger_local: &str, drop_bb: &str) -> String {
     format!(
-        "Dangling pointer (confidence {}%): Location in file {} line {}.\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} became dangling.",
-        bug.confidence,
+        "Dangling pointer: Location in file {} line {}.\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} became dangling.",
         span_to_filename(bug.span),
         span_to_line_number(bug.span),
         drop_local,

@@ -1,13 +1,16 @@
+use std::rc::Rc;
+
 use crate::analysis::path::PathTree;
 use crate::check::safedrop::bug_records::{BugRecords, BugType, LocalSpot, TyBug};
-use crate::compat::FxHashMap;
 use crate::compat::MirTerminatorExt as _;
+use crate::compat::{FxHashMap, FxHashSet};
 use crate::def_ids::type_ids;
 use crate::util::source::{get_filename, get_name};
 use crate::vm::{
     RelevantItem, VmExecutor,
     constructor_policy::ConstructorMirMode,
     diagnostics::Diagnostics,
+    prefix_cache::{PrefixItemKey, PrefixStateCache},
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::def_id::DefId;
@@ -103,6 +106,16 @@ fn execute_item<'z3, 'tcx>(
     next
 }
 
+fn replay_items<'z3, 'tcx>(
+    mut states: Vec<VmExecutor<'z3, 'tcx>>,
+    items: &[RelevantItem<'tcx>],
+) -> Vec<VmExecutor<'z3, 'tcx>> {
+    for item in items {
+        states = execute_item(states, item);
+    }
+    states
+}
+
 fn recover_opaque_call<'z3, 'tcx>(
     state: &mut VmExecutor<'z3, 'tcx>,
     before: &Diagnostics,
@@ -135,7 +148,23 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
     let context = Context::new(&config);
     let body = tcx.optimized_mir(def_id);
     let mut bugs = BugRecords::new();
-    for path in paths.to_vecs() {
+    let mut cache = PrefixStateCache::new();
+    let paths = paths.to_vecs();
+    let mut sorted_paths: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+    sorted_paths.sort_unstable();
+    let mut shared_prefixes = FxHashSet::default();
+    for pair in sorted_paths.windows(2) {
+        let common = pair[0]
+            .iter()
+            .zip(pair[1])
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common > 1 {
+            // The divergent block has a path-specific terminator successor.
+            shared_prefixes.insert(pair[0][..common - 1].to_vec());
+        }
+    }
+    let initial = || {
         let mut state = VmExecutor::new(
             &context,
             tcx,
@@ -145,31 +174,49 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
         );
         state.enable_memory_events();
         state.init_parameters();
-        let mut states = vec![state];
+        vec![state]
+    };
+    for path in paths {
+        let mut items = Vec::new();
+        let mut cache_ends = Vec::new();
         for (position, &bb_idx) in path.iter().enumerate() {
             let block = BasicBlock::from_usize(bb_idx);
             let data = &body.basic_blocks[block];
             for stmt_index in 0..data.statements.len() {
-                let item = RelevantItem::Statement {
+                items.push(RelevantItem::Statement {
                     def_id,
                     block,
                     global_block: None,
                     stmt_index,
-                };
-                states = execute_item(states, &item);
+                });
             }
-            let item = RelevantItem::Terminator {
+            items.push(RelevantItem::Terminator {
                 def_id,
                 block,
                 global_block: None,
                 switch_succ: path.get(position + 1).copied().map(BasicBlock::from_usize),
-            };
-            states = execute_item(states, &item);
+            });
+            if shared_prefixes.contains(&path[..position + 1]) {
+                cache_ends.push(items.len());
+            }
         }
-        for state in &states {
+        let states = if cache_ends.is_empty() {
+            Rc::new(replay_items(initial(), &items))
+        } else {
+            cache.states_for(
+                PrefixItemKey::MemoryEvents,
+                &items,
+                &cache_ends,
+                || initial(),
+                replay_items,
+            )
+        };
+        for state in states.iter() {
             let trace = state.memory_events().expect("memory trace enabled");
             let mut events: Vec<_> = trace.iter().filter_map(classify_event).collect();
-            if !state.inline_truncated() && let Some(&last) = path.last() {
+            if !state.inline_truncated()
+                && let Some(&last) = path.last()
+            {
                 record_dangling_exit(state, body, last, &mut events);
             }
             collect_events(&events, body, &mut bugs);
@@ -256,7 +303,6 @@ fn collect_events<'tcx>(
                     drop_spot,
                     trigger_info: trigger,
                     span: event.span,
-                    confidence: 99,
                     bug_type: kind,
                 });
             }
