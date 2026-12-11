@@ -1697,6 +1697,61 @@ fn trait_method_postcond_verify() {
     assert_contain(bad_range_length, "result: UNKNOWN");
 }
 
+// Conditional Ensures
+#[test]
+fn conditional_ensures_verify() {
+    let output = run_with_args("verify_units/conditional_ensures_01", CMD_VERIFY_TARGETED);
+    // Callers get `NonNull(return)` only when `NonNull(p)` holds before the
+    // call: from a precondition, a reference, or inside an inlined callee.
+    assert_function_result(&output, "caller_premise", "SOUND");
+    assert_function_result(&output, "caller_from_ref", "SOUND");
+    assert_function_result(&output, "caller_in_callee", "SOUND");
+    assert_function_result(&output, "caller_generic", "SOUND");
+    assert_function_result(&output, "caller_no_premise", "UNSOUND");
+    // An implementation assumes the premise and must prove the conclusion.
+    let same = output
+        .split("impl for: Same")
+        .nth(1)
+        .expect("missing Same impl target")
+        .split("[rapx::verify] unsafe trait impl")
+        .next()
+        .unwrap();
+    assert_contain(same, "NonNull(return) when NonNull(p)");
+    assert_contain(same, "NonNull | Proved");
+    assert_contain(same, "result: SOUND");
+    let nulled = output
+        .split("impl for: Nulled")
+        .nth(1)
+        .expect("missing Nulled impl target")
+        .split("[rapx::verify] unsafe trait impl")
+        .next()
+        .unwrap();
+    assert_contain(nulled, "NonNull | Failed");
+    assert_contain(nulled, "result: UNSOUND");
+    // Without the premise, the same body breaks an unconditional `ensures`.
+    let always = output
+        .split("impl for: SameAlways")
+        .nth(1)
+        .expect("missing SameAlways impl target");
+    assert_contain(always, "NonNull | Failed");
+    // `when` must not mention `return`, and only `ensures` may have it.
+    assert_contain(&output, "`when` must not mention `return`");
+    assert_contain(&output, "`when` is only supported in RAPx ensures attrs");
+    assert_function_result(&output, "when_in_requires", "UNSOUND");
+    // The `T` of the trait is `[U]` in the impl, not the impl's own `U`.
+    let whole = output
+        .split("impl for: Whole")
+        .nth(1)
+        .expect("missing Whole impl target")
+        .split("[rapx::verify]")
+        .next()
+        .unwrap();
+    assert_contain(whole, "when Ptr2Ref(slice, T)");
+    assert_contain(whole, "result: SOUND");
+    // The aliasing part of `Ptr2Ref` does not become a fact after the call.
+    assert_unproved_exclusive(&output, "mut_while_shared", &["Alias"]);
+}
+
 // Trait Object Inline
 #[test]
 fn trait_obj_inline_default_limit() {

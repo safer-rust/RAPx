@@ -443,7 +443,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(args) = postcondition_args
             && self.local_value(Local::from_usize(dest)).is_some()
         {
-            self.assert_call_postconditions(callee, &args, Local::from_usize(dest));
+            // An inlined callee keeps no generic arguments of its call.
+            self.assert_call_postconditions(callee, None, &args, Local::from_usize(dest));
         }
     }
 

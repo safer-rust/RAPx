@@ -17,7 +17,8 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
-    PropertyArg, PropertyKind, RelOp, UnaryOp, ensures::get_trait_method_ensures,
+    PropertyArg, PropertyKind, RelOp, UnaryOp,
+    ensures::{get_trait_method_conditional_ensures, get_trait_method_ensures},
     resolve::int_type_min_max, type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
@@ -1552,7 +1553,9 @@ fn get_trait_contracts_from_annotation<'tcx>(
         let method_name = tcx.def_path_str(trait_item_def_id);
         let method_ensures = get_trait_method_ensures(tcx, trait_item_def_id);
 
-        if !method_ensures.is_empty() {
+        if !method_ensures.is_empty()
+            || !get_trait_method_conditional_ensures(tcx, trait_item_def_id).is_empty()
+        {
             ensures.push((method_name, method_ensures));
         }
     }

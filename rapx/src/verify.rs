@@ -7,6 +7,7 @@
 mod alias;
 mod auto_trait;
 mod checkpoint;
+mod conditional_ensures;
 pub(crate) mod config;
 mod display;
 mod function_verifier;
@@ -32,8 +33,9 @@ use rustc_middle::ty::{GenericParamDefKind, TyCtxt};
 use self::{
     config::{PostfixRepeat, VerifyConfig},
     display::{
-        dedup_compound_props, emit_results_and_verdict, emit_verify_summary, fmt_contract_expanded,
-        fmt_fn_path_with_bounds, print_contracts_debug,
+        dedup_compound_props, emit_results_and_verdict, emit_verify_summary,
+        fmt_conditional_ensures, fmt_contract_expanded, fmt_fn_path_with_bounds,
+        print_contracts_debug,
     },
     function_verifier::FunctionVerifier,
     loop_handling::LoopSensitivityAnalyzer,
@@ -47,7 +49,7 @@ use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
     annotation::get_call_requires_from_annotation, compound::register_compound_properties,
-    ensures::get_trait_method_ensures,
+    ensures::{get_trait_method_conditional_ensures, get_trait_method_ensures},
 };
 use crate::util::mir_scan::get_fn_safety;
 
@@ -251,6 +253,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     }
                     checked_methods.insert(self.tcx.def_path_str(trait_method));
                     let postconditions = get_trait_method_ensures(self.tcx, item.def_id);
+                    let conditional = get_trait_method_conditional_ensures(self.tcx, item.def_id);
                     rap_info!("    fn {}:", item.name());
                     for property in dedup_compound_props(postconditions.iter()) {
                         let (call, _) = fmt_contract_expanded(
@@ -261,7 +264,18 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                         );
                         rap_info!("      - {call}");
                     }
-                    if postconditions.is_empty() || !self.tcx.is_mir_available(item.def_id) {
+                    for case in &conditional {
+                        let call = fmt_conditional_ensures(
+                            self.tcx,
+                            case,
+                            trait_target.self_ty_def_id,
+                            Some(item.def_id),
+                        );
+                        rap_info!("      - {call}");
+                    }
+                    if (postconditions.is_empty() && conditional.is_empty())
+                        || !self.tcx.is_mir_available(item.def_id)
+                    {
                         rap_warn!("      result: UNKNOWN (contract or MIR unavailable)");
                         continue;
                     }
@@ -279,6 +293,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                         );
                         limits.merge(verifier.limits());
                         results.extend(verifier.verify_postconditions(&postconditions));
+                        results.extend(verifier.verify_conditional_postconditions(&conditional));
                     }
                     emit_results_and_verdict(&results, limits);
                 }

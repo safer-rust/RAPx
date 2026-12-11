@@ -16,7 +16,9 @@ use rustc_middle::{
 
 use crate::analysis::path::PathTree;
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
+use crate::contract::{
+    ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, ensures::ConditionalEnsures,
+};
 use crate::util::{
     fn_info::{FnKind, get_type},
     mir_utils::{collect_return_block_indices, is_return_block},
@@ -191,6 +193,32 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             !is_constructor,
             "invariants",
         )
+    }
+
+    /// Check conditional postconditions: each case also assumes its `when`
+    /// at entry, since callers only rely on it after proving `when`.
+    pub(crate) fn verify_conditional_postconditions(
+        &self,
+        cases: &[ConditionalEnsures<'tcx>],
+    ) -> Vec<PropertyCheckResult<'tcx>> {
+        let mut results = Vec::new();
+        for case in cases {
+            let entry_facts: Vec<Property<'tcx>> = self
+                .target
+                .caller_requires
+                .iter()
+                .chain(&case.when)
+                .filter(|property| !matches!(property.kind(), Some(PropertyKind::Unknown)))
+                .cloned()
+                .collect();
+            results.extend(self.check_exit_properties(
+                &case.ensures,
+                &entry_facts,
+                false,
+                "postconditions",
+            ));
+        }
+        results
     }
 
     /// Check postconditions at normal return blocks using entry requirements.

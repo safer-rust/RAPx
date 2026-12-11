@@ -2,6 +2,7 @@
 //!
 //! Resolve contract places against rustc types and bind them to MIR locals.
 
+use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
@@ -9,7 +10,8 @@ use rustc_abi::FieldIdx;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::Local;
-use rustc_middle::ty::{Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{EarlyBinder, Ty, TyCtxt, TyKind};
+use rustc_type_ir::Unnormalized;
 use syn::Expr;
 
 use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
@@ -189,6 +191,42 @@ pub(crate) fn bind_call_property<'tcx>(
         Property::Or(or) => or.disjuncts.iter_mut().fold(true, |bound, part| {
             bind_call_property(part, args, destination) & bound
         }),
+    }
+}
+
+/// Instantiate the types in a callee contract with the generic arguments of a
+/// call in `caller`, e.g. `Self::Output` in a `SliceIndex<T>` contract becomes
+/// `<I as SliceIndex<[T]>>::Output` in a caller generic over `I`.
+pub(crate) fn instantiate_call_property<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    generic_args: GenericArgsRef<'tcx>,
+    property: &mut Property<'tcx>,
+) {
+    match property {
+        Property::Atom(atom) => {
+            for arg in &mut atom.args {
+                if let PropertyArg::Ty(ty) = arg {
+                    let instantiated = EarlyBinder::bind(tcx, *ty)
+                        .instantiate(tcx, generic_args)
+                        .skip_norm_wip();
+                    *ty = tcx
+                        .try_normalize_erasing_regions(
+                            crate::compat::typing_env_post_analysis(tcx, caller),
+                            Unnormalized::dummy(instantiated),
+                        )
+                        .unwrap_or(instantiated);
+                }
+            }
+        }
+        Property::And(and) => and
+            .conjuncts
+            .iter_mut()
+            .for_each(|part| instantiate_call_property(tcx, caller, generic_args, part)),
+        Property::Or(or) => or
+            .disjuncts
+            .iter_mut()
+            .for_each(|part| instantiate_call_property(tcx, caller, generic_args, part)),
     }
 }
 

@@ -10,7 +10,7 @@ use super::{
     RuleFlow,
 };
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
-use crate::compat::Spanned;
+use crate::compat::{GenericArgsRef, Spanned};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::place::CallArgBinding;
@@ -25,7 +25,7 @@ use rustc_middle::{
     mir::{Local, Operand},
     ty::{Instance, InstanceKind, TyKind},
 };
-use z3::ast::{Ast, Int};
+use z3::ast::Int;
 
 #[derive(Clone, Copy)]
 struct CallSite<'a, 'z3, 'tcx> {
@@ -466,6 +466,34 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.inline.pending_states = alternatives;
     }
 
+    /// The generic arguments of `callee` at this call. They are the call's own
+    /// arguments when it names `callee`, or those of the implementation it
+    /// resolves to, resolved like `callee` itself.
+    fn callee_generic_args(
+        &self,
+        caller_def_id: DefId,
+        func: &Operand<'tcx>,
+        callee: DefId,
+    ) -> Option<GenericArgsRef<'tcx>> {
+        if let Some((def_id, args)) = func.const_fn_def()
+            && def_id == callee
+        {
+            return Some(args);
+        }
+        resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
+            .filter(|instance| instance.def_id() == callee)
+            .or_else(|| {
+                self.path_state
+                    .current_frame
+                    .instantiated_body
+                    .and_then(|_| {
+                        resolve::resolve_callee_instance(self.tcx, self.target_def_id, func)
+                            .filter(|instance| instance.def_id() == callee)
+                    })
+            })
+            .map(|instance| instance.args)
+    }
+
     fn finish_call_state(
         &mut self,
         site: &CallSite<'_, 'z3, 'tcx>,
@@ -485,25 +513,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .args
                 .iter()
                 .zip(site.arg_values)
-                .map(|(arg, value)| match &arg.node {
-                    Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
-                        CallArgBinding::Local(place.local)
-                    }
-                    Operand::Constant(_)
-                        if matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) =>
-                    {
-                        value
-                            .z3_term
-                            .simplify()
-                            .to_string()
-                            .parse::<u128>()
-                            .map(CallArgBinding::Literal)
-                            .unwrap_or(CallArgBinding::Unknown)
-                    }
-                    _ => CallArgBinding::Unknown,
-                })
+                .map(|(arg, value)| crate::vm::call_arg_binding(&arg.node, value))
                 .collect();
-            self.assert_call_postconditions(callee, &contract_args, destination);
+            let generic_args = self.callee_generic_args(site.caller_def_id, site.func, callee);
+            self.assert_call_postconditions(callee, generic_args, &contract_args, destination);
             if self
                 .local_value(destination)
                 .is_some_and(|value| prior_result != Some(&value.z3_term))
