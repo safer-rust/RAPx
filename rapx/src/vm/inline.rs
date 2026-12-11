@@ -52,6 +52,16 @@ fn check_inline_return(solver: &Solver<'_>) -> SatResult {
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    fn inline_feasibility_solver(&self) -> Solver<'z3> {
+        let solver = Solver::new(self.z3_ctx);
+        if self.path_state.memory_events.is_some() {
+            let mut params = Params::new(self.z3_ctx);
+            params.set_u32("timeout", crate::limit::SAFEDROP_INLINE_TIMEOUT_MS);
+            solver.set_params(&params);
+        }
+        solver
+    }
+
     pub(crate) fn inline_truncated(&self) -> bool {
         self.path_state.inline.inline_truncated
     }
@@ -675,7 +685,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         {
                             continue;
                         }
-                        let solver = Solver::new(self.z3_ctx);
+                        let solver = candidate.inline_feasibility_solver();
                         if candidate.path_state.inline.symbolic_generic_const_inline {
                             candidate.assert_path_constraints(&solver);
                         } else {
@@ -770,7 +780,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             match &terminator.kind {
                 TerminatorKind::Goto { target, .. } => pending.push((state, *target, visited)),
                 TerminatorKind::Return => {
-                    let solver = Solver::new(self.z3_ctx);
+                    let solver = state.inline_feasibility_solver();
                     if state.path_state.inline.symbolic_generic_const_inline {
                         state.assert_path_constraints(&solver);
                     } else {
@@ -815,7 +825,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         {
                             continue;
                         }
-                        let solver = Solver::new(self.z3_ctx);
+                        let solver = candidate.inline_feasibility_solver();
                         if candidate.path_state.inline.symbolic_generic_const_inline {
                             candidate.assert_path_constraints(&solver);
                         } else {

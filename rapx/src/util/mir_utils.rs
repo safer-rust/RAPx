@@ -19,7 +19,7 @@ use rustc_middle::{
     mir::interpret::{AllocId, GlobalAlloc},
     mir::{
         BasicBlock, Body, ConstValue, Local, Operand, Place, Rvalue, StatementKind, SwitchTargets,
-        TerminatorKind,
+        TerminatorKind, UnwindAction,
     },
     ty::{
         ConstKind, FieldDef, GenericArgKind, GenericArgs, GenericParamDefKind, Instance,
@@ -88,7 +88,10 @@ pub(crate) fn switch_targets_unreachable<'tcx>(
             let term = &bb.rapx_terminator();
             match &term.kind {
                 TerminatorKind::Unreachable => return true,
-                TerminatorKind::Call { func, .. } => {
+                TerminatorKind::Call { func, target, unwind, .. } => {
+                    if target.is_none() && !matches!(unwind, UnwindAction::Cleanup(_)) {
+                        return true;
+                    }
                     let Some(callee) = dep_callee_def_id(func) else {
                         return false;
                     };

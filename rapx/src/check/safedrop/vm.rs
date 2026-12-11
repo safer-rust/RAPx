@@ -92,7 +92,7 @@ fn execute_item<'z3, 'tcx>(
             {
                 let solver = Solver::new(state.z3_ctx);
                 let mut params = Params::new(state.z3_ctx);
-                params.set_u32("timeout", 1_000);
+                params.set_u32("timeout", crate::limit::SAFEDROP_PATH_TIMEOUT_MS);
                 solver.set_params(&params);
                 state.assert_path_constraints(&solver);
                 // Keep uncertain branches; prune only proven contradictions.

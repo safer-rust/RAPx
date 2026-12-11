@@ -68,6 +68,12 @@ pub(crate) const MAX_INLINE_BLOCK_VISITS: usize = 8;
 /// Maximum MIR items replayed in one SafeDrop inlined callee.
 pub(crate) const MAX_INLINE_MIR_ITEMS: usize = 512;
 
+/// Timeout for SafeDrop's outer path feasibility queries.
+pub(crate) const SAFEDROP_PATH_TIMEOUT_MS: u32 = 1_000;
+
+/// Timeout for SafeDrop's inline call feasibility queries.
+pub(crate) const SAFEDROP_INLINE_TIMEOUT_MS: u32 = 250;
+
 /// Maximum number of trait impls or generic type combinations analyzed.
 /// Overridable via the `--trait-impl-limit` CLI flag. A call whose trait has
 /// more impls than this is truncated to the first `n` (an under-approximation).

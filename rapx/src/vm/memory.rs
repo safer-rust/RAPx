@@ -1638,8 +1638,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Whether the current path proves a byte at a concrete offset was written.
     pub(crate) fn is_byte_init(&self, alloc_id: AllocId, offset: usize) -> bool {
-        if self.content(alloc_id).byte_written.contains(&offset) {
+        let content = self.content(alloc_id);
+        if content.byte_written.contains(&offset) {
             return true;
+        }
+        if content.byte_array.is_none() {
+            return false;
         }
         let v = self.byte_read(alloc_id, &self.int(offset as u64));
         self.path_implies(&v._eq(&self.uninit_byte()).not())
