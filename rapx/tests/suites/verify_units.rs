@@ -1752,6 +1752,31 @@ fn conditional_ensures_verify() {
     assert_unproved_exclusive(&output, "mut_while_shared", &["Alias"]);
 }
 
+// Slice-Typed Postconditions
+#[test]
+fn slice_postcond_verify() {
+    let output = run_with_args("verify_units/slice_postcond_01", CMD_VERIFY_TARGETED);
+    let block = |name: &str| {
+        output
+            .split(&format!("unsafe trait impl: {name}\n"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} impl target"))
+            .split("[rapx::verify]")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    // A concrete `[T]` result is checked over its whole length.
+    let sub = block("Sub");
+    assert_contain(&sub, "InBound | Proved");
+    assert_contain(&sub, "result: SOUND");
+    let sub_long = block("SubLong");
+    assert_contain(&sub_long, "InBound | Failed");
+    assert_contain(&sub_long, "result: UNSOUND");
+    // `InBound(s, r)` bounds the end of the range `r`.
+    assert_function_result(&output, "range_deref", "SOUND");
+}
+
 // SliceIndex Without Monomorphization
 #[test]
 fn slice_index_generic_verify() {

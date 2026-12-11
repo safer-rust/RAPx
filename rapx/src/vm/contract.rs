@@ -881,8 +881,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Record the numeric `index < len` bound for a single-index
     /// `InBound(slice, index)`, so a derived index (e.g. `index - 1` guarded by
     /// `index >= 1`) can be discharged by SMT rather than only via the coarse
-    /// `in_bounds` flag. Range indices (`start..end`) are left to the checker's
-    /// `extract_range_end` (`end <= len`).
+    /// `in_bounds` flag. A range index records that it lies in the slice.
     fn assert_in_bound_single(&mut self, property: &Property<'tcx>) {
         let Some(ContractExpr::IndexAccess { slice, index }) =
             property.args().first().and_then(PropertyArg::expr)
@@ -897,6 +896,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.frame_body().local_decls[index_local].ty.kind(),
             rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::Usize)
         ) {
+            self.assert_range_in_bound(slice, index_local);
             return;
         }
         let slice_local = match slice.as_ref() {
@@ -918,6 +918,34 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         self.push_path_constraint(index_term.lt(&len));
+    }
+
+    /// Record that a range index lies in its slice: its length is not
+    /// negative and it ends at or before the slice's length. This is what the
+    /// checker requires of `InBound(slice, range)`, or less (an inclusive range
+    /// is only assumed to have `start <= end + 1`).
+    fn assert_range_in_bound(&mut self, slice: &ContractExpr<'tcx>, index_local: Local) {
+        let ContractExpr::Place(place) = slice else {
+            return;
+        };
+        if matches!(place.base, PlaceBase::Return) || !place.projections.is_empty() {
+            return;
+        }
+        let (Some(slice), Some(index)) = (
+            self.local_value(place.base.to_local()).cloned(),
+            self.local_value(index_local).cloned(),
+        ) else {
+            return;
+        };
+        let (Some(len), Some(start), Some(range_len)) = (
+            self.len_from_value(&slice),
+            self.slice_index_start(&index, index_local),
+            self.slice_index_output_len(&slice, &index, index_local),
+        ) else {
+            return;
+        };
+        self.push_path_constraint(range_len.ge(&self.int(0)));
+        self.push_path_constraint(Int::add(self.z3_ctx, &[&start, &range_len]).le(&len));
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
