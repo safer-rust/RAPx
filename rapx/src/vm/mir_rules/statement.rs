@@ -350,8 +350,10 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             }) {
                 return Vec::new();
             }
-            // Match value_of_place: reference-local fields take precedence over
-            // the backing allocation, which may use an enclosing aggregate view.
+            // A dereferenced ADT pointer owns the pointee's fields, not the
+            // fields of its pointer representation (for example, Box<T>).
+            let deref_adt = matches!(source.projection.first(), Some(ProjectionElem::Deref))
+                && matches!(state.frame_body().local_decls[source.local].ty.kind(), TyKind::Adt(..));
             let local_fields = state
                 .field_paths(source.local)
                 .into_iter()
@@ -365,7 +367,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                         .map(|value| (rest.to_vec(), value))
                 })
                 .collect::<Vec<_>>();
-            if !local_fields.is_empty() {
+            if !deref_adt && !local_fields.is_empty() {
                 return local_fields;
             }
             // A dereferenced source keeps its fields in the pointee allocation.
@@ -380,7 +382,9 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                     if provenance.offset.simplify().as_u64() != Some(0) {
                         return None;
                     }
-                    Some((provenance.alloc_id, mir_utils::pointee_ty(pointer.ty)?))
+                    let view_ty = mir_utils::pointee_ty(pointer.ty)
+                        .or_else(|| deref_adt.then(|| source.ty(state.frame_body(), state.tcx).ty))?;
+                    Some((provenance.alloc_id, view_ty))
                 });
             if let Some((alloc_id, view_ty)) = pointee_view {
                 state

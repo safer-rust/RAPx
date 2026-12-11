@@ -13,7 +13,7 @@ use crate::vm::{
     prefix_cache::{PrefixItemKey, PrefixStateCache},
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
-use rustc_hir::def_id::DefId;
+use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::{
     mir::{BasicBlock, Local, TerminatorKind},
     ty::{TyCtxt, TyKind},
@@ -92,7 +92,7 @@ fn execute_item<'z3, 'tcx>(
             {
                 let solver = Solver::new(state.z3_ctx);
                 let mut params = Params::new(state.z3_ctx);
-                params.set_u32("timeout", crate::limit::SAFEDROP_PATH_TIMEOUT_MS);
+                params.set_u32("timeout", crate::limit::PATH_FEASIBILITY_TIMEOUT_MS);
                 solver.set_params(&params);
                 state.assert_path_constraints(&solver);
                 // Keep uncertain branches; prune only proven contradictions.
@@ -147,6 +147,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
     config.set_timeout_msec(crate::limit::Z3_TIMEOUT_MS);
     let context = Context::new(&config);
     let body = tcx.optimized_mir(def_id);
+    let is_safe_fn = tcx.fn_sig(def_id).skip_binder().safety() == Safety::Safe;
     let mut bugs = BugRecords::new();
     let mut cache = PrefixStateCache::new();
     let paths = paths.to_vecs();
@@ -217,7 +218,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
             if !state.inline_truncated()
                 && let Some(&last) = path.last()
             {
-                record_dangling_exit(state, body, last, &mut events);
+                record_dangling_exit(state, body, last, is_safe_fn, &mut events);
             }
             collect_events(&events, body, &mut bugs);
         }
@@ -229,6 +230,7 @@ fn record_dangling_exit<'z3, 'tcx>(
     state: &VmExecutor<'z3, 'tcx>,
     body: &rustc_middle::mir::Body<'tcx>,
     last: usize,
+    is_safe_fn: bool,
     events: &mut Vec<SafeDropEvent>,
 ) {
     let data = &body.basic_blocks[BasicBlock::from_usize(last)];
@@ -239,19 +241,20 @@ fn record_dangling_exit<'z3, 'tcx>(
     }
     for local_idx in (if is_cleanup { 1 } else { 0 })..=body.arg_count {
         let local = Local::from_usize(local_idx);
-        if local_idx > 0
-            && !matches!(
-                body.local_decls[local].ty.kind(),
-                rustc_middle::ty::TyKind::RawPtr(..) | rustc_middle::ty::TyKind::Ref(..)
-            )
-        {
-            continue;
-        }
-        if let Some(alloc_id) = state
-            .local_value(local)
-            .and_then(|v| v.provenance_alloc_id())
-            && state.allocation_is_dead(alloc_id)
-        {
+        let ty = body.local_decls[local].ty;
+        let alloc_ids: Vec<_> = match ty.kind() {
+            TyKind::Ref(..) => state.local_value(local).and_then(VmValue::provenance_alloc_id).into_iter().collect(),
+            TyKind::RawPtr(..) if local_idx == 0 || is_safe_fn => {
+                state.local_value(local).and_then(VmValue::provenance_alloc_id).into_iter().collect()
+            }
+            // Aggregate provenance describes its storage; inspect declared owner fields instead.
+            TyKind::Adt(..) if local_idx == 0 => state.container_ptr_fields(ty).into_iter()
+                .filter(|path| state.pointer_ownership_at_path(ty, path).is_some())
+                .filter_map(|path| state.field_value(local, &path).and_then(VmValue::provenance_alloc_id))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(alloc_id) = alloc_ids.into_iter().find(|&id| state.allocation_is_dead(id)) {
             events.push(SafeDropEvent {
                 alloc_id,
                 kind: SafeDropEventKind::DanglingPointer,

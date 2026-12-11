@@ -2808,6 +2808,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if let Some(val) = self.load_value(alloc_id, view_ty, &field_path).cloned() {
                         return Some(val);
                     }
+                    // A reference can point into a single-field aggregate such
+                    // as ManuallyDrop<T>; its fields retain the aggregate's view.
+                    if let Some(root_ty) = self.alloc(alloc_id).element_ty.as_ty()
+                        && let TyKind::Adt(adt, args) = root_ty.kind_ref()
+                        && !adt.is_enum()
+                        && adt.non_enum_variant().fields.len() == 1
+                        && let Some(field) = adt.non_enum_variant().fields.iter().next()
+                        && mir_utils::field_ty(self.tcx, field, args) == view_ty
+                    {
+                        let mut path = vec![0];
+                        path.extend(&field_path);
+                        if let Some(val) = self.load_value(alloc_id, root_ty, &path).cloned() {
+                            return Some(val);
+                        }
+                        return Some(self.unknown_value_for_place(place));
+                    }
                 }
                 if let Some(base_val) = self.local_value(place.local)
                     && self.is_len_field_read(base_val.ty, &field_path)
