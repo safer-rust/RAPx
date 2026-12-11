@@ -48,7 +48,9 @@ use self::{
 use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
-    annotation::get_call_requires_from_annotation, compound::register_compound_properties,
+    ContractKind,
+    annotation::get_call_requires_from_annotation,
+    compound::register_compound_properties,
     ensures::{get_trait_method_conditional_ensures, get_trait_method_ensures},
 };
 use crate::util::mir_scan::get_fn_safety;
@@ -104,6 +106,46 @@ impl<'tcx> VerifyDriver<'tcx> {
             all_results.extend(results);
         }
     }
+
+    /// Verify one function target: its checkpoints, then its invariants at
+    /// function exits.
+    fn verify_function_target(&self, target: &FunctionTarget<'tcx>) -> FunctionVerdicts<'tcx> {
+        let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
+        let mut limits = VerificationLimits::default();
+        let max_repeat = self.max_repeat_for_target(target);
+        // Check each repeat depth, collecting checkpoint results and coverage limits.
+        self.run_repeat_rounds(target, max_repeat, &mut all_results, &mut limits);
+
+        // Recheck collected invariants at function exits after checkpoint verification.
+        if !target.invariants.is_empty() {
+            let verifier =
+                FunctionVerifier::new(self.tcx, target, max_repeat, None, Rc::clone(&self.config));
+            limits.merge(verifier.limits());
+            all_results.extend(verifier.verify_invariants());
+        }
+
+        let no_obligations = all_results.is_empty()
+            && target.checkpoints.iter().all(|ckpt| {
+                ckpt.callee.is_some() && target.properties_for_callsite(ckpt).is_empty()
+            })
+            && target.raw_ptr_deref_checks.is_empty()
+            && target.static_mut_checks.is_empty()
+            && target.invariants.is_empty();
+
+        let type_limited = target.array_length_limited
+            && std::iter::successors(Some(target.def_id), |id| self.tcx.generics_of(*id).parent)
+                .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
+                .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
+        limits.mono_limited |=
+            target.body.is_some() && (!target.array_length_limited || type_limited);
+        limits.array_length_limited |= target.array_length_limited;
+        FunctionVerdicts {
+            results: all_results,
+            has_obligations: !no_obligations,
+            missing_target_contract: false,
+            limits,
+        }
+    }
 }
 
 impl<'tcx> Analysis for VerifyDriver<'tcx> {
@@ -127,7 +169,10 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
 
         // Merge target results per function so monomorphized instances are reported once.
         let mut function_verdicts: FxHashMap<DefId, FunctionVerdicts<'tcx>> = FxHashMap::default();
-        for target in &collector.function_targets {
+        // Whether the generic body of a monomorphized function was proved SOUND.
+        let mut generic_attempts: FxHashMap<DefId, bool> = FxHashMap::default();
+        let function_targets = std::mem::take(&mut collector.function_targets);
+        for target in &function_targets {
             // An unannotated unsafe target has no stated assumptions for its caller inputs.
             if !self.config.aggressive
                 && get_fn_safety(self.tcx, target.def_id) == Safety::Unsafe
@@ -136,46 +181,40 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 function_verdicts.entry(target.def_id).or_default().missing_target_contract = true;
                 continue;
             }
-            let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
-            let mut limits = VerificationLimits::default();
-            let max_repeat = self.max_repeat_for_target(target);
-            // Check each repeat depth, collecting checkpoint results and coverage limits.
-            self.run_repeat_rounds(target, max_repeat, &mut all_results, &mut limits);
-
-            // Recheck collected invariants at function exits after checkpoint verification.
-            if !target.invariants.is_empty() {
-                let verifier = FunctionVerifier::new(
-                    self.tcx,
-                    target,
-                    max_repeat,
-                    None,
-                    Rc::clone(&self.config),
-                );
-                limits.merge(verifier.limits());
-                all_results.extend(verifier.verify_invariants());
+            // A function is monomorphized because a trait call may lose dataflow
+            // without its implementation. Contracts may still model that call, so
+            // the generic body is verified first. If it is proved SOUND, the proof
+            // holds for every implementation, and the instances are not needed.
+            if generic_attempts.get(&target.def_id) == Some(&true) {
+                continue;
             }
-
-            let no_obligations = all_results.is_empty()
-                && target.checkpoints.iter().all(|ckpt| {
-                    ckpt.callee.is_some() && target.properties_for_callsite(ckpt).is_empty()
-                })
-                && target.raw_ptr_deref_checks.is_empty()
-                && target.static_mut_checks.is_empty()
-                && target.invariants.is_empty();
-
-            let type_limited = target.array_length_limited
-                && std::iter::successors(Some(target.def_id), |id| {
-                    self.tcx.generics_of(*id).parent
-                })
-                .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
-                .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
-            limits.mono_limited |=
-                target.body.is_some() && (!target.array_length_limited || type_limited);
-            limits.array_length_limited |= target.array_length_limited;
+            if target.body.is_some() && !target.array_length_limited {
+                let proved = match generic_attempts.get(&target.def_id) {
+                    Some(proved) => *proved,
+                    None => {
+                        let generic = collector.build_function_target(target.def_id, None);
+                        let verdict = self.verify_function_target(&generic);
+                        let proved = !verdict.results.is_empty()
+                            && verdict.results.iter().all(|r| {
+                                r.property.contract_kind() == ContractKind::Option_
+                                    || r.result.is_proved()
+                            });
+                        if proved {
+                            function_verdicts.insert(target.def_id, verdict);
+                        }
+                        generic_attempts.insert(target.def_id, proved);
+                        proved
+                    }
+                };
+                if proved {
+                    continue;
+                }
+            }
+            let verdict = self.verify_function_target(target);
             let entry = function_verdicts.entry(target.def_id).or_default();
-            entry.results.extend(all_results);
-            entry.has_obligations |= !no_obligations;
-            entry.limits.merge(limits);
+            entry.results.extend(verdict.results);
+            entry.has_obligations |= verdict.has_obligations;
+            entry.limits.merge(verdict.limits);
         }
 
         let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();

@@ -592,6 +592,26 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(count) = self.contract_elem_count(&value, elem_ty, &count) else {
             return;
         };
+        // An `[E]` object at the start of an external allocation of unknown
+        // length gives the allocation its length and element type, as a slice
+        // reference parameter has, so that accesses are bounded per element.
+        if let TyKind::Slice(elem) = elem_ty.kind_ref()
+            && value
+                .provenance
+                .as_ref()
+                .is_some_and(|prov| prov.offset.simplify().as_u64() == Some(0))
+            && matches!(self.alloc(alloc_id).kind, AllocKind::External { len: None })
+        {
+            self.alloc_mut(alloc_id).set_slice_len(count.clone());
+            if self
+                .alloc(alloc_id)
+                .element_ty
+                .as_ty()
+                .is_none_or(|ty| ty == elem_ty)
+            {
+                self.alloc_mut(alloc_id).element_ty = ElementTy::Typed(*elem);
+            }
+        }
         // Preserve only the range supplied by the contract. It does not
         // establish the size of the entire allocation.
         let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);

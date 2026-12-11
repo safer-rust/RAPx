@@ -57,10 +57,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         value: &VmValue<'z3, 'tcx>,
         ty: Ty<'tcx>,
     ) -> Option<AllocBoundFact<'z3, 'tcx>> {
-        let len = if matches!(ty.kind_ref(), TyKind::Slice(_) | TyKind::Str) {
-            Some(self.len_from_value(value)?)
-        } else {
-            None
+        let len = match ty.kind_ref() {
+            TyKind::Slice(_) | TyKind::Str => Some(self.len_from_value(value)?),
+            // A projection such as `I::Output` may be unsized, so its length,
+            // when the value has one, is part of the span.
+            TyKind::Alias(..) => self.len_from_value(value),
+            _ => None,
         };
         Some(AllocBoundFact::Object {
             address: value.z3_term.clone(),

@@ -1752,6 +1752,26 @@ fn conditional_ensures_verify() {
     assert_unproved_exclusive(&output, "mut_while_shared", &["Alias"]);
 }
 
+// SliceIndex Without Monomorphization
+#[test]
+fn slice_index_generic_verify() {
+    let output = run_with_args("verify_units/slice_index_generic_01", CMD_VERIFY_TARGETED);
+    // The conditional `ensures` of `SliceIndex::get_unchecked(_mut)` proves
+    // the generic body, so no implementation is enumerated.
+    for function in ["get_generic", "get_generic_mut"] {
+        assert_function_result(&output, function, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {function}"));
+        assert_not_contain(block, "mono limit");
+    }
+    // Not proved generically: the result comes from the instances.
+    assert_function_result(&output, "misaligned_generic", "UNSOUND");
+    let mixed = extract_block_after(&output, "function: mixed_span");
+    assert_contain(mixed, "mono limit");
+    // A projection has no alignment unless a fact names it.
+    let raw = extract_block_after(&output, "function: raw_projection");
+    assert_contain(raw, "Align | Unknown");
+}
+
 // Trait Object Inline
 #[test]
 fn trait_obj_inline_default_limit() {

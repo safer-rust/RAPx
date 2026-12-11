@@ -154,9 +154,15 @@ impl PropertyChecker {
                     resolved = mir_utils::pointee_ty(value.ty).unwrap_or(resolved);
                 }
                 // A projection that is still unresolved has no known alignment,
-                // so it must not reach the `align == 1` fast path below.
+                // so it must not reach the checks below. Only an `Align` fact
+                // that names it, such as a callee `ensures`, aligns the value.
                 if matches!(resolved.kind(), TyKind::Alias(..)) {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                    return match (vm_state.cached_align(resolved), &value.facts.align_n) {
+                        (Some(align), Some(known)) if vm_state.path_implies(&known.ge(align)) => {
+                            CheckResult::ProvedBySmt
+                        }
+                        _ => CheckResult::Unknown(UnknownReason::Unimplemented),
+                    };
                 }
                 vm_state.align_sym_read(resolved)
             }
