@@ -11,15 +11,15 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 
 use crate::{
-    compat::FxHashSet,
+    compat::{FxHashSet, GenericArgsRef},
     contract::{
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind, RelOp, UnaryOp,
         annotation::get_struct_invariants_from_annotation,
         ensures::get_call_ensures,
         place::{
-            CallArgBinding, bind_call_property, index_access_locals, rebind_property_place_at,
-            slice_offset_literal, slice_offset_locals,
+            CallArgBinding, bind_call_property, index_access_locals, instantiate_call_property,
+            rebind_property_place_at, slice_offset_literal, slice_offset_locals,
         },
         type_invariants::get_type_invariants_from_json,
     },
@@ -35,6 +35,30 @@ use crate::{
         },
     },
 };
+
+/// Bind a call argument for a callee contract: a plain local, an integer
+/// literal, or unknown.
+pub(crate) fn call_arg_binding<'z3, 'tcx>(
+    operand: &rustc_middle::mir::Operand<'tcx>,
+    value: &VmValue<'z3, 'tcx>,
+) -> CallArgBinding {
+    use rustc_middle::mir::Operand;
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
+            CallArgBinding::Local(place.local)
+        }
+        Operand::Constant(_) if matches!(value.ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) => {
+            value
+                .z3_term
+                .simplify()
+                .to_string()
+                .parse::<u128>()
+                .map(CallArgBinding::Literal)
+                .unwrap_or(CallArgBinding::Unknown)
+        }
+        _ => CallArgBinding::Unknown,
+    }
+}
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn assert_contract_fact(&mut self, property: &Property<'tcx>) {
@@ -82,6 +106,69 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.assert_contract_fact(disj);
                 }
             }
+        }
+    }
+
+    /// Assert a postcondition of a call. Unlike an entry fact, which sets up
+    /// the state, a postcondition only adds to what the caller knows, so an
+    /// `Init` fact never marks memory as less initialized.
+    pub(crate) fn assert_postcondition_fact(&mut self, property: &Property<'tcx>) {
+        match property {
+            Property::Atom(atom) if atom.kind == PropertyKind::Init => {
+                self.assert_init_postcondition(property);
+                for sub in crate::contract::compound::subsumption_closure(atom) {
+                    self.assert_postcondition_fact(&Property::Atom(sub));
+                }
+            }
+            Property::And(and) => {
+                for conj in &and.conjuncts {
+                    self.assert_postcondition_fact(conj);
+                }
+            }
+            _ => self.assert_contract_fact(property),
+        }
+    }
+
+    /// The VM tracks initialization per allocation, so an `Init` postcondition
+    /// can only mark a whole allocation initialized. A pointer into an
+    /// allocation that is not yet initialized, such as a slice of the
+    /// initialized part of a buffer, adds nothing.
+    fn assert_init_postcondition(&mut self, property: &Property<'tcx>) {
+        let Some(ty) = property.try_type_arg_at(1) else {
+            return;
+        };
+        if crate::def_ids::strips_to_maybe_uninit(ty) {
+            return;
+        }
+        let Some(value) = self.contract_target_value(property) else {
+            return;
+        };
+        let Some(id) = value.provenance_alloc_id() else {
+            return;
+        };
+        if self.content(id).facts.init {
+            return;
+        }
+        let count = match property.args().get(2) {
+            Some(arg) => match self.resolve_contract_count(arg) {
+                Some(count) => count,
+                None => return,
+            },
+            None => self.int(1),
+        };
+        let Some(count) = self.contract_elem_count(&value, ty, &count) else {
+            return;
+        };
+        let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym_read(ty)]);
+        let whole = Bool::and(
+            self.z3_ctx,
+            &[
+                &value.z3_term._eq(self.allocation_base(id)),
+                &bytes.ge(self.allocation_size(id)),
+            ],
+        );
+        if self.path_implies(&whole) {
+            self.content_mut(id).facts.init = true;
         }
     }
 
@@ -499,15 +586,32 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(count) => count,
                 None => return,
             },
-            // One `[E]` object covers as many elements as its length.
-            None if matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Slice(_)) => {
-                match self.len_from_value(&value) {
-                    Some(len) => len,
-                    None => return,
-                }
-            }
             None => self.int(1),
         };
+        // One `[E]` object covers as many elements as its length.
+        let Some(count) = self.contract_elem_count(&value, elem_ty, &count) else {
+            return;
+        };
+        // An `[E]` object at the start of an external allocation of unknown
+        // length gives the allocation its length and element type, as a slice
+        // reference parameter has, so that accesses are bounded per element.
+        if let TyKind::Slice(elem) = elem_ty.kind_ref()
+            && value
+                .provenance
+                .as_ref()
+                .is_some_and(|prov| prov.offset.simplify().as_u64() == Some(0))
+            && matches!(self.alloc(alloc_id).kind, AllocKind::External { len: None })
+        {
+            self.alloc_mut(alloc_id).set_slice_len(count.clone());
+            if self
+                .alloc(alloc_id)
+                .element_ty
+                .as_ty()
+                .is_none_or(|ty| ty == elem_ty)
+            {
+                self.alloc_mut(alloc_id).element_ty = ElementTy::Typed(*elem);
+            }
+        }
         // Preserve only the range supplied by the contract. It does not
         // establish the size of the entire allocation.
         let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);
@@ -639,9 +743,40 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.bound_contract_place_value(place)
     }
 
+    /// The number of elements in `count` objects of type `ty` at `value`. One
+    /// `[E]` object has as many `E` elements as its length, as the checker's
+    /// `access_bytes` counts it. `None` when that length is unknown.
+    fn contract_elem_count(
+        &self,
+        value: &VmValue<'z3, 'tcx>,
+        ty: Ty<'tcx>,
+        count: &Int<'z3>,
+    ) -> Option<Int<'z3>> {
+        if !matches!(ty.kind(), TyKind::Slice(_)) {
+            return Some(count.clone());
+        }
+        let len = self.len_from_value(value)?;
+        Some(if count.simplify().as_u64() == Some(1) {
+            len
+        } else {
+            Int::mul(self.z3_ctx, &[count, &len])
+        })
+    }
+
     /// Whether an `Allocated` range extends beyond an `Init` prefix for the same pointer.
-    fn has_partial_init_bound(&self, id: AllocId, address: &Int<'z3>, elem: Ty<'tcx>, count: &Int<'z3>) -> bool {
-        let init_bytes = Int::mul(self.z3_ctx, &[count, &self.size_sym_read(elem)]);
+    fn has_partial_init_bound(
+        &self,
+        id: AllocId,
+        value: &VmValue<'z3, 'tcx>,
+        elem: Ty<'tcx>,
+        count: &Int<'z3>,
+    ) -> bool {
+        // Without the length of a slice, the initialized part is unknown.
+        let Some(count) = self.contract_elem_count(value, elem, count) else {
+            return true;
+        };
+        let address = &value.z3_term;
+        let init_bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym_read(elem)]);
         self.alloc(id).bounds.iter().any(|bound| match bound {
             AllocBoundFact::Bytes { address: base, size } => {
                 base == address && !self.path_implies(&size._eq(&init_bytes))
@@ -746,8 +881,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Record the numeric `index < len` bound for a single-index
     /// `InBound(slice, index)`, so a derived index (e.g. `index - 1` guarded by
     /// `index >= 1`) can be discharged by SMT rather than only via the coarse
-    /// `in_bounds` flag. Range indices (`start..end`) are left to the checker's
-    /// `extract_range_end` (`end <= len`).
+    /// `in_bounds` flag. A range index records that it lies in the slice.
     fn assert_in_bound_single(&mut self, property: &Property<'tcx>) {
         let Some(ContractExpr::IndexAccess { slice, index }) =
             property.args().first().and_then(PropertyArg::expr)
@@ -762,6 +896,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.frame_body().local_decls[index_local].ty.kind(),
             rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::Usize)
         ) {
+            self.assert_range_in_bound(slice, index_local);
             return;
         }
         let slice_local = match slice.as_ref() {
@@ -783,6 +918,34 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         self.push_path_constraint(index_term.lt(&len));
+    }
+
+    /// Record that a range index lies in its slice: its length is not
+    /// negative and it ends at or before the slice's length. This is what the
+    /// checker requires of `InBound(slice, range)`, or less (an inclusive range
+    /// is only assumed to have `start <= end + 1`).
+    fn assert_range_in_bound(&mut self, slice: &ContractExpr<'tcx>, index_local: Local) {
+        let ContractExpr::Place(place) = slice else {
+            return;
+        };
+        if matches!(place.base, PlaceBase::Return) || !place.projections.is_empty() {
+            return;
+        }
+        let (Some(slice), Some(index)) = (
+            self.local_value(place.base.to_local()).cloned(),
+            self.local_value(index_local).cloned(),
+        ) else {
+            return;
+        };
+        let (Some(len), Some(start), Some(range_len)) = (
+            self.len_from_value(&slice),
+            self.slice_index_start(&index, index_local),
+            self.slice_index_output_len(&slice, &index, index_local),
+        ) else {
+            return;
+        };
+        self.push_path_constraint(range_len.ge(&self.int(0)));
+        self.push_path_constraint(Int::add(self.z3_ctx, &[&start, &range_len]).le(&len));
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
@@ -979,7 +1142,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         );
         if let Some(prov) = &val.provenance {
             let partial = prefix.as_ref().is_some_and(|(elem, count)| {
-                self.has_partial_init_bound(prov.alloc_id, &val.z3_term, *elem, count)
+                self.has_partial_init_bound(prov.alloc_id, &val, *elem, count)
             });
             self.content_mut(prov.alloc_id).facts.init = !partial;
             // Retain the declared prefix for bytewise copies of buffers whose
@@ -998,9 +1161,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             };
             if let Some(mut existing) = existing {
                 if prefix.as_ref().is_some_and(|(elem, count)| {
-                    existing.provenance_alloc_id().is_some_and(|id| {
-                        self.has_partial_init_bound(id, &existing.z3_term, *elem, count)
-                    })
+                    existing
+                        .provenance_alloc_id()
+                        .is_some_and(|id| self.has_partial_init_bound(id, &existing, *elem, count))
                 }) {
                     existing.facts.init = true;
                 } else {
@@ -1019,9 +1182,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn set_owning_for_value(&mut self, val: VmValue<'z3, 'tcx>) {
         if let Some(prov) = &val.provenance {
             self.alloc_mut(prov.alloc_id).owning = Some(val.z3_term.clone());
-            let partial = self.content(prov.alloc_id).copied_prefix.as_ref().is_some_and(|(elem, count)| {
-                self.has_partial_init_bound(prov.alloc_id, &val.z3_term, *elem, count)
-            });
+            let partial = self
+                .content(prov.alloc_id)
+                .copied_prefix
+                .as_ref()
+                .is_some_and(|(elem, count)| {
+                    self.has_partial_init_bound(prov.alloc_id, &val, *elem, count)
+                });
             if !partial {
                 self.content_mut(prov.alloc_id).facts.init = true;
             }
@@ -1614,9 +1781,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Bind and assert trait or foreign-call postconditions in the caller state.
+    /// Assert the `ensures` of `callee` after a call. `generic_args` are the
+    /// generic arguments of the call, when they are known; they instantiate
+    /// the contract types, such as `Self::Output`.
     pub(crate) fn assert_call_postconditions(
         &mut self,
         callee: DefId,
+        generic_args: Option<GenericArgsRef<'tcx>>,
         args: &[CallArgBinding],
         destination: Local,
     ) {
@@ -1624,10 +1795,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if ensures.is_empty() {
             return;
         }
+        let caller = self.current_def_id();
         for mut property in ensures {
+            if let Some(generic_args) = generic_args {
+                instantiate_call_property(self.tcx, caller, generic_args, &mut property);
+            }
             if bind_call_property(&mut property, args, destination) {
                 property.set_contract_kind(ContractKind::Precond);
-                self.assert_contract_fact(&property);
+                self.assert_postcondition_fact(&property);
             } else {
                 self.record_unsupported(&format!(
                     "postcondition argument binding for {}",

@@ -6,11 +6,12 @@
 //! The supported shape is:
 //!
 //! ```text
-//! #[rapx::<name>(property_call, kind = "...")]
+//! #[rapx::<name>(property_call, kind = "...", when = property_call)]
 //! ```
 //!
 //! where `kind = "..."` (a string literal) applies to the property in the same
-//! attribute.
+//! attribute. `when = ...` is only valid in `ensures`: the property is promised
+//! only when the `when` property holds before the call.
 
 use syn::{
     Expr, Lit, Result as SynResult, Token, Type,
@@ -24,7 +25,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
 
-use super::Property;
+use super::{Property, ensures::ConditionalEnsures};
 
 /// The raw syntactic form of a property call `tag(arg0, arg1, ...)` parsed
 /// from an attribute — the *unevaluated* stage, before semantic resolution
@@ -37,6 +38,8 @@ pub(crate) struct AttrProperty {
     pub args: Vec<Expr>,
     /// Optional `kind` metadata associated with this property.
     pub kind: Option<String>,
+    /// Optional premise from `when = ...` in an `ensures` attribute.
+    pub when: Option<Box<AttrProperty>>,
 }
 
 impl Parse for AttrProperty {
@@ -45,35 +48,39 @@ impl Parse for AttrProperty {
     /// Supported forms:
     /// - `NonNull(x)`
     /// - `NonNull(x), kind = "precond"`
+    /// - `Align(return, T), when = Align(p, T)`
     fn parse(input: ParseStream<'_>) -> SynResult<Self> {
         let mut property = parse_property_head(input)?;
 
-        if input.peek(Token![,]) {
+        while input.peek(Token![,]) {
             let fork = input.fork();
             let _: Token![,] = fork.parse()?;
-            if fork.peek(syn::Ident) && fork.peek2(Token![=]) {
-                let _: Token![,] = input.parse()?;
-                let ident: syn::Ident = input.parse()?;
-                let _: Token![=] = input.parse()?;
-                let value: Expr = input.parse()?;
+            if !(fork.peek(syn::Ident) && fork.peek2(Token![=])) {
+                break;
+            }
+            let _: Token![,] = input.parse()?;
+            let ident: syn::Ident = input.parse()?;
+            let _: Token![=] = input.parse()?;
 
-                if ident == "kind" {
-                    if let Expr::Lit(ref expr_lit) = value
-                        && let Lit::Str(ref kind) = expr_lit.lit
-                    {
-                        property.kind = Some(kind.value());
-                    } else {
-                        return Err(syn::Error::new_spanned(
-                            value,
-                            "RAPx requires attribute kind must be a string literal",
-                        ));
-                    }
+            if ident == "kind" {
+                let value: Expr = input.parse()?;
+                if let Expr::Lit(ref expr_lit) = value
+                    && let Lit::Str(ref kind) = expr_lit.lit
+                {
+                    property.kind = Some(kind.value());
                 } else {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "unsupported named RAPx requires attribute argument",
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "RAPx requires attribute kind must be a string literal",
                     ));
                 }
+            } else if ident == "when" {
+                property.when = Some(Box::new(parse_property_head(input)?));
+            } else {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "unsupported named RAPx requires attribute argument",
+                ));
             }
         }
 
@@ -151,6 +158,7 @@ fn parse_property_head(input: ParseStream<'_>) -> SynResult<AttrProperty> {
         tag,
         args,
         kind: None,
+        when: None,
     })
 }
 
@@ -302,6 +310,17 @@ pub(crate) fn collect_properties_from_named_attrs<'tcx>(
         };
 
         let Some(property) = parsed else { continue };
+        if property.when.is_some() {
+            // Conditional `ensures` are read by `collect_conditional_ensures_from_attrs`.
+            if attr_name != "ensures" {
+                rap_error!(
+                    "`when` is only supported in RAPx ensures attrs, found in {} attr '{}'",
+                    parse_error_label,
+                    attr_str
+                );
+            }
+            continue;
+        }
         results.extend(
             Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args)
                 .into_iter()
@@ -313,4 +332,63 @@ pub(crate) fn collect_properties_from_named_attrs<'tcx>(
     }
 
     results
+}
+
+/// Read `#[rapx::ensures(..., when = ...)]` attributes and resolve both
+/// properties in `context_def_id`.
+pub(crate) fn collect_conditional_ensures_from_attrs<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    attrs: impl IntoIterator<Item = &'tcx Attribute>,
+    context_def_id: DefId,
+    parse_error_label: &str,
+) -> Vec<ConditionalEnsures<'tcx>> {
+    let mut results = Vec::new();
+    for attr in attrs {
+        if !is_rapx_named_attr(attr, "ensures") {
+            continue;
+        }
+        let attr_str = crate::compat::attribute_to_string(attr);
+        // Parse errors are reported by `collect_properties_from_named_attrs`.
+        let Ok(Some(property)) = parse_rapx_attr(attr_str.as_str(), "ensures") else {
+            continue;
+        };
+        let Some(when) = &property.when else {
+            continue;
+        };
+        if when
+            .args
+            .iter()
+            .any(|arg| mentions_return(&arg.to_token_stream().to_string()))
+        {
+            rap_error!(
+                "RAPx {} attr '{}': `when` must not mention `return`",
+                parse_error_label,
+                attr_str
+            );
+            continue;
+        }
+        let mut premise = Property::parse_list(tcx, context_def_id, when.tag.as_str(), &when.args);
+        for p in &mut premise {
+            p.apply_kind(when.kind.as_deref());
+        }
+        let mut ensures =
+            Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args);
+        for p in &mut ensures {
+            p.apply_kind(property.kind.as_deref());
+        }
+        if premise.is_empty() || ensures.is_empty() {
+            continue;
+        }
+        results.push(ConditionalEnsures {
+            when: premise,
+            ensures,
+        });
+    }
+    results
+}
+
+/// Whether contract source text names the `return` place.
+pub(crate) fn mentions_return(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| word == "return")
 }

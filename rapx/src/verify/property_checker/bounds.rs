@@ -148,7 +148,12 @@ impl PropertyChecker {
             {
                 return CheckResult::ProvedByRule;
             }
-            if property.contract_kind() == ContractKind::Postcond {
+            // A concrete `[E]` is measured by its own length below, as for any
+            // other slice access. A projection or `str` has no such length
+            // there, so its postcondition is only proved by a bounded span.
+            if property.contract_kind() == ContractKind::Postcond
+                && !matches!(concrete_ty.kind(), TyKind::Slice(_))
+            {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             }
         }
@@ -200,12 +205,18 @@ impl PropertyChecker {
         // `sub` walks *backwards* (`[value - access, value)`), so this forward
         // form would mis-classify `end.sub(n)` as out of bounds; the `sub`-aware
         // byte-range proof below handles that direction.
+        // A `[E]` access is counted in `E` elements: its count is scaled by
+        // its length below.
         let matching_element_ty = property
             .args()
             .get(1)
             .and_then(|arg| match arg {
                 PropertyArg::Ty(ty) => Some(vm_state.instantiate_callsite_ty(checkpoint, *ty)),
                 _ => None,
+            })
+            .map(|ty| match ty.kind_ref() {
+                TyKind::Slice(elem) => *elem,
+                _ => ty,
             })
             .is_none_or(|ty| Some(ty) == alloc.element_ty.as_ty());
         if !pointer_sub

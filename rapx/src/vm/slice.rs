@@ -163,8 +163,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         index_local: Local,
     ) -> bool {
         let dest_ty = self.frame_body().local_decls[dest].ty;
-        let is_slice = mir_utils::pointee_ty(dest_ty)
-            .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
+        // A projection such as `I::Output` may be a slice, so it is treated as
+        // one: its start may equal the length, and it has its own length.
+        let is_slice = mir_utils::pointee_ty(dest_ty).is_some_and(|ty| {
+            matches!(
+                ty.kind(),
+                TyKind::Slice(_) | TyKind::Str | TyKind::Alias(..)
+            )
+        });
         let start = if let Some(start) = self.slice_index_start(index, index_local) {
             start
         } else {

@@ -315,6 +315,23 @@ fn fmt_meaning_template(template: &str, args: &[String]) -> String {
 /// Drop consecutive duplicate compound-`def` entries: a `def` expands to several
 /// primitives sharing the same origin name and arguments, which should render as
 /// a single `name(args)` line.
+/// Render a conditional `ensures` as `Q when P`.
+pub(crate) fn fmt_conditional_ensures<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    case: &crate::contract::ensures::ConditionalEnsures<'tcx>,
+    struct_def_id: Option<DefId>,
+    fn_def_id: Option<DefId>,
+) -> String {
+    let render = |properties: &[Property<'tcx>]| {
+        dedup_compound_props(properties.iter())
+            .into_iter()
+            .map(|property| fmt_contract_expanded(tcx, property, struct_def_id, fn_def_id).0)
+            .collect::<Vec<_>>()
+            .join(" && ")
+    };
+    format!("{} when {}", render(&case.ensures), render(&case.when))
+}
+
 pub(crate) fn dedup_compound_props<'a, 'tcx>(
     props: impl Iterator<Item = &'a Property<'tcx>>,
 ) -> Vec<&'a Property<'tcx>> {

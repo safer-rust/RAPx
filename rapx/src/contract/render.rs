@@ -5,6 +5,7 @@
 //! separate from the data model (`types.rs`) so the model stays
 //! presentation-free.
 
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
@@ -22,7 +23,15 @@ fn local_snippet<'tcx>(
 ) -> Option<String> {
     let fn_def_id = fn_def_id?;
     if !tcx.is_mir_available(fn_def_id) {
-        return None;
+        // A required trait method has no MIR, but its parameters have names.
+        if !matches!(tcx.def_kind(fn_def_id), DefKind::Fn | DefKind::AssocFn) {
+            return None;
+        }
+        let ident = tcx
+            .fn_arg_idents(fn_def_id)
+            .get(mir_local.checked_sub(1)?)?
+            .as_ref()?;
+        return Some(ident.name.to_string());
     }
     let body = tcx.optimized_mir(fn_def_id);
     if mir_local >= body.local_decls.len() {

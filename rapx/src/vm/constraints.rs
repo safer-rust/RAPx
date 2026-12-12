@@ -52,6 +52,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.path_state.constraints.term_caches.sizes.get(&ty)
     }
 
+    pub(crate) fn cached_align(&self, ty: Ty<'tcx>) -> Option<&Int<'z3>> {
+        self.path_state.constraints.term_caches.aligns.get(&ty)
+    }
+
     /// Assert path conditions and invariant constraints into a solver.
     pub(crate) fn assert_all(&self, solver: &z3::Solver<'z3>) {
         self.assert_path_constraints(solver);

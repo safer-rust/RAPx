@@ -14,7 +14,7 @@ use syn::Expr;
 
 use crate::util::name::public_def_path;
 
-use super::{Property, PropertyKind};
+use super::{Property, PropertyKind, attr::mentions_return, ensures::ConditionalEnsures};
 
 /// Structure of JSON entries.
 ///
@@ -57,6 +57,10 @@ pub(crate) struct JsonProperty {
     /// Each element is either a single entry or a conjunction group.
     #[serde(default)]
     pub any: Option<Vec<AnyItem>>,
+    /// Premise of a conditional trait-method `ensures`: the entry is promised
+    /// only when this property holds before the call.
+    #[serde(default)]
+    pub when: Option<Box<JsonProperty>>,
 }
 
 /// One disjunct inside a JSON `any` entry.
@@ -192,12 +196,52 @@ pub(crate) fn query_trait_method_ensures<'tcx>(
     method
         .ensures
         .iter()
+        .filter(|entry| entry.when.is_none())
         .flat_map(|entry| entry_to_property(tcx, def_id, entry, &param_names, has_names))
         .map(|mut property| {
             property.set_contract_kind(super::ContractKind::Postcond);
             property
         })
         .collect()
+}
+
+/// Conditional `ensures` entries (those with `when`) of a standard-library trait method.
+pub(crate) fn query_trait_method_conditional_ensures<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> Vec<ConditionalEnsures<'tcx>> {
+    let path = public_def_path(tcx, resolve_trait_method(tcx, def_id));
+    let Some(method) = get_std_trait_method(&path) else {
+        return Vec::new();
+    };
+    let (param_names, _) = crate::util::name::parse_signature(tcx, def_id);
+    let has_names = !param_names.is_empty() && !param_names[0].chars().all(|c| c.is_ascii_digit());
+    let mut cases = Vec::new();
+    for entry in &method.ensures {
+        let Some(when) = &entry.when else {
+            continue;
+        };
+        if when.when.is_some() || when.args.iter().any(|arg| mentions_return(arg)) {
+            rap_error!(
+                "std trait contract {path}: `when` must be a single property without `return`"
+            );
+            continue;
+        }
+        let premise = entry_to_property(tcx, def_id, when, &param_names, has_names);
+        let conclusion = JsonProperty {
+            when: None,
+            ..entry.clone()
+        };
+        let ensures = entry_to_property(tcx, def_id, &conclusion, &param_names, has_names);
+        if premise.is_empty() || ensures.is_empty() {
+            continue;
+        }
+        cases.push(ConditionalEnsures {
+            when: premise,
+            ensures,
+        });
+    }
+    cases
 }
 
 /// Returns the `ensures` obligation template for a marker trait such as
@@ -238,6 +282,13 @@ pub(crate) fn entry_to_property<'tcx>(
     param_names: &[String],
     has_names: bool,
 ) -> Vec<Property<'tcx>> {
+    if entry.when.is_some() {
+        rap_error!(
+            "JSON `when` is only supported in trait-method ensures (tag '{}')",
+            entry.tag
+        );
+        return Vec::new();
+    }
     if let Some(disjuncts) = &entry.any {
         if disjuncts.len() >= 2 {
             let mut prop = any_entry_to_property(tcx, def_id, disjuncts, param_names, has_names);

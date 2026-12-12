@@ -16,14 +16,15 @@ use crate::def_ids;
 use crate::util::mir_utils;
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
-    proof_cache::{ProofGoal, PropertyCache, VmCache},
+    conditional_ensures,
+    proof_cache::{CachedGoal, ProofGoal, PropertyCache, VmCache},
     property_checker::PropertyChecker,
     report::{CheckResult, UnknownReason},
     slicer::{RelevantItem, SlicedPath},
 };
-use crate::vm::VmExecutor;
 
 use super::FunctionVerifier;
+use crate::vm::VmExecutor;
 
 /// First observed use of a local after a manual drop.
 enum LocalAccess {
@@ -180,55 +181,107 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         })
                     })
                     .flatten();
-                let split = deref_position.unwrap_or(goal.items.len());
-                let pre_goal = ProofGoal {
-                    items: goal.items[..split].to_vec(),
-                    entry_facts: goal.entry_facts.clone(),
-                };
-                let cached =
-                    cache.states_for(self.tcx, self.target.def_id, self.target.body, pre_goal);
-                let post_states = deref_position.map(|_| {
-                    VmExecutor::execute_items(
-                        cached.states.as_ref().clone(),
-                        &goal.items[split..],
-                        false,
-                    )
-                });
-                let post_checks = post_states.as_ref().map(|states| {
-                    states
-                        .iter()
-                        .map(|_| PropertyCache::default())
-                        .collect::<Vec<_>>()
-                });
-                for ((index, property), bound_property) in selected.iter().zip(&bound) {
-                    let post_deref =
-                        needs_post_deref && property.kind() == Some(PropertyKind::Alias);
-                    if post_deref && post_states.is_none() {
-                        path_results[*index] = Some((
-                            CheckResult::Unknown(UnknownReason::Unimplemented),
-                            description.clone(),
-                        ));
-                        continue;
-                    }
-                    let (states, checks) = match (&post_states, &post_checks) {
-                        (Some(states), Some(checks)) if post_deref => {
-                            (states.as_slice(), checks.as_slice())
-                        }
-                        _ => (cached.states.as_slice(), cached.checks.as_slice()),
-                    };
-                    let result = states
-                        .iter()
-                        .zip(checks)
-                        .map(|(state, checks)| {
-                            PropertyChecker.check(state, checkpoint, bound_property, checks)
-                        })
-                        .fold(CheckResult::ProvedByRule, CheckResult::and);
-                    path_results[*index] = Some((result, description.clone()));
+                // Conditional `ensures` are only needed when a property is left
+                // unproved, and checking their premises is costly.
+                let mut checked = self.check_goal_properties(
+                    cache,
+                    checkpoint,
+                    &goal,
+                    deref_position,
+                    &selected,
+                    &bound,
+                    needs_post_deref,
+                    false,
+                );
+                if checked.iter().any(|(_, result)| !result.is_proved())
+                    && conditional_ensures::has_conditional_call(self.tcx, &goal.items)
+                {
+                    checked = self.check_goal_properties(
+                        cache,
+                        checkpoint,
+                        &goal,
+                        deref_position,
+                        &selected,
+                        &bound,
+                        needs_post_deref,
+                        true,
+                    );
+                }
+                for (index, result) in checked {
+                    path_results[index] = Some((result, description.clone()));
                 }
                 results.push(path_results);
             }
         }
         results
+    }
+
+    /// Replay one goal and check the selected properties on it. A deref's
+    /// `Alias` is checked after the deref; the rest are checked before it.
+    /// `conditional` also adds the conditional `ensures` of calls whose
+    /// premise is proved.
+    #[allow(clippy::too_many_arguments)]
+    fn check_goal_properties(
+        &self,
+        cache: &mut VmCache<'_, 'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+        goal: &ProofGoal<'tcx>,
+        deref_position: Option<usize>,
+        selected: &[(usize, &&Property<'tcx>)],
+        bound: &[Property<'tcx>],
+        needs_post_deref: bool,
+        conditional: bool,
+    ) -> Vec<(usize, CheckResult)> {
+        let split = deref_position.unwrap_or(goal.items.len());
+        let pre_goal = ProofGoal {
+            items: goal.items[..split].to_vec(),
+            entry_facts: goal.entry_facts.clone(),
+        };
+        let (tcx, def_id, body) = (self.tcx, self.target.def_id, self.target.body);
+        let cached = if conditional {
+            cache.conditional_states_for(tcx, def_id, body, pre_goal)
+        } else {
+            cache.states_for(tcx, def_id, body, pre_goal)
+        };
+        let post_states = deref_position.map(|_| {
+            let states = cached.states.as_ref().clone();
+            let items = &goal.items[split..];
+            if conditional {
+                conditional_ensures::execute_items(tcx, states, items, false)
+            } else {
+                VmExecutor::execute_items(states, items, false)
+            }
+        });
+        let post_checks = post_states.as_ref().map(|states| {
+            states
+                .iter()
+                .map(|_| PropertyCache::default())
+                .collect::<Vec<_>>()
+        });
+        selected
+            .iter()
+            .zip(bound)
+            .map(|((index, property), bound_property)| {
+                let post_deref = needs_post_deref && property.kind() == Some(PropertyKind::Alias);
+                if post_deref && post_states.is_none() {
+                    return (*index, CheckResult::Unknown(UnknownReason::Unimplemented));
+                }
+                let (states, checks) = match (&post_states, &post_checks) {
+                    (Some(states), Some(checks)) if post_deref => {
+                        (states.as_slice(), checks.as_slice())
+                    }
+                    _ => (cached.states.as_slice(), cached.checks.as_slice()),
+                };
+                let result = states
+                    .iter()
+                    .zip(checks)
+                    .map(|(state, checks)| {
+                        PropertyChecker.check(state, checkpoint, bound_property, checks)
+                    })
+                    .fold(CheckResult::ProvedByRule, CheckResult::and);
+                (*index, result)
+            })
+            .collect()
     }
 
     /// Check every path suffix after a `ManuallyDrop::drop` checkpoint.
@@ -503,7 +556,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// argument positions at `checkpoint` rather than the callee's local
     /// numbering. Recurses through `Atom`/`And`/`Or` nodes and clears `origin`
     /// metadata (which only applies to the source-level property).
-    fn bind_property_to_checkpoint(
+    pub(in crate::verify) fn bind_property_to_checkpoint(
         property: &Property<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
     ) -> Property<'tcx> {
@@ -693,20 +746,30 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             is_mut_ref: false,
         };
         let goal = self.prepare_goal(tree, goal, entry_facts);
-        let cached = cache.states_for(self.tcx, self.target.def_id, self.target.body, goal);
-        properties
-            .iter()
-            .map(|property| {
-                cached
-                    .states
-                    .iter()
-                    .zip(&cached.checks)
-                    .map(|(state, checks)| {
-                        PropertyChecker.check(state, &fake_checkpoint, property, checks)
-                    })
-                    .fold(CheckResult::ProvedByRule, CheckResult::and)
-            })
-            .collect()
+        let (tcx, def_id, body) = (self.tcx, self.target.def_id, self.target.body);
+        let check = |cached: &CachedGoal<'_, 'tcx>| -> Vec<CheckResult> {
+            properties
+                .iter()
+                .map(|property| {
+                    cached
+                        .states
+                        .iter()
+                        .zip(&cached.checks)
+                        .map(|(state, checks)| {
+                            PropertyChecker.check(state, &fake_checkpoint, property, checks)
+                        })
+                        .fold(CheckResult::ProvedByRule, CheckResult::and)
+                })
+                .collect()
+        };
+        let has_conditional_call = conditional_ensures::has_conditional_call(tcx, &goal.items);
+        let results = check(cache.states_for(tcx, def_id, body, goal.clone()));
+        // As at checkpoints, conditional `ensures` are only replayed when a
+        // property is left unproved.
+        if results.iter().all(CheckResult::is_proved) || !has_conditional_call {
+            return results;
+        }
+        check(cache.conditional_states_for(tcx, def_id, body, goal))
     }
 
     /// Add inline frame boundaries and entry facts to a sliced path.

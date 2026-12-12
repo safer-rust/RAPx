@@ -17,9 +17,10 @@ use crate::vm::{
     prefix_cache::{PrefixItemKey as GoalItemKey, PrefixStateCache, item_keys},
 };
 
-use super::slicer::RelevantItem;
+use super::{conditional_ensures, slicer::RelevantItem};
 
 /// Sliced MIR items and the contract facts assumed before execution.
+#[derive(Clone)]
 pub(crate) struct ProofGoal<'tcx> {
     pub(crate) items: Vec<RelevantItem<'tcx>>,
     pub(crate) entry_facts: Vec<Property<'tcx>>,
@@ -32,6 +33,10 @@ pub(crate) struct VmCache<'z3, 'tcx> {
     prefixes: PrefixStateCache<'z3, 'tcx>,
     /// Complete proof goals and their final VM states and reachability results.
     states: FxHashMap<Vec<GoalItemKey<'tcx>>, CachedGoal<'z3, 'tcx>>,
+    /// The same caches for replays that add conditional `ensures`. Their
+    /// states can know more, so they are kept apart.
+    conditional_prefixes: PrefixStateCache<'z3, 'tcx>,
+    conditional_states: FxHashMap<Vec<GoalItemKey<'tcx>>, CachedGoal<'z3, 'tcx>>,
 }
 
 pub(crate) struct CachedGoal<'z3, 'tcx> {
@@ -53,6 +58,8 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
             context,
             prefixes: PrefixStateCache::new(),
             states: FxHashMap::default(),
+            conditional_prefixes: PrefixStateCache::new(),
+            conditional_states: FxHashMap::default(),
         }
     }
 
@@ -63,20 +70,51 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         instance_body: Option<&'tcx Body<'tcx>>,
         goal: ProofGoal<'tcx>,
     ) -> &CachedGoal<'z3, 'tcx> {
+        self.replay(tcx, caller_def_id, instance_body, goal, false)
+    }
+
+    /// Like [`Self::states_for`], but also add the conditional `ensures` of
+    /// each call whose premise is proved before it.
+    pub(crate) fn conditional_states_for(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        caller_def_id: DefId,
+        instance_body: Option<&'tcx Body<'tcx>>,
+        goal: ProofGoal<'tcx>,
+    ) -> &CachedGoal<'z3, 'tcx> {
+        self.replay(tcx, caller_def_id, instance_body, goal, true)
+    }
+
+    fn replay(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        caller_def_id: DefId,
+        instance_body: Option<&'tcx Body<'tcx>>,
+        goal: ProofGoal<'tcx>,
+        conditional: bool,
+    ) -> &CachedGoal<'z3, 'tcx> {
+        let (prefixes, cached) = if conditional {
+            (&mut self.conditional_prefixes, &mut self.conditional_states)
+        } else {
+            (&mut self.prefixes, &mut self.states)
+        };
         // Keep entry facts in the cache key; the remaining keys correspond to MIR items.
         let mut key = vec![GoalItemKey::EntryFacts(goal.entry_facts.clone())];
         key.extend(item_keys(&goal.items));
-        if self.states.contains_key(&key) {
-            return self.states.get(&key).unwrap();
+        if cached.contains_key(&key) {
+            return cached.get(&key).unwrap();
         }
-        if self.states.len() >= VM_CACHE_MAX_ENTRIES {
-            self.states.clear();
+        if cached.len() >= VM_CACHE_MAX_ENTRIES {
+            cached.clear();
         }
-        let chunk_ends = (VM_PREFIX_STRIDE..goal.items.len())
-            .step_by(VM_PREFIX_STRIDE)
-            .collect::<Vec<_>>();
+        let strides = (VM_PREFIX_STRIDE..goal.items.len()).step_by(VM_PREFIX_STRIDE);
+        let chunk_ends = if conditional {
+            conditional_ensures::chunk_ends(tcx, &goal.items, strides)
+        } else {
+            strides.collect()
+        };
         let context = self.context;
-        let states = self.prefixes.states_for(
+        let states = prefixes.states_for(
             key[0].clone(),
             &goal.items,
             &chunk_ends,
@@ -102,16 +140,19 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
                     .iter()
                     .any(|state| !state.diagnostics().is_unsupported())
                 {
-                    VmExecutor::execute_items(states, items, false)
+                    if conditional {
+                        conditional_ensures::execute_items(tcx, states, items, false)
+                    } else {
+                        VmExecutor::execute_items(states, items, false)
+                    }
                 } else {
                     states
                 }
             },
         );
         let checks = states.iter().map(|_| PropertyCache::default()).collect();
-        self.states
-            .insert(key.clone(), CachedGoal { states, checks });
-        self.states.get(&key).unwrap()
+        cached.insert(key.clone(), CachedGoal { states, checks });
+        cached.get(&key).unwrap()
     }
 }
 

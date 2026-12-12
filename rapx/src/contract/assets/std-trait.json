@@ -301,7 +301,12 @@
         ],
         "ensures": [
           { "tag": "SliceOffset", "args": ["return", "slice", "self"] },
-          { "tag": "InBound", "args": ["return", "Self::Output"] }
+          { "tag": "InBound", "args": ["return", "Self::Output"] },
+          {
+            "tag": "Ptr2Ref",
+            "args": ["return", "Self::Output"],
+            "when": { "tag": "Ptr2Ref", "args": ["slice", "T"] }
+          }
         ]
       },
       "get_unchecked_mut": {
@@ -316,7 +321,12 @@
         ],
         "ensures": [
           { "tag": "SliceOffset", "args": ["return", "slice", "self"] },
-          { "tag": "InBound", "args": ["return", "Self::Output"] }
+          { "tag": "InBound", "args": ["return", "Self::Output"] },
+          {
+            "tag": "Ptr2Ref",
+            "args": ["return", "Self::Output"],
+            "when": { "tag": "Ptr2Ref", "args": ["slice", "T"] }
+          }
         ]
       }
     }
