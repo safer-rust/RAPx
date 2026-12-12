@@ -297,6 +297,35 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             None
         };
+        // RustCall passes the closure and a tuple, while closure MIR has one
+        // local per tuple element after the closure environment.
+        let mut normalized_args = None;
+        if self.tcx.def_kind(callee_def_id) == DefKind::Closure
+            && arg_values.len() == 2
+            && let TyKind::Tuple(fields) = arg_values[1].ty.kind_ref()
+        {
+            let tuple_local = caller_arg_locals.get(1).copied().flatten();
+            let mut values = vec![arg_values[0].clone()];
+            let mut locals = vec![caller_arg_locals.first().copied().flatten()];
+            for (index, ty) in fields.iter().enumerate() {
+                let value = tuple_local
+                    .and_then(|local| self.field_value(local, &[index]).cloned())
+                    .filter(|value| value.ty == ty)
+                    .unwrap_or_else(|| VmValue::new(Int::fresh_const(self.z3_ctx, "rust_call_arg"), ty));
+                values.push(value);
+                locals.push(None);
+            }
+            normalized_args = Some((values, locals));
+        }
+        let (arg_values, caller_arg_locals) = normalized_args.as_ref()
+            .map_or((arg_values, caller_arg_locals), |(values, locals)| (values.as_slice(), locals.as_slice()));
+        let body = instantiated_body.unwrap_or_else(|| self.tcx.optimized_mir(callee_def_id));
+        if arg_values.len() != body.arg_count {
+            self.record_unsupported_effect("inline argument count differs from callee MIR");
+            let dest_ty = self.frame_body().local_decls[dest].ty;
+            self.set_local(dest, VmValue::new(Int::fresh_const(self.z3_ctx, "inline_result"), dest_ty));
+            return true;
+        }
         let before_inline = self.clone();
         self.path_state.inline.inline_depth += 1;
         self.path_state.inline.symbolic_generic_const_inline |=
@@ -390,7 +419,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 self.content_mut(id).facts.inner_uninit = true;
             }
-            if let Some(Operand::Constant(constant)) = call_args.get(i).map(|arg| &arg.node) {
+            if normalized_args.is_none()
+                && let Some(Operand::Constant(constant)) = call_args.get(i).map(|arg| &arg.node)
+            {
                 self.materialize_const_adt(callee_local, &constant.const_);
             }
         }
