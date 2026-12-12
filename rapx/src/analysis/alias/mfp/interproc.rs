@@ -51,10 +51,12 @@ fn extract_field_path(place: &PlaceId) -> Vec<usize> {
 /// Returns true if `prefix` is a prefix of `full`
 ///
 /// Examples:
+/// ```text
 ///   - is_field_prefix([], [0]) = true  (parent-child)
 ///   - is_field_prefix([0], [0, 1]) = true  (parent-child)
 ///   - is_field_prefix([0], [1]) = false  (siblings, not prefix)
 ///   - is_field_prefix([0, 1], [0, 2]) = false  (different fields at same level)
+/// ```
 fn is_field_prefix(prefix: &[usize], full: &[usize]) -> bool {
     if prefix.len() > full.len() {
         return false;
@@ -445,10 +447,12 @@ fn alias_specificity(alias: &AliasPair) -> usize {
 ///   - All elements of `prefix` match the corresponding elements in `full`
 ///
 /// Examples:
+/// ```text
 ///   - is_strict_prefix([0], [0, 1]) = true
 ///   - is_strict_prefix([], [0]) = true
 ///   - is_strict_prefix([0], [0]) = false (equal, not strict)
 ///   - is_strict_prefix([0], [1]) = false (not a prefix)
+/// ```
 fn is_strict_prefix(prefix: &[usize], full: &[usize]) -> bool {
     prefix.len() < full.len() && prefix == &full[..prefix.len()]
 }

@@ -207,7 +207,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Get the value of a specific field within an aggregate local.
     ///
     /// Field values live in the allocation backing the local (the
-    /// memory-contents layer [`MemoryContent::values`]), keyed by the local's declared
+    /// memory-contents layer (`MemoryContent::values`), keyed by the local's declared
     /// type as the view type.  Returns `None` if the local has no allocation
     /// (the field was never materialized).
     pub(crate) fn field_value(&self, local: Local, path: &[usize]) -> Option<&VmValue<'z3, 'tcx>> {
@@ -266,7 +266,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Enumerate the field paths materialized for `local` in a saved caller
-    /// `frame`. Field values live in the path-scoped [`MemoryContent::values`], so they
+    /// `frame`. Field values live in the path-scoped `MemoryContent::values`, so they
     /// are read via `frame`'s `local_alloc` and declared type.
     pub(crate) fn frame_field_paths(
         &self,
@@ -299,7 +299,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Read the whole value of `local` in a saved caller `frame` (its
-    /// `path == []` slot). The value lives in the path-scoped [`MemoryContent::values`],
+    /// `path == []` slot). The value lives in the path-scoped `MemoryContent::values`,
     /// while the name → allocation binding lives in the saved `frame`.
     pub(crate) fn frame_local_value(
         &self,
@@ -368,7 +368,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Set the value of a specific field within an aggregate local.
     ///
     /// Ensures the local has a backing allocation, then stores into the
-    /// memory-contents layer ([`MemoryContent::values`]) keyed by the local's declared
+    /// memory-contents layer (`MemoryContent::values`) keyed by the local's declared
     /// type as the view type.
     pub(crate) fn set_field_value(
         &mut self,

@@ -9,7 +9,7 @@ use rustc_span::{DUMMY_SP, Ident, symbol::Symbol};
 use thin_vec::ThinVec;
 
 /// Empty `#[doc]` on the struct.
-/// cc https://github.com/Artisan-Lab/RAPx/issues/184
+/// cc <https://github.com/Artisan-Lab/RAPx/issues/184>
 fn doc_attr() -> Attribute {
     Attribute {
         kind: AttrKind::DocComment(CommentKind::Line, Symbol::intern("doc")),

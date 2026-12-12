@@ -67,7 +67,7 @@ impl<'tcx> PathExtractor<'tcx> {
     /// monomorphized body.
     ///
     /// Path extraction (SCC detection, enumeration, filtering) is deferred
-    /// until [`run`] is called.
+    /// until [`Self::run`] is called.
     ///
     /// `allow_repeat` controls how many times a repeated SCC postfix segment
     /// is allowed beyond the first occurrence. Default is 0 (no extra repeats).

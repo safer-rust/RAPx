@@ -6,6 +6,7 @@ fn main() {
     emit_check_cfg("rapx_mir_terminator_required");
     emit_check_cfg("rapx_ty_kind_ref");
     emit_check_cfg("rapx_mir_storage_alloc");
+    emit_check_cfg("rapx_foreign_item_symbol_alias_option");
 
     emit_cfg(
         "rapx_intrinsic_enum",
@@ -53,6 +54,14 @@ fn main() {
             &sysroot,
             "compiler/rustc_middle/src/mir/syntax.rs",
             "StorageAlloc(Local)",
+        ),
+    );
+    emit_cfg(
+        "rapx_foreign_item_symbol_alias_option",
+        rustc_src_contains_path(
+            &sysroot,
+            "compiler/rustc_middle/src/middle/codegen_fn_attrs.rs",
+            "pub foreign_item_symbol_alias: Option<",
         ),
     );
 }

@@ -700,12 +700,16 @@ fn externally_used_function(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let local = def_id.expect_local();
     let entry = tcx.entry_fn(());
     let codegen = tcx.codegen_fn_attrs(def_id);
+    #[cfg(rapx_foreign_item_symbol_alias_option)]
+    let has_foreign_alias = codegen.foreign_item_symbol_alias.is_some();
+    #[cfg(not(rapx_foreign_item_symbol_alias_option))]
+    let has_foreign_alias = !codegen.foreign_item_symbol_aliases.is_empty();
     if entry.is_some_and(|(entry, _)| entry == def_id)
         || (entry.is_none() && tcx.effective_visibilities(()).is_reachable(local))
         || tcx.is_reachable_non_generic(def_id)
         || codegen.symbol_name.is_some()
         || codegen.linkage.is_some()
-        || !codegen.foreign_item_symbol_aliases.is_empty()
+        || has_foreign_alias
         || codegen
             .flags
             .intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)

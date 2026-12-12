@@ -6,11 +6,11 @@
 //! which the current sequential VM does not have.
 //!
 //! The vocabulary follows the Rust model: a raw pointer is `!Send` unless
-//! *tamed* — either the type has no raw pointers at all ([`NoRawPtr`]), or its
+//! *tamed* — either the type has no raw pointers at all (`NoRawPtr`), or its
 //! raw-pointer field is `Allocated`/`Owning` (discharged via the struct's
-//! `#[rapx::invariant]` annotations) and updated read-only ([`NoInternalMut`]),
-//! exclusively ([`UniInternalMut`]), or under synchronization / atomically
-//! ([`AtomicUpdate`]).  The composition is declared in
+//! `#[rapx::invariant]` annotations) and updated read-only (`NoInternalMut`),
+//! exclusively (`UniInternalMut`), or under synchronization / atomically
+//! (`AtomicUpdate`).  The composition is declared in
 //! `std-trait.json` + `std-compound-properties.rs`; this module only
 //! implements the primitive type-level checks.
 

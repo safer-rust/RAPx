@@ -837,8 +837,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Assert a pointee ADT's `#[rapx::invariant]` struct invariants directly
     /// against its materialized per-allocation field values.  This is the
-    /// pointer-field analogue of [`assert_pointee_struct_invariants`](Self::
-    /// assert_pointee_struct_invariants): that helper covers `&T` references,
+    /// pointer-field analogue of [`Self::assert_pointee_struct_invariants`]:
+    /// that helper covers `&T` references,
     /// while this one covers `NonNull<T>` / `Box<T>` pointer *fields* whose
     /// pointee is decomposed by `init_ptr_field` (e.g. `NodeRef.node:
     /// NonNull<LeafNode>` must satisfy `LeafNode`'s `len <= CAPACITY`).

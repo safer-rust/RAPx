@@ -48,7 +48,7 @@ pub(crate) struct Provenance<'z3> {
 /// [`VmValue`] leaves its allocation when passed as an operand or stashed in
 /// `InlineCtx::deferred_field_writes` — so they live on the value, not the
 /// allocation. The allocation-level counterpart to `init` is
-/// [`ContentFacts::init`]; the two facts are updated for their respective views.
+/// `ContentFacts::init`; the two facts are updated for their respective views.
 ///
 /// `PartialEq`/`Eq` are deliberately *not* derived: `align_n` is a Z3 AST
 /// whose equality is structural (`Z3_is_eq_ast`), not semantic, so comparing
