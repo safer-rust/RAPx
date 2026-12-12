@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "rapx"
-version = "0.7.90"
+version = "0.7.91"
 dependencies = [
  "annotate-snippets",
  "anyhow",
