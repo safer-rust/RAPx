@@ -1784,6 +1784,11 @@ fn slice_postcond_verify() {
     let sub_long = block("SubLong");
     assert_contain(&sub_long, "InBound | Failed");
     assert_contain(&sub_long, "result: UNSOUND");
+    // `Self::Output` comes from the trait, however the impl spells its return type.
+    let at = block("At");
+    assert_contain(&at, "InBound(return, T)");
+    assert_contain(&at, "InBound | Proved");
+    assert_contain(&at, "result: SOUND");
     // `InBound(s, r)` bounds the end of the range `r`.
     assert_function_result(&output, "range_deref", "SOUND");
 }

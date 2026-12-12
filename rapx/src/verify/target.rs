@@ -18,7 +18,7 @@ use crate::compat::TyKindRef as _;
 use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
-    ensures::{get_trait_method_conditional_ensures, get_trait_method_ensures},
+    ensures::{EnsuresClause, get_trait_method_ensures},
     resolve::int_type_min_max, type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
@@ -1368,12 +1368,12 @@ impl<'tcx> PrepareTargets<'tcx> {
             rap_info!("  ensures: <none>");
         } else {
             rap_info!("  ensures (implementor must satisfy):");
-            for (method_name, contracts) in ensures {
+            for (method_name, clauses) in ensures {
                 rap_info!("    fn {}:", method_name);
-                for property in crate::verify::display::dedup_compound_props(contracts.iter()) {
-                    let (call, _meaning) = crate::verify::display::fmt_contract_expanded(
+                for clause in clauses {
+                    let (call, _meaning) = crate::verify::display::fmt_ensures_clause(
                         self.tcx,
-                        property,
+                        clause,
                         trait_target.self_ty_def_id,
                         None,
                     );
@@ -1546,17 +1546,13 @@ impl<'tcx> PrepareTargets<'tcx> {
 fn get_trait_contracts_from_annotation<'tcx>(
     tcx: TyCtxt<'tcx>,
     trait_def_id: DefId,
-) -> Vec<(String, FnContracts<'tcx>)> {
-    let mut ensures: Vec<(String, FnContracts<'tcx>)> = Vec::new();
+) -> Vec<(String, Vec<EnsuresClause<'tcx>>)> {
+    let mut ensures = Vec::new();
     for trait_item in tcx.associated_items(trait_def_id).in_definition_order() {
         let trait_item_def_id = trait_item.def_id;
-        let method_name = tcx.def_path_str(trait_item_def_id);
-        let method_ensures = get_trait_method_ensures(tcx, trait_item_def_id);
-
-        if !method_ensures.is_empty()
-            || !get_trait_method_conditional_ensures(tcx, trait_item_def_id).is_empty()
-        {
-            ensures.push((method_name, method_ensures));
+        let clauses = get_trait_method_ensures(tcx, trait_item_def_id);
+        if !clauses.is_empty() {
+            ensures.push((tcx.def_path_str(trait_item_def_id), clauses));
         }
     }
 

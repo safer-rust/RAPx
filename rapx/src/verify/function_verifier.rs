@@ -17,7 +17,7 @@ use rustc_middle::{
 use crate::analysis::path::PathTree;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
-    ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, ensures::ConditionalEnsures,
+    ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, ensures::EnsuresClause,
 };
 use crate::util::{
     fn_info::{FnKind, get_type},
@@ -195,45 +195,42 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         )
     }
 
-    /// Check conditional postconditions: each case also assumes its `when`
-    /// at entry, since callers only rely on it after proving `when`.
-    pub(crate) fn verify_conditional_postconditions(
+    /// Check `ensures` clauses at normal return blocks using entry requirements.
+    /// A clause also assumes its `when` at entry, since callers only rely on
+    /// it after proving `when`. Clauses with the same premise are checked
+    /// together, as they share entry facts.
+    pub(crate) fn verify_postconditions(
         &self,
-        cases: &[ConditionalEnsures<'tcx>],
+        clauses: &[EnsuresClause<'tcx>],
     ) -> Vec<PropertyCheckResult<'tcx>> {
+        let mut groups: Vec<(&[Property<'tcx>], Vec<Property<'tcx>>)> = Vec::new();
+        for clause in clauses {
+            match groups
+                .iter_mut()
+                .find(|(when, _)| *when == clause.when.as_slice())
+            {
+                Some((_, ensures)) => ensures.extend(clause.ensures.iter().cloned()),
+                None => groups.push((&clause.when, clause.ensures.clone())),
+            }
+        }
         let mut results = Vec::new();
-        for case in cases {
+        for (when, ensures) in groups {
             let entry_facts: Vec<Property<'tcx>> = self
                 .target
                 .caller_requires
                 .iter()
-                .chain(&case.when)
+                .chain(when)
                 .filter(|property| !matches!(property.kind(), Some(PropertyKind::Unknown)))
                 .cloned()
                 .collect();
             results.extend(self.check_exit_properties(
-                &case.ensures,
+                &ensures,
                 &entry_facts,
                 false,
                 "postconditions",
             ));
         }
         results
-    }
-
-    /// Check postconditions at normal return blocks using entry requirements.
-    pub(crate) fn verify_postconditions(
-        &self,
-        postconditions: &[Property<'tcx>],
-    ) -> Vec<PropertyCheckResult<'tcx>> {
-        let entry_facts: Vec<Property<'tcx>> = self
-            .target
-            .caller_requires
-            .iter()
-            .filter(|property| !matches!(property.kind(), Some(PropertyKind::Unknown)))
-            .cloned()
-            .collect();
-        self.check_exit_properties(postconditions, &entry_facts, false, "postconditions")
     }
 
     /// Check exit properties together when they share the same eligible paths.

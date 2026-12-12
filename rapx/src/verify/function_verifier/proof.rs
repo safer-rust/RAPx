@@ -762,11 +762,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 })
                 .collect()
         };
-        let has_conditional_call = conditional_ensures::has_conditional_call(tcx, &goal.items);
         let results = check(cache.states_for(tcx, def_id, body, goal.clone()));
         // As at checkpoints, conditional `ensures` are only replayed when a
         // property is left unproved.
-        if results.iter().all(CheckResult::is_proved) || !has_conditional_call {
+        if results.iter().all(CheckResult::is_proved)
+            || !conditional_ensures::has_conditional_call(tcx, &goal.items)
+        {
             return results;
         }
         check(cache.conditional_states_for(tcx, def_id, body, goal))
