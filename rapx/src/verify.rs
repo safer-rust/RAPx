@@ -33,8 +33,7 @@ use rustc_middle::ty::{GenericParamDefKind, TyCtxt};
 use self::{
     config::{PostfixRepeat, VerifyConfig},
     display::{
-        dedup_compound_props, emit_results_and_verdict, emit_verify_summary,
-        fmt_conditional_ensures, fmt_contract_expanded, fmt_fn_path_with_bounds,
+        emit_results_and_verdict, emit_verify_summary, fmt_ensures_clause, fmt_fn_path_with_bounds,
         print_contracts_debug,
     },
     function_verifier::FunctionVerifier,
@@ -48,10 +47,8 @@ use self::{
 use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
-    ContractKind,
-    annotation::get_call_requires_from_annotation,
-    compound::register_compound_properties,
-    ensures::{get_trait_method_conditional_ensures, get_trait_method_ensures},
+    ContractKind, annotation::get_call_requires_from_annotation,
+    compound::register_compound_properties, ensures::get_trait_method_ensures,
 };
 use crate::util::mir_scan::get_fn_safety;
 
@@ -291,30 +288,18 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                         continue;
                     }
                     checked_methods.insert(self.tcx.def_path_str(trait_method));
-                    let postconditions = get_trait_method_ensures(self.tcx, item.def_id);
-                    let conditional = get_trait_method_conditional_ensures(self.tcx, item.def_id);
+                    let clauses = get_trait_method_ensures(self.tcx, item.def_id);
                     rap_info!("    fn {}:", item.name());
-                    for property in dedup_compound_props(postconditions.iter()) {
-                        let (call, _) = fmt_contract_expanded(
+                    for clause in &clauses {
+                        let (call, _) = fmt_ensures_clause(
                             self.tcx,
-                            property,
+                            clause,
                             trait_target.self_ty_def_id,
                             Some(item.def_id),
                         );
                         rap_info!("      - {call}");
                     }
-                    for case in &conditional {
-                        let call = fmt_conditional_ensures(
-                            self.tcx,
-                            case,
-                            trait_target.self_ty_def_id,
-                            Some(item.def_id),
-                        );
-                        rap_info!("      - {call}");
-                    }
-                    if (postconditions.is_empty() && conditional.is_empty())
-                        || !self.tcx.is_mir_available(item.def_id)
-                    {
+                    if clauses.is_empty() || !self.tcx.is_mir_available(item.def_id) {
                         rap_warn!("      result: UNKNOWN (contract or MIR unavailable)");
                         continue;
                     }
@@ -331,23 +316,18 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                             Rc::clone(&self.config),
                         );
                         limits.merge(verifier.limits());
-                        results.extend(verifier.verify_postconditions(&postconditions));
-                        results.extend(verifier.verify_conditional_postconditions(&conditional));
+                        results.extend(verifier.verify_postconditions(&clauses));
                     }
                     emit_results_and_verdict(&results, limits);
                 }
-                for (method_name, contracts) in ensures {
+                for (method_name, clauses) in ensures {
                     if checked_methods.contains(method_name) {
                         continue;
                     }
                     rap_info!("    fn {method_name}:");
-                    for property in dedup_compound_props(contracts.iter()) {
-                        let (call, _) = fmt_contract_expanded(
-                            self.tcx,
-                            property,
-                            trait_target.self_ty_def_id,
-                            None,
-                        );
+                    for clause in clauses {
+                        let (call, _) =
+                            fmt_ensures_clause(self.tcx, clause, trait_target.self_ty_def_id, None);
                         rap_info!("      - {call}");
                     }
                     rap_warn!("      result: UNKNOWN (default method body not checked)");
