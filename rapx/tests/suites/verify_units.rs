@@ -84,6 +84,17 @@ fn vm_state_precision_01() {
     }
 }
 
+#[test]
+fn vm_inline_args_01() {
+    let output = run_with_args("verify_units/vm_inline_args_01", CMD_VERIFY_TARGETED);
+    // An inlined argument takes the fields of its own copy chain in the
+    // caller, not those of an unrelated caller local with the same index.
+    assert_function_result(&output, "start_nonzero", "UNSOUND");
+    let block = extract_block_after(&output, "function: start_nonzero");
+    assert_contain(block, "ValidNum | Failed");
+    assert_function_result(&output, "one_nonzero", "SOUND");
+}
+
 // Regression coverage for issue #375.
 #[test]
 fn init_std_unsound_21() {

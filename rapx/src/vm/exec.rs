@@ -208,28 +208,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         }
-        let frame = self.enter_frame(callee, body);
-        for (ty, size, align) in generic_layouts {
-            self.path_state
-                .constraints
-                .term_caches
-                .sizes
-                .insert(ty, size);
-            self.path_state
-                .constraints
-                .term_caches
-                .aligns
-                .insert(ty, align);
-        }
-
-        // Collect the caller argument fields from the saved map, so the callee's
-        // parameters inherit them (e.g. NonZero's non-zero inner value, and an
-        // iterator's `ptr`/`end_or_len`). A whole-place reborrow
-        // (`_7 = &mut (*_1)`) carries its referent's fields, so resolve it too;
-        // likewise a whole-place copy temporary (`_2 = copy _1`) that the
-        // optimizer inserted between the caller's argument and the inlined
-        // callee's parameter — follow both chains so the local that actually
-        // materialized the fields is found.
+        // Collect the caller argument fields, so the callee's parameters
+        // inherit them (e.g. NonZero's non-zero inner value, and an iterator's
+        // `ptr`/`end_or_len`). A whole-place reborrow (`_7 = &mut (*_1)`)
+        // carries its referent's fields, so resolve it too; likewise a
+        // whole-place copy temporary (`_2 = copy _1`) that the optimizer
+        // inserted between the caller's argument and the inlined callee's
+        // parameter — follow both chains so the local that actually
+        // materialized the fields is found. The chains name caller locals, so
+        // resolve them before entering the callee frame.
         let mut arg_fields: Vec<(usize, Vec<usize>, VmValue<'z3, 'tcx>)> = Vec::new();
         let mut bound_fields: FxHashSet<(usize, Vec<usize>)> = FxHashSet::default();
         for (i, caller_local) in param_sources.iter().enumerate() {
@@ -259,15 +246,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             for (src, prefix) in source_locals {
                 let keys: Vec<Vec<usize>> = self
-                    .frame_field_paths(&frame, src)
+                    .field_paths(src)
                     .into_iter()
                     .filter(|f| {
+                        // A path equal to the prefix is the borrowed place
+                        // itself; binding it at `[]` would overwrite the
+                        // reference parameter with the pointee.
                         prefix.is_empty()
-                            || (f.len() >= prefix.len() && f[..prefix.len()] == prefix[..])
+                            || (f.len() > prefix.len() && f[..prefix.len()] == prefix[..])
                     })
                     .collect();
                 for fields in keys {
-                    if let Some(fv) = self.frame_field_value(&frame, src, &fields).cloned() {
+                    if let Some(fv) = self.field_value(src, &fields).cloned() {
                         let stripped = if prefix.is_empty() {
                             fields
                         } else {
@@ -279,6 +269,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                 }
             }
+        }
+
+        let frame = self.enter_frame(callee, body);
+        for (ty, size, align) in generic_layouts {
+            self.path_state
+                .constraints
+                .term_caches
+                .sizes
+                .insert(ty, size);
+            self.path_state
+                .constraints
+                .term_caches
+                .aligns
+                .insert(ty, align);
         }
 
         for (i, arg) in param_sources.iter().enumerate() {
