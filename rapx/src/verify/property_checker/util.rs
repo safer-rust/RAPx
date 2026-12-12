@@ -10,6 +10,7 @@ use crate::contract::{ContractExpr, ContractPlace, ContractProjection, Property,
 use crate::def_ids::type_ids;
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
 use crate::verify::checkpoint::Checkpoint;
+use crate::verify::proof_cache::PropertyCache;
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::{VmExecutor, VmValue};
 use rustc_abi::VariantIdx;
@@ -28,6 +29,7 @@ fn place_has_absent_variant<'z3, 'tcx>(
     vm: &VmExecutor<'z3, 'tcx>,
     checkpoint: &Checkpoint<'tcx>,
     place: &ContractPlace,
+    cache: &PropertyCache<'z3>,
 ) -> bool {
     for (index, projection) in place.projections.iter().enumerate() {
         let ContractProjection::Downcast { variant_index, .. } = projection else {
@@ -52,7 +54,13 @@ fn place_has_absent_variant<'z3, 'tcx>(
         else {
             continue;
         };
-        if vm.path_implies(&discr._eq(&target).not()) {
+        let condition = discr._eq(&target).not();
+        let absent = *cache
+            .absent_variants
+            .borrow_mut()
+            .entry(condition.clone())
+            .or_insert_with(|| vm.path_implies(&condition));
+        if absent {
             return true;
         }
     }
@@ -63,15 +71,16 @@ fn expr_has_absent_variant<'z3, 'tcx>(
     vm: &VmExecutor<'z3, 'tcx>,
     checkpoint: &Checkpoint<'tcx>,
     expr: &ContractExpr<'tcx>,
+    cache: &PropertyCache<'z3>,
 ) -> bool {
     match expr {
-        ContractExpr::Place(place) => place_has_absent_variant(vm, checkpoint, place),
+        ContractExpr::Place(place) => place_has_absent_variant(vm, checkpoint, place, cache),
         ContractExpr::Len(inner, _)
         | ContractExpr::IsEmpty(inner, _)
         | ContractExpr::Unary { expr: inner, .. }
         | ContractExpr::StrongRefCount { ptr: inner, .. }
         | ContractExpr::RcOwnerCount { ptr: inner, .. } => {
-            expr_has_absent_variant(vm, checkpoint, inner)
+            expr_has_absent_variant(vm, checkpoint, inner, cache)
         }
         ContractExpr::IndexAccess { slice, index }
         | ContractExpr::Binary {
@@ -79,14 +88,14 @@ fn expr_has_absent_variant<'z3, 'tcx>(
             rhs: index,
             ..
         } => {
-            expr_has_absent_variant(vm, checkpoint, slice)
-                || expr_has_absent_variant(vm, checkpoint, index)
+            expr_has_absent_variant(vm, checkpoint, slice, cache)
+                || expr_has_absent_variant(vm, checkpoint, index, cache)
         }
         ContractExpr::MethodCall { receiver, args, .. } => {
-            expr_has_absent_variant(vm, checkpoint, receiver)
+            expr_has_absent_variant(vm, checkpoint, receiver, cache)
                 || args
                     .iter()
-                    .any(|arg| expr_has_absent_variant(vm, checkpoint, arg))
+                    .any(|arg| expr_has_absent_variant(vm, checkpoint, arg, cache))
         }
         // Conditional expressions select one branch; an absent variant in an
         // unselected branch does not make the whole expression vacuous.
@@ -111,14 +120,15 @@ impl PropertyChecker {
         vm_state: &VmExecutor<'z3, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
+        cache: &PropertyCache<'z3>,
     ) -> bool {
         if property.args().iter().any(|arg| match arg {
             PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
-                expr_has_absent_variant(vm_state, checkpoint, expr)
+                expr_has_absent_variant(vm_state, checkpoint, expr, cache)
             }
             PropertyArg::Predicates(predicates) => predicates.iter().any(|pred| {
-                expr_has_absent_variant(vm_state, checkpoint, &pred.lhs)
-                    || expr_has_absent_variant(vm_state, checkpoint, &pred.rhs)
+                expr_has_absent_variant(vm_state, checkpoint, &pred.lhs, cache)
+                    || expr_has_absent_variant(vm_state, checkpoint, &pred.rhs, cache)
             }),
             _ => false,
         }) {

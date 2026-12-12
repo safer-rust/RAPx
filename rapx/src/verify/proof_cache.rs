@@ -2,8 +2,11 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};
-use std::{cell::Cell, rc::Rc};
-use z3::Config;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use z3::{Config, ast::Bool};
 
 use crate::compat::FxHashMap;
 use crate::contract::Property;
@@ -33,7 +36,15 @@ pub(crate) struct VmCache<'z3, 'tcx> {
 
 pub(crate) struct CachedGoal<'z3, 'tcx> {
     pub(crate) states: Rc<Vec<VmExecutor<'z3, 'tcx>>>,
-    pub(crate) reachability: Vec<Cell<Option<z3::SatResult>>>,
+    pub(crate) checks: Vec<PropertyCache<'z3>>,
+}
+
+/// Query results for one immutable VM state. Never share across execution steps.
+#[derive(Default)]
+pub(crate) struct PropertyCache<'z3> {
+    pub(crate) reachability: Cell<Option<z3::SatResult>>,
+    /// False includes an inconclusive proof; it never discharges a property.
+    pub(crate) absent_variants: RefCell<FxHashMap<Bool<'z3>, bool>>,
 }
 
 impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
@@ -97,14 +108,9 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
                 }
             },
         );
-        let reachability = states.iter().map(|_| Cell::new(None)).collect();
-        self.states.insert(
-            key.clone(),
-            CachedGoal {
-                states,
-                reachability,
-            },
-        );
+        let checks = states.iter().map(|_| PropertyCache::default()).collect();
+        self.states
+            .insert(key.clone(), CachedGoal { states, checks });
         self.states.get(&key).unwrap()
     }
 }

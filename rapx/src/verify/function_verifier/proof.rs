@@ -3,7 +3,6 @@
 //! Slice paths, replay retained MIR through the symbolic VM, and check properties.
 
 use crate::compat::MirTerminatorExt as _;
-use std::cell::Cell;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -17,7 +16,7 @@ use crate::def_ids;
 use crate::util::mir_utils;
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
-    proof_cache::{ProofGoal, VmCache},
+    proof_cache::{ProofGoal, PropertyCache, VmCache},
     property_checker::PropertyChecker,
     report::{CheckResult, UnknownReason},
     slicer::{RelevantItem, SlicedPath},
@@ -195,9 +194,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         false,
                     )
                 });
-                let post_reachability = post_states
-                    .as_ref()
-                    .map(|states| states.iter().map(|_| Cell::new(None)).collect::<Vec<_>>());
+                let post_checks = post_states.as_ref().map(|states| {
+                    states
+                        .iter()
+                        .map(|_| PropertyCache::default())
+                        .collect::<Vec<_>>()
+                });
                 for ((index, property), bound_property) in selected.iter().zip(&bound) {
                     let post_deref =
                         needs_post_deref && property.kind() == Some(PropertyKind::Alias);
@@ -208,17 +210,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         ));
                         continue;
                     }
-                    let (states, reachability) = match (&post_states, &post_reachability) {
-                        (Some(states), Some(reachability)) if post_deref => {
-                            (states.as_slice(), reachability.as_slice())
+                    let (states, checks) = match (&post_states, &post_checks) {
+                        (Some(states), Some(checks)) if post_deref => {
+                            (states.as_slice(), checks.as_slice())
                         }
-                        _ => (cached.states.as_slice(), cached.reachability.as_slice()),
+                        _ => (cached.states.as_slice(), cached.checks.as_slice()),
                     };
                     let result = states
                         .iter()
-                        .zip(reachability)
-                        .map(|(state, reachability)| {
-                            PropertyChecker.check(state, checkpoint, bound_property, reachability)
+                        .zip(checks)
+                        .map(|(state, checks)| {
+                            PropertyChecker.check(state, checkpoint, bound_property, checks)
                         })
                         .fold(CheckResult::ProvedByRule, CheckResult::and);
                     path_results[*index] = Some((result, description.clone()));
@@ -698,9 +700,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 cached
                     .states
                     .iter()
-                    .zip(&cached.reachability)
-                    .map(|(state, reachability)| {
-                        PropertyChecker.check(state, &fake_checkpoint, property, reachability)
+                    .zip(&cached.checks)
+                    .map(|(state, checks)| {
+                        PropertyChecker.check(state, &fake_checkpoint, property, checks)
                     })
                     .fold(CheckResult::ProvedByRule, CheckResult::and)
             })

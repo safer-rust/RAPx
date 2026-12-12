@@ -2,6 +2,7 @@
 
 use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
 use crate::verify::checkpoint::Checkpoint;
+use crate::verify::proof_cache::PropertyCache;
 use crate::verify::report::{CheckResult, UnknownReason};
 use crate::vm::state::VmExecutor;
 
@@ -186,7 +187,7 @@ impl PropertyChecker {
         vm_state: &VmExecutor<'z3, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
-        reachability_cache: &std::cell::Cell<Option<z3::SatResult>>,
+        cache: &PropertyCache<'z3>,
     ) -> CheckResult {
         if vm_state.diagnostics().is_unsupported() {
             let mut details: Vec<_> = vm_state
@@ -233,20 +234,20 @@ impl PropertyChecker {
         let result = if vm_state.inline_truncated() {
             CheckResult::Unknown(UnknownReason::IncompleteInline)
         } else {
-            self.check_inner(vm_state, checkpoint, property)
+            self.check_inner(vm_state, checkpoint, property, cache)
         };
         // Rule and SMT proofs stand as-is; only Failed or Unknown need a path-feasibility check.
         if result.is_proved() {
             return result;
         }
-        let reachable = if let Some(result) = reachability_cache.get() {
+        let reachable = if let Some(result) = cache.reachability.get() {
             result
         } else {
             let reachability = z3::Solver::new(vm_state.z3_ctx);
             vm_state.assert_path_constraints(&reachability);
             let result = crate::vm::solver::check(&reachability);
             if result != z3::SatResult::Unknown {
-                reachability_cache.set(Some(result));
+                cache.reachability.set(Some(result));
             }
             result
         };
@@ -262,10 +263,11 @@ impl PropertyChecker {
         vm_state: &VmExecutor<'z3, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
+        cache: &PropertyCache<'z3>,
     ) -> CheckResult {
         // A variant payload is vacuous when another variant is proved; `iter()`
         // uses its existing no-allocation rule.
-        if self.is_vacuous_projected_property(vm_state, checkpoint, property) {
+        if self.is_vacuous_projected_property(vm_state, checkpoint, property, cache) {
             return CheckResult::ProvedByRule;
         }
         if let Property::Atom(atom) = property
@@ -300,8 +302,8 @@ impl PropertyChecker {
             }
         }
         match property {
-            Property::Or(_) => self.check_or(vm_state, checkpoint, property),
-            Property::And(_) => self.check_and(vm_state, checkpoint, property),
+            Property::Or(_) => self.check_or(vm_state, checkpoint, property, cache),
+            Property::And(_) => self.check_and(vm_state, checkpoint, property, cache),
             Property::Atom(atom) => {
                 if atom.kind == PropertyKind::Unknown {
                     let callee = checkpoint.callee_name(vm_state.tcx);
@@ -371,11 +373,12 @@ impl PropertyChecker {
         vm_state: &VmExecutor<'z3, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
+        cache: &PropertyCache<'z3>,
     ) -> CheckResult {
         let results: Vec<_> = property
             .disjuncts()
             .iter()
-            .map(|disjunct| self.check_inner(vm_state, checkpoint, disjunct))
+            .map(|disjunct| self.check_inner(vm_state, checkpoint, disjunct, cache))
             .collect();
         if results.len() >= 2 && results.iter().all(|r| matches!(r, CheckResult::Failed)) {
             if let Some(result) = self.check_valid_num_disjunction(vm_state, checkpoint, property) {
@@ -398,12 +401,13 @@ impl PropertyChecker {
         vm_state: &VmExecutor<'z3, 'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         property: &Property<'tcx>,
+        cache: &PropertyCache<'z3>,
     ) -> CheckResult {
         // Any Failed conjunct dominates Unknown; all conjuncts must be proved.
         // An empty conjunction is vacuously proved.
         let mut overall = CheckResult::ProvedByRule;
         for conjunct in property.conjuncts() {
-            let result = self.check_inner(vm_state, checkpoint, conjunct);
+            let result = self.check_inner(vm_state, checkpoint, conjunct, cache);
             overall = overall.and(result);
         }
         overall
