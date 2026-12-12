@@ -130,6 +130,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
         let base_value = self.local_value(local)?;
+        // A method receiver borrows the wrapper's storage. Read that stored
+        // value before projecting its pointer; the receiver's provenance is
+        // the address of the wrapper, not the address carried by the wrapper.
+        let referent = match base_value.ty.kind_ref() {
+            TyKind::Ref(_, inner, _) => self.read_field_allocation(base_value, *inner),
+            _ => None,
+        };
+        let base_value = referent.as_ref().unwrap_or(base_value);
         // Recover an explicitly requested field only when a transparent pointer
         // wrapper already carries provenance for the field's pointee.
         let struct_ty = match base_value.ty.kind_ref() {

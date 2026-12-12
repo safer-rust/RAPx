@@ -350,8 +350,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(len) = tail_len {
             self.alloc_mut(alloc_id).set_slice_len(len);
         }
-        self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
-        self.assert_alloc_pointee_invariants(alloc_id, pointee);
+        // Pointer wrappers alone do not establish the validity of their
+        // pointees. Materialize annotated pointees after Typed is established.
+        if !matches!(pointee.kind(), TyKind::Adt(adt, _) if crate::contract::annotation::has_rapx_struct_invariant(self.tcx, adt.did()))
+        {
+            self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
+            self.assert_alloc_pointee_invariants(alloc_id, pointee);
+        }
         let value = VmValue {
                 z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
                 ty: field_ty,

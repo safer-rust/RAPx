@@ -633,6 +633,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     // resolves to the right field instead of the original view's field at the
     // same index.
     if let rustc_middle::ty::TyKind::RawPtr(target_ty, _) = cast_ty.kind_ref()
+        && mir_utils::pointee_ty(src_ty) != Some(*target_ty)
         && (matches!(target_ty.kind(), TyKind::Tuple(_))
             || matches!(target_ty.kind_ref(), TyKind::Adt(adt_def, _) if adt_def.is_struct()))
         && let Some(alloc_id) = src_val.provenance_alloc_id()

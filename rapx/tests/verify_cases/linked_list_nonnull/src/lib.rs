@@ -94,9 +94,10 @@ impl<T> LinkedList<T> {
 
     #[rapx::verify]
     pub fn clear(&mut self) {
-        let mut current = self.head;
-        unsafe { while let Some(node) = current { current = node.as_ref().next; drop(Box::from_raw(node.as_ptr())); } }
-        self.head = None; self.tail = None; self.len = 0;
+        // Unlink each node before its value's destructor can panic.
+        while let Some(value) = self.pop_front() {
+            drop(value);
+        }
     }
 
     #[rapx::verify]

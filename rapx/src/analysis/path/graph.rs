@@ -234,7 +234,12 @@ fn build_function_info<'tcx>(
                     .projection
                     .iter()
                     .any(|p| matches!(p, ProjectionElem::Deref));
-                if !is_deref && !info.assigned_locals.contains(&dest) {
+                if is_deref {
+                    // A write through a pointer defines neither its address
+                    // nor its discriminant, including for global origin lookup.
+                    continue;
+                }
+                if !info.assigned_locals.contains(&dest) {
                     info.assigned_locals.push(dest);
                 }
                 match rvalue {
@@ -261,7 +266,13 @@ fn build_function_info<'tcx>(
                             let encoded = encode_aggregate_field(src_local, field_proj);
                             field_projection_source.insert(dest, encoded);
                         }
-                        info.origin.insert(dest, LocalOrigin::Copy(src_local));
+                        if !src
+                            .projection
+                            .iter()
+                            .any(|projection| matches!(projection, ProjectionElem::Deref))
+                        {
+                            info.origin.insert(dest, LocalOrigin::Copy(src_local));
+                        }
                     }
                     Rvalue::Discriminant(rv_place) => {
                         // Distinct projected enums can share a base local.

@@ -228,11 +228,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
         let variant = adt.variants().get(VariantIdx::from_usize(variant_index))?;
         let payload_ty = mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, args);
+        let mut facts = enum_value.facts.clone();
+        if matches!(payload_ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_nonnull(def.did())) {
+            facts.non_null = true;
+        }
         Some(VmValue {
             z3_term: enum_value.z3_term.clone(),
             ty: payload_ty,
             provenance: enum_value.provenance.clone(),
-            facts: enum_value.facts.clone(),
+            facts,
             source: enum_value.source.field_offset_only(),
         })
     }

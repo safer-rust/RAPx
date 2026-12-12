@@ -16,15 +16,6 @@ fn linked_list_nonnull() {
         "LinkedList::<T>::is_empty",
         "LinkedList::<T>::clear",
         "LinkedList::<T>::from_vec",
-    ] {
-        assert_function_result(&output, func, "SOUND");
-    }
-    // These passed only while `Node<T>`, whose layout is unknown, counted as a
-    // zero-sized type. The same code with a concrete `Node` is not proved
-    // either: `NonNull::as_ref`/`as_mut` check the reference to the `NonNull`
-    // rather than the pointer in it, and a pointer read out of a heap `Node`
-    // does not carry `Node`'s invariants.
-    for &func in &[
         "LinkedList::<T>::push_back",
         "LinkedList::<T>::pop_front",
         "LinkedList::<T>::pop_back",
@@ -33,7 +24,7 @@ fn linked_list_nonnull() {
         "LinkedList::<T: Copy>::front_mut_copy",
         "LinkedList::<T: Copy>::back_mut_copy",
     ] {
-        assert_contain(&output, &format!("function: {func}"));
+        assert_function_result(&output, func, "SOUND");
     }
 }
 
