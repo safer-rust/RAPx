@@ -5,6 +5,16 @@ use clap::builder::{
     styling::{Effects, Style},
 };
 
+pub const RAPX_LOGO: &str = color_print::cstr!(
+    r#"                         <magenta>█ █</>
+<cyan>██████   █████   ██████</>   <magenta>█</>
+<cyan>██   ██ ██   ██  ██   ██</> <magenta>█ █</>
+<cyan>██████  ███████  ██████</>
+<cyan>██  ██  ██   ██  ██</>
+<cyan>██   ██ ██   ██  ██</>
+Rust Agentic Programming eXtensions"#
+);
+
 pub const RAPX_AFTER_HELP: &str = color_print::cstr!(
     r#"Use --crate or --module with audit, check, deslopify, or verify to narrow targets.
 Arguments after -- go to cargo check.

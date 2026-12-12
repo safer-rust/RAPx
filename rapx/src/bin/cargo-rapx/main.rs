@@ -52,6 +52,7 @@ fn phase_rustc_wrapper() {
 enum CargoCli {
     #[command(override_usage = help::styled_cargo_rapx_usage())]
     #[command(version= help::RAPX_VERSION)]
+    #[command(before_help = help::RAPX_LOGO)]
     #[command(after_help = help::RAPX_AFTER_HELP)]
     Rapx(cli::RapxArgs),
 }
