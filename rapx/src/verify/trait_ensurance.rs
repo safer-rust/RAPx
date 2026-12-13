@@ -7,6 +7,7 @@ use crate::contract::{
     Property, PropertyArg, PropertyKind,
     annotation::get_struct_invariants_from_annotation,
     compound::{expand_compound, find_compound},
+    ensures::EnsuresClause,
     json::{self, AnyItem, JsonProperty},
     spec::find_spec,
 };
@@ -32,8 +33,8 @@ pub(crate) struct TraitEnsurance<'tcx> {
 pub(crate) enum TraitEnsuranceKind<'tcx> {
     /// `Send` or `Sync` obligations from the bundled trait template.
     Marker(MarkerTraitKind, Vec<Property<'tcx>>),
-    /// Unsafe trait `ensures` contracts grouped by method name.
-    Unsafe(Vec<(String, Vec<Property<'tcx>>)>),
+    /// Unsafe trait `ensures` clauses grouped by method name.
+    Unsafe(Vec<(String, Vec<EnsuresClause<'tcx>>)>),
 }
 
 /// Which marker trait an `unsafe impl` is claiming safety for.

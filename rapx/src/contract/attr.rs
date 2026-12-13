@@ -25,7 +25,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
 
-use super::{Property, ensures::ConditionalEnsures};
+use super::{Property, ensures::EnsuresClause};
 
 /// The raw syntactic form of a property call `tag(arg0, arg1, ...)` parsed
 /// from an attribute — the *unevaluated* stage, before semantic resolution
@@ -280,7 +280,49 @@ pub(crate) fn is_rapx_named_attr(attr: &Attribute, name: &str) -> bool {
         || crate::compat::attribute_path_matches(attr, &[name])
 }
 
+/// Parse the matching `#[rapx::<attr_name>(...)]` attributes, reporting the
+/// ones that fail to parse. Yields each attribute's text with its property.
+fn parse_named_attrs<'tcx>(
+    attrs: impl IntoIterator<Item = &'tcx Attribute>,
+    attr_name: &str,
+    parse_error_label: &str,
+) -> impl Iterator<Item = (String, AttrProperty)> {
+    attrs.into_iter().filter_map(move |attr| {
+        if !is_rapx_named_attr(attr, attr_name) {
+            return None;
+        }
+        let attr_str = crate::compat::attribute_to_string(attr);
+        match parse_rapx_attr(attr_str.as_str(), attr_name) {
+            Ok(property) => property.map(|property| (attr_str, property)),
+            Err(err) => {
+                rap_error!(
+                    "Failed to parse RAPx {} attr '{}': {}",
+                    parse_error_label,
+                    attr_str,
+                    err
+                );
+                None
+            }
+        }
+    })
+}
+
+/// Resolve one parsed property call in `context_def_id`, with its `kind`.
+fn resolve_attr_property<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    context_def_id: DefId,
+    property: &AttrProperty,
+) -> Vec<Property<'tcx>> {
+    let mut properties =
+        Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args);
+    for p in &mut properties {
+        p.apply_kind(property.kind.as_deref());
+    }
+    properties
+}
+
 /// Read matching attributes and resolve their arguments in `context_def_id`.
+/// `ensures` attributes are read by [`collect_ensures_from_attrs`].
 pub(crate) fn collect_properties_from_named_attrs<'tcx>(
     tcx: TyCtxt<'tcx>,
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
@@ -289,100 +331,56 @@ pub(crate) fn collect_properties_from_named_attrs<'tcx>(
     attr_name: &str,
 ) -> Vec<Property<'tcx>> {
     let mut results = Vec::new();
-
-    for attr in attrs {
-        if !is_rapx_named_attr(attr, attr_name) {
-            continue;
-        }
-
-        let attr_str = crate::compat::attribute_to_string(attr);
-        let parsed = match parse_rapx_attr(attr_str.as_str(), attr_name) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                rap_error!(
-                    "Failed to parse RAPx {} attr '{}': {}",
-                    parse_error_label,
-                    attr_str,
-                    err
-                );
-                continue;
-            }
-        };
-
-        let Some(property) = parsed else { continue };
+    for (attr_str, property) in parse_named_attrs(attrs, attr_name, parse_error_label) {
         if property.when.is_some() {
-            // Conditional `ensures` are read by `collect_conditional_ensures_from_attrs`.
-            if attr_name != "ensures" {
-                rap_error!(
-                    "`when` is only supported in RAPx ensures attrs, found in {} attr '{}'",
-                    parse_error_label,
-                    attr_str
-                );
-            }
-            continue;
-        }
-        results.extend(
-            Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args)
-                .into_iter()
-                .map(move |mut p| {
-                    p.apply_kind(property.kind.as_deref());
-                    p
-                }),
-        );
-    }
-
-    results
-}
-
-/// Read `#[rapx::ensures(..., when = ...)]` attributes and resolve both
-/// properties in `context_def_id`.
-pub(crate) fn collect_conditional_ensures_from_attrs<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    attrs: impl IntoIterator<Item = &'tcx Attribute>,
-    context_def_id: DefId,
-    parse_error_label: &str,
-) -> Vec<ConditionalEnsures<'tcx>> {
-    let mut results = Vec::new();
-    for attr in attrs {
-        if !is_rapx_named_attr(attr, "ensures") {
-            continue;
-        }
-        let attr_str = crate::compat::attribute_to_string(attr);
-        // Parse errors are reported by `collect_properties_from_named_attrs`.
-        let Ok(Some(property)) = parse_rapx_attr(attr_str.as_str(), "ensures") else {
-            continue;
-        };
-        let Some(when) = &property.when else {
-            continue;
-        };
-        if when
-            .args
-            .iter()
-            .any(|arg| mentions_return(&arg.to_token_stream().to_string()))
-        {
             rap_error!(
-                "RAPx {} attr '{}': `when` must not mention `return`",
+                "`when` is only supported in RAPx ensures attrs, found in {} attr '{}'",
                 parse_error_label,
                 attr_str
             );
             continue;
         }
-        let mut premise = Property::parse_list(tcx, context_def_id, when.tag.as_str(), &when.args);
-        for p in &mut premise {
-            p.apply_kind(when.kind.as_deref());
+        results.extend(resolve_attr_property(tcx, context_def_id, &property));
+    }
+    results
+}
+
+/// Read `#[rapx::ensures(...)]` attributes, with or without `when = ...`, and
+/// resolve their properties in `context_def_id`.
+pub(crate) fn collect_ensures_from_attrs<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    attrs: impl IntoIterator<Item = &'tcx Attribute>,
+    context_def_id: DefId,
+    parse_error_label: &str,
+) -> Vec<EnsuresClause<'tcx>> {
+    let mut results = Vec::new();
+    for (attr_str, property) in parse_named_attrs(attrs, "ensures", parse_error_label) {
+        let when = match &property.when {
+            None => Vec::new(),
+            Some(when) => {
+                if when
+                    .args
+                    .iter()
+                    .any(|arg| mentions_return(&arg.to_token_stream().to_string()))
+                {
+                    rap_error!(
+                        "RAPx {} attr '{}': `when` must not mention `return`",
+                        parse_error_label,
+                        attr_str
+                    );
+                    continue;
+                }
+                let premise = resolve_attr_property(tcx, context_def_id, when);
+                if premise.is_empty() {
+                    continue;
+                }
+                premise
+            }
+        };
+        let ensures = resolve_attr_property(tcx, context_def_id, &property);
+        if !ensures.is_empty() {
+            results.push(EnsuresClause { when, ensures });
         }
-        let mut ensures =
-            Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args);
-        for p in &mut ensures {
-            p.apply_kind(property.kind.as_deref());
-        }
-        if premise.is_empty() || ensures.is_empty() {
-            continue;
-        }
-        results.push(ConditionalEnsures {
-            when: premise,
-            ensures,
-        });
     }
     results
 }

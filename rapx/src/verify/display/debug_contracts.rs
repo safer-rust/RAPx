@@ -5,7 +5,8 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
 use super::{
-    dedup_compound_props, fmt_contract_expanded, fmt_fn_path_with_generics, fmt_fn_with_params,
+    dedup_compound_props, fmt_contract_expanded, fmt_ensures_clause, fmt_fn_path_with_generics,
+    fmt_fn_with_params,
 };
 use crate::{
     compat::FxHashMap,
@@ -113,12 +114,12 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
                     if ensures.is_empty() {
                         rap_info!("  ensures: <none>");
                     } else {
-                        for (method_name, contracts) in ensures {
+                        for (method_name, clauses) in ensures {
                             rap_info!("  fn {method_name}:");
-                            for property in dedup_compound_props(contracts.iter()) {
-                                let (call, meaning) = fmt_contract_expanded(
+                            for clause in clauses {
+                                let (call, meaning) = fmt_ensures_clause(
                                     self.tcx,
-                                    property,
+                                    clause,
                                     trait_target.self_ty_def_id,
                                     Some(trait_target.def_id),
                                 );

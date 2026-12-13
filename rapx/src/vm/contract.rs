@@ -1780,10 +1780,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    /// Bind and assert trait or foreign-call postconditions in the caller state.
-    /// Assert the `ensures` of `callee` after a call. `generic_args` are the
-    /// generic arguments of the call, when they are known; they instantiate
-    /// the contract types, such as `Self::Output`.
+    /// Assert the unconditional `ensures` of `callee` after a call (see
+    /// [`Self::assert_call_fact`]). A conditional clause needs its premise
+    /// checked first, which verify does while it replays the path (see
+    /// `verify/conditional_ensures.rs`).
     pub(crate) fn assert_call_postconditions(
         &mut self,
         callee: DefId,
@@ -1791,24 +1791,40 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         args: &[CallArgBinding],
         destination: Local,
     ) {
-        let ensures = get_call_ensures(self.tcx, callee);
-        if ensures.is_empty() {
-            return;
-        }
-        let caller = self.current_def_id();
-        for mut property in ensures {
-            if let Some(generic_args) = generic_args {
-                instantiate_call_property(self.tcx, caller, generic_args, &mut property);
-            }
-            if bind_call_property(&mut property, args, destination) {
-                property.set_contract_kind(ContractKind::Precond);
-                self.assert_postcondition_fact(&property);
-            } else {
+        let ensures = get_call_ensures(self.tcx, callee)
+            .into_iter()
+            .filter(|clause| !clause.is_conditional())
+            .flat_map(|clause| clause.ensures);
+        for property in ensures {
+            if !self.assert_call_fact(property, generic_args, args, destination) {
                 self.record_unsupported(&format!(
                     "postcondition argument binding for {}",
                     self.tcx.def_path_str(callee)
                 ));
             }
         }
+    }
+
+    /// Assert a property that a callee promises, after the call, in the caller
+    /// state. `generic_args` are the generic arguments of the call, when they
+    /// are known; they instantiate the contract types, such as `Self::Output`.
+    /// Returns false, and adds nothing, if the property cannot be bound to the
+    /// call's arguments and destination.
+    pub(crate) fn assert_call_fact(
+        &mut self,
+        mut property: Property<'tcx>,
+        generic_args: Option<GenericArgsRef<'tcx>>,
+        args: &[CallArgBinding],
+        destination: Local,
+    ) -> bool {
+        if let Some(generic_args) = generic_args {
+            instantiate_call_property(self.tcx, self.current_def_id(), generic_args, &mut property);
+        }
+        if !bind_call_property(&mut property, args, destination) {
+            return false;
+        }
+        property.set_contract_kind(ContractKind::Precond);
+        self.assert_postcondition_fact(&property);
+        true
     }
 }

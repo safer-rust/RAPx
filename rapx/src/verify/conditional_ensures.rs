@@ -17,11 +17,11 @@ use rustc_middle::ty::TyCtxt;
 
 use crate::{
     analysis::path::CallArg,
-    compat::{FxHashMap, MirTerminatorExt as _},
+    compat::{FxHashMap, GenericArgsRef, MirTerminatorExt as _},
     contract::{
-        ContractKind, Property,
-        ensures::{ConditionalEnsures, get_call_conditional_ensures},
-        place::{CallArgBinding, bind_call_property, instantiate_call_property},
+        Property,
+        ensures::{EnsuresClause, get_call_ensures},
+        place::CallArgBinding,
     },
     vm::{RelevantItem, VmExecutor, call_arg_binding},
 };
@@ -48,6 +48,15 @@ pub(crate) fn execute_items<'z3, 'tcx>(
     replay.run(states, items, retain_cleanup)
 }
 
+/// The conditional `ensures` clauses of a call to `callee`. Its unconditional
+/// ones are added by the VM itself.
+fn conditional_clauses<'tcx>(tcx: TyCtxt<'tcx>, callee: DefId) -> Vec<EnsuresClause<'tcx>> {
+    get_call_ensures(tcx, callee)
+        .into_iter()
+        .filter(EnsuresClause::is_conditional)
+        .collect()
+}
+
 /// Whether `items` replay a call with conditional `ensures`.
 pub(crate) fn has_conditional_call<'tcx>(tcx: TyCtxt<'tcx>, items: &[RelevantItem<'tcx>]) -> bool {
     items.iter().any(|item| {
@@ -64,7 +73,7 @@ pub(crate) fn has_conditional_call<'tcx>(tcx: TyCtxt<'tcx>, items: &[RelevantIte
             }
             _ => None,
         };
-        callee.is_some_and(|callee| !get_call_conditional_ensures(tcx, callee).is_empty())
+        callee.is_some_and(|callee| !conditional_clauses(tcx, callee).is_empty())
     })
 }
 
@@ -81,7 +90,7 @@ pub(crate) fn chunk_ends<'tcx>(
         let RelevantItem::CalleeEntry { callee, .. } = item else {
             continue;
         };
-        if get_call_conditional_ensures(tcx, *callee).is_empty() {
+        if conditional_clauses(tcx, *callee).is_empty() {
             continue;
         }
         let exit = matching_exit(items, entry).map_or(items.len(), |(exit, _)| exit);
@@ -91,9 +100,13 @@ pub(crate) fn chunk_ends<'tcx>(
 }
 
 /// A call to a callee with conditional `ensures`, starting at one replay item.
-struct ConditionalCall<'tcx> {
+struct CallWithConditionalEnsures<'tcx> {
     site: CallSite,
-    cases: Vec<ConditionalEnsures<'tcx>>,
+    clauses: Vec<EnsuresClause<'tcx>>,
+    /// The generic arguments of the call, which instantiate the types in its
+    /// contract, such as `Self::Output`, as for its unconditional `ensures`.
+    /// The VM keeps none for an inlined call.
+    generic_args: Option<GenericArgsRef<'tcx>>,
     args: CallArgs<'tcx>,
     /// The caller local receiving the result, if the call returns within the
     /// replayed items.
@@ -155,12 +168,15 @@ impl<'tcx> ConditionalReplay<'tcx> {
                         if state.diagnostics().is_unsupported() {
                             continue;
                         }
+                        // A fact that cannot be bound is left out, as one
+                        // whose premise is unproved.
                         for fact in &facts {
-                            let mut fact = fact.clone();
-                            if bind_call_property(&mut fact, &bindings, destination) {
-                                fact.set_contract_kind(ContractKind::Precond);
-                                state.assert_postcondition_fact(&fact);
-                            }
+                            state.assert_call_fact(
+                                fact.clone(),
+                                call.generic_args,
+                                &bindings,
+                                destination,
+                            );
                         }
                     }
                 }
@@ -180,7 +196,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
         state: &VmExecutor<'z3, 'tcx>,
         items: &[RelevantItem<'tcx>],
         index: usize,
-    ) -> Option<ConditionalCall<'tcx>> {
+    ) -> Option<CallWithConditionalEnsures<'tcx>> {
         match &items[index] {
             RelevantItem::Terminator {
                 def_id,
@@ -199,35 +215,37 @@ impl<'tcx> ConditionalReplay<'tcx> {
                 else {
                     return None;
                 };
-                let (callee, _) = func.const_fn_def()?;
-                let cases = get_call_conditional_ensures(self.tcx, callee);
-                if cases.is_empty() {
+                let (callee, generic_args) = func.const_fn_def()?;
+                let clauses = conditional_clauses(self.tcx, callee);
+                if clauses.is_empty() {
                     return None;
                 }
                 // A call that unwinds or diverges does not return, so it promises nothing.
                 let returns = target.is_some()
                     && switch_succ.is_none_or(|succ| Some(succ) == *target)
                     && destination.projection.is_empty();
-                Some(ConditionalCall {
+                Some(CallWithConditionalEnsures {
                     site: CallSite::Block {
                         caller: *def_id,
                         block: *block,
                     },
-                    cases,
+                    clauses,
+                    generic_args: Some(generic_args),
                     args: CallArgs::Operands(args.iter().map(|arg| arg.node.clone()).collect()),
                     destination: returns.then_some(destination.local),
                     end: index + 1,
                 })
             }
             RelevantItem::CalleeEntry { callee, args, .. } => {
-                let cases = get_call_conditional_ensures(self.tcx, *callee);
-                if cases.is_empty() {
+                let clauses = conditional_clauses(self.tcx, *callee);
+                if clauses.is_empty() {
                     return None;
                 }
                 let exit = matching_exit(items, index);
-                Some(ConditionalCall {
+                Some(CallWithConditionalEnsures {
                     site: CallSite::Destination,
-                    cases,
+                    clauses,
+                    generic_args: None,
                     args: CallArgs::Inlined(args.clone()),
                     destination: exit.map(|(_, dest)| dest),
                     end: exit.map_or(items.len(), |(exit, _)| exit + 1),
@@ -237,12 +255,12 @@ impl<'tcx> ConditionalReplay<'tcx> {
         }
     }
 
-    /// The `ensures` of the cases whose `when` is proved on `state`, just
-    /// before the call, with their types instantiated for this call.
+    /// The `ensures` of the clauses whose `when` is proved on `state`, just
+    /// before the call.
     fn proved_facts<'z3>(
         &mut self,
         state: &VmExecutor<'z3, 'tcx>,
-        call: &ConditionalCall<'tcx>,
+        call: &CallWithConditionalEnsures<'tcx>,
     ) -> Vec<Property<'tcx>> {
         // The premise is checked like a precondition of the call, so it needs
         // the call's checkpoint. Only unsafe calls have one; `ensures` are
@@ -255,25 +273,11 @@ impl<'tcx> ConditionalReplay<'tcx> {
         let Some(checkpoint) = self.checkpoint(call, caller) else {
             return Vec::new();
         };
-        // The facts name types of the callee, such as `Self::Output`. They are
-        // instantiated for the call, as the VM does for the plain `ensures` of
-        // the same call, so that facts about one pointer agree on its type.
-        // The VM keeps no generic arguments for an inlined call.
-        let generic_args = match call.site {
-            CallSite::Block { .. } => match &state.body_for(caller).basic_blocks[checkpoint.block]
-                .rapx_terminator()
-                .kind
-            {
-                TerminatorKind::Call { func, .. } => func.const_fn_def().map(|(_, args)| args),
-                _ => None,
-            },
-            CallSite::Destination => None,
-        };
         let mut facts = Vec::new();
         // Every premise is checked on this one state, so they share its queries.
         let checks = PropertyCache::default();
-        for case in &call.cases {
-            let proved = case.when.iter().all(|premise| {
+        for clause in &call.clauses {
+            let proved = clause.when.iter().all(|premise| {
                 let premise = FunctionVerifier::bind_property_to_checkpoint(premise, &checkpoint);
                 PropertyChecker
                     .check(state, &checkpoint, &premise, &checks)
@@ -282,12 +286,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
             if !proved {
                 continue;
             }
-            for mut fact in case.ensures.iter().cloned() {
-                if let Some(generic_args) = generic_args {
-                    instantiate_call_property(self.tcx, caller, generic_args, &mut fact);
-                }
-                facts.push(fact);
-            }
+            facts.extend(clause.ensures.iter().cloned());
         }
         facts
     }
@@ -297,7 +296,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
     /// used and the premise counts as unproved.
     fn checkpoint(
         &mut self,
-        call: &ConditionalCall<'tcx>,
+        call: &CallWithConditionalEnsures<'tcx>,
         caller: DefId,
     ) -> Option<Checkpoint<'tcx>> {
         let tcx = self.tcx;
