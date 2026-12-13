@@ -15,7 +15,7 @@ use crate::vm::{
     session::{CleanupPolicy, ExecutionPolicy, VmSession, new_z3_context},
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
-use rustc_hir::{Safety, def_id::DefId};
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Local, TerminatorKind},
     ty::{TyCtxt, TyKind},
@@ -163,7 +163,6 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
         },
     );
     let body = tcx.optimized_mir(def_id);
-    let is_safe_fn = tcx.fn_sig(def_id).skip_binder().safety() == Safety::Safe;
     let mut bugs = BugRecords::new();
     let mut cache = PrefixStateCache::new();
     let paths = paths.to_vecs();
@@ -225,7 +224,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
             if state.execution_status() == ExecutionStatus::Complete
                 && let Some(&last) = path.last()
             {
-                record_dangling_exit(state, body, last, is_safe_fn, &mut events);
+                record_dangling_exit(state, body, last, &mut events);
             }
             collect_events(&events, body, &mut bugs);
         }
@@ -237,7 +236,6 @@ fn record_dangling_exit<'z3, 'tcx>(
     state: &VmExecutor<'z3, 'tcx>,
     body: &rustc_middle::mir::Body<'tcx>,
     last: usize,
-    is_safe_fn: bool,
     events: &mut Vec<SafeDropEvent>,
 ) {
     let data = &body.basic_blocks[BasicBlock::from_usize(last)];
@@ -251,11 +249,6 @@ fn record_dangling_exit<'z3, 'tcx>(
         let ty = body.local_decls[local].ty;
         let alloc_ids: Vec<_> = match ty.kind() {
             TyKind::Ref(..) => state
-                .local_value(local)
-                .and_then(VmValue::provenance_alloc_id)
-                .into_iter()
-                .collect(),
-            TyKind::RawPtr(..) if local_idx == 0 || is_safe_fn => state
                 .local_value(local)
                 .and_then(VmValue::provenance_alloc_id)
                 .into_iter()

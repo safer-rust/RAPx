@@ -1,6 +1,6 @@
 
 // Dangling pointer detection
-check_contain_test!(check_uaf_01, "check/uaf_1",  CMD_CHECK_UAF, "Dangling pointer detected in function \"create_vec\"");
+check_not_contain_test!(check_uaf_01, "check/uaf_1", CMD_CHECK_UAF, "detected");
 #[test]
 fn check_uaf_02() {
     let output = run_with_args("check/uaf_2", CMD_CHECK_UAF);

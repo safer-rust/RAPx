@@ -1,7 +1,5 @@
 //! Select functions worth replaying for each VM-backed check.
 
-#[cfg(not(rapx_ty_kind_ref))]
-use crate::compat::TyKindRef as _;
 use rustc_hir::{
     Block, BlockCheckMode, Safety,
     def::DefKind,
@@ -9,11 +7,10 @@ use rustc_hir::{
     intravisit::{self, Visitor},
 };
 use rustc_middle::{
-    mir::{Body, Local, Operand, TerminatorKind},
-    ty::{Ty, TyCtxt, TyKind},
+    mir::{Body, Operand, TerminatorKind},
+    ty::{TyCtxt, TyKind},
 };
 use rustc_span::Span;
-use std::collections::HashSet;
 
 use crate::compat::MirTerminatorExt as _;
 use crate::target_filter::TargetFilter;
@@ -28,7 +25,7 @@ impl<'tcx, 'filter> CheckTargetCollector<'tcx, 'filter> {
         Self { tcx, filter }
     }
 
-    /// Select source functions with unsafe operations or a raw-pointer return.
+    /// Select source functions with explicit unsafe operations.
     pub(crate) fn safedrop_targets(&self) -> Vec<DefId> {
         let mut candidates = Vec::new();
         for local in self.tcx.mir_keys(()) {
@@ -40,16 +37,7 @@ impl<'tcx, 'filter> CheckTargetCollector<'tcx, 'filter> {
             {
                 continue;
             }
-            let has_unsafe_operation = has_explicit_unsafe(self.tcx, def_id);
-            let body = self.tcx.optimized_mir(def_id);
-            let has_raw_ptr = body
-                .local_decls
-                .iter()
-                .any(|decl| matches!(decl.ty.kind(), TyKind::RawPtr(..)));
-            let return_ty = body.local_decls[Local::from_usize(0)].ty;
-            if !has_unsafe_operation
-                && !(has_raw_ptr && returns_raw_pointer(self.tcx, return_ty, &mut HashSet::new()))
-            {
+            if !has_explicit_unsafe(self.tcx, def_id) {
                 continue;
             }
             candidates.push(def_id);
@@ -94,14 +82,16 @@ fn has_explicit_unsafe(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     struct UnsafeBlockVisitor(bool);
     impl<'tcx> Visitor<'tcx> for UnsafeBlockVisitor {
         fn visit_block(&mut self, block: &'tcx Block<'tcx>) {
-            self.0 |= matches!(block.rules, BlockCheckMode::UnsafeBlock(..))
-                && (!block.span.from_expansion()
-                    || block
-                        .span
-                        .ctxt()
-                        .outer_expn_data()
-                        .macro_def_id
-                        .is_some_and(|id| id.is_local()));
+            self.0 |= matches!(
+                block.rules,
+                BlockCheckMode::UnsafeBlock(rustc_hir::UnsafeSource::UserProvided)
+            ) && (!block.span.from_expansion()
+                || block
+                    .span
+                    .ctxt()
+                    .outer_expn_data()
+                    .macro_def_id
+                    .is_some_and(|id| id.is_local()));
             if !self.0 {
                 intravisit::walk_block(self, block);
             }
@@ -119,40 +109,6 @@ fn from_external_macro(span: Span) -> bool {
             .outer_expn_data()
             .macro_def_id
             .is_some_and(|id| !id.is_local())
-}
-
-/// A safe function can return a dangling raw pointer, including inside an ADT.
-fn returns_raw_pointer<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    seen: &mut HashSet<Ty<'tcx>>,
-) -> bool {
-    match ty.kind_ref() {
-        TyKind::RawPtr(..) => true,
-        TyKind::Ref(_, inner, _) | TyKind::Array(inner, _) | TyKind::Slice(inner) => {
-            returns_raw_pointer(tcx, *inner, seen)
-        }
-        TyKind::Pat(inner, _) => returns_raw_pointer(tcx, *inner, seen),
-        TyKind::Tuple(fields) => fields
-            .iter()
-            .any(|field| returns_raw_pointer(tcx, field, seen)),
-        TyKind::Adt(adt, args) => {
-            if !seen.insert(ty) {
-                return false;
-            }
-            adt.variants().iter().any(|variant| {
-                variant.fields.iter().any(|field| {
-                    returns_raw_pointer(
-                        tcx,
-                        crate::util::mir_utils::field_ty(tcx, field, *args),
-                        seen,
-                    )
-                })
-            })
-        }
-        TyKind::Param(_) | TyKind::Alias(..) => true,
-        _ => false,
-    }
 }
 
 /// Recognize an owner-to-raw/reference call site for rCanary's leak check.
