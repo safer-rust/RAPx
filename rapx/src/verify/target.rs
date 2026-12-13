@@ -19,7 +19,8 @@ use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
     ensures::{EnsuresClause, get_trait_method_ensures},
-    resolve::int_type_min_max, type_invariants::build_type_invariants_for_fn_params,
+    resolve::int_type_min_max,
+    type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
     intrinsic_api,

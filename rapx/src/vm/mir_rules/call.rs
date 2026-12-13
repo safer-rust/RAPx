@@ -10,9 +10,9 @@ use super::{
     RuleFlow,
 };
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
-use crate::compat::{GenericArgsRef, Spanned};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::compat::{GenericArgsRef, Spanned};
 use crate::contract::place::CallArgBinding;
 use crate::def_ids::{self, diagnostic_api, lang_api};
 use crate::util::{
