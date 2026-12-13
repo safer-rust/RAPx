@@ -32,9 +32,9 @@ pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
 ) -> Vec<Property<'tcx>> {
-    let fn_sig = tcx.fn_sig(def_id).skip_binder();
-    let inputs = fn_sig.inputs().skip_binder();
-    let output = fn_sig.output().skip_binder();
+    let fn_sig = tcx.instantiate_bound_regions_with_erased(tcx.fn_sig(def_id).skip_binder());
+    let inputs = fn_sig.inputs();
+    let output = fn_sig.output();
     let mut results = Vec::new();
     for (index, &param_ty) in inputs.iter().enumerate() {
         results.extend(get_type_invariants_from_json(

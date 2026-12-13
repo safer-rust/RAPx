@@ -881,7 +881,7 @@ pub fn layout_of_ty<'tcx>(
     ty: Ty<'tcx>,
 ) -> Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>> {
     // A direct type parameter has no fixed layout, even if rustc supplies a placeholder here.
-    if matches!(ty.kind(), TyKind::Param(_)) {
+    if matches!(ty.kind(), TyKind::Param(_)) || ty.has_escaping_bound_vars() {
         return None;
     }
     let env = crate::compat::typing_env_post_analysis(tcx, caller);

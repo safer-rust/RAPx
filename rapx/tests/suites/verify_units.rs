@@ -1586,7 +1586,7 @@ fn struct_invariant() {
 #[test]
 fn box_deref() {
     let output = run_with_args("verify_units/box_deref", CMD_VERIFY_SCAN);
-    assert_function_result(&output, "f", "SOUND");
+    assert_not_contain(&output, "function: f");
     // `*box` is a safe deref (skipped), but `transmute::<Box<T>, *mut T>` is a
     // real raw pointer, so its deref must be flagged as an unsafe raw-ptr-deref.
     assert_contain(&output, "raw-ptr-deref");
@@ -1609,12 +1609,11 @@ fn self_recursive_callee() {
 }
 
 // Call Chain Depth
-// A 4-deep call chain of 4-way branching callees used to be summarized once per
-// path that reached them (exponential); the must-write summary is now memoized.
+// Formatting a safe call chain must not make it a scan target.
 #[test]
 fn call_chain_depth() {
     let output = run_with_args("verify_units/call_chain_depth", CMD_VERIFY_SCAN);
-    assert_function_result(&output, "target", "SOUND");
+    assert_not_contain(&output, "function: target");
 }
 
 // Unsafe Callee = Interprocedural Checkpoint

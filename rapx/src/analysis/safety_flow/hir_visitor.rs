@@ -49,7 +49,7 @@ impl<'tcx> ContainsUnsafe<'tcx> {
  */
 impl<'tcx> Visitor<'tcx> for ContainsUnsafe<'tcx> {
     fn visit_block(&mut self, block: &'tcx Block<'tcx>) {
-        if let BlockCheckMode::UnsafeBlock(_unsafe_source) = block.rules {
+        if let BlockCheckMode::UnsafeBlock(rustc_hir::UnsafeSource::UserProvided) = block.rules {
             self.block_unsafe = true;
         }
         intravisit::walk_block(self, block);
