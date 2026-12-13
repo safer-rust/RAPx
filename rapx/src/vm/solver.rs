@@ -118,9 +118,15 @@ pub(crate) fn prove_symbolic_division_bound<'z3>(
             // Keep the alternate strategy's search independent of earlier
             // queries in the VM context.
             let ctx = Context::new(&Config::new());
-            let arithmetic = Tactic::new(&ctx, "smt").solver();
+            // Eliminate defined values before nonlinear integer solving. Raw
+            // division bounds otherwise make the search sensitive to unrelated
+            // symbolic addresses introduced while replaying calls.
+            let arithmetic = Tactic::new(&ctx, "simplify")
+                .and_then(&Tactic::new(&ctx, "propagate-values"))
+                .and_then(&Tactic::new(&ctx, "solve-eqs"))
+                .and_then(&Tactic::new(&ctx, "qfnia"))
+                .solver();
             let mut params = Params::new(&ctx);
-            params.set_u32("arith.solver", 2);
             params.set_u32("rlimit", 3_000_000);
             arithmetic.set_params(&params);
             for assertion in solver.get_assertions() {
