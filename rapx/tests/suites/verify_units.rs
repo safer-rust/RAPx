@@ -1062,6 +1062,8 @@ fn split_transmute_layout_cases() {
     let output = run_with_args("verify_units/split_transmute_unsound", CMD_VERIFY_TARGETED);
     assert_result_counts(&output, [3, 2, 0]);
     assert_contain(&output, "SplitTransmute | Failed");
+    // The three views it returns are otherwise valid at exit.
+    assert_unproved_exclusive(&output, "align_without_contract_generic", &["SplitTransmute"]);
 }
 
 unsound_tests_multi! {

@@ -892,6 +892,17 @@ impl PropertyChecker {
             (count, ContractExpr::SizeOf(ty)) => (*ty, count),
             _ => return false,
         };
+        // The size invariant of `[T]` names the slice's own length. Like a
+        // count passed with a pointer, a slice that points into an allocation
+        // of known size fits in it, and no allocation is larger than
+        // `isize::MAX` bytes. Its range is checked where the slice is made,
+        // as at `from_raw_parts`.
+        if let ContractExpr::Len(slice, _) = count_expr {
+            return vm_state
+                .eval_contract_expr_to_value(Some(query), slice)
+                .and_then(|value| value.provenance_alloc_id())
+                .is_some_and(|id| !vm_state.alloc(vm_state.root_alloc(id)).has_unbounded_size());
+        }
         let resolved_ty = vm_state.instantiate_callsite_ty(query, size_ty);
         self.count_derives_from_slice_param(vm_state, query, count_expr, resolved_ty)
     }
