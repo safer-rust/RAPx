@@ -19,9 +19,7 @@ use rustc_middle::{
 
 use crate::analysis::path::PathTree;
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::contract::{
-    ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, ensures::EnsuresClause,
-};
+use crate::contract::{ContractExpr, Property, PropertyArg, PropertyKind, ensures::EnsuresClause};
 use crate::util::{
     fn_info::{FnKind, get_type},
     mir_utils::{collect_return_block_indices, is_return_block},
@@ -418,10 +416,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 }
 
+/// Any place rooted at `_0` counts, not only the first argument: the
+/// `ValidNum` of `[T]` starts with `size_of(T)`.
 fn targets_return_value(property: &Property<'_>) -> bool {
-    property
-        .target_place()
-        .is_some_and(|cp| matches!(cp.base, PlaceBase::Return))
+    property_roots(property).contains(&Local::from_usize(0))
 }
 
 /// Reuse a slice reference's entry `NonNull`, `Align`, or `ValidNum` fact at exits
@@ -486,6 +484,19 @@ fn is_preserved_slice_ref_invariant(
 }
 
 fn type_invariant_subject(property: &Property<'_>) -> Option<Local> {
+    let roots = property_roots(property);
+    if roots.len() == 1 {
+        roots
+            .into_iter()
+            .next()
+            .filter(|local| local.as_usize() > 0)
+    } else {
+        None
+    }
+}
+
+/// The MIR locals that the places of a property are rooted at.
+fn property_roots(property: &Property<'_>) -> FxHashSet<Local> {
     fn collect_expr(expr: &ContractExpr<'_>, roots: &mut FxHashSet<Local>) {
         match expr {
             ContractExpr::Place(place) => {
@@ -530,14 +541,7 @@ fn type_invariant_subject(property: &Property<'_>) -> Option<Local> {
             _ => {}
         }
     }
-    if roots.len() == 1 {
-        roots
-            .into_iter()
-            .next()
-            .filter(|local| local.as_usize() > 0)
-    } else {
-        None
-    }
+    roots
 }
 
 fn type_invariant_subject_live(

@@ -364,6 +364,12 @@ sound_tests! {
     allocated_sound_09: "verify_units/allocated_sound_09" => "sound_chunks_exact",
     allocated_sound_10: "verify_units/allocated_sound_10" => "sound_boxed_generic_struct_allocated",
     allocated_sound_11: "verify_units/allocated_sound_11" => "sound_local_view_not_returned",
+    // Views returned in a tuple that point into a parameter, a local view that
+    // is not returned, and returned views of a function with an unwind exit.
+    allocated_sound_12: "verify_units/allocated_sound_12" => "split_param",
+    allocated_sound_12_local_used_inside: "verify_units/allocated_sound_12" => "local_used_inside",
+    allocated_sound_12_tail_after_call: "verify_units/allocated_sound_12" => "tail_after_call",
+    allocated_sound_12_split_after_call: "verify_units/allocated_sound_12" => "split_after_call",
 }
 
 unsound_tests! {
@@ -389,6 +395,11 @@ unsound_tests_multi! {
 unsound_weak_tests! {
     allocated_unsound_14: "verify_units/allocated_unsound_14" => "unsound_any_generic_struct_pointer" => "Allocated",
     allocated_unsound_15: "verify_units/allocated_unsound_15" => "unsound_local_array_escape" => "Allocated",
+    // The same escape when the views are returned in a tuple, as in
+    // `split_at_unchecked`: both fields, and only the second field.
+    allocated_unsound_16: "verify_units/allocated_unsound_16" => "split_local" => "Allocated",
+    allocated_unsound_16_second: "verify_units/allocated_unsound_16" => "split_local_second" => "Allocated",
+    allocated_unsound_16_after_call: "verify_units/allocated_unsound_16" => "split_local_after_call" => "Allocated",
 }
 
 // A slice pointer with the start of one in-bounds result and the length of
