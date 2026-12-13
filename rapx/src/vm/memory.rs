@@ -20,6 +20,7 @@ use z3::{
 use super::state::{
     ARRAY_INDEX_MAX, AllocBoundFact, AllocId, AllocKind, Allocation, ElementTy, MemoryContent,
     MemoryEvent, MemoryUnit, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    shared_ref_is_read_only,
 };
 use super::{ByteOrder, integer};
 
@@ -2579,11 +2580,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let enum_discriminant = enum_variant.and_then(|variant| {
                     self.variant_discriminant_term(ty, VariantIdx::from_usize(variant as usize))
                 });
+                // rustc validates a reference constant when it evaluates it,
+                // so, like a borrow, it is non-null and aligned to its pointee.
+                let facts = match ty.kind_ref() {
+                    TyKind::Ref(_, pointee, _) => ValueFacts {
+                        non_null: true,
+                        read_only: shared_ref_is_read_only(self.tcx, ty),
+                        align_n: Some(self.align_sym_read(*pointee)),
+                        ..Default::default()
+                    },
+                    _ => ValueFacts::default(),
+                };
                 VmValue {
                     z3_term: term,
                     ty,
                     provenance: None,
-                    facts: ValueFacts::default(),
+                    facts,
                     source: if let Some(term) = enum_discriminant {
                         ValueSource::KnownDiscriminant(term)
                     } else if field_offset {
