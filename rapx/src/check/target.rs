@@ -7,13 +7,17 @@ use rustc_hir::{
     intravisit::{self, Visitor},
 };
 use rustc_middle::{
-    mir::{Body, Operand, TerminatorKind},
-    ty::{TyCtxt, TyKind},
+    mir::{
+        Body, Local, Location, Operand, Place, TerminatorKind,
+        visit::{NonUseContext, PlaceContext, Visitor as MirVisitor},
+    },
+    ty::{IntTy, Ty, TyCtxt, TyKind, UintTy},
 };
 use rustc_span::Span;
 
-use crate::compat::MirTerminatorExt as _;
+use crate::compat::{FxHashSet, MirTerminatorExt as _};
 use crate::target_filter::TargetFilter;
+use crate::util::mir_scan::collect_global_local_pairs;
 
 pub(crate) struct CheckTargetCollector<'tcx, 'filter> {
     tcx: TyCtxt<'tcx>,
@@ -48,7 +52,8 @@ impl<'tcx, 'filter> CheckTargetCollector<'tcx, 'filter> {
 
     /// Keep functions with a moved ADT owner and raw/reference return at one call.
     pub(crate) fn rcanary_targets(&self) -> Vec<DefId> {
-        self.tcx
+        let candidates: Vec<_> = self
+            .tcx
             .mir_keys(())
             .iter()
             .map(|local| local.to_def_id())
@@ -63,11 +68,16 @@ impl<'tcx, 'filter> CheckTargetCollector<'tcx, 'filter> {
                     return false;
                 }
                 let body = self.tcx.optimized_mir(def_id);
+                if !return_cannot_carry_pointer(body.return_ty()) {
+                    return false;
+                }
                 body.basic_blocks.iter().any(|block| {
                     is_ownership_release_call(self.tcx, body, &block.rapx_terminator().kind)
-                })
+                }) && external_places_are_unrelated(self.tcx, def_id, body)
             })
-            .collect()
+            .collect();
+        rap_info!("[rapx::check] rCanary targets: {}", candidates.len());
+        candidates
     }
 }
 
@@ -131,4 +141,68 @@ pub(crate) fn is_ownership_release_call<'tcx>(
     }
     args.len() == 1
         && matches!(&args[0].node, Operand::Move(place) if matches!(place.ty(body, tcx).ty.kind(), TyKind::Adt(..)))
+}
+
+fn return_cannot_carry_pointer(ty: Ty<'_>) -> bool {
+    match ty.kind() {
+        TyKind::Tuple(fields) => fields.iter().all(return_cannot_carry_pointer),
+        TyKind::Bool | TyKind::Char | TyKind::Int(..) | TyKind::Uint(..) | TyKind::Float(..) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Reject external places that could retain a released allocation.
+fn external_places_are_unrelated<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    body: &Body<'tcx>,
+) -> bool {
+    if collect_global_local_pairs(tcx, def_id)
+        .keys()
+        .any(|&static_id| {
+            !matches!(
+                tcx.type_of(static_id)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    .kind(),
+                TyKind::Bool
+                    | TyKind::Char
+                    | TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32)
+                    | TyKind::Uint(UintTy::U8 | UintTy::U16 | UintTy::U32)
+                    | TyKind::Float(..)
+            )
+        })
+    {
+        return false;
+    }
+    struct ExternalPlaces {
+        pointer_args: FxHashSet<Local>,
+        unrelated: bool,
+    }
+    impl<'tcx> MirVisitor<'tcx> for ExternalPlaces {
+        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
+            if self.pointer_args.contains(&place.local)
+                && !matches!(context, PlaceContext::NonUse(NonUseContext::VarDebugInfo))
+            {
+                self.unrelated = false;
+            }
+            self.super_place(place, context, location);
+        }
+    }
+    let mut visitor = ExternalPlaces {
+        pointer_args: body
+            .args_iter()
+            .filter(|&local| {
+                matches!(
+                    body.local_decls[local].ty.kind(),
+                    TyKind::RawPtr(..) | TyKind::Ref(..)
+                )
+            })
+            .collect(),
+        unrelated: true,
+    };
+    visitor.visit_body(body);
+    visitor.unrelated
 }

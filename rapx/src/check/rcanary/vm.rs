@@ -6,7 +6,6 @@ use crate::check::target::{CheckTargetCollector, is_ownership_release_call};
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::def_ids::{diagnostic_api, type_ids};
 use crate::target_filter::TargetFilter;
-use crate::util::mir_scan::collect_global_local_pairs;
 use crate::util::resolve::resolve_callee_def_id;
 use crate::vm::{
     RelevantItem, VmExecutor,
@@ -17,11 +16,8 @@ use crate::vm::{
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{
-        BasicBlock, Body, Local, Location, Operand, Place, StatementKind, TerminatorKind,
-        visit::{NonUseContext, PlaceContext, Visitor},
-    },
-    ty::{IntTy, Ty, TyCtxt, TyKind, UintTy},
+    mir::{BasicBlock, Local, Operand, StatementKind, TerminatorKind},
+    ty::{Ty, TyCtxt, TyKind},
 };
 use rustc_span::Span;
 use z3::ast::Ast;
@@ -47,15 +43,10 @@ pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<Def
         let Some(tree) = paths.analyze(def_id) else {
             continue;
         };
-        if tree.is_truncated() || !tcx.is_mir_available(def_id) {
+        if tree.is_truncated() {
             continue;
         }
         let body = tcx.optimized_mir(def_id);
-        let output = body.local_decls[Local::from_usize(0)].ty;
-        if !return_cannot_carry_pointer(output) || !external_places_are_unrelated(tcx, def_id, body)
-        {
-            continue;
-        }
         let mut spans = Vec::new();
         for path in tree.to_vecs() {
             let Some(&last) = path.last() else { continue };
@@ -130,70 +121,6 @@ pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<Def
         }
     }
     leaked
-}
-
-fn return_cannot_carry_pointer(ty: Ty<'_>) -> bool {
-    match ty.kind() {
-        TyKind::Tuple(fields) => fields.iter().all(return_cannot_carry_pointer),
-        TyKind::Bool | TyKind::Char | TyKind::Int(..) | TyKind::Uint(..) | TyKind::Float(..) => {
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Reject external places that could retain a released allocation.
-fn external_places_are_unrelated<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    body: &Body<'tcx>,
-) -> bool {
-    if collect_global_local_pairs(tcx, def_id)
-        .keys()
-        .any(|&static_id| {
-            !matches!(
-                tcx.type_of(static_id)
-                    .instantiate_identity()
-                    .skip_norm_wip()
-                    .kind(),
-                TyKind::Bool
-                    | TyKind::Char
-                    | TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32)
-                    | TyKind::Uint(UintTy::U8 | UintTy::U16 | UintTy::U32)
-                    | TyKind::Float(..)
-            )
-        })
-    {
-        return false;
-    }
-    struct ExternalPlaces {
-        pointer_args: FxHashSet<Local>,
-        unrelated: bool,
-    }
-    impl<'tcx> Visitor<'tcx> for ExternalPlaces {
-        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
-            if self.pointer_args.contains(&place.local)
-                && !matches!(context, PlaceContext::NonUse(NonUseContext::VarDebugInfo))
-            {
-                self.unrelated = false;
-            }
-            self.super_place(place, context, location);
-        }
-    }
-    let mut visitor = ExternalPlaces {
-        pointer_args: body
-            .args_iter()
-            .filter(|&local| {
-                matches!(
-                    body.local_decls[local].ty.kind(),
-                    TyKind::RawPtr(..) | TyKind::Ref(..)
-                )
-            })
-            .collect(),
-        unrelated: true,
-    };
-    visitor.visit_body(body);
-    visitor.unrelated
 }
 
 fn execute<'z3, 'tcx>(
