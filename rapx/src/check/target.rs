@@ -139,8 +139,15 @@ pub(crate) fn is_ownership_release_call<'tcx>(
     {
         return false;
     }
-    args.len() == 1
-        && matches!(&args[0].node, Operand::Move(place) if matches!(place.ty(body, tcx).ty.kind(), TyKind::Adt(..)))
+    let [arg] = &args[..] else {
+        return false;
+    };
+    let Operand::Move(place) = &arg.node else {
+        return false;
+    };
+    let ty = place.ty(body, tcx).ty;
+    let typing_env = crate::compat::typing_env_post_analysis(tcx, body.source.def_id());
+    matches!(ty.kind(), TyKind::Adt(..)) && !tcx.type_is_copy_modulo_regions(typing_env, ty)
 }
 
 fn return_cannot_carry_pointer(ty: Ty<'_>) -> bool {
