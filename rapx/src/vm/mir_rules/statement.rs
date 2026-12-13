@@ -319,7 +319,7 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         if matches!(kind.as_ref(), AggregateKind::Adt(did, _, _, _, Some(field))
             if type_ids::is_maybe_uninit_type(*did)
                 && field.as_usize() == 0));
-    let source_fields = source_place
+    let mut source_fields = source_place
         .map(|source| {
             if source.projection.len() == 1
                 && matches!(source.projection[0], ProjectionElem::Deref)
@@ -435,6 +435,28 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             state.invalidate_field_descendants(place.local, &path);
         }
     }
+    let indexed_place = place.projection.iter().any(|p| {
+        matches!(
+            p,
+            ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
+        )
+    });
+    if indexed_place && let Rvalue::Aggregate(_, operands) = rvalue {
+        for (index, operand) in operands.iter().enumerate() {
+            source_fields.push((vec![index], state.value_of_operand(operand)));
+            if let Some(source) = operand.place()
+                && source.projection.is_empty()
+            {
+                for path in state.field_paths(source.local) {
+                    if let Some(value) = state.field_value(source.local, &path).cloned() {
+                        let mut full = vec![index];
+                        full.extend(path);
+                        source_fields.push((full, value));
+                    }
+                }
+            }
+        }
+    }
     let mut value = eval_rvalue(state, place, rvalue);
 
     let has_deref = place
@@ -458,6 +480,25 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
         }
     }
     value.facts.init = true;
+
+    if indexed_place
+        && !matches!(rvalue, Rvalue::Repeat(..))
+        && (place
+            .projection
+            .iter()
+            .any(|p| matches!(p, ProjectionElem::Field(..)))
+            || matches!(
+                value.ty.kind(),
+                TyKind::Array(..) | TyKind::Adt(..) | TyKind::Tuple(..)
+            ))
+    {
+        state.write_projected_value(place, &[], value);
+        source_fields.sort_by_key(|(path, _)| path.len());
+        for (path, field) in source_fields {
+            state.write_projected_value(place, &path, field);
+        }
+        return;
+    }
 
     if place.projection.is_empty() {
         // A container aggregate lives in the destination slot; its pointer field tracks the data allocation.
@@ -799,11 +840,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             let element_size = self.size_of_ty(element_ty);
             if element_size > 0 {
-                let start = provenance.offset.div(&self.int(element_size));
+                let (alloc_id, offset) =
+                    self.storage_location(provenance.alloc_id, &provenance.offset);
+                let start = offset.div(&self.int(element_size));
                 let count = self.int(self.size_of_ty(array_ty) / element_size);
                 let end = Int::add(self.z3_ctx, &[&start, &count]);
                 let retained = self
-                    .content(provenance.alloc_id)
+                    .content(alloc_id)
                     .indexed_elements
                     .iter()
                     .filter(|(index, _)| {
@@ -812,7 +855,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     })
                     .cloned()
                     .collect();
-                let content = self.content_mut(provenance.alloc_id);
+                let content = self.content_mut(alloc_id);
                 content.indexed_elements = retained;
                 content.indexed_elements_modified = true;
                 return;

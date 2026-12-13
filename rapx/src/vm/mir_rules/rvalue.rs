@@ -657,7 +657,10 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     // Transmute-like casts of single-field newtypes (e.g. NonZero::get's
     // `_0 = copy _1 as T`) yield the underlying field value, not the wrapper's
     // own term.
-    let term = mir_utils::extract_local(operand)
+    let term = matches!(kind, CastKind::Transmute)
+        .then_some(src_ty)
+        .filter(|ty| matches!(ty.kind(), TyKind::Adt(adt, _) if adt.is_struct() && adt.non_enum_variant().fields.len() == 1))
+        .and_then(|_| mir_utils::extract_local(operand))
         .and_then(|l| state.field_value(l, &[0]).map(|v| v.z3_term.clone()))
         .unwrap_or_else(|| src_val.z3_term.clone());
     // A pointer→integer cast (`ptr as usize`) yields the (always non-negative)
@@ -782,6 +785,15 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
             }
             return val;
         }
+    }
+
+    if dest_place.projection.iter().any(|p| {
+        matches!(
+            p,
+            ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
+        )
+    }) {
+        return VmValue::new(Int::fresh_const(state.z3_ctx, "aggregate"), dest_ty);
     }
 
     // Preserve the operand's value and provenance when constructing a
