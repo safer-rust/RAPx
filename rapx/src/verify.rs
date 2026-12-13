@@ -4,8 +4,9 @@
 //! targets and contracts, extract SCC-aware paths, slice them backward, execute
 //! the relevant MIR symbolically, and discharge each property with Z3.
 
-mod alias;
-mod auto_trait;
+use crate::verify::replay::VmCache;
+use crate::vm::session::new_z3_context;
+
 mod checkpoint;
 mod conditional_ensures;
 pub(crate) mod config;
@@ -14,13 +15,11 @@ mod function_verifier;
 mod loop_handling;
 mod marker_trait;
 mod path;
-mod proof_cache;
-mod property_checker;
+mod replay;
 mod report;
 mod slicer;
 mod target;
 mod trait_ensurance;
-mod vm;
 
 pub(crate) use self::target::PrepareTargets;
 pub(crate) use crate::analysis::dataflow::call_summary;
@@ -39,7 +38,6 @@ use self::{
     function_verifier::FunctionVerifier,
     loop_handling::LoopSensitivityAnalyzer,
     marker_trait::MarkerTraitVerifier,
-    proof_cache::{VmCache, new_z3_context},
     report::{PropertyCheckResult, VerificationLimits},
     target::{FunctionTarget, VerifyTargetCollector},
     trait_ensurance::TraitEnsuranceKind,
@@ -90,7 +88,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         limits: &mut VerificationLimits,
     ) {
         let z3_ctx = new_z3_context();
-        let mut cache = VmCache::new(&z3_ctx);
+        let mut cache = VmCache::new(&z3_ctx, self.tcx, target.def_id, target.body);
         for repeat in 0..=max_repeat {
             let (results, round_limits) = FunctionVerifier::verify_checkpoints(
                 self.tcx,
@@ -175,7 +173,10 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 && get_fn_safety(self.tcx, target.def_id) == Safety::Unsafe
                 && get_call_requires_from_annotation(self.tcx, target.def_id).is_empty()
             {
-                function_verdicts.entry(target.def_id).or_default().missing_target_contract = true;
+                function_verdicts
+                    .entry(target.def_id)
+                    .or_default()
+                    .missing_target_contract = true;
                 continue;
             }
             // A function is monomorphized because a trait call may lose dataflow

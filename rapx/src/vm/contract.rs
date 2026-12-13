@@ -778,9 +778,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let address = &value.z3_term;
         let init_bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym_read(elem)]);
         self.alloc(id).bounds.iter().any(|bound| match bound {
-            AllocBoundFact::Bytes { address: base, size } => {
-                base == address && !self.path_implies(&size._eq(&init_bytes))
-            }
+            AllocBoundFact::Bytes {
+                address: base,
+                size,
+            } => base == address && !self.path_implies(&size._eq(&init_bytes)),
             _ => false,
         })
     }
@@ -1138,7 +1139,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let field = self.contract_field_path(property);
         let prefix = property.try_type_arg_at(1).zip(
-            property.args().get(2).and_then(|arg| self.resolve_contract_count(arg)),
+            property
+                .args()
+                .get(2)
+                .and_then(|arg| self.resolve_contract_count(arg)),
         );
         if let Some(prov) = &val.provenance {
             let partial = prefix.as_ref().is_some_and(|(elem, count)| {
@@ -1720,18 +1724,26 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Return unconditional invariants that relate an allocation to its initialized prefix.
     pub(crate) fn bounded_init_invariants(&self, ty: Ty<'tcx>) -> Vec<Property<'tcx>> {
-        let TyKind::Adt(adt, _) = ty.kind() else { return Vec::new() };
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return Vec::new();
+        };
         let invariants = get_struct_invariants_from_annotation(self.tcx, adt.did());
-        let has_pair = invariants.iter().filter(|property| {
-            property.kind() == Some(PropertyKind::Init) && property.args().len() >= 3
-        }).filter_map(Property::target_place).any(|place| {
-            invariants.iter().any(|property| {
-                property.kind() == Some(PropertyKind::Allocated)
-                    && property.args().len() >= 3
-                    && property.target_place() == Some(place)
+        let has_pair = invariants
+            .iter()
+            .filter(|property| {
+                property.kind() == Some(PropertyKind::Init) && property.args().len() >= 3
             })
-        });
-        if !has_pair { return Vec::new() }
+            .filter_map(Property::target_place)
+            .any(|place| {
+                invariants.iter().any(|property| {
+                    property.kind() == Some(PropertyKind::Allocated)
+                        && property.args().len() >= 3
+                        && property.target_place() == Some(place)
+                })
+            });
+        if !has_pair {
+            return Vec::new();
+        }
         invariants.into_iter().filter(|property| {
             matches!(property, Property::Atom(atom) if atom.kind != PropertyKind::Alias)
         }).collect()
@@ -1739,24 +1751,47 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Whether this struct or one of its fields declares an initialized prefix.
     pub(crate) fn contains_bounded_init_invariants(&self, ty: Ty<'tcx>, depth: usize) -> bool {
-        if depth >= MAX_FIELD_DEPTH { return false }
-        if !self.bounded_init_invariants(ty).is_empty() { return true }
-        let TyKind::Adt(adt, args) = ty.kind() else { return false };
-        adt.is_struct() && adt.non_enum_variant().fields.iter().any(|field| {
-            self.contains_bounded_init_invariants(mir_utils::field_ty(self.tcx, field, args), depth + 1)
-        })
+        if depth >= MAX_FIELD_DEPTH {
+            return false;
+        }
+        if !self.bounded_init_invariants(ty).is_empty() {
+            return true;
+        }
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return false;
+        };
+        adt.is_struct()
+            && adt.non_enum_variant().fields.iter().any(|field| {
+                self.contains_bounded_init_invariants(
+                    mir_utils::field_ty(self.tcx, field, args),
+                    depth + 1,
+                )
+            })
     }
 
-    pub(crate) fn assert_nested_bounded_init_invariants_for_value(&mut self, local: Local, ty: Ty<'tcx>) {
+    pub(crate) fn assert_nested_bounded_init_invariants_for_value(
+        &mut self,
+        local: Local,
+        ty: Ty<'tcx>,
+    ) {
         self.assert_nested_bounded_init_invariants(local, ty, &mut Vec::new());
     }
 
     /// Establish allocation ranges before applying initialization guarantees.
-    pub(crate) fn assert_invariants_on_local(&mut self, destination: Local, invariants: Vec<Property<'tcx>>) {
+    pub(crate) fn assert_invariants_on_local(
+        &mut self,
+        destination: Local,
+        invariants: Vec<Property<'tcx>>,
+    ) {
         self.assert_invariants_on_local_at(destination, &[], invariants);
     }
 
-    fn assert_invariants_on_local_at(&mut self, destination: Local, fields: &[usize], mut invariants: Vec<Property<'tcx>>) {
+    fn assert_invariants_on_local_at(
+        &mut self,
+        destination: Local,
+        fields: &[usize],
+        mut invariants: Vec<Property<'tcx>>,
+    ) {
         invariants.sort_by_key(|invariant| invariant.kind() == Some(PropertyKind::Init));
         for mut invariant in invariants {
             rebind_property_place_at(&mut invariant, destination, fields);
@@ -1764,10 +1799,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn assert_nested_bounded_init_invariants(&mut self, local: Local, ty: Ty<'tcx>, fields: &mut Vec<usize>) {
-        if fields.len() >= MAX_FIELD_DEPTH { return }
-        let TyKind::Adt(adt, args) = ty.kind() else { return };
-        if !adt.is_struct() { return }
+    fn assert_nested_bounded_init_invariants(
+        &mut self,
+        local: Local,
+        ty: Ty<'tcx>,
+        fields: &mut Vec<usize>,
+    ) {
+        if fields.len() >= MAX_FIELD_DEPTH {
+            return;
+        }
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return;
+        };
+        if !adt.is_struct() {
+            return;
+        }
         for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field, args);
             fields.push(index);

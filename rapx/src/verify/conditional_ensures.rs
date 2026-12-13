@@ -26,11 +26,12 @@ use crate::{
     vm::{RelevantItem, VmExecutor, call_arg_binding},
 };
 
+use crate::proof::{cache::PropertyCache, checker::PropertyChecker};
+use crate::vm::{outcome::ExecutionOutcome, session::CleanupPolicy};
+
 use super::{
     checkpoint::{Checkpoint, CheckpointKind, collect_unsafe_callsites},
     function_verifier::FunctionVerifier,
-    proof_cache::PropertyCache,
-    property_checker::PropertyChecker,
 };
 
 /// Replay `items` like [`VmExecutor::execute_items`], and add the conditional
@@ -39,13 +40,13 @@ pub(crate) fn execute_items<'z3, 'tcx>(
     tcx: TyCtxt<'tcx>,
     states: Vec<VmExecutor<'z3, 'tcx>>,
     items: &[RelevantItem<'tcx>],
-    retain_cleanup: bool,
-) -> Vec<VmExecutor<'z3, 'tcx>> {
+    cleanup: CleanupPolicy,
+) -> ExecutionOutcome<'z3, 'tcx> {
     let mut replay = ConditionalReplay {
         tcx,
         checkpoints: FxHashMap::default(),
     };
-    replay.run(states, items, retain_cleanup)
+    ExecutionOutcome::new(replay.run(states, items, cleanup))
 }
 
 /// The conditional `ensures` clauses of a call to `callee`. Its unconditional
@@ -140,7 +141,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
         &mut self,
         mut states: Vec<VmExecutor<'z3, 'tcx>>,
         items: &[RelevantItem<'tcx>],
-        retain_cleanup: bool,
+        cleanup: CleanupPolicy,
     ) -> Vec<VmExecutor<'z3, 'tcx>> {
         let mut start = 0;
         let mut index = 0;
@@ -152,7 +153,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
                 index += 1;
                 continue;
             };
-            states = VmExecutor::execute_items(states, &items[start..index], retain_cleanup);
+            states = VmExecutor::execute_items(states, &items[start..index], cleanup).into_states();
             let mut next = Vec::new();
             for state in states {
                 let facts = match call.destination {
@@ -160,9 +161,9 @@ impl<'tcx> ConditionalReplay<'tcx> {
                     None => Vec::new(),
                 };
                 let bindings = call_bindings(&state, &call.args);
-                let after =
-                    VmExecutor::execute_items(vec![state], &items[index..=index], retain_cleanup);
-                let mut after = self.run(after, &items[index + 1..call.end], retain_cleanup);
+                let after = VmExecutor::execute_items(vec![state], &items[index..=index], cleanup)
+                    .into_states();
+                let mut after = self.run(after, &items[index + 1..call.end], cleanup);
                 if let Some(destination) = call.destination {
                     for state in &mut after {
                         if state.diagnostics().is_unsupported() {
@@ -186,7 +187,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
             start = call.end;
             index = call.end;
         }
-        VmExecutor::execute_items(states, &items[start..], retain_cleanup)
+        VmExecutor::execute_items(states, &items[start..], cleanup).into_states()
     }
 
     /// The conditional call starting at `items[index]`. `state` is only used
@@ -280,7 +281,12 @@ impl<'tcx> ConditionalReplay<'tcx> {
             let proved = clause.when.iter().all(|premise| {
                 let premise = FunctionVerifier::bind_property_to_checkpoint(premise, &checkpoint);
                 PropertyChecker
-                    .check(state, &checkpoint, &premise, &checks)
+                    .check(
+                        state,
+                        &checkpoint.query_context(self.tcx),
+                        &premise,
+                        &checks,
+                    )
                     .is_proved()
             });
             if !proved {

@@ -15,6 +15,100 @@ use crate::def_ids::lang_api;
 
 use super::{diagnostic_api, is_std_api, type_ids};
 
+/// Standard `Vec::insert` and `Vec::remove`, whose index is the second argument.
+pub(crate) fn is_vec_indexed_shift(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.opt_item_name(did).is_some_and(|name| {
+        matches!(name.as_str(), "insert" | "remove") && is_vec_method(tcx, did, name.as_str())
+    })
+}
+
+/// The standard borrowed UTF-8 validation function, excluding owned conversions.
+pub(crate) fn is_str_from_utf8(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_std_api(tcx, did)
+        && matches!(
+            tcx.def_path_str(did).as_str(),
+            "core::str::converts::from_utf8"
+                | "core::str::from_utf8"
+                | "std::str::from_utf8"
+                | "std::str::converts::from_utf8"
+        )
+}
+
+/// Standard lossy UTF-8 conversion on String.
+pub(crate) fn is_string_from_utf8_lossy(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_std_api(tcx, did)
+        && tcx
+            .opt_item_name(did)
+            .is_some_and(|name| name.as_str() == "from_utf8_lossy")
+        && tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
+            tcx.type_of(impl_id)
+                .instantiate_identity()
+                .skip_norm_wip()
+                .ty_adt_def()
+                .is_some_and(|adt| type_ids::is_std_string(adt.did()))
+        })
+}
+
+/// An inherent method on the standard Vec type.
+pub(crate) fn is_vec_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
+    is_std_api(tcx, did)
+        && tcx
+            .opt_item_name(did)
+            .is_some_and(|item| item.as_str() == name)
+        && tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
+            tcx.type_of(impl_id)
+                .instantiate_identity()
+                .skip_norm_wip()
+                .ty_adt_def()
+                .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
+        })
+}
+
+/// The standard Vec implementation of Deref::deref.
+pub(crate) fn is_vec_deref(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_std_api(tcx, did)
+        && tcx
+            .opt_item_name(did)
+            .is_some_and(|name| name.as_str() == "deref")
+        && tcx.trait_impl_of_assoc(did).is_some_and(|impl_id| {
+            tcx.type_of(impl_id)
+                .instantiate_identity()
+                .skip_norm_wip()
+                .ty_adt_def()
+                .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
+        })
+}
+
+/// Vec<u8> with the standard global allocator.
+pub(crate) fn is_global_byte_vec<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'tcx>) -> bool {
+    matches!(ty.kind(), TyKind::Adt(adt, args)
+        if type_ids::is_std_vec(adt.did()) && args.type_at(0) == tcx.types.u8
+            && args.type_at(1).ty_adt_def().is_some_and(|allocator|
+                is_std_api(tcx, allocator.did())
+                    && matches!(tcx.def_path_str(allocator.did()).as_str(),
+                        "alloc::alloc::Global" | "std::alloc::Global")))
+}
+
+/// The standard slice's inherent `len` method, excluding user-defined lookalikes.
+pub(crate) fn is_slice_len(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    if !is_std_api(tcx, did)
+        || !tcx
+            .opt_item_name(did)
+            .is_some_and(|name| name.as_str() == "len")
+    {
+        return false;
+    }
+    tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
+        matches!(
+            tcx.type_of(impl_id)
+                .instantiate_identity()
+                .skip_norm_wip()
+                .kind(),
+            TyKind::Slice(_)
+        )
+    })
+}
+
 /// Raw-pointer argument of the standard `Rc`/`Arc` reconstruction and strong-count APIs.
 pub(crate) fn shared_owner_raw_arg(tcx: TyCtxt<'_>, did: DefId) -> Option<usize> {
     if !is_std_api(tcx, did)
@@ -194,4 +288,58 @@ pub fn is_align_offset(tcx: TyCtxt<'_>, did: DefId) -> bool {
 /// the VM uses this identity to retain the divisibility facts needed for proof.
 pub fn is_gcd(tcx: TyCtxt<'_>, did: DefId) -> bool {
     is_std_api(tcx, did) && tcx.def_path_str(did).ends_with("::gcd")
+}
+
+/// Standard operations used by the borrowed-string collection proof.
+#[derive(Clone, Copy)]
+pub(crate) enum BorrowedStringSetApi {
+    New,
+    Insert,
+    IntoIter,
+    Next,
+    Clone,
+}
+
+pub(crate) fn is_string_vec_ref(ty: rustc_middle::ty::Ty<'_>) -> bool {
+    matches!(ty.kind(), TyKind::Ref(_, inner, rustc_middle::ty::Mutability::Not)
+        if matches!(inner.kind(), TyKind::Adt(adt, args)
+            if type_ids::is_std_vec(adt.did())
+                && args.type_at(0).ty_adt_def().is_some_and(|adt| type_ids::is_std_string(adt.did()))))
+}
+
+pub(crate) fn is_default_string_set(tcx: TyCtxt<'_>, ty: rustc_middle::ty::Ty<'_>) -> bool {
+    matches!(ty.kind(), TyKind::Adt(adt, args)
+        if is_std_api(tcx, adt.did()) && tcx.item_name(adt.did()).as_str() == "HashSet"
+            && args.type_at(0).ty_adt_def().is_some_and(|adt| type_ids::is_std_string(adt.did()))
+            && args.type_at(1).ty_adt_def().is_some_and(|hasher|
+                is_std_api(tcx, hasher.did()) && tcx.item_name(hasher.did()).as_str() == "RandomState"))
+}
+
+pub(crate) fn borrowed_string_set_api(tcx: TyCtxt<'_>, did: DefId) -> Option<BorrowedStringSetApi> {
+    if !is_std_api(tcx, did) {
+        return None;
+    }
+    let owner = tcx
+        .inherent_impl_of_assoc(did)
+        .or_else(|| tcx.trait_impl_of_assoc(did))?;
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    let name = tcx.opt_item_name(did)?;
+    // The impl is generic in Vec's element type. The caller verifies the
+    // instantiated receiver is the shared Vec<String> input.
+    if name.as_str() == "into_iter"
+        && matches!(ty.kind(), TyKind::Ref(_, inner, rustc_middle::ty::Mutability::Not)
+            if inner.ty_adt_def().is_some_and(|adt| type_ids::is_std_vec(adt.did())))
+    {
+        return Some(BorrowedStringSetApi::IntoIter);
+    }
+    let adt = ty.ty_adt_def()?;
+    match name.as_str() {
+        "clone" if type_ids::is_std_string(adt.did()) => Some(BorrowedStringSetApi::Clone),
+        "next" if type_ids::is_std_iter_or_itermut(adt.did()) => Some(BorrowedStringSetApi::Next),
+        "new" if tcx.item_name(adt.did()).as_str() == "HashSet" => Some(BorrowedStringSetApi::New),
+        "insert" if tcx.item_name(adt.did()).as_str() == "HashSet" => {
+            Some(BorrowedStringSetApi::Insert)
+        }
+        _ => None,
+    }
 }

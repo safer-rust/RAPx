@@ -281,9 +281,30 @@ const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan", "--aggressive"];
 
 // ── Verify backend ──────────────────────────────────────────────
 const CMD_VERIFY_TARGETED: &[&str] = &["verify", "--mode", "targeted", "--aggressive"];
-const CMD_VERIFY_REPEAT_0: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "0", "--aggressive"];
-const CMD_VERIFY_REPEAT_1: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "1", "--aggressive"];
-const CMD_VERIFY_REPEAT_2: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "2", "--aggressive"];
+const CMD_VERIFY_REPEAT_0: &[&str] = &[
+    "verify",
+    "--mode",
+    "targeted",
+    "--postfix-repeat",
+    "0",
+    "--aggressive",
+];
+const CMD_VERIFY_REPEAT_1: &[&str] = &[
+    "verify",
+    "--mode",
+    "targeted",
+    "--postfix-repeat",
+    "1",
+    "--aggressive",
+];
+const CMD_VERIFY_REPEAT_2: &[&str] = &[
+    "verify",
+    "--mode",
+    "targeted",
+    "--postfix-repeat",
+    "2",
+    "--aggressive",
+];
 
 macro_rules! verify_sound {
     ($dir:literal, $func:literal) => {{
@@ -415,7 +436,7 @@ include!("suites/check.rs");
 include!("suites/analyze.rs");
 include!("suites/verify_units.rs");
 include!("suites/verify_cases.rs");
-include!("suites/opt.rs");
+include!("suites/perf.rs");
 include!("suites/deslopify.rs");
 
 #[test]
@@ -425,7 +446,7 @@ fn all_fixture_dirs_tested() {
         include_str!("suites/analyze.rs"),
         include_str!("suites/verify_units.rs"),
         include_str!("suites/verify_cases.rs"),
-        include_str!("suites/opt.rs"),
+        include_str!("suites/perf.rs"),
         include_str!("suites/deslopify.rs"),
     ]
     .concat();
@@ -436,7 +457,7 @@ fn all_fixture_dirs_tested() {
         "analyze",
         "verify_units",
         "verify_cases",
-        "opt",
+        "perf",
         "deslopify",
     ];
 

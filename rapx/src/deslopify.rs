@@ -10,7 +10,12 @@ use crate::limit::{
 };
 use crate::target_filter::TargetFilter;
 use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_number};
-use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode};
+use crate::vm::{
+    RelevantItem, VmExecutor,
+    constructor_policy::ConstructorMirMode,
+    outcome::ExecutionStatus,
+    session::{CleanupPolicy, ExecutionPolicy, VmSession},
+};
 use annotate_snippets::{Level, Renderer, Snippet};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use rustc_ast::ast::{BinOpKind, LitKind, UnOp};
@@ -819,15 +824,25 @@ fn states_before_block<'z3, 'tcx>(
     let (mut states, start) = if let Some(len) = cached_len {
         (cache[&path[..len]].clone(), len - 1)
     } else {
-        let mut vm = VmExecutor::new(context, tcx, def_id, None, ConstructorMirMode::Expand);
-        vm.init_parameters();
+        let vm = VmSession::new(
+            context,
+            tcx,
+            def_id,
+            None,
+            ExecutionPolicy {
+                constructors: ConstructorMirMode::Expand,
+                memory_events: false,
+            },
+        )
+        .initial_state(&[]);
         let initial = vec![vm];
         cache.insert(path[..1].to_vec(), initial.clone());
         (initial, 0)
     };
     for index in start..path.len() - 1 {
         let items = block_items(def_id, body, path[index], path[index + 1]);
-        states = VmExecutor::execute_items(states, &items, true);
+        states =
+            VmExecutor::execute_items(states, &items, CleanupPolicy::RetainSelected).into_states();
         if cache.len() >= DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT {
             cache.clear();
         }
@@ -870,7 +885,8 @@ fn edge_is_unreachable<'z3, 'tcx>(
                 return false;
             }
             let items = block_items(def_id, body, from, to);
-            let states = VmExecutor::execute_items(states, &items, true);
+            let outcome = VmExecutor::execute_items(states, &items, CleanupPolicy::RetainSelected);
+            let states = outcome.states();
             // A macro-expanded branch may lose its value relation in the VM.
             let span = body.basic_blocks[BasicBlock::from_usize(from)]
                 .rapx_terminator()
@@ -881,11 +897,9 @@ fn edge_is_unreachable<'z3, 'tcx>(
             }
             for state in states {
                 let diagnostics = state.diagnostics();
-                if diagnostics.is_unsupported()
-                    || diagnostics.has_incomplete_inline_branch()
+                if state.execution_status() != ExecutionStatus::Complete
                     || !diagnostics.unsupported_effects().is_empty()
                     || !diagnostics.missing_mir().is_empty()
-                    || state.inline_truncated()
                 {
                     return false;
                 }
@@ -1073,7 +1087,10 @@ impl<'tcx> Visitor<'tcx> for InactiveCfgArms {
         }
         if let ExprKind::Match(_, arms, _) = expr.kind {
             for arm in arms {
-                if arm.guard.is_some_and(|guard| cfg_bool(guard) == Some(false)) {
+                if arm
+                    .guard
+                    .is_some_and(|guard| cfg_bool(guard) == Some(false))
+                {
                     self.0.push(arm.body.span);
                 }
             }
@@ -1271,9 +1288,16 @@ fn block_source_span(tcx: TyCtxt<'_>, body: &Body<'_>, bb: usize) -> Option<Span
 fn const_bool_expr(tcx: TyCtxt<'_>, expr: &Expr<'_>) -> Option<bool> {
     match expr.kind {
         ExprKind::Path(path) => {
-            let did = tcx.typeck(expr.hir_id.owner.def_id).qpath_res(&path, expr.hir_id).opt_def_id()?;
-            if tcx.def_kind(did) != DefKind::Const { return None; }
-            let ConstValue::Scalar(value) = tcx.const_eval_poly(did).ok()? else { return None };
+            let did = tcx
+                .typeck(expr.hir_id.owner.def_id)
+                .qpath_res(&path, expr.hir_id)
+                .opt_def_id()?;
+            if tcx.def_kind(did) != DefKind::Const {
+                return None;
+            }
+            let ConstValue::Scalar(value) = tcx.const_eval_poly(did).ok()? else {
+                return None;
+            };
             value.to_bool().discard_err()
         }
         ExprKind::Unary(UnOp::Not, inner) => const_bool_expr(tcx, inner).map(|value| !value),
@@ -1294,10 +1318,13 @@ impl<'tcx> Visitor<'tcx> for SourceBranches<'tcx> {
                 let condition = const_bool_expr(self.tcx, condition);
                 self.branches.push((then.span, condition == Some(false)));
                 if let Some(otherwise) = otherwise {
-                    self.branches.push((otherwise.span, condition == Some(true)));
+                    self.branches
+                        .push((otherwise.span, condition == Some(true)));
                 }
             }
-            ExprKind::Match(_, arms, _) => self.branches.extend(arms.iter().map(|arm| (arm.body.span, false))),
+            ExprKind::Match(_, arms, _) => self
+                .branches
+                .extend(arms.iter().map(|arm| (arm.body.span, false))),
             _ => {}
         }
         intravisit::walk_expr(self, expr);
@@ -1322,7 +1349,10 @@ fn report_unreachable_blocks(
         .map(|bb| block_source_span(tcx, body, bb))
         .collect();
     let unreachable: FxHashSet<_> = blocks.iter().copied().collect();
-    let mut visitor = SourceBranches { tcx, branches: Vec::new() };
+    let mut visitor = SourceBranches {
+        tcx,
+        branches: Vec::new(),
+    };
     visitor.visit_body(tcx.hir_body_owned_by(def_id.expect_local()));
     visitor.branches.retain(|(branch, constant_dead)| {
         !branch.from_expansion()
@@ -1332,18 +1362,28 @@ fn report_unreachable_blocks(
                 unreachable.contains(&bb)
                     && span.is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
             })
-            && (*constant_dead || !block_spans.iter().enumerate().any(|(bb, span)| {
-                !unreachable.contains(&bb)
-                    && span.is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
-            }))
+            && (*constant_dead
+                || !block_spans.iter().enumerate().any(|(bb, span)| {
+                    !unreachable.contains(&bb)
+                        && span.is_some_and(|span| {
+                            branch.lo() <= span.lo() && span.hi() <= branch.hi()
+                        })
+                }))
     });
-    visitor.branches.sort_by_key(|(span, _)| std::cmp::Reverse(span.hi() - span.lo()));
+    visitor
+        .branches
+        .sort_by_key(|(span, _)| std::cmp::Reverse(span.hi() - span.lo()));
     let mut covered = FxHashSet::default();
     let mut annotations = Vec::new();
     for (branch, _) in visitor.branches {
-        let branch_blocks: Vec<_> = blocks.iter().copied().filter(|&bb| {
-            block_spans[bb].is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
-        }).collect();
+        let branch_blocks: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|&bb| {
+                block_spans[bb]
+                    .is_some_and(|span| branch.lo() <= span.lo() && span.hi() <= branch.hi())
+            })
+            .collect();
         if branch_blocks.iter().all(|bb| covered.contains(bb)) {
             continue;
         }
@@ -1363,9 +1403,16 @@ fn report_unreachable_blocks(
         .origin(&filename)
         .fold(true);
     for span in annotations {
-        snippet = snippet.annotation(Level::Warning.span(relative_pos_range(body.span, span)).label("unreachable branch in this build"));
+        snippet = snippet.annotation(
+            Level::Warning
+                .span(relative_pos_range(body.span, span))
+                .label("unreachable branch in this build"),
+        );
     }
-    rap_warn!("{}", Renderer::styled().render(Level::Warning.title(&title).snippet(snippet)));
+    rap_warn!(
+        "{}",
+        Renderer::styled().render(Level::Warning.title(&title).snippet(snippet))
+    );
     covered.len()
 }
 

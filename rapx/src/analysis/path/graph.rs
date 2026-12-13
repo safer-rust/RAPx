@@ -1140,6 +1140,19 @@ impl<'tcx> PathGraph<'tcx> {
                     return true;
                 }
 
+                // A block path does not distinguish values sharing a target.
+                // Keep the transition without learning a single discriminant or
+                // Boolean guard; VM replay supplies the full disjunction.
+                if targets
+                    .all_targets()
+                    .iter()
+                    .filter(|bb| bb.as_usize() == next)
+                    .count()
+                    > 1
+                {
+                    return true;
+                }
+
                 // A `switchInt` on `ptr as usize` (lowered `!ptr.is_null()`): the
                 // `0` arm is unreachable when the pointer is known non-null.
                 if let Some(discr_local) = discr_local

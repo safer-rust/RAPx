@@ -71,8 +71,8 @@ pub enum Commands {
     Check(CheckArgs),
     /// Find redundant code and unreachable blocks
     Deslopify(DeslopifyArgs),
-    /// detect code optimization opportunities
-    Opt,
+    /// Find performance improvement opportunities
+    Perf,
     /// Verify safety obligations using contracts
     Verify(VerifyConfig),
 }

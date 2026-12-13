@@ -9,6 +9,7 @@ use crate::def_ids::{
     lang_api::{self, LangItem},
     type_ids,
 };
+use rustc_abi::Size;
 use rustc_hir::{
     ItemKind,
     def::DefKind,
@@ -16,7 +17,7 @@ use rustc_hir::{
 };
 use rustc_middle::ty::AliasConstKind;
 use rustc_middle::{
-    mir::interpret::{AllocId, GlobalAlloc},
+    mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range},
     mir::{
         BasicBlock, Body, ConstValue, Local, Operand, Place, Rvalue, StatementKind, SwitchTargets,
         TerminatorKind, UnwindAction,
@@ -88,7 +89,12 @@ pub(crate) fn switch_targets_unreachable<'tcx>(
             let term = &bb.rapx_terminator();
             match &term.kind {
                 TerminatorKind::Unreachable => return true,
-                TerminatorKind::Call { func, target, unwind, .. } => {
+                TerminatorKind::Call {
+                    func,
+                    target,
+                    unwind,
+                    ..
+                } => {
                     if target.is_none() && !matches!(unwind, UnwindAction::Cleanup(_)) {
                         return true;
                     }
@@ -644,41 +650,123 @@ pub(crate) fn resolve_const_item_value<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> O
     None
 }
 
-/// Extract raw bytes from a `ConstValue`, following reference indirection.
-fn const_value_bytes<'tcx>(tcx: TyCtxt<'tcx>, value: ConstValue, depth: usize) -> Option<Vec<u8>> {
+/// Extract exactly the byte range represented by a typed constant reference.
+/// Offsets and slice metadata belong to the value, not its backing allocation.
+fn const_value_bytes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    value: ConstValue,
+    ty: Ty<'tcx>,
+    depth: usize,
+) -> Option<Vec<u8>> {
     if depth > 4 {
         return None;
     }
-    match value {
-        ConstValue::Slice { alloc_id, .. } => alloc_id_bytes(tcx, alloc_id, depth),
-        ConstValue::Scalar(scalar) => {
-            let ptr = scalar.to_pointer(&tcx);
-            let alloc_id = ptr.provenance?.alloc_id();
-            alloc_id_bytes(tcx, alloc_id, depth)
+    let TyKind::Ref(_, inner, _) = ty.kind_ref() else {
+        if let ConstValue::Indirect { alloc_id, offset } = value {
+            return const_referent_bytes(tcx, alloc_id, offset, ty, None, depth);
         }
-        ConstValue::Indirect { alloc_id, .. } => alloc_id_bytes(tcx, alloc_id, depth),
-        _ => None,
-    }
-}
-
-/// Read bytes from a global allocation.
-fn alloc_id_bytes<'tcx>(tcx: TyCtxt<'tcx>, alloc_id: AllocId, depth: usize) -> Option<Vec<u8>> {
-    if depth > 4 {
         return None;
-    }
-    let alloc = match tcx.global_alloc(alloc_id) {
-        GlobalAlloc::Memory(alloc) => alloc,
-        GlobalAlloc::Static(def_id) => tcx.eval_static_initializer(def_id).ok()?,
+    };
+    let (pointer, metadata) = match value {
+        ConstValue::Slice { alloc_id, meta } => {
+            return const_referent_bytes(tcx, alloc_id, Size::ZERO, *inner, Some(meta), depth);
+        }
+        ConstValue::Scalar(pointer) => (pointer, None),
+        ConstValue::Indirect { alloc_id, offset } => {
+            let pointer_size = tcx.data_layout.pointer_size();
+            let pointer = const_scalar_at(tcx, alloc_id, offset, true)?;
+            let metadata = if matches!(inner.kind(), TyKind::Slice(_)) {
+                let meta_offset =
+                    Size::from_bytes(offset.bytes().checked_add(pointer_size.bytes())?);
+                Some(
+                    const_scalar_at(tcx, alloc_id, meta_offset, false)?
+                        .to_target_usize(&tcx)
+                        .discard_err()?,
+                )
+            } else {
+                None
+            };
+            (pointer, metadata)
+        }
         _ => return None,
     };
-    let alloc = alloc.inner();
-    let provenance = alloc.provenance().ptrs();
-    if let Some((_, prov)) = provenance.iter().next() {
-        return alloc_id_bytes(tcx, prov.alloc_id(), depth + 1);
+    if metadata == Some(0) {
+        return Some(Vec::new());
     }
+    let (provenance, offset) = pointer
+        .to_pointer(&tcx)
+        .into_pointer_or_addr()
+        .ok()?
+        .prov_and_relative_offset();
+    const_referent_bytes(tcx, provenance.alloc_id(), offset, *inner, metadata, depth)
+}
+
+fn const_allocation<'tcx>(tcx: TyCtxt<'tcx>, id: AllocId) -> Option<&'tcx Allocation> {
+    Some(
+        match tcx.global_alloc(id) {
+            GlobalAlloc::Memory(alloc) => alloc,
+            GlobalAlloc::Static(def_id) => tcx.eval_static_initializer(def_id).ok()?,
+            _ => return None,
+        }
+        .inner(),
+    )
+}
+
+/// Read one pointer-sized component after checking the storage range.
+fn const_scalar_at(tcx: TyCtxt<'_>, id: AllocId, offset: Size, provenance: bool) -> Option<Scalar> {
+    let alloc = const_allocation(tcx, id)?;
+    let size = tcx.data_layout.pointer_size();
+    if offset.bytes().checked_add(size.bytes())? > alloc.size().bytes() {
+        return None;
+    }
+    alloc
+        .read_scalar(&tcx, alloc_range(offset, size), provenance)
+        .ok()
+}
+
+fn const_referent_bytes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: AllocId,
+    offset: Size,
+    ty: Ty<'tcx>,
+    metadata: Option<u64>,
+    depth: usize,
+) -> Option<Vec<u8>> {
+    let (element, len) = match ty.kind_ref() {
+        TyKind::Array(element, count) => (*element, count.try_to_target_usize(tcx)?),
+        TyKind::Slice(element) => (*element, metadata?),
+        TyKind::Ref(..) => {
+            return const_value_bytes(
+                tcx,
+                ConstValue::Indirect {
+                    alloc_id: id,
+                    offset,
+                },
+                ty,
+                depth + 1,
+            );
+        }
+        _ => return None,
+    };
+    if !matches!(
+        element.kind(),
+        TyKind::Uint(rustc_middle::ty::UintTy::U8) | TyKind::Int(rustc_middle::ty::IntTy::I8)
+    ) {
+        return None;
+    }
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let alloc = const_allocation(tcx, id)?;
+    if offset.bytes().checked_add(len)? > alloc.size().bytes() {
+        return None;
+    }
+    // Reject uninitialized bytes and pointer representations instead of
+    // inspecting them as ordinary byte values for a proof.
     Some(
         alloc
-            .inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len())
+            .get_bytes_strip_provenance(&tcx, alloc_range(offset, Size::from_bytes(len)))
+            .ok()?
             .to_vec(),
     )
 }
@@ -1026,7 +1114,7 @@ pub fn const_operand_bytes<'tcx>(tcx: TyCtxt<'tcx>, operand: &Operand<'tcx>) -> 
         .eval(tcx, typing_env, rustc_span::DUMMY_SP)
         .ok()?;
 
-    const_value_bytes(tcx, value, 0)
+    const_value_bytes(tcx, value, constant.const_.ty(), 0)
 }
 
 /// Extract the bare local from a Copy/Move operand with no projection.
@@ -1202,7 +1290,7 @@ pub fn max_align_of_generic_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty
         .unwrap_or(0)
 }
 
-/// Follow a `parents` map (built by `verify::property_checker::cstr`'s
+/// Follow a `parents` map (built by `proof::checker::cstr`'s
 /// `body_parents`) from `start` to its root local, guarding against cycles.
 pub fn follow_parents(parents: &FxHashMap<Local, Local>, start: Local) -> Local {
     let mut current = start;
@@ -1274,7 +1362,7 @@ fn rvalue_const_bytes<'tcx>(tcx: TyCtxt<'tcx>, rvalue: &Rvalue<'tcx>) -> Option<
         .const_
         .eval(tcx, TypingEnv::fully_monomorphized(), DUMMY_SP)
         .ok()?;
-    const_value_bytes(tcx, value, 0)
+    const_value_bytes(tcx, value, constant.const_.ty(), 0)
 }
 
 pub fn collect_all_const_bytes_worklist<'tcx>(

@@ -353,7 +353,10 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             // A dereferenced ADT pointer owns the pointee's fields, not the
             // fields of its pointer representation (for example, Box<T>).
             let deref_adt = matches!(source.projection.first(), Some(ProjectionElem::Deref))
-                && matches!(state.frame_body().local_decls[source.local].ty.kind(), TyKind::Adt(..));
+                && matches!(
+                    state.frame_body().local_decls[source.local].ty.kind(),
+                    TyKind::Adt(..)
+                );
             let local_fields = state
                 .field_paths(source.local)
                 .into_iter()
@@ -382,8 +385,9 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
                     if provenance.offset.simplify().as_u64() != Some(0) {
                         return None;
                     }
-                    let view_ty = mir_utils::pointee_ty(pointer.ty)
-                        .or_else(|| deref_adt.then(|| source.ty(state.frame_body(), state.tcx).ty))?;
+                    let view_ty = mir_utils::pointee_ty(pointer.ty).or_else(|| {
+                        deref_adt.then(|| source.ty(state.frame_body(), state.tcx).ty)
+                    })?;
                     Some((provenance.alloc_id, view_ty))
                 });
             if let Some((alloc_id, view_ty)) = pointee_view {
@@ -699,66 +703,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Record byte-level values when assigning to a place with projections.
     /// This handles patterns like `buf[i] = 0u8` (nul-store) and `arr[i] = val`.
     fn record_projected_store(&mut self, place: &Place<'tcx>, value: &VmValue<'z3, 'tcx>) {
-        // Prefer the value's provenance (pointee alloc) over slots
-        // (reference alloc) for ref/ptr parameters.
-        let Some(alloc_id) = self
-            .local_value(place.local)
-            .and_then(|v| v.provenance_alloc_id())
-            .or_else(|| {
-                self.path_state
-                    .current_frame
-                    .local_alloc
-                    .get(&place.local)
-                    .copied()
-            })
+        // Resolve the complete place, including the pointer's existing offset.
+        // Recomputing only field offsets loses preceding pointer arithmetic.
+        let Some(address) = self.address_of_place(place) else {
+            return;
+        };
+        let Some(provenance) = address.provenance else {
+            return;
+        };
+        let Some(byte_offset) = provenance
+            .offset
+            .simplify()
+            .as_u64()
+            .and_then(|offset| usize::try_from(offset).ok())
         else {
             return;
         };
-
+        let alloc_id = provenance.alloc_id;
         let value_ty = value.ty;
-        let value_size = self.size_of_ty(value_ty) as usize;
+        let value_size = self.size_of_ty(value_ty);
 
-        let mut byte_offset: usize = 0;
-        let mut concrete = true;
-
-        let base_ty = self.frame_body().local_decls[place.local].ty;
-        let mut cur_ty = base_ty;
-
-        for proj in place.projection.iter() {
-            match proj.kind() {
-                rustc_middle::mir::ProjectionElem::Field(field_idx, _) => {
-                    let off = self.field_offset_in_bytes(cur_ty, field_idx.as_usize()) as usize;
-                    byte_offset += off;
-                    if let rustc_middle::ty::TyKind::Adt(adt_def, substs) = cur_ty.kind()
-                        && !adt_def.is_enum()
-                    {
-                        let variant = adt_def.non_enum_variant();
-                        if let Some(field_def) = variant.fields.get(field_idx) {
-                            cur_ty = mir_utils::field_ty(self.tcx, field_def, substs);
-                        }
-                    }
-                }
-                rustc_middle::mir::ProjectionElem::Deref => {
-                    if let rustc_middle::ty::TyKind::Ref(_, inner, _) = cur_ty.kind_ref() {
-                        cur_ty = *inner;
-                    }
-                }
-                rustc_middle::mir::ProjectionElem::Index(_local) => {
-                    concrete = false;
-                    break;
-                }
-                rustc_middle::mir::ProjectionElem::Subslice {
-                    from,
-                    to: _,
-                    from_end: _,
-                } => {
-                    byte_offset += from as usize;
-                }
-                _ => {}
-            }
-        }
-
-        if concrete && value_size > 0 {
+        if value_size > 0 {
             self.content_mut(alloc_id).facts.init = true;
             if byte_offset == 0
                 && self.alloc(alloc_id).element_ty.as_ty().is_some_and(|ty| {

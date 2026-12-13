@@ -3,10 +3,10 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use rustc_hir::{
+    Block, BlockCheckMode, Safety,
     def::DefKind,
     def_id::DefId,
     intravisit::{self, Visitor},
-    Block, BlockCheckMode, Safety,
 };
 use rustc_middle::{
     mir::{Body, Local, Operand, TerminatorKind},

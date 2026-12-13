@@ -2,6 +2,9 @@
 //!
 //! Extract paths, slice retained MIR, and check checkpoints, invariants, and postconditions.
 
+use crate::verify::replay::VmCache;
+use crate::vm::session::new_z3_context;
+
 mod proof;
 
 use crate::compat::MirTerminatorExt as _;
@@ -28,7 +31,6 @@ use super::{
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
     path::PathExtractor,
-    proof_cache::{VmCache, new_z3_context},
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
     slicer::BackwardSlicer,
     target::FunctionTarget,
@@ -243,7 +245,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut results = Vec::new();
         let z3_ctx = new_z3_context();
-        let mut cache = VmCache::new(&z3_ctx);
+        let mut cache = VmCache::new(&z3_ctx, self.tcx, self.target.def_id, self.target.body);
         for (checkpoint, tree) in self.build_exit_trees(check_unwind) {
             let all_paths = tree.to_vecs();
             let path_indices: FxHashMap<_, _> = all_paths

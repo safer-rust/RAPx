@@ -10,7 +10,9 @@ use crate::vm::{
     RelevantItem, VmExecutor,
     constructor_policy::ConstructorMirMode,
     diagnostics::Diagnostics,
+    outcome::{ExecutionOutcome, ExecutionStatus},
     prefix_cache::{PrefixItemKey, PrefixStateCache},
+    session::{CleanupPolicy, ExecutionPolicy, VmSession, new_z3_context},
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::{Safety, def_id::DefId};
@@ -19,7 +21,7 @@ use rustc_middle::{
     ty::{TyCtxt, TyKind},
 };
 use rustc_span::{Span, Symbol};
-use z3::{Config, Context, Params, SatResult, Solver, ast::Int};
+use z3::{Params, SatResult, Solver, ast::Int};
 
 #[derive(Clone, Copy)]
 enum SafeDropEventKind {
@@ -78,7 +80,13 @@ fn execute_item<'z3, 'tcx>(
         } else {
             None
         };
-        for mut state in VmExecutor::execute_items(vec![state], std::slice::from_ref(item), true) {
+        for mut state in VmExecutor::execute_items(
+            vec![state],
+            std::slice::from_ref(item),
+            CleanupPolicy::RetainSelected,
+        )
+        .into_states()
+        {
             if let Some((before, destination, scalar_args)) = &recovery {
                 recover_opaque_call(&mut state, before, *destination, *scalar_args);
             }
@@ -109,11 +117,11 @@ fn execute_item<'z3, 'tcx>(
 fn replay_items<'z3, 'tcx>(
     mut states: Vec<VmExecutor<'z3, 'tcx>>,
     items: &[RelevantItem<'tcx>],
-) -> Vec<VmExecutor<'z3, 'tcx>> {
+) -> ExecutionOutcome<'z3, 'tcx> {
     for item in items {
         states = execute_item(states, item);
     }
-    states
+    ExecutionOutcome::new(states)
 }
 
 fn recover_opaque_call<'z3, 'tcx>(
@@ -143,9 +151,17 @@ fn recover_opaque_call<'z3, 'tcx>(
 }
 
 pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) {
-    let mut config = Config::new();
-    config.set_timeout_msec(crate::limit::Z3_TIMEOUT_MS);
-    let context = Context::new(&config);
+    let context = new_z3_context();
+    let session = VmSession::new(
+        &context,
+        tcx,
+        def_id,
+        None,
+        ExecutionPolicy {
+            constructors: ConstructorMirMode::InvariantFirst,
+            memory_events: true,
+        },
+    );
     let body = tcx.optimized_mir(def_id);
     let is_safe_fn = tcx.fn_sig(def_id).skip_binder().safety() == Safety::Safe;
     let mut bugs = BugRecords::new();
@@ -165,18 +181,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
             shared_prefixes.insert(pair[0][..common - 1].to_vec());
         }
     }
-    let initial = || {
-        let mut state = VmExecutor::new(
-            &context,
-            tcx,
-            def_id,
-            None,
-            ConstructorMirMode::InvariantFirst,
-        );
-        state.enable_memory_events();
-        state.init_parameters();
-        vec![state]
-    };
+    let initial = || vec![session.initial_state(&[])];
     for path in paths {
         let mut items = Vec::new();
         let mut cache_ends = Vec::new();
@@ -212,10 +217,12 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
                 replay_items,
             )
         };
-        for state in states.iter() {
+        for state in states.states() {
             let trace = state.memory_events().expect("memory trace enabled");
             let mut events: Vec<_> = trace.iter().filter_map(classify_event).collect();
-            if !state.inline_truncated()
+            // Earlier events remain useful on a stopped path, but its final
+            // state must not be mistaken for the function's exit state.
+            if state.execution_status() == ExecutionStatus::Complete
                 && let Some(&last) = path.last()
             {
                 record_dangling_exit(state, body, last, is_safe_fn, &mut events);
@@ -243,18 +250,33 @@ fn record_dangling_exit<'z3, 'tcx>(
         let local = Local::from_usize(local_idx);
         let ty = body.local_decls[local].ty;
         let alloc_ids: Vec<_> = match ty.kind() {
-            TyKind::Ref(..) => state.local_value(local).and_then(VmValue::provenance_alloc_id).into_iter().collect(),
-            TyKind::RawPtr(..) if local_idx == 0 || is_safe_fn => {
-                state.local_value(local).and_then(VmValue::provenance_alloc_id).into_iter().collect()
-            }
+            TyKind::Ref(..) => state
+                .local_value(local)
+                .and_then(VmValue::provenance_alloc_id)
+                .into_iter()
+                .collect(),
+            TyKind::RawPtr(..) if local_idx == 0 || is_safe_fn => state
+                .local_value(local)
+                .and_then(VmValue::provenance_alloc_id)
+                .into_iter()
+                .collect(),
             // Aggregate provenance describes its storage; inspect declared owner fields instead.
-            TyKind::Adt(..) if local_idx == 0 => state.container_ptr_fields(ty).into_iter()
+            TyKind::Adt(..) if local_idx == 0 => state
+                .container_ptr_fields(ty)
+                .into_iter()
                 .filter(|path| state.pointer_ownership_at_path(ty, path).is_some())
-                .filter_map(|path| state.field_value(local, &path).and_then(VmValue::provenance_alloc_id))
+                .filter_map(|path| {
+                    state
+                        .field_value(local, &path)
+                        .and_then(VmValue::provenance_alloc_id)
+                })
                 .collect(),
             _ => Vec::new(),
         };
-        if let Some(alloc_id) = alloc_ids.into_iter().find(|&id| state.allocation_is_dead(id)) {
+        if let Some(alloc_id) = alloc_ids
+            .into_iter()
+            .find(|&id| state.allocation_is_dead(id))
+        {
             events.push(SafeDropEvent {
                 alloc_id,
                 kind: SafeDropEventKind::DanglingPointer,

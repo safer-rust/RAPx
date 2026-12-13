@@ -8,7 +8,13 @@ use crate::def_ids::{diagnostic_api, type_ids};
 use crate::target_filter::TargetFilter;
 use crate::util::mir_scan::collect_global_local_pairs;
 use crate::util::resolve::resolve_callee_def_id;
-use crate::vm::{RelevantItem, VmExecutor, constructor_policy::ConstructorMirMode, state::AllocId};
+use crate::vm::{
+    RelevantItem, VmExecutor,
+    constructor_policy::ConstructorMirMode,
+    outcome::ExecutionStatus,
+    session::{CleanupPolicy, ExecutionPolicy, VmSession},
+    state::AllocId,
+};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
@@ -62,8 +68,17 @@ pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<Def
                 continue;
             }
             // Constructor MIR distinguishes an empty Vec from a real heap buffer.
-            let mut vm = VmExecutor::new(&context, tcx, def_id, None, ConstructorMirMode::Expand);
-            vm.init_parameters();
+            let vm = VmSession::new(
+                &context,
+                tcx,
+                def_id,
+                None,
+                ExecutionPolicy {
+                    constructors: ConstructorMirMode::Expand,
+                    memory_events: false,
+                },
+            )
+            .initial_state(&[]);
             let mut states = vec![LeakPath {
                 vm,
                 raw_allocs: FxHashMap::default(),
@@ -96,7 +111,7 @@ pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<Def
             }
             for state in states
                 .iter()
-                .filter(|state| !state.vm.diagnostics().is_unsupported())
+                .filter(|state| state.vm.execution_status() == ExecutionStatus::Complete)
             {
                 for (id, span) in &state.raw_allocs {
                     let alloc = state.vm.alloc(*id);
@@ -281,7 +296,13 @@ fn execute<'z3, 'tcx>(
             });
             continue;
         }
-        for vm in VmExecutor::execute_items(vec![vm], std::slice::from_ref(&item), false) {
+        for vm in VmExecutor::execute_items(
+            vec![vm],
+            std::slice::from_ref(&item),
+            CleanupPolicy::NormalOnly,
+        )
+        .into_states()
+        {
             let mut raw_allocs = if may_escape {
                 FxHashMap::default()
             } else {

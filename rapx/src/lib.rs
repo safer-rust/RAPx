@@ -13,6 +13,7 @@ pub(crate) mod deslopify;
 pub(crate) mod graphs;
 pub(crate) mod limit;
 pub(crate) mod preprocess;
+pub(crate) mod proof;
 pub mod target_filter;
 pub(crate) mod verify;
 pub(crate) mod vm;
@@ -42,7 +43,7 @@ extern crate thin_vec;
 use crate::{
     analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
     audit::SafetyDocAudit,
-    check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
+    check::{perf::Perf, rcanary::rCanary, safedrop::SafeDrop},
     cli::{AliasStrategyKind, AnalysisKind, Commands, RapxArgs},
     verify::{PrepareTargets, VerifyDriver},
 };
@@ -158,8 +159,8 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
         }
 
-        Commands::Opt => {
-            Opt::new(tcx, 1).start();
+        Commands::Perf => {
+            Perf::new(tcx).start();
         }
 
         Commands::Analyze { kind } => match kind {
@@ -195,9 +196,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 analyzer.run();
             }
             &AnalysisKind::SafetyFlow { draw } => {
-                SafetyFlowAnalysis::new(tcx)
-                    .with_draw(draw)
-                    .start();
+                SafetyFlowAnalysis::new(tcx).with_draw(draw).start();
             }
             AnalysisKind::Callgraph => {
                 let mut analyzer = CallGraphAnalyzer::new(tcx);

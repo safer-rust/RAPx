@@ -3,7 +3,7 @@ use crate::def_ids::{diagnostic_api, type_ids};
 use rustc_middle::mir::{
     BasicBlock, Body, Operand, Place, StatementKind, SwitchTargets, TerminatorKind,
 };
-use z3::ast::{Ast, Int};
+use z3::ast::{Ast, Bool, Int};
 
 use super::super::state::{ValueSource, VmExecutor};
 use super::RuleFlow;
@@ -113,49 +113,46 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
             return RuleFlow::Pruned;
         }
     }
-    // If the discriminator is a comparison result, record the direct boolean
-    // condition alongside the ite-encoded `discr == value` fact, so the SMT
-    // solver can reason about `offset <= len` directly.
-    let cmp_cond = discr_val.bool_cond().cloned();
-
     if let Some(chosen) = switch_succ {
+        let is_default = targets.otherwise() == chosen;
+        let mut conditions = Vec::new();
         for (value, target) in targets.iter() {
-            if target == chosen {
-                let Some(val_term) = state.scalar_bits_term(discr_ty, value) else {
+            // A default target accepts everything except values routed elsewhere.
+            // Other targets accept the union of their explicit values.
+            if (target == chosen) != is_default {
+                let Some(term) = state.scalar_bits_term(discr_ty, value) else {
                     state.record_unsupported("SwitchInt target width");
                     return RuleFlow::Continue;
                 };
-                state.push_path_constraint(discr_val.z3_term._eq(&val_term));
-                if value != 0 {
-                    if let Some(ref cond) = cmp_cond {
-                        state.push_path_constraint(cond.clone());
-                    }
-                    state.infer_switch_guard(discr);
-                } else if let Some(ref cond) = cmp_cond {
-                    state.push_path_constraint(cond.not());
-                }
-                return RuleFlow::Continue;
+                let equal = discr_val.z3_term._eq(&term);
+                conditions.push(if is_default { equal.not() } else { equal });
             }
         }
-        if targets.otherwise() == chosen {
-            for (value, _) in targets.iter() {
-                let Some(val_term) = state.scalar_bits_term(discr_ty, value) else {
-                    state.record_unsupported("SwitchInt target width");
-                    return RuleFlow::Continue;
-                };
-                state.push_path_constraint(discr_val.z3_term._eq(&val_term).not());
+        let conditions: Vec<_> = conditions.iter().collect();
+        state.push_path_constraint(if is_default {
+            Bool::and(state.z3_ctx, &conditions)
+        } else {
+            Bool::or(state.z3_ctx, &conditions)
+        });
+
+        let target_for = |value| {
+            targets
+                .iter()
+                .find(|(v, _)| *v == value)
+                .map(|(_, target)| target)
+                .unwrap_or_else(|| targets.otherwise())
+        };
+        // A comparison supplies a direct Boolean guard only when the selected
+        // target distinguishes true from false. Shared targets imply neither.
+        if let Some(cond) = discr_val.bool_cond() {
+            match (target_for(0) == chosen, target_for(1) == chosen) {
+                (false, true) => state.push_path_constraint(cond.clone()),
+                (true, false) => state.push_path_constraint(cond.not()),
+                _ => {}
             }
-            if let Some(ref cond) = cmp_cond {
-                // For a boolean discriminator, `otherwise` means the comparison
-                // result is *not* any explicit value:
-                //   - targets include 0 → `discr != 0` → comparison true;
-                //   - targets include 1 → `discr != 1` → comparison false.
-                if targets.iter().any(|(v, _)| v == 0) {
-                    state.push_path_constraint(cond.clone());
-                } else if targets.iter().any(|(v, _)| v == 1) {
-                    state.push_path_constraint(cond.not());
-                }
-            }
+        }
+        if target_for(0) != chosen && targets.iter().any(|(_, target)| target == chosen) {
+            state.infer_switch_guard(discr);
         }
     }
     RuleFlow::Continue

@@ -90,7 +90,8 @@ pub(crate) fn shared_ref_is_read_only<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> 
         if type_ids::is_unsafe_cell_type(adt.did()) {
             return true;
         }
-        if !adt.is_struct() || !adt.repr().transparent() || adt.non_enum_variant().fields.len() != 1 {
+        if !adt.is_struct() || !adt.repr().transparent() || adt.non_enum_variant().fields.len() != 1
+        {
             return false;
         }
         let field = adt.non_enum_variant().fields.iter().next().unwrap();

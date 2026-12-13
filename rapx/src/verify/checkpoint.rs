@@ -90,6 +90,23 @@ pub(crate) struct Checkpoint<'tcx> {
 }
 
 impl<'tcx> Checkpoint<'tcx> {
+    /// Bind the shared property checker without exposing verifier obligations.
+    pub(super) fn query_context(
+        &self,
+        tcx: TyCtxt<'tcx>,
+    ) -> crate::vm::query_context::QueryContext<'tcx> {
+        crate::vm::query_context::QueryContext {
+            caller: self.caller,
+            callee: self.callee,
+            args: self.args.clone(),
+            destination: self.destination,
+            block: self.block,
+            stmt_index: self.stmt_index,
+            is_mut_ref: self.is_mut_ref,
+            operation_name: self.callee_name(tcx),
+        }
+    }
+
     /// Return the MIR location that identifies this checkpoint inside the verifier.
     pub fn location(&self) -> CheckpointLocation {
         CheckpointLocation {

@@ -11,6 +11,8 @@ use z3::ast::{Ast, Int};
 use crate::{analysis::path::CallArg, compat::FxHashSet, def_ids::type_ids, vm::RelevantItem};
 
 use super::diagnostics::{ActiveMirItem, ActiveMirLocation};
+use super::outcome::ExecutionOutcome;
+use super::session::CleanupPolicy;
 use super::state::{ValueSource, VmExecutor, VmValue};
 
 /// Match generic types in a callee signature with the caller types bound to them.
@@ -37,21 +39,19 @@ fn collect_generic_type_pairs<'tcx>(
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Execute `items` on initialized VM states, retaining forked branches
     /// and dropping paths that cannot follow the selected successor.
-    /// `retain_cleanup` also keeps a call's selected unwind cleanup path.
+    /// The outcome retains stopped states and their diagnostics/events.
     pub(crate) fn execute_items(
         mut states: Vec<Self>,
         items: &[RelevantItem<'tcx>],
-        retain_cleanup: bool,
-    ) -> Vec<Self> {
+        cleanup: CleanupPolicy,
+    ) -> ExecutionOutcome<'z3, 'tcx> {
         for item in items {
             let mut next = Vec::new();
             for mut state in states {
-                let viable = if state.path_state.diagnostics.is_unsupported()
-                    || state.path_state.inline.inline_truncated
-                {
+                let viable = if !state.execution_status().can_continue() {
                     true
                 } else {
-                    let viable = state.execute_item(item, retain_cleanup);
+                    let viable = state.execute_item(item, cleanup);
                     next.extend(
                         std::mem::take(&mut state.path_state.inline.pending_states)
                             .into_iter()
@@ -65,10 +65,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             states = next;
         }
-        states
+        ExecutionOutcome::new(states)
     }
 
-    fn execute_item(&mut self, item: &RelevantItem<'tcx>, retain_cleanup: bool) -> bool {
+    fn execute_item(&mut self, item: &RelevantItem<'tcx>, cleanup: CleanupPolicy) -> bool {
         match item {
             RelevantItem::Statement {
                 def_id,
@@ -104,7 +104,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let viable = crate::vm::mir_rules::exec_terminator(self, terminator, *switch_succ)
                     .continues();
                 viable
-                    || (retain_cleanup
+                    || (matches!(cleanup, CleanupPolicy::RetainSelected)
                         && matches!(&terminator.kind, TerminatorKind::Call { unwind: UnwindAction::Cleanup(target), .. } if Some(*target) == *switch_succ))
             }
             RelevantItem::CalleeEntry { callee, body, args } => {

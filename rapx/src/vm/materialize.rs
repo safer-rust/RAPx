@@ -152,9 +152,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Apply pointee invariants through a temporary local view of its allocation.
-    fn materialize_invariant_pointee(&mut self, local: Local, pointer: &VmValue<'z3, 'tcx>, pointee: Ty<'tcx>, invariants: Vec<Property<'tcx>>) {
-        let Some(alloc_id) = pointer.provenance_alloc_id() else { return };
-        let existing_fields: Vec<_> = self.content(alloc_id).values.iter()
+    fn materialize_invariant_pointee(
+        &mut self,
+        local: Local,
+        pointer: &VmValue<'z3, 'tcx>,
+        pointee: Ty<'tcx>,
+        invariants: Vec<Property<'tcx>>,
+    ) {
+        let Some(alloc_id) = pointer.provenance_alloc_id() else {
+            return;
+        };
+        let existing_fields: Vec<_> = self
+            .content(alloc_id)
+            .values
+            .iter()
             .filter(|((ty, path), _)| *ty == pointee && !path.is_empty())
             .map(|((_, path), value)| (path.clone(), value.clone()))
             .collect();
@@ -358,40 +369,53 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.assert_alloc_pointee_invariants(alloc_id, pointee);
         }
         let value = VmValue {
-                z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
-                ty: field_ty,
-                provenance: Some(Provenance {
-                    alloc_id,
-                    offset: self.int(0),
-                    offset_kind: None,
-                }),
-                facts: ValueFacts {
-                    init: true,
-                    ..Default::default()
-                },
-                source,
-            };
+            z3_term: Int::fresh_const(self.z3_ctx, "pointer_field"),
+            ty: field_ty,
+            provenance: Some(Provenance {
+                alloc_id,
+                offset: self.int(0),
+                offset_kind: None,
+            }),
+            facts: ValueFacts {
+                init: true,
+                ..Default::default()
+            },
+            source,
+        };
         self.set_field_value(local, field_path, value);
         true
     }
 
     /// Apply pointee invariants only after contracts establish a complete initialized object.
     pub(crate) fn assert_initialized_pointee_invariants(&mut self, local: Local) {
-        let pointers: Vec<_> = self.field_paths(local).into_iter()
+        let pointers: Vec<_> = self
+            .field_paths(local)
+            .into_iter()
             .filter_map(|path| self.field_value(local, &path).cloned())
             .collect();
         for pointer in pointers {
-            let Some(alloc_id) = pointer.provenance_alloc_id() else { continue };
-            let Some(pointee) = self.alloc(alloc_id).element_ty.as_ty() else { continue };
-            if self.allocation_is_dead(alloc_id) || !self.content(alloc_id).facts.init { continue }
-            if !self.contains_bounded_init_invariants(pointee, 0) { continue }
+            let Some(alloc_id) = pointer.provenance_alloc_id() else {
+                continue;
+            };
+            let Some(pointee) = self.alloc(alloc_id).element_ty.as_ty() else {
+                continue;
+            };
+            if self.allocation_is_dead(alloc_id) || !self.content(alloc_id).facts.init {
+                continue;
+            }
+            if !self.contains_bounded_init_invariants(pointee, 0) {
+                continue;
+            }
             let invariants = self.bounded_init_invariants(pointee);
             let size = self.size_sym_read(pointee);
             let whole_object = self.alloc(alloc_id).bounds.iter().any(|bound| match bound {
-                AllocBoundFact::Object { address, ty, .. } =>
-                    address == &pointer.z3_term && *ty == pointee,
-                AllocBoundFact::Bytes { address, size: bound_size } =>
-                    address == &pointer.z3_term && self.path_implies(&bound_size._eq(&size)),
+                AllocBoundFact::Object { address, ty, .. } => {
+                    address == &pointer.z3_term && *ty == pointee
+                }
+                AllocBoundFact::Bytes {
+                    address,
+                    size: bound_size,
+                } => address == &pointer.z3_term && self.path_implies(&bound_size._eq(&size)),
             });
             if whole_object {
                 self.materialize_invariant_pointee(local, &pointer, pointee, invariants);
@@ -469,7 +493,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 continue;
             }
             if (has_json_invariants || self.contains_bounded_init_invariants(field_ty, 0))
-                && matches!(field_ty.kind(), TyKind::Adt(..)) {
+                && matches!(field_ty.kind(), TyKind::Adt(..))
+            {
                 // Keep nested owner fields addressable by the pointee's contracts.
                 self.materialize_fields_inner(local, vec![index], field_ty);
                 continue;

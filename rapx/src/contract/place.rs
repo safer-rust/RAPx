@@ -231,14 +231,27 @@ pub(crate) fn instantiate_call_property<'tcx>(
 }
 
 /// Rebind a nested struct invariant to a MIR local and its containing fields.
-pub(crate) fn rebind_property_place_at<'tcx>(property: &mut Property<'tcx>, local: Local, fields: &[usize]) {
+pub(crate) fn rebind_property_place_at<'tcx>(
+    property: &mut Property<'tcx>,
+    local: Local,
+    fields: &[usize],
+) {
     map_property_places(property, &mut |place| {
         place.base = PlaceBase::Local(local.as_usize());
-        place.projections.splice(0..0, fields.iter().copied().map(|index| ContractProjection::Field { index }));
+        place.projections.splice(
+            0..0,
+            fields
+                .iter()
+                .copied()
+                .map(|index| ContractProjection::Field { index }),
+        );
     });
 }
 
-fn map_property_places<'tcx>(property: &mut Property<'tcx>, map: &mut impl FnMut(&mut ContractPlace)) {
+fn map_property_places<'tcx>(
+    property: &mut Property<'tcx>,
+    map: &mut impl FnMut(&mut ContractPlace),
+) {
     match property {
         Property::Atom(atom) => {
             for arg in &mut atom.args {

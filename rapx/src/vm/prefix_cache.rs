@@ -10,7 +10,7 @@ use crate::compat::FxHashMap;
 use crate::contract::Property;
 use crate::limit::VM_CACHE_MAX_ENTRIES;
 
-use super::{RelevantItem, VmExecutor};
+use super::{RelevantItem, VmExecutor, outcome::ExecutionOutcome};
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) enum PrefixItemKey<'tcx> {
@@ -34,10 +34,12 @@ struct PrefixEdge<'tcx> {
     chunk: Vec<PrefixItemKey<'tcx>>,
 }
 
-/// Cache VM states at caller-selected boundaries within one target and Z3 context.
+/// Cache replay outcomes at caller-selected boundaries within one target and
+/// Z3 context. Initialization and cleanup/recovery policy must remain fixed
+/// for this cache's lifetime; entry facts are separated by the root key.
 pub(crate) struct PrefixStateCache<'z3, 'tcx> {
     /// Each edge identifies a MIR chunk after its parent prefix.
-    edges: FxHashMap<PrefixEdge<'tcx>, (usize, Rc<Vec<VmExecutor<'z3, 'tcx>>>)>,
+    edges: FxHashMap<PrefixEdge<'tcx>, (usize, Rc<ExecutionOutcome<'z3, 'tcx>>)>,
 }
 
 impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
@@ -57,8 +59,8 @@ impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
         mut execute: impl FnMut(
             Vec<VmExecutor<'z3, 'tcx>>,
             &[RelevantItem<'tcx>],
-        ) -> Vec<VmExecutor<'z3, 'tcx>>,
-    ) -> Rc<Vec<VmExecutor<'z3, 'tcx>>> {
+        ) -> ExecutionOutcome<'z3, 'tcx>,
+    ) -> Rc<ExecutionOutcome<'z3, 'tcx>> {
         let max_edges = VM_CACHE_MAX_ENTRIES.saturating_mul(4).max(1);
         debug_assert!(chunk_ends.last().copied().unwrap_or(0) <= items.len());
         if self.edges.len() >= max_edges {
@@ -72,7 +74,7 @@ impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
         let (mut parent, mut states) = if let Some((id, states)) = self.edges.get(&root_edge) {
             (*id, Rc::clone(states))
         } else {
-            let states = Rc::new(initial());
+            let states = Rc::new(ExecutionOutcome::new(initial()));
             let id = self.edges.len() + 1;
             self.edges.insert(root_edge, (id, Rc::clone(&states)));
             (id, states)
@@ -92,10 +94,10 @@ impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
                 if self.edges.len() >= max_edges {
                     let owned =
                         Rc::try_unwrap(states).unwrap_or_else(|shared| shared.as_ref().clone());
-                    return Rc::new(execute(owned, &items[start..]));
+                    return Rc::new(execute(owned.into_states(), &items[start..]));
                 }
                 let owned = Rc::try_unwrap(states).unwrap_or_else(|shared| shared.as_ref().clone());
-                states = Rc::new(execute(owned, &items[start..end]));
+                states = Rc::new(execute(owned.into_states(), &items[start..end]));
                 let id = self.edges.len() + 1;
                 self.edges.insert(edge, (id, Rc::clone(&states)));
                 parent = id;
@@ -106,7 +108,7 @@ impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
             states
         } else {
             let owned = Rc::try_unwrap(states).unwrap_or_else(|shared| shared.as_ref().clone());
-            Rc::new(execute(owned, &items[start..]))
+            Rc::new(execute(owned.into_states(), &items[start..]))
         }
     }
 }

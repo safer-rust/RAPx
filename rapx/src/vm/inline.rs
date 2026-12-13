@@ -217,7 +217,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 TerminatorKind::Goto { target, .. } => pending.push((state, *target, visited)),
                 TerminatorKind::SwitchInt { targets, .. } => {
-                    for target in targets.all_targets().iter().copied() {
+                    let mut seen_targets = FxHashSet::default();
+                    for target in targets
+                        .all_targets()
+                        .iter()
+                        .copied()
+                        .filter(|target| seen_targets.insert(*target))
+                    {
                         let mut branch = state.clone();
                         if crate::vm::mir_rules::exec_terminator(
                             &mut branch,
@@ -311,19 +317,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let value = tuple_local
                     .and_then(|local| self.field_value(local, &[index]).cloned())
                     .filter(|value| value.ty == ty)
-                    .unwrap_or_else(|| VmValue::new(Int::fresh_const(self.z3_ctx, "rust_call_arg"), ty));
+                    .unwrap_or_else(|| {
+                        VmValue::new(Int::fresh_const(self.z3_ctx, "rust_call_arg"), ty)
+                    });
                 values.push(value);
                 locals.push(None);
             }
             normalized_args = Some((values, locals));
         }
-        let (arg_values, caller_arg_locals) = normalized_args.as_ref()
-            .map_or((arg_values, caller_arg_locals), |(values, locals)| (values.as_slice(), locals.as_slice()));
+        let (arg_values, caller_arg_locals) = normalized_args
+            .as_ref()
+            .map_or((arg_values, caller_arg_locals), |(values, locals)| {
+                (values.as_slice(), locals.as_slice())
+            });
         let body = instantiated_body.unwrap_or_else(|| self.tcx.optimized_mir(callee_def_id));
         if arg_values.len() != body.arg_count {
             self.record_unsupported_effect("inline argument count differs from callee MIR");
             let dest_ty = self.frame_body().local_decls[dest].ty;
-            self.set_local(dest, VmValue::new(Int::fresh_const(self.z3_ctx, "inline_result"), dest_ty));
+            self.set_local(
+                dest,
+                VmValue::new(Int::fresh_const(self.z3_ctx, "inline_result"), dest_ty),
+            );
             return true;
         }
         let before_inline = self.clone();
@@ -705,7 +719,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         continue;
                     }
                     let mut feasible = Vec::new();
-                    for target in targets.all_targets().iter().copied() {
+                    let mut seen_targets = FxHashSet::default();
+                    for target in targets
+                        .all_targets()
+                        .iter()
+                        .copied()
+                        .filter(|target| seen_targets.insert(*target))
+                    {
                         let mut candidate = self.clone();
                         if !crate::vm::mir_rules::exec_terminator(
                             &mut candidate,
@@ -845,7 +865,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         pending.push((state, targets.otherwise(), visited));
                         continue;
                     }
-                    for target in targets.all_targets().iter().copied() {
+                    let mut seen_targets = FxHashSet::default();
+                    for target in targets
+                        .all_targets()
+                        .iter()
+                        .copied()
+                        .filter(|target| seen_targets.insert(*target))
+                    {
                         let mut candidate = state.clone();
                         if !crate::vm::mir_rules::exec_terminator(
                             &mut candidate,
@@ -924,7 +950,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let mut found = FxHashSet::default();
         let mut stack = Vec::new();
-        for target in targets.all_targets().iter().copied() {
+        let mut seen_targets = FxHashSet::default();
+        for target in targets
+            .all_targets()
+            .iter()
+            .copied()
+            .filter(|target| seen_targets.insert(*target))
+        {
             let mut state = self.clone();
             if crate::vm::mir_rules::exec_terminator(&mut state, switch, Some(target)).continues() {
                 stack.push((state, target, FxHashSet::default()));
@@ -958,7 +990,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
                 TerminatorKind::Goto { target, .. } => stack.push((state, *target, visited)),
                 TerminatorKind::SwitchInt { targets, .. } => {
-                    for target in targets.all_targets().iter().copied() {
+                    let mut seen_targets = FxHashSet::default();
+                    for target in targets
+                        .all_targets()
+                        .iter()
+                        .copied()
+                        .filter(|target| seen_targets.insert(*target))
+                    {
                         let mut branch = state.clone();
                         if crate::vm::mir_rules::exec_terminator(
                             &mut branch,

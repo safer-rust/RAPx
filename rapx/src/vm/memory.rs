@@ -1096,7 +1096,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let ty = self.frame_body().local_decls[local].ty;
         let align = self.align_sym(ty);
         let name = format!("addr__{}", local.as_usize());
-        let base = Int::new_const(self.z3_ctx, name.as_str());
+        // MIR local indices are frame-local. Reusing their names aliases caller
+        // and callee stack slots and can redirect deferred writes.
+        let base = Int::fresh_const(self.z3_ctx, name.as_str());
         let id = AllocId(self.path_state.mem_units.len());
         // For arrays, track the element type (not the array type) so that
         // len() computes `size / elem_size` correctly.  When the element size
@@ -1927,6 +1929,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
         }
+        if let Some((alloc_id, inner_ty)) = full_inner_write {
+            // The allocation is shared across frames even when its stack slot
+            // is absent from the current frame's local map.
+            let content = self.content_mut(alloc_id);
+            content.values.clear();
+            content.indexed_elements.clear();
+            content.indexed_elements_modified = true;
+            content.clear_byte_writes();
+            content.facts.init = true;
+            content.facts.inner_uninit = false;
+            content.facts.written_pointee_ty = Some(inner_ty);
+            self.store_value(alloc_id, inner_ty, Vec::new(), value);
+            return true;
+        }
         if path.is_empty()
             && value.facts.init
             && let Some(prov) = &pointer.provenance
@@ -2007,9 +2023,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .inline
                 .deferred_field_writes
                 .push((local, path, value));
-            if let Some((id, ty)) = full_inner_write {
-                self.content_mut(id).facts.written_pointee_ty = Some(ty);
-            }
             return wrote_object;
         }
         if path.is_empty()
@@ -2033,18 +2046,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return true;
         }
         if path.is_empty() && self.write_provenance_allocation(pointer, value.clone()) {
-            if let Some((id, ty)) = full_inner_write {
-                self.content_mut(id).facts.written_pointee_ty = Some(ty);
-                self.content_mut(id).facts.inner_uninit = false;
-            }
             return true;
         }
         if let Some(local) = self.find_local_by_address(&pointer.z3_term) {
             self.write_local_path(local, path, value);
-            if let Some((id, ty)) = full_inner_write {
-                self.content_mut(id).facts.written_pointee_ty = Some(ty);
-                self.content_mut(id).facts.inner_uninit = false;
-            }
             true
         } else if path.is_empty() {
             self.invalidate_provenance_allocation(pointer);
@@ -2455,6 +2460,45 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
         None
+    }
+
+    /// Read a materialized array through its allocation, independent of the
+    /// local or reference used to access it. Explicit writes override repeats.
+    fn array_element_value(
+        &self,
+        alloc_id: AllocId,
+        array_ty: Ty<'tcx>,
+        index: &Int<'z3>,
+    ) -> Option<VmValue<'z3, 'tcx>> {
+        let TyKind::Array(element_ty, length) = array_ty.kind_ref() else {
+            return None;
+        };
+        let length = length.try_to_target_usize(self.tcx)?;
+        let repeated = self.load_value(alloc_id, array_ty, &[ARRAY_INDEX_MAX]);
+        let elements: Vec<_> = self
+            .content(alloc_id)
+            .values
+            .iter()
+            .filter_map(|((ty, path), value)| {
+                let [element] = path.as_slice() else {
+                    return None;
+                };
+                (*ty == array_ty && *element != ARRAY_INDEX_MAX && (*element as u64) < length)
+                    .then_some((*element, value))
+            })
+            .collect();
+        if repeated.is_none() && elements.len() as u64 != length {
+            return None;
+        }
+        let mut term = repeated
+            .map(|value| value.z3_term.clone())
+            .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "array_index"));
+        for (element, value) in elements {
+            term = index
+                ._eq(&self.int(element as u64))
+                .ite(&value.z3_term, &term);
+        }
+        Some(VmValue::new(term, *element_ty))
     }
 
     /// Look up the value stored at a MIR place.
@@ -2881,44 +2925,30 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     place_ty.kind_ref(),
                     TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
                 )
-                && let TyKind::Array(_, length) =
-                    self.frame_body().local_decls[place.local].ty.kind_ref()
-                && let Some(length) = length.try_to_target_usize(self.tcx)
             {
-                let repeated = self.field_value(place.local, &[ARRAY_INDEX_MAX]).cloned();
-                let elements = if repeated.is_some() {
-                    self.field_paths(place.local)
-                        .into_iter()
-                        .filter_map(|path| {
-                            (path.len() == 1
-                                && path[0] < length as usize
-                                && path[0] != ARRAY_INDEX_MAX)
-                                .then(|| {
-                                    self.field_value(place.local, &path)
-                                        .cloned()
-                                        .map(|value| (path[0], value))
-                                })
-                                .flatten()
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    (0..length)
-                        .filter_map(|index| {
-                            self.field_value(place.local, &[index as usize])
-                                .cloned()
-                                .map(|value| (index as usize, value))
-                        })
-                        .collect::<Vec<_>>()
+                let declared_ty = self.frame_body().local_decls[place.local].ty;
+                let array_view = match (declared_ty.kind_ref(), &place.projection[..]) {
+                    (TyKind::Array(..), [ProjectionElem::Index(_)]) => self
+                        .path_state
+                        .current_frame
+                        .local_alloc
+                        .get(&place.local)
+                        .map(|&id| (id, declared_ty)),
+                    (
+                        TyKind::Ref(_, inner, _),
+                        [ProjectionElem::Deref, ProjectionElem::Index(_)],
+                    ) if matches!(inner.kind(), TyKind::Array(..)) => base
+                        .provenance
+                        .as_ref()
+                        .filter(|prov| prov.offset.simplify().as_u64() == Some(0))
+                        .map(|prov| (prov.alloc_id, *inner)),
+                    _ => None,
                 };
-                if repeated.is_some() || elements.len() == length as usize {
-                    let mut term = repeated
-                        .map(|value| value.z3_term)
-                        .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "array_index"));
-                    for (index, element) in elements {
-                        let selected = index_value.z3_term._eq(&self.int(index as u64));
-                        term = selected.ite(&element.z3_term, &term);
-                    }
-                    return Some(VmValue::new(term, place_ty));
+                if let Some((alloc_id, array_ty)) = array_view
+                    && let Some(value) =
+                        self.array_element_value(alloc_id, array_ty, &index_value.z3_term)
+                {
+                    return Some(value);
                 }
             }
         }
@@ -2934,6 +2964,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::Array(inner, _) => *inner,
                     TyKind::Ref(_, inner, _) => match inner.kind_ref() {
                         TyKind::Slice(e) => *e,
+                        TyKind::Array(e, _)
+                            if matches!(
+                                e.kind_ref(),
+                                TyKind::Uint(UintTy::U8) | TyKind::Int(IntTy::I8)
+                            ) =>
+                        {
+                            *e
+                        }
                         _ => return Some(base.clone()),
                     },
                     TyKind::Slice(e) => *e,
@@ -2942,8 +2980,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let elem_sz = self.size_of_ty(inner_ty) as usize;
                 let step = elem_sz.max(1);
                 if let Some(index_val) = self.local_value(*local) {
-                    let offset =
+                    let scaled =
                         Int::mul(self.z3_ctx, &[&index_val.z3_term, &self.int(step as u64)]);
+                    let offset = Int::add(self.z3_ctx, &[&prov.offset, &scaled]);
+                    // Byte storage holds unsigned bit patterns. Decode only
+                    // byte-sized integers here; wider values need assembly of
+                    // all their bytes before applying the integer layout.
+                    let byte_layout = self
+                        .integer_layout(place_ty)
+                        .filter(|layout| layout.bits == 8);
                     // Byte-level tracking only exists once some byte of the
                     // allocation has been written; otherwise fall through to
                     // the field→byte materialization below.  Even when the
@@ -2955,6 +3000,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .content
                         .byte_array
                         .is_some()
+                        && let Some(layout) = byte_layout
                     {
                         let term = self.byte_read(alloc_id, &offset);
                         let is_uninit = offset
@@ -2964,7 +3010,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             .unwrap_or(false);
                         if !is_uninit {
                             return Some(VmValue {
-                                z3_term: term,
+                                z3_term: layout.wrap(self.z3_ctx, &term).simplify(),
                                 ty: place_ty,
                                 provenance: None,
                                 facts: ValueFacts::default(),
@@ -2977,11 +3023,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // struct whose scalar fields were written in the value
                     // layer, so read the byte back out of the field value.
                     if let Some(off) = offset.simplify().as_u64()
+                        && let Some(layout) = byte_layout
                         && let Some(ty) = self.alloc(alloc_id).element_ty.as_ty()
                         && let Some(b) = self.byte_from_field(alloc_id, ty, off as usize)
                     {
                         return Some(VmValue {
-                            z3_term: b,
+                            z3_term: layout.wrap(self.z3_ctx, &b).simplify(),
                             ty: place_ty,
                             provenance: None,
                             facts: ValueFacts::default(),
