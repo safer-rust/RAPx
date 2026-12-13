@@ -427,6 +427,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let super::state::ValueSource::FieldBorrow { base, .. } = &mut arg_val.source {
                 *base = callee_local;
             }
+            if normalized_args.is_none()
+                && let Some(arg) = call_args.get(i)
+                && matches!(arg.node, Operand::Constant(_))
+            {
+                self.try_materialize_const_bytes(&mut arg_val, &arg.node);
+            }
             self.set_local(callee_local, arg_val);
             if arg_inner_uninit.get(i) == Some(&true)
                 && let Some(&id) = self.path_state.current_frame.local_alloc.get(&callee_local)

@@ -2395,7 +2395,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
         // Untouched elements may still use their materialized initializer.
-        if elements.is_empty()
+        if (elements.is_empty() && self.content(alloc_id).indexed_elements_modified)
             || elements
                 .iter()
                 .any(|(written, _)| !self.path_implies(&index._eq(written).not()))
@@ -2695,7 +2695,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if place.projection.is_empty() {
             return self.local_value(place.local).cloned();
         }
-        let place_ty = place.ty(self.frame_body(), self.tcx).ty;
+        let declared_ty = place.ty(self.frame_body(), self.tcx).ty;
+        let place_ty = if place.projection.len() == 1
+            && matches!(place.projection[0], ProjectionElem::Deref)
+            && mir_utils::ty_has_type_param(declared_ty)
+        {
+            self.local_value(place.local)
+                .and_then(|pointer| mir_utils::pointee_ty(pointer.ty))
+                .filter(|ty| !mir_utils::ty_has_type_param(*ty))
+                .unwrap_or(declared_ty)
+        } else {
+            declared_ty
+        };
         if let [
             prefix @ ..,
             ProjectionElem::Downcast(_, variant),
@@ -2945,7 +2956,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && matches!(place.projection[0], ProjectionElem::Deref)
             && matches!(
                 place_ty.kind_ref(),
-                TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_)
+                TyKind::Int(_)
+                    | TyKind::Uint(_)
+                    | TyKind::Bool
+                    | TyKind::Char
+                    | TyKind::Float(_)
+                    | TyKind::Ref(..)
+                    | TyKind::RawPtr(..)
             )
         {
             let pointer = self.local_value(place.local)?;
@@ -2979,6 +2996,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             {
                 return Some(value);
             }
+            // A loaded pointer is distinct from the address of its storage slot.
             return Some(self.unknown_value_for_place(place));
         }
 
@@ -3065,6 +3083,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 if let Some(val) = self.field_value(place.local, &field_path).cloned() {
                     return Some(val);
                 }
+                if let Some(value) = self
+                    .allocated_place_address(place)
+                    .and_then(|address| self.read_field_allocation(&address, place_ty))
+                {
+                    return Some(value);
+                }
                 // Resolve a Deref+Field access through the pointee allocation's
                 // per-allocation field tracking (e.g. `(*leaf).len` → the
                 // `LeafNode.len` field value materialized by
@@ -3100,6 +3124,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     && let Some(len) = self.len_from_value(base_val)
                 {
                     return Some(VmValue::new(len, place_ty));
+                }
+                if matches!(place_ty.kind_ref(), TyKind::Ref(..) | TyKind::RawPtr(..)) {
+                    return Some(self.unknown_value_for_place(place));
                 }
             }
         }

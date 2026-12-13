@@ -415,6 +415,22 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
                 }
             }
             if origin_val.provenance.is_none() {
+                // Field escape hazards remain checkable without a resolved allocation.
+                if let Some((root, fields)) = escaped_parameter_origin(vm_state, query, origin_arg)
+                    && !fields.is_empty()
+                    && let Some(field) = alias_hazard::self_field_origin(
+                        vm_state.tcx,
+                        query.caller,
+                        &PlaceKey::from_origin(root, fields),
+                    )
+                {
+                    let kind = if query.is_mut_ref {
+                        HazardKind::UniqueView
+                    } else {
+                        HazardKind::SharedView
+                    };
+                    return check_escaped_field(vm_state.tcx, query.caller, &field, kind);
+                }
                 for decl in &vm_state.frame_body().local_decls {
                     if matches!(decl.ty.kind(), rustc_middle::ty::TyKind::Ref(..)) {
                         return VmAliasResult::Proved;

@@ -112,8 +112,8 @@ fn init_std_unsound_21() {
     for function in ["my_vec_mut_ref_spare_read", "my_vec_shared_ref_spare_read", "nested_my_vec_spare_read", "referenced_holder_spare_read", "boxed_holder_spare_read", "boxed_my_vec_spare_read", "boxed_packet_spare_read"] {
         assert_unproved(&output, function, "Init");
     }
-    assert_function_result(&output, "nonnull_packet_without_contract", "UNKNOWN");
-    assert_contain(extract_block_after(&output, "function: nonnull_packet_without_contract"), "ValidPtr | Unknown");
+    assert_function_result(&output, "nonnull_packet_without_contract", "UNSOUND");
+    assert_contain(extract_block_after(&output, "function: nonnull_packet_without_contract"), "ValidPtr | Failed");
     assert_function_result(&output, "my_vec_initialized_read", "SOUND");
     assert_function_result(&output, "my_vec_full_capacity_read", "SOUND");
 }
@@ -205,6 +205,14 @@ fn vm_integer_domain_01() {
             assert_unproved(&output, case, "ValidNum");
         }
     }
+}
+
+#[test]
+fn alias_unsound_27() {
+    let output = run_with_args("verify_units/alias_unsound_27", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "Outer::get", "UNSOUND");
+    assert_contain(extract_block_after(&output, "function: Outer::get"), "[hazard] Alias | Failed");
+    assert_unproved(&output, "Outer::get", "NonNull");
 }
 
 #[test]
@@ -929,7 +937,6 @@ unsound_hazard_tests! {
     alias_unsound_23_local_shared_write: "verify_units/alias_unsound_23" => "unsound_local_shared_write" => "WriteAccess",
     alias_unsound_23_nonzero_copy: "verify_units/alias_unsound_23" => "unsound_nonzero_copy_through_shared" => "WriteAccess",
     alias_unsound_23_shared_mut_view: "verify_units/alias_unsound_23" => "unsound_mut_view_through_shared_borrow" => "WriteAccess",
-    alias_unsound_27: "verify_units/alias_unsound_27" => "Outer::get" => "Alias",
     alias_unsound_29: "verify_units/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
     // Re-borrowing `y: &'b str` and returning it as `&'a str` (`'a: 'b`)
     // claims a region longer than the source's: the returned region outlives

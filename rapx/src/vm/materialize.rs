@@ -678,6 +678,29 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => return,
         };
         match pointee_ty.kind() {
+            TyKind::Ref(..) if matches!(operand, Operand::Constant(_)) => {
+                let mut inner = VmValue::new(val.z3_term.clone(), pointee_ty);
+                self.try_materialize_const_bytes(&mut inner, operand);
+                if inner.provenance.is_none() {
+                    return;
+                }
+                let size = self.size_sym(pointee_ty);
+                let align = self.align_sym(pointee_ty);
+                let (slot, base) =
+                    self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object);
+                self.store_value(slot, pointee_ty, Vec::new(), inner);
+                self.content_mut(slot).facts.init = true;
+                self.alloc_mut(slot).liveness = Some(self.tcx.lifetimes.re_static);
+                val.z3_term = base;
+                val.provenance = Some(Provenance {
+                    alloc_id: slot,
+                    offset: self.int(0),
+                    offset_kind: None,
+                });
+                val.facts.non_null = true;
+                val.facts.read_only = true;
+                val.facts.init = true;
+            }
             TyKind::Array(elem_ty, _) | TyKind::Slice(elem_ty) => {
                 let is_byte = matches!(
                     elem_ty.kind(),
@@ -700,6 +723,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         for (i, &b) in bytes.iter().enumerate() {
                             self.record_byte_value(alloc_id, i, self.int(b as u64));
                         }
+                        val.source = ValueSource::ConstBytes(bytes);
                         val.z3_term = base;
                         val.provenance = Some(Provenance {
                             alloc_id,
