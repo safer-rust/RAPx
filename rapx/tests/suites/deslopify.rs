@@ -1,4 +1,133 @@
 #[test]
+fn deslopify_unsafe_transmute_cast() {
+    assert_safe_api_cases("deslopify/unsafe/transmute_cast", &[
+        ("signed", "(::core::convert::identity::<::core::primitive::i32>(x) as ::core::primitive::u32)"),
+        ("unsigned", "(::core::convert::identity::<::core::primitive::u64>(x) as ::core::primitive::i64)"),
+        ("inferred", "(::core::convert::identity::<::core::primitive::u64>(1 << 40) as ::core::primitive::i64)"),
+        ("pointer", "::core::convert::identity::<*const u32>(x).cast::<u8>()"),
+        ("mutable", "::core::convert::identity::<*mut u32>(x).cast::<u8>()"),
+        ("temporary_integer", "(::core::convert::identity::<::core::primitive::i32>(Guard(c).integer()) as ::core::primitive::u32)"),
+        ("temporary_pointer", "::core::convert::identity::<*const u32>(Guard(c).pointer(x)).cast::<u8>()"),
+    ], &["fat", "pointer_integer", "float_integer"]);
+}
+
+#[test]
+fn deslopify_unsafe_ptr_read_unaligned() {
+    assert_safe_api_cases("deslopify/unsafe/ptr_read_unaligned", &[
+        ("copied", "*(x)"), ("generic", "*(x)"),
+    ], &["raw", "noncopy"]);
+}
+
+#[test]
+fn deslopify_unsafe_ptr_write() {
+    assert_safe_api_cases("deslopify/unsafe/ptr_write", &[
+        ("owned", "{ *(&mut x) = v; }"),
+        ("borrowed", "{ *(x) = v; }"),
+        ("unaligned", "{ *(x) = v; }"),
+    ], &["noncopy", "raw", "reads_destination", "effectful"]);
+}
+
+fn assert_safe_api_cases(fixture: &str, positive: &[(&str, &str)], negative: &[&str]) {
+    let output = run_with_args(fixture, &["deslopify", "--unsafe"]);
+    for (function, replacement) in positive {
+        assert_contain(&output, &format!("[deslopify] {function} can replace"));
+        assert_contain(&output, &format!("replace with `{replacement}`"));
+    }
+    for function in negative {
+        assert_not_contain(&output, &format!("[deslopify] {function} can replace"));
+    }
+    assert_contain(&output, &format!("{} safe API replacements", positive.len()));
+    let path = project_path(fixture);
+    let _lock = LockGuard::new(path.join(".rapx-test.lock"));
+    let result = Command::new("cargo").args(["test", "--quiet", "--lib"])
+        .current_dir(path).output().expect("run safe API equivalence tests");
+    assert!(result.status.success(), "{}\n{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn deslopify_unsafe_ptr_replace() {
+    assert_safe_api_cases("deslopify/unsafe/ptr_replace", &[
+        ("owned", "::core::mem::replace(&mut x, v)"),
+        ("borrowed", "::core::mem::replace(x, v)"),
+    ], &["raw", "reads_destination", "complex_value"]);
+}
+
+#[test]
+fn deslopify_unsafe_ptr_swap() {
+    assert_safe_api_cases("deslopify/unsafe/ptr_swap", &[
+        ("owned", "::core::mem::swap(&mut a, &mut b)"),
+        ("borrowed", "::core::mem::swap(a, b)"),
+    ], &["same_local", "indexed", "raw"]);
+}
+
+#[test]
+fn deslopify_unsafe_ptr_read() {
+    assert_safe_api_cases("deslopify/unsafe/ptr_read", &[
+        ("copied", "*(x)"), ("generic", "*(x)"),
+    ], &["noncopy", "raw", "cast"]);
+}
+
+#[test]
+fn deslopify_unsafe_from_raw_parts() {
+    assert_safe_api_cases("deslopify/unsafe/from_raw_parts", &[
+        ("shared", "::core::slice::from_ref(x)"),
+        ("mutable", "::core::slice::from_mut(x)"),
+    ], &["raw", "empty", "cast", "effectful_len"]);
+}
+
+#[test]
+fn deslopify_unsafe_zeroed() {
+    assert_safe_api_cases("deslopify/unsafe/zeroed", &[
+        ("integer", "0u32"), ("float", "0.0f64"), ("boolean", "false"),
+        ("character", "'\\0'"), ("bytes", "[0u8; 4]"), ("nested", "[[0u16; 2]; 3]"),
+    ], &["record", "pointer", "generic"]);
+}
+
+#[test]
+fn deslopify_unsafe_transmute() {
+    let fixture = "deslopify/unsafe/transmute";
+    let output = run_with_args(fixture, &["deslopify", "--unsafe"]);
+    for ty in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "u128", "i128", "usize", "isize", "f32", "f64"] {
+        for method in ["from_ne_bytes", "to_ne_bytes"] {
+            assert_contain(&output, &format!("replace with `::core::primitive::{ty}::{method}(x)`"));
+        }
+        for direction in ["from_bytes", "to_bytes"] {
+            assert_contain(&output, &format!("[deslopify] {ty}_{direction} can replace transmute"));
+        }
+    }
+    for ty in ["f32", "f64"] {
+        for method in ["from_bits", "to_bits"] {
+            assert_contain(&output, &format!("replace with `::core::primitive::{ty}::{method}(x)`"));
+        }
+    }
+    assert_contain(&output, "replace with `::core::primitive::f32::to_bits(1.0)`");
+    for name in ["literal", "alias", "closure::{closure#0}", "CONST_BITS"] {
+        assert_contain(&output, &format!("[deslopify] {name} can replace transmute"));
+    }
+    for name in ["unsupported_bool", "unsupported_lifetime", "unsupported_copy", "from_macro"] {
+        assert_not_contain(&output, &format!("[deslopify] {name} can replace transmute"));
+    }
+    assert_eq!(output.matches("can replace transmute with a safe API").count(), 36);
+    assert_contain(&output, "36 safe API replacements");
+
+    let filtered = run_with_args(fixture, &["deslopify", "-unsafe", "--module", "u32_to_bytes"]);
+    assert_contain(&filtered, "[deslopify] u32_to_bytes can replace transmute");
+    assert_contain(&filtered, "1 safe API replacements");
+    assert_eq!(filtered.matches("can replace transmute with a safe API").count(), 1);
+
+    let path = project_path(fixture);
+    let _lock = LockGuard::new(path.join(".rapx-test.lock"));
+    let result = Command::new("cargo")
+        .args(["test", "--quiet", "--test", "equivalence"])
+        .current_dir(path)
+        .output()
+        .expect("run safe replacement equivalence tests");
+    assert!(result.status.success(), "{}\n{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
 fn deslopify_field() {
     let output = run_with_args("deslopify/field", &["deslopify", "-field"]);
     assert_contain(&output, "[deslopify] Fields contains redundant fields:");

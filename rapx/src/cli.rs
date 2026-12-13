@@ -28,6 +28,9 @@ pub struct DeslopifyArgs {
     /// Report unused private structs and single-field struct candidates.
     #[arg(long = "struct")]
     pub structure: bool,
+    /// Report unsafe operations with equivalent safe APIs and no extra runtime checks.
+    #[arg(long = "unsafe")]
+    pub r#unsafe: bool,
     #[command(flatten)]
     pub filter: crate::target_filter::TargetFilterArgs,
 }
@@ -41,6 +44,7 @@ pub fn normalize_deslopify_flags(args: &mut [String]) {
             "-param" => "--param".to_string(),
             "-bogus" => "--bogus".to_string(),
             "-struct" => "--struct".to_string(),
+            "-unsafe" => "--unsafe".to_string(),
             _ => continue,
         };
     }

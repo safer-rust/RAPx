@@ -1,5 +1,7 @@
 //! Conservative local checks for code that has no observable use.
 
+mod unsafe_code;
+
 use crate::analysis::dataflow::access::{self, Access};
 use crate::analysis::path::graph::{PathEnumerator, PathGraph};
 use crate::cli::DeslopifyArgs;
@@ -1424,7 +1426,12 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
         rap_warn!("[deslopify] --crate \"{name}\" matched no targets");
         return;
     }
-    let all = !args.field && !args.function && !args.param && !args.bogus && !args.structure;
+    let all = !args.field
+        && !args.function
+        && !args.param
+        && !args.bogus
+        && !args.structure
+        && !args.r#unsafe;
     let fields_enabled = all || args.field;
     let functions_enabled = all || args.function;
     let params_enabled = all || args.param;
@@ -1510,13 +1517,19 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         (0, 0)
     };
+    let unsafe_count = if all || args.r#unsafe {
+        unsafe_code::report(tcx, filter)
+    } else {
+        0
+    };
     rap_info!(
-        "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks, {} unused structs, {} single-field struct candidates",
+        "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks, {} unused structs, {} single-field struct candidates, {} safe API replacements",
         field_count,
         function_count,
         param_count,
         bogus_count,
         unused_structs,
-        single_field_structs
+        single_field_structs,
+        unsafe_count
     );
 }
