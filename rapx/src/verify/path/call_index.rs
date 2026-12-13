@@ -328,15 +328,10 @@ impl<'tcx> CallSiteIndex<'tcx> {
                             lang_api::matches(self.tcx, trait_id, LangItem::PartialEq)
                                 || lang_api::matches(self.tcx, trait_id, LangItem::PartialOrd)
                         });
+                // Preserve callsite types regardless of the return shape. Comparisons
+                // retain their generic MIR so the VM can apply its comparison model.
                 let instantiate = self.tcx.is_mir_available(callee)
-                    && ((returns_adt
-                        && (cross_crate || is_trait_method)
-                        && (unmodeled_generic_call || generic_const_call || generic_callee))
-                        || (cross_crate
-                            && generic_callee
-                            && unmodeled_generic_call
-                            && !modeled_comparison)
-                        || generic_trait_call
+                    && (!modeled_comparison
                         || self.tcx.optimized_mir(callee).basic_blocks.len() == 1);
                 let instance = instantiate
                     .then(|| resolve::resolve_callee_instance(self.tcx, caller, func))

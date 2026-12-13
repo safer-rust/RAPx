@@ -1114,10 +1114,7 @@ impl PropertyChecker {
         });
 
         if is_raw_ptr {
-            let mut root_id = id;
-            while let Some(parent_id) = vm_state.alloc(root_id).parent {
-                root_id = parent_id;
-            }
+            let root_id = vm_state.root_alloc(id);
             if matches!(vm_state.alloc(root_id).kind, AllocKind::Allocator { .. })
                 && !vm_state.alloc(root_id).dead
             {

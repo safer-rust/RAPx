@@ -164,8 +164,8 @@ pub(crate) struct Allocation<'z3, 'tcx> {
     pub liveness: Option<Region<'tcx>>,
     /// Object and byte-range bounds licensed by contracts.
     pub bounds: Vec<AllocBoundFact<'z3, 'tcx>>,
-    /// Source allocation of a view; followed to find its aliasing root.
-    pub parent: Option<AllocId>,
+    /// Backing storage and byte offset of a view.
+    pub parent: Option<Provenance<'z3>>,
     /// Whether the allocation is dead after storage ends or a drop.
     pub dead: bool,
     /// Whether an unresolved `Fn*` call may have freed this allocation.
@@ -482,8 +482,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn root_alloc(&self, id: AllocId) -> AllocId {
         let mut cur = id;
         let mut guard = 0;
-        while let Some(parent) = self.alloc(cur).parent {
-            cur = parent;
+        while let Some(parent) = &self.alloc(cur).parent {
+            cur = parent.alloc_id;
             guard += 1;
             // A parent chain as long as the total allocation count means a
             // cycle; stop rather than loop forever.
@@ -502,10 +502,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if alloc.dead {
                 return true;
             }
-            let Some(parent) = alloc.parent else {
+            let Some(parent) = &alloc.parent else {
                 return false;
             };
-            current = parent;
+            current = parent.alloc_id;
         }
         false
     }

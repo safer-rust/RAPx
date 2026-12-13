@@ -3,7 +3,7 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use rustc_middle::{mir::Local, ty::TyKind};
-use z3::ast::{Ast, Int};
+use z3::ast::Int;
 
 use crate::def_ids::{
     lang_api::{self, LangItem},
@@ -38,7 +38,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Give a returned slice reference its own bounds while sharing its parent's storage.
     pub(crate) fn materialize_slice_ref_return(&mut self, dest: Local) {
-        // Read the returned slice, its length, and its parent allocation.
         let Some(mut result) = self.local_value(dest).cloned() else {
             return;
         };
@@ -53,7 +52,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         let parent_id = parent.alloc_id;
-        let parent_offset = parent.offset.simplify().as_u64();
         let elem_ty = match slice_ty.kind_ref() {
             TyKind::Slice(elem) => *elem,
             TyKind::Alias(..) => match self.alloc(parent_id).element_ty.as_ty() {
@@ -63,24 +61,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => return,
         };
 
-        // Create a view of the parent storage with the returned slice's extent.
         let align = self.align_sym(elem_ty);
         let size = self.size_sym(elem_ty);
         let (view_id, _) =
             self.allocate_slice(slice_len.clone(), size, align.clone(), Some(elem_ty));
         let view = self.alloc_mut(view_id);
         view.base = result.z3_term.clone();
-        view.parent = Some(parent_id);
+        view.parent = Some(parent.clone());
 
-        // Carry the parent's initialization and byte facts into the view.
         // A live parent may still contain uninitialized elements.
         let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.init;
         self.content_mut(view_id).facts.init = initialized;
-        if let Some(offset) = parent_offset {
-            self.copy_byte_tracking(parent_id, offset as usize, view_id);
-        }
 
-        // Bind the returned reference to the view.
         result.provenance = Some(Provenance {
             alloc_id: view_id,
             offset: self.int(0),

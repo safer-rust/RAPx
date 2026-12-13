@@ -24,6 +24,36 @@ use super::state::{
 use super::{ByteOrder, integer};
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Translate a view-relative byte offset to its backing allocation.
+    fn storage_location(&self, alloc_id: AllocId, offset: &Int<'z3>) -> (AllocId, Int<'z3>) {
+        let mut root = alloc_id;
+        let mut offset = offset.clone();
+        for _ in 0..self.path_state.mem_units.len() {
+            let Some(parent) = &self.alloc(root).parent else {
+                break;
+            };
+            offset += &parent.offset;
+            root = parent.alloc_id;
+        }
+        (root, offset.simplify())
+    }
+
+    fn storage_index(
+        &self,
+        alloc_id: AllocId,
+        index: &Int<'z3>,
+        ty: Ty<'tcx>,
+    ) -> Option<(AllocId, Int<'z3>)> {
+        let size = self.size_of_ty(ty);
+        if size == 0 {
+            return None;
+        }
+        let stride = self.int(size);
+        let (root, offset) = self.storage_location(alloc_id, &(index * &stride));
+        self.path_implies(&offset.rem(&stride)._eq(&self.int(0)))
+            .then(|| (root, offset.div(&stride).simplify()))
+    }
+
     pub(crate) fn enable_memory_events(&mut self) {
         self.path_state.memory_events = Some(RefCell::default());
     }
@@ -451,6 +481,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         pointer: &VmValue<'z3, 'tcx>,
         value: VmValue<'z3, 'tcx>,
     ) -> bool {
+        let mut pointer = pointer.clone();
+        if let Some(prov) = &mut pointer.provenance {
+            let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+            if root != prov.alloc_id {
+                prov.alloc_id = root;
+                prov.offset = offset;
+                prov.offset_kind = None;
+            }
+        }
+        let pointer = &pointer;
         if self.write_indexed_allocation(pointer, value.clone()) {
             return true;
         }
@@ -841,20 +881,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let array_view = self
             .concrete_array_view(pointer)
             .map(|(_, ty, index)| (ty, index));
-        // A concrete element write invalidates that element and any repeated initializer.
+        // Keep other elements and the repeat default; an explicit write takes precedence.
         self.content_mut(provenance.alloc_id)
             .values
             .retain(|(ty, path), _| {
                 path.is_empty()
                     || array_view.is_some_and(|(view_ty, index)| {
-                        *ty == view_ty
-                            && path.first() != Some(&index)
-                            && path.first() != Some(&ARRAY_INDEX_MAX)
+                        *ty == view_ty && path.first() != Some(&index)
                     })
             });
         if element_size == 1 && matches!(pointee_ty.kind_ref(), TyKind::Uint(UintTy::U8)) {
             self.byte_write(provenance.alloc_id, &provenance.offset, &value.z3_term);
-        } else if self.content(provenance.alloc_id).byte_array.is_some() {
+        } else if self
+            .content(self.root_alloc(provenance.alloc_id))
+            .byte_array
+            .is_some()
+        {
             if element_size <= 256 {
                 for byte in 0..element_size {
                     let offset = Int::add(self.z3_ctx, &[&provenance.offset, &self.int(byte)]);
@@ -1514,9 +1556,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// byte value when `i` is concrete, rather than leaking the nested
     /// `select`/`store` expression into downstream SMT obligations.
     pub(crate) fn byte_read(&self, alloc_id: AllocId, i: &Int<'z3>) -> Int<'z3> {
+        let (alloc_id, i) = self.storage_location(alloc_id, i);
         match &self.path_state.mem_units[alloc_id.0].content.byte_array {
             Some(arr) => arr
-                .select(i)
+                .select(&i)
                 .as_int()
                 .expect("byte array range is Int")
                 .simplify(),
@@ -1612,8 +1655,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Write `byte[i] = v`.
     pub(crate) fn byte_write(&mut self, alloc_id: AllocId, i: &Int<'z3>, v: &Int<'z3>) {
+        let (alloc_id, offset) = self.storage_location(alloc_id, i);
         self.clear_write_evidence(alloc_id);
-        let offset = i.simplify();
         let arr = self.path_state.mem_units[alloc_id.0]
             .content
             .byte_array
@@ -1642,14 +1685,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Whether the current path proves a byte at a concrete offset was written.
     pub(crate) fn is_byte_init(&self, alloc_id: AllocId, offset: usize) -> bool {
+        let (alloc_id, offset) = self.storage_location(alloc_id, &self.int(offset as u64));
         let content = self.content(alloc_id);
-        if content.byte_written.contains(&offset) {
+        if offset
+            .as_u64()
+            .is_some_and(|offset| content.byte_written.contains(&(offset as usize)))
+        {
             return true;
         }
         if content.byte_array.is_none() {
             return false;
         }
-        let v = self.byte_read(alloc_id, &self.int(offset as u64));
+        let v = self.byte_read(alloc_id, &offset);
         self.path_implies(&v._eq(&self.uninit_byte()).not())
     }
 
@@ -1672,57 +1719,61 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Enumerate `(offset, term)` pairs for the *written* bytes of an allocation,
     /// in ascending offset order.
     pub(crate) fn alloc_byte_values(&self, alloc_id: AllocId) -> Vec<(usize, Int<'z3>)> {
-        let mut offs: Vec<usize> = self.path_state.mem_units[alloc_id.0]
-            .content
+        let (root, start) = self.storage_location(alloc_id, &self.int(0));
+        let Some(start) = start.as_u64() else {
+            return Vec::new();
+        };
+        let mut offsets: Vec<_> = self
+            .content(root)
             .byte_written
             .iter()
             .copied()
+            .filter_map(|offset| {
+                let relative = (offset as u64).checked_sub(start)?;
+                (root == alloc_id
+                    || self.path_implies(&self.int(relative).lt(&self.alloc(alloc_id).size)))
+                .then_some(relative as usize)
+            })
             .collect();
-        offs.sort_unstable();
-        offs.into_iter()
-            .map(|off| (off, self.byte_read(alloc_id, &self.int(off as u64))))
+        offsets.sort_unstable();
+        offsets
+            .into_iter()
+            .map(|offset| (offset, self.byte_read(alloc_id, &self.int(offset as u64))))
             .collect()
     }
 
     /// Offsets known to be NUL.
     pub(crate) fn alloc_nul_offsets(&self, alloc_id: AllocId) -> Vec<usize> {
-        let mut offs: Vec<usize> = self.path_state.mem_units[alloc_id.0]
-            .content
-            .byte_written
-            .iter()
-            .copied()
-            .filter(|&off| self.is_byte_nul(alloc_id, off))
-            .collect();
-        offs.sort_unstable();
-        offs
+        self.alloc_byte_values(alloc_id)
+            .into_iter()
+            .filter_map(|(offset, value)| (value.simplify().as_u64() == Some(0)).then_some(offset))
+            .collect()
     }
 
     /// Offsets known to be non-NUL.
     pub(crate) fn alloc_non_nul_offsets(&self, alloc_id: AllocId) -> Vec<usize> {
-        let mut offs: Vec<usize> = self.path_state.mem_units[alloc_id.0]
-            .content
-            .byte_written
-            .iter()
-            .copied()
-            .filter(|&off| self.is_byte_non_nul(alloc_id, off))
-            .collect();
-        offs.sort_unstable();
-        offs
+        self.alloc_byte_values(alloc_id)
+            .into_iter()
+            .filter_map(|(offset, value)| {
+                value
+                    .simplify()
+                    .as_u64()
+                    .filter(|value| *value != 0)
+                    .map(|_| offset)
+            })
+            .collect()
     }
 
     /// Copy the per-byte state (values + written-offset bound) of one allocation
     /// to another, shifting by `src_offset` so `dst[i] = src[i + src_offset]`.
     pub(crate) fn copy_byte_tracking(&mut self, src: AllocId, src_offset: usize, dst: AllocId) {
-        let written: Vec<usize> = self.path_state.mem_units[src.0]
-            .content
-            .byte_written
-            .iter()
-            .copied()
-            .filter(|&off| off >= src_offset)
-            .collect();
-        for off in written {
-            let v = self.byte_read(src, &self.int(off as u64));
-            self.byte_write(dst, &self.int((off - src_offset) as u64), &v);
+        if self.root_alloc(src) == self.root_alloc(dst) {
+            return;
+        }
+        for (offset, value) in self.alloc_byte_values(src) {
+            if let Some(offset) = offset.checked_sub(src_offset) {
+                self.byte_write(dst, &self.int(offset as u64), &value);
+            }
         }
     }
 
@@ -1774,10 +1825,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         order: ByteOrder,
     ) -> Option<Bool<'z3>> {
         let end = start.checked_add(len)?;
-        let content = self.content(alloc_id);
-        if len > content.byte_written.len()
-            || !(start..end).all(|i| content.byte_written.contains(&i))
-        {
+        if !(start..end).all(|i| self.is_byte_init(alloc_id, i)) {
             return None;
         }
         let mut bytes: Vec<Int<'z3>> = (start..end)
@@ -2182,7 +2230,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         while let TyKind::Array(inner, _) = stored_leaf_ty.kind_ref() {
             stored_leaf_ty = *inner;
         }
-        (stored_leaf_ty == element_ty).then_some((alloc_id, index))
+        if stored_leaf_ty != element_ty {
+            return None;
+        }
+        let local_ty = self.frame_body().local_decls[place.local].ty;
+        if !matches!(local_ty.kind_ref(), TyKind::Array(..)) {
+            let value = if fields.is_empty() {
+                self.local_value(place.local)
+            } else {
+                self.field_value(place.local, &fields)
+            }?;
+            let offset = &value.provenance.as_ref()?.offset;
+            let stride = self.int(element_size);
+            if !self.path_implies(&offset.rem(&stride)._eq(&self.int(0))) {
+                return None;
+            }
+            index += offset.div(&stride);
+        }
+        self.storage_index(alloc_id, &index, element_ty)
     }
 
     pub(crate) fn store_indexed_element(
@@ -2191,6 +2256,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         index: Int<'z3>,
         value: VmValue<'z3, 'tcx>,
     ) {
+        let Some((alloc_id, index)) = self.storage_index(alloc_id, &index, value.ty) else {
+            self.forget_memory_values(alloc_id);
+            return;
+        };
         let retained = self
             .content(alloc_id)
             .indexed_elements
@@ -2211,6 +2280,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         count: u64,
         value: VmValue<'z3, 'tcx>,
     ) {
+        let Some((alloc_id, base)) = self.storage_index(alloc_id, &base, value.ty) else {
+            self.forget_memory_values(alloc_id);
+            return;
+        };
         let end = Int::add(self.z3_ctx, &[&base, &self.int(count)]);
         let retained = self
             .content(alloc_id)
@@ -2236,18 +2309,44 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         alloc_id: AllocId,
         index: &Int<'z3>,
+        ty: Ty<'tcx>,
     ) -> Option<VmValue<'z3, 'tcx>> {
+        let (alloc_id, index) = self.storage_index(alloc_id, index, ty)?;
         let elements = &self.content(alloc_id).indexed_elements;
         if let Some((_, value)) = elements
             .iter()
             .rev()
-            .find(|(stored_index, _)| *index == *stored_index)
+            .find(|(stored_index, value)| index == *stored_index && value.ty == ty)
         {
             return Some(value.clone());
         }
         for (stored_index, value) in elements.iter().rev() {
-            if self.path_implies(&index._eq(stored_index)) {
+            if value.ty == ty && self.path_implies(&index._eq(stored_index)) {
                 return Some(value.clone());
+            }
+        }
+        // Untouched elements may still use their materialized initializer.
+        if elements.is_empty()
+            || elements
+                .iter()
+                .any(|(written, _)| !self.path_implies(&index._eq(written).not()))
+        {
+            return None;
+        }
+        if let Some(element) = index.simplify().as_u64() {
+            let mut repeated = None;
+            for ((array_ty, path), value) in &self.content(alloc_id).values {
+                if matches!(array_ty.kind_ref(), TyKind::Array(inner, _) if *inner == ty) {
+                    if path.as_slice() == [element as usize] {
+                        return Some(value.clone());
+                    }
+                    if path.as_slice() == [ARRAY_INDEX_MAX] {
+                        repeated = Some(value.clone());
+                    }
+                }
+            }
+            if repeated.is_some() {
+                return repeated;
             }
         }
         None
@@ -2596,14 +2695,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             && (matches!(place_ty.kind_ref(), TyKind::RawPtr(..))
                 || index_count > 1
                 || indexed_target_modified);
-        if last_is_index
-            && let Some((alloc_id, index)) = self.indexed_element_target(place)
-            && let Some(root) = self
-                .local_value(place.local)
-                .and_then(|value| value.provenance.as_ref())
-        {
-            let step = Int::mul(self.z3_ctx, &[&index, &self.int(self.size_of_ty(place_ty))]);
-            let offset = Int::add(self.z3_ctx, &[&root.offset, &step]);
+        if last_is_index && let Some((alloc_id, index)) = self.indexed_element_target(place) {
+            let offset = Int::mul(self.z3_ctx, &[&index, &self.int(self.size_of_ty(place_ty))]);
             if let Some(value) = self.shared_input_scalar(alloc_id, &offset, place_ty) {
                 return Some(value);
             }
@@ -2611,7 +2704,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if indexed_value {
             if let Some(value) = self
                 .indexed_element_target(place)
-                .and_then(|(alloc_id, index)| self.stored_indexed_value(alloc_id, &index))
+                .and_then(|(alloc_id, index)| self.stored_indexed_value(alloc_id, &index, place_ty))
             {
                 return Some(value);
             }
@@ -2725,15 +2818,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // Match a slice iterator's dereference with earlier indexed writes.
                 let size = self.size_of_ty(place_ty);
                 if size > 0
-                    && !self
-                        .content(provenance.alloc_id)
-                        .indexed_elements
-                        .is_empty()
                     && self.path_implies(&provenance.offset.rem(&self.int(size))._eq(&self.int(0)))
                 {
                     let index = provenance.offset.div(&self.int(size));
                     if let Some(value) = self
-                        .stored_indexed_value(provenance.alloc_id, &index)
+                        .stored_indexed_value(provenance.alloc_id, &index, place_ty)
                         .filter(|value| value.ty == place_ty)
                     {
                         return Some(value);
@@ -2996,7 +3085,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // `UNINIT` (e.g. a struct whose fields were written in
                     // the value layer only), so also fall through to the
                     // field→byte materialization in that case.
-                    if self.path_state.mem_units[alloc_id.0]
+                    if self.path_state.mem_units[self.root_alloc(alloc_id).0]
                         .content
                         .byte_array
                         .is_some()
