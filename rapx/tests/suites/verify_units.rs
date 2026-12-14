@@ -21,6 +21,45 @@ fn assert_result_counts(output: &str, expected: [usize; 3]) {
 }
 
 #[test]
+fn loop_invariant_induction() {
+    for args in [CMD_VERIFY_REPEAT_0, CMD_VERIFY_REPEAT_2] {
+        let output = run_with_args("verify_units/loop_invariant_01", args);
+        for function in ["count_to_limit", "early_exit", "checkpoint_inside"] {
+            assert_function_result(&output, function, "SOUND");
+            let block = extract_block_after(&output, &format!("function: {function}"));
+            assert_contain(block, "loop induction:");
+        }
+        for (function, obligation) in [
+            ("count_without_bound", "ValidNum"),
+            ("wrong_entry_requirement", "loop_requires (entry)"),
+            ("wrong_initial_invariant", "loop_invariant (entry)"),
+            ("wrong_second_backedge", "loop_invariant (backedge)"),
+            ("wrong_break_postcondition", "loop_ensures (exit)"),
+            ("zero_iterations", "loop_ensures (exit)"),
+            ("unknown_name", "unknown loop variable"),
+            ("heap_outside_fragment", "unsupported"),
+            ("two_nested_loops", "loop header"),
+            ("shadowed_binding", "shadowed"),
+        ] {
+            assert_function_result(&output, function, "UNKNOWN");
+            let block = extract_block_after(&output, &format!("function: {function}"));
+            assert_contain(block, obligation);
+        }
+    }
+    let limited = run_with_args(
+        "verify_units/loop_invariant_01",
+        &["verify", "--mode", "targeted", "--path-limit", "1"],
+    );
+    assert_function_result(&limited, "early_exit", "UNKNOWN");
+    assert_contain(
+        extract_block_after(&limited, "function: early_exit"),
+        "path budget",
+    );
+    let scan = run_with_args("verify_units/loop_invariant_01", CMD_VERIFY_SCAN);
+    assert_function_result(&scan, "early_exit", "SOUND");
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");

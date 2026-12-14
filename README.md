@@ -24,6 +24,48 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 Use `--crate` or `--module` with `audit`, `check`, `deslopify`, or `verify` to narrow targets.
 Use `cargo rapx verify --aggressive` to check unannotated unsafe targets against unconstrained inputs when auditing `# Safety` docs.
 
+### Loop invariants
+
+Place a contract on a `while` or `loop` expression. The annotation selects its
+function for `cargo rapx verify --mode targeted`. For example, this exit
+condition holds for every `limit: usize`, including zero:
+
+```rust
+#![feature(register_tool, stmt_expr_attributes)]
+#![register_tool(rapx)]
+
+pub fn count(limit: usize) -> usize {
+    let mut i = 0usize;
+    let mut value = 0usize;
+    #[rapx::loop_invariant(i <= limit, value == i)]
+    #[rapx::loop_ensures(value == limit)]
+    while i < limit {
+        value += 1;
+        i += 1;
+    }
+    value
+}
+```
+
+| Annotation | Where RAPx proves each clause |
+| --- | --- |
+| `loop_requires(...)` | On the first arrival at the loop head, before testing the guard. |
+| `loop_invariant(...)` | On first arrival and on every reachable backedge, including `continue`. |
+| `loop_ensures(...)` | On each normal loop exit, including a false guard on first arrival and a `break`. |
+
+Clauses are comma-separated comparisons of integer bindings and literals.
+`ValidNum(i <= limit)` is also accepted. All three annotations are optional.
+RAPx replaces loop-written scalar values with fresh values of the same width
+and signedness, assumes the invariant at that arbitrary head, and checks one
+iteration. Each normal exit continues with its own state. A claim such as
+`value < 4` after this loop still needs a bound on `limit`.
+
+The induction backend currently handles one single-entry scalar loop in a
+function and direct numeric call-site obligations. Memory effects, ambiguous
+source bindings, unsupported MIR, and exhausted budgets give `UNKNOWN`.
+`--debug-contracts` prints the source location, MIR header and bound predicates.
+See the [executable examples](rapx/tests/verify_units/loop_invariant_01/src/lib.rs).
+
 ## Quick Start
 
 Install the latest `nightly` toolchain, on which rapx is compiled. This just needs to be done once on your machine. If the toolchain exists,
