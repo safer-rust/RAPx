@@ -66,6 +66,37 @@ fn loop_invariant_induction() {
 }
 
 #[test]
+fn loop_invariant_init_guard() {
+    let fixture = "verify_units/loop_invariant_init_guard";
+    let output = run_with_args(fixture, CMD_VERIFY_TARGETED);
+    let guard = extract_block_after(&output, "function: try_from_fn_erased");
+    assert_contain(guard, "loop induction:");
+    assert!(guard.contains("result: UNKNOWN") || guard.contains("result: SOUND"), "{guard}");
+
+    // With two uninitialized slots, the negative control leaves slot 1
+    // unwritten. Adding Init support must never turn this verdict into SOUND.
+    let holes = extract_block_after(&output, "function: fill_every_other_slot");
+    assert_contain(holes, "loop induction:");
+    assert!(holes.contains("result: UNKNOWN") || holes.contains("result: UNSOUND"), "{holes}");
+
+    let path = project_path(fixture);
+    let _lock = LockGuard::new(path.join(".rapx-test.lock"));
+    let runtime = Command::new("cargo").args(["test", "--lib", "--quiet"])
+        .current_dir(path).output().expect("run array guard drop tests");
+    assert!(
+        runtime.status.success(), "{}\n{}",
+        String::from_utf8_lossy(&runtime.stdout), String::from_utf8_lossy(&runtime.stderr),
+    );
+}
+
+#[test]
+#[ignore = "requires an inductive initialized prefix and drop obligations on early exits"]
+fn loop_invariant_init_guard_proves_prefix() {
+    let output = run_with_args("verify_units/loop_invariant_init_guard", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "try_from_fn_erased", "SOUND");
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");

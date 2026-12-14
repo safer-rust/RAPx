@@ -1,0 +1,6 @@
+[package]
+name = "loop_invariant_init_guard"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
