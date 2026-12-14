@@ -18,7 +18,7 @@ fn bind(tcx: TyCtxt<'_>, def_id: DefId) -> Result<(spec::LoopSpec, cfg::LoopCfg)
     let [spec] = <[spec::LoopSpec; 1]>::try_from(specs)
         .map_err(|v| format!("expected one annotated loop, found {}", v.len()))?;
     let location = tcx.sess.source_map().span_to_diagnostic_string(spec.span);
-    let cfg = cfg::identify(body, spec.span, spec.guard_span)
+    let cfg = cfg::identify(tcx, body, spec.span, spec.guard_span)
         .map_err(|reason| format!("{location}: {reason}"))?;
     Ok((spec, cfg))
 }

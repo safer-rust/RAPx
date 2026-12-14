@@ -70,6 +70,68 @@ pub fn wrong_break_postcondition(limit: usize, stop: usize) -> usize {
     stopped
 }
 
+macro_rules! mark_stopped {
+    ($flag:ident) => {
+        $flag = 1;
+    };
+}
+
+pub fn wrong_macro_break_postcondition(limit: usize, stop: usize) -> usize {
+    let mut i = 0usize;
+    let mut stopped = 0usize;
+    #[rapx::loop_invariant(stopped == 0)]
+    #[rapx::loop_ensures(stopped == 0)]
+    while i < limit {
+        if i == stop {
+            mark_stopped!(stopped);
+            break;
+        }
+        i += 1;
+    }
+    stopped
+}
+
+#[test]
+fn both_break_arms_set_stopped() {
+    assert_eq!(wrong_break_postcondition(1, 0), 1);
+    assert_eq!(wrong_macro_break_postcondition(1, 0), 1);
+}
+
+pub fn count_after_early_return(limit: usize) -> usize {
+    if limit == 0 {
+        return 17;
+    }
+    let mut i = 0usize;
+    #[rapx::loop_requires(limit > 0)]
+    #[rapx::loop_invariant(i <= limit)]
+    #[rapx::loop_ensures(i == limit)]
+    while i < limit {
+        i += 1;
+    }
+    i
+}
+
+pub fn count_with_unused_float(limit: usize, _sample: f32) -> usize {
+    let mut i = 0usize;
+    #[rapx::loop_invariant(i <= limit)]
+    #[rapx::loop_ensures(i == limit)]
+    while i < limit {
+        i += 1;
+    }
+    i
+}
+
+pub fn count_with_float_guard(limit: usize, sample: f32) -> usize {
+    let bound = if sample < 0.0 { 0 } else { limit };
+    let mut i = 0usize;
+    #[rapx::loop_invariant(i <= bound)]
+    #[rapx::loop_ensures(i == bound)]
+    while i < bound {
+        i += 1;
+    }
+    i
+}
+
 pub fn zero_iterations(limit: usize) -> usize {
     let mut i = 0usize;
     #[rapx::loop_invariant(i <= limit)]

@@ -119,10 +119,10 @@ impl<'z, 'tcx> Engine<'_, 'z, 'tcx> {
     }
 
     fn place(&self, state: &State<'z>, place: Place<'tcx>) -> Checked<Value<'z>> {
-        let value = state
-            .locals
-            .get(&place.local)
-            .ok_or_else(|| format!("no value for {place:?}"))?;
+        let value = state.locals.get(&place.local).ok_or_else(|| {
+            let ty = self.body.local_decls[place.local].ty;
+            format!("no scalar value for {place:?} (local type {ty})")
+        })?;
         if place.projection.is_empty() {
             return Ok(value.clone());
         }
@@ -348,7 +348,12 @@ impl<'z, 'tcx> Engine<'_, 'z, 'tcx> {
     fn run(&self, path_limit: usize) -> Checked<()> {
         let mut initial = State::default();
         for arg in self.body.args_iter() {
-            self.fresh(&mut initial, arg)?;
+            // An unrepresented argument imposes no constraint on the scalar
+            // state. A reachable read of it is rejected by `place`.
+            let ty = self.body.local_decls[arg].ty;
+            if ty.is_integral() || ty.is_bool() {
+                self.fresh(&mut initial, arg)?;
+            }
         }
         // Safe callers need not establish a safety precondition. A checked
         // input bound in the function body reaches the loop via normal MIR transfer.

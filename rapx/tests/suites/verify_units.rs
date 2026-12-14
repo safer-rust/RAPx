@@ -26,6 +26,7 @@ fn loop_contract_diagnostics() {
         let output = run_with_args("verify_units/loop_contract_diagnostics", args);
         for function in [
             "count_to_limit", "bounded_early_exit", "count_with_caller_bound",
+            "count_after_early_return", "count_with_unused_float",
         ] {
             assert_function_result(&output, function, "SOUND");
             let block = extract_block_after(&output, &format!("function: {function}"));
@@ -35,7 +36,7 @@ fn loop_contract_diagnostics() {
             ("safe_requires_does_not_bound_input", "ValidNum"),
             ("wrong_initial_invariant", "loop_invariant (entry)"),
             ("wrong_second_backedge", "loop_invariant (backedge)"),
-            ("wrong_break_postcondition", "loop_ensures (exit)"),
+            ("count_with_float_guard", "local type f32"),
             ("zero_iterations", "loop_ensures (exit)"),
             ("two_nested_loops", "loop header"),
             ("shadowed_binding", "shadowed"),
@@ -45,6 +46,12 @@ fn loop_contract_diagnostics() {
             assert_function_result(&output, function, "UNKNOWN");
             let block = extract_block_after(&output, &format!("function: {function}"));
             assert_contain(block, obligation);
+        }
+        for function in ["wrong_break_postcondition", "wrong_macro_break_postcondition"] {
+            assert_function_result(&output, function, "UNKNOWN");
+            let block = extract_block_after(&output, &format!("function: {function}"));
+            assert_contain(block, "loop_ensures (exit)");
+            assert_contain(block, "(clause 1)");
         }
     }
     let limited = run_with_args(
