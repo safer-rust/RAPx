@@ -2709,6 +2709,13 @@
         "self",
         "T"
       ]
+    },
+    {
+      "tag": "InBound",
+      "args": [
+        "self",
+        "index"
+      ]
     }
   ],
   "core::ptr::const_ptr::as_ref": [
@@ -3196,6 +3203,13 @@
       "args": [
         "self",
         "T"
+      ]
+    },
+    {
+      "tag": "InBound",
+      "args": [
+        "self",
+        "index"
       ]
     }
   ],
@@ -4051,6 +4065,13 @@
       "args": [
         "self",
         "T"
+      ]
+    },
+    {
+      "tag": "InBound",
+      "args": [
+        "self",
+        "index"
       ]
     }
   ],
