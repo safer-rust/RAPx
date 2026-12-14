@@ -8,9 +8,11 @@ use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::contract::{
     ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,
 };
+use crate::util::mir_scan::get_fn_safety;
 use crate::util::mir_utils;
 use crate::verify::target::FunctionTarget;
 use crate::vm::integer::{IntLayout, binop_with_overflow, u128_term};
+use rustc_hir::Safety;
 use rustc_middle::{
     mir::{
         AssertKind, BasicBlock, BinOp, Body, Local, Operand, Place, ProjectionElem, Rvalue,
@@ -348,9 +350,11 @@ impl<'z, 'tcx> Engine<'_, 'z, 'tcx> {
         for arg in self.body.args_iter() {
             self.fresh(&mut initial, arg)?;
         }
-        // Only directly declared, source-bound preconditions may narrow entry.
-        // Importing a guessed integer constant could make the initial state empty.
-        if let Ok(declared) = formals::declared(self.tcx, self.target.def_id) {
+        // Safe callers need not establish a safety precondition. A checked
+        // input bound in the function body reaches the loop via normal MIR transfer.
+        if get_fn_safety(self.tcx, self.target.def_id) == Safety::Unsafe
+            && let Ok(declared) = formals::declared(self.tcx, self.target.def_id)
+        {
             for predicate in &declared {
                 let fact = self.predicate(&initial, predicate)?;
                 initial.premises.push(fact);

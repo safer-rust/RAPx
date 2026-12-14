@@ -165,8 +165,10 @@ const NEGATIVE_ONE: i8 = -1;
 
 // The entry precondition has a witness, x = -1. Interpreting its raw bits
 // as 255 would make the entry unreachable and prove a false requirement.
+/// # Safety
+/// The caller supplies `x == NEGATIVE_ONE`.
 #[rapx::requires(ValidNum(x == NEGATIVE_ONE), kind = "precond")]
-pub fn signed_named_precondition(x: i8, limit: usize) -> usize {
+pub unsafe fn signed_named_precondition(x: i8, limit: usize) -> usize {
     let mut i = 0;
     #[rapx::loop_requires(x == 0)]
     #[rapx::loop_invariant(i <= limit)]
@@ -189,12 +191,37 @@ pub fn signed_named_call_contract(limit: usize) {
     unsafe { require_below_minus_one(0) };
 }
 
-#[rapx::requires(ValidNum(limit < 4), kind = "precond")]
-pub fn count_with_bound(limit: usize) {
+pub fn count_with_bound(requested: usize) {
+    let limit = if requested < 4 { requested } else { 3 };
     let mut i = 0;
     #[rapx::loop_invariant(i <= limit)]
     while i < limit {
         i += 1;
     }
     unsafe { require_less_than_four(i) };
+}
+
+/// # Safety
+/// `limit` must be less than four for the final call.
+#[rapx::requires(ValidNum(limit < 4), kind = "precond")]
+pub unsafe fn count_with_caller_bound(limit: usize) {
+    let mut i = 0;
+    #[rapx::loop_invariant(i <= limit)]
+    while i < limit {
+        i += 1;
+    }
+    unsafe { require_less_than_four(i) };
+}
+
+// Negative control: a safe caller can pass 4. The annotation alone cannot
+// establish the loop's entry requirement.
+#[rapx::requires(ValidNum(limit < 4), kind = "precond")]
+pub fn safe_requires_does_not_bound_input(limit: usize) -> usize {
+    let mut i = 0;
+    #[rapx::loop_requires(limit < 4)]
+    #[rapx::loop_invariant(i <= limit)]
+    while i < limit {
+        i += 1;
+    }
+    i
 }
