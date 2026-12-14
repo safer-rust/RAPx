@@ -63,6 +63,9 @@ iteration. Each normal exit continues with its own state. A claim such as
 The induction backend currently handles one single-entry scalar loop in a
 function and direct numeric call-site obligations. Memory effects, ambiguous
 source bindings, unsupported MIR, and exhausted budgets give `UNKNOWN`.
+Function preconditions used by induction must be direct `ValidNum` comparisons
+between scalar parameters or integer literals. A named constant or inherited
+clause cannot supply an entry assumption or certify a call in this backend.
 `--debug-contracts` prints the source location, MIR header and bound predicates.
 See the [executable examples](rapx/tests/verify_units/loop_invariant_01/src/lib.rs).
 

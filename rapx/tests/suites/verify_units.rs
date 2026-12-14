@@ -24,7 +24,7 @@ fn assert_result_counts(output: &str, expected: [usize; 3]) {
 fn loop_invariant_induction() {
     for args in [CMD_VERIFY_REPEAT_0, CMD_VERIFY_REPEAT_2] {
         let output = run_with_args("verify_units/loop_invariant_01", args);
-        for function in ["count_to_limit", "early_exit", "checkpoint_inside"] {
+        for function in ["count_to_limit", "early_exit", "checkpoint_inside", "count_with_bound"] {
             assert_function_result(&output, function, "SOUND");
             let block = extract_block_after(&output, &format!("function: {function}"));
             assert_contain(block, "loop induction:");
@@ -40,6 +40,8 @@ fn loop_invariant_induction() {
             ("heap_outside_fragment", "unsupported"),
             ("two_nested_loops", "loop header"),
             ("shadowed_binding", "shadowed"),
+            ("signed_named_precondition", "loop_requires (entry)"),
+            ("signed_named_call_contract", "`NEGATIVE_ONE` is not a direct scalar parameter"),
         ] {
             assert_function_result(&output, function, "UNKNOWN");
             let block = extract_block_after(&output, &format!("function: {function}"));

@@ -9,7 +9,7 @@ use rustc_hir::{
 };
 use rustc_middle::{
     mir::{Body, Local, VarDebugInfoContents},
-    ty::TyCtxt,
+    ty::{Ty, TyCtxt},
 };
 use rustc_span::Span;
 use syn::{Expr, Token, parse::Parser, punctuated::Punctuated};
@@ -24,14 +24,14 @@ pub(crate) struct LoopSpec {
     pub ensures: Vec<Predicate>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Predicate {
     pub lhs: Term,
     pub op: RelOp,
     pub rhs: Term,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Term {
     Local(Local),
     Const(i128),
@@ -185,7 +185,7 @@ pub(crate) fn collect<'tcx>(
         for term in terms {
             let predicate =
                 comparison(&term, |name| bind(tcx, body, source, &bindings, expr, name))?;
-            check_types(tcx, body, predicate)?;
+            check_types(tcx, predicate, |local| body.local_decls[local].ty)?;
             into.push(predicate);
         }
     }
@@ -265,7 +265,7 @@ fn strip_parens(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn comparison(
+pub(super) fn comparison(
     expr: &Expr,
     bind: impl Fn(&str) -> Result<Local, String>,
 ) -> Result<Predicate, String> {
@@ -320,11 +320,15 @@ fn comparison(
     })
 }
 
-fn check_types<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Predicate) -> Result<(), String> {
+pub(super) fn check_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    p: Predicate,
+    ty_of: impl Fn(Local) -> Ty<'tcx>,
+) -> Result<(), String> {
     let mut ty = None;
     for term in [p.lhs, p.rhs] {
         if let Term::Local(local) = term {
-            let current = body.local_decls[local].ty;
+            let current = ty_of(local);
             if !current.is_integral() || ty.is_some_and(|left| left != current) {
                 return Err("loop comparison requires operands of the same integer type".into());
             }

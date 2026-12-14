@@ -2,6 +2,7 @@
 //! base case and the frame. Only a proved invariant is used on backedges.
 
 use super::cfg::LoopCfg;
+use super::formals;
 use super::spec::{LoopSpec, Predicate, Term};
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::contract::{
@@ -297,77 +298,46 @@ impl<'z, 'tcx> Engine<'_, 'z, 'tcx> {
         Ok(())
     }
 
-    fn valid_num(
-        &self,
-        state: &State<'z>,
-        property: &Property<'tcx>,
-        args: Option<&[Operand<'tcx>]>,
-    ) -> Checked<Vec<Bool<'z>>> {
-        let Property::Atom(atom) = property else {
-            return Err("expected an atomic ValidNum property".into());
-        };
-        let [PropertyArg::Predicates(predicates)] = atom.args.as_slice() else {
-            return Err("expected numeric predicates".into());
-        };
-        if atom.kind != PropertyKind::ValidNum
-            || atom.contract_kind != ContractKind::Precond
-            || predicates.is_empty()
-        {
-            return Err(format!("unsupported scalar property {:?}", atom.kind));
-        }
-        let eval = |expr: &ContractExpr<'tcx>| match expr {
-            ContractExpr::Const(c) => Ok(u128_term(self.z3, *c)),
-            ContractExpr::Place(p) if p.projections.is_empty() => {
-                let i = match p.base {
-                    PlaceBase::Arg(i) => i,
-                    PlaceBase::Local(index) => mir_utils::arg_of_local(
-                        Local::from_usize(index),
-                        args.map_or(self.body.arg_count, <[Operand<'tcx>]>::len),
-                    )
-                    .ok_or("ValidNum refers to a non-parameter local")?,
-                    PlaceBase::Return => return Err("return place in a precondition".into()),
-                };
-                if let Some(args) = args {
-                    self.number(state, args.get(i).ok_or("missing call operand")?)
-                } else {
-                    let arg = self
-                        .body
-                        .args_iter()
-                        .nth(i)
-                        .ok_or("missing function parameter")?;
-                    match state.locals.get(&arg) {
-                        Some(Value::Number(n)) => Ok(n.clone()),
-                        _ => Err("non-scalar function parameter".into()),
-                    }
-                }
-            }
-            _ => Err("unsupported expression in ValidNum".into()),
-        };
-        predicates
-            .iter()
-            .map(|p| Ok(compare(p.op, eval(&p.lhs)?, eval(&p.rhs)?)))
-            .collect()
-    }
-
     fn checkpoints(&self, state: &State<'z>, bb: BasicBlock, index: usize) -> Checked<()> {
         for cp in self
             .target
             .all_checkpoints()
             .filter(|cp| cp.block == bb && cp.stmt_index == index)
         {
-            let properties = self.target.properties_for_callsite(cp);
-            if cp.callee.is_none() || properties.is_empty() {
-                return Err(format!("no supported scalar contract at {bb:?}[{index}]"));
+            let block = &self.body.basic_blocks[bb];
+            let Some(callee) = cp.callee else {
+                return Err(format!("unresolved scalar checkpoint at {bb:?}[{index}]"));
+            };
+            let TerminatorKind::Call { func, args, .. } = &block.rapx_terminator().kind else {
+                return Err(format!("expected a scalar call at {bb:?}[{index}]"));
+            };
+            if index != block.statements.len() || mir_utils::dep_callee_def_id(func) != Some(callee)
+            {
+                return Err(format!(
+                    "checkpoint is not the direct call at {bb:?}[{index}]"
+                ));
             }
-            for property in properties {
-                for goal in self.valid_num(state, property, Some(&cp.args))? {
-                    self.prove(state, goal, "ValidNum", bb).map_err(|reason| {
+            let declared = formals::declared(self.tcx, callee)?;
+            match_contracts(
+                &declared,
+                self.target.properties_for_callsite(cp),
+                args.len(),
+            )?;
+            let mut formals = State::default();
+            for (i, arg) in args.iter().enumerate() {
+                let actual = self.number(state, &arg.node)?;
+                formals
+                    .locals
+                    .insert(Local::from_usize(i + 1), Value::Number(actual));
+            }
+            for predicate in &declared {
+                self.prove(state, self.predicate(&formals, predicate)?, "ValidNum", bb)
+                    .map_err(|reason| {
                         format!(
                             "{reason} (call to {}, statement {index})",
                             cp.callee_name(self.tcx)
                         )
                     })?;
-                }
             }
         }
         Ok(())
@@ -378,10 +348,12 @@ impl<'z, 'tcx> Engine<'_, 'z, 'tcx> {
         for arg in self.body.args_iter() {
             self.fresh(&mut initial, arg)?;
         }
-        for p in &self.target.caller_requires {
-            // Dropping an unsupported function precondition widens entry.
-            if let Ok(facts) = self.valid_num(&initial, p, None) {
-                initial.premises.extend(facts);
+        // Only directly declared, source-bound preconditions may narrow entry.
+        // Importing a guessed integer constant could make the initial state empty.
+        if let Ok(declared) = formals::declared(self.tcx, self.target.def_id) {
+            for predicate in &declared {
+                let fact = self.predicate(&initial, predicate)?;
+                initial.premises.push(fact);
             }
         }
         let mut work = vec![(START_BLOCK, false, initial)];
@@ -490,6 +462,70 @@ impl<'z, 'tcx> Engine<'_, 'z, 'tcx> {
             }
         }
         Ok(())
+    }
+}
+
+/// Require a one-to-one match, including multiplicity, between the actual
+/// safety obligations at this call and the predicates read from its declaration.
+/// The shared resolver's output is used only to reject mismatches. All solver
+/// terms are built from the independently bound declaration.
+fn match_contracts(
+    declared: &[Predicate],
+    collected: &[Property<'_>],
+    arity: usize,
+) -> Checked<()> {
+    if declared.is_empty() || collected.is_empty() {
+        return Err("no direct scalar ValidNum declaration for this checkpoint".into());
+    }
+    let term = |expr: &ContractExpr<'_>| match expr {
+        ContractExpr::Const(c) => i128::try_from(*c).ok().map(Term::Const),
+        ContractExpr::Unary {
+            op: crate::contract::UnaryOp::Neg,
+            expr,
+        } => match &**expr {
+            ContractExpr::Const(c) => i128::try_from(*c).ok().map(|i| Term::Const(-i)),
+            _ => None,
+        },
+        ContractExpr::Place(p) if p.projections.is_empty() => match p.base {
+            PlaceBase::Arg(i) if i < arity => Some(Term::Local(Local::from_usize(i + 1))),
+            PlaceBase::Local(i) if (1..=arity).contains(&i) => {
+                Some(Term::Local(Local::from_usize(i)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut remaining = declared.to_vec();
+    for prop in collected {
+        let Property::Atom(atom) = prop else {
+            return Err("unsupported compound checkpoint property".into());
+        };
+        let [PropertyArg::Predicates(predicates)] = atom.args.as_slice() else {
+            return Err("expected numeric checkpoint predicates".into());
+        };
+        if atom.kind != PropertyKind::ValidNum
+            || atom.contract_kind != ContractKind::Precond
+            || predicates.is_empty()
+        {
+            return Err(format!("unsupported scalar property {:?}", atom.kind));
+        }
+        for p in predicates {
+            let item = Predicate {
+                lhs: term(&p.lhs).ok_or("unsupported checkpoint operand")?,
+                op: p.op,
+                rhs: term(&p.rhs).ok_or("unsupported checkpoint operand")?,
+            };
+            let i = remaining
+                .iter()
+                .position(|x| *x == item)
+                .ok_or("checkpoint differs from the declared ValidNum")?;
+            remaining.swap_remove(i);
+        }
+    }
+    if remaining.is_empty() {
+        Ok(())
+    } else {
+        Err("incomplete set of checkpoint properties".into())
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod cfg;
 mod engine;
+mod formals;
 pub(super) mod spec;
 
 use super::target::FunctionTarget;

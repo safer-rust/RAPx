@@ -160,3 +160,41 @@ pub fn shadowed_binding(n: usize) -> usize {
     }
     i
 }
+
+const NEGATIVE_ONE: i8 = -1;
+
+// The entry precondition has a witness, x = -1. Interpreting its raw bits
+// as 255 would make the entry unreachable and prove a false requirement.
+#[rapx::requires(ValidNum(x == NEGATIVE_ONE), kind = "precond")]
+pub fn signed_named_precondition(x: i8, limit: usize) -> usize {
+    let mut i = 0;
+    #[rapx::loop_requires(x == 0)]
+    #[rapx::loop_invariant(i <= limit)]
+    while i < limit {
+        i += 1;
+    }
+    i
+}
+
+#[rapx::requires(ValidNum(_x <= _x), kind = "precond")]
+#[rapx::requires(ValidNum(_x < NEGATIVE_ONE), kind = "precond")]
+unsafe fn require_below_minus_one(_x: i8) {}
+
+pub fn signed_named_call_contract(limit: usize) {
+    let mut i = 0;
+    #[rapx::loop_invariant(i <= limit)]
+    while i < limit {
+        i += 1;
+    }
+    unsafe { require_below_minus_one(0) };
+}
+
+#[rapx::requires(ValidNum(limit < 4), kind = "precond")]
+pub fn count_with_bound(limit: usize) {
+    let mut i = 0;
+    #[rapx::loop_invariant(i <= limit)]
+    while i < limit {
+        i += 1;
+    }
+    unsafe { require_less_than_four(i) };
+}
