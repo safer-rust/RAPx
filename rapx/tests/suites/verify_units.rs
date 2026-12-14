@@ -585,6 +585,9 @@ sound_tests_multi! {
     // `get_disjoint_unchecked_mut`, with every index type it takes.
     inbound_sound_14: "verify_units/inbound_sound_14" => [
         "sound_raw_slice_at",
+        "sound_index_array_elements",
+        "sound_range_array_clone",
+        "sound_disjoint_indices",
     ],
 }
 
@@ -644,6 +647,7 @@ unsound_tests_multi! {
         "unsound_raw_slice_next" => "InBound",
         "unsound_const_raw_slice_next" => "InBound",
         "unsound_disjoint_next" => "InBound",
+        "unsound_first_with_empty_ranges" => "InBound",
     ],
 }
 

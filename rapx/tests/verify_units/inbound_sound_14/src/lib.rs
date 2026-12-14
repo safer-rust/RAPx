@@ -4,10 +4,52 @@
 
 // Regression for https://github.com/safer-rust/RAPx/issues/ISSUE
 
+use std::mem::MaybeUninit;
+use std::ops::Range;
+
 // An in-bounds index through a raw slice pointer.
 #[rapx::verify]
 #[rapx::requires(InBound(s, i))]
 pub unsafe fn sound_raw_slice_at(s: &mut [u32], i: usize) -> &mut u32 {
     let p: *mut [u32] = s;
     unsafe { &mut *p.get_unchecked_mut(i) }
+}
+
+// Each element of an in-bounds index array is in bounds, however it is read.
+#[rapx::verify]
+#[rapx::requires(InBound(s, a))]
+pub unsafe fn sound_index_array_elements(s: &[u32], a: [usize; 2]) -> u32 {
+    let first = a[0];
+    let second = unsafe { *a.get_unchecked(1) };
+    unsafe {
+        s.get_unchecked(first)
+            .wrapping_add(*s.get_unchecked(second))
+    }
+}
+
+// A range element read by `clone`, whose body runs inlined.
+#[rapx::verify]
+#[rapx::requires(InBound(s, a))]
+pub unsafe fn sound_range_array_clone(s: &[u32], a: [Range<usize>; 2]) -> &[u32] {
+    unsafe { s.get_unchecked(a[1].clone()) }
+}
+
+// The body of `get_disjoint_unchecked_mut` with an index array.
+#[rapx::verify]
+#[rapx::requires(InBound(s, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn sound_disjoint_indices(s: &mut [u32], indices: [usize; 2]) -> [&mut u32; 2] {
+    let slice: *mut [u32] = s;
+    let mut arr: MaybeUninit<[&mut u32; 2]> = MaybeUninit::uninit();
+    let arr_ptr = arr.as_mut_ptr();
+    unsafe {
+        for i in 0..2 {
+            let idx = indices.get_unchecked(i).clone();
+            arr_ptr
+                .cast::<&mut u32>()
+                .add(i)
+                .write(&mut *slice.get_unchecked_mut(idx));
+        }
+        arr.assume_init()
+    }
 }

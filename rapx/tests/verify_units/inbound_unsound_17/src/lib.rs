@@ -5,6 +5,7 @@
 // Regression for https://github.com/safer-rust/RAPx/issues/ISSUE
 
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
 // `i + 1` can be `s.len()`. `get_unchecked_mut` on a raw slice pointer needs
 // an in-bounds index.
@@ -41,4 +42,12 @@ pub unsafe fn unsound_disjoint_next(s: &mut [u32], indices: [usize; 2]) -> [&mut
         }
         arr.assume_init()
     }
+}
+
+// In-bounds ranges can all be empty, so `s` can be empty.
+#[rapx::verify]
+#[rapx::requires(InBound(s, ranges))]
+pub unsafe fn unsound_first_with_empty_ranges(s: &[u32], ranges: [Range<usize>; 2]) -> &u32 {
+    let _ = ranges;
+    unsafe { s.get_unchecked(0) }
 }
