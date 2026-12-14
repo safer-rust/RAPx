@@ -12,7 +12,6 @@ mod conditional_ensures;
 pub(crate) mod config;
 mod display;
 mod function_verifier;
-#[cfg(test)]
 mod loop_contracts;
 mod loop_handling;
 mod marker_trait;
@@ -62,6 +61,7 @@ pub(crate) struct VerifyDriver<'tcx> {
 
 #[derive(Default)]
 struct FunctionVerdicts<'tcx> {
+    loop_proof: Option<Result<String, String>>,
     results: Vec<PropertyCheckResult<'tcx>>,
     has_obligations: bool,
     missing_target_contract: bool,
@@ -137,6 +137,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             target.body.is_some() && (!target.array_length_limited || type_limited);
         limits.array_length_limited |= target.array_length_limited;
         FunctionVerdicts {
+            loop_proof: None,
             results: all_results,
             has_obligations: !no_obligations,
             missing_target_contract: false,
@@ -162,6 +163,11 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 &collector.function_targets,
                 &collector.trait_targets,
             );
+            let mut annotated: Vec<_> = collector.annotated_loops.iter().copied().collect();
+            annotated.sort_by_key(|id| self.tcx.def_path_str(*id));
+            for def_id in annotated {
+                loop_contracts::describe(self.tcx, def_id);
+            }
             return;
         }
 
@@ -184,10 +190,21 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     .missing_target_contract = true;
                 continue;
             }
-            // A function is monomorphized because a trait call may lose dataflow
-            // without its implementation. Contracts may still model that call, so
-            // the generic body is verified first. If it is proved SOUND, the proof
-            // holds for every implementation, and the instances are not needed.
+            if collector.annotated_loops.contains(&target.def_id) {
+                // Verify the source body once. A bounded sample of monomorphizations
+                // or loop prefixes cannot discharge a universal loop contract.
+                let entry = function_verdicts.entry(target.def_id).or_default();
+                entry.loop_proof.get_or_insert_with(|| {
+                    if target.body.is_none() {
+                        loop_contracts::verify(self.tcx, target, self.config.path_limit())
+                    } else {
+                        let generic = collector.build_function_target(target.def_id, None);
+                        loop_contracts::verify(self.tcx, &generic, self.config.path_limit())
+                    }
+                });
+                continue;
+            }
+            // Proving the generic body discharges every monomorphization.
             if generic_attempts.get(&target.def_id) == Some(&true) {
                 continue;
             }
@@ -233,6 +250,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         ordered.sort_by_key(|d| self.tcx.def_path_str(*d));
         for def_id in ordered {
             let FunctionVerdicts {
+                loop_proof,
                 results: all_results,
                 has_obligations,
                 missing_target_contract,
@@ -249,6 +267,20 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 continue;
             }
 
+            if let Some(proof) = loop_proof {
+                rap_info!("[rapx::verify] function: {target_path}");
+                match proof {
+                    Ok(detail) => {
+                        rap_info!("  loop induction: {detail}");
+                        rap_info!(green, "  result: SOUND");
+                    }
+                    Err(detail) => {
+                        rap_warn!("  loop induction: {detail}");
+                        rap_warn!("  result: UNKNOWN (loop proof incomplete)");
+                    }
+                }
+                continue;
+            }
             if all_results.is_empty() && !limits.path_limited {
                 if !has_obligations {
                     rap_info!("============================================================");
@@ -316,6 +348,12 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     }
                     if clauses.is_empty() || !self.tcx.is_mir_available(item.def_id) {
                         rap_warn!("      result: UNKNOWN (contract or MIR unavailable)");
+                        continue;
+                    }
+                    if loop_contracts::spec::has_contract(self.tcx, item.def_id) {
+                        rap_warn!(
+                            "      result: UNKNOWN (trait postconditions across an annotated loop are unsupported)"
+                        );
                         continue;
                     }
                     let target = collector.build_function_target(item.def_id, None);

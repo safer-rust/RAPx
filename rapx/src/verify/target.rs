@@ -635,6 +635,8 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     config: Rc<VerifyConfig>,
     crate_filter_matched: bool,
     module_filter_matched: bool,
+    /// Functions explicitly requesting induction at a loop.
+    pub(super) annotated_loops: HashSet<DefId>,
     /// All function targets to verify collected from the current crate.
     pub function_targets: Vec<FunctionTarget<'tcx>>,
     /// All struct targets to verify collected from the current crate.
@@ -654,6 +656,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             config,
             crate_filter_matched: false,
             module_filter_matched: false,
+            annotated_loops: HashSet::new(),
             function_targets: Vec::new(),
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
@@ -1157,7 +1160,8 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
 
     /// Collect verification targets from a function body.
     ///
-    /// Targeted mode requires `#[rapx::verify]`. Scan mode first checks HIR
+    /// A loop contract also requests verification of its enclosing function.
+    /// Scan mode first checks HIR
     /// for unsafe operations, struct invariants, or trait obligations before
     /// building the MIR target.
     fn visit_fn(
@@ -1168,13 +1172,16 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
         _: Span,
         id: LocalDefId,
     ) -> Self::Result {
-        if matches!(self.config.mode, VerifyMode::Targeted) && !has_rapx_verify_attr(self.tcx, id) {
+        let def_id = id.to_def_id();
+        let loop_contract = super::loop_contracts::spec::has_contract(self.tcx, def_id);
+        if matches!(self.config.mode, VerifyMode::Targeted)
+            && !has_rapx_verify_attr(self.tcx, id)
+            && !loop_contract
+        {
             return;
         }
 
-        let def_id = id.to_def_id();
-
-        if let rustc_hir::def::DefKind::Fn = self.tcx.def_kind(def_id) {
+        if !loop_contract && let rustc_hir::def::DefKind::Fn = self.tcx.def_kind(def_id) {
             let fn_sig = self.tcx.fn_sig(def_id).skip_binder();
             if matches!(
                 fn_sig.output().skip_binder().kind(),
@@ -1184,7 +1191,8 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             }
         }
 
-        if !matches!(self.config.mode, VerifyMode::Targeted)
+        if !loop_contract
+            && !matches!(self.config.mode, VerifyMode::Targeted)
             && !hir_contains_unsafe(self.tcx, body_id)
             && !function_has_rapx_struct_invariant(self.tcx, def_id)
             && !function_has_trait_ensurance(self.tcx, def_id)
@@ -1202,12 +1210,16 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
         }
         self.module_filter_matched = true;
 
+        if loop_contract {
+            self.annotated_loops.insert(def_id);
+        }
         let function_targets = self.build_function_targets(def_id);
 
         match self.config.mode {
             VerifyMode::Targeted => {}
             VerifyMode::Scan => {
-                if let Some(first) = function_targets.first()
+                if !loop_contract
+                    && let Some(first) = function_targets.first()
                     && first.checkpoints.is_empty()
                     && first.raw_ptr_deref_checks.is_empty()
                     && first.static_mut_checks.is_empty()
