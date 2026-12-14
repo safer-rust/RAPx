@@ -10,7 +10,7 @@ use rustc_middle::{
     ty::{EarlyBinder, Instance, Ty, TyKind},
 };
 use z3::ast::{Bool, Int};
-use z3::{Params, SatResult, Solver, Tactic};
+use z3::{Params, SatResult, Solver};
 
 use super::state::{AllocId, MemoryContent, VmExecutor, VmValue};
 use crate::compat::{FxHashMap, FxHashSet, Spanned};
@@ -29,37 +29,20 @@ enum InlineStep<'z3, 'tcx> {
     Incomplete,
 }
 
-fn check_inline_return(solver: &Solver<'_>) -> SatResult {
-    let ctx = solver.get_context();
-    // Eliminate constant-modulus terms before linear arithmetic solving. The
-    // default solver still handles goals outside this strategy's work budget.
-    let arithmetic = Tactic::new(ctx, "simplify")
-        .and_then(&Tactic::new(ctx, "propagate-values"))
-        .and_then(&Tactic::new(ctx, "solve-eqs"))
-        .and_then(&Tactic::new(ctx, "purify-arith"))
-        .and_then(&Tactic::new(ctx, "qflia"))
-        .solver();
-    let mut params = Params::new(ctx);
-    params.set_u32("rlimit", 150_000);
-    arithmetic.set_params(&params);
-    for assertion in solver.get_assertions() {
-        arithmetic.assert(&assertion);
-    }
-    match arithmetic.check() {
-        SatResult::Unknown => solver.check(),
-        result => result,
-    }
-}
-
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    fn inline_feasibility_solver(&self) -> Solver<'z3> {
+    fn inline_feasibility(&self) -> SatResult {
         let solver = Solver::new(self.z3_ctx);
         if self.path_state.memory_events.is_some() {
             let mut params = Params::new(self.z3_ctx);
             params.set_u32("timeout", crate::limit::SAFEDROP_INLINE_TIMEOUT_MS);
             solver.set_params(&params);
         }
-        solver
+        if self.path_state.inline.symbolic_generic_const_inline {
+            self.assert_path_constraints(&solver);
+        } else {
+            self.assert_query_constraints(&solver);
+        }
+        super::solver::check_inline(&solver)
     }
 
     pub(crate) fn inline_truncated(&self) -> bool {
@@ -248,7 +231,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let solver = Solver::new(self.z3_ctx);
         self.assert_all(&solver);
         solver.assert(&coverage.not());
-        if solver.check() != SatResult::Unsat {
+        if super::solver::check(&solver) != SatResult::Unsat {
             return None;
         }
         let mut result = None;
@@ -742,13 +725,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         {
                             continue;
                         }
-                        let solver = candidate.inline_feasibility_solver();
-                        if candidate.path_state.inline.symbolic_generic_const_inline {
-                            candidate.assert_path_constraints(&solver);
-                        } else {
-                            candidate.assert_all(&solver);
-                        }
-                        match solver.check() {
+                        match candidate.inline_feasibility() {
                             SatResult::Sat => feasible.push((target, candidate)),
                             SatResult::Unknown => return InlineStep::Incomplete,
                             SatResult::Unsat => {}
@@ -836,19 +813,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let terminator = &bb_data.rapx_terminator();
             match &terminator.kind {
                 TerminatorKind::Goto { target, .. } => pending.push((state, *target, visited)),
-                TerminatorKind::Return => {
-                    let solver = state.inline_feasibility_solver();
-                    if state.path_state.inline.symbolic_generic_const_inline {
-                        state.assert_path_constraints(&solver);
-                    } else {
-                        state.assert_all(&solver);
-                    }
-                    match check_inline_return(&solver) {
-                        SatResult::Sat => returns.push(state),
-                        SatResult::Unknown => return None,
-                        SatResult::Unsat => {}
-                    }
-                }
+                TerminatorKind::Return => match state.inline_feasibility() {
+                    SatResult::Sat => returns.push(state),
+                    SatResult::Unknown => return None,
+                    SatResult::Unsat => {}
+                },
                 TerminatorKind::Assert { target, .. } => {
                     if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
                         .continues()
@@ -888,13 +857,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         {
                             continue;
                         }
-                        let solver = candidate.inline_feasibility_solver();
-                        if candidate.path_state.inline.symbolic_generic_const_inline {
-                            candidate.assert_path_constraints(&solver);
-                        } else {
-                            candidate.assert_all(&solver);
-                        }
-                        match solver.check() {
+                        match candidate.inline_feasibility() {
                             SatResult::Sat => pending.push((candidate, target, visited.clone())),
                             SatResult::Unknown => return None,
                             SatResult::Unsat => {}
@@ -983,7 +946,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 TerminatorKind::Return => {
                     let solver = Solver::new(state.z3_ctx);
                     state.assert_all(&solver);
-                    if solver.check() == SatResult::Sat {
+                    if super::solver::check(&solver) == SatResult::Sat {
                         for id in candidates {
                             if state.allocation_needs_write(*id) {
                                 found.insert(*id);

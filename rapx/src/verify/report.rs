@@ -10,6 +10,7 @@ use crate::verify::checkpoint::CheckpointLocation;
 /// Incomplete coverage of a verification target, separate from property results.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VerificationLimits {
+    pub timed_out: bool,
     pub path_limited: bool,
     pub mono_limited: bool,
     pub array_length_limited: bool,
@@ -17,6 +18,7 @@ pub(crate) struct VerificationLimits {
 
 impl VerificationLimits {
     pub(crate) fn merge(&mut self, other: Self) {
+        self.timed_out |= other.timed_out;
         self.path_limited |= other.path_limited;
         self.mono_limited |= other.mono_limited;
         self.array_length_limited |= other.array_length_limited;

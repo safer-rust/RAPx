@@ -157,5 +157,41 @@ pub(crate) const VM_PREFIX_STRIDE: usize = 16;
 // SMT solver
 // ─────────────────────────────────────────────────────────────────────────────
 
+use std::time::Instant;
+
+/// A single clock shared by all repeat rounds and exit checks for a target.
+#[derive(Clone, Copy)]
+pub(crate) struct TargetBudget {
+    started: Instant,
+    seconds: u64,
+}
+
+impl TargetBudget {
+    pub(crate) fn new(seconds: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            seconds,
+        }
+    }
+
+    pub(crate) fn elapsed(self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        self.seconds != 0 && self.elapsed().as_secs() >= self.seconds
+    }
+}
+
+/// Z3 work units per arithmetic tactic, independent of wall-clock time.
+pub(crate) const Z3_ARITH_RLIMIT: u32 = 150_000;
+/// Work units per speculative bit-vector conversion query.
+pub(crate) const Z3_CONVERSION_RLIMIT: u32 = 50_000;
+/// Work units for proving a bound with a symbolic divisor.
+pub(crate) const Z3_DIVISION_RLIMIT: u32 = 3_000_000;
+
+/// Cooperative time budget for one verification target, in seconds.
+pub(crate) const VERIFY_TARGET_TIMEOUT_SECS: u64 = 60;
+
 /// Timeout for a Z3 context, in milliseconds.
 pub(crate) const Z3_TIMEOUT_MS: u64 = 10_000;

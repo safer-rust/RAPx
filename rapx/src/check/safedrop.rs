@@ -23,8 +23,18 @@ impl<'tcx> SafeDrop<'tcx> {
 
     pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>) {
         let mut path_analyzer = PathAnalyzer::new(self.tcx, false);
-        for def_id in CheckTargetCollector::new(self.tcx, filter).safedrop_targets() {
+        let targets = CheckTargetCollector::new(self.tcx, filter).safedrop_targets();
+        let target_count = targets.len();
+        for (index, def_id) in targets.into_iter().enumerate() {
+            let progress = index + 1;
+            let target_path = self.tcx.def_path_str(def_id);
+            rap_info!("[rapx::check] SafeDrop [{progress}/{target_count}] Checking {target_path}");
+            let started = std::time::Instant::now();
             query_safedrop(self.tcx, def_id, &mut path_analyzer);
+            rap_info!(
+                "[rapx::check] SafeDrop [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
+                started.elapsed().as_secs_f64()
+            );
         }
     }
 }

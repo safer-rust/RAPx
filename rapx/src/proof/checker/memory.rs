@@ -222,7 +222,7 @@ impl PropertyChecker {
             solver.push();
             vm_state.assert_all(&solver);
             solver.assert(&known_align.lt(&align));
-            let r = solver.check();
+            let r = crate::vm::solver::check(&solver);
             solver.pop(1);
             // `align_n` is only a *lower bound* on the value's alignment: even
             // when `align_n >= align` is satisfiable (not implied), the pointer
@@ -347,7 +347,7 @@ impl PropertyChecker {
         };
         let negated = operand.rem(&align_term)._eq(&vm_state.int(0)).not();
         local.assert(&negated);
-        let r = match local.check() {
+        let r = match crate::vm::solver::check(&local) {
             z3::SatResult::Sat
                 if value.provenance.is_none()
                     && value.facts.align_n.is_none()
@@ -411,7 +411,7 @@ impl PropertyChecker {
         vm_state.assert_path_constraints(&solver);
         let align_term = vm_state.int(align);
         solver.assert(&value.z3_term.rem(&align_term)._eq(&vm_state.int(0)).not());
-        let r = solver.check() == SatResult::Unsat;
+        let r = crate::vm::solver::check(&solver) == SatResult::Unsat;
         solver.pop(1);
         r
     }
@@ -680,7 +680,7 @@ impl PropertyChecker {
             solver.push();
             vm_state.assert_all(&solver);
             solver.assert(&access.le(&field_size).not());
-            let r = match solver.check() {
+            let r = match crate::vm::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -776,7 +776,7 @@ impl PropertyChecker {
         solver.push();
         vm_state.assert_all(&solver);
         solver.assert(&negated);
-        let r = match solver.check() {
+        let r = match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => on_sat,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),

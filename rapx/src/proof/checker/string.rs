@@ -21,13 +21,12 @@ impl PropertyChecker {
         if let Some(value) = term.simplify().as_u64() {
             return Some(value);
         }
-        if solver.check() != SatResult::Sat {
-            return None;
-        }
-        let value = solver.get_model()?.eval(term, true)?.as_u64()?;
+        let value = crate::vm::solver::model(solver)?
+            .eval(term, true)?
+            .as_u64()?;
         solver.push();
         solver.assert(&term._eq(&Int::from_u64(ctx, value)).not());
-        let unique = solver.check() == SatResult::Unsat;
+        let unique = crate::vm::solver::check(solver) == SatResult::Unsat;
         solver.pop(1);
         unique.then_some(value)
     }
@@ -64,7 +63,7 @@ impl PropertyChecker {
 
         solver.push();
         solver.assert(&valid);
-        let r = solver.check();
+        let r = crate::vm::solver::check(solver);
         let unknown_reason = (r == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
         solver.pop(1);
         if r == SatResult::Unsat {
@@ -75,7 +74,7 @@ impl PropertyChecker {
         }
         solver.push();
         solver.assert(&valid.not());
-        let r = solver.check();
+        let r = crate::vm::solver::check(solver);
         let unknown_reason = (r == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
         solver.pop(1);
         match r {

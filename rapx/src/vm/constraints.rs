@@ -2,11 +2,11 @@
 
 use rustc_middle::{mir::Local, ty::Ty};
 use z3::{
-    SatResult, Solver,
-    ast::{Ast, Bool, Int},
+    DeclKind, SatResult, Solver,
+    ast::{Ast, Bool, Dynamic, Int},
 };
 
-use super::{VmExecutor, integer, value::VmValue};
+use super::{VmExecutor, integer, state::Allocation, value::VmValue};
 use crate::compat::{FxHashMap, FxHashSet};
 
 /// Accumulated solver state for the current path.
@@ -57,19 +57,62 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Assert path conditions and invariant constraints into a solver.
-    pub(crate) fn assert_all(&self, solver: &z3::Solver<'z3>) {
+    pub(crate) fn assert_all(&self, solver: &Solver<'z3>) {
         self.assert_path_constraints(solver);
+        let zero = self.int(0);
         for unit in &self.path_state.mem_units {
             let alloc = &unit.allocation;
-            if !alloc.is_raw_storage() {
-                solver.assert(&alloc.base._eq(&self.int(0)).not());
+            solver.assert(&alloc.size.ge(&zero));
+            assert_address(solver, alloc, &zero, alloc.align.simplify().as_u64());
+        }
+        self.assert_locals(solver);
+    }
+
+    /// Only for complete feasibility queries. A later property could refer
+    /// to an address that is independent of the current path.
+    pub(crate) fn assert_query_constraints(&self, solver: &Solver<'z3>) {
+        self.assert_path_constraints(solver);
+        self.assert_locals(solver);
+        let zero = self.int(0);
+        let aligns = &self.path_state.constraints.term_caches.aligns;
+        let mut deferred = Vec::new();
+        for unit in &self.path_state.mem_units {
+            let alloc = &unit.allocation;
+            if alloc.size.as_u64().is_none() {
+                solver.assert(&alloc.size.ge(&zero));
             }
-            solver.assert(&alloc.size.ge(&self.int(0)));
-            if alloc.align.simplify().as_u64() != Some(1) {
-                solver.assert(&alloc.base.rem(&alloc.align)._eq(&self.int(0)));
+            let align = alloc.align.simplify().as_u64();
+            // Cached symbolic alignments are constrained to be positive by align_sym.
+            let positive = match align {
+                Some(n) => n > 0,
+                None => aligns.values().any(|a| a == &alloc.align),
+            };
+            if positive
+                && alloc.base.is_const()
+                && alloc.base.decl().kind() == DeclKind::UNINTERPRETED
+            {
+                deferred.push((alloc, align));
+            } else {
+                assert_address(solver, alloc, &zero, align);
             }
         }
+        // Any omitted integer base can be assigned a positive common
+        // multiple of its positive alignments, even if several units share it.
+        if deferred.is_empty() {
+            return;
+        }
+        let referenced = super::solver::referenced_terms(solver);
+        for (alloc, align) in deferred {
+            if referenced
+                .as_ref()
+                .is_none_or(|terms| terms.contains(&Dynamic::from_ast(&alloc.base)))
+            {
+                assert_address(solver, alloc, &zero, align);
+            }
+        }
+    }
 
+    fn assert_locals(&self, solver: &Solver<'z3>) {
         // Whole values (`path == []`) and field values (`path == [i, ..]`) both
         // live in the memory-contents layer.  Field paths exclude the whole
         // value (see [`Self::field_paths`]), so assert the whole value and the
@@ -147,5 +190,19 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let max = self.int(0x10FFFF);
             solver.assert(&value.z3_term.le(&max));
         }
+    }
+}
+
+fn assert_address<'z3>(
+    solver: &Solver<'z3>,
+    alloc: &Allocation<'z3, '_>,
+    zero: &Int<'z3>,
+    align: Option<u64>,
+) {
+    if !alloc.is_raw_storage() {
+        solver.assert(&alloc.base._eq(zero).not());
+    }
+    if align != Some(1) {
+        solver.assert(&alloc.base.rem(&alloc.align)._eq(zero));
     }
 }

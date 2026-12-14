@@ -42,7 +42,7 @@ pub(crate) fn unsupported_reason(diagnostics: &Diagnostics) -> UnknownReason {
 pub(crate) fn check_negated<'z3>(solver: &Solver<'z3>, negated: &Bool<'z3>) -> CheckResult {
     solver.push();
     solver.assert(negated);
-    let result = match solver.check() {
+    let result = match crate::vm::solver::check(solver) {
         SatResult::Unsat => CheckResult::ProvedBySmt,
         SatResult::Sat => CheckResult::Failed,
         SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
@@ -105,7 +105,7 @@ fn reachable_solver<'z3>(
     let solver = Solver::new(state.z3_ctx);
     state.assert_path_constraints(&solver);
     let reachable = cache.reachability.get().unwrap_or_else(|| {
-        let result = solver.check();
+        let result = crate::vm::solver::check(&solver);
         if result != SatResult::Unknown {
             cache.reachability.set(Some(result));
         }

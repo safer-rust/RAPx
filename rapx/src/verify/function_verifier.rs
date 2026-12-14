@@ -26,6 +26,7 @@ use crate::util::{
 };
 
 use super::{
+    TargetBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
     path::PathExtractor,
@@ -56,6 +57,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Coverage limits reached while extracting this function's paths.
     pub(crate) fn limits(&self) -> VerificationLimits {
         VerificationLimits {
+            timed_out: false,
             path_limited: self.path_tree.is_truncated(),
             mono_limited: self.path_tree.is_trait_impl_limited(),
             array_length_limited: self.target.array_length_limited,
@@ -131,6 +133,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let mut limits = VerificationLimits::default();
         let mut extractor = None;
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
+            if cache.budget.expired() {
+                break;
+            }
             if target.properties_for_callsite(checkpoint).is_empty()
                 && !(checkpoint.kind == CheckpointKind::UnsafeCall && checkpoint.callee.is_none())
             {
@@ -190,7 +195,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Recheck all collected invariants at exits.
-    pub(crate) fn verify_invariants(&self) -> Vec<PropertyCheckResult<'tcx>> {
+    pub(crate) fn verify_invariants(&self, budget: TargetBudget) -> Vec<PropertyCheckResult<'tcx>> {
         let is_constructor = get_type(self.tcx, self.target.def_id) == FnKind::Constructor;
         let entry_facts: Vec<Property<'tcx>> = self
             .target
@@ -204,6 +209,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             &entry_facts,
             !is_constructor,
             "invariants",
+            budget,
         )
     }
 
@@ -214,6 +220,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     pub(crate) fn verify_postconditions(
         &self,
         clauses: &[EnsuresClause<'tcx>],
+        budget: TargetBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut groups: Vec<(&[Property<'tcx>], Vec<Property<'tcx>>)> = Vec::new();
         for clause in clauses {
@@ -227,6 +234,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         }
         let mut results = Vec::new();
         for (when, ensures) in groups {
+            if budget.expired() {
+                break;
+            }
             let entry_facts: Vec<Property<'tcx>> = self
                 .target
                 .caller_requires
@@ -240,6 +250,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 &entry_facts,
                 false,
                 "postconditions",
+                budget,
             ));
         }
         results
@@ -252,10 +263,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         entry_facts: &[Property<'tcx>],
         check_unwind: bool,
         label: &str,
+        budget: TargetBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut results = Vec::new();
         let z3_ctx = new_z3_context();
-        let mut cache = VmCache::new(&z3_ctx, self.tcx, self.target.def_id, self.target.body);
+        let mut cache = VmCache::new(
+            &z3_ctx,
+            self.tcx,
+            self.target.def_id,
+            self.target.body,
+            budget,
+        );
         for (checkpoint, tree) in self.build_exit_trees(check_unwind) {
             let all_paths = tree.to_vecs();
             let path_indices: FxHashMap<_, _> = all_paths
@@ -333,6 +351,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 }
             }
             for (path_index, path) in all_paths.iter().enumerate() {
+                if budget.expired() {
+                    return results;
+                }
                 let indices = &properties_by_path[path_index];
                 let selected: Vec<_> = indices
                     .iter()

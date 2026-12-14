@@ -88,6 +88,19 @@ impl IntLayout {
 
     /// Apply one of MIR's `BitAnd`, `BitOr`, or `BitXor` operations.
     pub(crate) fn bitwise<'z3>(self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+        // A low-bit mask is a remainder even when the input needs wrapping.
+        // Keep this common operation in integer arithmetic alongside bounds.
+        if !self.signed && op == BinOp::BitAnd {
+            for (value, mask) in [(lhs, rhs), (rhs, lhs)] {
+                if let Some(mask) = mask.simplify().as_u64() {
+                    let bits = mask.trailing_ones();
+                    if bits <= u32::from(self.bits) && mask.count_ones() == bits {
+                        let modulus = Int::from_u64(value.get_ctx(), mask) + 1_u64;
+                        return value.modulo(&modulus);
+                    }
+                }
+            }
+        }
         let left = BV::from_int(lhs, u32::from(self.bits));
         let right = BV::from_int(rhs, u32::from(self.bits));
         match op {
@@ -101,6 +114,20 @@ impl IntLayout {
 
     /// Shift a machine integer by an amount already known to be below its width.
     pub(crate) fn shift<'z3>(self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+        // Constant shifts stay linear. Wrap before unsigned division and
+        // after multiplication to match the machine width.
+        if !self.signed
+            && let Some(k) = rhs.simplify().as_u64()
+            && k < u64::from(self.bits)
+        {
+            let ctx = lhs.get_ctx();
+            let factor = Int::from_str(ctx, &(1_u128 << k).to_string()).expect("integer numeral");
+            return match op {
+                BinOp::Shr | BinOp::ShrUnchecked => self.wrap(ctx, lhs).div(&factor),
+                BinOp::Shl | BinOp::ShlUnchecked => self.wrap(ctx, &Int::mul(ctx, &[lhs, &factor])),
+                _ => unreachable!("non-shift operation: {op:?}"),
+            };
+        }
         let value = BV::from_int(lhs, u32::from(self.bits));
         let amount = BV::from_int(rhs, u32::from(self.bits));
         match op {
@@ -384,6 +411,44 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn constrain_integer_input(&mut self, term: &Int<'z3>, ty: Ty<'tcx>) {
         if let Some(layout) = self.integer_layout(ty) {
             self.push_path_constraint(layout.in_range(self.z3_ctx, term));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use z3::Config;
+
+    #[test]
+    fn unsigned_masks_and_constant_shifts_match_machine_bits() {
+        let ctx = Context::new(&Config::new());
+        for width in [8, 32, 64, 128] {
+            let layout = IntLayout::new(width, false).unwrap();
+            let bits = u32::from(width);
+            for input in [-257, -1, 0, 1, 255, 256, i64::MAX] {
+                let x = Int::from_i64(&ctx, input);
+                let bv = BV::from_int(&x, bits);
+                for amount in [0, 1, 5, u64::from(width - 1)] {
+                    let k = Int::from_u64(&ctx, amount);
+                    let shift = BV::from_int(&k, bits);
+                    for (op, expected) in [
+                        (BinOp::Shl, bv.bvshl(&shift)),
+                        (BinOp::Shr, bv.bvlshr(&shift)),
+                    ] {
+                        assert_eq!(
+                            layout.shift(op, &x, &k).simplify(),
+                            expected.to_int(false).simplify()
+                        );
+                    }
+                }
+                for mask in [0, 1, 31, 42, 255, u64::MAX] {
+                    let m = Int::from_u64(&ctx, mask);
+                    let expected = bv.bvand(&BV::from_int(&m, bits)).to_int(false).simplify();
+                    assert_eq!(layout.bitwise(BinOp::BitAnd, &x, &m).simplify(), expected);
+                    assert_eq!(layout.bitwise(BinOp::BitAnd, &m, &x).simplify(), expected);
+                }
+            }
         }
     }
 }

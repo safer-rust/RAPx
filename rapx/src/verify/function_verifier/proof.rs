@@ -160,6 +160,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 .into_iter()
                 .rev()
             {
+                if cache.budget.expired() {
+                    break;
+                }
                 let mut path_results = vec![None; properties.len()];
                 let description = goal.path.describe_caller_indices(tree);
                 if drop_alias {

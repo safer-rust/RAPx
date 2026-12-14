@@ -320,13 +320,13 @@ impl PropertyChecker {
                     vm_state.assert_all(&solver);
                     solver.push();
                     solver.assert(&equal.not());
-                    let proved = crate::vm::solver::check_preprocessed(&solver);
+                    let proved = crate::vm::solver::check(&solver);
                     solver.pop(1);
                     if proved == SatResult::Unsat {
                         return CheckResult::ProvedBySmt;
                     }
                     solver.assert(&equal);
-                    return match crate::vm::solver::check_preprocessed(&solver) {
+                    return match crate::vm::solver::check(&solver) {
                         SatResult::Unsat => CheckResult::Failed,
                         SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
                         SatResult::Unknown => {

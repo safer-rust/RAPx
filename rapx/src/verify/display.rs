@@ -451,7 +451,9 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
     limits: VerificationLimits,
 ) {
     let (failed, unknown) = emit_results_counts_and_checkpoints(all_results);
-    if failed == 0 && unknown == 0 {
+    if limits.timed_out && failed == 0 {
+        rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
+    } else if failed == 0 && unknown == 0 {
         let mut labels = Vec::new();
         if limits.path_limited {
             labels.push("path limit");
@@ -469,6 +471,9 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
         }
     } else if failed > 0 {
         rap_warn!("  result: UNSOUND ({failed} failed, {unknown} unknown)");
+        if limits.timed_out {
+            rap_warn!("  verification incomplete: target timeout");
+        }
     } else {
         rap_warn!("  result: UNKNOWN ({unknown} unproved)");
     }

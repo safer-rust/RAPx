@@ -70,7 +70,7 @@ impl PropertyChecker {
         let parts: Vec<_> = disjuncts.iter().collect();
         let condition = Bool::or(vm_state.z3_ctx, &parts);
         solver.assert(&condition.not());
-        Some(match solver.check() {
+        Some(match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -131,7 +131,7 @@ impl PropertyChecker {
         {
             solver.push();
             solver.assert(&layout.in_range(vm_state.z3_ctx, &value.z3_term).not());
-            let result = match solver.check() {
+            let result = match crate::vm::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -184,7 +184,7 @@ impl PropertyChecker {
         vm_state.assert_all(&solver);
         let invalid_lanes: Vec<_> = invalid.iter().collect();
         solver.assert(&Bool::or(vm_state.z3_ctx, &invalid_lanes));
-        match solver.check() {
+        match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),

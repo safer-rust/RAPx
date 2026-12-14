@@ -7,7 +7,7 @@ use rustc_middle::{
 };
 use z3::{
     Solver,
-    ast::{Ast, Int},
+    ast::{Ast, Bool, Int},
 };
 
 use crate::analysis::dataflow::pointer_flow::return_traces_first_arg;
@@ -216,7 +216,7 @@ impl PropertyChecker {
     }
 
     /// Check NUL termination using per-byte symbolic values tracked in `bytes`.
-    /// Uses the SMT solver to verify that a NUL-terminated byte sequence is possible.
+    /// Prove that every possible buffer has exactly one NUL at the end.
     fn check_valid_cstr_from_byte_values<'z3, 'tcx>(
         &self,
         vm_state: &VmExecutor<'z3, 'tcx>,
@@ -237,7 +237,7 @@ impl PropertyChecker {
                 let candidate = u64::try_from(*offset).ok()?.checked_add(1)?;
                 solver.push();
                 solver.assert(&alloc_size._eq(&vm_state.int(candidate)).not());
-                let implied = solver.check() == z3::SatResult::Unsat;
+                let implied = crate::vm::solver::check(solver) == z3::SatResult::Unsat;
                 solver.pop(1);
                 implied.then_some(candidate)
             })
@@ -251,7 +251,7 @@ impl PropertyChecker {
                 solver.push();
                 solver.assert(&byte_pairs[0].1._eq(&vm_state.int(0)));
                 solver.assert(&byte_pairs[1].1._eq(&vm_state.int(0)));
-                let r = solver.check();
+                let r = crate::vm::solver::check(solver);
                 solver.pop(1);
                 if r == z3::SatResult::Sat {
                     return Some(CheckResult::Failed);
@@ -260,92 +260,33 @@ impl PropertyChecker {
             return None; // symbolic-size allocations need different handling
         }
 
-        for (nul_off, nul_term) in &byte_pairs {
-            // A valid C string's NUL is the *last* byte; an interior NUL at an
-            // earlier offset is a violation, not a candidate terminator.
-            if let Some(size) = size_u64
-                && *nul_off + 1 != size as usize
-            {
-                continue;
-            }
-            solver.push();
-            solver.assert(&nul_term._eq(&vm_state.int(0)));
-
-            for (off, term) in &byte_pairs {
-                if *off < *nul_off {
-                    solver.assert(&term._eq(&vm_state.int(0)).not());
-                }
-            }
-
-            let r = solver.check();
-            solver.pop(1);
-
-            if r == z3::SatResult::Sat {
-                let mut interior_safe = true;
-                for (off, term) in &byte_pairs {
-                    if *off < *nul_off {
-                        solver.push();
-                        solver.assert(&term._eq(&vm_state.int(0)));
-                        let inner = solver.check();
-                        solver.pop(1);
-                        if inner != z3::SatResult::Unsat {
-                            interior_safe = false;
-                            break;
-                        }
-                    }
-                }
-                if interior_safe {
-                    return Some(CheckResult::ProvedByRule);
-                }
-            }
+        let size = usize::try_from(size_u64?).ok()?;
+        if size == 0 {
+            return Some(CheckResult::Failed);
         }
-
-        // If no valid NUL position found, check if the last byte is tracked
-        // and no NUL exists among tracked bytes
-        let has_nul_in_tracked = byte_pairs.iter().any(|(_, term)| {
-            solver.push();
-            solver.assert(&term._eq(&vm_state.int(0)));
-            let r = solver.check();
-            solver.pop(1);
-            r == z3::SatResult::Sat
-        });
-
-        if !has_nul_in_tracked {
-            let last_off = byte_pairs.last().map(|(off, _)| *off).unwrap_or(0);
-            if let Some(size) = size_u64
-                && last_off + 1 >= size as usize
-            {
-                return Some(CheckResult::Failed);
-            }
-        }
-
-        // The final byte is definitely NUL, but some *interior* byte may also be
-        // NUL — a confirmed interior-NUL violation (a counterexample where that
-        // byte is 0), not an incomplete proof.
-        if let Some(size) = size_u64
-            && let Some((last_off, last_term)) = byte_pairs.last()
-            && *last_off + 1 == size as usize
-        {
-            solver.push();
-            solver.assert(&last_term._eq(&vm_state.int(0)).not());
-            let last_not_nul = solver.check();
-            solver.pop(1);
-            if last_not_nul == z3::SatResult::Unsat {
-                for (off, term) in &byte_pairs {
-                    if *off < *last_off {
-                        solver.push();
-                        solver.assert(&term._eq(&vm_state.int(0)));
-                        let r = solver.check();
-                        solver.pop(1);
-                        if r == z3::SatResult::Sat {
-                            return Some(CheckResult::Failed);
-                        }
-                    }
+        // The VM may materialize more bytes than the slice contains. Only
+        // inspect offsets in the proven range. A satisfying example of a
+        // valid string is insufficient, so ask whether any byte can violate
+        // its required zero/nonzero condition instead.
+        let violations: Vec<_> = byte_pairs
+            .iter()
+            .take_while(|(offset, _)| *offset < size)
+            .map(|(offset, term)| {
+                let is_nul = term._eq(&vm_state.int(0));
+                if *offset == size - 1 {
+                    is_nul.not()
+                } else {
+                    is_nul
                 }
-            }
+            })
+            .collect();
+        let invalid = Bool::or(vm_state.z3_ctx, &violations.iter().collect::<Vec<_>>());
+        let result = self.smt_check(solver, &invalid);
+        // Offsets are unique. Missing bytes can still invalidate the string.
+        if violations.len() < size && result.is_proved() {
+            return None;
         }
-
-        None
+        Some(result)
     }
 
     /// Prove `ValidCStr` from a unique NUL store in MIR when byte tracking is absent.
