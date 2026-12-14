@@ -1510,8 +1510,8 @@ impl<'tcx> PrepareTargets<'tcx> {
             target.def_id,
             0,
             target.body,
+            target.callee_bodies.clone(),
         )
-        .with_callee_bodies(target.callee_bodies.clone())
         .run();
 
         for checkpoint in &target.checkpoints {

@@ -65,7 +65,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
         }
     }
 
-    pub(crate) fn attach_metadata(self, tree: &mut PathTree) {
+    pub(crate) fn attach_metadata(&self, tree: &mut PathTree) {
         if self.trait_impl_limited {
             tree.mark_trait_impl_limited();
         }
@@ -77,7 +77,12 @@ impl<'tcx> CallSiteIndex<'tcx> {
             }
         }
         let expanded_calls = self.entries.keys().copied().collect();
-        tree.set_block_metadata(self.blocks, self.bindings, parents, expanded_calls);
+        tree.set_block_metadata(
+            self.blocks.clone(),
+            self.bindings.clone(),
+            parents,
+            expanded_calls,
+        );
     }
 
     pub(crate) fn blocks(&self) -> &[(DefId, usize)] {

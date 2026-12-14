@@ -114,7 +114,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         // Recheck collected invariants at function exits after checkpoint verification.
         if !target.invariants.is_empty() {
             let verifier =
-                FunctionVerifier::new(self.tcx, target, max_repeat, None, Rc::clone(&self.config));
+                FunctionVerifier::new(self.tcx, target, max_repeat, Rc::clone(&self.config));
             limits.merge(verifier.limits());
             all_results.extend(verifier.verify_invariants());
         }
@@ -152,6 +152,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
     /// add deeper paths.
     fn run(&mut self) {
         register_compound_properties(self.tcx);
+        rap_info!("[rapx::verify] Collecting verification targets");
         let mut collector = VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config));
         if self.config.debug_contracts {
             print_contracts_debug(
@@ -167,7 +168,9 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         // Whether the generic body of a monomorphized function was proved SOUND.
         let mut generic_attempts: FxHashMap<DefId, bool> = FxHashMap::default();
         let function_targets = std::mem::take(&mut collector.function_targets);
-        for target in &function_targets {
+        let target_count = function_targets.len();
+        rap_info!("[rapx::verify] Collected {target_count} function targets");
+        for (index, target) in function_targets.iter().enumerate() {
             // An unannotated unsafe target has no stated assumptions for its caller inputs.
             if !self.config.aggressive
                 && get_fn_safety(self.tcx, target.def_id) == Safety::Unsafe
@@ -186,8 +189,12 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
             if generic_attempts.get(&target.def_id) == Some(&true) {
                 continue;
             }
-            if target.body.is_some() && !target.array_length_limited {
-                let proved = match generic_attempts.get(&target.def_id) {
+            let target_path = self.tcx.def_path_str(target.def_id);
+            let progress = index + 1;
+            let started = std::time::Instant::now();
+            rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
+            let generic_proved = if target.body.is_some() && !target.array_length_limited {
+                match generic_attempts.get(&target.def_id) {
                     Some(proved) => *proved,
                     None => {
                         let generic = collector.build_function_target(target.def_id, None);
@@ -203,16 +210,21 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                         generic_attempts.insert(target.def_id, proved);
                         proved
                     }
-                };
-                if proved {
-                    continue;
                 }
+            } else {
+                false
+            };
+            if !generic_proved {
+                let verdict = self.verify_function_target(target);
+                let entry = function_verdicts.entry(target.def_id).or_default();
+                entry.results.extend(verdict.results);
+                entry.has_obligations |= verdict.has_obligations;
+                entry.limits.merge(verdict.limits);
             }
-            let verdict = self.verify_function_target(target);
-            let entry = function_verdicts.entry(target.def_id).or_default();
-            entry.results.extend(verdict.results);
-            entry.has_obligations |= verdict.has_obligations;
-            entry.limits.merge(verdict.limits);
+            rap_info!(
+                "[rapx::verify] [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
+                started.elapsed().as_secs_f64()
+            );
         }
 
         let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();
@@ -313,7 +325,6 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                             self.tcx,
                             &target,
                             repeat,
-                            None,
                             Rc::clone(&self.config),
                         );
                         limits.merge(verifier.limits());

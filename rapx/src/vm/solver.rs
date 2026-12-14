@@ -6,6 +6,32 @@ use z3::{
     ast::{Ast, Bool, Dynamic},
 };
 
+/// Preprocess a query before SMT search, falling back to the original solver
+/// when the bounded attempt is inconclusive. Only the returned status is valid;
+/// the original solver's model and unsat core are not populated by this attempt.
+pub(crate) fn check_preprocessed(solver: &Solver<'_>) -> SatResult {
+    match check_with_tactic(solver, "smt", 50_000) {
+        SatResult::Unknown => solver.check(),
+        result => result,
+    }
+}
+
+fn check_with_tactic(solver: &Solver<'_>, tactic: &str, resource_limit: u32) -> SatResult {
+    let ctx = Context::new(&Config::new());
+    let prepared = Tactic::new(&ctx, "simplify")
+        .and_then(&Tactic::new(&ctx, "propagate-values"))
+        .and_then(&Tactic::new(&ctx, "solve-eqs"))
+        .and_then(&Tactic::new(&ctx, tactic))
+        .solver();
+    let mut params = Params::new(&ctx);
+    params.set_u32("rlimit", resource_limit);
+    prepared.set_params(&params);
+    for assertion in solver.get_assertions() {
+        prepared.assert(&assertion.translate(&ctx));
+    }
+    prepared.check()
+}
+
 /// First try a weaker formula for a proof and a stronger, specialized
 /// formula for a witness. All inconclusive attempts fall through to the
 /// original solver with its usual timeout and diagnostics.
@@ -115,24 +141,7 @@ pub(crate) fn prove_symbolic_division_bound<'z3>(
                 .nth_child(1)
                 .is_some_and(|divisor| divisor.kind() != AstKind::Numeral)
         {
-            // Keep the alternate strategy's search independent of earlier
-            // queries in the VM context.
-            let ctx = Context::new(&Config::new());
-            // Eliminate defined values before nonlinear integer solving. Raw
-            // division bounds otherwise make the search sensitive to unrelated
-            // symbolic addresses introduced while replaying calls.
-            let arithmetic = Tactic::new(&ctx, "simplify")
-                .and_then(&Tactic::new(&ctx, "propagate-values"))
-                .and_then(&Tactic::new(&ctx, "solve-eqs"))
-                .and_then(&Tactic::new(&ctx, "qfnia"))
-                .solver();
-            let mut params = Params::new(&ctx);
-            params.set_u32("rlimit", 3_000_000);
-            arithmetic.set_params(&params);
-            for assertion in solver.get_assertions() {
-                arithmetic.assert(&assertion.translate(&ctx));
-            }
-            return arithmetic.check() == SatResult::Unsat;
+            return check_with_tactic(solver, "qfnia", 3_000_000) == SatResult::Unsat;
         }
         pending.extend(term.children());
     }

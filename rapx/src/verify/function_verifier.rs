@@ -62,13 +62,29 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         }
     }
 
-    /// Build paths for all checkpoints, or one checkpoint when specified.
+    /// Build paths covering all checkpoints.
     pub(crate) fn new(
         tcx: TyCtxt<'tcx>,
         target: &'target FunctionTarget<'tcx>,
         allow_repeat: usize,
-        checkpoint: Option<&Checkpoint<'tcx>>,
         config: Rc<VerifyConfig>,
+    ) -> Self {
+        let mut extractor = PathExtractor::new_with_body(
+            tcx,
+            config,
+            target.def_id,
+            allow_repeat,
+            target.body,
+            target.callee_bodies.clone(),
+        );
+        Self::from_extractor(tcx, target, None, &mut extractor)
+    }
+
+    fn from_extractor(
+        tcx: TyCtxt<'tcx>,
+        target: &'target FunctionTarget<'tcx>,
+        checkpoint: Option<&Checkpoint<'tcx>>,
+        extractor: &mut PathExtractor<'tcx>,
     ) -> Self {
         let locations = checkpoint.map_or_else(
             || {
@@ -87,17 +103,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     .any(|property| property.contains_kind(PropertyKind::Alias))
             })
             .map(|checkpoint| checkpoint.block.as_usize());
-        let (path_tree, callee_bodies, entry_bodies) = PathExtractor::new_with_body(
-            tcx,
-            Rc::clone(&config),
-            target.def_id,
-            allow_repeat,
-            target.body,
-        )
-        .with_callee_bodies(target.callee_bodies.clone())
-        .with_checkpoints(&locations)
-        .with_terminal_target(terminal_target)
-        .run_with_bodies();
+        let (path_tree, callee_bodies, entry_bodies) =
+            extractor.run_with_bodies(&locations, terminal_target);
         Self {
             tcx,
             target,
@@ -122,19 +129,24 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits) {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
+        let mut extractor = None;
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
             if target.properties_for_callsite(checkpoint).is_empty()
                 && !(checkpoint.kind == CheckpointKind::UnsafeCall && checkpoint.callee.is_none())
             {
                 continue;
             }
-            let verifier = Self::new(
-                tcx,
-                target,
-                allow_repeat,
-                Some(checkpoint),
-                Rc::clone(&config),
-            );
+            let extractor = extractor.get_or_insert_with(|| {
+                PathExtractor::new_with_body(
+                    tcx,
+                    Rc::clone(&config),
+                    target.def_id,
+                    allow_repeat,
+                    target.body,
+                    target.callee_bodies.clone(),
+                )
+            });
+            let verifier = Self::from_extractor(tcx, target, Some(checkpoint), extractor);
             limits.merge(verifier.limits());
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
         }
