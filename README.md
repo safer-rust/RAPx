@@ -24,6 +24,10 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 Use `--crate` or `--module` with `audit`, `check`, `deslopify`, or `verify` to narrow targets.
 Use `cargo rapx verify --aggressive` to check unannotated unsafe targets against unconstrained inputs when auditing `# Safety` docs.
 
+To audit all members of the current workspace, run `cargo rapx audit -- --workspace`.
+If your project contains multiple Cargo workspaces, run `RAPX_RECURSIVE=deep cargo rapx audit`
+from the project root. RAPx recursively finds workspaces and audits each member separately.
+
 ## Quick Start
 
 Install the latest `nightly` toolchain, on which rapx is compiled. This just needs to be done once on your machine. If the toolchain exists,
