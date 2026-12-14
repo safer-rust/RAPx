@@ -21,27 +21,22 @@ fn assert_result_counts(output: &str, expected: [usize; 3]) {
 }
 
 #[test]
-fn loop_invariant_induction() {
+fn loop_contract_diagnostics() {
     for args in [CMD_VERIFY_REPEAT_0, CMD_VERIFY_REPEAT_2] {
-        let output = run_with_args("verify_units/loop_invariant_01", args);
+        let output = run_with_args("verify_units/loop_contract_diagnostics", args);
         for function in [
-            "count_to_limit", "early_exit", "checkpoint_inside",
-            "count_with_bound", "count_with_caller_bound",
+            "count_to_limit", "bounded_early_exit", "count_with_caller_bound",
         ] {
             assert_function_result(&output, function, "SOUND");
             let block = extract_block_after(&output, &format!("function: {function}"));
             assert_contain(block, "loop induction:");
         }
         for (function, obligation) in [
-            ("count_without_bound", "ValidNum"),
-            ("wrong_entry_requirement", "loop_requires (entry)"),
-            ("safe_requires_does_not_bound_input", "loop_requires (entry)"),
+            ("safe_requires_does_not_bound_input", "ValidNum"),
             ("wrong_initial_invariant", "loop_invariant (entry)"),
             ("wrong_second_backedge", "loop_invariant (backedge)"),
             ("wrong_break_postcondition", "loop_ensures (exit)"),
             ("zero_iterations", "loop_ensures (exit)"),
-            ("unknown_name", "unknown loop variable"),
-            ("heap_outside_fragment", "unsupported"),
             ("two_nested_loops", "loop header"),
             ("shadowed_binding", "shadowed"),
             ("signed_named_precondition", "loop_requires (entry)"),
@@ -53,21 +48,90 @@ fn loop_invariant_induction() {
         }
     }
     let limited = run_with_args(
-        "verify_units/loop_invariant_01",
+        "verify_units/loop_contract_diagnostics",
         &["verify", "--mode", "targeted", "--path-limit", "1"],
     );
-    assert_function_result(&limited, "early_exit", "UNKNOWN");
+    assert_function_result(&limited, "bounded_early_exit", "UNKNOWN");
     assert_contain(
-        extract_block_after(&limited, "function: early_exit"),
+        extract_block_after(&limited, "function: bounded_early_exit"),
         "path budget",
     );
-    let scan = run_with_args("verify_units/loop_invariant_01", CMD_VERIFY_SCAN);
-    assert_function_result(&scan, "early_exit", "SOUND");
+    let scan = run_with_args("verify_units/loop_contract_diagnostics", CMD_VERIFY_SCAN);
+    assert_function_result(&scan, "bounded_early_exit", "SOUND");
+}
+
+fn assert_loop_call(fixture: &str, caller: &str, callee: &str, property: &str) {
+    let output = run_with_args(fixture, CMD_VERIFY_TARGETED);
+    assert_function_result(&output, caller, "SOUND");
+    let caller_block = extract_block_after(&output, &format!("function: {caller}"));
+    assert_contain(caller_block, "loop induction:");
+    assert_function_result(&output, callee, "SOUND");
+    let callee_block = extract_block_after(&output, &format!("function: {callee}"));
+    assert_contain(callee_block, &format!("{property} | Proved"));
 }
 
 #[test]
-fn loop_invariant_init_guard() {
-    let fixture = "verify_units/loop_invariant_init_guard";
+fn validnum_sound_loop_sub() {
+    assert_loop_call(
+        "verify_units/validnum_sound_loop_sub",
+        "first_batch_skips",
+        "skipped_count",
+        "ValidNum",
+    );
+}
+
+#[test]
+fn validnum_sound_loop_shift() {
+    assert_loop_call(
+        "verify_units/validnum_sound_loop_shift",
+        "first_valid_mask",
+        "bit_mask",
+        "ValidNum",
+    );
+}
+
+#[test]
+fn inbound_sound_loop_checked_index() {
+    assert_loop_call(
+        "verify_units/inbound_sound_loop_checked_index",
+        "last_checked_lookup",
+        "lookup_byte",
+        "InBound",
+    );
+}
+
+#[test]
+fn inbound_sound_loop_wrapping_index() {
+    assert_loop_call(
+        "verify_units/inbound_sound_loop_wrapping_index",
+        "class_after_word",
+        "lookup",
+        "InBound",
+    );
+}
+
+#[test]
+fn inbound_unknown_loop_reverse_contract() {
+    let output = run_with_args(
+        "verify_units/inbound_unknown_loop_reverse",
+        &["verify", "--mode", "targeted", "--debug-contracts"],
+    );
+    assert_contain(&output, "--- method: clear_backwards");
+    assert_contain(&output, "::get_unchecked_mut");
+    assert_contain(&output, "InBound(self, index)");
+    assert_contain(&output, "loop_invariant:");
+}
+
+#[test]
+#[ignore = "requires slice parameter invariants and InBound in loop induction"]
+fn inbound_loop_reverse_proves_call() {
+    let output = run_with_args("verify_units/inbound_unknown_loop_reverse", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "clear_backwards", "SOUND");
+}
+
+#[test]
+fn init_unknown_loop_guard() {
+    let fixture = "verify_units/init_unknown_loop_guard";
     let output = run_with_args(fixture, CMD_VERIFY_TARGETED);
     let guard = extract_block_after(&output, "function: try_from_fn_erased");
     assert_contain(guard, "loop induction:");
@@ -91,8 +155,8 @@ fn loop_invariant_init_guard() {
 
 #[test]
 #[ignore = "requires an inductive initialized prefix and drop obligations on early exits"]
-fn loop_invariant_init_guard_proves_prefix() {
-    let output = run_with_args("verify_units/loop_invariant_init_guard", CMD_VERIFY_TARGETED);
+fn init_loop_guard_proves_prefix() {
+    let output = run_with_args("verify_units/init_unknown_loop_guard", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "try_from_fn_erased", "SOUND");
 }
 

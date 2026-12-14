@@ -1,11 +1,42 @@
 use crate::compat::FxHashSet;
 use crate::compat::MirTerminatorExt as _;
 use crate::graphs::scc::{Scc, SccExit, SccInfo};
+use rustc_data_structures::graph::{
+    Successors,
+    iterate::{post_order_from, post_order_from_to},
+};
+use rustc_index::IndexVec;
 use rustc_middle::{
     mir::{BasicBlock, Body, Terminator},
     ty::TyCtxt,
 };
 use rustc_span::def_id::DefId;
+
+/// Return the nodes reachable from `entry` before `cut` and those reachable
+/// from `cut`, provided removing incoming edges to `cut` breaks every
+/// reachable cycle. Each list is in DFS postorder and the two may overlap.
+/// The caller supplies a cut node reachable from the entry.
+pub(crate) fn acyclic_cut_regions<G: Successors>(
+    graph: &G,
+    entry: G::Node,
+    cut: G::Node,
+) -> Option<(Vec<G::Node>, Vec<G::Node>)> {
+    let before = post_order_from_to(graph, entry, Some(cut));
+    // DFS marks its root visited on entry, so edges back to it cannot
+    // affect this postorder. Both orders therefore also hold after the cut.
+    let after = post_order_from(graph, cut);
+    for order in [&before, &after] {
+        let mut finished = IndexVec::from_elem_n(false, graph.num_nodes());
+        for &node in order {
+            // In a DAG, all successors precede the node in DFS postorder.
+            if graph.successors(node).any(|to| to != cut && !finished[to]) {
+                return None;
+            }
+            finished[node] = true;
+        }
+    }
+    Some((before, after))
+}
 
 /// Reusable CFG block structure shared by analyses built over MIR.
 ///
@@ -237,5 +268,42 @@ impl<'tcx> Scc for ControlFlowGraph<'tcx> {
     /// Return the total number of CFG blocks.
     fn get_size(&mut self) -> usize {
         self.blocks.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acyclic_cut_regions;
+    use rustc_data_structures::graph::vec_graph::VecGraph;
+
+    #[test]
+    fn cutting_header_handles_self_edges_and_multiple_latches() {
+        let graph = VecGraph::<usize>::new(
+            6,
+            vec![
+                (0, 1),
+                (1, 1),
+                (1, 2),
+                (1, 3),
+                (2, 1),
+                (3, 1),
+                (3, 4),
+                (5, 5),
+            ],
+        );
+        let (before, mut after) = acyclic_cut_regions(&graph, 0, 1).unwrap();
+        assert_eq!(before, [0]);
+        after.sort_unstable();
+        assert_eq!(after, [1, 2, 3, 4]);
+        assert!(acyclic_cut_regions(&graph, 1, 1).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn cut_rejects_remaining_cycles_on_either_side() {
+        let edges = [(0, 1), (1, 2), (1, 3), (2, 1), (3, 1)];
+        for extra in [vec![(2, 2)], vec![(2, 3), (3, 2)], vec![(0, 4), (4, 4)]] {
+            let graph = VecGraph::<usize>::new(5, edges.into_iter().chain(extra).collect());
+            assert!(acyclic_cut_regions(&graph, 0, 1).is_none());
+        }
     }
 }

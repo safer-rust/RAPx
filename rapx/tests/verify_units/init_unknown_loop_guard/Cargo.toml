@@ -1,5 +1,5 @@
 [package]
-name = "loop_invariant_01"
+name = "init_unknown_loop_guard"
 version = "0.1.0"
 edition = "2024"
 

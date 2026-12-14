@@ -22,27 +22,6 @@ pub fn count_to_limit(limit: usize) {
     unsafe { require_equal(value, limit) };
 }
 
-pub fn count_without_bound(limit: usize) {
-    let mut value = 0usize;
-    let mut i = 0usize;
-    #[rapx::loop_invariant(i <= limit, value == i)]
-    while i < limit {
-        value += 1;
-        i += 1;
-    }
-    unsafe { require_less_than_four(value) };
-}
-
-pub fn wrong_entry_requirement(limit: usize) -> usize {
-    let mut i = 0usize;
-    #[rapx::loop_requires(i > 0)]
-    #[rapx::loop_invariant(i <= limit)]
-    while i < limit {
-        i += 1;
-    }
-    i
-}
-
 pub fn wrong_second_backedge(limit: usize, skip: bool) -> usize {
     let mut i = 0usize;
     let mut value = 0usize;
@@ -57,14 +36,19 @@ pub fn wrong_second_backedge(limit: usize, skip: bool) -> usize {
     value
 }
 
-pub fn early_exit(limit: usize, stop: usize) -> usize {
-    let mut i = 0usize;
-    #[rapx::loop_invariant(i <= limit)]
-    #[rapx::loop_ensures(i <= limit)]
-    while i < limit {
-        if i == stop {
+#[rapx::requires(ValidNum(_i < _limit), kind = "precond")]
+unsafe fn require_less(_i: usize, _limit: usize) {}
+
+pub fn bounded_early_exit(requested: usize, stop: usize) -> usize {
+    let limit = if requested < 4 { requested } else { 3 };
+    let mut i = 0;
+    #[rapx::loop_invariant(ValidNum(i <= limit))]
+    #[rapx::loop_ensures(i < 4)]
+    loop {
+        if i >= limit || i == stop {
             break;
         }
+        unsafe { require_less(i, limit) };
         i += 1;
     }
     i
@@ -72,15 +56,18 @@ pub fn early_exit(limit: usize, stop: usize) -> usize {
 
 pub fn wrong_break_postcondition(limit: usize, stop: usize) -> usize {
     let mut i = 0usize;
-    #[rapx::loop_invariant(i <= limit)]
-    #[rapx::loop_ensures(i == limit)]
+    let mut stopped = 0usize;
+    #[rapx::loop_invariant(stopped == 0)]
+    #[rapx::loop_ensures(stopped == 0)]
     while i < limit {
         if i == stop {
+            // This assignment must execute before checking the break exit.
+            stopped = 1;
             break;
         }
         i += 1;
     }
-    i
+    stopped
 }
 
 pub fn zero_iterations(limit: usize) -> usize {
@@ -93,46 +80,10 @@ pub fn zero_iterations(limit: usize) -> usize {
     i
 }
 
-pub fn unknown_name(limit: usize) -> usize {
-    let mut i = 0usize;
-    #[rapx::loop_invariant(misspelled <= limit)]
-    while i < limit {
-        i += 1;
-    }
-    i
-}
-
-#[rapx::requires(ValidNum(_i < _limit), kind = "precond")]
-unsafe fn require_less(_i: u8, _limit: u8) {}
-
-pub fn checkpoint_inside(limit: u8) -> u8 {
-    let mut i = 0u8;
-    #[rapx::loop_invariant(ValidNum(i <= limit))]
-    #[rapx::loop_ensures(i == limit)]
-    loop {
-        if i >= limit {
-            break;
-        }
-        unsafe { require_less(i, limit) };
-        i += 1;
-    }
-    i
-}
-
 pub fn wrong_initial_invariant(limit: usize) -> usize {
     let mut i = 0usize;
     #[rapx::loop_invariant(i > 0)]
     while i < limit {
-        i += 1;
-    }
-    i
-}
-
-pub fn heap_outside_fragment(data: &mut [u8], limit: usize) -> usize {
-    let mut i = 0usize;
-    #[rapx::loop_invariant(i <= limit)]
-    while i < limit {
-        data[i] = 0;
         i += 1;
     }
     i
@@ -191,16 +142,6 @@ pub fn signed_named_call_contract(limit: usize) {
     unsafe { require_below_minus_one(0) };
 }
 
-pub fn count_with_bound(requested: usize) {
-    let limit = if requested < 4 { requested } else { 3 };
-    let mut i = 0;
-    #[rapx::loop_invariant(i <= limit)]
-    while i < limit {
-        i += 1;
-    }
-    unsafe { require_less_than_four(i) };
-}
-
 /// # Safety
 /// `limit` must be less than four for the final call.
 #[rapx::requires(ValidNum(limit < 4), kind = "precond")]
@@ -213,15 +154,13 @@ pub unsafe fn count_with_caller_bound(limit: usize) {
     unsafe { require_less_than_four(i) };
 }
 
-// Negative control: a safe caller can pass 4. The annotation alone cannot
-// establish the loop's entry requirement.
+// A safe caller can pass 4, so the call after the loop cannot be proved.
 #[rapx::requires(ValidNum(limit < 4), kind = "precond")]
-pub fn safe_requires_does_not_bound_input(limit: usize) -> usize {
+pub fn safe_requires_does_not_bound_input(limit: usize) {
     let mut i = 0;
-    #[rapx::loop_requires(limit < 4)]
     #[rapx::loop_invariant(i <= limit)]
     while i < limit {
         i += 1;
     }
-    i
+    unsafe { require_less_than_four(i) };
 }

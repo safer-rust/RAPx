@@ -4,7 +4,9 @@
 //! natural loop alone is too small: an assignment on a `break` arm can be
 //! outside its SCC, but must execute *before* the exit postcondition.
 
-use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
+use crate::compat::{FxHashSet, MirTerminatorExt as _};
+use crate::graphs::cfg::acyclic_cut_regions;
+use rustc_data_structures::graph::{Successors, scc::Sccs};
 use rustc_middle::mir::{
     BasicBlock, BasicBlockData, Body, Operand, Rvalue, START_BLOCK, StatementKind, TerminatorKind,
 };
@@ -14,55 +16,6 @@ pub(super) struct LoopCfg {
     pub header: BasicBlock,
     /// Includes exit-only arms. Leaving this set is a source loop exit.
     pub members: FxHashSet<BasicBlock>,
-}
-
-fn reachable(
-    body: &Body<'_>,
-    start: BasicBlock,
-    stop: Option<BasicBlock>,
-) -> FxHashSet<BasicBlock> {
-    let mut visited = FxHashSet::default();
-    let mut pending = vec![start];
-    while let Some(bb) = pending.pop() {
-        if Some(bb) != stop && visited.insert(bb) {
-            pending.extend(body.basic_blocks[bb].rapx_terminator().successors());
-        }
-    }
-    visited
-}
-
-/// Kahn's algorithm on reachable blocks after cutting incoming header edges.
-/// This also detects irreducible cycles without a dominator backedge.
-fn acyclic_after_cut(
-    blocks: &FxHashSet<BasicBlock>,
-    edges: &[(BasicBlock, BasicBlock)],
-    header: BasicBlock,
-) -> bool {
-    let mut indegree: FxHashMap<_, usize> = blocks.iter().map(|&bb| (bb, 0)).collect();
-    let mut successors: FxHashMap<_, Vec<_>> = FxHashMap::default();
-    for &(from, to) in edges {
-        if to != header {
-            *indegree.get_mut(&to).unwrap() += 1;
-            successors.entry(from).or_default().push(to);
-        }
-    }
-    let mut ready: Vec<_> = blocks
-        .iter()
-        .copied()
-        .filter(|bb| indegree[bb] == 0)
-        .collect();
-    let mut removed = 0;
-    while let Some(bb) = ready.pop() {
-        removed += 1;
-        for &next in successors.get(&bb).into_iter().flatten() {
-            let count = indegree.get_mut(&next).unwrap();
-            *count -= 1;
-            if *count == 0 {
-                ready.push(next);
-            }
-        }
-    }
-    removed == blocks.len()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,21 +78,17 @@ pub(super) fn identify(
     if loop_span.is_dummy() || loop_span.from_expansion() {
         return Err("loop source location is unavailable or macro-generated".into());
     }
-    let blocks = reachable(body, START_BLOCK, None);
-    let edges: Vec<_> = blocks
-        .iter()
-        .flat_map(|&from| {
-            body.basic_blocks[from]
-                .rapx_terminator()
-                .successors()
-                .map(move |to| (from, to))
-        })
-        .collect();
-    let dominators = body.basic_blocks.dominators();
-    let headers: FxHashSet<_> = edges
-        .iter()
-        .filter(|&&(from, to)| dominators.dominates(to, from))
-        .map(|&(_, to)| to)
+    let blocks = &body.basic_blocks;
+    let edges = || {
+        blocks
+            .reverse_postorder()
+            .iter()
+            .flat_map(|&from| blocks.successors(from).map(move |to| (from, to)))
+    };
+    let dominators = blocks.dominators();
+    let headers: FxHashSet<_> = edges()
+        .filter(|&(from, to)| dominators.dominates(to, from))
+        .map(|(_, to)| to)
         .collect();
     if headers.len() != 1 {
         return Err(format!(
@@ -157,20 +106,14 @@ pub(super) fn identify(
             "annotated loop does not match MIR header {header:?}"
         ));
     }
-    if !acyclic_after_cut(&blocks, &edges, header) {
-        return Err("the annotated header does not cut every reachable cycle".into());
-    }
+    let (before_header, after_header) = acyclic_cut_regions(blocks, START_BLOCK, header)
+        .ok_or("the annotated header does not cut every reachable cycle")?;
     // A peeled/rotated loop can execute a source guard or a body statement
     // before entering the MIR cycle. Such a header is not our source cutpoint.
-    for bb in reachable(body, START_BLOCK, Some(header)) {
+    for bb in before_header {
         // A bypass may be an optimized zero-iteration path. Without another
         // source cutpoint we could silently omit its entry and exit checks.
-        if body.basic_blocks[bb]
-            .rapx_terminator()
-            .successors()
-            .next()
-            .is_none()
-        {
+        if blocks.successors(bb).next().is_none() {
             return Err(format!(
                 "a path ending at {bb:?} bypasses the annotated header"
             ));
@@ -182,49 +125,28 @@ pub(super) fn identify(
         }
     }
 
-    let after_header = reachable(body, header, None);
-    let preds = body.basic_blocks.predecessors();
-    // Walk back from the header, limited to nodes also reachable from it.
+    let sccs = Sccs::<_, usize>::new(blocks);
+    let header_scc = sccs.scc(header);
     let mut members = FxHashSet::default();
-    let mut pending = vec![header];
-    while let Some(bb) = pending.pop() {
-        if members.insert(bb) {
-            pending.extend(
-                preds[bb]
-                    .iter()
-                    .copied()
-                    .filter(|p| after_header.contains(p)),
-            );
-        }
-    }
-    // Include exit-only statements originating in the loop and any empty
-    // routing blocks leading to them. Keep each exit edge separate in the VM.
-    let mut empty = FxHashSet::default();
-    for &bb in &after_header {
-        match region(body, bb, loop_span)? {
-            Region::Inside => {
-                members.insert(bb);
-            }
-            Region::Outside if members.contains(&bb) => {
+    // Postorder visits exit-only effects before the empty routing blocks
+    // that lead to them. The header SCC already accounts for backedges.
+    for bb in after_header {
+        let in_cycle = sccs.scc(bb) == header_scc;
+        let inside = match region(body, bb, loop_span)? {
+            Region::Inside => true,
+            Region::Empty => in_cycle || blocks.successors(bb).any(|to| members.contains(&to)),
+            Region::Outside if in_cycle => {
                 return Err(format!(
                     "MIR cycle crosses the annotated source loop in {bb:?}"
                 ));
             }
-            Region::Outside => {}
-            Region::Empty => {
-                empty.insert(bb);
-            }
+            Region::Outside => false,
+        };
+        if inside {
+            members.insert(bb);
         }
     }
-    pending.extend(members.iter().copied());
-    while let Some(bb) = pending.pop() {
-        for &p in &preds[bb] {
-            if empty.contains(&p) && members.insert(p) {
-                pending.push(p);
-            }
-        }
-    }
-    for &(from, to) in &edges {
+    for (from, to) in edges() {
         if to != header && members.contains(&to) && !members.contains(&from) {
             return Err(format!("loop has a secondary entry at {to:?}"));
         }
@@ -238,19 +160,4 @@ pub(super) fn identify(
         return Err("a return inside this annotated loop is unsupported".into());
     }
     Ok(LoopCfg { header, members })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cutting_two_latches_makes_a_dag() {
-        let [entry, h, a, b, exit] = [0, 1, 2, 3, 4].map(BasicBlock::from_usize);
-        let blocks = [entry, h, a, b, exit].into_iter().collect();
-        let mut edges = vec![(entry, h), (h, a), (h, b), (b, h), (a, h), (a, exit)];
-        assert!(acyclic_after_cut(&blocks, &edges, h));
-        edges.extend([(a, b), (b, a)]);
-        assert!(!acyclic_after_cut(&blocks, &edges, h));
-    }
 }

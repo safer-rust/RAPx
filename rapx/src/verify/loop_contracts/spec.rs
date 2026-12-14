@@ -365,6 +365,7 @@ mod tests {
             (p.lhs, p.op, p.rhs),
             (Term::Local(_), RelOp::Ge, Term::Const(-2))
         ));
+        assert_eq!(p, parse("i >= -2").unwrap());
         assert!(parse("i != 0xff").is_ok());
         assert!(parse("i < 100").is_ok());
     }
