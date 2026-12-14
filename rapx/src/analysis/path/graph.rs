@@ -853,12 +853,14 @@ impl<'tcx> PathGraph<'tcx> {
                 return c
                     .const_
                     .try_eval_bool(self.cfg.tcx, typing_env)
-                    .unwrap_or(true);
+                    .is_none_or(|value| value == *expected);
             }
             Operand::RuntimeChecks(_) => return true,
         };
+        // The assert passes when `cond == expected`: overflow and
+        // division-by-zero checks are `assert(!cond)`.
         self.resolve_bool_local(cond_local, cs)
-            .is_none_or(|v| v == 1)
+            .is_none_or(|v| (v == 1) == *expected)
     }
 
     /// Mark `lhs` as non-zero when the assert condition is `lhs > 0` / `!= 0`.

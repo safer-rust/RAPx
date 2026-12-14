@@ -479,6 +479,8 @@ sound_tests! {
     validptr_sound_05: "verify_units/validptr_sound_05" => "sound_signed_suffix_guarded",
     validptr_sound_06: "verify_units/validptr_sound_06" => "sound_signed_division_selects_in_bounds_read",
     validptr_sound_08: "verify_units/validptr_sound_08" => "sound_array_chunks",
+    validptr_sound_09_halves: "verify_units/validptr_sound_09" => "sound_halves_after_constant_division",
+    validptr_sound_09_inline_const: "verify_units/validptr_sound_09" => "sound_inline_const_divisor",
 }
 
 #[test]
@@ -493,6 +495,16 @@ unsound_tests! {
     validptr_unsound_03: "verify_units/validptr_unsound_03" => "unsound_stack_array_len_too_large" => "ValidPtr",
     validptr_unsound_04: "verify_units/validptr_unsound_04" => "unsound_scc_branch_uses_one_past" => "ValidPtr",
     validptr_unsound_05: "verify_units/validptr_unsound_05" => "unsound_signed_suffix_missing_lower_bound" => "ValidPtr",
+}
+
+// A division by a constant must not hide the path after its zero check.
+unsound_tests_multi! {
+    validptr_unsound_12: "verify_units/validptr_unsound_12" => [
+        "unsound_halves_after_constant_division" => "ValidPtr",
+        "unsound_remainder_by_constant" => "ValidPtr",
+        "unsound_inline_const_divisor" => "ValidPtr",
+        "unsound_early_return_before_division" => "ValidPtr",
+    ],
 }
 
 // Regression for #337: keep the intended result while the cast bug is open.
