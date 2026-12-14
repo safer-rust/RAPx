@@ -159,9 +159,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
         }
 
-        Commands::Perf => {
-            Perf::new(tcx).start();
-        }
+        Commands::Perf(args) => Perf::new(tcx).start_with(args),
 
         Commands::Analyze { kind } => match kind {
             AnalysisKind::Alias { strategy } => {

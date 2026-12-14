@@ -21,6 +21,7 @@ mod slicer;
 mod target;
 mod trait_ensurance;
 
+pub(crate) use self::function_verifier::call_paths;
 pub(crate) use self::target::PrepareTargets;
 pub(crate) use crate::analysis::dataflow::call_summary;
 

@@ -1241,6 +1241,11 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
         .copied()
     {
         let view_ty = state.frame_body().local_decls[dest_place.local].ty;
+        // A whole [byte; N] initializes the byte view as well as the typed
+        // wildcard below. Projected repeats may cover only part of a buffer.
+        if dest_place.projection.is_empty() && mir_utils::is_u8_array_or_slice(dest_ty) {
+            state.record_byte_repeat(alloc_id, state.size_of_ty(dest_ty), &value.z3_term);
+        }
         state.content_mut(alloc_id).values.retain(|(ty, path), _| {
             *ty != view_ty || path.len() <= field_path.len() || !path.starts_with(&field_path)
         });

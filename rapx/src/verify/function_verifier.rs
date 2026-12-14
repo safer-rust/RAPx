@@ -5,7 +5,10 @@
 use crate::verify::replay::VmCache;
 use crate::vm::session::new_z3_context;
 
+mod call_paths;
 mod proof;
+
+pub(crate) use call_paths::call_paths;
 
 use crate::compat::MirTerminatorExt as _;
 use std::rc::Rc;

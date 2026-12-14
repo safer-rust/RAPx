@@ -89,3 +89,13 @@ pub fn skip2() -> &'static [String] {
 pub fn current_exe_path() -> &'static Path {
     &ARGS.current_exe_path
 }
+
+pub(super) fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().enumerate().find_map(|(index, arg)| {
+        if arg == name {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix(name)?.strip_prefix('=')
+        }
+    })
+}

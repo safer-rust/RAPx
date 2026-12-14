@@ -7,6 +7,7 @@ mod vec_remove;
 
 use rustc_middle::ty::TyCtxt;
 
+use crate::cli::PerfArgs;
 use crate::compat::FxHashSet;
 use crate::util::mir_utils::has_crate;
 use bounds_checking::BoundsCheck;
@@ -27,14 +28,14 @@ trait PerfCheck {
     fn report(&self, body_span: Span, function: &str);
     fn cnt(&self) -> usize;
 
-    fn run(tcx: TyCtxt, def_id: DefId, body_span: Span, function: &str) -> usize
+    fn run(tcx: TyCtxt, def_id: DefId, body_span: Span, function: &str) -> Self
     where
         Self: Sized,
     {
         let mut check = Self::new();
         check.check(tcx, def_id);
         check.report(body_span, function);
-        check.cnt()
+        check
     }
 }
 
@@ -44,11 +45,16 @@ impl<'tcx> Perf<'tcx> {
     }
 
     pub fn start(&mut self) {
+        self.start_with(&PerfArgs::default());
+    }
+
+    pub(crate) fn start_with(&mut self, args: &PerfArgs) {
         if !has_crate(self.tcx, "core") {
             //core it self
             return;
         }
 
+        let mut summary = encoding_checking::summary::Summary::default();
         let mut statistics = [0_usize; 4];
         let has_std = has_crate(self.tcx, "std");
 
@@ -69,7 +75,6 @@ impl<'tcx> Perf<'tcx> {
                 continue;
             }
             let body = self.tcx.optimized_mir(def_id);
-            let function = self.tcx.def_path_str(def_id);
             for data in body.basic_blocks.iter() {
                 for statement in &data.statements {
                     if let StatementKind::Assign(assign) = &statement.kind
@@ -80,14 +85,25 @@ impl<'tcx> Perf<'tcx> {
                     }
                 }
             }
-            statistics[0] += BoundsCheck::run(self.tcx, def_id, body.span, &function);
+            let function = self.tcx.def_path_str(def_id);
+            let encoding = EncodingCheck::run(self.tcx, def_id, body.span, &function);
+            statistics[1] += encoding.cnt();
+            if args.encoding_checking {
+                summary.record(self.tcx, &function, encoding);
+                continue;
+            }
+            statistics[0] += BoundsCheck::run(self.tcx, def_id, body.span, &function).cnt();
             if has_std {
-                statistics[1] += EncodingCheck::run(self.tcx, def_id, body.span, &function);
-                statistics[2] += VecRemoveCheck::run(self.tcx, def_id, body.span, &function);
-                statistics[3] += BorrowedSetCheck::run(self.tcx, def_id, body.span, &function);
+                statistics[2] += VecRemoveCheck::run(self.tcx, def_id, body.span, &function).cnt();
+                statistics[3] +=
+                    BorrowedSetCheck::run(self.tcx, def_id, body.span, &function).cnt();
             }
         }
 
+        if args.encoding_checking {
+            summary.print();
+            return;
+        }
         let bug_cnt: usize = statistics.iter().sum();
         if bug_cnt > 0 {
             rap_warn!("Potential optimizations detected.");

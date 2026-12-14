@@ -17,18 +17,11 @@ use rustc_middle::{
 mod supported;
 use supported::{body_supported, prefix_supported};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::check::perf) enum PrefixKind {
-    ReadOnly,
-    ByteVec,
-}
-
 pub(in crate::check::perf) fn prove_all_prefixes<'z3, 'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &Body<'tcx>,
     block: BasicBlock,
-    kind: PrefixKind,
     cache: &mut VmCache<'z3, 'tcx>,
     mut check: impl FnMut(&VmExecutor<'z3, 'tcx>, &PropertyCache<'z3>) -> PredicateProof,
 ) -> bool {
@@ -39,7 +32,7 @@ pub(in crate::check::perf) fn prove_all_prefixes<'z3, 'tcx>(
         || !body_supported(body)
         || !paths
             .iter()
-            .all(|path| prefix_supported(tcx, def_id, body, path, kind))
+            .all(|path| prefix_supported(tcx, def_id, body, path))
     {
         return false;
     }

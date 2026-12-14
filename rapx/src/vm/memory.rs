@@ -1722,6 +1722,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         true
     }
 
+    /// Initialize an entire local [u8; N] without a chain of N SMT stores.
+    /// Leave offsets outside the array uninitialized. Later writes override
+    /// the repeated value through the usual byte_write path.
+    pub(crate) fn record_byte_repeat(&mut self, id: AllocId, len: u64, byte: &Int<'z3>) {
+        self.clear_write_evidence(id);
+        self.content_mut(id).clear_byte_writes();
+        if len == 0 || len > crate::limit::UTF8_MAX_BYTES || self.root_alloc(id) != id {
+            return;
+        }
+        let i = Int::fresh_const(self.z3_ctx, "repeat_index");
+        let in_range = i.ge(&self.int(0)) & i.lt(&self.int(len));
+        let value = in_range.ite(byte, &self.uninit_byte());
+        let array = z3::ast::lambda_const(self.z3_ctx, &[&i], &z3::ast::Dynamic::from_ast(&value));
+        let content = self.content_mut(id);
+        content.byte_array = Some(array);
+        content.byte_written.extend(0..len as usize);
+    }
+
     /// Write `byte[i] = v`.
     pub(crate) fn byte_write(&mut self, alloc_id: AllocId, i: &Int<'z3>, v: &Int<'z3>) {
         let (alloc_id, offset) = self.storage_location(alloc_id, i);
@@ -1935,7 +1953,12 @@ fn utf8_validity_dfa<'z3>(z3_ctx: &'z3 Context, bytes: &[Int<'z3>]) -> Bool<'z3>
     let mut state = zero.clone();
     let mut lead = zero.clone();
 
-    for b in bytes {
+    // Leading ASCII leaves the DFA in its initial accepting state. Stop
+    // skipping at the first symbolic or non-ASCII byte, even in long inputs.
+    for b in bytes
+        .iter()
+        .skip_while(|b| matches!(b.as_u64(), Some(0..=127)))
+    {
         let is_ascii = b.lt(&c_0x80);
         let is_cont = b.ge(&c_0x80) & b.lt(&c_0xc0);
         let is_2lead = b.ge(&c_0xc2) & b.lt(&c_0xe0);

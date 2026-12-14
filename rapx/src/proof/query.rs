@@ -57,22 +57,6 @@ pub(crate) enum PredicateProof {
     Checked(CheckResult),
 }
 
-/// Check a contract property only after complete, reachable replay.
-/// As with predicate proofs, callers must separately establish path coverage.
-pub(crate) fn prove_property<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
-    query: &crate::vm::query_context::QueryContext<'tcx>,
-    property: &crate::contract::Property<'tcx>,
-    cache: &PropertyCache<'z3>,
-) -> PredicateProof {
-    match reachable_solver(state, cache) {
-        Ok(_) => PredicateProof::Checked(
-            super::checker::PropertyChecker.check(state, query, property, cache),
-        ),
-        Err(result) => result,
-    }
-}
-
 /// Prove a predicate over a complete state, without assuming the predicate.
 /// This strict entry point rejects inline fallbacks as well as stopped replay.
 /// Path coverage and the validity of any rewrite remain the caller's duty.

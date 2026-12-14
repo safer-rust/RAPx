@@ -1,13 +1,8 @@
-//! Audited MIR subset for bounds and immutable-byte encoding proofs.
-//!
-//! Unknown operations are rejected before replay, including integer casts,
-//! arithmetic, pointer writes, and arbitrary calls. Encoding additionally permits
-//! immutable byte loads and a small set of standard Vec<u8> operations. This avoids inheriting
-//! approximations from unrelated VM rules into a rewrite authorization.
+//! Audited MIR subset for bounds and Vec front-operation proofs.
+//! Unknown operations are rejected before replay.
 //! Type and operation restrictions define the current proof scope. Temporary
 //! defenses against VM limitations are documented separately at their checks.
 
-use super::PrefixKind;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::{compat::MirTerminatorExt as _, def_ids::other_api, util::resolve};
@@ -81,9 +76,7 @@ pub(super) fn prefix_supported<'tcx>(
     def_id: DefId,
     body: &Body<'tcx>,
     path: &[BasicBlock],
-    kind: PrefixKind,
 ) -> bool {
-    let byte_vec = kind == PrefixKind::ByteVec;
     for (position, &block) in path.iter().enumerate() {
         let data = &body.basic_blocks[block];
         if data.is_cleanup {
@@ -106,30 +99,20 @@ pub(super) fn prefix_supported<'tcx>(
                                 && immutable_bytes(value.ty(&body.local_decls, tcx))
                                 && immutable_bytes(*target)
                         }
-                        Rvalue::Use(value, ..) => {
-                            operand(tcx, body, value)
-                                || (byte_vec && byte_operand(tcx, body, value))
-                        }
+                        Rvalue::Use(value, ..) => operand(tcx, body, value),
                         Rvalue::CopyForDeref(source) => {
-                            (byte_vec && byte_operand(tcx, body, &Operand::Copy(*source)))
-                                || source.projection.is_empty()
-                                    && (sequence_ref(body.local_decls[source.local].ty)
-                                        || vec_ref(body.local_decls[source.local].ty))
+                            source.projection.is_empty()
+                                && (sequence_ref(body.local_decls[source.local].ty)
+                                    || vec_ref(body.local_decls[source.local].ty))
                         }
                         // Mutable indexing lowers to a temporary raw pointer
                         // solely to read metadata. Its source must be a valid
                         // slice/array reference, never a raw pointer argument.
                         Rvalue::Ref(_, _, source) | Rvalue::RawPtr(_, source) => {
-                            (byte_vec
-                                && source.projection.is_empty()
-                                && other_api::is_global_byte_vec(
-                                    tcx,
-                                    body.local_decls[source.local].ty,
-                                ))
-                                || source.projection.len() == 1
-                                    && matches!(source.projection[0].kind(), ProjectionElem::Deref)
-                                    && (sequence_ref(body.local_decls[source.local].ty)
-                                        || vec_ref(body.local_decls[source.local].ty))
+                            source.projection.len() == 1
+                                && matches!(source.projection[0].kind(), ProjectionElem::Deref)
+                                && (sequence_ref(body.local_decls[source.local].ty)
+                                    || vec_ref(body.local_decls[source.local].ty))
                         }
                         Rvalue::UnaryOp(UnOp::PtrMetadata, value) => {
                             operand(tcx, body, value)
@@ -194,15 +177,11 @@ pub(super) fn prefix_supported<'tcx>(
             } => {
                 *target == Some(next)
                     && destination.projection.is_empty()
-                    && ((byte_vec
-                        && resolve::resolve_callee_def_id(tcx, def_id, func).is_some_and(
-                            |callee| byte_vec_call(tcx, body, callee, args, destination),
-                        ))
-                        || args.len() == 1
-                            && operand(tcx, body, &args[0].node)
-                            && sequence_ref(args[0].node.ty(&body.local_decls, tcx))
-                            && resolve::resolve_callee_def_id(tcx, def_id, func)
-                                .is_some_and(|callee| other_api::is_slice_len(tcx, callee)))
+                    && args.len() == 1
+                    && operand(tcx, body, &args[0].node)
+                    && sequence_ref(args[0].node.ty(&body.local_decls, tcx))
+                    && resolve::resolve_callee_def_id(tcx, def_id, func)
+                        .is_some_and(|callee| other_api::is_slice_len(tcx, callee))
             }
             _ => false,
         };
@@ -252,59 +231,4 @@ fn unambiguous_reference_sources(body: &Body<'_>) -> bool {
         }
     }
     true
-}
-
-/// Only immutable byte references may be projected; writes remain rejected.
-fn byte_operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, value: &Operand<'tcx>) -> bool {
-    match value {
-        Operand::Constant(constant) => {
-            immutable_byte_chain(constant.const_.ty())
-                && crate::util::mir_utils::const_operand_bytes(tcx, value).is_some()
-        }
-        Operand::Copy(place) | Operand::Move(place) => {
-            let ty = body.local_decls[place.local].ty;
-            if !immutable_byte_chain(ty) {
-                return false;
-            }
-            match &place.projection[..] {
-                [] => true,
-                [ProjectionElem::Deref] => immutable_bytes(place.ty(body, tcx).ty),
-                [ProjectionElem::Deref, ProjectionElem::Index(index)] => {
-                    immutable_bytes(ty) && body.local_decls[*index].ty == tcx.types.usize
-                }
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-fn immutable_byte_chain(ty: Ty<'_>) -> bool {
-    immutable_bytes(ty)
-        || matches!(ty.kind_ref(), TyKind::Ref(_, inner, mutability)
-        if !mutability.is_mut() && immutable_byte_chain(*inner))
-}
-
-fn byte_vec_call<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    callee: DefId,
-    args: &[crate::compat::Spanned<Operand<'tcx>>],
-    destination: &rustc_middle::mir::Place<'tcx>,
-) -> bool {
-    let receiver = args.first().is_some_and(|arg| {
-        operand(tcx, body, &arg.node)
-            && matches!(arg.node.ty(&body.local_decls, tcx).kind_ref(), TyKind::Ref(_, inner, _)
-                if other_api::is_global_byte_vec(tcx, *inner))
-    });
-    (other_api::is_vec_method(tcx, callee, "with_capacity")
-        && args.len() == 1
-        && operand(tcx, body, &args[0].node)
-        && other_api::is_global_byte_vec(tcx, destination.ty(body, tcx).ty))
-        || (other_api::is_vec_method(tcx, callee, "push")
-            && args.len() == 2
-            && receiver
-            && operand(tcx, body, &args[1].node)
-            && args[1].node.ty(&body.local_decls, tcx) == tcx.types.u8)
-        || (other_api::is_vec_deref(tcx, callee) && args.len() == 1 && receiver)
 }

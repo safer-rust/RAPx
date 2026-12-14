@@ -19,7 +19,8 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 | `cargo rapx check` | Use-after-free, double-free, and memory leaks. |
 | `cargo rapx audit` | Counts unsafe APIs and audits their `# Safety` documentation. |
 | `cargo rapx verify` | Verifies safety obligations; user-defined unsafe APIs may need additional contract annotations. |
-| `cargo rapx perf` | Proved redundant bounds/borrowed UTF-8 checks and Vec front-operation findings; heuristic suggestions for other encoding operations, allocations, cloning, and collections. |
+| `cargo rapx perf` | Proved redundant bounds and UTF-8 checks, and Vec front-operation findings; heuristic suggestions for other encoding operations, allocations, cloning, and collections. |
+| `cargo rapx perf --encoding_checking` | Report redundant UTF-8 validations and group all conversion calls by verdict. [View the testbench](rapx/tests/perf/utf8_solver/src/main.rs). |
 
 Use `--crate` or `--module` with `audit`, `check`, `deslopify`, or `verify` to narrow targets.
 Use `cargo rapx verify --aggressive` to check unannotated unsafe targets against unconstrained inputs when auditing `# Safety` docs.

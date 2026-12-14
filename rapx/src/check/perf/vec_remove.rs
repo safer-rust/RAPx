@@ -48,7 +48,6 @@ impl PerfCheck for VecRemoveCheck {
                 def_id,
                 body,
                 block,
-                super::proof::PrefixKind::ReadOnly,
                 &mut cache,
                 |state, checks| {
                     let index = state.value_of_operand(&args[1].node).z3_term;

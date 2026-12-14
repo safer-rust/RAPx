@@ -10,6 +10,14 @@ pub use analyze::*;
 pub use audit::*;
 pub use check::*;
 
+/// Select checks for `cargo rapx perf`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct PerfArgs {
+    /// Run only UTF-8 checks and group calls by verdict.
+    #[arg(long = "encoding_checking")]
+    pub encoding_checking: bool,
+}
+
 /// Select checks for `cargo rapx deslopify`.
 #[derive(Args, Debug, Clone)]
 pub struct DeslopifyArgs {
@@ -76,7 +84,7 @@ pub enum Commands {
     /// Find redundant code and unreachable blocks
     Deslopify(DeslopifyArgs),
     /// Find performance improvement opportunities
-    Perf,
+    Perf(PerfArgs),
     /// Verify safety obligations using contracts
     Verify(VerifyConfig),
 }

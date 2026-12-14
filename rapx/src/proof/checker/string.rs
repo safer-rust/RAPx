@@ -13,7 +13,7 @@ use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Use a model value only when every state on this path has the same value.
-    fn path_unique_u64<'z3>(
+    pub(crate) fn path_unique_u64<'z3>(
         solver: &Solver<'z3>,
         ctx: &'z3 Context,
         term: &Int<'z3>,

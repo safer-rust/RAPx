@@ -767,7 +767,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Add inline frame boundaries and entry facts to a sliced path.
-    fn prepare_goal(
+    pub(super) fn prepare_goal(
         &self,
         tree: &PathTree,
         goal: SlicedPath<'tcx>,

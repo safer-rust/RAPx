@@ -1,5 +1,5 @@
 use crate::args;
-use cargo_metadata::camino::Utf8Path;
+use cargo_metadata::{Metadata, MetadataCommand, camino::Utf8Path};
 use rapx::util::log::rap_error_and_exit;
 use std::{env, process::Command};
 
@@ -21,21 +21,33 @@ pub fn run() {
 }
 
 fn cargo_check(dir: &Utf8Path) {
-    // always clean before check due to outdated except `RAPX_CLEAN` is false
-    if args::rap_clean() {
-        rap_info!("Cleaning Cargo workspace before analysis: {dir}");
+    let [rap_args, cargo_args] = args::rap_and_cargo_args();
+    let mut command = MetadataCommand::new();
+    command.current_dir(dir).no_deps();
+    if let Some(path) =
+        args::option(cargo_args, "--manifest-path").or_else(|| args::option(cargo_args, "-m"))
+    {
+        command.manifest_path(path);
     }
-    cargo_clean(dir, args::rap_clean());
+    let metadata = command
+        .exec()
+        .unwrap_or_else(|err| rap_error_and_exit(format!("Failed to load Cargo workspace: {err}")));
+    let target_dir = args::option(cargo_args, "--target-dir");
+    if args::rap_clean() {
+        rap_info!(
+            "Cleaning Cargo workspace before analysis: {}",
+            metadata.workspace_root
+        );
+        cargo_clean(dir, &metadata, target_dir);
+    }
 
     rap_trace!("cargo check in package folder {dir}");
-
-    let [rap_args, cargo_args] = args::rap_and_cargo_args();
     rap_trace!("rap_args={rap_args:?}\tcargo_args={cargo_args:?}");
 
     /* Here we prepare the cargo command as cargo check, which is similar to build, but much faster */
     let mut cmd = Command::new("cargo");
     cmd.current_dir(dir).arg("check");
-    super::build_scripts::configure(&mut cmd, super::build_scripts::collect(dir, cargo_args));
+    super::build_scripts::configure(&mut cmd, super::build_scripts::collect(&metadata));
 
     /* set the target as a filter for phase_rustc_rap */
     cmd.args(cargo_args);
@@ -64,7 +76,10 @@ fn cargo_check(dir: &Utf8Path) {
 
     rap_trace!("Command is: {:?}.", cmd);
 
-    rap_info!("Running cargo check for analysis: {dir}");
+    rap_info!(
+        "Running cargo check for analysis: {}",
+        metadata.workspace_root
+    );
     let mut child = cmd.spawn().expect("Could not run cargo check.");
     if !child.wait().unwrap().success() {
         rap_error_and_exit("Finished with non-zero exit code.");
@@ -73,37 +88,41 @@ fn cargo_check(dir: &Utf8Path) {
     // Run `cargo clean` again to avoid polluting
     // the output of `cargo check`
     if args::rap_clean() {
-        rap_info!("Cleaning Cargo workspace after analysis: {dir}");
+        rap_info!(
+            "Cleaning Cargo workspace after analysis: {}",
+            metadata.workspace_root
+        );
+        cargo_clean(dir, &metadata, target_dir);
     }
-    cargo_clean(dir, args::rap_clean());
 }
 
-fn cargo_clean(dir: &Utf8Path, really: bool) {
-    if really {
-        rap_trace!("cargo clean in package folder {dir}");
-        let out = Command::new("cargo")
-            .arg("clean")
-            .arg("--workspace")
-            .current_dir(dir)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            _ => {
-                let out = Command::new("cargo").arg("clean").current_dir(dir).output();
-                match out {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        rap_debug!(
-                            "cargo clean non-zero exit: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        );
-                    }
-                    Err(err) => {
-                        rap_error_and_exit(format!("`cargo clean` exits unexpectedly:\n{err}"));
-                    }
-                }
-            }
-        }
+fn cargo_clean(dir: &Utf8Path, metadata: &Metadata, target_dir: Option<&str>) {
+    // Use the same workspace as the build-script scan, even when invoked
+    // from another project. Explicit packages also work on older Cargo
+    // versions without clean --workspace and preserve unrelated artifacts.
+    let packages = metadata.workspace_packages();
+    if packages.is_empty() {
+        return;
+    }
+    let mut clean = Command::new("cargo");
+    clean
+        .current_dir(dir)
+        .args(["clean", "--manifest-path"])
+        .arg(metadata.workspace_root.join("Cargo.toml"));
+    if let Some(path) = target_dir {
+        clean.arg("--target-dir").arg(path);
+    }
+    for package in packages {
+        clean.arg("--package").arg(&package.name);
+    }
+    let output = clean.output().unwrap_or_else(|err| {
+        rap_error_and_exit(format!("`cargo clean` exits unexpectedly:\n{err}"))
+    });
+    if !output.status.success() {
+        rap_error_and_exit(format!(
+            "Failed to clean analysis artifacts: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
 }
 

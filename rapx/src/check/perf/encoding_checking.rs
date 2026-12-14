@@ -1,100 +1,93 @@
-//! Prove UTF-8 validation redundant for borrowed byte input, including Vec contents.
+//! Find redundant UTF-8 checks by replaying paths to conversion calls.
+
+mod candidate;
+pub(super) mod summary;
+mod utf8_solver;
 
 use crate::{
     check::perf::{PerfCheck, report::PerfReport},
-    compat::MirTerminatorExt as _,
-    contract::{ContractExpr, ContractPlace, Property, PropertyArg, PropertyKind},
-    def_ids::other_api,
-    proof::{query::prove_property, replay::VmCache},
-    util::resolve,
-    vm::{query_context::QueryContext, session::new_z3_context},
+    contract::PropertyKind,
+    proof::replay::VmCache,
+    verify::call_paths,
+    vm::session::new_z3_context,
 };
 use annotate_snippets::Level;
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::TerminatorKind, ty::TyCtxt};
+use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
+use utf8_solver::Verdict;
 
 pub(super) struct EncodingCheck {
-    proved: Vec<Span>,
+    calls: Vec<(Span, Verdict)>,
+}
+
+impl EncodingCheck {
+    fn proved(&self) -> impl Iterator<Item = Span> + '_ {
+        self.calls
+            .iter()
+            .filter_map(|&(span, verdict)| (verdict == Verdict::ProvedValid).then_some(span))
+    }
 }
 
 impl PerfCheck for EncodingCheck {
     fn new() -> Self {
-        Self { proved: Vec::new() }
+        Self { calls: Vec::new() }
     }
 
     fn check(&mut self, tcx: TyCtxt, def_id: DefId) {
-        let body = tcx.optimized_mir(def_id);
-        let candidates: Vec<_> = body
-            .basic_blocks
-            .iter_enumerated()
-            .filter_map(|(block, data)| {
-                let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    ..
-                } = &data.rapx_terminator().kind
-                else {
-                    return None;
-                };
-                let callee = resolve::resolve_callee_def_id(tcx, def_id, func)?;
-                ((other_api::is_str_from_utf8(tcx, callee)
-                    || other_api::is_string_from_utf8_lossy(tcx, callee))
-                    && args.len() == 1)
-                    .then_some((block, data, callee, args, destination))
-            })
-            .collect();
+        let candidates = candidate::collect(tcx, def_id);
         if candidates.is_empty() {
             return;
         }
+
         let context = new_z3_context();
         let mut cache = VmCache::new(&context, tcx, def_id, None);
-        let target = ContractExpr::Place(ContractPlace::arg(0));
-        let property = Property::new_atom(
-            PropertyKind::ValidString,
-            vec![
-                PropertyArg::Expr(target.clone()),
-                PropertyArg::Ty(tcx.types.u8),
-                PropertyArg::Expr(ContractExpr::Len(Box::new(target), None)),
-            ],
-        );
-        for (block, data, callee, args, destination) in candidates {
-            let query = QueryContext {
-                caller: def_id,
-                callee: Some(callee),
-                args: args.iter().map(|arg| arg.node.clone()).collect(),
-                destination: destination.as_local(),
-                block,
-                stmt_index: data.statements.len(),
-                is_mut_ref: false,
-                operation_name: tcx.def_path_str(callee),
-            };
-            if super::proof::prove_all_prefixes(
+        for candidate in candidates {
+            let paths = call_paths(
                 tcx,
                 def_id,
-                body,
-                block,
-                super::proof::PrefixKind::ByteVec,
-                &mut cache,
-                |state, checks| prove_property(state, &query, &property, checks),
-            ) {
-                self.proved.push(data.rapx_terminator().source_info.span);
+                candidate.callee,
+                candidate.location,
+                &candidate.input,
+                PropertyKind::ValidString,
+            );
+
+            let mut results = Vec::new();
+            for goal in paths.goals {
+                let states = cache.states_for(goal);
+                if states.is_empty() {
+                    results.push(Verdict::Unknown);
+                }
+                for (state, _) in states.iter() {
+                    let result = match candidate.byte_input(state) {
+                        Some(input) => utf8_solver::check(state, &input),
+                        None => Verdict::Unknown,
+                    };
+                    results.push(result);
+                }
             }
+
+            let verdict = Verdict::combine(&results, paths.complete);
+            rap_debug!(
+                "UTF-8 {verdict:?} {} at {:?}",
+                tcx.def_path_str(def_id),
+                candidate.location
+            );
+            self.calls.push((candidate.span, verdict));
         }
     }
 
     fn report(&self, body_span: Span, function: &str) {
-        for &span in &self.proved {
+        for span in self.proved() {
             PerfReport::new(body_span)
-                .title(format!("Proved redundant UTF-8 validation: {}", function))
+                .title(format!("Proved redundant UTF-8 validation: {function}"))
                 .annotate(Level::Info, span, "Input is valid UTF-8 on every reachable path to this call.")
-                .footer("Consider avoiding repeated validation while preserving the return type, ownership, and error behavior. Performance benefit depends on code generation and workload.")
+                .footer("Preserve ownership, return type, and error behavior when avoiding repeated validation.")
                 .emit();
         }
     }
 
     fn cnt(&self) -> usize {
-        self.proved.len()
+        self.proved().count()
     }
 }

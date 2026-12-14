@@ -1,4 +1,5 @@
-use cargo_metadata::{MetadataCommand, camino::Utf8Path};
+use crate::args::option;
+use cargo_metadata::Metadata;
 use rapx::util::log::rap_error_and_exit;
 use std::{env, path::Path};
 
@@ -7,15 +8,7 @@ const BUILD_SCRIPTS: &str = "RAPX_BUILD_SCRIPTS";
 // Manifest path, rustc crate name, and source path.
 type BuildScript = (String, String, String);
 
-pub fn collect(dir: &Utf8Path, cargo_args: &[String]) -> String {
-    let mut command = MetadataCommand::new();
-    command.current_dir(dir).no_deps();
-    if let Some(path) = option(cargo_args, "--manifest-path") {
-        command.manifest_path(path);
-    }
-    let metadata = command.exec().unwrap_or_else(|err| {
-        rap_error_and_exit(format!("Failed to identify build-script targets: {err}"))
-    });
+pub fn collect(metadata: &Metadata) -> String {
     let scripts: Vec<BuildScript> = metadata
         .packages
         .iter()
@@ -73,14 +66,4 @@ fn same_path(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
-}
-
-fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter().enumerate().find_map(|(index, arg)| {
-        if arg == name {
-            args.get(index + 1).map(String::as_str)
-        } else {
-            arg.strip_prefix(name)?.strip_prefix('=')
-        }
-    })
 }

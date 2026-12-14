@@ -84,6 +84,10 @@ pub(crate) const TRAIT_IMPL_LIMIT: usize = 1;
 /// The VM also materializes this many elements when the length stays symbolic.
 pub(crate) const ARRAY_LENGTH_LIMIT: usize = 10;
 
+/// Maximum bytes in a UTF-8 diagnostic query or a fully tracked byte repeat.
+/// Bound per-byte work independently of generic array length enumeration.
+pub(crate) const UTF8_MAX_BYTES: u64 = 16 * 1024;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Loop sensitivity / postfix repeat
 // ─────────────────────────────────────────────────────────────────────────────

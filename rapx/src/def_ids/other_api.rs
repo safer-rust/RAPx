@@ -36,10 +36,19 @@ pub(crate) fn is_str_from_utf8(tcx: TyCtxt<'_>, did: DefId) -> bool {
 
 /// Standard lossy UTF-8 conversion on String.
 pub(crate) fn is_string_from_utf8_lossy(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_string_method(tcx, did, "from_utf8_lossy")
+}
+
+/// Owned UTF-8 conversion, distinct from the borrowed str function.
+pub(crate) fn is_string_from_utf8(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_string_method(tcx, did, "from_utf8")
+}
+
+fn is_string_method(tcx: TyCtxt<'_>, did: DefId, method: &str) -> bool {
     is_std_api(tcx, did)
         && tcx
             .opt_item_name(did)
-            .is_some_and(|name| name.as_str() == "from_utf8_lossy")
+            .is_some_and(|name| name.as_str() == method)
         && tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
             tcx.type_of(impl_id)
                 .instantiate_identity()
@@ -56,21 +65,6 @@ pub(crate) fn is_vec_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
             .opt_item_name(did)
             .is_some_and(|item| item.as_str() == name)
         && tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
-            tcx.type_of(impl_id)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .ty_adt_def()
-                .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
-        })
-}
-
-/// The standard Vec implementation of Deref::deref.
-pub(crate) fn is_vec_deref(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    is_std_api(tcx, did)
-        && tcx
-            .opt_item_name(did)
-            .is_some_and(|name| name.as_str() == "deref")
-        && tcx.trait_impl_of_assoc(did).is_some_and(|impl_id| {
             tcx.type_of(impl_id)
                 .instantiate_identity()
                 .skip_norm_wip()

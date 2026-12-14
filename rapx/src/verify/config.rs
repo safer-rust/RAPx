@@ -3,9 +3,10 @@
 use crate::target_filter::TargetFilterArgs;
 use clap::Args;
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
 pub enum VerifyMode {
     #[value(help = "Auto-detect: verify all functions with unsafe callees or struct invariants")]
+    #[default]
     Scan,
     #[value(help = "Only verify functions annotated with #[rapx::verify]")]
     Targeted,
@@ -13,8 +14,9 @@ pub enum VerifyMode {
 
 /// Postfix repeat count: `auto` (default) enables automatic loop-depth
 /// detection; a number N ≥ 0 sets a fixed repeat count.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum PostfixRepeat {
+    #[default]
     Auto,
     Fixed(usize),
 }
@@ -42,7 +44,7 @@ impl std::str::FromStr for PostfixRepeat {
 }
 
 /// Configuration parsed by the `verify` command and shared throughout verification.
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct VerifyConfig {
     /// List collected verification targets and their resolved contracts without running verification.
     #[arg(long)]

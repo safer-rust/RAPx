@@ -59,7 +59,6 @@ impl PerfCheck for BoundsCheck {
                 def_id,
                 body,
                 block,
-                super::proof::PrefixKind::ReadOnly,
                 &mut cache,
                 |state, checks| {
                     let index = state.value_of_operand(index).z3_term;
