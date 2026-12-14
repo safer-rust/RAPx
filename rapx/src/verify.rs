@@ -12,6 +12,8 @@ mod conditional_ensures;
 pub(crate) mod config;
 mod display;
 mod function_verifier;
+#[cfg(test)]
+mod loop_contracts;
 mod loop_handling;
 mod marker_trait;
 mod path;
