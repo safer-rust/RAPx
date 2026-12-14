@@ -110,6 +110,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         best
     }
 
+    /// The parameter whose allocation `value` points into, directly or through
+    /// views split from it (`split_at`, `from_raw_parts` keep a `parent` edge).
+    /// A view of a local re-borrow such as `rest` lives no longer than it.
+    pub(crate) fn source_param(&self, value: &VmValue<'z3, 'tcx>) -> Option<Local> {
+        let alloc_id = value.provenance_alloc_id()?;
+        (1..=self.frame_body().arg_count)
+            .map(Local::from_usize)
+            .find(|&local| {
+                self.local_value(local)
+                    .and_then(VmValue::provenance_alloc_id)
+                    .is_some_and(|param| self.alloc_derives_from(alloc_id, param))
+            })
+    }
+
     /// Classify a local by its type.
     fn classify_local(&self, local: &Local) -> VmOriginKind {
         let ty = self.frame_body().local_decls[*local].ty;
@@ -706,9 +720,11 @@ fn check_view_alias<'z3, 'tcx>(
             (HazardKind::UniqueView, VmOriginKind::MutRef)
             | (HazardKind::SharedView, VmOriginKind::SharedRef) => {
                 // Aliasing-safe, but if the view escapes to the return, its
-                // claimed region must not outlive the source reference's region.
+                // claimed region must not outlive the region of the parameter
+                // it comes from, also through a local re-borrow like `rest`.
+                let source = vm_state.source_param(&origin_val).unwrap_or(origin.local);
                 if let Some(reason) =
-                    view_escape_region_violation(tcx, caller, destination, origin.local.as_usize())
+                    view_escape_region_violation(tcx, caller, destination, source.as_usize())
                 {
                     return VmAliasResult::Failed(reason);
                 }
