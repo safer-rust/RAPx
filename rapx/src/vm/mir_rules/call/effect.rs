@@ -444,7 +444,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         .pending_states
                         .push(Box::new(failure));
 
-                    let old = pointer.provenance_alloc_id();
+                    let old = pointer.provenance_alloc_id().filter(|&id| {
+                        let allocation = self.alloc(self.root_alloc(id));
+                        // An ordinary object can be the storage that holds a
+                        // pointer field. It is not evidence of allocator ownership.
+                        !matches!(allocation.kind, AllocKind::Object) || allocation.owning.is_some()
+                    });
+                    if old.is_none() {
+                        self.record_unsupported_effect("Reallocate target unavailable");
+                    }
                     let (alloc_id, base) = self.allocate_with_kind(
                         size.z3_term.clone(),
                         align.z3_term.clone(),
