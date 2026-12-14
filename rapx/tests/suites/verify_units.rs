@@ -933,6 +933,9 @@ sound_tests! {
     // Views returned in a tuple: each field keeps the region of its source.
     lifetime_escape_sound_03: "verify_units/lifetime_escape_sound_03" => "split_bounded",
     lifetime_escape_sound_03_two_sources: "verify_units/lifetime_escape_sound_03" => "two_sources",
+    // A view re-borrowed from a local sub-slice keeps its parameter's region.
+    lifetime_escape_sound_04: "verify_units/lifetime_escape_sound_04" => "subslice_bounded",
+    lifetime_escape_sound_04_mut: "verify_units/lifetime_escape_sound_04" => "subslice_mut_bounded",
 }
 
 // CString's unknown extent no longer proves the later raw write's bounds.
@@ -974,6 +977,10 @@ unsound_hazard_tests! {
     // `split_at_unchecked`: both fields, and only the second field.
     lifetime_escape_unsound_05: "verify_units/lifetime_escape_unsound_05" => "split_unbounded" => "Alias",
     lifetime_escape_unsound_05_second: "verify_units/lifetime_escape_unsound_05" => "split_second_unbounded" => "Alias",
+    // The same escape when the view is re-borrowed from a local sub-slice
+    // (`rest`) of the parameter, as in `align_to`.
+    lifetime_escape_unsound_06: "verify_units/lifetime_escape_unsound_06" => "subslice_unbounded" => "Alias",
+    lifetime_escape_unsound_06_mut: "verify_units/lifetime_escape_unsound_06" => "subslice_mut_unbounded" => "Alias",
 }
 
 // An *independent* `*mut T` must be assumed to alias the shared `&[T]`
