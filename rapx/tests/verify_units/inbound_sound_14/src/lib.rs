@@ -53,3 +53,32 @@ pub unsafe fn sound_disjoint_indices(s: &mut [u32], indices: [usize; 2]) -> [&mu
         arr.assume_init()
     }
 }
+
+// An in-bounds range, which can be empty in an empty slice. The raw slice
+// pointer only has to be dereferenceable for its own length.
+#[rapx::verify]
+#[rapx::requires(InBound(s, r))]
+pub unsafe fn sound_raw_slice_range(s: &mut [u32], r: Range<usize>) -> &mut [u32] {
+    let p: *mut [u32] = s;
+    unsafe { &mut *p.get_unchecked_mut(r) }
+}
+
+// The same with a range array.
+#[rapx::verify]
+#[rapx::requires(InBound(s, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn sound_disjoint_ranges(s: &mut [u32], indices: [Range<usize>; 2]) -> [&mut [u32]; 2] {
+    let slice: *mut [u32] = s;
+    let mut arr: MaybeUninit<[&mut [u32]; 2]> = MaybeUninit::uninit();
+    let arr_ptr = arr.as_mut_ptr();
+    unsafe {
+        for i in 0..2 {
+            let idx = indices.get_unchecked(i).clone();
+            arr_ptr
+                .cast::<&mut [u32]>()
+                .add(i)
+                .write(&mut *slice.get_unchecked_mut(idx));
+        }
+        arr.assume_init()
+    }
+}

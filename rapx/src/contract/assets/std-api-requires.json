@@ -2707,7 +2707,8 @@
       "tag": "Allocated",
       "args": [
         "self",
-        "T"
+        "T",
+        "self.len()"
       ]
     },
     {
@@ -3202,7 +3203,8 @@
       "tag": "Allocated",
       "args": [
         "self",
-        "T"
+        "T",
+        "self.len()"
       ]
     },
     {
@@ -4064,7 +4066,8 @@
       "tag": "Allocated",
       "args": [
         "self",
-        "T"
+        "T",
+        "self.len()"
       ]
     },
     {

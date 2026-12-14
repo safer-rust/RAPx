@@ -51,3 +51,12 @@ pub unsafe fn unsound_first_with_empty_ranges(s: &[u32], ranges: [Range<usize>; 
     let _ = ranges;
     unsafe { s.get_unchecked(0) }
 }
+
+// The range can end one past the end of `s`. The call is UB even if the
+// returned pointer is not used.
+#[rapx::verify]
+#[rapx::requires(InBound(s, r))]
+pub unsafe fn unsound_raw_slice_range_longer(s: &mut [u32], r: Range<usize>) -> *mut [u32] {
+    let p: *mut [u32] = s;
+    unsafe { p.get_unchecked_mut(r.start..r.end + 1) }
+}
