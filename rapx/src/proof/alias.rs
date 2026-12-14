@@ -16,6 +16,8 @@ use crate::vm::query_context::QueryContext;
 use crate::vm::state::{VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Operand, ProjectionElem, Rvalue, StatementKind};
+use rustc_middle::ty::{Ty, TyKind};
+use z3::ast::{Bool, Int};
 
 /// Information about a value's ultimate origin.
 #[derive(Clone, Debug)]
@@ -145,19 +147,22 @@ fn origin_alias_hazard_accepted<'z3, 'tcx>(
 /// Walks the VM's *current* locals (not a static derivation tree), grouping a
 /// live reference view as conflicting when it names the same allocation, or a
 /// sub-allocation of it (`root_alloc` — `from_raw_parts`/`split_at` keep a
-/// `parent` edge), with the opposite mutability.
+/// `parent` edge), with the opposite mutability. A live `&mut` conflicts with
+/// a new `&mut` only where their bytes may overlap, unless the new view is
+/// split from it: `split_at_mut` keeps two disjoint halves live. `view_size`
+/// is the byte size of the new view, when it is known.
 fn flow_xor_violation<'z3, 'tcx>(
     vm_state: &VmExecutor<'z3, 'tcx>,
     query: &QueryContext<'tcx>,
     unique: bool,
     stmt_index: usize,
-) -> Option<String> {
+    view_size: Option<Int<'z3>>,
+) -> Option<VmAliasResult> {
     let origin_arg = query.args.first()?;
     let origin_place = alias_hazard::operand_mir_place(origin_arg)?;
     let origin_local = origin_place.local;
-    let origin_alloc = vm_state
-        .value_of_operand(origin_arg)
-        .provenance_alloc_id()?;
+    let origin_val = vm_state.value_of_operand(origin_arg);
+    let origin_alloc = origin_val.provenance_alloc_id()?;
     let origin_root = vm_state.root_alloc(origin_alloc);
     let live = alias_hazard::live_locals_at(
         vm_state.tcx,
@@ -168,6 +173,7 @@ fn flow_xor_violation<'z3, 'tcx>(
         false,
     );
     let body = vm_state.frame_body();
+    let mut undecided = false;
     for (local, val) in &vm_state.all_local_values() {
         if *local == origin_local {
             continue;
@@ -188,16 +194,101 @@ fn flow_xor_violation<'z3, 'tcx>(
             continue;
         }
         let view_mut = mutability == rustc_middle::ty::Mutability::Mut;
+        if unique && view_mut {
+            if vm_state.alloc_derives_from(origin_alloc, prov.alloc_id) {
+                continue;
+            }
+            let live_size = reference_byte_size(vm_state, body.local_decls[*local].ty, || {
+                vm_state.len_from_value(val)
+            });
+            let overlap = view_size
+                .as_ref()
+                .zip(live_size)
+                .and_then(|(size, live_size)| {
+                    byte_ranges_may_overlap(
+                        vm_state,
+                        &origin_val.z3_term,
+                        size,
+                        &val.z3_term,
+                        &live_size,
+                    )
+                });
+            match overlap {
+                Some(false) => continue,
+                Some(true) => {
+                    return Some(VmAliasResult::Failed(
+                        "producing &mut while a live &mut overlaps the same data".into(),
+                    ));
+                }
+                None => {
+                    undecided = true;
+                    continue;
+                }
+            }
+        }
         let conflicts = if unique { !view_mut } else { view_mut };
         if conflicts {
             let produced = if unique { "&mut" } else { "&" };
             let live_kind = if view_mut { "&mut" } else { "&" };
-            return Some(format!(
+            return Some(VmAliasResult::Failed(format!(
                 "producing {produced} while a live {live_kind} aliases the same data"
-            ));
+            )));
         }
     }
-    None
+    undecided.then_some(VmAliasResult::Unknown)
+}
+
+/// The bytes a reference of type `ref_ty` covers: its pointee, or `len()`
+/// elements of a slice. `None` when the length or the layout is unknown.
+fn reference_byte_size<'z3, 'tcx>(
+    vm_state: &VmExecutor<'z3, 'tcx>,
+    ref_ty: Ty<'tcx>,
+    len: impl FnOnce() -> Option<Int<'z3>>,
+) -> Option<Int<'z3>> {
+    let pointee = mir_utils::pointee_ty(ref_ty)?;
+    match pointee.kind_ref() {
+        TyKind::Slice(elem) => Some(Int::mul(
+            vm_state.z3_ctx,
+            &[&len()?, &vm_state.contract_size_of(*elem)],
+        )),
+        TyKind::Str => len(),
+        TyKind::Alias(..) => None,
+        _ if mir_utils::ty_has_type_param(pointee)
+            || vm_state.known_size_of_ty(pointee).is_some() =>
+        {
+            Some(vm_state.contract_size_of(pointee))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `[a, a + a_size)` and `[b, b + b_size)` may share a byte on this
+/// path; `None` when the solver cannot tell.
+fn byte_ranges_may_overlap<'z3, 'tcx>(
+    vm_state: &VmExecutor<'z3, 'tcx>,
+    a: &Int<'z3>,
+    a_size: &Int<'z3>,
+    b: &Int<'z3>,
+    b_size: &Int<'z3>,
+) -> Option<bool> {
+    let ctx = vm_state.z3_ctx;
+    let zero = vm_state.int(0);
+    let solver = z3::Solver::new(ctx);
+    vm_state.assert_all(&solver);
+    solver.assert(&Bool::and(
+        ctx,
+        &[
+            &a_size.gt(&zero),
+            &b_size.gt(&zero),
+            &a.lt(&Int::add(ctx, &[b, b_size])),
+            &b.lt(&Int::add(ctx, &[a, a_size])),
+        ],
+    ));
+    match crate::vm::solver::check(&solver) {
+        z3::SatResult::Unsat => Some(false),
+        z3::SatResult::Sat => Some(true),
+        z3::SatResult::Unknown => None,
+    }
 }
 
 fn escaped_parameter_origin<'z3, 'tcx>(
@@ -251,13 +342,29 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
             if let Some(origin) = vm_state.resolve_origin(&origin_val) {
                 // Step 3 (callsite check): unless an `Alias`/`Ptr2Ref` precondition
                 // discharges the hazard, the deref must not violate shared-XOR-mutable
-                // against a live alias of the opposite mutability (tree-based,
-                // grouped by root or allocation).
+                // against a live alias of the opposite mutability, or a live `&mut`
+                // whose bytes overlap a new `&mut` (tree-based, grouped by root or
+                // allocation).
+                let view_size = query
+                    .destination
+                    .filter(|_| query.is_mut_ref)
+                    .and_then(|dest| {
+                        reference_byte_size(
+                            vm_state,
+                            vm_state.frame_body().local_decls[dest].ty,
+                            || vm_state.len_from_value(&origin_val),
+                        )
+                    });
                 if !origin_alias_hazard_accepted(vm_state, &origin_val)
-                    && let Some(reason) =
-                        flow_xor_violation(vm_state, query, query.is_mut_ref, query.stmt_index)
+                    && let Some(result) = flow_xor_violation(
+                        vm_state,
+                        query,
+                        query.is_mut_ref,
+                        query.stmt_index,
+                        view_size,
+                    )
                 {
-                    return VmAliasResult::Failed(reason);
+                    return result;
                 }
                 if origin.is_mut_ref() {
                     // A mut view produced through a raw field of a reference
@@ -531,17 +638,37 @@ fn check_view_alias<'z3, 'tcx>(
     let call_block = query.block;
     let destination = query.destination;
 
+    // A slice view's length is the argument after its data pointer.
+    let len_arg = if source_arg == 0 {
+        query.args.get(1)
+    } else {
+        None
+    };
+
     // Tree-based shared-XOR-mutable: producing a view must not conflict with a
-    // *live* opposite-mutability view of the same allocation. This runs before
-    // the `Owned`/`MutRef`/`SharedRef` fast-paths below, which otherwise prove
+    // *live* opposite-mutability view of the same allocation, nor a `&mut` view
+    // with a live `&mut` view whose bytes overlap it. This runs before the
+    // `Owned`/`MutRef`/`SharedRef` fast-paths below, which otherwise prove
     // without checking — e.g. two raw pointers split from one owned `Vec`, then
     // `&` and `&mut` views of each while the first is still live. An
     // `Alias`/`Ptr2Ref` precondition discharges the obligation.
+    let view_size = destination
+        .filter(|_| kind == HazardKind::UniqueView)
+        .and_then(|dest| {
+            reference_byte_size(vm_state, vm_state.frame_body().local_decls[dest].ty, || {
+                len_arg.map(|op| vm_state.value_of_operand(op).z3_term)
+            })
+        });
     if !origin_alias_hazard_accepted(vm_state, &origin_val)
-        && let Some(reason) =
-            flow_xor_violation(vm_state, query, kind == HazardKind::UniqueView, usize::MAX)
+        && let Some(result) = flow_xor_violation(
+            vm_state,
+            query,
+            kind == HazardKind::UniqueView,
+            usize::MAX,
+            view_size,
+        )
     {
-        return VmAliasResult::Failed(reason);
+        return result;
     }
 
     let origin_place = alias_hazard::operand_place(origin_arg).unwrap_or_else(|| {
@@ -618,11 +745,7 @@ fn check_view_alias<'z3, 'tcx>(
         }
     }
 
-    let view_len_place = if source_arg == 0 {
-        query.args.get(1).and_then(alias_hazard::operand_place)
-    } else {
-        None
-    };
+    let view_len_place = len_arg.and_then(alias_hazard::operand_place);
 
     if let Some(reason) = alias_hazard::local_hazard_violation(
         tcx,
