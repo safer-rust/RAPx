@@ -32,7 +32,8 @@ enum InlineStep<'z3, 'tcx> {
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn inline_feasibility(&self) -> SatResult {
         let solver = Solver::new(self.z3_ctx);
-        if self.path_state.memory_events.is_some() {
+        let safedrop = self.path_state.memory_events.is_some();
+        if safedrop {
             let mut params = Params::new(self.z3_ctx);
             params.set_u32("timeout", crate::limit::SAFEDROP_INLINE_TIMEOUT_MS);
             solver.set_params(&params);
@@ -42,7 +43,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             self.assert_query_constraints(&solver);
         }
-        super::solver::check_inline(&solver)
+        if safedrop {
+            // The shared tactic pipeline creates new solvers with separate budgets.
+            solver.check()
+        } else {
+            super::solver::check_inline(&solver)
+        }
     }
 
     pub(crate) fn inline_truncated(&self) -> bool {
@@ -177,6 +183,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut returns = Vec::new();
         let mut explored = 0;
         while let Some((mut state, block, mut visited)) = pending.pop() {
+            if crate::limit::verify_budget_expired() {
+                return None;
+            }
             if explored >= 128 || !visited.insert(block) {
                 return None;
             }
@@ -668,6 +677,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut returned = false;
         let mut mir_items = 0usize;
         while let Some(block) = queue.pop() {
+            if crate::limit::verify_budget_expired() {
+                return InlineStep::Incomplete;
+            }
             let visits = visited.entry(block).or_insert(0);
             *visits += 1;
             if *visits > visit_limit {
@@ -933,6 +945,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let mut explored = 0;
         while let Some((mut state, block, mut visited)) = stack.pop() {
+            if crate::limit::verify_budget_expired() {
+                break;
+            }
             if explored >= 512 || !visited.insert(block) {
                 continue;
             }

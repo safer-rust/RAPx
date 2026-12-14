@@ -1,6 +1,7 @@
 //! Solver strategies for VM and property queries.
 
 use crate::compat::FxHashSet;
+use crate::limit::{verify_budget_expired, verify_smt_timeout_ms};
 use z3::{
     AstKind, Context, DeclKind, Model, Params, SatResult, Solver, Tactic,
     ast::{Ast, Bool, Dynamic},
@@ -13,13 +14,37 @@ fn preprocess(ctx: &Context) -> Tactic<'_> {
         .and_then(&Tactic::new(ctx, "solve-eqs"))
 }
 
+/// Retain the configured solver strategy while capping its verification time.
+pub(crate) fn check_original(solver: &Solver<'_>) -> SatResult {
+    match verify_smt_timeout_ms() {
+        Some(0) => SatResult::Unknown,
+        Some(timeout) => {
+            let mut params = Params::new(solver.get_context());
+            params.set_u32("timeout", timeout);
+            solver.set_params(&params);
+            solver.check()
+        }
+        None => solver.check(),
+    }
+}
+
+fn check_prepared(solver: &Solver<'_>, mut params: Params<'_>) -> SatResult {
+    match verify_smt_timeout_ms() {
+        Some(0) => return SatResult::Unknown,
+        Some(timeout) => params.set_u32("timeout", timeout),
+        None => {}
+    }
+    solver.set_params(&params);
+    solver.check()
+}
+
 /// Copy only the current assertions, leaving the caller's scopes and
 /// timeout settings intact. Reuse its context so a model can be read back.
 fn prepared_solver<'ctx>(
     solver: &Solver<'ctx>,
     tactic: Tactic<'ctx>,
     resource_limit: u32,
-) -> Solver<'ctx> {
+) -> (Solver<'ctx>, Params<'ctx>) {
     let prepared = tactic.solver();
     let mut params = Params::new(solver.get_context());
     params.set_u32("rlimit", resource_limit);
@@ -28,13 +53,12 @@ fn prepared_solver<'ctx>(
     for assertion in solver.get_assertions() {
         prepared.assert(&assertion);
     }
-    prepared.set_params(&params);
-    prepared
+    (prepared, params)
 }
 
 /// Reduce integer division and remainders before search. This avoids
 /// expensive mixed arithmetic reasoning for masked and shifted offsets.
-fn arithmetic_solver<'ctx>(solver: &Solver<'ctx>, strategy: &str) -> Solver<'ctx> {
+fn arithmetic_solver<'ctx>(solver: &Solver<'ctx>, strategy: &str) -> (Solver<'ctx>, Params<'ctx>) {
     let ctx = solver.get_context();
     let tactic = preprocess(ctx)
         .and_then(&Tactic::new(ctx, "purify-arith"))
@@ -44,7 +68,11 @@ fn arithmetic_solver<'ctx>(solver: &Solver<'ctx>, strategy: &str) -> Solver<'ctx
 
 /// Prefer linear arithmetic for inline feasibility queries.
 pub(crate) fn check_inline(solver: &Solver<'_>) -> SatResult {
-    match arithmetic_solver(solver, "qflia").check() {
+    if verify_budget_expired() {
+        return SatResult::Unknown;
+    }
+    let (prepared, params) = arithmetic_solver(solver, "qflia");
+    match check_prepared(&prepared, params) {
         SatResult::Unknown => check(solver),
         result => result,
     }
@@ -52,10 +80,13 @@ pub(crate) fn check_inline(solver: &Solver<'_>) -> SatResult {
 
 /// Read the model from the solver that actually established satisfiability.
 pub(crate) fn model<'ctx>(solver: &Solver<'ctx>) -> Option<Model<'ctx>> {
-    let prepared = arithmetic_solver(solver, "smt");
-    match prepared.check() {
+    if verify_budget_expired() {
+        return None;
+    }
+    let (prepared, params) = arithmetic_solver(solver, "smt");
+    match check_prepared(&prepared, params) {
         SatResult::Sat => prepared.get_model(),
-        SatResult::Unknown if solver.check() == SatResult::Sat => solver.get_model(),
+        SatResult::Unknown if check_original(solver) == SatResult::Sat => solver.get_model(),
         _ => None,
     }
 }
@@ -63,7 +94,11 @@ pub(crate) fn model<'ctx>(solver: &Solver<'ctx>) -> Option<Model<'ctx>> {
 /// Status-only queries share a bounded tactic pass. The original solver
 /// supplies diagnostics if all strategies return UNKNOWN.
 pub(crate) fn check(solver: &Solver<'_>) -> SatResult {
-    match arithmetic_solver(solver, "smt").check() {
+    if verify_budget_expired() {
+        return SatResult::Unknown;
+    }
+    let (prepared, params) = arithmetic_solver(solver, "smt");
+    match check_prepared(&prepared, params) {
         SatResult::Unknown => check_fallbacks(solver),
         result => result,
     }
@@ -93,22 +128,26 @@ pub(super) fn referenced_terms<'z3>(solver: &Solver<'z3>) -> Option<FxHashSet<Dy
 /// Callers must use only the returned status, as a fast result does not
 /// populate the original solver's model or unsat core.
 fn check_fallbacks<'z3>(solver: &Solver<'z3>) -> SatResult {
+    if verify_budget_expired() {
+        return SatResult::Unknown;
+    }
     let Some(terms) = referenced_terms(solver) else {
-        return solver.check();
+        return check_original(solver);
     };
     let conversions: Vec<_> = terms
         .into_iter()
         .filter(|term| matches!(term.decl().kind(), DeclKind::BV2INT | DeclKind::INT2BV))
         .collect();
     if conversions.is_empty() {
-        return solver.check();
+        return check_original(solver);
     }
 
     let ctx = solver.get_context();
-    let mut params = Params::new(ctx);
-    // Use a deterministic work budget for each speculative solve. This also
-    // avoids arming a short timeout alongside the context's existing timeout.
-    params.set_u32("rlimit", crate::limit::Z3_CONVERSION_RLIMIT);
+    let conversion_params = || {
+        let mut params = Params::new(ctx);
+        params.set_u32("rlimit", crate::limit::Z3_CONVERSION_RLIMIT);
+        params
+    };
     let assertions = solver.get_assertions();
     let relaxed = Solver::new(ctx);
     let replacements: Vec<_> = conversions
@@ -119,16 +158,15 @@ fn check_fallbacks<'z3>(solver: &Solver<'z3>) -> SatResult {
     for assertion in &assertions {
         relaxed.assert(&assertion.substitute(&substitutions));
     }
-    relaxed.set_params(&params);
-    match relaxed.check() {
+    match check_prepared(&relaxed, conversion_params()) {
         // Every model of the original ground formula interprets each fresh
         // value as the concrete result of its corresponding conversion.
         SatResult::Unsat => return SatResult::Unsat,
-        SatResult::Unknown => return solver.check(),
+        SatResult::Unknown => return check_original(solver),
         SatResult::Sat => {}
     }
     let Some(model) = relaxed.get_model() else {
-        return solver.check();
+        return check_original(solver);
     };
 
     // Fix only inputs to the bitwise computation using the candidate model.
@@ -160,12 +198,11 @@ fn check_fallbacks<'z3>(solver: &Solver<'z3>) -> SatResult {
         for assertion in &assertions {
             specialized.assert(&assertion.substitute(&substitutions).simplify());
         }
-        specialized.set_params(&params);
-        if specialized.check() == SatResult::Sat {
+        if check_prepared(&specialized, conversion_params()) == SatResult::Sat {
             return SatResult::Sat;
         }
     }
-    solver.check()
+    check_original(solver)
 }
 
 /// Try another arithmetic strategy on a byte bound with a symbolic divisor.
@@ -187,8 +224,9 @@ pub(crate) fn prove_symbolic_division_bound<'z3>(
         {
             let ctx = solver.get_context();
             let tactic = preprocess(ctx).and_then(&Tactic::new(ctx, "qfnia"));
-            return prepared_solver(solver, tactic, crate::limit::Z3_DIVISION_RLIMIT).check()
-                == SatResult::Unsat;
+            let (prepared, params) =
+                prepared_solver(solver, tactic, crate::limit::Z3_DIVISION_RLIMIT);
+            return check_prepared(&prepared, params) == SatResult::Unsat;
         }
         pending.extend(term.children());
     }

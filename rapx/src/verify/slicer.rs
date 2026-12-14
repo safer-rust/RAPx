@@ -25,6 +25,7 @@ use rustc_middle::{
 use crate::analysis::dataflow::{graph::build_dataflow_graph_from_body, types::DataflowGraph};
 use crate::analysis::path::{CallArg, PathNode, PathTree};
 use crate::contract;
+use crate::limit::TargetBudget;
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation};
 use crate::verify::path::{CalleeBodies, EntryBodies};
@@ -104,6 +105,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         tree: &PathTree,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[&contract::Property<'tcx>],
+        budget: TargetBudget,
     ) -> Vec<SlicedPath<'tcx>> {
         let combined = contract::Property::new_and(
             properties
@@ -118,6 +120,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
             checkpoint.block,
             Some(checkpoint),
             &combined,
+            budget,
         )
     }
 
@@ -130,6 +133,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         caller: DefId,
         checkpoint_loc: CheckpointLocation,
         properties: &[&contract::Property<'tcx>],
+        budget: TargetBudget,
     ) -> Vec<SlicedPath<'tcx>> {
         let combined = contract::Property::new_and(
             properties
@@ -144,6 +148,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
             checkpoint_loc.block,
             None,
             &combined,
+            budget,
         )
     }
 
@@ -156,6 +161,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         checkpoint_block: BasicBlock,
         bind_checkpoint: Option<&Checkpoint<'tcx>>,
         property: &contract::Property<'tcx>,
+        budget: TargetBudget,
     ) -> Vec<SlicedPath<'tcx>> {
         let Some(root) = tree.root() else {
             return Vec::new();
@@ -170,6 +176,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
         // to the correct body/flow.
         let mut entries: HashMap<usize, EntryData<'tcx>> = HashMap::new();
         for (global, &(def_id, local)) in tree.block_fns().iter().enumerate() {
+            if budget.expired() {
+                return Vec::new();
+            }
             let entry = global - local;
             if entries.contains_key(&entry) {
                 continue;
@@ -199,6 +208,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
             property,
             caller,
             &entries,
+            budget,
         );
 
         let mut results = Vec::new();
@@ -230,7 +240,11 @@ impl<'tcx> BackwardSlicer<'tcx> {
         property: &contract::Property<'tcx>,
         caller: DefId,
         entries: &HashMap<usize, EntryData<'tcx>>,
+        budget: TargetBudget,
     ) -> Vec<LeafItem<'tcx>> {
+        if budget.expired() {
+            return Vec::new();
+        }
         let (def_id, local_index) = tree.block_fn_of(node.block).unwrap_or((caller, node.block));
         let entry = node.block - local_index;
         let (body, flow) = &entries[&entry];
@@ -309,6 +323,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
         };
 
         for child in &node.children {
+            if budget.expired() {
+                return Vec::new();
+            }
             let child_results = Self::build_leaf_items(
                 visitor,
                 tree,
@@ -319,6 +336,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 property,
                 caller,
                 entries,
+                budget,
             );
             for (mut child_path, child_items, child_relevant, mut frames) in child_results {
                 let mut relevant = child_relevant;

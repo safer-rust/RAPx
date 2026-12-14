@@ -1511,6 +1511,7 @@ impl<'tcx> PrepareTargets<'tcx> {
             0,
             target.body,
             target.callee_bodies.clone(),
+            None,
         )
         .run();
 

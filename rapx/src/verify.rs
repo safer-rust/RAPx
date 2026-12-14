@@ -15,6 +15,7 @@ mod function_verifier;
 mod loop_handling;
 mod marker_trait;
 mod path;
+mod progress;
 mod replay;
 mod report;
 mod slicer;
@@ -39,7 +40,8 @@ use self::{
     function_verifier::FunctionVerifier,
     loop_handling::LoopSensitivityAnalyzer,
     marker_trait::MarkerTraitVerifier,
-    report::{PropertyCheckResult, VerificationLimits},
+    progress::VerifyProgress,
+    report::{CheckResult, PropertyCheckResult, VerificationLimits},
     target::{FunctionTarget, VerifyTargetCollector},
     trait_ensurance::TraitEnsuranceKind,
 };
@@ -62,6 +64,7 @@ pub(crate) struct VerifyDriver<'tcx> {
 #[derive(Default)]
 struct FunctionVerdicts<'tcx> {
     results: Vec<PropertyCheckResult<'tcx>>,
+    generic_failures: Vec<PropertyCheckResult<'tcx>>,
     has_obligations: bool,
     missing_target_contract: bool,
     limits: VerificationLimits,
@@ -86,6 +89,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         target: &FunctionTarget<'tcx>,
         max_repeat: usize,
         budget: TargetBudget,
+        progress: &VerifyProgress,
         all_results: &mut Vec<PropertyCheckResult<'tcx>>,
         limits: &mut VerificationLimits,
     ) {
@@ -98,6 +102,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 repeat,
                 Rc::clone(&self.config),
                 &mut cache,
+                progress,
             );
             limits.merge(round_limits);
             all_results.extend(results);
@@ -114,6 +119,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         &self,
         target: &FunctionTarget<'tcx>,
         budget: TargetBudget,
+        progress: &VerifyProgress,
     ) -> FunctionVerdicts<'tcx> {
         // The generic attempt shares this target's budget.
         if budget.expired() {
@@ -125,12 +131,25 @@ impl<'tcx> VerifyDriver<'tcx> {
         let mut limits = VerificationLimits::default();
         let max_repeat = self.max_repeat_for_target(target);
         // Check each repeat depth, collecting checkpoint results and coverage limits.
-        self.run_repeat_rounds(target, max_repeat, budget, &mut all_results, &mut limits);
+        self.run_repeat_rounds(
+            target,
+            max_repeat,
+            budget,
+            progress,
+            &mut all_results,
+            &mut limits,
+        );
 
         // Recheck collected invariants at function exits after checkpoint verification.
         if !limits.timed_out && !target.invariants.is_empty() {
-            let verifier =
-                FunctionVerifier::new(self.tcx, target, max_repeat, Rc::clone(&self.config));
+            progress.set_phase("checking exit invariants");
+            let verifier = FunctionVerifier::new(
+                self.tcx,
+                target,
+                max_repeat,
+                Rc::clone(&self.config),
+                budget,
+            );
             limits.merge(verifier.limits());
             all_results.extend(verifier.verify_invariants(budget));
             limits.timed_out = budget.expired();
@@ -153,6 +172,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         limits.array_length_limited |= target.array_length_limited;
         FunctionVerdicts {
             results: all_results,
+            generic_failures: Vec::new(),
             has_obligations: !no_obligations,
             missing_target_contract: false,
             limits,
@@ -170,7 +190,9 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
     fn run(&mut self) {
         register_compound_properties(self.tcx);
         rap_info!("[rapx::verify] Collecting verification targets");
-        let mut collector = VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config));
+        let mut collector = VerifyProgress::run("target collection", |_| {
+            VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config))
+        });
         if self.config.debug_contracts {
             print_contracts_debug(
                 self.tcx,
@@ -214,8 +236,11 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 match generic_attempts.get(&target.def_id) {
                     Some(proved) => *proved,
                     None => {
-                        let generic = collector.build_function_target(target.def_id, None);
-                        let verdict = self.verify_function_target(&generic, budget);
+                        let verdict = VerifyProgress::run(&target_path, |progress| {
+                            progress.set_phase("preparing generic body");
+                            let generic = collector.build_function_target(target.def_id, None);
+                            budget.run(|| self.verify_function_target(&generic, budget, progress))
+                        });
                         let proved = !verdict.limits.timed_out
                             && !verdict.results.is_empty()
                             && verdict.results.iter().all(|r| {
@@ -224,6 +249,16 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                             });
                         if proved {
                             function_verdicts.insert(target.def_id, verdict);
+                        } else if verdict.limits.timed_out {
+                            // Keep the evidence from the generic attempt separate from
+                            // the concrete verdict. An abstract call may affect feasibility.
+                            let entry = function_verdicts.entry(target.def_id).or_default();
+                            entry
+                                .generic_failures
+                                .extend(verdict.results.into_iter().filter(|result| {
+                                    result.property.contract_kind() != ContractKind::Option_
+                                        && result.result == CheckResult::Failed
+                                }));
                         }
                         generic_attempts.insert(target.def_id, proved);
                         proved
@@ -233,7 +268,9 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 false
             };
             if !generic_proved {
-                let verdict = self.verify_function_target(target, budget);
+                let verdict = VerifyProgress::run(&target_path, |progress| {
+                    budget.run(|| self.verify_function_target(target, budget, progress))
+                });
                 if verdict.limits.timed_out {
                     rap_warn!(
                         "[rapx::verify] Target timeout ({}s): {target_path}",
@@ -256,6 +293,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         for def_id in ordered {
             let FunctionVerdicts {
                 results: all_results,
+                generic_failures,
                 has_obligations,
                 missing_target_contract,
                 limits,
@@ -271,7 +309,11 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 continue;
             }
 
-            if all_results.is_empty() && !limits.path_limited && !limits.timed_out {
+            if all_results.is_empty()
+                && generic_failures.is_empty()
+                && !limits.path_limited
+                && !limits.timed_out
+            {
                 if !has_obligations {
                     rap_info!("============================================================");
                     rap_info!("[rapx::verify] function: {target_path}");
@@ -282,7 +324,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 continue;
             }
 
-            emit_verify_summary(&target_path, &all_results, limits);
+            emit_verify_summary(&target_path, &all_results, &generic_failures, limits);
         }
 
         let marker_verifier = MarkerTraitVerifier::new(self.tcx);
@@ -351,9 +393,12 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                             &target,
                             repeat,
                             Rc::clone(&self.config),
+                            budget,
                         );
                         limits.merge(verifier.limits());
-                        results.extend(verifier.verify_postconditions(&clauses, budget));
+                        results.extend(
+                            budget.run(|| verifier.verify_postconditions(&clauses, budget)),
+                        );
                         if budget.expired() {
                             limits.timed_out = true;
                             break;

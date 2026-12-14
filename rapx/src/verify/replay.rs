@@ -2,7 +2,7 @@
 
 use super::conditional_ensures;
 use crate::proof::replay::{CachedGoal, ProofGoal, VmCache as SharedCache};
-use crate::vm::session::CleanupPolicy;
+use crate::vm::{VmExecutor, session::CleanupPolicy};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};
 
@@ -31,7 +31,19 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
     }
 
     pub(super) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'z3, 'tcx> {
-        self.ordinary.states_for(goal)
+        let budget = self.budget;
+        self.ordinary.states_for_with(
+            goal,
+            |_, ends| ends,
+            |states, items| {
+                VmExecutor::execute_items_with_budget(
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    Some(budget),
+                )
+            },
+        )
     }
 
     pub(super) fn conditional_states_for(
@@ -39,11 +51,18 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         goal: ProofGoal<'tcx>,
     ) -> &CachedGoal<'z3, 'tcx> {
         let tcx = self.tcx;
+        let budget = self.budget;
         self.conditional.states_for_with(
             goal,
             |items, ends| conditional_ensures::chunk_ends(tcx, items, ends.into_iter()),
             |states, items| {
-                conditional_ensures::execute_items(tcx, states, items, CleanupPolicy::NormalOnly)
+                conditional_ensures::execute_items(
+                    tcx,
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    budget,
+                )
             },
         )
     }

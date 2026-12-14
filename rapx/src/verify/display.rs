@@ -436,11 +436,17 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
 pub(crate) fn emit_verify_summary<'tcx>(
     target_path: &str,
     all_results: &[PropertyCheckResult<'tcx>],
+    generic_failures: &[PropertyCheckResult<'tcx>],
     limits: VerificationLimits,
 ) {
     rap_info!("============================================================");
     rap_info!("[rapx::verify] function: {target_path}");
     rap_info!("============================================================");
+    if !generic_failures.is_empty() {
+        rap_warn!("  --- failures recorded before the generic attempt timed out ---");
+        rap_warn!("  These findings are unconfirmed for concrete instances.");
+        emit_results_counts_and_checkpoints(generic_failures);
+    }
     emit_results_and_verdict(all_results, limits);
     rap_info!("");
 }

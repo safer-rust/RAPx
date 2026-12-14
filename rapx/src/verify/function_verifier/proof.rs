@@ -99,6 +99,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             let description = children
                 .iter()
                 .find_map(|child| child.as_ref().map(|(_, path)| path.clone()))?;
+            if children.iter().any(Option::is_none) {
+                // An unfinished conjunction can still have a completed counterexample.
+                return children
+                    .into_iter()
+                    .flatten()
+                    .find(|(result, _)| *result == CheckResult::Failed);
+            }
             let result = children
                 .into_iter()
                 .map(|child| child.expect("each path checks every conjunct"))
@@ -156,7 +163,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             };
             for goal in self
                 .slicer
-                .visit_path_tree_batch(tree, checkpoint, &slice_properties)
+                .visit_path_tree_batch(tree, checkpoint, &slice_properties, cache.budget)
                 .into_iter()
                 .rev()
             {
@@ -199,10 +206,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     needs_post_deref,
                     false,
                 );
-                if checked.iter().any(|(_, result)| !result.is_proved())
+                if !cache.budget.expired()
+                    && checked.iter().any(|(_, result)| !result.is_proved())
                     && conditional_ensures::has_conditional_call(self.tcx, &goal.items)
                 {
-                    checked = self.check_goal_properties(
+                    let rechecked = self.check_goal_properties(
                         cache,
                         checkpoint,
                         &goal,
@@ -212,6 +220,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         needs_post_deref,
                         true,
                     );
+                    if !cache.budget.expired() {
+                        checked = rechecked;
+                    }
                 }
                 for (index, result) in checked {
                     path_results[index] = Some((result, description.clone()));
@@ -238,6 +249,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         needs_post_deref: bool,
         conditional: bool,
     ) -> Vec<(usize, CheckResult)> {
+        let budget = cache.budget;
+        if budget.expired() {
+            return Vec::new();
+        }
         let query = checkpoint.query_context(self.tcx);
         let split = deref_position.unwrap_or(goal.items.len());
         let pre_goal = ProofGoal {
@@ -250,37 +265,68 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         } else {
             cache.states_for(pre_goal)
         };
+        if budget.expired() {
+            return Vec::new();
+        }
         let post_states = deref_position.map(|_| {
             let states = cached.iter().map(|(state, _)| state.clone()).collect();
             let items = &goal.items[split..];
             let outcome = if conditional {
-                conditional_ensures::execute_items(tcx, states, items, CleanupPolicy::NormalOnly)
+                conditional_ensures::execute_items(
+                    tcx,
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    budget,
+                )
             } else {
-                VmExecutor::execute_items(states, items, CleanupPolicy::NormalOnly)
+                VmExecutor::execute_items_with_budget(
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    Some(budget),
+                )
             };
             CachedGoal::new(outcome.into())
         });
+        if budget.expired() {
+            return Vec::new();
+        }
         selected
             .iter()
             .zip(bound)
-            .map(|((index, property), bound_property)| {
+            .map_while(|((index, property), bound_property)| {
+                if budget.expired() {
+                    return None;
+                }
                 let post_deref = needs_post_deref && property.kind() == Some(PropertyKind::Alias);
                 if post_deref && post_states.is_none() {
-                    return (*index, CheckResult::Unknown(UnknownReason::Unimplemented));
+                    return Some((*index, CheckResult::Unknown(UnknownReason::Unimplemented)));
                 }
                 let states = match &post_states {
                     Some(states) if post_deref => states,
                     _ => cached,
                 };
-                let result = states
-                    .iter()
-                    .map(|(state, checks)| {
-                        PropertyChecker.check(state, &query, bound_property, checks)
-                    })
-                    .fold(CheckResult::ProvedByRule, CheckResult::and);
-                (*index, result)
+                Self::check_cached_states(states, &query, bound_property, budget)
+                    .map(|result| (*index, result))
             })
             .collect()
+    }
+
+    fn check_cached_states(
+        cached: &CachedGoal<'_, 'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        budget: crate::limit::TargetBudget,
+    ) -> Option<CheckResult> {
+        let mut result = CheckResult::ProvedByRule;
+        for (state, checks) in cached.iter() {
+            if budget.expired() {
+                return (result == CheckResult::Failed).then_some(result);
+            }
+            result = result.and(PropertyChecker.check(state, query, property, checks));
+        }
+        Some(result)
     }
 
     /// Check every path suffix after a `ManuallyDrop::drop` checkpoint.
@@ -732,6 +778,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         entry_facts: &[Property<'tcx>],
         goal: SlicedPath<'tcx>,
     ) -> Vec<CheckResult> {
+        let budget = cache.budget;
         let def_id = self.target.def_id;
         let query = QueryContext {
             caller: def_id,
@@ -746,27 +793,25 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let goal = self.prepare_goal(tree, goal, entry_facts);
         let tcx = self.tcx;
         let check = |cached: &CachedGoal<'_, 'tcx>| -> Vec<CheckResult> {
+            if budget.expired() {
+                return Vec::new();
+            }
             properties
                 .iter()
-                .map(|property| {
-                    cached
-                        .iter()
-                        .map(|(state, checks)| {
-                            PropertyChecker.check(state, &query, property, checks)
-                        })
-                        .fold(CheckResult::ProvedByRule, CheckResult::and)
-                })
+                .map_while(|property| Self::check_cached_states(cached, &query, property, budget))
                 .collect()
         };
         let results = check(cache.states_for(goal.clone()));
         // As at checkpoints, conditional `ensures` are only replayed when a
         // property is left unproved.
-        if results.iter().all(CheckResult::is_proved)
+        if budget.expired()
+            || results.iter().all(CheckResult::is_proved)
             || !conditional_ensures::has_conditional_call(tcx, &goal.items)
         {
             return results;
         }
-        check(cache.conditional_states_for(goal))
+        let rechecked = check(cache.conditional_states_for(goal));
+        if budget.expired() { results } else { rechecked }
     }
 
     /// Add inline frame boundaries and entry facts to a sliced path.

@@ -41,12 +41,13 @@ pub(crate) fn execute_items<'z3, 'tcx>(
     states: Vec<VmExecutor<'z3, 'tcx>>,
     items: &[RelevantItem<'tcx>],
     cleanup: CleanupPolicy,
+    budget: crate::limit::TargetBudget,
 ) -> ExecutionOutcome<'z3, 'tcx> {
     let mut replay = ConditionalReplay {
         tcx,
         checkpoints: FxHashMap::default(),
     };
-    ExecutionOutcome::new(replay.run(states, items, cleanup))
+    ExecutionOutcome::new(replay.run(states, items, cleanup, budget))
 }
 
 /// The conditional `ensures` clauses of a call to `callee`. Its unconditional
@@ -142,10 +143,14 @@ impl<'tcx> ConditionalReplay<'tcx> {
         mut states: Vec<VmExecutor<'z3, 'tcx>>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
+        budget: crate::limit::TargetBudget,
     ) -> Vec<VmExecutor<'z3, 'tcx>> {
         let mut start = 0;
         let mut index = 0;
         while index < items.len() {
+            if budget.expired() {
+                return Vec::new();
+            }
             let Some(call) = states
                 .first()
                 .and_then(|state| self.conditional_call(state, items, index))
@@ -153,17 +158,34 @@ impl<'tcx> ConditionalReplay<'tcx> {
                 index += 1;
                 continue;
             };
-            states = VmExecutor::execute_items(states, &items[start..index], cleanup).into_states();
+            states = VmExecutor::execute_items_with_budget(
+                states,
+                &items[start..index],
+                cleanup,
+                Some(budget),
+            )
+            .into_states();
             let mut next = Vec::new();
             for state in states {
+                if budget.expired() {
+                    return Vec::new();
+                }
                 let facts = match call.destination {
                     Some(_) => self.proved_facts(&state, &call),
                     None => Vec::new(),
                 };
                 let bindings = call_bindings(&state, &call.args);
-                let after = VmExecutor::execute_items(vec![state], &items[index..=index], cleanup)
-                    .into_states();
-                let mut after = self.run(after, &items[index + 1..call.end], cleanup);
+                let after = VmExecutor::execute_items_with_budget(
+                    vec![state],
+                    &items[index..=index],
+                    cleanup,
+                    Some(budget),
+                )
+                .into_states();
+                let mut after = self.run(after, &items[index + 1..call.end], cleanup, budget);
+                if budget.expired() {
+                    return Vec::new();
+                }
                 if let Some(destination) = call.destination {
                     for state in &mut after {
                         if state.diagnostics().is_unsupported() {
@@ -187,7 +209,8 @@ impl<'tcx> ConditionalReplay<'tcx> {
             start = call.end;
             index = call.end;
         }
-        VmExecutor::execute_items(states, &items[start..], cleanup).into_states()
+        VmExecutor::execute_items_with_budget(states, &items[start..], cleanup, Some(budget))
+            .into_states()
     }
 
     /// The conditional call starting at `items[index]`. `state` is only used

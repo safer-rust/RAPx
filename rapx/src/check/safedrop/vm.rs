@@ -104,7 +104,8 @@ fn execute_item<'z3, 'tcx>(
                 solver.set_params(&params);
                 state.assert_path_constraints(&solver);
                 // Keep uncertain branches; prune only proven contradictions.
-                if crate::vm::solver::check(&solver) == SatResult::Unsat {
+                // Keep the per-query timeout on the solver doing the work.
+                if solver.check() == SatResult::Unsat {
                     continue;
                 }
             }

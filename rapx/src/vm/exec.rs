@@ -8,6 +8,7 @@ use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{Ty, TyKind};
 use z3::ast::{Ast, Int};
 
+use crate::limit::TargetBudget;
 use crate::{analysis::path::CallArg, compat::FxHashSet, def_ids::type_ids, vm::RelevantItem};
 
 use super::diagnostics::{ActiveMirItem, ActiveMirLocation};
@@ -41,13 +42,26 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// and dropping paths that cannot follow the selected successor.
     /// The outcome retains stopped states and their diagnostics/events.
     pub(crate) fn execute_items(
+        states: Vec<Self>,
+        items: &[RelevantItem<'tcx>],
+        cleanup: CleanupPolicy,
+    ) -> ExecutionOutcome<'z3, 'tcx> {
+        Self::execute_items_with_budget(states, items, cleanup, None)
+    }
+
+    /// The caller must discard this outcome if the verification budget expired.
+    pub(crate) fn execute_items_with_budget(
         mut states: Vec<Self>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
+        budget: Option<TargetBudget>,
     ) -> ExecutionOutcome<'z3, 'tcx> {
         for item in items {
             let mut next = Vec::new();
             for mut state in states {
+                if budget.is_some_and(TargetBudget::expired) {
+                    return ExecutionOutcome::new(Vec::new());
+                }
                 let viable = if !state.execution_status().can_continue() {
                     true
                 } else {

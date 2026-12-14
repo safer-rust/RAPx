@@ -275,7 +275,7 @@ impl PropertyChecker {
             self.inject_int_range_axioms(vm_state, &bv_solver, query, &pred.lhs);
             self.inject_int_range_axioms(vm_state, &bv_solver, query, &pred.rhs);
             bv_solver.assert(&condition.not());
-            r = match bv_solver.check() {
+            r = match crate::vm::solver::check_original(&bv_solver) {
                 SatResult::Unsat => Some(CheckResult::ProvedBySmt),
                 SatResult::Sat => Some(CheckResult::Failed),
                 SatResult::Unknown => {

@@ -157,7 +157,16 @@ pub(crate) const VM_PREFIX_STRIDE: usize = 16;
 // SMT solver
 // ─────────────────────────────────────────────────────────────────────────────
 
-use std::time::Instant;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+thread_local! {
+    // Verification runs on the compiler thread. Solver and inline helpers
+    // reached during replay use the same deadline as the outer driver.
+    static ACTIVE_VERIFY_BUDGET: Cell<Option<TargetBudget>> = const { Cell::new(None) };
+}
 
 /// A single clock shared by all repeat rounds and exit checks for a target.
 #[derive(Clone, Copy)]
@@ -174,13 +183,42 @@ impl TargetBudget {
         }
     }
 
-    pub(crate) fn elapsed(self) -> std::time::Duration {
+    pub(crate) fn elapsed(self) -> Duration {
         self.started.elapsed()
     }
 
     pub(crate) fn expired(self) -> bool {
         self.seconds != 0 && self.elapsed().as_secs() >= self.seconds
     }
+
+    pub(crate) fn run<T>(self, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<TargetBudget>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE_VERIFY_BUDGET.set(self.0);
+            }
+        }
+        let _restore = Restore(ACTIVE_VERIFY_BUDGET.replace((self.seconds != 0).then_some(self)));
+        work()
+    }
+}
+
+pub(crate) fn verify_budget_expired() -> bool {
+    ACTIVE_VERIFY_BUDGET
+        .get()
+        .is_some_and(TargetBudget::expired)
+}
+
+/// Remaining solver time, capped by the ordinary per-query timeout.
+/// Zero indicates an expired verification budget and must never be passed to Z3.
+pub(crate) fn verify_smt_timeout_ms() -> Option<u32> {
+    let budget = ACTIVE_VERIFY_BUDGET.get()?;
+    let remaining = Duration::from_secs(budget.seconds).saturating_sub(budget.elapsed());
+    Some(if remaining.is_zero() {
+        0
+    } else {
+        remaining.as_millis().clamp(1, u128::from(Z3_TIMEOUT_MS)) as u32
+    })
 }
 
 /// Z3 work units per arithmetic tactic, independent of wall-clock time.
@@ -192,6 +230,9 @@ pub(crate) const Z3_DIVISION_RLIMIT: u32 = 3_000_000;
 
 /// Cooperative time budget for one verification target, in seconds.
 pub(crate) const VERIFY_TARGET_TIMEOUT_SECS: u64 = 60;
+
+/// Interval between progress messages during a verification phase.
+pub(crate) const VERIFY_PROGRESS_INTERVAL_SECS: u64 = 5;
 
 /// Timeout for a Z3 context, in milliseconds.
 pub(crate) const Z3_TIMEOUT_MS: u64 = 10_000;

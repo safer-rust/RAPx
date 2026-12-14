@@ -70,6 +70,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         target: &'target FunctionTarget<'tcx>,
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
+        budget: TargetBudget,
     ) -> Self {
         let mut extractor = PathExtractor::new_with_body(
             tcx,
@@ -78,6 +79,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             allow_repeat,
             target.body,
             target.callee_bodies.clone(),
+            Some(budget),
         );
         Self::from_extractor(tcx, target, None, &mut extractor)
     }
@@ -128,10 +130,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
         cache: &mut VmCache<'_, 'tcx>,
+        progress: &super::progress::VerifyProgress,
     ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits) {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
         let mut extractor = None;
+        let checkpoint_count = target.all_checkpoints().count();
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
             if cache.budget.expired() {
                 break;
@@ -141,6 +145,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             {
                 continue;
             }
+            progress.set_phase(format!(
+                "checkpoint {}/{} (bb{}, repeat depth {allow_repeat})",
+                checkpoint_index + 1,
+                checkpoint_count,
+                checkpoint.block.as_usize(),
+            ));
             let extractor = extractor.get_or_insert_with(|| {
                 PathExtractor::new_with_body(
                     tcx,
@@ -149,10 +159,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     allow_repeat,
                     target.body,
                     target.callee_bodies.clone(),
+                    Some(cache.budget),
                 )
             });
+            if cache.budget.expired() {
+                break;
+            }
             let verifier = Self::from_extractor(tcx, target, Some(checkpoint), extractor);
             limits.merge(verifier.limits());
+            if cache.budget.expired() {
+                break;
+            }
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
         }
         (results, limits)
@@ -266,6 +283,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         budget: TargetBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut results = Vec::new();
+        if budget.expired() {
+            return results;
+        }
         let z3_ctx = new_z3_context();
         let mut cache = VmCache::new(
             &z3_ctx,
@@ -275,6 +295,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             budget,
         );
         for (checkpoint, tree) in self.build_exit_trees(check_unwind) {
+            if budget.expired() {
+                break;
+            }
             let all_paths = tree.to_vecs();
             let path_indices: FxHashMap<_, _> = all_paths
                 .iter()
@@ -304,6 +327,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 .collect();
             let mut groups: IndexMap<Vec<usize>, FxHashSet<Vec<usize>>> = IndexMap::new();
             for path in &all_paths {
+                if budget.expired() {
+                    return results;
+                }
                 let indices: Vec<_> = eligible
                     .iter()
                     .copied()
@@ -329,6 +355,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 properties_by_path.push(indices);
             }
             for (indices, paths) in groups {
+                if budget.expired() {
+                    return results;
+                }
                 let selected: Vec<_> = indices
                     .iter()
                     .copied()
@@ -345,7 +374,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     self.target.def_id,
                     checkpoint,
                     &properties,
+                    budget,
                 );
+                if budget.expired() {
+                    return results;
+                }
                 for (path, goal) in check_tree.to_vecs().into_iter().zip(goals) {
                     goals_by_path[path_indices[&path]] = Some(goal);
                 }

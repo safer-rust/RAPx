@@ -30,6 +30,7 @@ use crate::analysis::path::{
     graph::{PathEnumerator, PathGraph},
 };
 use crate::compat::FxHashMap;
+use crate::limit::TargetBudget;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -47,6 +48,7 @@ pub(crate) struct PathExtractor<'tcx> {
     config: Rc<VerifyConfig>,
     def_id: DefId,
     allow_repeat: usize,
+    budget: Option<TargetBudget>,
     caller_graph: PathGraph<'tcx>,
     call_index: CallSiteIndex<'tcx>,
     callee_bodies: CalleeBodies<'tcx>,
@@ -62,6 +64,7 @@ impl<'tcx> PathExtractor<'tcx> {
         allow_repeat: usize,
         body: Option<&'tcx Body<'tcx>>,
         callee_bodies: CalleeBodies<'tcx>,
+        budget: Option<TargetBudget>,
     ) -> Self {
         let mut caller_graph = match body {
             Some(body) => PathGraph::new_with_body(tcx, def_id, body),
@@ -75,13 +78,14 @@ impl<'tcx> PathExtractor<'tcx> {
             body.cloned(),
             callee_bodies,
         );
-        call_index.collect();
+        call_index.collect(budget);
         let callee_bodies = call_index.unambiguous_bodies();
         let entry_bodies = call_index.entry_bodies();
         Self {
             config,
             def_id,
             allow_repeat,
+            budget,
             caller_graph,
             call_index,
             callee_bodies,
@@ -114,17 +118,26 @@ impl<'tcx> PathExtractor<'tcx> {
             .map(|location| location.block.as_usize());
         let caller_paths = PathEnumerator::new(&self.caller_graph)
             .with_path_limit(self.config.path_limit())
+            .with_budget(self.budget)
             .with_coverage_targets(coverage_targets)
             .with_terminal_target(terminal_target)
             .enumerate_paths_repeat(self.allow_repeat);
+        if self.budget.is_some_and(TargetBudget::expired) {
+            let mut tree = PathTree::new();
+            tree.mark_truncated();
+            return tree;
+        }
         let mut tree = PathComposer::new(
             &self.call_index,
             self.allow_repeat,
             self.config.path_limit(),
             &mut self.callee_paths,
+            self.budget,
         )
         .compose(&caller_paths);
-        self.call_index.attach_metadata(&mut tree);
+        if !self.budget.is_some_and(TargetBudget::expired) {
+            self.call_index.attach_metadata(&mut tree);
+        }
         tree
     }
 }
@@ -135,6 +148,7 @@ struct PathComposer<'g, 'tcx> {
     limit: usize,
     cache: &'g mut CalleePathCache,
     truncated: bool,
+    budget: Option<TargetBudget>,
 }
 
 impl<'g, 'tcx> PathComposer<'g, 'tcx> {
@@ -143,6 +157,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         allow_repeat: usize,
         path_limit: usize,
         cache: &'g mut CalleePathCache,
+        budget: Option<TargetBudget>,
     ) -> Self {
         Self {
             call_index,
@@ -150,6 +165,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             limit: path_limit,
             cache,
             truncated: false,
+            budget,
         }
     }
 
@@ -167,12 +183,22 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 ordered.push(longest);
             }
         }
-        let mut pending: VecDeque<VecDeque<Vec<usize>>> = ordered
-            .into_iter()
-            .map(|path| VecDeque::from(self.expand(&path)))
-            .collect();
         let mut result = PathTree::new();
-        while result.len() < self.limit {
+        let mut pending = Vec::new();
+        // The first round takes one composed path from each caller path.
+        // Expand only the caller paths this round actually reaches.
+        let mut ordered = ordered.into_iter();
+        while result.len() < self.limit && !self.budget.is_some_and(TargetBudget::expired) {
+            let Some(path) = ordered.next() else { break };
+            let mut paths = VecDeque::from(self.expand(&path));
+            if let Some(first) = paths.pop_front() {
+                result.insert(&first);
+            }
+            if !paths.is_empty() {
+                pending.push(paths);
+            }
+        }
+        while result.len() < self.limit && !self.budget.is_some_and(TargetBudget::expired) {
             let mut progress = false;
             for paths in &mut pending {
                 if let Some(path) = paths.pop_front() {
@@ -188,7 +214,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             }
         }
         if self.truncated
+            || self.budget.is_some_and(TargetBudget::expired)
             || caller_paths.is_truncated()
+            || ordered.len() > 0
             || pending.iter().any(|paths| !paths.is_empty())
         {
             result.mark_truncated();
@@ -199,6 +227,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
     fn expand(&mut self, path: &[usize]) -> Vec<Vec<usize>> {
         let mut paths = vec![Vec::new()];
         for (position, &block) in path.iter().enumerate() {
+            if self.budget.is_some_and(TargetBudget::expired) {
+                return Vec::new();
+            }
             for prefix in &mut paths {
                 prefix.push(block);
             }
@@ -213,12 +244,12 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 .map(|entry| self.callee_paths(entry))
                 .collect::<Vec<_>>();
             let mut next_paths = Vec::new();
-            for prefix in &paths {
+            'prefixes: for prefix in &paths {
                 for group in &choices {
                     for choice in group.iter() {
                         if next_paths.len() >= self.limit {
                             self.truncated = true;
-                            break;
+                            break 'prefixes;
                         }
                         let mut full = prefix.clone();
                         full.extend(choice);
@@ -251,10 +282,14 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         local_graph.find_scc();
         let local_paths = PathEnumerator::new(&local_graph)
             .with_path_limit(self.limit)
+            .with_budget(self.budget)
             .enumerate_paths_repeat(self.allow_repeat);
         self.truncated |= local_paths.is_truncated();
         let mut result = Vec::new();
         for path in local_paths.to_vecs() {
+            if self.budget.is_some_and(TargetBudget::expired) {
+                break;
+            }
             let Some(&last) = path.last() else { continue };
             if !matches!(
                 body.basic_blocks[BasicBlock::from(last)]
