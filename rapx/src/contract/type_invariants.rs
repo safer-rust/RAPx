@@ -24,6 +24,7 @@ use crate::contract::{
     PropertyArg, PropertyKind, RelOp,
     annotation::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
     json::{AnyItem, JsonProperty, get_std_type_invariants},
+    place,
     spec::{self, ArgKind},
 };
 
@@ -157,6 +158,18 @@ pub(crate) fn get_type_invariants_from_json<'tcx>(
 ) -> Vec<Property<'tcx>> {
     if ty.is_unit() || ty.is_primitive() {
         return Vec::new();
+    }
+    // A tuple has no entry of its own: each element keeps the invariants of
+    // its type, at `root.<index>`.
+    if let TyKind::Tuple(fields) = ty.kind() {
+        let mut results = Vec::new();
+        for (index, field_ty) in fields.iter().enumerate() {
+            for mut property in get_type_invariants_from_json(tcx, field_ty, root) {
+                place::prefix_property_fields(&mut property, &[index]);
+                results.push(property);
+            }
+        }
+        return results;
     }
     let db = get_std_type_invariants();
     let (type_path, elem_ty) = type_path_key(tcx, ty);

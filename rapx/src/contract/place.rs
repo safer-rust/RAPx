@@ -238,14 +238,23 @@ pub(crate) fn rebind_property_place_at<'tcx>(
 ) {
     map_property_places(property, &mut |place| {
         place.base = PlaceBase::Local(local.as_usize());
-        place.projections.splice(
-            0..0,
-            fields
-                .iter()
-                .copied()
-                .map(|index| ContractProjection::Field { index }),
-        );
+        prepend_fields(place, fields);
     });
+}
+
+/// Move a property's places into the given fields, keeping their base.
+pub(crate) fn prefix_property_fields<'tcx>(property: &mut Property<'tcx>, fields: &[usize]) {
+    map_property_places(property, &mut |place| prepend_fields(place, fields));
+}
+
+fn prepend_fields(place: &mut ContractPlace, fields: &[usize]) {
+    place.projections.splice(
+        0..0,
+        fields
+            .iter()
+            .copied()
+            .map(|index| ContractProjection::Field { index }),
+    );
 }
 
 fn map_property_places<'tcx>(
