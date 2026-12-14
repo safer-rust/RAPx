@@ -60,3 +60,10 @@ pub unsafe fn unsound_raw_slice_range_longer(s: &mut [u32], r: Range<usize>) -> 
     let p: *mut [u32] = s;
     unsafe { p.get_unchecked_mut(r.start..r.end + 1) }
 }
+
+// Starts two past an inclusive end, so it starts after it ends.
+#[rapx::verify]
+#[rapx::requires(InBound(s, i))]
+pub unsafe fn unsound_inclusive_start_past_end(s: &[u32], i: usize) -> &[u32] {
+    unsafe { s.get_unchecked(i + 2..=i) }
+}

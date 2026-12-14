@@ -590,6 +590,9 @@ sound_tests_multi! {
         "sound_disjoint_indices",
         "sound_raw_slice_range",
         "sound_disjoint_ranges",
+        "sound_inclusive_range_array",
+        "sound_copy_range_array",
+        "sound_copy_inclusive_range_array",
     ],
 }
 
@@ -651,6 +654,7 @@ unsound_tests_multi! {
         "unsound_disjoint_next" => "InBound",
         "unsound_first_with_empty_ranges" => "InBound",
         "unsound_raw_slice_range_longer" => "InBound",
+        "unsound_inclusive_start_past_end" => "InBound",
     ],
 }
 

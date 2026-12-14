@@ -943,8 +943,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Record that a range index lies in its slice: its length is not
     /// negative and it ends at or before the slice's length. This is what the
-    /// checker requires of `InBound(slice, range)`, or less (an inclusive range
-    /// is only assumed to have `start <= end + 1`).
+    /// checker requires of `InBound(slice, range)`.
     fn assert_range_in_bound(&mut self, slice: &ContractExpr<'tcx>, index_local: Local) {
         let ContractExpr::Place(place) = slice else {
             return;

@@ -1,6 +1,6 @@
 #![feature(register_tool)]
 #![register_tool(rapx)]
-#![feature(slice_ptr_get)]
+#![feature(slice_ptr_get, new_range_api)]
 
 // Regression for https://github.com/safer-rust/RAPx/issues/ISSUE
 
@@ -81,4 +81,37 @@ pub unsafe fn sound_disjoint_ranges(s: &mut [u32], indices: [Range<usize>; 2]) -
         }
         arr.assume_init()
     }
+}
+
+// Inclusive range elements: `start` may be `end + 1` (an empty range).
+#[rapx::verify]
+#[rapx::requires(InBound(s, a))]
+pub unsafe fn sound_inclusive_range_array(
+    s: &mut [u32],
+    a: [std::ops::RangeInclusive<usize>; 2],
+) -> &mut [u32] {
+    let p: *mut [u32] = s;
+    unsafe { &mut *p.get_unchecked_mut(a[1].clone()) }
+}
+
+// The `Copy` ranges of `core::range` have the same fields. `clone` gives the
+// index its own local, as in `get_disjoint_unchecked_mut`.
+#[rapx::verify]
+#[rapx::requires(InBound(s, a))]
+pub unsafe fn sound_copy_range_array(
+    s: &mut [u32],
+    a: [core::range::Range<usize>; 2],
+) -> &mut [u32] {
+    let p: *mut [u32] = s;
+    unsafe { &mut *p.get_unchecked_mut(a[1].clone()) }
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(s, a))]
+pub unsafe fn sound_copy_inclusive_range_array(
+    s: &mut [u32],
+    a: [core::range::RangeInclusive<usize>; 2],
+) -> &mut [u32] {
+    let p: *mut [u32] = s;
+    unsafe { &mut *p.get_unchecked_mut(a[1].clone()) }
 }

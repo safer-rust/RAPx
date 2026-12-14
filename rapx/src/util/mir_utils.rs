@@ -129,7 +129,7 @@ pub(crate) fn rvalue_runtime_checks_value(rvalue: &Rvalue<'_>) -> Option<u64> {
     None
 }
 
-/// The concrete `core::ops::Range*` struct a `DefId` denotes.
+/// The range struct a `DefId` denotes.
 pub(crate) enum RangeKind {
     RangeTo,
     RangeFrom,
@@ -138,15 +138,22 @@ pub(crate) enum RangeKind {
     Other,
 }
 
-/// Classify a `DefId` as one of the `core::ops::Range*` structs.
+/// Classify a `DefId` as one of the `core::ops::Range*` structs, or as its
+/// `Copy` counterpart in `core::range`, which has the same field layout.
 pub(crate) fn range_kind(tcx: TyCtxt<'_>, def_id: DefId) -> RangeKind {
     if lang_api::matches(tcx, def_id, LangItem::RangeTo) {
         RangeKind::RangeTo
-    } else if lang_api::matches(tcx, def_id, LangItem::RangeFrom) {
+    } else if lang_api::matches(tcx, def_id, LangItem::RangeFrom)
+        || lang_api::matches(tcx, def_id, LangItem::RangeFromCopy)
+    {
         RangeKind::RangeFrom
-    } else if lang_api::matches(tcx, def_id, LangItem::RangeInclusiveStruct) {
+    } else if lang_api::matches(tcx, def_id, LangItem::RangeInclusiveStruct)
+        || lang_api::matches(tcx, def_id, LangItem::RangeInclusiveCopy)
+    {
         RangeKind::RangeInclusive
-    } else if lang_api::matches(tcx, def_id, LangItem::Range) {
+    } else if lang_api::matches(tcx, def_id, LangItem::Range)
+        || lang_api::matches(tcx, def_id, LangItem::RangeCopy)
+    {
         RangeKind::Range
     } else {
         RangeKind::Other
