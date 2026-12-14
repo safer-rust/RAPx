@@ -898,6 +898,13 @@ sound_tests! {
     alias_sound_14: "verify_units/alias_sound_14" => "as_bytes_sound",
     alias_sound_15: "verify_units/alias_sound_15" => "sound_split_shared_dead_then_mut",
     alias_sound_16: "verify_units/alias_sound_16" => "sound_two_independent_fields",
+    // `split_at_mut_unchecked` keeps two disjoint `&mut` views live; zero-sized
+    // elements never overlap; a view derived from `s` does not conflict with
+    // `s` itself.
+    alias_sound_17_split: "verify_units/alias_sound_17" => "sound_split_mut_disjoint",
+    alias_sound_17_split_reversed: "verify_units/alias_sound_17" => "sound_split_mut_disjoint_reversed",
+    alias_sound_17_zst_overlap: "verify_units/alias_sound_17" => "sound_split_mut_zst_overlap",
+    alias_sound_17_view_then_parent: "verify_units/alias_sound_17" => "sound_mut_view_then_parent",
     alias_sound_23_mut_write: "verify_units/alias_unsound_23" => "sound_write_through_mut",
     alias_sound_23_unsafe_cell_write: "verify_units/alias_unsound_23" => "sound_write_through_unsafe_cell",
     alias_sound_23_cell_write: "verify_units/alias_unsound_23" => "sound_write_through_cell",
@@ -938,6 +945,9 @@ unsound_hazard_tests! {
     alias_unsound_23_nonzero_copy: "verify_units/alias_unsound_23" => "unsound_nonzero_copy_through_shared" => "WriteAccess",
     alias_unsound_23_shared_mut_view: "verify_units/alias_unsound_23" => "unsound_mut_view_through_shared_borrow" => "WriteAccess",
     alias_unsound_29: "verify_units/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
+    // Two live `&mut` views that overlap: a split with one element too many.
+    alias_unsound_31: "verify_units/alias_unsound_31" => "unsound_split_mut_overlap" => "Alias",
+    alias_unsound_31_reversed: "verify_units/alias_unsound_31" => "unsound_split_mut_overlap_reversed" => "Alias",
     // Re-borrowing `y: &'b str` and returning it as `&'a str` (`'a: 'b`)
     // claims a region longer than the source's: the returned region outlives
     // the source reference's region, so the escape is a lifetime violation.

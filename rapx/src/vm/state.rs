@@ -494,6 +494,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         cur
     }
 
+    /// Whether `id` is `ancestor` or a view split from it, following the same
+    /// `parent` chain as [`Self::root_alloc`].
+    pub(crate) fn alloc_derives_from(&self, id: AllocId, ancestor: AllocId) -> bool {
+        let mut cur = id;
+        for _ in 0..=self.path_state.mem_units.len() {
+            if cur == ancestor {
+                return true;
+            }
+            match &self.alloc(cur).parent {
+                Some(parent) => cur = parent.alloc_id,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// A view is dead when its own storage or any backing allocation is dead.
     pub(crate) fn allocation_is_dead(&self, id: AllocId) -> bool {
         let mut current = id;
