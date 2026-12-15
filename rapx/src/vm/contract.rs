@@ -848,7 +848,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let fe_local = fe_base.to_local();
-        let TyKind::Array(elem_ty, len) = self.frame_body().local_decls[fe_local].ty.kind() else {
+        let TyKind::Array(elem_ty, len) = self.frame_body().local_decls[fe_local].ty.kind_ref()
+        else {
             return;
         };
         let elem_ty = *elem_ty;

@@ -2,8 +2,6 @@
 #![register_tool(rapx)]
 #![feature(slice_ptr_get, new_range_api)]
 
-// Regression for https://github.com/safer-rust/RAPx/issues/ISSUE
-
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
