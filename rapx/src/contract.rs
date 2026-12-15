@@ -31,6 +31,7 @@ pub(crate) mod builder;
 pub(crate) mod compound;
 pub(crate) mod ensures;
 pub(crate) mod json;
+pub(crate) mod loop_annotations;
 pub(crate) mod pest;
 pub(crate) mod place;
 pub(crate) mod render;

@@ -1,7 +1,12 @@
 //! Expanded contract display for `--debug-contracts`.
 
 use crate::contract::PropertyKind;
+use crate::contract::loop_annotations::read_clause;
+use crate::target_filter::TargetFilter;
+use itertools::Itertools;
+use quote::ToTokens;
 use rustc_hir::def_id::DefId;
+use rustc_hir::{ExprKind, HirId, LoopSource, Node, StmtKind};
 use rustc_middle::ty::TyCtxt;
 
 use super::{
@@ -19,10 +24,79 @@ use crate::{
 
 pub(in crate::verify) fn print_contracts_debug<'tcx>(
     tcx: TyCtxt<'tcx>,
+    filter: TargetFilter<'_>,
     targets: &[FunctionTarget<'tcx>],
     trait_targets: &[TraitEnsurance<'tcx>],
 ) {
     ContractDebugPrinter { tcx }.print(targets, trait_targets);
+    print_loop_annotations(tcx, filter);
+}
+
+/// A loop can carry a source annotation even when its function has no verification target.
+fn print_loop_annotations(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) {
+    for owner in tcx.hir_crate_items(()).owners() {
+        if !filter.matches(tcx, owner.to_def_id()) {
+            continue;
+        }
+        for &(local_id, attrs) in tcx.hir_attr_map(owner).map.iter() {
+            let id = HirId { owner, local_id };
+            let expr_id = match tcx.hir_node(id) {
+                Node::Stmt(stmt) if let StmtKind::Expr(e) | StmtKind::Semi(e) = stmt.kind => {
+                    e.hir_id
+                }
+                _ => id,
+            };
+            let mut printed = false;
+            for raw in attrs {
+                if matches!(raw, rustc_attr_ir::Attribute::Parsed(_)) {
+                    continue;
+                }
+                let text = crate::compat::attribute_to_string(raw);
+                let Some((name, predicates)) = read_clause(&text) else {
+                    continue;
+                };
+                // rustc can copy the same attribute onto both a statement and its expression.
+                if expr_id != id
+                    && tcx
+                        .hir_attrs(expr_id)
+                        .iter()
+                        .any(|a| crate::compat::attribute_to_string(a) == text)
+                {
+                    continue;
+                }
+                let loc = tcx
+                    .sess
+                    .source_map()
+                    .span_to_diagnostic_string(tcx.hir_span(expr_id));
+                if !matches!(tcx.hir_node(expr_id), Node::Expr(expr)
+                    if matches!(expr.kind, ExprKind::Loop(_, _, LoopSource::While | LoopSource::Loop, _))
+                        && !expr.span.from_expansion())
+                {
+                    rap_warn!(
+                        "invalid loop annotation at {loc}: expected a source while or loop expression"
+                    );
+                    continue;
+                }
+                match predicates {
+                    Ok(predicates) => {
+                        if !printed {
+                            let function = tcx.def_path_str(tcx.hir_enclosing_body_owner(expr_id));
+                            rap_info!("loop annotations in {function} at {loc}");
+                            printed = true;
+                        }
+                        rap_info!(
+                            "  {name}: {}",
+                            predicates
+                                .iter()
+                                .map(ToTokens::to_token_stream)
+                                .format(", ")
+                        );
+                    }
+                    Err(error) => rap_warn!("invalid loop annotation at {loc}: {name}: {error}"),
+                }
+            }
+        }
+    }
 }
 
 struct ContractDebugPrinter<'tcx> {

@@ -196,6 +196,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
         if self.config.debug_contracts {
             print_contracts_debug(
                 self.tcx,
+                self.config.filter.as_filter(),
                 &collector.function_targets,
                 &collector.trait_targets,
             );

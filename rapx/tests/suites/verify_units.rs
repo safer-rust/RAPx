@@ -21,6 +21,30 @@ fn assert_result_counts(output: &str, expected: [usize; 3]) {
 }
 
 #[test]
+fn loop_annotations_01() {
+    let fixture = "verify_units/loop_annotations_01";
+    let output = run_with_args(fixture, &["verify", "--mode", "targeted", "--debug-contracts"]);
+    let loops: Vec<_> = output.split("loop annotations in ").skip(1).filter(|block| {
+        block.lines().next().is_some_and(|line| line.contains("count_up_and_down at "))
+    }).collect();
+    assert_eq!(loops.len(), 2, "{output}");
+    for block in &loops {
+        assert_contain(block.lines().next().unwrap(), "src/lib.rs:");
+    }
+    assert_eq!(loops[0].matches("loop_requires: i == 0").count(), 1, "{output}");
+    assert_contain(loops[0], "loop_invariant: 0 <= i, i <= limit");
+    assert_contain(loops[0], "loop_ensures: i == limit");
+    assert_contain(loops[1], "loop_invariant: i >= 0");
+    assert_contain(loops[1], "loop_ensures: i == 0");
+    assert_eq!(output.matches("invalid loop annotation").count(), 2, "{output}");
+    assert_contain(&output, "expected a name or an unsuffixed integer literal");
+    assert_contain(&output, "expected a source while or loop expression");
+
+    let normal = run_with_args(fixture, CMD_VERIFY_TARGETED);
+    assert_contain(&normal, "Collected 0 function targets");
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");
