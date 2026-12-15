@@ -10,7 +10,7 @@ use crate::graphs::{
 use crate::util::mir_utils;
 use rustc_middle::{
     mir::{
-        AggregateKind, BasicBlock, BinOp, Body, Local, Operand, ProjectionElem, Rvalue,
+        AggregateKind, BasicBlock, BinOp, Body, CastKind, Local, Operand, ProjectionElem, Rvalue,
         StatementKind, SwitchTargets, Terminator, TerminatorKind, UnOp, UnwindAction,
     },
     ty::{TyCtxt, TyKind},
@@ -193,7 +193,7 @@ pub struct PathGraph<'tcx> {
     pub(crate) conservative_origins: bool,
     /// Global store: maps encoded `(local, field_idx)` to source local from Aggregates.
     pub aggregate_field_sources: FxHashMap<usize, usize>,
-    /// Global store: maps `dest` to `src` for pointer-cast chains.
+    /// Casts through which path checks may reuse the source local.
     pub cast_chains: FxHashMap<usize, usize>,
     /// Global store: maps `_dest` to encoded `(base, field_idx)` from field-projection copies.
     pub field_projection_source: FxHashMap<usize, usize>,
@@ -219,6 +219,7 @@ fn build_function_info<'tcx>(
     let mut aggregate_field_sources: FxHashMap<usize, usize> = FxHashMap::default();
     let mut field_projection_source: FxHashMap<usize, usize> = FxHashMap::default();
     let mut cast_chains: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut opaque_int_casts = FxHashSet::default();
 
     for i in 0..basicblocks.len() {
         let bb = &basicblocks[BasicBlock::from(i)];
@@ -471,6 +472,22 @@ fn build_function_info<'tcx>(
                             );
                         }
                     }
+                    Rvalue::Cast(CastKind::IntToInt, operand, target) => {
+                        // Path constants are raw bits. Even a value-preserving signed
+                        // widening can change them. Leave such casts to the VM.
+                        let pointer_bits = tcx.data_layout.pointer_size().bits();
+                        if place.projection.is_empty()
+                            && let Some(src) = mir_utils::extract_local(operand)
+                            && let TyKind::Uint(from) = body.local_decls[src].ty.kind()
+                            && let TyKind::Uint(to) = target.kind()
+                            && from.bit_width().unwrap_or(pointer_bits)
+                                <= to.bit_width().unwrap_or(pointer_bits)
+                        {
+                            cast_chains.insert(dest, src.as_usize());
+                        } else {
+                            opaque_int_casts.insert(dest);
+                        }
+                    }
                     Rvalue::Cast(_, operand, _) => {
                         if let Operand::Copy(src) | Operand::Move(src) = operand
                             && matches!(
@@ -487,6 +504,11 @@ fn build_function_info<'tcx>(
         }
 
         block_info.push(info);
+    }
+
+    // The map is global: another block may cast into the same local.
+    for dest in opaque_int_casts {
+        cast_chains.remove(&dest);
     }
 
     (

@@ -507,9 +507,8 @@ unsound_tests_multi! {
     ],
 }
 
-// Regression for #337: keep the intended result while the cast bug is open.
+// Regression for #337: narrowing 256u16 to u8 must keep the zero branch reachable.
 #[test]
-#[ignore = "issue #337: integer cast semantics prune the out-of-bounds branch"]
 fn validptr_unsound_06() {
     let output = run_with_args("verify_units/validptr_unsound_06", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_narrow_cast_selects_out_of_bounds_read", "ValidPtr");
