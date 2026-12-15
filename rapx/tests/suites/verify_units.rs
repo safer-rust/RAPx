@@ -606,6 +606,11 @@ sound_tests_multi! {
         "sound_copy_range_array",
         "sound_copy_inclusive_range_array",
     ],
+    // `assume_init` keeps the elements written into a `MaybeUninit` array.
+    inbound_sound_15: "verify_units/inbound_sound_15" => [
+        "sound_written_pointer_array",
+        "sound_pointer_array_cast_in_callee",
+    ],
 }
 
 unsound_tests! {
@@ -667,6 +672,10 @@ unsound_tests_multi! {
         "unsound_first_with_empty_ranges" => "InBound",
         "unsound_raw_slice_range_longer" => "InBound",
         "unsound_inclusive_start_past_end" => "InBound",
+    ],
+    inbound_unsound_18: "verify_units/inbound_unsound_18" => [
+        "unsound_written_pointer_array" => "InBound",
+        "unsound_pointer_array_cast_in_callee" => "InBound",
     ],
 }
 
