@@ -15,11 +15,27 @@ pub const RAPX_LOGO: &str = color_print::cstr!(
 Rust Agentic Programming eXtensions"#
 );
 
-pub const RAPX_AFTER_HELP: &str = color_print::cstr!(
-    r#"Use --crate or --module with audit, check, deslopify, or verify to narrow targets.
-Arguments after -- go to cargo check.
-"#
-);
+pub fn cargo_rapx_help_template() -> String {
+    let heading = RAPX_STYLING.get_header();
+    let interactive = styled_str("Interactive Mode", heading, true);
+    let command_line = styled_str("Command Line", heading, true);
+    let cargo_rapx = styled_str("cargo rapx", RAPX_STYLING.get_literal(), true);
+    format!(
+        "\
+{{before-help}}{{usage-heading}}
+  {interactive} (recommended)
+    {cargo_rapx} (in a terminal)
+
+  {command_line}
+    {{usage}}
+
+Run cargo rapx help [COMMAND] for commands and options.
+
+Commands:
+{{subcommands}}
+"
+    )
+}
 
 pub const RAPX_VERSION: &str = concat!(
     "version ",

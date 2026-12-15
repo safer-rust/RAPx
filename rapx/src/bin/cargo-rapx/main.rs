@@ -63,7 +63,7 @@ enum CargoCli {
     #[command(override_usage = help::styled_cargo_rapx_usage())]
     #[command(version= help::RAPX_VERSION)]
     #[command(before_help = help::RAPX_LOGO)]
-    #[command(after_help = help::RAPX_AFTER_HELP)]
+    #[command(help_template = help::cargo_rapx_help_template())]
     Rapx(cli::RapxArgs),
 }
 
