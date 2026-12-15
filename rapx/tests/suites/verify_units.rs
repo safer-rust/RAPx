@@ -953,6 +953,12 @@ sound_tests_multi! {
         "sound_ref_to_constant",
         "sound_local_ref_not_returned",
     ],
+    // Each element of a returned array is checked.
+    alive_sound_06: "verify_units/alive_sound_06" => [
+        "sound_refs_in_array",
+        "sound_written_refs",
+        "sound_slices_in_array",
+    ],
 }
 
 unsound_tests_multi! {
@@ -961,6 +967,15 @@ unsound_tests_multi! {
         "unsound_shared_ref_to_local" => "Alive",
         "unsound_ref_to_local_in_tuple" => "Alive",
     ],
+    alive_unsound_09: "verify_units/alive_unsound_09" => [
+        "unsound_refs_to_local_in_array" => "Alive",
+        "unsound_written_refs_to_local" => "Alive",
+    ],
+}
+
+// A slice in a returned array has the `[T]` invariants of a returned slice.
+unsound_weak_tests! {
+    alive_unsound_09_slices: "verify_units/alive_unsound_09" => "unsound_slices_of_local_in_array" => "Allocated",
 }
 
 // Alias
