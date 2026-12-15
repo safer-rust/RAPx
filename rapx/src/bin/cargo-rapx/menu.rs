@@ -5,7 +5,8 @@ use cargo_metadata::{
     camino::{Utf8Path, Utf8PathBuf},
 };
 use rapx::util::dashboard::{
-    Frame, Line, Tone, banner, panel, strip_ansi, supports_redraw, terminal_size,
+    COMMANDS, Frame, LauncherHeader, Line, Tone, WORKSPACE_PAGE_SIZE, banner, panel, strip_ansi,
+    supports_redraw, terminal_size, workspace_panels,
 };
 use std::{
     collections::HashMap,
@@ -23,17 +24,10 @@ use crate::screen::{
     input::{Key, KeyInput},
 };
 
-const PAGE_SIZE: usize = 7;
+const PAGE_SIZE: usize = WORKSPACE_PAGE_SIZE;
 const REFRESH: Duration = Duration::from_millis(250);
 const BARE_METAL_TARGET: &str = "x86_64-unknown-none";
 pub(crate) const CARGO_DEFAULT: &str = "Cargo default";
-const COMMANDS: [(&str, &str); 5] = [
-    ("audit", "Safety docs"),
-    ("deslopify", "Redundant code"),
-    ("check", "Memory checks"),
-    ("verify", "Safety contracts"),
-    ("perf", "Performance findings"),
-];
 
 pub(crate) struct Launch {
     pub directory: Utf8PathBuf,
@@ -41,12 +35,19 @@ pub(crate) struct Launch {
     pub rap_args: Vec<String>,
     pub cargo_args: Vec<String>,
     pub build_target: Option<String>,
+    pub package_scope: String,
 }
 
 #[derive(Clone, Copy)]
 struct Menu<'a> {
     root: &'a Utf8Path,
     workspaces: &'a [Metadata],
+}
+
+enum Choice<T> {
+    Selected(T),
+    Back,
+    Quit,
 }
 
 pub(crate) fn run(screen: Option<Screen>) -> io::Result<()> {
@@ -67,6 +68,17 @@ pub(crate) fn run(screen: Option<Screen>) -> io::Result<()> {
         root: &root,
         workspaces: &workspaces,
     };
+    let launcher = fullscreen.then(|| LauncherHeader {
+        workspace_labels: workspaces
+            .iter()
+            .take(WORKSPACE_PAGE_SIZE)
+            .enumerate()
+            .map(|(index, workspace)| {
+                format!("{:>2}  {}", index + 1, workspace_label(&root, workspace))
+            })
+            .collect(),
+        workspace_count: workspaces.len(),
+    });
     let mut recent = None;
     let mut launch_error = None;
     let mut build_targets = HashMap::new();
@@ -78,7 +90,7 @@ pub(crate) fn run(screen: Option<Screen>) -> io::Result<()> {
         launch_error.take(),
         &mut build_targets,
     )? {
-        match run_launch(launch, fullscreen) {
+        match run_launch(launch, launcher.as_ref()) {
             Ok(report) => recent = Some(report),
             Err(error) => launch_error = Some(format!("Could not run analysis: {error}")),
         }
@@ -98,9 +110,9 @@ fn select(
     mut notice: Option<String>,
     build_targets: &mut HashMap<(usize, usize), String>,
 ) -> io::Result<Option<Launch>> {
-    let Menu { root, workspaces } = menu;
+    let root = menu.root;
     let base = fullscreen.then_some(menu);
-    let command = loop {
+    loop {
         show_main(output, menu, fullscreen, recent, notice.as_deref())?;
         let label = if recent.is_some() {
             "Command [1–5, r results, l log, q quit]"
@@ -134,66 +146,102 @@ fn select(
         if let Some((name, _)) =
             numeric.or_else(|| COMMANDS.iter().find(|(name, _)| *name == choice))
         {
-            break *name;
+            match select_launch(output, menu, base, name, build_targets)? {
+                Choice::Selected(launch) => return Ok(Some(launch)),
+                Choice::Quit => return Ok(None),
+                Choice::Back => notice = None,
+            }
+        } else {
+            notice = Some("Choose a command from the left column.".into());
         }
-        notice = Some("Choose a command from the left column.".into());
-    };
-    let workspace_index = if workspaces.len() == 1 {
-        0
-    } else {
-        let workspace_labels: Vec<_> = workspaces
-            .iter()
-            .map(|workspace| workspace_label(root, workspace))
-            .collect();
-        let default_workspace = workspaces
-            .iter()
-            .enumerate()
-            .filter(|(_, workspace)| root.starts_with(&workspace.workspace_root))
-            .max_by_key(|(_, workspace)| workspace.workspace_root.as_str().len())
-            .map_or(0, |(index, _)| index);
-        let Some(index) = choose(
+    }
+}
+
+fn select_launch(
+    output: &mut impl Write,
+    menu: Menu<'_>,
+    base: Option<Menu<'_>>,
+    command: &'static str,
+    build_targets: &mut HashMap<(usize, usize), String>,
+) -> io::Result<Choice<Launch>> {
+    let Menu { root, workspaces } = menu;
+    let workspace_labels: Vec<_> = workspaces
+        .iter()
+        .map(|workspace| workspace_label(root, workspace))
+        .collect();
+    let mut workspace_index = workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, workspace)| root.starts_with(&workspace.workspace_root))
+        .max_by_key(|(_, workspace)| workspace.workspace_root.as_str().len())
+        .map_or(0, |(index, _)| index);
+    loop {
+        if workspaces.len() > 1 {
+            match choose(
+                output,
+                base,
+                "Workspace",
+                &workspace_labels,
+                workspace_index,
+            )? {
+                Choice::Selected(index) => workspace_index = index,
+                Choice::Back => return Ok(Choice::Back),
+                Choice::Quit => return Ok(Choice::Quit),
+            }
+        }
+        match select_package(
             output,
             base,
-            "Workspace",
-            &workspace_labels,
-            default_workspace,
-        )?
-        else {
-            return Ok(None);
-        };
-        index
-    };
-    let workspace = &workspaces[workspace_index];
+            command,
+            workspace_index,
+            &workspaces[workspace_index],
+            build_targets,
+        )? {
+            Choice::Back if workspaces.len() > 1 => {}
+            choice => return Ok(choice),
+        }
+    }
+}
+
+fn select_package(
+    output: &mut impl Write,
+    base: Option<Menu<'_>>,
+    command: &'static str,
+    workspace_index: usize,
+    workspace: &Metadata,
+    build_targets: &mut HashMap<(usize, usize), String>,
+) -> io::Result<Choice<Launch>> {
     let mut packages = workspace.workspace_packages();
     packages.sort_by(|left, right| left.name.cmp(&right.name));
     let mut targets = vec!["All workspace members".to_owned()];
     targets.extend(packages.iter().map(|package| package.name.to_string()));
-    let default_target = if packages.len() == 1 { 1 } else { 0 };
-    let Some(target) = choose(output, base, "Analysis package", &targets, default_target)? else {
-        return Ok(None);
+    let mut target = if packages.len() == 1 { 1 } else { 0 };
+    let (build_target, jobs) = 'package: loop {
+        match choose(output, base, "Analysis package", &targets, target)? {
+            Choice::Selected(index) => target = index,
+            Choice::Back => return Ok(Choice::Back),
+            Choice::Quit => return Ok(Choice::Quit),
+        }
+        let mut previous = build_targets.get(&(workspace_index, target)).cloned();
+        loop {
+            let build_target = match select_build_target(output, base, previous.as_deref())? {
+                Choice::Selected(target) => target,
+                Choice::Back => continue 'package,
+                Choice::Quit => return Ok(Choice::Quit),
+            };
+            if !matches!(command, "check" | "verify") {
+                break 'package (build_target, None);
+            }
+            match select_jobs(output, base, &format!("{command} · {}", targets[target]))? {
+                Choice::Selected(jobs) => break 'package (build_target, Some(jobs)),
+                Choice::Back => previous = Some(build_target),
+                Choice::Quit => return Ok(Choice::Quit),
+            }
+        }
     };
     let scope = (workspace_index, target);
-    let Some(build_target) =
-        select_build_target(output, base, build_targets.get(&scope).map(String::as_str))?
-    else {
-        return Ok(None);
-    };
     let mut rap_args = vec![command.to_owned()];
-    if matches!(command, "check" | "verify") {
-        let mut job_notice = format!("{} · {}", command, targets[target]);
-        let jobs = loop {
-            show(output, base, &[job_notice])?;
-            let Some(choice) = prompt(output, "Parallel function jobs [1]")? else {
-                return Ok(None);
-            };
-            if choice.is_empty() {
-                break 1;
-            }
-            if let Ok(jobs) = choice.parse::<std::num::NonZeroUsize>() {
-                break jobs.get();
-            }
-            job_notice = "Enter a positive job count.".into();
-        };
+    if let Some(jobs) = jobs {
         rap_args.extend([
             "--jobs".into(),
             jobs.to_string(),
@@ -226,12 +274,17 @@ fn select(
             ),
         ],
     )?;
-    Ok(Some(Launch {
+    Ok(Choice::Selected(Launch {
         directory: workspace.workspace_root.clone(),
         command,
         rap_args,
         cargo_args,
         build_target,
+        package_scope: if target == 0 {
+            format!("All workspace members ({})", packages.len())
+        } else {
+            targets[target].clone()
+        },
     }))
 }
 
@@ -239,10 +292,10 @@ fn select_build_target(
     output: &mut impl Write,
     base: Option<Menu<'_>>,
     previous: Option<&str>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Choice<String>> {
     let mut choices = vec![CARGO_DEFAULT.to_owned(), BARE_METAL_TARGET.to_owned()];
-    let default = match previous {
-        None => 0,
+    let mut default = match previous {
+        None | Some("") => 0,
         Some(BARE_METAL_TARGET) => 1,
         Some(target) => {
             choices.push(target.to_owned());
@@ -251,22 +304,135 @@ fn select_build_target(
     };
     let custom = choices.len();
     choices.push("Enter another target".into());
-    match choose(output, base, "Build target", &choices, default)? {
-        None => Ok(None),
-        Some(0) => Ok(Some(String::new())),
-        Some(index) if index == custom => loop {
-            let Some(target) = prompt(output, "Target triple or target JSON path")? else {
-                return Ok(None);
-            };
-            if !target.is_empty() && !target.starts_with('-') && !target.contains('\0') {
-                return Ok(Some(target));
+    loop {
+        match choose(output, base, "Build target", &choices, default)? {
+            Choice::Quit => return Ok(Choice::Quit),
+            Choice::Back => return Ok(Choice::Back),
+            Choice::Selected(0) => return Ok(Choice::Selected(String::new())),
+            Choice::Selected(index) if index == custom => match select_custom_target(output, base)?
+            {
+                Choice::Back => default = custom,
+                choice => return Ok(choice),
+            },
+            Choice::Selected(index) => return Ok(Choice::Selected(choices.swap_remove(index))),
+        }
+    }
+}
+
+fn select_custom_target(
+    output: &mut impl Write,
+    base: Option<Menu<'_>>,
+) -> io::Result<Choice<String>> {
+    let keys = if base.is_some() {
+        KeyInput::enter()?
+    } else {
+        None
+    };
+    let mut input = Vec::new();
+    let mut rows = vec![
+        "Custom build target".to_owned(),
+        "← back · →/Enter select".to_owned(),
+    ];
+    let label = "Target triple or target JSON path";
+    loop {
+        let target = if let Some(keys) = &keys {
+            show(output, base, &rows)?;
+            write!(output, "{label}> {}", String::from_utf8_lossy(&input))?;
+            output.flush()?;
+            match keys.read_text()? {
+                Key::Left => return Ok(Choice::Back),
+                Key::Quit => return Ok(Choice::Quit),
+                Key::Byte(byte) => {
+                    input.push(byte);
+                    continue;
+                }
+                Key::Backspace => {
+                    if let Some(index) = input.iter().rposition(|byte| byte & 0xc0 != 0x80) {
+                        input.truncate(index);
+                    } else {
+                        input.clear();
+                    }
+                    continue;
+                }
+                Key::Right | Key::Confirm => {
+                    std::str::from_utf8(&input).unwrap_or("").trim().to_owned()
+                }
+                _ => continue,
             }
+        } else {
+            let Some(target) = prompt(output, label)? else {
+                return Ok(Choice::Quit);
+            };
+            target
+        };
+        if target == "q" {
+            return Ok(Choice::Quit);
+        }
+        if !target.is_empty() && !target.starts_with('-') && !target.chars().any(char::is_control) {
+            return Ok(Choice::Selected(target));
+        }
+        if keys.is_some() {
+            rows.truncate(2);
+            rows.push("Enter a target triple or a path to a target JSON file.".into());
+        } else {
             writeln!(
                 output,
                 "Enter a target triple or a path to a target JSON file."
             )?;
-        },
-        Some(index) => Ok(Some(choices.swap_remove(index))),
+        }
+    }
+}
+
+fn select_jobs(
+    output: &mut impl Write,
+    base: Option<Menu<'_>>,
+    title: &str,
+) -> io::Result<Choice<usize>> {
+    let keys = if base.is_some() {
+        KeyInput::enter()?
+    } else {
+        None
+    };
+    let mut number = String::new();
+    let mut notice = title.to_owned();
+    loop {
+        let label = "Parallel function jobs [1]";
+        let choice = if let Some(keys) = &keys {
+            show(
+                output,
+                base,
+                &[notice.clone(), "← back · →/Enter select".into()],
+            )?;
+            write!(output, "{label}> {number}")?;
+            output.flush()?;
+            match keys.read()? {
+                Key::Left => return Ok(Choice::Back),
+                Key::Quit => return Ok(Choice::Quit),
+                Key::Digit(digit) => {
+                    number.push(digit);
+                    continue;
+                }
+                Key::Backspace => {
+                    number.pop();
+                    continue;
+                }
+                Key::Right | Key::Confirm => std::mem::take(&mut number),
+                _ => continue,
+            }
+        } else {
+            show(output, base, std::slice::from_ref(&notice))?;
+            let Some(choice) = prompt(output, label)? else {
+                return Ok(Choice::Quit);
+            };
+            choice
+        };
+        if choice.is_empty() {
+            return Ok(Choice::Selected(1));
+        }
+        if let Ok(jobs) = choice.parse::<std::num::NonZeroUsize>() {
+            return Ok(Choice::Selected(jobs.get()));
+        }
+        notice = "Enter a positive job count.".into();
     }
 }
 
@@ -453,34 +619,7 @@ fn menu_rows(
     {
         let _ = write!(last, "  (+{} more)", count - seen);
     }
-    if side_by_side {
-        let mut command_body: Vec<_> = COMMANDS
-            .iter()
-            .enumerate()
-            .map(|(i, (name, detail))| (format!("{}  {name:<11} {detail}", i + 1), Tone::Normal))
-            .collect();
-        let body_height = command_body.len().max(workspace_body.len());
-        command_body.resize(body_height, (String::new(), Tone::Normal));
-        workspace_body.resize(body_height, (String::new(), Tone::Normal));
-        let left = panel("Commands", 37, &command_body);
-        let right = panel("Discovered Cargo workspaces", width - 38, &workspace_body);
-        rows.extend(left.into_iter().zip(right).map(|(mut left, right)| {
-            left.append(Line::text(" ", Tone::Normal, 1));
-            left.append(right);
-            left
-        }));
-    } else {
-        rows.extend(panel(
-            "Commands",
-            width,
-            &[
-                ("1 audit   2 deslopify".into(), Tone::Normal),
-                ("3 check   4 verify".into(), Tone::Normal),
-                ("5 perf".into(), Tone::Normal),
-            ],
-        ));
-        rows.extend(panel("Discovered Cargo workspaces", width, &workspace_body));
-    }
+    rows.extend(workspace_panels(width, workspace_body));
     rows.extend(scan_rows);
     rows
 }
@@ -491,7 +630,7 @@ fn choose(
     label: &str,
     choices: &[String],
     default: usize,
-) -> io::Result<Option<usize>> {
+) -> io::Result<Choice<usize>> {
     let keys = if base.is_some() {
         KeyInput::enter()?
     } else {
@@ -516,7 +655,7 @@ fn choose(
         }
         if keys.is_some() {
             rows.push(format!(
-                "Page {}/{} · ↑/↓ move · ←/→ or n/p page · Enter select",
+                "Page {}/{} · ↑/↓ move · n/p page · ← back · →/Enter select",
                 page + 1,
                 choices.len().div_ceil(page_size),
             ));
@@ -533,11 +672,14 @@ fn choose(
             write!(output, "Select [{}]> {number}", anchor + 1)?;
             output.flush()?;
             match keys.read()? {
-                Key::Quit => return Ok(None),
-                Key::Confirm if number.is_empty() => return Ok(Some(anchor)),
-                Key::Confirm => {
+                Key::Quit => return Ok(Choice::Quit),
+                Key::Left => return Ok(Choice::Back),
+                Key::Right | Key::Confirm if number.is_empty() => {
+                    return Ok(Choice::Selected(anchor));
+                }
+                Key::Right | Key::Confirm => {
                     if let Some(index) = choice_index(&number, choices.len()) {
-                        return Ok(Some(index));
+                        return Ok(Choice::Selected(index));
                     }
                     number.clear();
                     notice = Some(format!("Enter a number from 1 to {}.", choices.len()));
@@ -552,8 +694,8 @@ fn choose(
                     anchor = match navigation {
                         Key::Up => anchor.saturating_sub(1),
                         Key::Down => (anchor + 1).min(choices.len() - 1),
-                        Key::Left | Key::PreviousPage if page > 0 => anchor - page_size,
-                        Key::Right | Key::NextPage if start + page_size < choices.len() => {
+                        Key::PreviousPage if page > 0 => anchor - page_size,
+                        Key::NextPage if start + page_size < choices.len() => {
                             (anchor + page_size).min(choices.len() - 1)
                         }
                         _ => anchor,
@@ -563,14 +705,14 @@ fn choose(
             continue;
         }
         let Some(choice) = prompt(output, &format!("Select [{}]", default + 1))? else {
-            return Ok(None);
+            return Ok(Choice::Quit);
         };
         match choice.as_str() {
-            "" => return Ok(Some(default)),
+            "" => return Ok(Choice::Selected(default)),
             "n" if start + page_size < choices.len() => anchor = start + page_size,
             "p" if page > 0 => anchor = start - page_size,
             _ => match choice_index(&choice, choices.len()) {
-                Some(index) => return Ok(Some(index)),
+                Some(index) => return Ok(Choice::Selected(index)),
                 _ => notice = Some(format!("Enter a number from 1 to {}.", choices.len())),
             },
         }

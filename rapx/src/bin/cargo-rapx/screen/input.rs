@@ -36,6 +36,21 @@ impl KeyInput {
     }
 
     pub(crate) fn read(&self) -> io::Result<Key> {
+        Ok(match self.read_text()? {
+            Key::Byte(byte) => match byte {
+                b'0'..=b'9' => Key::Digit(char::from(byte)),
+                b'n' => Key::NextPage,
+                b'p' => Key::PreviousPage,
+                b'h' => Key::Left,
+                b'l' => Key::Right,
+                b'q' => Key::Quit,
+                _ => Key::Other,
+            },
+            key => key,
+        })
+    }
+
+    pub(crate) fn read_text(&self) -> io::Result<Key> {
         let mut bytes = io::stdin().lock().bytes();
         let mut next = || bytes.next().transpose();
         let Some(mut byte) = next()? else {
@@ -61,13 +76,9 @@ impl KeyInput {
         }
         Ok(match byte {
             b'\r' | b'\n' => Key::Confirm,
-            b'0'..=b'9' => Key::Digit(char::from(byte)),
             b'\x7f' | b'\x08' => Key::Backspace,
-            b'n' => Key::NextPage,
-            b'p' => Key::PreviousPage,
-            b'h' => Key::Left,
-            b'l' => Key::Right,
-            b'q' | 4 => Key::Quit,
+            4 => Key::Quit,
+            byte if !byte.is_ascii_control() => Key::Byte(byte),
             _ => Key::Other,
         })
     }
@@ -89,6 +100,7 @@ pub(crate) enum Key {
     NextPage,
     Confirm,
     Digit(char),
+    Byte(u8),
     Backspace,
     Quit,
     Other,

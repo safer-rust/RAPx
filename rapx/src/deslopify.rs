@@ -11,6 +11,7 @@ use crate::limit::{
     DESLOPIFY_BOGUS_PATH_LIMIT, DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT, DESLOPIFY_BOGUS_Z3_TIMEOUT_MS,
 };
 use crate::target_filter::TargetFilter;
+use crate::util::dashboard::{Dashboard, Task};
 use crate::util::span::{relative_pos_range, span_to_filename, span_to_line_number};
 use crate::vm::{
     RelevantItem, VmExecutor,
@@ -179,6 +180,7 @@ fn report_fields(
         if !repr.rust() || repr.packed() || repr.align.is_some() {
             continue;
         }
+        let _task = Task::start(tcx, did, "checking fields");
         // External crates may read fields of reachable types without local MIR evidence.
         let redundant: Vec<_> = adt
             .non_enum_variant()
@@ -286,6 +288,7 @@ fn report_structs(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> (usize, usize) {
         if !filter.matches(tcx, did) || tcx.def_span(did).from_expansion() {
             continue;
         }
+        let _task = Task::start(tcx, did, "checking struct");
         let adt = tcx.adt_def(did);
         if !references.used.contains(&did)
             && !tcx
@@ -673,6 +676,7 @@ impl<'tcx> Visitor<'tcx> for FunctionReferences<'tcx> {
 fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashMap<DefId, FxHashSet<DefId>> {
     let mut references = FxHashMap::default();
     for owner in tcx.hir_body_owners() {
+        let _task = Task::start(tcx, owner.to_def_id(), "collecting function references");
         let body = tcx.hir_body_owned_by(owner);
         let mut visitor = FunctionReferences {
             typeck: tcx.typeck_body(body.id()),
@@ -1109,9 +1113,6 @@ fn inactive_cfg_arms(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<Span> {
 }
 
 fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
-    if tcx.def_span(def_id).from_expansion() {
-        return 0;
-    }
     // Generic type-dependent values stay symbolic, so only universally impossible edges are reported.
     let body = tcx.optimized_mir(def_id);
     if !body.basic_blocks.iter().any(|data| {
@@ -1432,6 +1433,10 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
         && !args.bogus
         && !args.structure
         && !args.r#unsafe;
+    let progress = Dashboard::start("deslopify", tcx);
+    if let Some(progress) = &progress {
+        progress.set_phase("Reviewing fields and MIR");
+    }
     let fields_enabled = all || args.field;
     let functions_enabled = all || args.function;
     let params_enabled = all || args.param;
@@ -1448,14 +1453,20 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
         let def_id = local.to_def_id();
         let def_kind = tcx.def_kind(def_id);
         let is_function = matches!(def_kind, DefKind::Fn | DefKind::AssocFn);
-        if fields_enabled || (params_enabled && is_function) {
-            let body = match def_kind {
-                DefKind::Fn | DefKind::AssocFn | DefKind::Closure => tcx.optimized_mir(def_id),
+        let task = if fields_enabled || (params_enabled && is_function) {
+            let optimized = match def_kind {
+                DefKind::Fn | DefKind::AssocFn | DefKind::Closure => true,
                 DefKind::Const
                 | DefKind::Static { .. }
                 | DefKind::AssocConst
-                | DefKind::AnonConst => tcx.mir_for_ctfe(def_id),
+                | DefKind::AnonConst => false,
                 _ => continue,
+            };
+            let task = Task::start(tcx, def_id, "reviewing MIR item");
+            let body = if optimized {
+                tcx.optimized_mir(def_id)
+            } else {
+                tcx.mir_for_ctfe(def_id)
             };
             let summary = access::collect(tcx, body);
             if fields_enabled {
@@ -1470,13 +1481,24 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
             if params_enabled && is_function {
                 param_accesses.insert(def_id, summary.locals[1..=body.arg_count].to_vec());
             }
-        }
-        if bogus_enabled && is_function && filter.matches(tcx, def_id) {
+            task
+        } else {
+            None
+        };
+        if bogus_enabled
+            && is_function
+            && filter.matches(tcx, def_id)
+            && !tcx.def_span(def_id).from_expansion()
+        {
+            let _task = task.or_else(|| Task::start(tcx, def_id, "checking unreachable paths"));
             bogus_count += report_bogus(tcx, def_id);
         }
     }
     let mut param_count = 0;
     if params_enabled {
+        if let Some(progress) = &progress {
+            progress.set_phase("Checking parameter use");
+        }
         let callbacks = callback_references(tcx);
         let mut param_ids: Vec<_> = param_accesses.keys().copied().collect();
         param_ids.sort_by_key(|&did| tcx.def_path_str(did));
@@ -1497,10 +1519,14 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
             }) {
                 continue;
             }
+            let _task = Task::start(tcx, def_id, "checking parameters");
             param_count += report_params(tcx, def_id, args);
         }
         param_count += report_trait_params(tcx, &param_accesses, filter);
         param_count += report_callback_params(tcx, &param_accesses, &callbacks, filter);
+    }
+    if let Some(progress) = &progress {
+        progress.set_phase("Checking declarations and preparing findings");
     }
     let field_count = if fields_enabled {
         report_fields(tcx, &fields, filter)

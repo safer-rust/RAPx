@@ -4,7 +4,100 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{TERMINAL, supports_redraw};
+use super::{TERMINAL, banner, supports_redraw};
+
+pub const COMMANDS: [(&str, &str); 5] = [
+    ("audit", "Safety docs"),
+    ("deslopify", "Redundant code"),
+    ("check", "Memory checks"),
+    ("verify", "Safety contracts"),
+    ("perf", "Performance findings"),
+];
+pub const WORKSPACE_PAGE_SIZE: usize = 7;
+pub const LAUNCHER_HEADER_ENV: &str = "RAPX_DASHBOARD_LAUNCHER_HEADER";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LauncherHeader {
+    pub workspace_labels: Vec<String>,
+    pub workspace_count: usize,
+}
+
+impl LauncherHeader {
+    pub fn rows(&self, width: usize, height: usize) -> Vec<Line> {
+        if height < 10 {
+            return Vec::new();
+        }
+        let mut rows = vec![Line::text(
+            &banner("Workspace launcher"),
+            Tone::Accent,
+            width,
+        )];
+        let side_by_side = width >= 68;
+        let room = height.saturating_sub(if side_by_side { 13 } else { 19 });
+        if room < COMMANDS.len() {
+            rows.push(Line::text(
+                "Commands: audit  deslopify  check  verify  perf",
+                Tone::Normal,
+                width,
+            ));
+            rows.push(Line::text(
+                &format!("Discovered Cargo workspaces: {}", self.workspace_count),
+                Tone::Muted,
+                width,
+            ));
+            return rows;
+        }
+        let mut workspaces: Vec<_> = self
+            .workspace_labels
+            .iter()
+            .take(room)
+            .cloned()
+            .map(|label| (label, Tone::Normal))
+            .collect();
+        let hidden = self.workspace_count.saturating_sub(workspaces.len());
+        if hidden > 0
+            && let Some((last, _)) = workspaces.last_mut()
+        {
+            let _ = write!(last, "  (+{hidden} more)");
+        }
+        rows.extend(workspace_panels(width, workspaces));
+        rows
+    }
+}
+
+pub fn workspace_panels(width: usize, mut workspaces: Vec<(String, Tone)>) -> Vec<Line> {
+    if width < 68 {
+        let mut rows = panel(
+            "Commands",
+            width,
+            &[
+                ("1 audit   2 deslopify".into(), Tone::Normal),
+                ("3 check   4 verify".into(), Tone::Normal),
+                ("5 perf".into(), Tone::Normal),
+            ],
+        );
+        rows.extend(panel("Discovered Cargo workspaces", width, &workspaces));
+        return rows;
+    }
+    let mut commands: Vec<_> = COMMANDS
+        .iter()
+        .enumerate()
+        .map(|(i, (name, detail))| (format!("{}  {name:<11} {detail}", i + 1), Tone::Normal))
+        .collect();
+    let height = commands.len().max(workspaces.len());
+    commands.resize(height, (String::new(), Tone::Normal));
+    workspaces.resize(height, (String::new(), Tone::Normal));
+    let left = panel("Commands", 37, &commands);
+    let right = panel("Discovered Cargo workspaces", width - 38, &workspaces);
+    left.into_iter()
+        .zip(right)
+        .map(|(mut left, right)| {
+            left.append(Line::text(" ", Tone::Normal, 1));
+            left.append(right);
+            left
+        })
+        .collect()
+}
 
 pub fn terminal_size() -> (usize, usize) {
     #[cfg(unix)]

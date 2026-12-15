@@ -2,6 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::util::dashboard::Task;
 use crate::{
     compat::typing_env_post_analysis, def_ids::intrinsic_api, target_filter::TargetFilter,
     util::mir_utils,
@@ -294,6 +295,7 @@ pub(super) fn report(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> usize {
         if !filter.matches(tcx, owner.to_def_id()) || tcx.def_span(owner).from_expansion() {
             continue;
         }
+        let _task = Task::start(tcx, owner.to_def_id(), "checking unsafe APIs");
         let body = tcx.hir_body_owned_by(owner);
         let mut visitor = UnsafeApis {
             tcx,

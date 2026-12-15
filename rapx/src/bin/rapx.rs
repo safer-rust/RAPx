@@ -56,11 +56,12 @@ fn main() {
         _ => 1,
     };
     rapx::util::dashboard::enable(
-        rapx_args.progress == cli::ProgressMode::Dashboard
-            && matches!(
-                &rapx_args.command,
-                cli::Commands::Verify(_) | cli::Commands::Check(_)
-            ),
+        env::var("RAPX_PROGRESS_TERMINAL").as_deref() == Ok("fullscreen")
+            || (rapx_args.progress == cli::ProgressMode::Dashboard
+                && matches!(
+                    &rapx_args.command,
+                    cli::Commands::Verify(_) | cli::Commands::Check(_)
+                )),
     );
 
     let mut callback = RapCallback::new(rapx_args);

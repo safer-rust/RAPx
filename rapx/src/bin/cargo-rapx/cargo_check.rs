@@ -1,6 +1,6 @@
 use crate::{args, menu::Launch, report::Report};
 use cargo_metadata::camino::Utf8Path;
-use rapx::util::log::rap_error_and_exit;
+use rapx::util::{dashboard::LauncherHeader, log::rap_error_and_exit};
 use std::{env, io, process::Command};
 
 mod workspace;
@@ -35,7 +35,7 @@ fn run_check(dir: &Utf8Path) -> io::Result<()> {
         if needs_line_progress(cargo_args) {
             cmd.env("RAPX_PROGRESS_LINE_ONLY", "1");
         } else if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-            configure_dashboard(&mut cmd, false);
+            configure_dashboard(&mut cmd, false, true);
         }
     }
     if !cmd.status()?.success() {
@@ -66,9 +66,10 @@ fn needs_line_progress(cargo_args: &[String]) -> bool {
         .is_some()
 }
 
-fn configure_dashboard(cmd: &mut Command, fullscreen: bool) {
-    // Only one compiler process can draw the dashboard at a time.
-    cmd.arg("--jobs").arg("1");
+fn configure_dashboard(cmd: &mut Command, fullscreen: bool, serial: bool) {
+    if serial {
+        cmd.arg("--jobs").arg("1");
+    }
     cmd.env(
         "RAPX_PROGRESS_TERMINAL",
         if fullscreen { "fullscreen" } else { "1" },
@@ -76,27 +77,31 @@ fn configure_dashboard(cmd: &mut Command, fullscreen: bool) {
     cmd.env("CARGO_TERM_PROGRESS_WHEN", "never");
 }
 
-pub(crate) fn run_launch(launch: Launch, fullscreen: bool) -> io::Result<Report> {
+pub(crate) fn run_launch(launch: Launch, launcher: Option<&LauncherHeader>) -> io::Result<Report> {
     let Launch {
         directory,
         command,
         rap_args,
         mut cargo_args,
         build_target,
+        package_scope,
     } = launch;
     if let Some(target) = &build_target {
         cargo_args.extend(["--target".to_owned(), target.clone()]);
     }
     let mut cmd = prepare_check(&directory, &rap_args, &cargo_args);
-    if matches!(command, "check" | "verify") {
-        configure_dashboard(&mut cmd, fullscreen);
+    let serial = matches!(command, "check" | "verify");
+    let fullscreen = launcher.is_some();
+    if fullscreen || serial {
+        configure_dashboard(&mut cmd, fullscreen, serial);
     }
     let report = Report::run(
         &mut cmd,
         directory.as_std_path(),
         command,
+        &package_scope,
         build_target.as_deref(),
-        fullscreen,
+        launcher,
     )?;
     if report.succeeded() {
         finish_check(&directory);

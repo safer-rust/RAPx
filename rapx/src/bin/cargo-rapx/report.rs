@@ -1,6 +1,7 @@
 //! Save the analysis output and show its summary in the launcher.
 use rapx::util::dashboard::{
-    Frame, Line, Tone, banner, panel,
+    Frame, LAUNCHER_HEADER_ENV, LauncherHeader, Line, PACKAGE_SCOPE_ENV, RUN_STARTED_ENV,
+    SCREEN_LOCK, Tone, banner, panel, progress_rows,
     summary::{DIRECTORY_ENV, Summary},
     terminal_size,
 };
@@ -9,9 +10,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod build_progress;
 mod cancel;
 mod log_view;
 
@@ -30,8 +32,9 @@ impl Report {
         command: &mut Command,
         workspace: &Path,
         tool: &str,
+        package_scope: &str,
         build_target: Option<&str>,
-        fullscreen: bool,
+        launcher: Option<&LauncherHeader>,
     ) -> io::Result<Self> {
         let directory = workspace.join(".rapx").join("reports").join(format!(
             "{}-{tool}-{}",
@@ -53,31 +56,73 @@ impl Report {
             "RAPx {tool}\nWorkspace: {}\nBuild target: {build_target}\n",
             workspace.display()
         )?;
+        let started_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         let started = Instant::now();
+        let screen_path = directory.join(SCREEN_LOCK);
+        let screen = launcher
+            .is_some()
+            .then(|| File::create_new(&screen_path))
+            .transpose()?;
+        let mut build_progress = launcher
+            .is_some()
+            .then(|| build_progress::BuildProgress::open(&path))
+            .transpose()?;
         command
             .env(DIRECTORY_ENV, &directory)
+            .env(PACKAGE_SCOPE_ENV, package_scope)
             .env("CARGO_TERM_COLOR", "never")
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
+        if let Some(launcher) = launcher {
+            let header = serde_json::to_string(launcher).map_err(io::Error::other)?;
+            command
+                .env(LAUNCHER_HEADER_ENV, header)
+                .env(RUN_STARTED_ENV, started_epoch.as_millis().to_string());
+        }
         let mut frame = Frame::fullscreen();
-        let (status, cancelled) = cancel::run(command, |elapsed| {
-            if fullscreen && !matches!(tool, "check" | "verify") {
-                let (width, _) = terminal_size();
-                let rows = [
-                    Line::text(&banner(tool), Tone::Accent, width),
-                    Line::text(
-                        &format!(
-                            "Build target: {build_target}   {:.1}s elapsed",
-                            elapsed.as_secs_f64()
-                        ),
-                        Tone::Normal,
-                        width,
-                    ),
-                    Line::text("Ctrl+C cancels analysis", Tone::Muted, width),
-                ];
-                let _ = frame.draw(&mut io::stderr().lock(), &rows);
+        let (status, cancelled) = cancel::run(command, |_| {
+            let (Some(launcher), Some(screen), Some(progress)) =
+                (launcher, &screen, &mut build_progress)
+            else {
+                return;
+            };
+            let latest = progress.update().to_owned();
+            if screen.try_lock().is_err() {
+                return;
             }
+            let (columns, height) = terminal_size();
+            let width = columns.min(120);
+            let mut launcher_rows = launcher.rows(width, height);
+            let height = height.saturating_sub(launcher_rows.len());
+            let mut rows = progress_rows(
+                tool,
+                started.elapsed(),
+                &[
+                    (format!("Packages: {package_scope}"), Tone::Normal),
+                    (format!("Build target: {build_target}"), Tone::Normal),
+                ],
+                &[
+                    (latest, Tone::Normal),
+                    (
+                        format!("Cargo packages seen: {}", progress.package_count()),
+                        Tone::Muted,
+                    ),
+                ],
+                (width, height),
+                launcher_rows.is_empty(),
+            );
+            rows.push(Line::text("Ctrl+C cancels analysis", Tone::Muted, width));
+            rows.truncate(height.saturating_sub(1));
+            launcher_rows.extend(rows);
+            let _ = frame.draw(&mut io::stderr().lock(), &launcher_rows);
+            let _ = screen.unlock();
         });
+        if screen.is_some() {
+            drop(screen);
+            let _ = fs::remove_file(screen_path);
+        }
         let elapsed = started.elapsed();
         let summary = Summary::collect(&directory);
         if cancelled {

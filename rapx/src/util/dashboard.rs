@@ -1,7 +1,10 @@
 //! A terminal view of active analysis targets. Workers only update state.
 
+use rustc_hir::def_id::{DefId, LOCAL_CRATE};
+use rustc_middle::ty::TyCtxt;
+use rustc_span::FileName;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::Write as _,
     fs::File,
     io::{self, IsTerminal, Write},
@@ -11,26 +14,40 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 mod layout;
 pub mod summary;
-pub use layout::{Line, Tone, panel, strip_ansi, terminal_size};
+pub use layout::{
+    COMMANDS, LAUNCHER_HEADER_ENV, LauncherHeader, Line, Tone, WORKSPACE_PAGE_SIZE, panel,
+    strip_ansi, terminal_size, workspace_panels,
+};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<View>> = Mutex::new(None);
 static TERMINAL: OnceLock<File> = OnceLock::new();
 const REFRESH: Duration = Duration::from_millis(250);
 const MAX_ROWS: usize = 5;
+pub const SCREEN_LOCK: &str = "dashboard.lock";
+pub const PACKAGE_SCOPE_ENV: &str = "RAPX_DASHBOARD_PACKAGE_SCOPE";
+pub const RUN_STARTED_ENV: &str = "RAPX_DASHBOARD_RUN_STARTED_MS";
 
 struct View {
     title: &'static str,
+    crate_name: String,
+    package_scope: Option<String>,
+    launcher: Option<LauncherHeader>,
+    phase: &'static str,
     started: Instant,
+    elapsed_before_view: Duration,
     total: Option<usize>,
     finished: usize,
     timed_out: usize,
     next_id: usize,
     tasks: BTreeMap<usize, Target>,
+    files: HashSet<String>,
+    last_source: Option<String>,
+    last_target: Option<String>,
     diagnostics: Vec<String>,
     last_diagnostic: Option<String>,
     frame: Frame,
@@ -38,6 +55,7 @@ struct View {
 
 struct Target {
     name: String,
+    source: Option<String>,
     phase: String,
     started: Instant,
 }
@@ -115,6 +133,44 @@ pub fn banner(section: &str) -> String {
     format!("╭─ RAPx  v{} ── {section}", env!("CARGO_PKG_VERSION"))
 }
 
+pub fn progress_rows(
+    title: &str,
+    elapsed: Duration,
+    context: &[(String, Tone)],
+    progress: &[(String, Tone)],
+    (width, height): (usize, usize),
+    show_banner: bool,
+) -> Vec<Line> {
+    let elapsed = format!("{:.1}s elapsed", elapsed.as_secs_f64());
+    let title = format!("Command: {title}");
+    let mut title = if show_banner { banner(&title) } else { title };
+    if width >= 58 {
+        let _ = write!(title, "   {elapsed}");
+    }
+    let mut rows = vec![Line::text(&title, Tone::Accent, width)];
+    if width < 58 {
+        rows.push(Line::text(&elapsed, Tone::Muted, width));
+    }
+    if height >= rows.len() + context.len() + progress.len() + 3 {
+        rows.extend(
+            context
+                .iter()
+                .map(|(text, tone)| Line::text(text, *tone, width)),
+        );
+        rows.extend(panel("Progress", width, progress));
+    } else {
+        let available = height.saturating_sub(rows.len() + 1);
+        rows.extend(
+            progress
+                .iter()
+                .chain(context)
+                .take(available)
+                .map(|(text, tone)| Line::text(text, *tone, width)),
+        );
+    }
+    rows
+}
+
 fn with_terminal(write: impl FnOnce(&mut dyn Write)) {
     if let Some(mut terminal) = TERMINAL.get() {
         write(&mut terminal);
@@ -129,7 +185,7 @@ pub(crate) struct Dashboard {
 }
 
 impl Dashboard {
-    pub(crate) fn start(title: &'static str) -> Option<Self> {
+    pub(crate) fn start(title: &'static str, tcx: TyCtxt<'_>) -> Option<Self> {
         if !ENABLED.load(Ordering::Relaxed) {
             return None;
         }
@@ -137,12 +193,26 @@ impl Dashboard {
         if active.is_some() {
             return None;
         }
+        let fullscreen = std::env::var("RAPX_PROGRESS_TERMINAL").as_deref() == Ok("fullscreen");
+        let screen = if fullscreen {
+            let directory = std::env::var_os(summary::DIRECTORY_ENV)?;
+            Some(File::open(std::path::PathBuf::from(directory).join(SCREEN_LOCK)).ok()?)
+        } else {
+            None
+        };
         let (stop, finished) = mpsc::channel();
         let renderer = thread::Builder::new()
             .name("rapx-dashboard".into())
             .spawn(move || {
+                // One renderer owns the screen until its analysis ends.
+                let mut owns_screen = screen.is_none();
                 while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(REFRESH) {
-                    if let Some(view) = ACTIVE.lock().unwrap().as_mut() {
+                    if let Some(view) = ACTIVE.lock().unwrap().as_mut()
+                        && view.total != Some(0)
+                        && (owns_screen
+                            || screen.as_ref().is_some_and(|file| file.try_lock().is_ok()))
+                    {
+                        owns_screen = true;
                         with_terminal(|output| view.render(output));
                     }
                 }
@@ -150,15 +220,30 @@ impl Dashboard {
             .ok()?;
         *active = Some(View {
             title,
+            crate_name: tcx.crate_name(LOCAL_CRATE).to_string(),
+            package_scope: std::env::var(PACKAGE_SCOPE_ENV).ok(),
+            launcher: std::env::var(LAUNCHER_HEADER_ENV)
+                .ok()
+                .and_then(|header| serde_json::from_str(&header).ok()),
+            phase: "Collecting targets…",
+            elapsed_before_view: std::env::var(RUN_STARTED_ENV)
+                .ok()
+                .and_then(|millis| millis.parse().ok())
+                .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+                .and_then(|started| started.elapsed().ok())
+                .unwrap_or_default(),
             started: Instant::now(),
             total: None,
             finished: 0,
             timed_out: 0,
             next_id: 0,
             tasks: BTreeMap::new(),
+            files: HashSet::new(),
+            last_source: None,
+            last_target: None,
             diagnostics: Vec::new(),
             last_diagnostic: None,
-            frame: if std::env::var("RAPX_PROGRESS_TERMINAL").as_deref() == Ok("fullscreen") {
+            frame: if fullscreen {
                 Frame::fullscreen()
             } else {
                 Frame::default()
@@ -170,9 +255,16 @@ impl Dashboard {
         })
     }
 
+    pub(crate) fn set_phase(&self, phase: &'static str) {
+        if let Some(view) = ACTIVE.lock().unwrap().as_mut() {
+            view.phase = phase;
+        }
+    }
+
     pub(crate) fn set_total(&self, total: usize) {
         if let Some(view) = ACTIVE.lock().unwrap().as_mut() {
             view.total = Some(total);
+            view.phase = "Analyzing targets";
         }
     }
 
@@ -216,19 +308,34 @@ impl Drop for Dashboard {
 pub(crate) struct Task(usize);
 
 impl Task {
-    pub(crate) fn start(name: impl FnOnce() -> String, phase: &str) -> Option<Self> {
+    pub(crate) fn start(tcx: TyCtxt<'_>, def_id: DefId, phase: &str) -> Option<Self> {
         if !ENABLED.load(Ordering::Relaxed) {
             return None;
         }
-        let name = name();
+        let name = tcx.def_path_str(def_id);
+        let span = tcx.def_span(def_id).source_callsite();
+        let source = if !span.is_dummy()
+            && let FileName::Real(file) = tcx.sess.source_map().span_to_filename(span)
+        {
+            file.local_path()
+                .map(|path| path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         let mut active = ACTIVE.lock().unwrap();
         let view = active.as_mut()?;
+        if let Some(file) = &source {
+            view.files.insert(file.clone());
+        }
+        view.last_source.clone_from(&source);
+        view.last_target = Some(name.clone());
         let id = view.next_id;
         view.next_id += 1;
         view.tasks.insert(
             id,
             Target {
                 name,
+                source,
                 phase: phase.into(),
                 started: Instant::now(),
             },
@@ -301,50 +408,75 @@ impl View {
     }
 
     fn render(&mut self, output: &mut dyn Write) {
-        if self.total == Some(0) {
-            return;
-        }
         let (columns, height) = terminal_size();
         let width = columns.min(120);
-        let elapsed = format!("{:.1}s elapsed", self.started.elapsed().as_secs_f64());
-        let mut title = banner(self.title);
-        if width >= 58 {
-            let _ = write!(title, "   {elapsed}");
+        let mut launcher_rows = self
+            .launcher
+            .as_ref()
+            .map_or_else(Vec::new, |launcher| launcher.rows(width, height));
+        let height = height.saturating_sub(launcher_rows.len());
+        let mut context = vec![(
+            format!(
+                "Crate: {}   {} source files visited",
+                self.crate_name,
+                self.files.len()
+            ),
+            Tone::Normal,
+        )];
+        if let Some(scope) = &self.package_scope {
+            context.push((format!("Packages: {scope}"), Tone::Normal));
         }
-        let mut rows = vec![Line::text(&title, Tone::Accent, width)];
-        let mut progress = Vec::new();
-        if let Some(total) = self.total {
-            progress.push((
-                format!(
-                    "{}/{} done   {} active   {} timed out",
-                    self.finished,
-                    total,
-                    self.tasks.len(),
-                    self.timed_out
-                ),
-                if self.timed_out > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Normal
-                },
-            ));
-            if width >= 50 && height >= 10 {
-                let bar_width = (width - 8).min(36);
+        if let Some(task) = self.tasks.values().next() {
+            if let Some(source) = &task.source {
+                context.push((format!("Source: {source}"), Tone::Muted));
+            }
+        } else if let Some(source) = &self.last_source {
+            context.push((format!("Last source: {source}"), Tone::Muted));
+        }
+        let elapsed = self.elapsed_before_view + self.started.elapsed();
+        let finished = match self.total {
+            Some(total) => format!("{}/{total}", self.finished),
+            None => self.finished.to_string(),
+        };
+        let mut counts = format!("{finished} done   {} active", self.tasks.len());
+        let tone = if self.timed_out > 0 {
+            let _ = write!(counts, "   {} timed out", self.timed_out);
+            Tone::Warning
+        } else {
+            Tone::Normal
+        };
+        let phase = if width >= 58 && height >= 8 {
+            let bar_width = 20;
+            let bar = if let Some(total) = self.total {
                 let filled =
                     (self.finished.saturating_mul(bar_width) / total.max(1)).min(bar_width);
-                progress.push((
-                    format!("[{}{}]", "━".repeat(filled), "─".repeat(bar_width - filled)),
-                    Tone::Success,
-                ));
-            }
+                format!("{}{}", "━".repeat(filled), "─".repeat(bar_width - filled))
+            } else {
+                let marker_width = 3;
+                let offset = (elapsed.as_millis() / REFRESH.as_millis())
+                    % (bar_width - marker_width + 1) as u128;
+                let offset = offset as usize;
+                format!(
+                    "{}{}{}",
+                    "─".repeat(offset),
+                    "━".repeat(marker_width),
+                    "─".repeat(bar_width - marker_width - offset)
+                )
+            };
+            (format!("[{bar}]  {}", self.phase), Tone::Success)
         } else {
-            progress.push(("Collecting targets…".into(), Tone::Muted));
-        }
-        if width < 58 && height >= 8 {
-            progress.push((elapsed, Tone::Muted));
-        }
+            (self.phase.into(), Tone::Muted)
+        };
 
-        let available = height.saturating_sub(rows.len() + progress.len() + 2);
+        let mut rows = progress_rows(
+            self.title,
+            elapsed,
+            &context,
+            &[(counts, tone), phase],
+            (width, height),
+            launcher_rows.is_empty(),
+        );
+        let available = height.saturating_sub(rows.len() + 1 + usize::from(self.frame.fullscreen));
         let diagnostic = self
             .last_diagnostic
             .as_ref()
@@ -360,10 +492,13 @@ impl View {
             .map(|task| {
                 (
                     format!(
-                        "{:>6.1}s  {}  {}",
+                        "{:>6.1}s  {}  {}{}",
                         task.started.elapsed().as_secs_f64(),
                         task.phase,
                         task.name,
+                        task.source
+                            .as_ref()
+                            .map_or(String::new(), |path| format!("  [{path}]")),
                     ),
                     Tone::Normal,
                 )
@@ -375,17 +510,16 @@ impl View {
                 Tone::Muted,
             ));
         }
-        if height >= 5 {
-            rows.extend(panel("Progress", width, &progress));
-        } else {
-            rows.extend(
-                progress
-                    .iter()
-                    .map(|(text, tone)| Line::text(text, *tone, width)),
-            );
-        }
         if !targets.is_empty() {
             rows.extend(panel("Active targets", width, &targets));
+        } else if available >= 3
+            && let Some(target) = &self.last_target
+        {
+            rows.extend(panel(
+                "Last target",
+                width,
+                &[(target.clone(), Tone::Muted)],
+            ));
         }
         if let Some(diagnostic) = diagnostic {
             let headline = diagnostic.lines().next().unwrap_or_default();
@@ -401,6 +535,7 @@ impl View {
             rows.push(Line::text("Ctrl+C cancels analysis", Tone::Muted, width));
         }
         rows.truncate(height.saturating_sub(1));
-        let _ = self.frame.draw(output, &rows);
+        launcher_rows.extend(rows);
+        let _ = self.frame.draw(output, &launcher_rows);
     }
 }

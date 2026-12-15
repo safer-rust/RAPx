@@ -24,7 +24,7 @@ impl<'tcx> SafeDrop<'tcx> {
 
     pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>, jobs: usize) {
         let tcx = self.tcx;
-        let dashboard = Dashboard::start("check · SafeDrop");
+        let dashboard = Dashboard::start("check · SafeDrop", tcx);
         let targets = CheckTargetCollector::new(tcx, filter).safedrop_targets();
         let target_count = targets.len();
         crate::util::dashboard::summary::record(&[
@@ -39,7 +39,7 @@ impl<'tcx> SafeDrop<'tcx> {
         let check = |(index, def_id)| {
             let progress = index + 1;
             let target_path = tcx.def_path_str(def_id);
-            let task = Task::start(|| target_path.clone(), "extracting paths");
+            let task = Task::start(tcx, def_id, "extracting paths");
             rap_info!("[rapx::check] SafeDrop [{progress}/{target_count}] Checking {target_path}");
             let started = std::time::Instant::now();
             query_safedrop(tcx, def_id, task.as_ref());

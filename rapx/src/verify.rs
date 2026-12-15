@@ -203,7 +203,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         let mut targets = targets.into_iter();
         while let Some((progress, target)) = targets.next() {
             let budget = TargetTimeBudget::new(self.config.target_timeout);
-            let task = Task::start(|| target_path.clone(), "preparing");
+            let task = Task::start(self.tcx, def_id, "preparing");
             rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
             let mut proved = false;
             if !tried_generic && target.body.is_some() && !target.array_length_limited {
@@ -278,7 +278,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         let dashboard = if self.config.debug_contracts {
             None
         } else {
-            Dashboard::start("verify")
+            Dashboard::start("verify", self.tcx)
         };
         rap_info!("[rapx::verify] Collecting verification targets");
         let mut collector = VerifyProgress::run("target collection", None, |_| {

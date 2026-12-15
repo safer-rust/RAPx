@@ -35,7 +35,7 @@ pub(super) fn detect(
     filter: TargetFilter<'_>,
     jobs: usize,
 ) -> FxHashMap<DefId, Vec<Span>> {
-    let dashboard = crate::util::dashboard::Dashboard::start("check · rCanary");
+    let dashboard = crate::util::dashboard::Dashboard::start("check · rCanary", tcx);
     let functions = CheckTargetCollector::new(tcx, filter).rcanary_targets();
     crate::util::dashboard::summary::record(&[("rCanary targets", functions.len())]);
     if let Some(dashboard) = &dashboard {
@@ -63,7 +63,7 @@ pub(super) fn detect(
 }
 
 fn analyze_function(tcx: TyCtxt<'_>, def_id: DefId, context: &Context) -> Option<Vec<Span>> {
-    let task = crate::util::dashboard::Task::start(|| tcx.def_path_str(def_id), "extracting paths");
+    let task = crate::util::dashboard::Task::start(tcx, def_id, "extracting paths");
     let tree = PathAnalyzer::extract(tcx, def_id)?;
     if tree.is_truncated() {
         return None;
