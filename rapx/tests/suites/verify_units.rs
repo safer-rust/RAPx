@@ -985,6 +985,18 @@ fn alias_sound_18() {
 }
 
 #[test]
+fn alias_sound_19() {
+    let output = run_with_args("verify_units/alias_sound_19", CMD_VERIFY_TARGETED);
+    assert_view_hazards(&output, "ReadOnly::<'a>::get", 1, &["[hazard] Alias"]);
+}
+
+#[test]
+fn alias_sound_20() {
+    let output = run_with_args("verify_units/alias_sound_20", CMD_VERIFY_TARGETED);
+    assert_view_hazards(&output, "Pair::<'a>::first", 1, &["[hazard] Alias"]);
+}
+
+#[test]
 fn alias_sound_21() {
     let output = run_with_args("verify_units/alias_sound_21", CMD_VERIFY_TARGETED);
     assert_view_hazards(&output, "Buffer::from_argument", 1, &["[hazard] Alias"]);
