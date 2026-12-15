@@ -1,8 +1,6 @@
-#![feature(register_tool, stmt_expr_attributes, try_trait_v2)]
+#![feature(register_tool, stmt_expr_attributes)]
 #![register_tool(rapx)]
 
-pub mod checked_index;
-pub mod init_guard;
 pub mod reverse_index;
 pub mod shift;
 pub mod subtraction;
