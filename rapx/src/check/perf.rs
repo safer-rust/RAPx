@@ -89,6 +89,14 @@ impl<'tcx> Perf<'tcx> {
         }
 
         let bug_cnt: usize = statistics.iter().sum();
+        crate::util::dashboard::summary::record(&[
+            ("Functions checked", visited.len()),
+            ("Optimization findings", bug_cnt),
+            ("Bounds checking", statistics[0]),
+            ("Encoding", statistics[1]),
+            ("Vec front operations", statistics[2]),
+            ("Cloning", statistics[3]),
+        ]);
         if bug_cnt > 0 {
             rap_warn!("Potential optimizations detected.");
             rap_info!(

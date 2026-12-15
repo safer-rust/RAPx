@@ -317,7 +317,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         cached: &CachedGoal<'_, 'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        budget: crate::limit::TargetBudget,
+        budget: crate::limit::TargetTimeBudget,
     ) -> Option<CheckResult> {
         let mut result = CheckResult::ProvedByRule;
         for (state, checks) in cached.iter() {

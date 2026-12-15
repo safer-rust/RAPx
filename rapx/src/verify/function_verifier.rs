@@ -26,7 +26,7 @@ use crate::util::{
 };
 
 use super::{
-    TargetBudget,
+    TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
     path::PathExtractor,
@@ -70,7 +70,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         target: &'target FunctionTarget<'tcx>,
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Self {
         let mut extractor = PathExtractor::new_with_body(
             tcx,
@@ -212,7 +212,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Recheck all collected invariants at exits.
-    pub(crate) fn verify_invariants(&self, budget: TargetBudget) -> Vec<PropertyCheckResult<'tcx>> {
+    pub(crate) fn verify_invariants(
+        &self,
+        budget: TargetTimeBudget,
+    ) -> Vec<PropertyCheckResult<'tcx>> {
         let is_constructor = get_type(self.tcx, self.target.def_id) == FnKind::Constructor;
         let entry_facts: Vec<Property<'tcx>> = self
             .target
@@ -237,7 +240,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     pub(crate) fn verify_postconditions(
         &self,
         clauses: &[EnsuresClause<'tcx>],
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut groups: Vec<(&[Property<'tcx>], Vec<Property<'tcx>>)> = Vec::new();
         for clause in clauses {
@@ -280,7 +283,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         entry_facts: &[Property<'tcx>],
         check_unwind: bool,
         label: &str,
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut results = Vec::new();
         if budget.expired() {

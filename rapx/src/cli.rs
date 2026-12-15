@@ -52,11 +52,23 @@ pub fn normalize_deslopify_flags(args: &mut [String]) {
 
 #[derive(Args, Debug, Clone)]
 pub struct RapxArgs {
+    /// Number of parallel function analysis jobs for verify and check.
+    #[arg(long, global = true, default_value = "1")]
+    pub jobs: std::num::NonZeroUsize,
+    /// Progress display for verify and check.
+    #[arg(long, global = true, value_enum, default_value = "lines")]
+    pub progress: ProgressMode,
     /// Enable aggressive analysis; verification continues without entry contracts.
     #[arg(long, global = true)]
     pub aggressive: bool,
     #[command(subcommand)]
     pub command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ProgressMode {
+    Lines,
+    Dashboard,
 }
 
 // NOTE: docstring is automatically used to generate help messages,

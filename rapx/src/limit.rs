@@ -165,17 +165,17 @@ use std::{
 thread_local! {
     // Verification runs on the compiler thread. Solver and inline helpers
     // reached during replay use the same deadline as the outer driver.
-    static ACTIVE_VERIFY_BUDGET: Cell<Option<TargetBudget>> = const { Cell::new(None) };
+    static ACTIVE_VERIFY_BUDGET: Cell<Option<TargetTimeBudget>> = const { Cell::new(None) };
 }
 
 /// A single clock shared by all repeat rounds and exit checks for a target.
 #[derive(Clone, Copy)]
-pub(crate) struct TargetBudget {
+pub(crate) struct TargetTimeBudget {
     started: Instant,
     seconds: u64,
 }
 
-impl TargetBudget {
+impl TargetTimeBudget {
     pub(crate) fn new(seconds: u64) -> Self {
         Self {
             started: Instant::now(),
@@ -192,7 +192,7 @@ impl TargetBudget {
     }
 
     pub(crate) fn run<T>(self, work: impl FnOnce() -> T) -> T {
-        struct Restore(Option<TargetBudget>);
+        struct Restore(Option<TargetTimeBudget>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 ACTIVE_VERIFY_BUDGET.set(self.0);
@@ -206,7 +206,7 @@ impl TargetBudget {
 pub(crate) fn verify_budget_expired() -> bool {
     ACTIVE_VERIFY_BUDGET
         .get()
-        .is_some_and(TargetBudget::expired)
+        .is_some_and(TargetTimeBudget::expired)
 }
 
 /// Remaining solver time, capped by the ordinary per-query timeout.

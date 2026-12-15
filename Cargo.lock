@@ -819,6 +819,7 @@ dependencies = [
  "indexmap",
  "itertools 0.14.0",
  "lazy_static",
+ "libc",
  "log",
  "pest",
  "pest_derive",
@@ -832,6 +833,7 @@ dependencies = [
  "serde_yaml",
  "shlex 1.3.0",
  "syn 2.0.119",
+ "unicode-width",
  "walkdir",
  "z3",
 ]

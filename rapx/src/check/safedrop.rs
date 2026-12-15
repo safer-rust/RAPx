@@ -7,6 +7,7 @@ use rustc_middle::ty::TyCtxt;
 use crate::analysis::path::default::PathAnalyzer;
 use crate::check::target::CheckTargetCollector;
 use crate::target_filter::TargetFilter;
+use crate::util::dashboard::{Dashboard, Task};
 use crate::util::source::get_fn_name;
 
 pub struct SafeDrop<'tcx> {
@@ -18,28 +19,40 @@ impl<'tcx> SafeDrop<'tcx> {
         Self { tcx }
     }
     pub fn start(&self) {
-        self.start_filtered(TargetFilter::default());
+        self.start_filtered(TargetFilter::default(), 1);
     }
 
-    pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>) {
-        let mut path_analyzer = PathAnalyzer::new(self.tcx, false);
-        let targets = CheckTargetCollector::new(self.tcx, filter).safedrop_targets();
+    pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>, jobs: usize) {
+        let tcx = self.tcx;
+        let dashboard = Dashboard::start("check · SafeDrop");
+        let targets = CheckTargetCollector::new(tcx, filter).safedrop_targets();
         let target_count = targets.len();
-        for (index, def_id) in targets.into_iter().enumerate() {
+        crate::util::dashboard::summary::record(&[
+            ("SafeDrop targets", target_count),
+            ("Use-after-free findings", 0),
+            ("Double-free findings", 0),
+            ("Dangling pointer findings", 0),
+        ]);
+        if let Some(dashboard) = &dashboard {
+            dashboard.set_total(target_count);
+        }
+        let check = |(index, def_id)| {
             let progress = index + 1;
-            let target_path = self.tcx.def_path_str(def_id);
+            let target_path = tcx.def_path_str(def_id);
+            let task = Task::start(|| target_path.clone(), "extracting paths");
             rap_info!("[rapx::check] SafeDrop [{progress}/{target_count}] Checking {target_path}");
             let started = std::time::Instant::now();
-            query_safedrop(self.tcx, def_id, &mut path_analyzer);
+            query_safedrop(tcx, def_id, task.as_ref());
             rap_info!(
                 "[rapx::check] SafeDrop [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
                 started.elapsed().as_secs_f64()
             );
-        }
+        };
+        let _: Vec<()> = crate::analysis::map_targets(jobs, targets.into_iter().enumerate(), check);
     }
 }
 
-fn query_safedrop<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, path_analyzer: &mut PathAnalyzer<'tcx>) {
+fn query_safedrop(tcx: TyCtxt<'_>, def_id: DefId, task: Option<&Task>) {
     let fn_name = get_fn_name(tcx, def_id);
     if fn_name
         .as_ref()
@@ -51,9 +64,10 @@ fn query_safedrop<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, path_analyzer: &mut Pa
     if let Some(_other) = tcx.hir_body_const_context(def_id.expect_local()) {
         return;
     }
-    if tcx.is_mir_available(def_id) {
-        if let Some(paths) = path_analyzer.analyze(def_id) {
-            vm::analyze(tcx, def_id, &paths);
+    if let Some(paths) = PathAnalyzer::extract(tcx, def_id) {
+        if let Some(task) = task {
+            task.set_phase("replaying paths");
         }
+        vm::analyze(tcx, def_id, &paths);
     }
 }

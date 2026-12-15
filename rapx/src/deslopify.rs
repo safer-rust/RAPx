@@ -1522,6 +1522,15 @@ pub(crate) fn run(tcx: TyCtxt<'_>, args: &DeslopifyArgs) {
     } else {
         0
     };
+    crate::util::dashboard::summary::record(&[
+        ("Redundant fields", field_count),
+        ("Unused functions", function_count),
+        ("Redundant parameters", param_count),
+        ("Unreachable blocks", bogus_count),
+        ("Unused structs", unused_structs),
+        ("Single-field struct candidates", single_field_structs),
+        ("Safe API replacements", unsafe_count),
+    ]);
     rap_info!(
         "[deslopify] {} redundant fields, {} unused functions, {} parameters, {} unreachable blocks, {} unused structs, {} single-field struct candidates, {} safe API replacements",
         field_count,

@@ -1,11 +1,12 @@
-use crate::args;
+use crate::{args, menu::Launch, report::Report};
 use cargo_metadata::camino::Utf8Path;
 use rapx::util::log::rap_error_and_exit;
-use std::{env, process::Command};
+use std::{env, io, process::Command};
 
 mod workspace;
+pub(crate) use workspace::{Discovery, discover_for_menu};
 
-pub fn run() {
+pub fn run() -> io::Result<()> {
     match env::var("RAPX_RECURSIVE")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -18,9 +19,92 @@ pub fn run() {
             "`recursive` should only accept one the values: none, shallow or deep.",
         ),
     }
+    Ok(())
 }
 
 fn cargo_check(dir: &Utf8Path) {
+    if let Err(error) = run_check(dir) {
+        rap_error_and_exit(error.to_string());
+    }
+}
+
+fn run_check(dir: &Utf8Path) -> io::Result<()> {
+    let [rap_args, cargo_args] = args::rap_and_cargo_args();
+    let mut cmd = prepare_check(dir, rap_args, cargo_args);
+    if args::dashboard_requested() {
+        if needs_line_progress(cargo_args) {
+            cmd.env("RAPX_PROGRESS_LINE_ONLY", "1");
+        } else if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            configure_dashboard(&mut cmd, false);
+        }
+    }
+    if !cmd.status()?.success() {
+        return Err(io::Error::other("Finished with non-zero exit code."));
+    }
+    finish_check(dir);
+    Ok(())
+}
+
+fn needs_line_progress(cargo_args: &[String]) -> bool {
+    cargo_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--workspace"
+                | "--all"
+                | "--all-targets"
+                | "--bins"
+                | "--examples"
+                | "--tests"
+                | "--benches"
+        ) || arg == "--jobs"
+            || arg.starts_with("--jobs=")
+            || arg.starts_with("-j")
+    }) || cargo_args
+        .iter()
+        .filter(|arg| arg.starts_with("-p") || *arg == "--package" || arg.starts_with("--package="))
+        .nth(1)
+        .is_some()
+}
+
+fn configure_dashboard(cmd: &mut Command, fullscreen: bool) {
+    // Only one compiler process can draw the dashboard at a time.
+    cmd.arg("--jobs").arg("1");
+    cmd.env(
+        "RAPX_PROGRESS_TERMINAL",
+        if fullscreen { "fullscreen" } else { "1" },
+    );
+    cmd.env("CARGO_TERM_PROGRESS_WHEN", "never");
+}
+
+pub(crate) fn run_launch(launch: Launch, fullscreen: bool) -> io::Result<Report> {
+    let Launch {
+        directory,
+        command,
+        rap_args,
+        mut cargo_args,
+        build_target,
+    } = launch;
+    if let Some(target) = &build_target {
+        cargo_args.extend(["--target".to_owned(), target.clone()]);
+    }
+    let mut cmd = prepare_check(&directory, &rap_args, &cargo_args);
+    if matches!(command, "check" | "verify") {
+        configure_dashboard(&mut cmd, fullscreen);
+    }
+    let report = Report::run(
+        &mut cmd,
+        directory.as_std_path(),
+        command,
+        build_target.as_deref(),
+        fullscreen,
+    )?;
+    if report.succeeded() {
+        finish_check(&directory);
+    }
+    Ok(report)
+}
+
+fn prepare_check(dir: &Utf8Path, rap_args: &[String], cargo_args: &[String]) -> Command {
     // always clean before check due to outdated except `RAPX_CLEAN` is false
     if args::rap_clean() {
         rap_info!("Cleaning Cargo workspace before analysis: {dir}");
@@ -29,7 +113,6 @@ fn cargo_check(dir: &Utf8Path) {
 
     rap_trace!("cargo check in package folder {dir}");
 
-    let [rap_args, cargo_args] = args::rap_and_cargo_args();
     rap_trace!("rap_args={rap_args:?}\tcargo_args={cargo_args:?}");
 
     /* Here we prepare the cargo command as cargo check, which is similar to build, but much faster */
@@ -65,11 +148,10 @@ fn cargo_check(dir: &Utf8Path) {
     rap_trace!("Command is: {:?}.", cmd);
 
     rap_info!("Running cargo check for analysis: {dir}");
-    let mut child = cmd.spawn().expect("Could not run cargo check.");
-    if !child.wait().unwrap().success() {
-        rap_error_and_exit("Finished with non-zero exit code.");
-    }
+    cmd
+}
 
+fn finish_check(dir: &Utf8Path) {
     // Run `cargo clean` again to avoid polluting
     // the output of `cargo check`
     if args::rap_clean() {

@@ -9,7 +9,7 @@ use rustc_middle::{mir::Body, ty::TyCtxt};
 /// Keep ordinary and conditional-ensures states isolated: they assume different facts.
 pub(super) struct VmCache<'z3, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    pub(super) budget: super::TargetBudget,
+    pub(super) budget: super::TargetTimeBudget,
     ordinary: SharedCache<'z3, 'tcx>,
     conditional: SharedCache<'z3, 'tcx>,
 }
@@ -20,7 +20,7 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         tcx: TyCtxt<'tcx>,
         target: DefId,
         body: Option<&'tcx Body<'tcx>>,
-        budget: super::TargetBudget,
+        budget: super::TargetTimeBudget,
     ) -> Self {
         Self {
             tcx,

@@ -647,9 +647,8 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
 }
 
 impl<'tcx> VerifyTargetCollector<'tcx> {
-    /// Collect verification targets from the crate currently being compiled.
-    pub(crate) fn collect_all(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
-        let mut collector = Self {
+    pub(super) fn new(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
+        Self {
             tcx,
             config,
             crate_filter_matched: false,
@@ -658,7 +657,12 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
             fn_contract_cache: HashMap::new(),
-        };
+        }
+    }
+
+    /// Collect verification targets from the crate currently being compiled.
+    pub(crate) fn collect_all(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
+        let mut collector = Self::new(tcx, config);
         tcx.hir_visit_all_item_likes_in_crate(&mut collector);
         collector.check_module_filter_result();
         collector

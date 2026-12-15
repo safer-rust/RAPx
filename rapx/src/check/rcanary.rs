@@ -16,11 +16,12 @@ impl<'tcx> rCanary<'tcx> {
     }
 
     pub fn start(&self) {
-        self.start_filtered(TargetFilter::default());
+        self.start_filtered(TargetFilter::default(), 1);
     }
 
-    pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>) {
-        let leaks = vm::detect(self.tcx, filter);
+    pub(crate) fn start_filtered(&self, filter: TargetFilter<'_>, jobs: usize) {
+        let leaks = vm::detect(self.tcx, filter, jobs);
+        crate::util::dashboard::summary::record(&[("Memory leak reports", leaks.len())]);
         for local in self.tcx.mir_keys(()) {
             let def_id = local.to_def_id();
             if let Some(spans) = leaks.get(&def_id) {

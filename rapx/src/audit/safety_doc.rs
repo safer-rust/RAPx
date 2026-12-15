@@ -43,6 +43,11 @@ impl<'tcx> SafetyDocAudit<'tcx> {
         };
 
         let summary = report.summarize();
+        crate::util::dashboard::summary::record(&[
+            ("Unsafe APIs", summary.overall.total),
+            ("With Safety docs", summary.overall.has_safety),
+            ("Missing Safety docs", summary.overall.missing_safety()),
+        ]);
         output_console(&summary);
     }
 }

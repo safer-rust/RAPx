@@ -25,7 +25,7 @@ use rustc_middle::{
 use crate::analysis::dataflow::{graph::build_dataflow_graph_from_body, types::DataflowGraph};
 use crate::analysis::path::{CallArg, PathNode, PathTree};
 use crate::contract;
-use crate::limit::TargetBudget;
+use crate::limit::TargetTimeBudget;
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation};
 use crate::verify::path::{CalleeBodies, EntryBodies};
@@ -105,7 +105,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         tree: &PathTree,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[&contract::Property<'tcx>],
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Vec<SlicedPath<'tcx>> {
         let combined = contract::Property::new_and(
             properties
@@ -133,7 +133,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         caller: DefId,
         checkpoint_loc: CheckpointLocation,
         properties: &[&contract::Property<'tcx>],
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Vec<SlicedPath<'tcx>> {
         let combined = contract::Property::new_and(
             properties
@@ -161,7 +161,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         checkpoint_block: BasicBlock,
         bind_checkpoint: Option<&Checkpoint<'tcx>>,
         property: &contract::Property<'tcx>,
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Vec<SlicedPath<'tcx>> {
         let Some(root) = tree.root() else {
             return Vec::new();
@@ -240,7 +240,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         property: &contract::Property<'tcx>,
         caller: DefId,
         entries: &HashMap<usize, EntryData<'tcx>>,
-        budget: TargetBudget,
+        budget: TargetTimeBudget,
     ) -> Vec<LeafItem<'tcx>> {
         if budget.expired() {
             return Vec::new();

@@ -136,15 +136,16 @@ impl BugRecords {
     ) where
         F: Fn(&TyBug, &str, &str, &str, &str) -> String,
     {
-        if bugs.is_empty() {
+        let Some(first) = bugs.values().next() else {
             return;
-        }
+        };
 
         rap_warn!("{} in function {:?}", log_msg, fn_name);
 
         let code_source = span_to_source_code(span);
         let filename = span_to_filename(span);
         let renderer = Renderer::styled();
+        let mut emitted = 0;
 
         for bug in bugs.values() {
             if are_spans_in_same_file(span, bug.span) {
@@ -214,8 +215,15 @@ impl BugRecords {
                 let message = Level::Warning.title(title).snippet(snippet);
 
                 rap_warn!("{}", renderer.render(message));
+                emitted += 1;
             }
         }
+        let label = match first.bug_type {
+            BugType::UseAfterFree => "Use-after-free findings",
+            BugType::DoubleFree => "Double-free findings",
+            BugType::DanglingPointer => "Dangling pointer findings",
+        };
+        crate::util::dashboard::summary::record(&[(label, emitted)]);
     }
 }
 

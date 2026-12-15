@@ -1,0 +1,228 @@
+//! Save the analysis output and show its summary in the launcher.
+use rapx::util::dashboard::{
+    Frame, Line, Tone, banner, panel,
+    summary::{DIRECTORY_ENV, Summary},
+    terminal_size,
+};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+mod cancel;
+mod log_view;
+
+pub(crate) struct Report {
+    path: PathBuf,
+    title: String,
+    build_target: String,
+    status: io::Result<ExitStatus>,
+    cancelled: bool,
+    elapsed: Duration,
+    summary: io::Result<Summary>,
+}
+
+impl Report {
+    pub(crate) fn run(
+        command: &mut Command,
+        workspace: &Path,
+        tool: &str,
+        build_target: Option<&str>,
+        fullscreen: bool,
+    ) -> io::Result<Self> {
+        let directory = workspace.join(".rapx").join("reports").join(format!(
+            "{}-{tool}-{}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ"),
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("report.log");
+        let mut log = File::options()
+            .create_new(true)
+            .write(true)
+            .append(true)
+            .open(&path)?;
+        let build_target = build_target
+            .unwrap_or(crate::menu::CARGO_DEFAULT)
+            .to_owned();
+        writeln!(
+            log,
+            "RAPx {tool}\nWorkspace: {}\nBuild target: {build_target}\n",
+            workspace.display()
+        )?;
+        let started = Instant::now();
+        command
+            .env(DIRECTORY_ENV, &directory)
+            .env("CARGO_TERM_COLOR", "never")
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log.try_clone()?));
+        let mut frame = Frame::fullscreen();
+        let (status, cancelled) = cancel::run(command, |elapsed| {
+            if fullscreen && !matches!(tool, "check" | "verify") {
+                let (width, _) = terminal_size();
+                let rows = [
+                    Line::text(&banner(tool), Tone::Accent, width),
+                    Line::text(
+                        &format!(
+                            "Build target: {build_target}   {:.1}s elapsed",
+                            elapsed.as_secs_f64()
+                        ),
+                        Tone::Normal,
+                        width,
+                    ),
+                    Line::text("Ctrl+C cancels analysis", Tone::Muted, width),
+                ];
+                let _ = frame.draw(&mut io::stderr().lock(), &rows);
+            }
+        });
+        let elapsed = started.elapsed();
+        let summary = Summary::collect(&directory);
+        if cancelled {
+            writeln!(log, "\nAnalysis cancelled by user.")?;
+        }
+        match &status {
+            Ok(status) => writeln!(log, "\nCargo status: {status}")?,
+            Err(error) => writeln!(log, "\nCould not start or wait for Cargo: {error}")?,
+        }
+        match &summary {
+            Ok(summary) => {
+                writeln!(log, "Crate analyses: {}", summary.analyses)?;
+                for (name, value) in &summary.counts {
+                    writeln!(log, "{name}: {value}")?;
+                }
+            }
+            Err(error) => writeln!(log, "Could not read analysis statistics: {error}")?,
+        }
+        Ok(Self {
+            path,
+            title: format!("{tool} results"),
+            build_target,
+            status,
+            cancelled,
+            elapsed,
+            summary,
+        })
+    }
+
+    pub(crate) fn succeeded(&self) -> bool {
+        !self.cancelled && self.status.as_ref().is_ok_and(ExitStatus::success)
+    }
+
+    pub(crate) fn log_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn relative_log(&self, root: &Path) -> &Path {
+        self.path.strip_prefix(root).unwrap_or(&self.path)
+    }
+
+    pub(crate) fn show_log(&self, fullscreen: bool) -> io::Result<()> {
+        log_view::show(&self.path, fullscreen)
+    }
+
+    pub(crate) fn status_line(&self) -> (String, Tone) {
+        let status = match &self.status {
+            _ if self.cancelled => ("Cancelled".into(), Tone::Warning),
+            Ok(status) if status.success() => ("Completed".into(), Tone::Success),
+            Ok(status) => (format!("Analysis failed ({status})"), Tone::Warning),
+            Err(error) => (format!("Could not run Cargo: {error}"), Tone::Warning),
+        };
+        (
+            format!(
+                "{} · {}   {:.1}s elapsed",
+                self.title,
+                status.0,
+                self.elapsed.as_secs_f64()
+            ),
+            status.1,
+        )
+    }
+
+    pub(crate) fn statistics(&self) -> Vec<(String, Tone)> {
+        let mut stats = vec![(format!("Build target: {}", self.build_target), Tone::Muted)];
+        match &self.summary {
+            Ok(summary) if summary.analyses > 0 => {
+                stats.push((format!("Crate analyses: {}", summary.analyses), Tone::Muted));
+                stats.extend(
+                    summary
+                        .counts
+                        .iter()
+                        .map(|(name, value)| (format!("{name}: {value}"), Tone::Normal)),
+                );
+            }
+            Ok(_) => stats.push(("No crate statistics received.".into(), Tone::Muted)),
+            Err(error) => stats.push((format!("Statistics unavailable: {error}"), Tone::Warning)),
+        }
+        stats
+    }
+
+    pub(crate) fn show_details(&self, root: &Path, fullscreen: bool) -> io::Result<()> {
+        let status = self.status_line();
+        let stats = self.statistics();
+        if !fullscreen {
+            let mut output = io::stderr().lock();
+            writeln!(output, "{}", status.0)?;
+            for (text, _) in &stats {
+                writeln!(output, "{text}")?;
+            }
+            writeln!(output, "Report log: {}", self.path.display())?;
+            writeln!(output, "Press Enter to return to the main menu.")?;
+            output.flush()?;
+            drop(output);
+            io::stdin().read_line(&mut String::new())?;
+            return Ok(());
+        }
+
+        let relative_path = self.relative_log(root);
+        let mut index = 0;
+        loop {
+            let (width, height) = terminal_size();
+            let width = width.min(120);
+            let page_size = height.saturating_sub(10).max(1);
+            let page = index / page_size;
+            let start = page * page_size;
+            let pages = stats.len().div_ceil(page_size);
+            let mut rows = vec![Line::text(&banner("Analysis results"), Tone::Accent, width)];
+            rows.push(Line::text(&status.0, status.1, width));
+            let visible = &stats[start..(start + page_size).min(stats.len())];
+            let log_path = relative_path.display().to_string();
+            if height >= 10 {
+                rows.extend(panel("Summary", width, visible));
+                rows.extend(panel("Report log", width, &[(log_path, Tone::Normal)]));
+            } else {
+                rows.extend(
+                    visible
+                        .iter()
+                        .map(|(label, tone)| Line::text(label, *tone, width)),
+                );
+                rows.push(Line::text(&log_path, Tone::Muted, width));
+            }
+            if pages > 1 {
+                rows.push(Line::text(
+                    &format!("Page {}/{}   n next   p previous", page + 1, pages),
+                    Tone::Muted,
+                    width,
+                ));
+            }
+            let mut output = io::stderr().lock();
+            rows.truncate(height.saturating_sub(1));
+            Frame::fullscreen().draw(&mut output, &rows)?;
+            write!(output, "Press Enter to return to the main menu > ")?;
+            output.flush()?;
+            drop(output);
+            let mut input = String::new();
+            if io::stdin().read_line(&mut input)? == 0 {
+                return Ok(());
+            }
+            match input.trim() {
+                "" | "q" => return Ok(()),
+                "n" if page + 1 < pages => index = start + page_size,
+                "p" if page > 0 => index = start - page_size,
+                _ => {}
+            }
+        }
+    }
+}

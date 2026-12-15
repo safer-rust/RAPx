@@ -41,7 +41,7 @@ pub(crate) fn execute_items<'z3, 'tcx>(
     states: Vec<VmExecutor<'z3, 'tcx>>,
     items: &[RelevantItem<'tcx>],
     cleanup: CleanupPolicy,
-    budget: crate::limit::TargetBudget,
+    budget: crate::limit::TargetTimeBudget,
 ) -> ExecutionOutcome<'z3, 'tcx> {
     let mut replay = ConditionalReplay {
         tcx,
@@ -143,7 +143,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
         mut states: Vec<VmExecutor<'z3, 'tcx>>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
-        budget: crate::limit::TargetBudget,
+        budget: crate::limit::TargetTimeBudget,
     ) -> Vec<VmExecutor<'z3, 'tcx>> {
         let mut start = 0;
         let mut index = 0;

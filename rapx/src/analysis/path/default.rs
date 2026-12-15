@@ -34,6 +34,11 @@ impl<'tcx> PathAnalyzer<'tcx> {
         self.analyze_repeat(def_id, 0)
     }
 
+    /// Extract paths for a caller that processes each function only once.
+    pub(crate) fn extract(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<PathTree> {
+        Self::extract_with_graph(tcx, def_id, 0).map(|(_, paths)| paths)
+    }
+
     /// Analyze a single function allowing each SCC postfix segment to
     /// repeat up to `postfix_repeat` additional times.
     pub fn analyze_repeat(&mut self, def_id: DefId, postfix_repeat: usize) -> Option<PathTree> {
@@ -41,19 +46,28 @@ impl<'tcx> PathAnalyzer<'tcx> {
             return Some(paths.clone());
         }
 
-        if !self.tcx.is_mir_available(def_id) {
+        let (graph, paths) = Self::extract_with_graph(self.tcx, def_id, postfix_repeat)?;
+        self.graphs.insert(def_id, graph);
+        self.paths.insert(def_id, paths.clone());
+        Some(paths)
+    }
+
+    fn extract_with_graph(
+        tcx: TyCtxt<'tcx>,
+        def_id: DefId,
+        postfix_repeat: usize,
+    ) -> Option<(PathGraph<'tcx>, PathTree)> {
+        if !tcx.is_mir_available(def_id) {
             return None;
         }
 
-        let mut graph = PathGraph::new(self.tcx, def_id);
+        let mut graph = PathGraph::new(tcx, def_id);
         graph.conservative_origins = true;
         graph.find_scc();
         let mut enumerator = PathEnumerator::new(&graph);
         let paths = enumerator.enumerate_paths_repeat(postfix_repeat);
 
-        self.graphs.insert(def_id, graph);
-        self.paths.insert(def_id, paths.clone());
-        Some(paths)
+        Some((graph, paths))
     }
 
     pub fn get_fn_paths(&self, def_id: DefId) -> Option<PathTree> {

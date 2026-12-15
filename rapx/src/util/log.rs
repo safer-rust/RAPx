@@ -83,7 +83,7 @@ pub fn init_log() -> Result<(), fern::InitError> {
                 args
             ))
         })
-        .chain(std::io::stderr());
+        .chain(fern::Output::call(super::dashboard::write_log));
 
     /* Note that we cannot dispatch to stdout due to some bugs */
     dispatch.chain(stderr_dispatch).apply()?;

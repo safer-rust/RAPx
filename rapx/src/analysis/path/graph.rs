@@ -21,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::limit::{
-    SCC_MAX_DEPTH, SCC_MAX_PATH_LEN, SCC_MAX_SEEN_PATHS, SCC_PATH_CACHE_LIMIT, TargetBudget,
+    SCC_MAX_DEPTH, SCC_MAX_PATH_LEN, SCC_MAX_SEEN_PATHS, SCC_PATH_CACHE_LIMIT, TargetTimeBudget,
     WHOLE_CFG_PATH_DEPTH_LIMIT,
 };
 
@@ -1772,7 +1772,7 @@ impl ConstraintHash {
 pub struct PathEnumerator<'g, 'tcx> {
     graph: &'g PathGraph<'tcx>,
     path_limit: usize,
-    budget: Option<TargetBudget>,
+    time_budget: Option<TargetTimeBudget>,
     scc_paths: FxHashMap<(usize, usize), Rc<Vec<SccPath>>>,
     visited_sccs: FxHashSet<(usize, ConstraintHash)>,
     coverage_targets: FxHashSet<usize>,
@@ -1786,7 +1786,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         PathEnumerator {
             graph,
             path_limit: crate::limit::PATH_LIMIT,
-            budget: None,
+            time_budget: None,
             scc_paths: FxHashMap::default(),
             visited_sccs: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
@@ -1800,8 +1800,8 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         self
     }
 
-    pub(crate) fn with_budget(mut self, budget: Option<TargetBudget>) -> Self {
-        self.budget = budget;
+    pub(crate) fn with_time_budget(mut self, time_budget: Option<TargetTimeBudget>) -> Self {
+        self.time_budget = time_budget;
         self
     }
 
@@ -1817,7 +1817,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     }
 
     fn coverage_limit_reached(&self, tree: &PathTree) -> bool {
-        if self.budget.is_some_and(TargetBudget::expired) {
+        if self.time_budget.is_some_and(TargetTimeBudget::expired) {
             return true;
         }
         let limit = self.path_limit;
@@ -1867,7 +1867,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             postfix_repeat,
             &ConstraintSet::default(),
         );
-        if self.budget.is_some_and(TargetBudget::expired) {
+        if self.time_budget.is_some_and(TargetTimeBudget::expired) {
             tree.mark_truncated();
         }
 
@@ -1941,7 +1941,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         seen_paths: &mut FxHashSet<Vec<usize>>,
         depth: usize,
     ) {
-        if depth > SCC_MAX_DEPTH || self.budget.is_some_and(TargetBudget::expired) {
+        if depth > SCC_MAX_DEPTH || self.time_budget.is_some_and(TargetTimeBudget::expired) {
             return;
         }
         if out.len() >= SCC_MAX_SEEN_PATHS {
@@ -1982,7 +1982,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             let child_paths = self.find_scc_paths_repeat(cur, &child_scc, postfix_repeat);
 
             for child_path in child_paths.iter() {
-                if self.budget.is_some_and(TargetBudget::expired) {
+                if self.time_budget.is_some_and(TargetTimeBudget::expired) {
                     break;
                 }
                 let orig_len = path.len();
@@ -2036,7 +2036,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         let successors: Vec<usize> = self.graph.cfg.block(cur).next.iter().copied().collect();
         let saved_counts = segment_counts.clone();
         for next in successors {
-            if self.budget.is_some_and(TargetBudget::expired) {
+            if self.time_budget.is_some_and(TargetTimeBudget::expired) {
                 break;
             }
             if next != scc.enter && !scc.nodes.contains(&next) {
@@ -2182,7 +2182,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         }
 
         for next in successors {
-            if self.budget.is_some_and(TargetBudget::expired) {
+            if self.time_budget.is_some_and(TargetTimeBudget::expired) {
                 tree.mark_truncated();
                 break;
             }

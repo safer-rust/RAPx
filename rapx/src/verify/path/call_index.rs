@@ -184,14 +184,14 @@ impl<'tcx> CallSiteIndex<'tcx> {
         }
     }
 
-    pub(crate) fn collect(&mut self, budget: Option<crate::limit::TargetBudget>) {
+    pub(crate) fn collect(&mut self, budget: Option<crate::limit::TargetTimeBudget>) {
         let mut parent_of_entry: FxHashMap<usize, usize> = FxHashMap::default();
         let mut next_block = 0;
         loop {
             let block_count = self.blocks.len();
             let mut pending = Vec::new();
             for block in next_block..block_count {
-                if budget.is_some_and(crate::limit::TargetBudget::expired) {
+                if budget.is_some_and(crate::limit::TargetTimeBudget::expired) {
                     return;
                 }
                 let Some(terminator) = self.terminator(block) else {
@@ -433,7 +433,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 break;
             }
             for (block, callee, instance) in pending {
-                if budget.is_some_and(crate::limit::TargetBudget::expired) {
+                if budget.is_some_and(crate::limit::TargetTimeBudget::expired) {
                     return;
                 }
                 let entry = self.blocks.len();

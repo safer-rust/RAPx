@@ -50,6 +50,10 @@ color-print = "0.3.7"
 indexmap = "2.13.0"
 serde_yaml = "0.9.34"
 anyhow = "1.0.102"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 fs4 = "0.13.1"

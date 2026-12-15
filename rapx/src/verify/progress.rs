@@ -7,16 +7,22 @@ use std::{
 };
 
 use crate::limit::VERIFY_PROGRESS_INTERVAL_SECS;
+use crate::util::dashboard::Task;
 
-pub(super) struct VerifyProgress {
+pub(super) struct VerifyProgress<'a> {
     phase: Mutex<String>,
+    task: Option<&'a Task>,
 }
 
-impl VerifyProgress {
-    pub(super) fn run<T>(label: &str, work: impl FnOnce(&Self) -> T) -> T {
+impl<'a> VerifyProgress<'a> {
+    pub(super) fn run<T>(label: &str, task: Option<&'a Task>, work: impl FnOnce(&Self) -> T) -> T {
         let progress = Self {
             phase: Mutex::new("preparing".to_owned()),
+            task,
         };
+        if task.is_some() {
+            return work(&progress);
+        }
         let (done, finished) = mpsc::channel::<()>();
         let started = Instant::now();
         let interval = Duration::from_secs(VERIFY_PROGRESS_INTERVAL_SECS);
@@ -41,6 +47,10 @@ impl VerifyProgress {
 
     pub(super) fn set_phase(&self, phase: impl Into<String>) {
         let phase = phase.into();
-        *self.phase.lock().unwrap() = phase;
+        if let Some(task) = self.task {
+            task.set_phase(&phase);
+        } else {
+            *self.phase.lock().unwrap() = phase;
+        }
     }
 }

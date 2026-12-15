@@ -11,16 +11,26 @@ use crate::runner::*;
 use clap::Parser;
 use rapx::cli::{self, help};
 use rapx::util::log::{init_log, rap_error_and_exit};
-use std::env;
+use std::{
+    env,
+    io::{self, IsTerminal},
+};
 
 mod args;
 mod build_scripts;
 mod cargo_check;
+mod menu;
+mod report;
 mod runner;
+mod screen;
 
-fn phase_cargo_rap() {
+fn phase_cargo_rap() -> io::Result<()> {
     rap_trace!("Start phase cargo-rapx.");
-    cargo_check::run();
+    if env::args_os().nth(2).is_none() && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        return menu::run(screen::Screen::enter()?);
+    }
+    let _ = args::cargo_cli();
+    cargo_check::run()
 }
 
 fn phase_rustc_wrapper() {
@@ -68,12 +78,13 @@ fn main() {
     // Init the log_system
     init_log().expect("Failed to init log.");
 
-    match args::get_arg(1).unwrap() {
-        "rapx" => {
-            let _ = args::cargo_cli();
-            phase_cargo_rap()
+    match env::args().nth(1).as_deref() {
+        Some("rapx") => {
+            if let Err(error) = phase_cargo_rap() {
+                rap_error_and_exit(error.to_string());
+            }
         }
-        arg if arg.ends_with("rustc") => phase_rustc_wrapper(),
+        Some(arg) if arg.ends_with("rustc") => phase_rustc_wrapper(),
         _ => rap_error_and_exit(
             "rapx must be called with either `rap` or `rustc` as first argument.",
         ),

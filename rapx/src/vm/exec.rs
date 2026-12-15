@@ -8,7 +8,7 @@ use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{Ty, TyKind};
 use z3::ast::{Ast, Int};
 
-use crate::limit::TargetBudget;
+use crate::limit::TargetTimeBudget;
 use crate::{analysis::path::CallArg, compat::FxHashSet, def_ids::type_ids, vm::RelevantItem};
 
 use super::diagnostics::{ActiveMirItem, ActiveMirLocation};
@@ -54,12 +54,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         mut states: Vec<Self>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
-        budget: Option<TargetBudget>,
+        budget: Option<TargetTimeBudget>,
     ) -> ExecutionOutcome<'z3, 'tcx> {
         for item in items {
             let mut next = Vec::new();
             for mut state in states {
-                if budget.is_some_and(TargetBudget::expired) {
+                if budget.is_some_and(TargetTimeBudget::expired) {
                     return ExecutionOutcome::new(Vec::new());
                 }
                 let viable = if !state.execution_status().can_continue() {

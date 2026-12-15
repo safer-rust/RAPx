@@ -457,9 +457,14 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
     limits: VerificationLimits,
 ) {
     let (failed, unknown) = emit_results_counts_and_checkpoints(all_results);
+    if limits.timed_out {
+        crate::util::dashboard::summary::record(&[("Timed-out verdicts", 1)]);
+    }
     if limits.timed_out && failed == 0 {
+        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
         rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
     } else if failed == 0 && unknown == 0 {
+        crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
         let mut labels = Vec::new();
         if limits.path_limited {
             labels.push("path limit");
@@ -476,11 +481,13 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
             rap_info!(green, "  result: SOUND (with {})", labels.join(", "));
         }
     } else if failed > 0 {
+        crate::util::dashboard::summary::record(&[("UNSOUND verdicts", 1)]);
         rap_warn!("  result: UNSOUND ({failed} failed, {unknown} unknown)");
         if limits.timed_out {
             rap_warn!("  verification incomplete: target timeout");
         }
     } else {
+        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
         rap_warn!("  result: UNKNOWN ({unknown} unproved)");
     }
 
