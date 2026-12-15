@@ -1102,22 +1102,23 @@ impl PropertyChecker {
         // pointer field as a reference when both share an allocation.
         let is_raw_ptr = matches!(value.ty.kind(), TyKind::RawPtr(..))
             || matches!(value.ty.kind(), TyKind::Pat(inner, _) if matches!(inner.kind(), TyKind::RawPtr(..)));
+        let root_id = vm_state.root_alloc(id);
+        let root = vm_state.alloc(root_id);
         let check_region = property.args().get(1).and_then(|arg| match arg {
             PropertyArg::Region(region) => Some(*region),
             PropertyArg::Ident(name) if is_static_lifetime_ident(name) => {
                 Some(vm_state.tcx.lifetimes.re_static)
             }
-            PropertyArg::Ident(_) => {
+            // A callee's unbound lifetime does not require a temporary
+            // reborrow of a typed object to live for the caller's return.
+            PropertyArg::Ident(_) if root.is_raw_storage() => {
                 crate::vm::liveness::fn_return_region(vm_state.tcx, query.caller)
             }
             _ => None,
         });
 
         if is_raw_ptr {
-            let root_id = vm_state.root_alloc(id);
-            if matches!(vm_state.alloc(root_id).kind, AllocKind::Allocator { .. })
-                && !vm_state.alloc(root_id).dead
-            {
+            if matches!(root.kind, AllocKind::Allocator { .. }) && !root.dead {
                 if check_region == Some(vm_state.tcx.lifetimes.re_static) {
                     let owned_here = vm_state.local_allocations().any(|(local, id)| {
                         !vm_state.alloc(id).dead
@@ -1146,11 +1147,9 @@ impl PropertyChecker {
                 return self
                     .smt_check(&solver, &vm_state.alloc(root_id).base._eq(&vm_state.int(0)));
             }
-            if !vm_state.alloc(root_id).is_raw_storage() && !vm_state.alloc(root_id).dead {
-                return CheckResult::ProvedByRule;
-            }
-            if !vm_state.alloc(root_id).dead
-                && let Some(src_region) = &vm_state.alloc(root_id).liveness
+            // Being live now does not prove an explicit Alive(ptr, 'a).
+            if !root.dead
+                && let Some(src_region) = &root.liveness
             {
                 if let Some(r) = check_region {
                     let outlives = crate::vm::liveness::region_outlives(
@@ -1173,6 +1172,13 @@ impl PropertyChecker {
                     }
                 }
                 return CheckResult::ProvedByRule;
+            }
+            if !root.is_raw_storage() && !root.dead {
+                return if check_region.is_some() {
+                    CheckResult::Unknown(UnknownReason::Unimplemented)
+                } else {
+                    CheckResult::ProvedByRule
+                };
             }
             // A raw pointer derived from a live reference or owner is alive.
             let body = vm_state.frame_body();

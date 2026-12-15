@@ -554,47 +554,55 @@ pub(crate) fn destination_return_path(
         return Some(Vec::new());
     }
     let body = tcx.optimized_mir(caller);
-    if body.local_decls[Local::from_usize(0)].ty == body.local_decls[destination].ty {
-        return Some(Vec::new());
-    }
-    let mut aliases: HashMap<Local, PlaceKey> = HashMap::new();
-    aliases.insert(
-        destination,
-        PlaceKey {
-            base: PlaceBaseKey::Local(destination.as_usize()),
-            fields: Vec::new(),
-        },
-    );
-    for block in body.basic_blocks.iter() {
-        for statement in &block.statements {
-            let StatementKind::Assign(assign) = &statement.kind else {
-                continue;
-            };
-            let (target, rvalue) = assign.as_ref();
-            if !rvalue_mentions_local(rvalue, destination, &aliases) {
-                continue;
-            }
-            if target.local.as_usize() == 0 {
-                return Some(match (&target.projection[..], rvalue) {
-                    ([ProjectionElem::Field(index, _)], _) => vec![index.as_usize()],
-                    ([], Rvalue::Aggregate(kind, operands))
-                        if matches!(**kind, AggregateKind::Tuple) =>
+    // A temporary may have the return type but only control a branch.
+    // Follow value flow to _0, including copies across out-of-order blocks.
+    let mut aliases = HashSet::from([destination]);
+    loop {
+        let previous = aliases.len();
+        for block in body.basic_blocks.iter() {
+            for statement in &block.statements {
+                let StatementKind::Assign(assign) = &statement.kind else {
+                    continue;
+                };
+                let (target, rvalue) = assign.as_ref();
+                if !rvalue_carries_view(rvalue, &aliases) {
+                    continue;
+                }
+                if target.local == rustc_middle::mir::RETURN_PLACE {
+                    if let Rvalue::Aggregate(kind, operands) = rvalue
+                        && matches!(**kind, AggregateKind::Tuple)
+                        && let Some(index) = operands.iter().position(|operand| {
+                            operand_mir_place(operand)
+                                .is_some_and(|place| aliases.contains(&place.local))
+                        })
                     {
-                        operands
-                            .iter()
-                            .position(|operand| {
-                                mir_utils::operand_mir_place(operand)
-                                    .is_some_and(|place| aliases.contains_key(&place.local))
-                            })
-                            .map_or_else(Vec::new, |index| vec![index])
+                        let mut path = PlaceKey::from_mir_place(target).fields;
+                        path.push(index);
+                        return Some(path);
                     }
-                    _ => Vec::new(),
-                });
+                    return Some(PlaceKey::from_mir_place(target).fields);
+                }
+                aliases.insert(target.local);
             }
-            aliases.insert(target.local, aliases[&destination].clone());
+            // Conservatively allow calls to forward views through pointers
+            // and aggregates. A scalar observation cannot carry the borrow.
+            let term = &block.rapx_terminator().kind;
+            if let TerminatorKind::Call {
+                destination: out, ..
+            } = term
+                && terminator_uses_any_local(term, &aliases)
+                && !out.ty(&body.local_decls, tcx).ty.is_primitive()
+            {
+                if out.local == rustc_middle::mir::RETURN_PLACE {
+                    return Some(PlaceKey::from_mir_place(out).fields);
+                }
+                aliases.insert(out.local);
+            }
+        }
+        if aliases.len() == previous {
+            return None;
         }
     }
-    None
 }
 
 pub(crate) fn self_field_origin(
@@ -1010,26 +1018,18 @@ fn self_field_key(self_local: Local, field_index: usize) -> PlaceKey {
     }
 }
 
-fn rvalue_mentions_local(
-    rvalue: &Rvalue<'_>,
-    local: Local,
-    aliases: &HashMap<Local, PlaceKey>,
-) -> bool {
-    // A reborrow `&*view` is the same view, so it keeps flowing.
-    if let Rvalue::Ref(_, _, place) = rvalue
-        && matches!(&place.projection[..], [ProjectionElem::Deref])
-        && (place.local == local || aliases.contains_key(&place.local))
-    {
-        return true;
+fn rvalue_carries_view(rvalue: &Rvalue<'_>, aliases: &HashSet<Local>) -> bool {
+    // Borrowing through a projection keeps the view. Loading the pointee
+    // by value does not copy the reference that was dereferenced.
+    if let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = rvalue {
+        return aliases.contains(&place.local);
     }
-    mir_utils::rvalue_any_place_matching(rvalue, &mut |place| {
-        // A deref of `local` reads the pointee rather than flowing `local`'s
-        // value toward the return place, so it does not count as a copy.
-        let has_deref = place
-            .projection
-            .iter()
-            .any(|p| matches!(p, ProjectionElem::Deref));
-        !has_deref && (place.local == local || aliases.contains_key(&place.local))
+    rvalue_any_place_matching(rvalue, &mut |place| {
+        aliases.contains(&place.local)
+            && !place
+                .projection
+                .iter()
+                .any(|p| matches!(p, ProjectionElem::Deref))
     })
 }
 

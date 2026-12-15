@@ -927,6 +927,17 @@ unsound_weak_tests! {
     alive_unsound_06: "verify_units/alive_unsound_06" => "widen" => "Alive",
 }
 
+#[test]
+fn alive_unsound_07() {
+    let output = run_with_args("verify_units/alive_unsound_07", CMD_VERIFY_TARGETED);
+    let name = "Slot::<'a>::replace_unbounded";
+    assert_contain(
+        extract_block_after(&output, &format!("function: {name}")),
+        "Alive | Failed",
+    );
+    assert_function_result(&output, name, "UNSOUND");
+}
+
 // Alias
 sound_tests! {
     alias_sound_01: "verify_units/alias_sound_01" => "sound_shared_slice_no_raw_mutation",
@@ -971,6 +982,25 @@ sound_tests! {
     // A view re-borrowed from a local sub-slice keeps its parameter's region.
     lifetime_escape_sound_04: "verify_units/lifetime_escape_sound_04" => "subslice_bounded",
     lifetime_escape_sound_04_mut: "verify_units/lifetime_escape_sound_04" => "subslice_mut_bounded",
+}
+
+#[test]
+fn alias_sound_22() {
+    let output = run_with_args("verify_units/alias_sound_22", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "reborrow_nonnull", "SOUND");
+    let block = extract_block_after(&output, "function: reborrow_nonnull");
+    assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
+    assert_contain(block, "[hazard] Ptr2Ref | Proved");
+}
+
+#[test]
+fn lifetime_escape_sound_05() {
+    let output = run_with_args("verify_units/lifetime_escape_sound_05", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "choose_slice", "SOUND");
+    let block = extract_block_after(&output, "function: choose_slice");
+    assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
+    assert_contain(block, "Alive | Proved");
+    assert_contain(block, "[hazard] Alias | Proved");
 }
 
 // CString's unknown extent no longer proves the later raw write's bounds.

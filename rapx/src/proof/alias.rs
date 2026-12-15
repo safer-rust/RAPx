@@ -9,6 +9,7 @@ use crate::analysis::dataflow::pointer_flow;
 use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::Property;
 use crate::def_ids::type_ids;
 use crate::util::def_use::PlaceKey;
 use crate::util::mir_utils;
@@ -168,6 +169,7 @@ fn origin_alias_hazard_accepted<'z3, 'tcx>(
 fn flow_xor_violation<'z3, 'tcx>(
     vm_state: &VmExecutor<'z3, 'tcx>,
     query: &QueryContext<'tcx>,
+    origin_val: &VmValue<'z3, 'tcx>,
     unique: bool,
     stmt_index: usize,
     view_size: Option<Int<'z3>>,
@@ -175,7 +177,6 @@ fn flow_xor_violation<'z3, 'tcx>(
     let origin_arg = query.args.first()?;
     let origin_place = alias_hazard::operand_mir_place(origin_arg)?;
     let origin_local = origin_place.local;
-    let origin_val = vm_state.value_of_operand(origin_arg);
     let origin_alloc = origin_val.provenance_alloc_id()?;
     let origin_root = vm_state.root_alloc(origin_alloc);
     let live = alias_hazard::live_locals_at(
@@ -325,6 +326,7 @@ fn escaped_parameter_origin<'z3, 'tcx>(
 pub(crate) fn check_alias_vm<'z3, 'tcx>(
     vm_state: &VmExecutor<'z3, 'tcx>,
     query: &QueryContext<'tcx>,
+    property: &Property<'tcx>,
 ) -> VmAliasResult {
     let callee = match query.callee {
         Some(c) => c,
@@ -373,6 +375,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
                     && let Some(result) = flow_xor_violation(
                         vm_state,
                         query,
+                        &origin_val,
                         query.is_mut_ref,
                         query.stmt_index,
                         view_size,
@@ -602,7 +605,7 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
     // An escaping `&mut` (as_mut) is a confirmed shared-XOR-mut violation — the
     // exclusive view is derived from a raw pointer with no borrow information,
     // so it cannot be exclusive while the enclosing `&mut self` is still live.
-    // An escaping `&` (as_ref) is only a *possible* hazard → Unknown.
+    // For a shared view, require evidence about the pointee of the wrapper.
     if let Some(mutability) = pointer_flow::nonnull_ref_return(vm_state.tcx, callee) {
         let ret_ty = vm_state.frame_body().local_decls[rustc_middle::mir::RETURN_PLACE].ty;
         if mir_utils::type_contains_reference(ret_ty) {
@@ -611,7 +614,8 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
                     "escaping `&mut` derived from a raw pointer without borrow information".into(),
                 );
             }
-            return VmAliasResult::Unknown;
+            return check_nonnull_shared_return(vm_state, query, property)
+                .unwrap_or(VmAliasResult::Unknown);
         }
         return VmAliasResult::Proved;
     }
@@ -634,6 +638,44 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
             check_copy_memory_alias(vm_state, query, source_arg)
         }
     }
+}
+
+/// Prove a shared NonNull round trip only for the original, unshifted
+/// reference. The receiver points at the wrapper, while the contract's
+/// projected target points at the data borrowed from the caller.
+fn check_nonnull_shared_return<'z3, 'tcx>(
+    vm_state: &VmExecutor<'z3, 'tcx>,
+    query: &QueryContext<'tcx>,
+    property: &Property<'tcx>,
+) -> Option<VmAliasResult> {
+    let pointer = vm_state.callsite_contract_target_value(&query.args, property)?;
+    let source = vm_state.source_param(&pointer)?;
+    let input = vm_state.local_value(source)?;
+    let provenance = pointer.provenance.as_ref()?;
+    let id = provenance.alloc_id;
+    let body = vm_state.frame_body();
+    if vm_state.classify_local(&source) != VmOriginKind::SharedRef
+        || body.local_decls[source].ty != body.local_decls[query.destination?].ty
+        || input.provenance_alloc_id()? != id
+        || input.provenance.as_ref()?.offset != provenance.offset
+        || input.z3_term != pointer.z3_term
+        || vm_state.allocation_is_dead(id)
+    {
+        return None;
+    }
+    let tcx = vm_state.tcx;
+    let path = alias_hazard::destination_return_path(tcx, query.caller, query.destination)?;
+    let required = crate::vm::liveness::fn_return_region_at(tcx, query.caller, &path)?;
+    let source_region = vm_state.alloc(id).liveness?;
+    if !crate::vm::liveness::region_outlives(tcx, query.caller, source_region, required) {
+        return Some(VmAliasResult::Failed(format!(
+            "returned region `{required:?}` outlives the source reference's region `{source_region:?}`"
+        )));
+    }
+    Some(
+        flow_xor_violation(vm_state, query, &pointer, false, usize::MAX, None)
+            .unwrap_or(VmAliasResult::Proved),
+    )
 }
 
 fn check_view_alias<'z3, 'tcx>(
@@ -677,6 +719,7 @@ fn check_view_alias<'z3, 'tcx>(
         && let Some(result) = flow_xor_violation(
             vm_state,
             query,
+            &origin_val,
             kind == HazardKind::UniqueView,
             usize::MAX,
             view_size,
