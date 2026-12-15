@@ -520,22 +520,16 @@ impl PropertyChecker {
         });
 
         solver.push();
+        // As in `into_slice_range`, an inclusive end `end` is the exclusive end `end + 1`.
+        let end = if is_range && inclusive {
+            index_val.z3_term.clone() + &vm_state.int(1)
+        } else {
+            index_val.z3_term.clone()
+        };
         let valid = if let Some(start) = range_start {
-            let end_valid = if inclusive {
-                index_val.z3_term.lt(&len)
-            } else {
-                index_val.z3_term.le(&len)
-            };
-            Bool::and(
-                vm_state.z3_ctx,
-                &[&start.le(&index_val.z3_term), &end_valid],
-            )
+            Bool::and(vm_state.z3_ctx, &[&start.le(&end), &end.le(&len)])
         } else if is_range {
-            if inclusive {
-                index_val.z3_term.lt(&len)
-            } else {
-                index_val.z3_term.le(&len)
-            }
+            end.le(&len)
         } else {
             index_val.z3_term.lt(&len)
         };

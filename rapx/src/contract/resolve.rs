@@ -35,7 +35,12 @@ pub(crate) fn parse_contract_expr<'tcx>(
             .opt_associated_item(method)
             .and_then(|item| item.impl_container(tcx))
             .is_some_and(|impl_id| {
-                matches!(tcx.type_of(impl_id).skip_binder().kind(), TyKind::Slice(_))
+                let self_ty = tcx.type_of(impl_id).skip_binder();
+                matches!(self_ty.kind(), TyKind::Slice(_))
+                    // A raw slice pointer's `len` is its slice length too.
+                    || (expr_method.method == "len"
+                        && matches!(self_ty.kind(), TyKind::RawPtr(pointee, _)
+                            if matches!(pointee.kind(), TyKind::Slice(_))))
             })
     {
         return ContractExpr::MethodCall {

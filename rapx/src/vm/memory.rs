@@ -647,15 +647,43 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let provenance = pointer.provenance.as_ref()?;
         let (alloc_id, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
         let offset = offset.as_u64()?;
-        let root_ty = self
+        let owner_ty = self
             .path_state
             .current_frame
             .local_alloc
             .iter()
             .find_map(|(local, id)| {
                 (*id == alloc_id).then(|| self.frame_body().local_decls[*local].ty)
-            })
-            .or_else(|| self.alloc(alloc_id).element_ty.as_ty())?;
+            });
+        let element_ty = self.alloc(alloc_id).element_ty.as_ty();
+        if let Some(value) = owner_ty
+            .or(element_ty)
+            .and_then(|root_ty| self.read_field_at(alloc_id, root_ty, offset, pointee_ty))
+        {
+            return Some(value);
+        }
+        // An array owned by another frame, such as a caller's array read by an
+        // inlined callee, stores its elements under its declared array type.
+        if owner_ty.is_none()
+            && !self.content(alloc_id).indexed_elements_modified
+            && let Some(element_ty) = element_ty
+            && let size = self.size_of_ty(element_ty)
+            && size != 0
+            && let Some(view_ty) = self.array_view_ty(alloc_id, element_ty, offset / size)
+        {
+            return self.read_field_at(alloc_id, view_ty, offset, pointee_ty);
+        }
+        None
+    }
+
+    /// Read the value of type `pointee_ty` at `offset` of an allocation viewed as `root_ty`.
+    fn read_field_at(
+        &self,
+        alloc_id: AllocId,
+        root_ty: Ty<'tcx>,
+        offset: u64,
+        pointee_ty: Ty<'tcx>,
+    ) -> Option<VmValue<'z3, 'tcx>> {
         let path = if offset == 0 && root_ty == pointee_ty {
             Vec::new()
         } else {
@@ -719,31 +747,43 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if content.indexed_elements_modified {
             return Vec::new();
         }
-        let values = &content.values;
-        let mut view_ty = None;
-        for (ty, _) in values.keys() {
-            if let TyKind::Array(elem, len) = ty.kind_ref()
-                && *elem == element_ty
-                && len
-                    .try_to_target_usize(self.tcx)
-                    .is_some_and(|len| u64::try_from(index).is_ok_and(|index| index < len))
-            {
-                if view_ty.is_some_and(|seen| seen != *ty) {
-                    return Vec::new();
-                }
-                view_ty = Some(*ty);
-            }
-        }
-        let Some(view_ty) = view_ty else {
+        let Some(view_ty) = self.array_view_ty(provenance.alloc_id, element_ty, index as u64)
+        else {
             return Vec::new();
         };
-        values
+        content
+            .values
             .iter()
             .filter_map(|((ty, path), value)| {
                 (*ty == view_ty && path.first() == Some(&index) && path.len() > 1)
                     .then(|| (path[1..].to_vec(), value.clone()))
             })
             .collect()
+    }
+
+    /// The one array type `[element_ty; N]` with `index < N` under which an
+    /// allocation stores values, as an array aggregate or parameter does.
+    fn array_view_ty(
+        &self,
+        alloc_id: AllocId,
+        element_ty: Ty<'tcx>,
+        index: u64,
+    ) -> Option<Ty<'tcx>> {
+        let mut view_ty = None;
+        for (ty, _) in self.content(alloc_id).values.keys() {
+            if let TyKind::Array(elem, len) = ty.kind_ref()
+                && *elem == element_ty
+                && len
+                    .try_to_target_usize(self.tcx)
+                    .is_some_and(|len| index < len)
+            {
+                if view_ty.is_some_and(|seen| seen != *ty) {
+                    return None;
+                }
+                view_ty = Some(*ty);
+            }
+        }
+        view_ty
     }
 
     fn field_path_at_offset(

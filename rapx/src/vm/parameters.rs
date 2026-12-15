@@ -160,9 +160,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let TyKind::Array(elem_ty, const_len) = ty.kind_ref() else {
             return;
         };
-        let local_idx = local.as_usize();
-        let elem_size = self.size_of_ty(*elem_ty);
-        let step = (elem_size.max(1)) as usize;
         let align = self.align_sym(*elem_ty);
         let size = self.size_sym(*elem_ty);
         let len_term = mir_utils::eval_array_len(self.tcx, const_len)
@@ -173,12 +170,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .current_frame
             .local_alloc
             .insert(local, alloc_id);
-        let len_concrete = len_term.as_u64();
-        for i in 0..len_concrete.map_or(ARRAY_LENGTH_LIMIT, |len| len as usize) {
-            let off = i * step;
-            let elem_term =
-                Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
-            self.record_byte_value(alloc_id, off, elem_term);
+        let count = len_term
+            .as_u64()
+            .map_or(ARRAY_LENGTH_LIMIT, |len| len as usize);
+        let elements = self.materialize_array_elements(local, *elem_ty, count);
+        // Like a byte-array aggregate, a byte array also keeps its bytes.
+        if mir_utils::is_u8_array_or_slice(ty) {
+            for (offset, byte) in elements.into_iter().enumerate() {
+                self.record_byte_value(alloc_id, offset, byte);
+            }
         }
         self.set_local(
             local,

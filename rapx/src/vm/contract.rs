@@ -24,7 +24,7 @@ use crate::{
         type_invariants::get_type_invariants_from_json,
     },
     def_ids::type_ids,
-    limit::MAX_FIELD_DEPTH,
+    limit::{ARRAY_LENGTH_LIMIT, MAX_FIELD_DEPTH},
     util::mir_utils,
     vm::{
         ByteOrder,
@@ -840,23 +840,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.set_contract_target_value(property, val);
     }
 
+    /// `InBound(slice, indices)` over an array of indices (`[I; N]`): record
+    /// for each element what [`Self::assert_in_bound_single`] and
+    /// [`Self::assert_range_in_bound`] record for one index.
     fn assert_in_bound_for_each(&mut self, property: &Property<'tcx>, fe_base: &PlaceBase) {
         if matches!(fe_base, PlaceBase::Return) {
             return;
         }
         let fe_local = fe_base.to_local();
-        let fe_val = match self.local_value(fe_local).cloned() {
-            Some(v) => v,
-            None => return,
-        };
-        let fe_alloc_id = match fe_val.provenance_alloc_id() {
-            Some(id) => id,
-            None => return,
-        };
-        let byte_vals: Vec<(usize, Int<'z3>)> = self.alloc_byte_values(fe_alloc_id);
-        if byte_vals.is_empty() {
+        let TyKind::Array(elem_ty, len) = self.frame_body().local_decls[fe_local].ty.kind_ref()
+        else {
             return;
-        }
+        };
+        let elem_ty = *elem_ty;
+        // A symbolic length is modeled by the elements its parameter materializes.
+        let n = mir_utils::eval_array_len(self.tcx, len)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(ARRAY_LENGTH_LIMIT);
         let slice_local = match property.args().first().and_then(PropertyArg::expr) {
             Some(ContractExpr::IndexAccess { slice, .. }) => match slice.as_ref() {
                 ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => {
@@ -869,13 +869,34 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             _ => None,
         };
-        let slice_val = slice_local.and_then(|loc| self.local_value(loc));
-        let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else {
+        let Some(slice) = slice_local
+            .and_then(|local| self.local_value(local))
+            .cloned()
+        else {
             return;
         };
-        for (_, term) in &byte_vals {
-            self.push_path_constraint(term.ge(&self.int(0)));
-            self.push_path_constraint(term.lt(&len));
+        let Some(slice_len) = self.len_from_value(&slice) else {
+            return;
+        };
+        for i in 0..n {
+            let path = [i];
+            let Some(element) = self.field_value(fe_local, &path).map(|v| v.z3_term.clone()) else {
+                continue;
+            };
+            let Some(start) = self.slice_index_start_at(elem_ty, &element, fe_local, &path) else {
+                continue;
+            };
+            if elem_ty.is_usize() {
+                self.push_path_constraint(start.lt(&slice_len));
+                continue;
+            }
+            let Some(range_len) =
+                self.slice_index_output_len_at(&slice, elem_ty, &element, fe_local, &path)
+            else {
+                continue;
+            };
+            self.push_path_constraint(range_len.ge(&self.int(0)));
+            self.push_path_constraint(Int::add(self.z3_ctx, &[&start, &range_len]).le(&slice_len));
         }
     }
 
@@ -923,8 +944,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Record that a range index lies in its slice: its length is not
     /// negative and it ends at or before the slice's length. This is what the
-    /// checker requires of `InBound(slice, range)`, or less (an inclusive range
-    /// is only assumed to have `start <= end + 1`).
+    /// checker requires of `InBound(slice, range)`.
     fn assert_range_in_bound(&mut self, slice: &ContractExpr<'tcx>, index_local: Local) {
         let ContractExpr::Place(place) = slice else {
             return;

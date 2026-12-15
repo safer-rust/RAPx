@@ -45,6 +45,35 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         );
     }
 
+    /// Materialize the first `count` elements of an array parameter the way an
+    /// array aggregate stores them: element `i` at field path `[i]`, with the
+    /// fields of a struct element below it. Returns the scalar element terms.
+    pub(crate) fn materialize_array_elements(
+        &mut self,
+        local: Local,
+        elem_ty: Ty<'tcx>,
+        count: usize,
+    ) -> Vec<Int<'z3>> {
+        let mut scalars = Vec::new();
+        for i in 0..count {
+            let name = format!("array_{}_idx_{}", local.as_usize(), i);
+            match elem_ty.kind() {
+                TyKind::Adt(adt, _) if !adt.is_enum() => {
+                    self.materialize_symbolic_field(local, vec![i], elem_ty, &name);
+                    self.materialize_fields_inner(local, vec![i], elem_ty);
+                }
+                _ if elem_ty.is_primitive() => {
+                    self.materialize_symbolic_field(local, vec![i], elem_ty, &name);
+                    if let Some(value) = self.field_value(local, &[i]) {
+                        scalars.push(value.z3_term.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        scalars
+    }
+
     /// Represent an enum parameter as an opaque symbolic value.
     pub(crate) fn materialize_enum(&mut self, local: Local) {
         // TODO: Materialize enum discriminants and payloads together.

@@ -2707,7 +2707,15 @@
       "tag": "Allocated",
       "args": [
         "self",
-        "T"
+        "T",
+        "self.len()"
+      ]
+    },
+    {
+      "tag": "InBound",
+      "args": [
+        "self",
+        "index"
       ]
     }
   ],
@@ -3195,7 +3203,15 @@
       "tag": "Allocated",
       "args": [
         "self",
-        "T"
+        "T",
+        "self.len()"
+      ]
+    },
+    {
+      "tag": "InBound",
+      "args": [
+        "self",
+        "index"
       ]
     }
   ],
@@ -4050,7 +4066,15 @@
       "tag": "Allocated",
       "args": [
         "self",
-        "T"
+        "T",
+        "self.len()"
+      ]
+    },
+    {
+      "tag": "InBound",
+      "args": [
+        "self",
+        "index"
       ]
     }
   ],
