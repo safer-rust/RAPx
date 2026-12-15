@@ -4,7 +4,7 @@
 //! must satisfy. Unlike user-written `#[rapx::invariant]` struct invariants,
 //! these are generated automatically from the bundled `std-type-invariants.json`
 //! database, keyed by a normalized type path (e.g. `core::num::NonZero`) or by
-//! the built-in `[T]` slice key.
+//! the built-in `[T]` slice key and `&T` reference key.
 //!
 //! The results join declared invariants on a verification target. Their entry
 //! facts are synthesized by the VM's `init_parameters` and re-proved at return
@@ -174,6 +174,18 @@ pub(crate) fn get_type_invariants_from_json<'tcx>(
     let db = get_std_type_invariants();
     let (type_path, elem_ty) = type_path_key(tcx, ty);
     let mut results = Vec::new();
+    // A returned reference has the `&T` invariants, whatever its pointee
+    // type. A reference parameter is kept live by the caller, and a slice
+    // reference has the fuller `[T]` entry instead.
+    if root == PlaceBase::Return
+        && let TyKind::Ref(_, pointee, _) = ty.kind_ref()
+        && !matches!(pointee.kind_ref(), TyKind::Slice(_))
+        && let Some(entries) = db.get("&T")
+    {
+        for entry in entries {
+            results.extend(instantiate(tcx, ty, None, root, entry));
+        }
+    }
     let zst_vec = ty
         .peel_refs()
         .ty_adt_def()

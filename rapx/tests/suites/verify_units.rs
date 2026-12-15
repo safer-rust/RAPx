@@ -946,6 +946,23 @@ fn alive_unsound_07() {
     assert_function_result(&output, name, "UNSOUND");
 }
 
+// A returned reference must still be live when the function returns.
+sound_tests_multi! {
+    alive_sound_05: "verify_units/alive_sound_05" => [
+        "sound_ref_to_param",
+        "sound_ref_to_constant",
+        "sound_local_ref_not_returned",
+    ],
+}
+
+unsound_tests_multi! {
+    alive_unsound_08: "verify_units/alive_unsound_08" => [
+        "unsound_ref_to_local" => "Alive",
+        "unsound_shared_ref_to_local" => "Alive",
+        "unsound_ref_to_local_in_tuple" => "Alive",
+    ],
+}
+
 // Alias
 sound_tests! {
     alias_sound_01: "verify_units/alias_sound_01" => "sound_shared_slice_no_raw_mutation",
