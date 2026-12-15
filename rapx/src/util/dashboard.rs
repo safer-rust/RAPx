@@ -287,7 +287,7 @@ pub(super) fn write_log(record: &log::Record<'_>) {
 
 impl View {
     fn write_summary(&self, output: &mut dyn Write) {
-        if let Some(total) = self.total {
+        if let Some(total) = self.total.filter(|&total| total > 0) {
             let _ = writeln!(
                 output,
                 "RAPx {}   {}/{} done, {} timed out   {:.1}s elapsed",
@@ -301,6 +301,9 @@ impl View {
     }
 
     fn render(&mut self, output: &mut dyn Write) {
+        if self.total == Some(0) {
+            return;
+        }
         let (columns, height) = terminal_size();
         let width = columns.min(120);
         let elapsed = format!("{:.1}s elapsed", self.started.elapsed().as_secs_f64());

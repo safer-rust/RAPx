@@ -10,10 +10,15 @@ RAPx (Rust Agentic Programming eXtensions) is a framework that empowers coding a
 ## Usage
 
 Run RAPx from a Cargo project while developing or reviewing agent-written Rust code.
-Run `cargo rapx <command> --help` for options. Arguments after `--` go to
-`cargo check`.
+
+**Interactive mode**
 
 Run `cargo rapx` in a terminal to choose what to analyze and view results in the interactive dashboard.
+
+**Command-line mode**
+
+Run `cargo rapx <command> --help` for options. Arguments after `--` go to
+`cargo check`.
 
 | Command | What it reports |
 | --- | --- |

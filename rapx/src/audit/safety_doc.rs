@@ -6,6 +6,7 @@ use crate::audit::safety_doc::{
     collector::DocAuditVisitor, model::AuditReport, output::output_console,
 };
 use crate::target_filter::TargetFilterArgs;
+use crate::util::dashboard::summary;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
 
@@ -43,11 +44,15 @@ impl<'tcx> SafetyDocAudit<'tcx> {
         };
 
         let summary = report.summarize();
-        crate::util::dashboard::summary::record(&[
+        summary::record(&[
             ("Unsafe APIs", summary.overall.total),
             ("With Safety docs", summary.overall.has_safety),
             ("Missing Safety docs", summary.overall.missing_safety()),
         ]);
-        output_console(&summary);
+        if summary.overall.total == 0 && std::env::var_os(summary::DIRECTORY_ENV).is_some() {
+            rap_info!("[rapx::audit] {} has no unsafe APIs.", summary.crate_name);
+        } else {
+            output_console(&summary);
+        }
     }
 }
