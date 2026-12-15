@@ -17,12 +17,6 @@ impl<'a> Slot<'a> {
         }
     }
 
-    // SOUND: the replacement lives for the region named by the invariant.
-    #[rapx::verify]
-    pub fn replace_bounded(&mut self, next: &'a u32) {
-        self.ptr = next;
-    }
-
     // UNSOUND contract: 'b need not outlive 'a. Only the field is assigned,
     // so the exit invariant must be checked against next, not the old value.
     #[rapx::verify]

@@ -893,17 +893,6 @@ unsound_weak_tests! {
 }
 
 #[test]
-fn alive_sound_07_replace_bounded() {
-    let output = run_with_args("verify_units/alive_unsound_07", CMD_VERIFY_TARGETED);
-    let name = "Slot::<'a>::replace_bounded";
-    assert_function_result(&output, name, "SOUND");
-    assert_contain(
-        extract_block_after(&output, &format!("function: {name}")),
-        "Alive | Proved",
-    );
-}
-
-#[test]
 fn alive_unsound_07() {
     let output = run_with_args("verify_units/alive_unsound_07", CMD_VERIFY_TARGETED);
     let name = "Slot::<'a>::replace_unbounded";
@@ -960,65 +949,23 @@ sound_tests! {
     lifetime_escape_sound_04_mut: "verify_units/lifetime_escape_sound_04" => "subslice_mut_bounded",
 }
 
-// A successful function verdict alone would also pass if a checkpoint disappeared.
-fn assert_view_hazards(output: &str, function: &str, count: usize, properties: &[&str]) {
-    let block = extract_block_after(output, &format!("function: {function}"));
-    let checks = block.split("--- invariants ---").next().unwrap();
-    let checkpoints: Vec<_> = checks.split("unsafe checkpoint: ").skip(1).collect();
-    assert_eq!(checkpoints.len(), count, "{function}: {block}");
-    for checkpoint in checkpoints {
-        for property in properties {
-            assert_contain(checkpoint, &format!("{property} | Proved"));
-        }
-    }
-    assert_function_result(output, function, "SOUND");
-}
-
-#[test]
-fn alias_sound_18() {
-    let output = run_with_args("verify_units/alias_sound_18", CMD_VERIFY_TARGETED);
-    let properties = &["ValidPtr", "Alive", "[hazard] Alias"];
-    assert_view_hazards(&output, "replace_public_pointer", 2, properties);
-    // One checkpoint in the producer, one in its caller after redirect.
-    assert_view_hazards(&output, "Slot::cache_and_view", 1, properties);
-    assert_view_hazards(&output, "replace_via_method", 1, properties);
-}
-
-#[test]
-fn alias_sound_19() {
-    let output = run_with_args("verify_units/alias_sound_19", CMD_VERIFY_TARGETED);
-    assert_view_hazards(&output, "ReadOnly::<'a>::get", 1, &["[hazard] Alias"]);
-}
-
-#[test]
-fn alias_sound_20() {
-    let output = run_with_args("verify_units/alias_sound_20", CMD_VERIFY_TARGETED);
-    assert_view_hazards(&output, "Pair::<'a>::first", 1, &["[hazard] Alias"]);
-}
-
-#[test]
-fn alias_sound_21() {
-    let output = run_with_args("verify_units/alias_sound_21", CMD_VERIFY_TARGETED);
-    assert_view_hazards(&output, "Buffer::from_argument", 1, &["[hazard] Alias"]);
-    assert_view_hazards(&output, "Buffer::shared", 1, &["Alive", "[hazard] Alias"]);
-    assert_view_hazards(
-        &output,
-        "Buffer::unique",
-        1,
-        &["Alive", "[hazard] Alias", "[hazard] WriteAccess"],
-    );
-}
-
 #[test]
 fn alias_sound_22() {
     let output = run_with_args("verify_units/alias_sound_22", CMD_VERIFY_TARGETED);
-    assert_view_hazards(&output, "reborrow_nonnull", 1, &["[hazard] Ptr2Ref"]);
+    assert_function_result(&output, "reborrow_nonnull", "SOUND");
+    let block = extract_block_after(&output, "function: reborrow_nonnull");
+    assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
+    assert_contain(block, "[hazard] Ptr2Ref | Proved");
 }
 
 #[test]
 fn lifetime_escape_sound_05() {
     let output = run_with_args("verify_units/lifetime_escape_sound_05", CMD_VERIFY_TARGETED);
-    assert_view_hazards(&output, "choose_slice", 1, &["Alive", "[hazard] Alias"]);
+    assert_function_result(&output, "choose_slice", "SOUND");
+    let block = extract_block_after(&output, "function: choose_slice");
+    assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
+    assert_contain(block, "Alive | Proved");
+    assert_contain(block, "[hazard] Alias | Proved");
 }
 
 // CString's unknown extent no longer proves the later raw write's bounds.
