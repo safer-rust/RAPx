@@ -71,9 +71,9 @@ pub(super) fn show(path: &Path, fullscreen: bool) -> io::Result<()> {
             }
         }
         let prompt = match (keys.is_some(), width) {
-            (true, 56..) => "Log [↑/↓ line, ←/→ scroll, n/p page, q back]> ",
+            (true, 56..) => "Log [↑/↓ line, ←/→ scroll, n/p page, q main menu]> ",
             (true, _) => "Log [↑↓ ←→ n/p q]> ",
-            (false, 48..) => "Log [n next, p prev, h/l left/right, q back]> ",
+            (false, 48..) => "Log [n next, p prev, h/l left/right, q main menu]> ",
             (false, _) => "Log [n/p h/l q]> ",
         };
         write!(output, "{prompt}")?;

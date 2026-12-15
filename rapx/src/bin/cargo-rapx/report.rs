@@ -1,4 +1,5 @@
 //! Save the analysis output and show its summary in the launcher.
+use crate::screen::input::{Key, KeyInput};
 use rapx::util::dashboard::{
     Frame, LAUNCHER_HEADER_ENV, LauncherHeader, Line, PACKAGE_SCOPE_ENV, RUN_STARTED_ENV,
     SCREEN_LOCK, Tone, banner, panel, progress_rows,
@@ -19,7 +20,7 @@ mod log_view;
 
 pub(crate) struct Report {
     path: PathBuf,
-    title: String,
+    tool: &'static str,
     build_target: String,
     status: io::Result<ExitStatus>,
     cancelled: bool,
@@ -31,7 +32,7 @@ impl Report {
     pub(crate) fn run(
         command: &mut Command,
         workspace: &Path,
-        tool: &str,
+        tool: &'static str,
         package_scope: &str,
         build_target: Option<&str>,
         launcher: Option<&LauncherHeader>,
@@ -143,7 +144,7 @@ impl Report {
         }
         Ok(Self {
             path,
-            title: format!("{tool} results"),
+            tool,
             build_target,
             status,
             cancelled,
@@ -154,6 +155,10 @@ impl Report {
 
     pub(crate) fn succeeded(&self) -> bool {
         !self.cancelled && self.status.as_ref().is_ok_and(ExitStatus::success)
+    }
+
+    pub(crate) fn tool(&self) -> &'static str {
+        self.tool
     }
 
     pub(crate) fn log_path(&self) -> &Path {
@@ -177,8 +182,8 @@ impl Report {
         };
         (
             format!(
-                "{} · {}   {:.1}s elapsed",
-                self.title,
+                "{} results · {}   {:.1}s elapsed",
+                self.tool,
                 status.0,
                 self.elapsed.as_secs_f64()
             ),
@@ -222,6 +227,7 @@ impl Report {
         }
 
         let relative_path = self.relative_log(root);
+        let keys = KeyInput::enter()?;
         let mut index = 0;
         loop {
             let (width, height) = terminal_size();
@@ -255,17 +261,34 @@ impl Report {
             let mut output = io::stderr().lock();
             rows.truncate(height.saturating_sub(1));
             Frame::fullscreen().draw(&mut output, &rows)?;
-            write!(output, "Press Enter to return to the main menu > ")?;
+            let back = if keys.is_some() { "←/Enter" } else { "Enter" };
+            write!(output, "{back} back to main menu > ")?;
             output.flush()?;
             drop(output);
-            let mut input = String::new();
-            if io::stdin().read_line(&mut input)? == 0 {
-                return Ok(());
-            }
-            match input.trim() {
-                "" | "q" => return Ok(()),
-                "n" if page + 1 < pages => index = start + page_size,
-                "p" if page > 0 => index = start - page_size,
+            let key = if let Some(keys) = &keys {
+                match keys.read_text()? {
+                    Key::Byte(b'h') => Key::Left,
+                    Key::Byte(b'n') => Key::NextPage,
+                    Key::Byte(b'p') => Key::PreviousPage,
+                    // Leave q's following Enter in the results view, where it returns to the menu.
+                    key => key,
+                }
+            } else {
+                let mut input = String::new();
+                if io::stdin().read_line(&mut input)? == 0 {
+                    return Ok(());
+                }
+                match input.trim() {
+                    "" | "q" => Key::Quit,
+                    "n" => Key::NextPage,
+                    "p" => Key::PreviousPage,
+                    _ => Key::Other,
+                }
+            };
+            match key {
+                Key::Left | Key::Confirm | Key::Quit => return Ok(()),
+                Key::NextPage if page + 1 < pages => index = start + page_size,
+                Key::PreviousPage if page > 0 => index = start - page_size,
                 _ => {}
             }
         }

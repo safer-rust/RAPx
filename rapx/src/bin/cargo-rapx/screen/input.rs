@@ -60,16 +60,27 @@ impl KeyInput {
         if byte == b'\x1b' {
             byte = next()?.unwrap_or(4);
             if matches!(byte, b'[' | b'O') {
-                while let Some(last) = next()? {
+                let first = next()?;
+                let mut part = first;
+                let mut length = 0;
+                while let Some(last) = part {
                     if (b'@'..=b'~').contains(&last) {
                         return Ok(match last {
                             b'A' => Key::Up,
                             b'B' => Key::Down,
                             b'C' => Key::Right,
                             b'D' => Key::Left,
+                            b'~' if byte == b'[' && length == 1 && first == Some(b'5') => {
+                                Key::PreviousPage
+                            }
+                            b'~' if byte == b'[' && length == 1 && first == Some(b'6') => {
+                                Key::NextPage
+                            }
                             _ => Key::Other,
                         });
                     }
+                    length += 1;
+                    part = next()?;
                 }
                 return Ok(Key::Quit);
             }

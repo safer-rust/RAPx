@@ -112,12 +112,15 @@ fn select(
 ) -> io::Result<Option<Launch>> {
     let root = menu.root;
     let base = fullscreen.then_some(menu);
+    let failed_command = recent
+        .filter(|report| !report.succeeded())
+        .map(Report::tool);
     loop {
         show_main(output, menu, fullscreen, recent, notice.as_deref())?;
-        let label = if recent.is_some() {
-            "Command [1–5, r results, l log, q quit]"
-        } else {
-            "Command [1–5, q to quit]"
+        let label = match (failed_command, recent) {
+            (Some(_), _) => "Command [Enter choose again, 1–5, r results, l log, q quit]",
+            (_, Some(_)) => "Command [1–5, r results, l log, q quit]",
+            _ => "Command [1–5, q to quit]",
         };
         let Some(choice) = prompt(output, label)? else {
             return Ok(None);
@@ -125,8 +128,10 @@ fn select(
         if choice == "r"
             && let Some(report) = recent
         {
-            report.show_details(root.as_std_path(), fullscreen)?;
-            notice = None;
+            notice = report
+                .show_details(root.as_std_path(), fullscreen)
+                .err()
+                .map(|error| format!("Could not open analysis results: {error}"));
             continue;
         }
         if choice == "l"
@@ -143,9 +148,14 @@ fn select(
             .ok()
             .and_then(|n| n.checked_sub(1))
             .and_then(|i| COMMANDS.get(i));
-        if let Some((name, _)) =
-            numeric.or_else(|| COMMANDS.iter().find(|(name, _)| *name == choice))
-        {
+        let command = if choice.is_empty() {
+            failed_command
+        } else {
+            numeric
+                .or_else(|| COMMANDS.iter().find(|(name, _)| *name == choice))
+                .map(|(name, _)| *name)
+        };
+        if let Some(name) = command {
             match select_launch(output, menu, base, name, build_targets)? {
                 Choice::Selected(launch) => return Ok(Some(launch)),
                 Choice::Quit => return Ok(None),
@@ -183,6 +193,7 @@ fn select_launch(
                 "Workspace",
                 &workspace_labels,
                 workspace_index,
+                true,
             )? {
                 Choice::Selected(index) => workspace_index = index,
                 Choice::Back => return Ok(Choice::Back),
@@ -217,7 +228,7 @@ fn select_package(
     targets.extend(packages.iter().map(|package| package.name.to_string()));
     let mut target = if packages.len() == 1 { 1 } else { 0 };
     let (build_target, jobs) = 'package: loop {
-        match choose(output, base, "Analysis package", &targets, target)? {
+        match choose(output, base, "Analysis package", &targets, target, true)? {
             Choice::Selected(index) => target = index,
             Choice::Back => return Ok(Choice::Back),
             Choice::Quit => return Ok(Choice::Quit),
@@ -305,7 +316,7 @@ fn select_build_target(
     let custom = choices.len();
     choices.push("Enter another target".into());
     loop {
-        match choose(output, base, "Build target", &choices, default)? {
+        match choose(output, base, "Build target", &choices, default, false)? {
             Choice::Quit => return Ok(Choice::Quit),
             Choice::Back => return Ok(Choice::Back),
             Choice::Selected(0) => return Ok(Choice::Selected(String::new())),
@@ -630,6 +641,7 @@ fn choose(
     label: &str,
     choices: &[String],
     default: usize,
+    jump_by_initial: bool,
 ) -> io::Result<Choice<usize>> {
     let keys = if base.is_some() {
         KeyInput::enter()?
@@ -646,7 +658,7 @@ fn choose(
         let start = page * page_size;
         let mut rows = vec![label.to_owned()];
         for (index, choice) in choices.iter().enumerate().skip(start).take(page_size) {
-            let mark = if keys.is_some() && index == anchor {
+            let mark = if (keys.is_some() || jump_by_initial) && index == anchor {
                 "›"
             } else {
                 " "
@@ -654,8 +666,24 @@ fn choose(
             rows.push(format!("{mark}{:>3}  {choice}", index + 1));
         }
         if keys.is_some() {
+            let navigation = if jump_by_initial {
+                "↑/↓ move · A–Z jump · PgUp/PgDn · ← back · Enter select"
+            } else {
+                "↑/↓ move · n/p page · ← back · →/Enter select"
+            };
             rows.push(format!(
-                "Page {}/{} · ↑/↓ move · n/p page · ← back · →/Enter select",
+                "Page {}/{} · {navigation}",
+                page + 1,
+                choices.len().div_ceil(page_size),
+            ));
+        } else if jump_by_initial {
+            let paging = if choices.len() > page_size {
+                " · next/prev page"
+            } else {
+                ""
+            };
+            rows.push(format!(
+                "Page {}/{} · A–Z jump{paging} · Enter select · quit",
                 page + 1,
                 choices.len().div_ceil(page_size),
             ));
@@ -671,7 +699,15 @@ fn choose(
         if let Some(keys) = &keys {
             write!(output, "Select [{}]> {number}", anchor + 1)?;
             output.flush()?;
-            match keys.read()? {
+            let key = if jump_by_initial {
+                match keys.read_text()? {
+                    Key::Byte(byte) if byte.is_ascii_digit() => Key::Digit(char::from(byte)),
+                    key => key,
+                }
+            } else {
+                keys.read()?
+            };
+            match key {
                 Key::Quit => return Ok(Choice::Quit),
                 Key::Left => return Ok(Choice::Back),
                 Key::Right | Key::Confirm if number.is_empty() => {
@@ -688,7 +724,13 @@ fn choose(
                 Key::Backspace => {
                     number.pop();
                 }
-                Key::Other => {}
+                Key::Byte(byte) if byte.is_ascii_alphabetic() => {
+                    number.clear();
+                    if let Some(index) = next_by_initial(choices, anchor, byte) {
+                        anchor = index;
+                    }
+                }
+                Key::Byte(_) | Key::Other => {}
                 navigation => {
                     number.clear();
                     anchor = match navigation {
@@ -704,19 +746,54 @@ fn choose(
             }
             continue;
         }
-        let Some(choice) = prompt(output, &format!("Select [{}]", default + 1))? else {
+        let selected = if jump_by_initial { anchor } else { default };
+        let prompt_label = format!("Select [{}]", selected + 1);
+        let choice = if jump_by_initial {
+            prompt_line(output, &prompt_label)?.filter(|input| input != "quit")
+        } else {
+            prompt(output, &prompt_label)?
+        };
+        let Some(choice) = choice else {
             return Ok(Choice::Quit);
         };
-        match choice.as_str() {
-            "" => return Ok(Choice::Selected(default)),
-            "n" if start + page_size < choices.len() => anchor = start + page_size,
-            "p" if page > 0 => anchor = start - page_size,
+        match choice.as_bytes() {
+            b"" => return Ok(Choice::Selected(selected)),
+            b"n" if !jump_by_initial && start + page_size < choices.len() => {
+                anchor = start + page_size;
+            }
+            b"p" if !jump_by_initial && page > 0 => anchor = start - page_size,
+            b"next" if jump_by_initial => {
+                if start + page_size < choices.len() {
+                    anchor = start + page_size;
+                }
+            }
+            b"prev" if jump_by_initial => {
+                if page > 0 {
+                    anchor = start - page_size;
+                }
+            }
+            [initial] if jump_by_initial && initial.is_ascii_alphabetic() => {
+                if let Some(index) = next_by_initial(choices, anchor, *initial) {
+                    anchor = index;
+                }
+            }
             _ => match choice_index(&choice, choices.len()) {
                 Some(index) => return Ok(Choice::Selected(index)),
                 _ => notice = Some(format!("Enter a number from 1 to {}.", choices.len())),
             },
         }
     }
+}
+
+fn next_by_initial(choices: &[String], anchor: usize, initial: u8) -> Option<usize> {
+    (anchor + 1..choices.len())
+        .chain(0..=anchor)
+        .find(|&index| {
+            choices[index]
+                .as_bytes()
+                .first()
+                .is_some_and(|first| first.eq_ignore_ascii_case(&initial))
+        })
 }
 
 fn choice_index(value: &str, count: usize) -> Option<usize> {
@@ -803,12 +880,15 @@ fn show_main(
 }
 
 fn prompt(output: &mut impl Write, label: &str) -> io::Result<Option<String>> {
+    Ok(prompt_line(output, label)?.filter(|input| input != "q"))
+}
+
+fn prompt_line(output: &mut impl Write, label: &str) -> io::Result<Option<String>> {
     write!(output, "{label}> ")?;
     output.flush()?;
     let mut line = String::new();
     if io::stdin().read_line(&mut line)? == 0 {
         return Ok(None);
     }
-    let input = line.trim();
-    Ok((input != "q").then(|| input.to_owned()))
+    Ok(Some(line.trim().to_owned()))
 }
