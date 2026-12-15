@@ -83,9 +83,9 @@ impl PropertyChecker {
         &self,
         vm_state: &VmExecutor<'z3, 'tcx>,
         query: &QueryContext<'tcx>,
-        _property: &Property<'tcx>,
+        property: &Property<'tcx>,
     ) -> CheckResult {
-        match check_alias_vm(vm_state, query) {
+        match check_alias_vm(vm_state, query, property) {
             VmAliasResult::Proved => CheckResult::ProvedByRule,
             VmAliasResult::Failed(_msg) => CheckResult::Failed,
             VmAliasResult::Unknown => CheckResult::Unknown(UnknownReason::Unimplemented),

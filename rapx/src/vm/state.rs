@@ -160,7 +160,7 @@ pub(crate) struct Allocation<'z3, 'tcx> {
     pub element_ty: ElementTy<'tcx>,
     /// Pointer term licensed by an `Owning` precondition.
     pub owning: Option<Int<'z3>>,
-    /// Assumed live region for external allocations; `None` grants no lifetime.
+    /// Region guaranteed by a reference parameter or contract. `None` grants no lifetime.
     pub liveness: Option<Region<'tcx>>,
     /// Object and byte-range bounds licensed by contracts.
     pub bounds: Vec<AllocBoundFact<'z3, 'tcx>>,

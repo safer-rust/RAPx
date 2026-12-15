@@ -220,6 +220,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
 
         let (alloc_id, base) = self.allocate_typed_referent(pointee_ty);
+        // MIR erases the borrow region. Keep the signature's region on the
+        // referent so casts and copies into raw pointer fields preserve it.
+        if let Some(arg) =
+            super::liveness::fn_arg_ty(self.tcx, self.current_def_id(), local_idx - 1)
+            && let TyKind::Ref(region, _, _) = arg.kind_ref()
+            && !matches!(region.kind(), rustc_middle::ty::RegionKind::ReErased)
+        {
+            self.alloc_mut(alloc_id).liveness = Some(*region);
+        }
         let slice_elem_size = match pointee_ty.kind_ref() {
             TyKind::Slice(elem) => Some(self.size_of_ty(*elem)),
             _ => None,
