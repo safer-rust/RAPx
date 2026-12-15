@@ -21,6 +21,19 @@ fn assert_result_counts(output: &str, expected: [usize; 3]) {
 }
 
 #[test]
+fn annotated_loop_operations() {
+    let fixture = project_path("verify_units/loop_annotations_01");
+    let _lock = LockGuard::new(fixture.join(".rapx-test.lock"));
+    let result = Command::new("cargo")
+        .args(["test", "--lib", "--quiet"])
+        .current_dir(fixture)
+        .output()
+        .expect("run annotated loop cases");
+    assert!(result.status.success(), "{}\n{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");

@@ -1086,7 +1086,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         if let Some(ref filter) = self.config.filter.module_filter
             && !self.module_filter_matched
         {
-            rap_warn!("[rapx::verify] --module \"{filter}\" matched no functions in the crate");
+            rap_warn!("[rapx::verify] --module \"{filter}\" matched no verification targets");
         }
     }
 }
