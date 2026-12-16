@@ -618,6 +618,11 @@ sound_tests_multi! {
         "sound_written_pointer_array",
         "sound_pointer_array_cast_in_callee",
     ],
+    // A subslice has its own length, also after a reborrow in a generic callee.
+    inbound_sound_16: "verify_units/inbound_sound_16" => [
+        "sound_first_of_subslice",
+        "sound_checked_subslice",
+    ],
 }
 
 unsound_tests! {
@@ -683,6 +688,9 @@ unsound_tests_multi! {
     inbound_unsound_18: "verify_units/inbound_unsound_18" => [
         "unsound_written_pointer_array" => "InBound",
         "unsound_pointer_array_cast_in_callee" => "InBound",
+    ],
+    inbound_unsound_19: "verify_units/inbound_unsound_19" => [
+        "unsound_first_of_subslice" => "InBound",
     ],
 }
 

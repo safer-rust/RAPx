@@ -155,7 +155,11 @@ pub(crate) fn eval_ref<'tcx>(
                 into_raw_id: addr.facts.into_raw_id,
             },
             source: match state.local_value(place.local).map(|value| &value.source) {
-                Some(ValueSource::SliceLen(len)) if is_slice_ref && has_deref => {
+                // `&*p` keeps the length of `p`, also when the pointee type is an
+                // associated type such as `SliceIndex::Output`.
+                Some(ValueSource::SliceLen(len))
+                    if has_deref && (is_slice_ref || place.projection.len() == 1) =>
+                {
                     ValueSource::SliceLen(len.clone())
                 }
                 _ => {
