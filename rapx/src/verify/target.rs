@@ -942,7 +942,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         };
         // Built-in invariants are entry facts, but exit obligations only when
         // this function contains a checkable unsafe operation.
-        let type_invariants = build_type_invariants_for_fn_params(self.tcx, def_id);
+        let type_invariants = build_type_invariants_for_fn_params(self.tcx, def_id, body);
         target
             .caller_requires
             .extend(type_invariants.iter().cloned());

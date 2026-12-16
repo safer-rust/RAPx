@@ -4,7 +4,7 @@
 //! must satisfy. Unlike user-written `#[rapx::invariant]` struct invariants,
 //! these are generated automatically from the bundled `std-type-invariants.json`
 //! database, keyed by a normalized type path (e.g. `core::num::NonZero`) or by
-//! the built-in `[T]` slice key.
+//! the built-in `[T]` slice key and `&T` reference key.
 //!
 //! The results join declared invariants on a verification target. Their entry
 //! facts are synthesized by the VM's `init_parameters` and re-proved at return
@@ -16,6 +16,7 @@ use crate::def_ids::type_ids;
 use crate::util::{fn_info, mir_utils, name::public_def_path};
 use rustc_abi::FieldIdx;
 use rustc_hir::{def::DefKind, def_id::DefId};
+use rustc_middle::mir::{Body, Local};
 use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
 use syn::{Expr, Member};
 
@@ -29,24 +30,28 @@ use crate::contract::{
 };
 
 /// Instantiate built-in type invariants for a function's inputs and return type.
+/// The body of a target instance gives the instance's types, such as a known
+/// array length.
 pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
+    body: Option<&Body<'tcx>>,
 ) -> Vec<Property<'tcx>> {
     let fn_sig = tcx.instantiate_bound_regions_with_erased(tcx.fn_sig(def_id).skip_binder());
-    let inputs = fn_sig.inputs();
-    let output = fn_sig.output();
+    let local_ty = |local: usize, ty: Ty<'tcx>| {
+        body.map_or(ty, |body| body.local_decls[Local::from_usize(local)].ty)
+    };
     let mut results = Vec::new();
-    for (index, &param_ty) in inputs.iter().enumerate() {
+    for (index, &param_ty) in fn_sig.inputs().iter().enumerate() {
         results.extend(get_type_invariants_from_json(
             tcx,
-            param_ty,
+            local_ty(index + 1, param_ty),
             PlaceBase::Local(index + 1),
         ));
     }
     results.extend(get_type_invariants_from_json(
         tcx,
-        output,
+        local_ty(0, fn_sig.output()),
         PlaceBase::Return,
     ));
     results
@@ -171,9 +176,37 @@ pub(crate) fn get_type_invariants_from_json<'tcx>(
         }
         return results;
     }
+    // Likewise a returned array of known length. An array parameter is not
+    // split: the VM keeps no element values for an array of references.
+    if root == PlaceBase::Return
+        && let TyKind::Array(elem_ty, len) = ty.kind_ref()
+        && let Some(len) = len.try_to_target_usize(tcx)
+    {
+        let invariants = get_type_invariants_from_json(tcx, *elem_ty, root);
+        let mut results = Vec::new();
+        for index in 0..len as usize {
+            for mut property in invariants.iter().cloned() {
+                place::prefix_property_fields(&mut property, &[index]);
+                results.push(property);
+            }
+        }
+        return results;
+    }
     let db = get_std_type_invariants();
     let (type_path, elem_ty) = type_path_key(tcx, ty);
     let mut results = Vec::new();
+    // A returned reference has the `&T` invariants, whatever its pointee
+    // type. A reference parameter is kept live by the caller, and a slice
+    // reference has the fuller `[T]` entry instead.
+    if root == PlaceBase::Return
+        && let TyKind::Ref(_, pointee, _) = ty.kind_ref()
+        && !matches!(pointee.kind_ref(), TyKind::Slice(_))
+        && let Some(entries) = db.get("&T")
+    {
+        for entry in entries {
+            results.extend(instantiate(tcx, ty, None, root, entry));
+        }
+    }
     let zst_vec = ty
         .peel_refs()
         .ty_adt_def()

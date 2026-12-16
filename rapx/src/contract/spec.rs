@@ -290,7 +290,7 @@ static SPECS: &[PropertySpec] = &[
     ps(
         "Alive",
         PropertyKind::Alive,
-        &[&[Target, Target]],
+        &[&[Target], &[Target, Target]],
         ContractKind::Precond,
         "*{0} outlives '{1}",
     ),

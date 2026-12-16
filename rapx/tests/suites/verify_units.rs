@@ -606,6 +606,11 @@ sound_tests_multi! {
         "sound_copy_range_array",
         "sound_copy_inclusive_range_array",
     ],
+    // `assume_init` keeps the elements written into a `MaybeUninit` array.
+    inbound_sound_15: "verify_units/inbound_sound_15" => [
+        "sound_written_pointer_array",
+        "sound_pointer_array_cast_in_callee",
+    ],
 }
 
 unsound_tests! {
@@ -667,6 +672,10 @@ unsound_tests_multi! {
         "unsound_first_with_empty_ranges" => "InBound",
         "unsound_raw_slice_range_longer" => "InBound",
         "unsound_inclusive_start_past_end" => "InBound",
+    ],
+    inbound_unsound_18: "verify_units/inbound_unsound_18" => [
+        "unsound_written_pointer_array" => "InBound",
+        "unsound_pointer_array_cast_in_callee" => "InBound",
     ],
 }
 
@@ -935,6 +944,38 @@ fn alive_unsound_07() {
         "Alive | Failed",
     );
     assert_function_result(&output, name, "UNSOUND");
+}
+
+// A returned reference must still be live when the function returns.
+sound_tests_multi! {
+    alive_sound_05: "verify_units/alive_sound_05" => [
+        "sound_ref_to_param",
+        "sound_ref_to_constant",
+        "sound_local_ref_not_returned",
+    ],
+    // Each element of a returned array is checked.
+    alive_sound_06: "verify_units/alive_sound_06" => [
+        "sound_refs_in_array",
+        "sound_written_refs",
+        "sound_slices_in_array",
+    ],
+}
+
+unsound_tests_multi! {
+    alive_unsound_08: "verify_units/alive_unsound_08" => [
+        "unsound_ref_to_local" => "Alive",
+        "unsound_shared_ref_to_local" => "Alive",
+        "unsound_ref_to_local_in_tuple" => "Alive",
+    ],
+    alive_unsound_09: "verify_units/alive_unsound_09" => [
+        "unsound_refs_to_local_in_array" => "Alive",
+        "unsound_written_refs_to_local" => "Alive",
+    ],
+}
+
+// A slice in a returned array has the `[T]` invariants of a returned slice.
+unsound_weak_tests! {
+    alive_unsound_09_slices: "verify_units/alive_unsound_09" => "unsound_slices_of_local_in_array" => "Allocated",
 }
 
 // Alias

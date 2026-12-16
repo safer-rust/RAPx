@@ -410,6 +410,22 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
             }
         })
         .unwrap_or_default();
+    // Transmuting a `MaybeUninit<T>` value to `T`, as `assume_init` does,
+    // unwraps it: its fields are one level down in the wrapper. In a generic
+    // callee the types of the cast are type parameters, so the source is
+    // recognized by the type of its value.
+    if let Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, cast_ty) = rvalue
+        && matches!(state.value_of_operand(operand).ty.kind_ref(),
+            TyKind::Adt(def, _) if type_ids::is_maybe_uninit_type(def.did()))
+        && !matches!(cast_ty.kind_ref(),
+            TyKind::Adt(def, _) if type_ids::is_maybe_uninit_type(def.did()))
+    {
+        source_fields = source_fields
+            .into_iter()
+            .filter(|(path, _)| path.len() > 1 && path[0] == 0)
+            .map(|(path, value)| (path[1..].to_vec(), value))
+            .collect();
+    }
     if place.projection.is_empty() && source_place.is_none_or(|source| source.local != place.local)
     {
         state.invalidate_indexed_array(place.local);
