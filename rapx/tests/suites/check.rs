@@ -55,8 +55,7 @@ fn check_use_after_drop() {
         "drop_same_member_twice",
         "reinitialize_first_and_borrow_dropped_second",
     ] {
-        assert_contain(&output, &format!("Use-after-drop detected in function \"{function}\""));
-        assert_not_contain(&output, &format!("Use-after-free detected in function \"{function}\""));
+        assert_contain(&output, &format!("Use-after-free detected in function \"{function}\""));
     }
     for function in [
         "read_sibling_of_same_type",

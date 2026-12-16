@@ -315,26 +315,33 @@ fn collect_events<'tcx>(
             SafeDropEventKind::UseAfterDrop(drop_spot) => drop_spot,
             _ => drops.get(&event.alloc_id).copied().unwrap_or_default(),
         };
+        let bug = |bug_type, value_dropped| TyBug {
+            drop_spot,
+            trigger_info: trigger,
+            span: event.span,
+            bug_type,
+            value_dropped,
+        };
         let is_cleanup = body.basic_blocks[BasicBlock::from_usize(bb)].is_cleanup;
         let (kind, map) = match event.kind {
             SafeDropEventKind::DoubleFree if is_cleanup => {
                 (BugType::DoubleFree, &mut bugs.df_bugs_unwind)
             }
             SafeDropEventKind::DoubleFree => (BugType::DoubleFree, &mut bugs.df_bugs),
-            SafeDropEventKind::UseAfterFree => (BugType::UseAfterFree, &mut bugs.uaf_bugs),
-            SafeDropEventKind::UseAfterDrop(_) => (BugType::UseAfterDrop, &mut bugs.use_after_drop),
+            SafeDropEventKind::UseAfterFree | SafeDropEventKind::UseAfterDrop(_) => {
+                let value_dropped = matches!(event.kind, SafeDropEventKind::UseAfterDrop(_));
+                bugs.uaf_bugs
+                    .entry((event.local, value_dropped))
+                    .or_insert_with(|| bug(BugType::UseAfterFree, value_dropped));
+                continue;
+            }
             SafeDropEventKind::DanglingPointer if is_cleanup => {
                 (BugType::DanglingPointer, &mut bugs.dp_bugs_unwind)
             }
             SafeDropEventKind::DanglingPointer => (BugType::DanglingPointer, &mut bugs.dp_bugs),
             SafeDropEventKind::Drop => unreachable!(),
         };
-        map.entry(event.local).or_insert(TyBug {
-            drop_spot,
-            trigger_info: trigger,
-            span: event.span,
-            bug_type: kind,
-        });
+        map.entry(event.local).or_insert_with(|| bug(kind, false));
     }
 }
 
@@ -351,6 +358,5 @@ fn report<'tcx>(
     let span = tcx.def_span(def_id);
     bugs.df_bugs_output(body, name, span);
     bugs.uaf_bugs_output(body, name, span);
-    bugs.use_after_drop_output(body, name, span);
     bugs.dp_bug_output(body, name, span);
 }
