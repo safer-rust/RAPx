@@ -472,6 +472,7 @@ sound_tests! {
     nonnull_sound_06: "verify_units/nonnull_sound_06" => "sound_nonnull_wrapper_from_ref",
     nonnull_sound_07: "verify_units/nonnull_sound_07" => "sound_ref_cast_copy_chain",
     nonnull_sound_08: "verify_units/nonnull_sound_08" => "sound_nonnull_identity_result",
+    nonnull_sound_09: "verify_units/nonnull_sound_09" => "sound_no_std_nonnull_round_trip",
 }
 
 unsound_tests! {

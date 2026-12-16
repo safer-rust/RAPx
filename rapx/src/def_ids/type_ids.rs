@@ -13,6 +13,8 @@ use rustc_span::sym;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use super::std_definition_path;
+
 static TYPES: OnceLock<HashMap<DefId, StdAdtType>> = OnceLock::new();
 
 pub fn init(tcx: TyCtxt) {
@@ -114,7 +116,7 @@ fn classify_type(
     crate_name: &str,
     is_local: bool,
 ) -> Option<StdAdtType> {
-    let path = tcx.def_path_str(did);
+    let path = std_definition_path(tcx, did)?;
     let path = if is_local && !path.starts_with(&format!("{crate_name}::")) {
         format!("{crate_name}::{path}")
     } else {
@@ -133,7 +135,9 @@ fn classify_type(
         | "std::iter::Cloned"
         | "std::iter::Copied" => StdAdtType::BytePreservingIterAdapter,
         "core::iter::adapters::rev::Rev" | "std::iter::Rev" => StdAdtType::ReverseIterAdapter,
-        "core::ptr::non_null::NonNull" | "std::ptr::NonNull" => StdAdtType::NonNull,
+        "core::ptr::non_null::NonNull" | "core::ptr::NonNull" | "std::ptr::NonNull" => {
+            StdAdtType::NonNull
+        }
         "core::marker::PhantomPinned" | "std::marker::PhantomPinned" => StdAdtType::PhantomPinned,
         "core::ops::index_range::IndexRange"
         | "std::ops::index_range::IndexRange"

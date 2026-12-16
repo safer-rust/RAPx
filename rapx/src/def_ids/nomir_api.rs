@@ -8,10 +8,10 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
-use super::canonical_std_def_path;
+use super::std_definition_path;
 
 fn matches_path(tcx: TyCtxt<'_>, did: DefId, paths: &[&str]) -> bool {
-    let Some(name) = canonical_std_def_path(tcx, did) else {
+    let Some(name) = std_definition_path(tcx, did) else {
         return false;
     };
     paths.iter().any(|path| {

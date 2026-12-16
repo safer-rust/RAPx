@@ -6,7 +6,10 @@
 //! Do not depend on other RAPx modules.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{
+    Ty, TyCtxt, TyKind,
+    print::{with_no_trimmed_paths, with_no_visible_paths},
+};
 
 pub(crate) mod diagnostic_api;
 pub(crate) mod intrinsic_api;
@@ -17,6 +20,12 @@ pub(crate) mod type_ids;
 
 fn is_std_api(tcx: TyCtxt<'_>, did: DefId) -> bool {
     matches!(tcx.crate_name(did.krate).as_str(), "core" | "alloc" | "std")
+}
+
+/// Get a standard-library item's definition path without public re-exports.
+fn std_definition_path(tcx: TyCtxt<'_>, did: DefId) -> Option<String> {
+    is_std_api(tcx, did)
+        .then(|| with_no_visible_paths!(with_no_trimmed_paths!(tcx.def_path_str(did))))
 }
 
 /// Replace a displayed std-crate import alias with the crate's metadata name.
