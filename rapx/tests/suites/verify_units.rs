@@ -246,8 +246,11 @@ fn checkpoint_regression_01() {
         2,
         "{statics}"
     );
-    assert_contain(statics, "Align | Proved");
-    assert_contain(statics, "Align | Unknown");
+    for block in statics.split("unsafe checkpoint: bb0 -> static-mut-access").skip(1) {
+        let block = block.split("unsafe checkpoint:").next().unwrap();
+        assert_contain(block, "Allocated | Proved");
+        assert_contain(block, "Align | Proved");
+    }
     let auto_trait = extract_block_after(&output, "unsafe impl Send for PlainWriteWithAtomicRead");
     assert_contain(auto_trait, "verdict: UNSAFE");
     let mixed_update = extract_block_after(&output, "unsafe impl Send for PlainWriteWithAtomicUpdate");

@@ -18,6 +18,8 @@ pub(crate) use super::{
     },
 };
 use crate::compat::{FxHashMap, FxHashSet};
+use crate::def_ids::other_api;
+use crate::util::mir_utils;
 
 /// Reserved field-path index for array repeats, not a valid element bound.
 pub(crate) const ARRAY_INDEX_MAX: usize = usize::MAX;
@@ -334,7 +336,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .any(|transfer| transfer.alloc_id == root && transfer.remaining_shares > 0)
     }
 
-    pub(crate) fn begin_ownership_transfer(&mut self, local: Local, owner: DefId) {
+    pub(crate) fn begin_ownership_transfer(&mut self, local: Local, owner: DefId, callee: DefId) {
         let Some(alloc_id) = self
             .local_value(local)
             .and_then(|value| value.provenance_alloc_id())
@@ -349,6 +351,13 @@ impl<'tcx> VmExecutor<'tcx> {
         });
         if let Some(mut value) = self.local_value(local).cloned() {
             value.facts.into_raw_id = Some(id);
+            if other_api::is_shared_owner_into_raw(self.tcx, callee)
+                && let Some(pointee) = mir_utils::pointee_ty(value.ty)
+            {
+                // A standard shared owner's raw result points to its payload.
+                // The payload is aligned even when the input owner was symbolic.
+                value.facts.align_n = Some(self.align_sym(pointee));
+            }
             self.set_local(local, value);
         }
     }

@@ -53,7 +53,7 @@ pub(crate) fn visit<'tcx>(
         func,
         args,
         body,
-        &call_summary::VerifierCallSemantics,
+        &call_summary::VerifierCallSemantics::Dependencies,
     );
 
     if call_summary::effects::is_unmodeled_intrinsic(tcx, mir_utils::dep_callee_def_id(func)) {

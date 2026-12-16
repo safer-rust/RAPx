@@ -512,7 +512,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 init: base.facts.init,
                 into_raw_id: base.facts.into_raw_id,
             },
-            source: ValueSource::None,
+            source: match base.source {
+                ValueSource::ExternalStatic(def_id) => ValueSource::ExternalStatic(def_id),
+                _ => ValueSource::None,
+            },
         };
         self.set_local(dest, val);
     }

@@ -380,7 +380,8 @@ fn scan_type<'tcx>(
         match ty.kind_ref() {
             TyKind::Adt(adt, args) => {
                 pending.extend(
-                    adt.all_fields().map(|field| (mir_utils::field_ty(tcx, field, args), next)),
+                    adt.all_fields()
+                        .map(|field| (mir_utils::field_ty(tcx, field, args), next)),
                 );
                 pending.extend(args.types().map(|ty| (ty, next)));
             }
@@ -389,7 +390,9 @@ fn scan_type<'tcx>(
             | TyKind::Slice(inner)
             | TyKind::Array(inner, _) => pending.push_back((*inner, next)),
             TyKind::Tuple(types) => pending.extend(types.iter().map(|ty| (ty, next))),
-            TyKind::Param(param) if !param_bound_is_satisfied(tcx, impl_def_id, *param, is_sync) => {
+            TyKind::Param(param)
+                if !param_bound_is_satisfied(tcx, impl_def_id, *param, is_sync) =>
+            {
                 result = result.join(Contains::Maybe);
             }
             _ => {}

@@ -18,7 +18,21 @@ use crate::util::resolve;
 
 use super::{CallEffect, effects, function_var};
 
-pub(crate) struct VerifierCallSemantics;
+pub(crate) enum VerifierCallSemantics {
+    Dependencies,
+    WritePermissions,
+}
+
+impl VerifierCallSemantics {
+    /// Safe standard atomic methods have permission to modify their receiver's
+    /// atomic storage. Their memory effects still matter to dependency analysis.
+    pub(crate) fn has_atomic_write_permission(tcx: TyCtxt<'_>, callee: DefId) -> bool {
+        other_api::is_atomic_update_method(tcx, callee)
+            && !tcx.fn_sig(callee).skip_binder().safety().is_unsafe()
+            // A callback can touch memory beyond the atomic receiver.
+            && tcx.item_name(callee).as_str() != "fetch_update"
+    }
+}
 
 impl CallSemantics for VerifierCallSemantics {
     fn special_dependencies<'tcx>(
@@ -78,6 +92,10 @@ impl WriteSemantics for VerifierCallSemantics {
         body: &Body<'tcx>,
     ) -> Option<Vec<usize>> {
         let callee = helpers::dep_callee_def_id(func)?;
+        if matches!(self, Self::WritePermissions) && Self::has_atomic_write_permission(tcx, callee)
+        {
+            return Some(Vec::new());
+        }
         self.special_dependencies(tcx, caller, callee, func, args, body)
             .map(|summary| summary.write_args)
     }

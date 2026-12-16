@@ -1589,7 +1589,8 @@ fn terminator_invalidates_vec_owner<'tcx>(
     let TerminatorKind::Call { func, args, .. } = terminator else {
         return false;
     };
-    let writes = call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func);
+    let writes =
+        call_write::callsite_write_args(&VerifierCallSemantics::Dependencies, tcx, caller, func);
     args.iter().enumerate().any(|(index, arg)| {
         if !writes.as_ref().is_none_or(|writes| writes.contains(&index)) {
             return false;

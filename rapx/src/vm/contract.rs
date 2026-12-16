@@ -23,7 +23,10 @@ use crate::{
         },
         type_invariants::get_type_invariants_from_json,
     },
-    def_ids::type_ids,
+    def_ids::{
+        lang_api::{self, LangItem},
+        type_ids,
+    },
     limit::{ARRAY_LENGTH_LIMIT, MAX_FIELD_DEPTH},
     util::mir_utils,
     vm::{
@@ -1730,6 +1733,48 @@ impl<'tcx> VmExecutor<'tcx> {
         self.assert_invariants_on_local(destination, invariants);
         self.assert_nested_bounded_init_invariants_for_value(destination, ty);
         self.assert_initialized_pointee_invariants(destination);
+    }
+
+    /// Establish the invariants of owned fields in a by-value input parameter.
+    pub(crate) fn assert_nested_input_invariants(&mut self, local: Local, ty: Ty<'tcx>) {
+        self.assert_owned_field_invariants(local, ty, &mut Vec::new());
+    }
+
+    fn assert_owned_field_invariants(
+        &mut self,
+        local: Local,
+        ty: Ty<'tcx>,
+        fields: &mut Vec<usize>,
+    ) {
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return;
+        };
+        // These wrappers can hold values whose pointees are no longer live.
+        if fields.len() >= MAX_FIELD_DEPTH
+            || !adt.is_struct()
+            || lang_api::matches(self.tcx, adt.did(), LangItem::ManuallyDrop)
+            || lang_api::matches(self.tcx, adt.did(), LangItem::MaybeDangling)
+        {
+            return;
+        }
+        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
+            let field_ty = mir_utils::field_ty(self.tcx, field, args);
+            if !matches!(field_ty.kind(), TyKind::Adt(inner, _) if inner.is_struct()) {
+                continue;
+            }
+            fields.push(index);
+            let invariants = get_type_invariants_from_json(
+                self.tcx,
+                field_ty,
+                PlaceBase::Local(local.as_usize()),
+            );
+            if invariants.is_empty() {
+                self.assert_owned_field_invariants(local, field_ty, fields);
+            } else {
+                self.assert_invariants_on_local_at(local, fields, invariants);
+            }
+            fields.pop();
+        }
     }
 
     /// Return unconditional invariants that relate an allocation to its initialized prefix.

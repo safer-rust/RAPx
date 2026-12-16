@@ -5,8 +5,9 @@ use crate::compat::TyKindRef as _;
 use std::cell::{Ref, RefCell};
 
 use crate::def_ids::type_ids;
-use crate::util::mir_utils;
-use rustc_abi::VariantIdx;
+use crate::limit::MAX_FIELD_DEPTH;
+use crate::util::{mir_scan, mir_utils};
+use rustc_abi::{BackendRepr, VariantIdx};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, ProjectionElem},
@@ -2590,6 +2591,55 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(value)
     }
 
+    /// Give each mutable static a stable allocation without assuming its current value.
+    pub(crate) fn materialize_mutable_static(&mut self, def_id: DefId) {
+        if self.path_state.static_allocs.contains_key(&def_id) {
+            return;
+        }
+        let object_ty = self.tcx.type_of(def_id).skip_binder();
+        let size = self.size_of_ty(object_ty);
+        let align = self.align_sym(object_ty);
+        let (alloc_id, _) =
+            self.allocate_with_kind(self.int(size), align, Some(object_ty), AllocKind::Object);
+        self.path_state.static_allocs.insert(def_id, alloc_id);
+        self.content_mut(alloc_id).facts.init = self
+            .fully_initialized_type_size(object_ty, MAX_FIELD_DEPTH)
+            .is_some();
+    }
+
+    /// Return the byte size only when every valid value initializes all its bytes.
+    /// In particular, a static's declared type may allow uninitialized fields or padding.
+    fn fully_initialized_type_size(&self, ty: Ty<'tcx>, depth: usize) -> Option<u64> {
+        let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty)?;
+        let size = layout.size.bytes();
+        if size == 0 {
+            return Some(0);
+        }
+        if let BackendRepr::Scalar(scalar) = layout.backend_repr {
+            return (!scalar.is_uninit_valid() && scalar.size(&self.tcx).bytes() == size)
+                .then_some(size);
+        }
+        let depth = depth.checked_sub(1)?;
+        let field_size = |field| self.fully_initialized_type_size(field, depth);
+        let initialized = match ty.kind_ref() {
+            TyKind::Array(element, len) => {
+                field_size(*element)? * len.try_to_target_usize(self.tcx)?
+            }
+            TyKind::Tuple(fields) => fields
+                .iter()
+                .try_fold(0, |sum, field| Some(sum + field_size(field)?))?,
+            TyKind::Adt(adt, args) if adt.is_struct() => adt
+                .non_enum_variant()
+                .fields
+                .iter()
+                .try_fold(0, |sum, field| {
+                    Some(sum + field_size(mir_utils::field_ty(self.tcx, field, args))?)
+                })?,
+            _ => return None,
+        };
+        (initialized == size).then_some(size)
+    }
+
     /// Extract a VmValue from a MIR operand.
     pub(crate) fn value_of_operand(&self, operand: &Operand<'tcx>) -> VmValue<'tcx> {
         match operand {
@@ -2609,6 +2659,37 @@ impl<'tcx> VmExecutor<'tcx> {
                 value
             }
             Operand::Constant(constant) => {
+                if let Some((def_id, byte_offset)) = mir_scan::static_pointer(self.tcx, constant) {
+                    let ty = constant.const_.ty();
+                    let offset = self.int(byte_offset);
+                    if self.tcx.is_foreign_item(def_id) {
+                        let base = Int::new_const(format!(
+                            "extern_static_{:?}",
+                            self.tcx.def_path_hash(def_id)
+                        ));
+                        let mut value = VmValue::new(&base + &offset, ty);
+                        value.source = ValueSource::ExternalStatic(def_id);
+                        return value;
+                    }
+                    if let Some(&alloc_id) = self.path_state.static_allocs.get(&def_id) {
+                        return VmValue {
+                            z3_term: &self.alloc(alloc_id).base + &offset,
+                            ty,
+                            provenance: Some(Provenance {
+                                alloc_id,
+                                offset,
+                                offset_kind: None,
+                            }),
+                            facts: ValueFacts {
+                                non_null: byte_offset == 0,
+                                init: true,
+                                in_bounds: byte_offset == 0,
+                                ..Default::default()
+                            },
+                            source: ValueSource::None,
+                        };
+                    }
+                }
                 let text = format!("{:?}", constant.const_);
                 // `size_of::<T>()` / `align_of::<T>()` lower to the
                 // `SizedTypeProperties::SIZE`/`::ALIGN` associated consts for a

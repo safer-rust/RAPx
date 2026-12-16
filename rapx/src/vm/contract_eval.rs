@@ -189,7 +189,8 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             ContractExpr::StrongRefCount { ptr, field_path } => {
                 let query = query?;
-                let owner_ty = crate::util::name::get_adt_self_ty(self.tcx, query.callee?)?;
+                let callee = query.callee?;
+                let owner_ty = crate::util::name::get_adt_self_ty(self.tcx, callee)?;
                 let value = self.eval_contract_expr_to_value(Some(query), ptr)?;
                 let value = self.resolve_pointer_provenance(value);
                 self.strong_ref_count_at(&value, owner_ty, field_path)

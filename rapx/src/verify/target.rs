@@ -563,6 +563,9 @@ fn call_write_access_properties<'tcx>(
     func: &Operand<'tcx>,
     arg_count: usize,
 ) -> Vec<Property<'tcx>> {
+    if VerifierCallSemantics::has_atomic_write_permission(tcx, callee) {
+        return Vec::new();
+    }
     let effects = effects::lookup_effect(tcx, caller, Some(callee), func).unwrap_or_default();
     let mut writes: HashSet<usize> = effects.iter().flat_map(CallEffect::written_args).collect();
     if let Some(index) = call_write::write_target_arg(tcx, Some(callee)) {
@@ -570,8 +573,13 @@ fn call_write_access_properties<'tcx>(
     }
     if writes.is_empty() {
         writes.extend(
-            call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func)
-                .unwrap_or_default(),
+            call_write::callsite_write_args(
+                &VerifierCallSemantics::WritePermissions,
+                tcx,
+                caller,
+                func,
+            )
+            .unwrap_or_default(),
         );
     }
     // A call that returns `&mut` from a raw-pointer argument

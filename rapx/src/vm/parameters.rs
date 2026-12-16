@@ -55,6 +55,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
                         self.materialize_struct(local);
                         self.init_slice_iter_param(local);
+                        if !has_json_type_invariants(self.tcx, ty) {
+                            self.assert_nested_input_invariants(local, ty);
+                        }
                         self.assert_value_invariants(local);
                     }
                     TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),

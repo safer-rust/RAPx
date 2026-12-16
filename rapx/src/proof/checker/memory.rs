@@ -514,6 +514,12 @@ impl PropertyChecker {
             if value.z3_term.simplify().as_u64() == Some(0) {
                 return CheckResult::Failed;
             }
+            if let ValueSource::ExternalStatic(def_id) = value.source {
+                return CheckResult::Unknown(UnknownReason::UnsupportedMir(vec![format!(
+                    "linked definition unavailable for extern static {}",
+                    vm_state.tcx.def_path_str(def_id)
+                )]));
+            }
             if value.z3_term.to_string().contains("const_") {
                 return CheckResult::Failed;
             }

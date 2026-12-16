@@ -109,6 +109,19 @@ pub(crate) fn is_slice_len(tcx: TyCtxt<'_>, did: DefId) -> bool {
     })
 }
 
+/// Identify the standard functions returning a pointer to an owned shared payload.
+pub(crate) fn is_shared_owner_into_raw(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.item_name(did).as_str() == "into_raw"
+        && tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
+            tcx.type_of(impl_id)
+                .skip_binder()
+                .ty_adt_def()
+                .is_some_and(|adt| {
+                    type_ids::is_std_arc(adt.did()) || type_ids::is_std_rc(adt.did())
+                })
+        })
+}
+
 /// Raw-pointer argument of the standard `Rc`/`Arc` reconstruction and strong-count APIs.
 pub(crate) fn shared_owner_raw_arg(tcx: TyCtxt<'_>, did: DefId) -> Option<usize> {
     if !is_std_api(tcx, did)
@@ -206,6 +219,15 @@ pub fn is_nonnull_dangling(tcx: TyCtxt<'_>, did: DefId) -> bool {
 /// Identify `ManuallyDrop::drop` so verification and slicing preserve its
 /// explicit lifetime-ending effect.
 pub fn is_manually_drop(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_manually_drop_method(tcx, did, "drop")
+}
+
+/// Identify the standard operation that takes the wrapped value by value.
+pub(crate) fn is_manually_drop_into_inner(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_manually_drop_method(tcx, did, "into_inner")
+}
+
+fn is_manually_drop_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
     let Some(impl_id) = tcx.inherent_impl_of_assoc(did) else {
         return false;
     };
@@ -213,7 +235,7 @@ pub fn is_manually_drop(tcx: TyCtxt<'_>, did: DefId) -> bool {
     let self_ty = self_ty.skip_norm_wip();
     matches!(self_ty.kind(), TyKind::Adt(adt, _)
         if tcx.is_lang_item(adt.did(), lang_api::LangItem::ManuallyDrop))
-        && tcx.item_name(did).as_str() == "drop"
+        && tcx.item_name(did).as_str() == name
 }
 
 /// Identify `drop`, `drop_in_place`, and `ManuallyDrop::drop`. Slicing keeps
@@ -232,30 +254,30 @@ pub(crate) fn is_atomic_update_method(tcx: TyCtxt<'_>, did: DefId) -> bool {
     let Some(adt) = tcx.type_of(impl_id).skip_binder().ty_adt_def() else {
         return false;
     };
-    let owner = tcx.def_path_str(adt.did());
-    (owner.starts_with("core::sync::atomic::Atomic")
-        || owner.starts_with("std::sync::atomic::Atomic"))
-        && matches!(
-            tcx.item_name(did).as_str(),
-            "store"
-                | "swap"
-                | "compare_exchange"
-                | "compare_exchange_weak"
-                | "fetch_add"
-                | "fetch_sub"
-                | "fetch_and"
-                | "fetch_nand"
-                | "fetch_or"
-                | "fetch_xor"
-                | "fetch_not"
-                | "fetch_update"
-                | "fetch_max"
-                | "fetch_min"
-                | "fetch_ptr_add"
-                | "fetch_ptr_sub"
-                | "fetch_byte_add"
-                | "fetch_byte_sub"
-        )
+    super::canonical_std_def_path(tcx, adt.did()).is_some_and(|owner| {
+        owner.starts_with("core::sync::atomic::Atomic")
+            || owner.starts_with("std::sync::atomic::Atomic")
+    }) && matches!(
+        tcx.item_name(did).as_str(),
+        "store"
+            | "swap"
+            | "compare_exchange"
+            | "compare_exchange_weak"
+            | "fetch_add"
+            | "fetch_sub"
+            | "fetch_and"
+            | "fetch_nand"
+            | "fetch_or"
+            | "fetch_xor"
+            | "fetch_not"
+            | "fetch_update"
+            | "fetch_max"
+            | "fetch_min"
+            | "fetch_ptr_add"
+            | "fetch_ptr_sub"
+            | "fetch_byte_add"
+            | "fetch_byte_sub"
+    )
 }
 
 /// Identify `*const T::align_offset` and `*mut T::align_offset` for their call

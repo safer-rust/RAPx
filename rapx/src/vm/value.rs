@@ -2,6 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BinOp, Local},
     ty::{Mutability, Ty, TyCtxt, TyKind},
@@ -188,6 +189,8 @@ pub(crate) enum ValueSource {
     ConstBytes(Vec<u8>),
     /// Length metadata carried by a slice pointer or reference.
     SliceLen(Int),
+    /// Address derived from an extern static whose linked definition is unavailable.
+    ExternalStatic(DefId),
     /// A compile-time `offset_of!` field offset.
     FieldOffset,
     /// Original pointer relation for address checks; integer arithmetic grants no provenance.

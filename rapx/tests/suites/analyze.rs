@@ -400,7 +400,12 @@ fn scan_raw_ptr_deref() {
 #[test]
 fn scan_static_mut() {
     let output = run_with_args("analyze/safetyflow_static_mut", CMD_VERIFY_SCAN);
-    assert_contain(&output, "[rapx::verify] function: main");
-    assert_contain(&output, "Unknown");
-    assert_contain(&output, "UNSOUND");
+    assert_function_result(&output, "main", "SOUND");
+    let main = extract_block_after(&output, "function: main");
+    let (_, access) = main
+        .split_once("-> static-mut-access")
+        .expect("mutable static access checkpoint");
+    let access = access.split("unsafe checkpoint:").next().unwrap();
+    assert_contain(access, "Allocated | Proved");
+    assert_contain(access, "Align | Proved");
 }

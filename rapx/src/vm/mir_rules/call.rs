@@ -563,10 +563,11 @@ impl<'tcx> VmExecutor<'tcx> {
         method_call: Option<super::super::method_cache::MethodSnapshot<'tcx>>,
     ) {
         let callee = site.callee;
-        if let Some(owner) = callee.and_then(|id| {
-            crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, id)
-        }) {
-            self.begin_ownership_transfer(site.destination, owner);
+        if let Some(callee) = callee
+            && let Some(owner) =
+                crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
+        {
+            self.begin_ownership_transfer(site.destination, owner, callee);
         }
         let destination = site.destination;
         if let Some(callee) = callee {

@@ -1,9 +1,12 @@
 //! Fixed execution policy and target shared by VM consumers.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::Body, ty::TyCtxt};
+use rustc_middle::{
+    mir::{Body, ConstOperand, Location, visit::Visitor},
+    ty::TyCtxt,
+};
 
-use crate::contract::Property;
+use crate::{compat::FxHashSet, contract::Property, util::mir_scan};
 
 use super::{VmExecutor, constructor_policy::ConstructorMirMode};
 
@@ -28,6 +31,7 @@ pub(crate) struct VmSession<'tcx> {
     target: DefId,
     body: Option<&'tcx Body<'tcx>>,
     policy: ExecutionPolicy,
+    mutable_statics: FxHashSet<DefId>,
 }
 
 impl<'tcx> VmSession<'tcx> {
@@ -37,11 +41,22 @@ impl<'tcx> VmSession<'tcx> {
         body: Option<&'tcx Body<'tcx>>,
         policy: ExecutionPolicy,
     ) -> Self {
+        let mut statics = MutableStatics {
+            tcx,
+            definitions: FxHashSet::default(),
+        };
+        if let Some(body) = body.or_else(|| {
+            tcx.is_mir_available(target)
+                .then(|| tcx.optimized_mir(target))
+        }) {
+            statics.visit_body(body);
+        }
         Self {
             tcx,
             target,
             body,
             policy,
+            mutable_statics: statics.definitions,
         }
     }
 
@@ -53,6 +68,11 @@ impl<'tcx> VmSession<'tcx> {
             state.enable_memory_events();
         }
         state.init_parameters();
+        // A checkpoint can query the constant address before executing the
+        // assignment or call that mentions it.
+        for &def_id in &self.mutable_statics {
+            state.materialize_mutable_static(def_id);
+        }
         state.assume_required_const_alignments();
         for property in entry_facts {
             if !state.execution_status().can_continue() {
@@ -61,5 +81,21 @@ impl<'tcx> VmSession<'tcx> {
             state.assert_contract_fact(property);
         }
         state
+    }
+}
+
+struct MutableStatics<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    definitions: FxHashSet<DefId>,
+}
+
+impl<'tcx> Visitor<'tcx> for MutableStatics<'tcx> {
+    fn visit_const_operand(&mut self, operand: &ConstOperand<'tcx>, _: Location) {
+        if let Some((def_id, _)) = mir_scan::static_pointer(self.tcx, operand)
+            && self.tcx.is_mutable_static(def_id)
+            && !self.tcx.is_foreign_item(def_id)
+        {
+            self.definitions.insert(def_id);
+        }
     }
 }

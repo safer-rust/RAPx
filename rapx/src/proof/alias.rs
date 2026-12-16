@@ -1238,11 +1238,20 @@ fn check_read_memory_alias<'tcx>(
             .and_then(|ty| ty.ty_adt_def())
             .is_some_and(|adt| lang_api::matches(tcx, adt.did(), lang_api::LangItem::ManuallyDrop))
     {
-        if let Some((local, _)) = vm_state.local_allocations().find(|&(_, id)| id == root)
-            && let Some(&source) = mir_utils::operand_mir_place(origin_arg)
-            && read_memory::source_is_abandoned(tcx, query, local, source)
-        {
-            return VmAliasResult::Proved;
+        if let Some((local, _)) = vm_state.local_allocations().find(|&(_, id)| id == root) {
+            if let Some(provenance) = &origin_val.provenance
+                && vm_state.storage_location(id, &provenance.offset).1.as_u64() == Some(0)
+                && read_memory::both_copies_are_dropped(tcx, query, local)
+            {
+                return VmAliasResult::Failed(
+                    "both copies from ptr::read release the same Box".into(),
+                );
+            }
+            if let Some(&source) = mir_utils::operand_mir_place(origin_arg)
+                && read_memory::source_is_abandoned(tcx, query, local, source)
+            {
+                return VmAliasResult::Proved;
+            }
         }
         return VmAliasResult::Unknown;
     }

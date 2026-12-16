@@ -425,7 +425,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if let Some(owner) =
                 crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
             {
-                self.begin_ownership_transfer(Local::from_usize(dest), owner);
+                self.begin_ownership_transfer(Local::from_usize(dest), owner, callee);
             }
             if ret_inner_uninit
                 && let Some(&dest_id) = self

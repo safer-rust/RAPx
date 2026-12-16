@@ -25,10 +25,12 @@ pub(crate) fn eval_use<'tcx>(
     operand: &Operand<'tcx>,
 ) -> VmValue<'tcx> {
     if let Operand::Constant(constant) = operand
-        && let Some(static_id) = constant.check_static_ptr(state.tcx)
+        && let Some((static_id, _)) = mir_scan::static_pointer(state.tcx, constant)
         && state.tcx.is_mutable_static(static_id)
+        && !state.tcx.is_foreign_item(static_id)
     {
-        return eval_global_static_ptr(state, place, static_id);
+        state.materialize_mutable_static(static_id);
+        return state.value_of_operand(operand);
     }
     let mut val = state.value_of_operand(operand);
     if let rustc_middle::mir::Operand::Constant(c) = operand
@@ -229,6 +231,15 @@ pub(crate) fn eval_raw_ptr<'tcx>(
     place: &Place<'tcx>,
 ) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
+    // Taking the raw address of a dereferenced symbol preserves that pointer.
+    if matches!(&place.projection[..], [ProjectionElem::Deref])
+        && let Some(pointer) = state.local_value(place.local)
+        && matches!(pointer.source, ValueSource::ExternalStatic(_))
+    {
+        let mut pointer = pointer.clone();
+        pointer.ty = dest_ty;
+        return pointer;
+    }
     if let Some(addr) = state.address_of_place(place) {
         let alloc_align = state.alloc_align_of(&addr);
         let source_align = (place.projection.len() == 1
@@ -700,6 +711,12 @@ pub(crate) fn eval_cast<'tcx>(
         },
         source: match (&unsized_array_len, &src_val.source) {
             (Some(len), _) => ValueSource::SliceLen(len.clone()),
+            (_, ValueSource::ExternalStatic(_))
+                if src_is_ptr
+                    && matches!(cast_ty.kind_ref(), TyKind::RawPtr(..) | TyKind::Ref(..)) =>
+            {
+                src_val.source.clone()
+            }
             _ if src_is_ptr && dest_is_int => src_val
                 .provenance
                 .as_ref()
@@ -1053,43 +1070,6 @@ pub(crate) fn eval_fresh_value<'tcx>(
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let term = Int::fresh_const(name);
     VmValue::new(term, dest_ty)
-}
-
-/// Give each mutable static a stable allocation without assuming its current value.
-fn eval_global_static_ptr<'tcx>(
-    state: &mut VmExecutor<'tcx>,
-    dest_place: &Place<'tcx>,
-    def_id: DefId,
-) -> VmValue<'tcx> {
-    let pointer_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
-    let object_ty = state.tcx.type_of(def_id).skip_binder();
-    let (alloc_id, base) = if let Some(&alloc_id) = state.path_state.static_allocs.get(&def_id) {
-        (alloc_id, state.alloc(alloc_id).base.clone())
-    } else {
-        let size = state.size_of_ty(object_ty);
-        let align = state.align_sym(object_ty);
-        let (alloc_id, base) =
-            state.allocate_with_kind(state.int(size), align, Some(object_ty), AllocKind::Object);
-        state.path_state.static_allocs.insert(def_id, alloc_id);
-        state.content_mut(alloc_id).facts.init = true;
-        (alloc_id, base)
-    };
-    VmValue {
-        z3_term: base,
-        ty: pointer_ty,
-        provenance: Some(Provenance {
-            alloc_id,
-            offset: state.int(0),
-            offset_kind: None,
-        }),
-        facts: ValueFacts {
-            non_null: true,
-            init: true,
-            in_bounds: true,
-            ..Default::default()
-        },
-        source: ValueSource::None,
-    }
 }
 
 pub(crate) fn eval_thread_local_ref<'tcx>(
