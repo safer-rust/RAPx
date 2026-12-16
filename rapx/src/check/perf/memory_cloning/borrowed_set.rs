@@ -18,7 +18,8 @@ use crate::{
     util::resolve,
     vm::{
         constructor_policy::ConstructorMirMode,
-        session::{ExecutionPolicy, VmSession, new_z3_context},
+        session::{ExecutionPolicy, VmSession},
+        solver::with_solver_context,
     },
 };
 use rustc_hir::def_id::DefId;
@@ -32,7 +33,7 @@ use rustc_middle::{
 use std::collections::{BTreeSet, VecDeque};
 use z3::{
     Sort,
-    ast::{Array, Ast, Bool, Int},
+    ast::{Array, Bool, Int},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,53 +231,47 @@ pub(super) fn prove<'tcx>(
         return None;
     }
 
-    let context = new_z3_context();
-    let vm = VmSession::new(
-        &context,
-        tcx,
-        caller,
-        None,
-        ExecutionPolicy {
-            constructors: ConstructorMirMode::Default,
-            memory_events: false,
-        },
-    )
-    .initial_state(&[]);
-    let checks = PropertyCache::default();
-    let source = vm.value_of_operand(&Operand::Copy(Place::from(Local::from_usize(1))));
-    // The grammar above never permits mutating this source or handing it
-    // to an unknown callee. String has no interior mutation through &String.
-    if !source.facts.init || !source.facts.read_only || source.provenance.is_none() {
-        return None;
-    }
-    let index = Sort::int(&context);
-    let member = Sort::bool(&context);
-    let owned = Array::fresh_const(&context, "owned_contents", &index, &member);
-    let borrowed = Array::fresh_const(&context, "borrowed_contents", &index, &member);
-    let own_key = Int::fresh_const(&context, "cloned_content");
-    let borrowed_key = Int::fresh_const(&context, "source_content");
-    let present = Bool::from_bool(&context, true);
-    // A key denotes a string-content equivalence class, not its address.
-    // Clone + source stability supplies key equality; new supplies empty
-    // related sets. Insert preserves both contents and its boolean result.
-    let premise = Bool::and(
-        &context,
-        &[&owned._eq(&borrowed), &own_key._eq(&borrowed_key)],
-    );
-    let step = Bool::and(
-        &context,
-        &[
+    with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+        let vm = VmSession::new(
+            tcx,
+            caller,
+            None,
+            ExecutionPolicy {
+                constructors: ConstructorMirMode::Default,
+                memory_events: false,
+            },
+        )
+        .initial_state(&[]);
+        let checks = PropertyCache::default();
+        let source = vm.value_of_operand(&Operand::Copy(Place::from(Local::from_usize(1))));
+        // The grammar above never permits mutating this source or handing it
+        // to an unknown callee. String has no interior mutation through &String.
+        if !source.facts.init || !source.facts.read_only || source.provenance.is_none() {
+            return None;
+        }
+        let index = Sort::int();
+        let member = Sort::bool();
+        let owned = Array::fresh_const("owned_contents", &index, &member);
+        let borrowed = Array::fresh_const("borrowed_contents", &index, &member);
+        let own_key = Int::fresh_const("cloned_content");
+        let borrowed_key = Int::fresh_const("source_content");
+        let present = Bool::from_bool(true);
+        // A key denotes a string-content equivalence class, not its address.
+        // Clone + source stability supplies key equality; new supplies empty
+        // related sets. Insert preserves both contents and its boolean result.
+        let premise = Bool::and(&[&owned.eq(&borrowed), &own_key.eq(&borrowed_key)]);
+        let step = Bool::and(&[
             &owned
                 .store(&own_key, &present)
-                ._eq(&borrowed.store(&borrowed_key, &present)),
-            &owned.select(&own_key)._eq(&borrowed.select(&borrowed_key)),
-        ],
-    );
-    match prove_predicate(&vm, &premise.implies(&step), &checks) {
-        PredicateProof::Checked(result) if result.is_proved() => {}
-        _ => return None,
-    }
-    Some(candidates.into_iter().collect())
+                .eq(&borrowed.store(&borrowed_key, &present)),
+            &owned.select(&own_key).eq(&borrowed.select(&borrowed_key)),
+        ]);
+        match prove_predicate(&vm, &premise.implies(&step), &checks) {
+            PredicateProof::Checked(result) if result.is_proved() => {}
+            _ => return None,
+        }
+        Some(candidates.into_iter().collect())
+    })
 }
 
 fn place_value(state: &State, place: &Place<'_>) -> Option<Value> {

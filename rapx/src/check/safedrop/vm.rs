@@ -12,7 +12,8 @@ use crate::vm::{
     diagnostics::{Diagnostics, UNRESOLVED_POINTEE_DROP},
     outcome::{ExecutionOutcome, ExecutionStatus},
     prefix_cache::{PrefixItemKey, PrefixStateCache},
-    session::{CleanupPolicy, ExecutionPolicy, VmSession, new_z3_context},
+    session::{CleanupPolicy, ExecutionPolicy, VmSession},
+    solver::with_solver_context,
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::def_id::DefId;
@@ -63,10 +64,10 @@ fn classify_event(event: &MemoryEvent, target: DefId) -> Option<SafeDropEvent> {
 }
 
 /// Execute one MIR item and recover only the opaque calls SafeDrop can safely continue past.
-fn execute_item<'z3, 'tcx>(
-    states: Vec<VmExecutor<'z3, 'tcx>>,
+fn execute_item<'tcx>(
+    states: Vec<VmExecutor<'tcx>>,
     item: &RelevantItem<'tcx>,
-) -> Vec<VmExecutor<'z3, 'tcx>> {
+) -> Vec<VmExecutor<'tcx>> {
     let mut next = Vec::new();
     for state in states {
         let recovery = if let RelevantItem::Terminator { def_id, block, .. } = item {
@@ -105,14 +106,14 @@ fn execute_item<'z3, 'tcx>(
                     TerminatorKind::SwitchInt { .. }
                 )
             {
-                let solver = Solver::new(state.z3_ctx);
-                let mut params = Params::new(state.z3_ctx);
+                let solver = Solver::new();
+                let mut params = Params::new();
                 params.set_u32("timeout", crate::limit::PATH_FEASIBILITY_TIMEOUT_MS);
-                solver.set_params(&params);
+                let configured = solver.set_params(&params).is_ok();
                 state.assert_path_constraints(&solver);
                 // Keep uncertain branches; prune only proven contradictions.
                 // Keep the per-query timeout on the solver doing the work.
-                if solver.check() == SatResult::Unsat {
+                if configured && solver.check() == SatResult::Unsat {
                     continue;
                 }
             }
@@ -122,25 +123,28 @@ fn execute_item<'z3, 'tcx>(
     next
 }
 
-fn replay_items<'z3, 'tcx>(
-    mut states: Vec<VmExecutor<'z3, 'tcx>>,
+fn replay_items<'tcx>(
+    mut states: Vec<VmExecutor<'tcx>>,
     items: &[RelevantItem<'tcx>],
-) -> ExecutionOutcome<'z3, 'tcx> {
+) -> ExecutionOutcome<'tcx> {
     for item in items {
         states = execute_item(states, item);
     }
     ExecutionOutcome::new(states)
 }
 
-fn recover_opaque_call<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+fn recover_opaque_call<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     before: &Diagnostics,
     destination: Local,
     scalar_args: bool,
 ) {
     let ty = state.frame_body().local_decls[destination].ty;
     const COPY_MEMORY_TARGET_UNAVAILABLE: &str = "CopyMemory target unavailable";
-    if state.diagnostics().only_unsupported_effect_since(before, UNRESOLVED_POINTEE_DROP) {
+    if state
+        .diagnostics()
+        .only_unsupported_effect_since(before, UNRESOLVED_POINTEE_DROP)
+    {
         state.recover_unsupported_effect(before, UNRESOLVED_POINTEE_DROP);
     } else if state
         .diagnostics()
@@ -154,7 +158,7 @@ fn recover_opaque_call<'z3, 'tcx>(
         if !state.try_materialize_struct_result(destination) {
             state.set_local(
                 destination,
-                VmValue::new(Int::fresh_const(state.z3_ctx, "opaque_result"), ty),
+                VmValue::new(Int::fresh_const("opaque_result"), ty),
             );
         }
         state.recover_missing_mir(before);
@@ -162,91 +166,92 @@ fn recover_opaque_call<'z3, 'tcx>(
 }
 
 pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) {
-    let context = new_z3_context();
-    let session = VmSession::new(
-        &context,
-        tcx,
-        def_id,
-        None,
-        ExecutionPolicy {
-            constructors: ConstructorMirMode::InvariantFirst,
-            memory_events: true,
-        },
-    );
-    let body = tcx.optimized_mir(def_id);
-    let mut bugs = BugRecords::new();
-    let mut cache = PrefixStateCache::new();
-    let paths = paths.to_vecs();
-    let mut sorted_paths: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
-    sorted_paths.sort_unstable();
-    let mut shared_prefixes = FxHashSet::default();
-    for pair in sorted_paths.windows(2) {
-        let common = pair[0]
-            .iter()
-            .zip(pair[1])
-            .take_while(|(a, b)| a == b)
-            .count();
-        if common > 1 {
-            // The divergent block has a path-specific terminator successor.
-            shared_prefixes.insert(pair[0][..common - 1].to_vec());
+    with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+        let session = VmSession::new(
+            tcx,
+            def_id,
+            None,
+            ExecutionPolicy {
+                constructors: ConstructorMirMode::InvariantFirst,
+                memory_events: true,
+            },
+        );
+        let body = tcx.optimized_mir(def_id);
+        let mut bugs = BugRecords::new();
+        let mut cache = PrefixStateCache::new();
+        let paths = paths.to_vecs();
+        let mut sorted_paths: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+        sorted_paths.sort_unstable();
+        let mut shared_prefixes = FxHashSet::default();
+        for pair in sorted_paths.windows(2) {
+            let common = pair[0]
+                .iter()
+                .zip(pair[1])
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common > 1 {
+                // The divergent block has a path-specific terminator successor.
+                shared_prefixes.insert(pair[0][..common - 1].to_vec());
+            }
         }
-    }
-    let initial = || vec![session.initial_state(&[])];
-    for path in paths {
-        let mut items = Vec::new();
-        let mut cache_ends = Vec::new();
-        for (position, &bb_idx) in path.iter().enumerate() {
-            let block = BasicBlock::from_usize(bb_idx);
-            let data = &body.basic_blocks[block];
-            for stmt_index in 0..data.statements.len() {
-                items.push(RelevantItem::Statement {
+        let initial = || vec![session.initial_state(&[])];
+        for path in paths {
+            let mut items = Vec::new();
+            let mut cache_ends = Vec::new();
+            for (position, &bb_idx) in path.iter().enumerate() {
+                let block = BasicBlock::from_usize(bb_idx);
+                let data = &body.basic_blocks[block];
+                for stmt_index in 0..data.statements.len() {
+                    items.push(RelevantItem::Statement {
+                        def_id,
+                        block,
+                        global_block: None,
+                        stmt_index,
+                    });
+                }
+                items.push(RelevantItem::Terminator {
                     def_id,
                     block,
                     global_block: None,
-                    stmt_index,
+                    switch_succ: path.get(position + 1).copied().map(BasicBlock::from_usize),
                 });
+                if shared_prefixes.contains(&path[..position + 1]) {
+                    cache_ends.push(items.len());
+                }
             }
-            items.push(RelevantItem::Terminator {
-                def_id,
-                block,
-                global_block: None,
-                switch_succ: path.get(position + 1).copied().map(BasicBlock::from_usize),
-            });
-            if shared_prefixes.contains(&path[..position + 1]) {
-                cache_ends.push(items.len());
+            let states = if cache_ends.is_empty() {
+                Rc::new(replay_items(initial(), &items))
+            } else {
+                cache.states_for(
+                    PrefixItemKey::MemoryEvents,
+                    &items,
+                    &cache_ends,
+                    || initial(),
+                    replay_items,
+                )
+            };
+            for state in states.states() {
+                let trace = state.memory_events().expect("memory trace enabled");
+                let mut events: Vec<_> = trace
+                    .iter()
+                    .filter_map(|event| classify_event(event, def_id))
+                    .collect();
+                // Earlier events remain useful on a stopped path, but its final
+                // state must not be mistaken for the function's exit state.
+                if state.execution_status() == ExecutionStatus::Complete
+                    && let Some(&last) = path.last()
+                {
+                    record_dangling_exit(state, body, last, &mut events);
+                }
+                collect_events(&events, body, &mut bugs);
             }
         }
-        let states = if cache_ends.is_empty() {
-            Rc::new(replay_items(initial(), &items))
-        } else {
-            cache.states_for(
-                PrefixItemKey::MemoryEvents,
-                &items,
-                &cache_ends,
-                || initial(),
-                replay_items,
-            )
-        };
-        for state in states.states() {
-            let trace = state.memory_events().expect("memory trace enabled");
-            let mut events: Vec<_> = trace.iter()
-                .filter_map(|event| classify_event(event, def_id))
-                .collect();
-            // Earlier events remain useful on a stopped path, but its final
-            // state must not be mistaken for the function's exit state.
-            if state.execution_status() == ExecutionStatus::Complete
-                && let Some(&last) = path.last()
-            {
-                record_dangling_exit(state, body, last, &mut events);
-            }
-            collect_events(&events, body, &mut bugs);
-        }
-    }
-    report(tcx, def_id, body, &bugs);
+        report(tcx, def_id, body, &bugs);
+    })
 }
 
-fn record_dangling_exit<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
+fn record_dangling_exit<'tcx>(
+    state: &VmExecutor<'tcx>,
     body: &rustc_middle::mir::Body<'tcx>,
     last: usize,
     events: &mut Vec<SafeDropEvent>,

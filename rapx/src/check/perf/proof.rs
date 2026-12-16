@@ -23,14 +23,14 @@ pub(in crate::check::perf) enum PrefixKind {
     ByteVec,
 }
 
-pub(in crate::check::perf) fn prove_all_prefixes<'z3, 'tcx>(
+pub(in crate::check::perf) fn prove_all_prefixes<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &Body<'tcx>,
     block: BasicBlock,
     kind: PrefixKind,
-    cache: &mut VmCache<'z3, 'tcx>,
-    mut check: impl FnMut(&VmExecutor<'z3, 'tcx>, &PropertyCache<'z3>) -> PredicateProof,
+    cache: &mut VmCache<'tcx>,
+    mut check: impl FnMut(&VmExecutor<'tcx>, &PropertyCache) -> PredicateProof,
 ) -> bool {
     let Ok(paths) = acyclic_prefixes(body, block, crate::limit::PATH_LIMIT) else {
         return false;

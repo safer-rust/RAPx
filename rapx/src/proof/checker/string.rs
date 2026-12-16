@@ -5,7 +5,7 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::{ByteOrder, state::VmExecutor};
 use z3::{
-    Context, SatResult, Solver,
+    SatResult, Solver,
     ast::{Ast, Int},
 };
 
@@ -13,11 +13,7 @@ use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Use a model value only when every state on this path has the same value.
-    fn path_unique_u64<'z3>(
-        solver: &Solver<'z3>,
-        ctx: &'z3 Context,
-        term: &Int<'z3>,
-    ) -> Option<u64> {
+    fn path_unique_u64(solver: &Solver, term: &Int) -> Option<u64> {
         if let Some(value) = term.simplify().as_u64() {
             return Some(value);
         }
@@ -25,21 +21,21 @@ impl PropertyChecker {
             .eval(term, true)?
             .as_u64()?;
         solver.push();
-        solver.assert(&term._eq(&Int::from_u64(ctx, value)).not());
+        solver.assert(&term.eq(&Int::from_u64(value)).not());
         let unique = crate::vm::solver::check(solver) == SatResult::Unsat;
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         unique.then_some(value)
     }
 
     /// Check tracked UTF-8 bytes, separating proved validity, proved
     /// invalidity, and unresolved symbolic contents.
-    fn check_utf8_alloc<'z3, 'tcx>(
+    fn check_utf8_alloc<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         alloc_id: crate::vm::state::AllocId,
-        start: &Int<'z3>,
-        len: &Int<'z3>,
+        start: &Int,
+        len: &Int,
         order: ByteOrder,
     ) -> CheckResult {
         if vm_state.allocation_is_dead(alloc_id) {
@@ -49,8 +45,8 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
         let (Some(start), Some(len)) = (
-            Self::path_unique_u64(solver, vm_state.z3_ctx, start),
-            Self::path_unique_u64(solver, vm_state.z3_ctx, len),
+            Self::path_unique_u64(solver, start),
+            Self::path_unique_u64(solver, len),
         ) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -65,7 +61,7 @@ impl PropertyChecker {
         solver.assert(&valid);
         let r = crate::vm::solver::check(solver);
         let unknown_reason = (r == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         if r == SatResult::Unsat {
             return CheckResult::Failed;
         }
@@ -76,7 +72,7 @@ impl PropertyChecker {
         solver.assert(&valid.not());
         let r = crate::vm::solver::check(solver);
         let unknown_reason = (r == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         match r {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
@@ -84,13 +80,13 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_valid_string<'z3, 'tcx>(
+    pub(super) fn check_valid_string<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         // Empty byte range: trivially valid UTF-8.
         let count = property

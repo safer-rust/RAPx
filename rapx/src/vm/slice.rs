@@ -16,12 +16,12 @@ use crate::util::mir_utils;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Whether a declared index bound applies to this slice and index value.
     pub(crate) fn has_matching_index_access_fact(
         &self,
-        slice_val: &VmValue<'z3, 'tcx>,
-        index_val: &VmValue<'z3, 'tcx>,
+        slice_val: &VmValue<'tcx>,
+        index_val: &VmValue<'tcx>,
     ) -> bool {
         let Some(slice_len) = self.len_from_value(slice_val) else {
             return false;
@@ -88,7 +88,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Return a recorded slice length or an array type's declared length.
-    pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int<'z3>> {
+    pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int> {
         let alloc = self.alloc(alloc_id);
         if let Some(len) = alloc.slice_len() {
             return Some(len.clone());
@@ -101,7 +101,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Resolve `core::ops::IndexRange::len()` as `end - start`.
-    pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn try_index_range_len(&self, val: &VmValue<'tcx>) -> Option<Int> {
         let TyKind::Adt(adt_def, _) = val.ty.kind() else {
             return None;
         };
@@ -125,11 +125,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .get(&(val.ty, vec![field_index("end")?]))?
             .z3_term
             .clone();
-        Some(Int::sub(self.z3_ctx, &[&end, &start]))
+        Some(Int::sub(&[&end, &start]))
     }
 
     /// Resolve range length or slice length from metadata and backing storage.
-    pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn len_from_value(&self, val: &VmValue<'tcx>) -> Option<Int> {
         if let ValueSource::SliceLen(len) = &val.source {
             return Some(len.clone());
         }
@@ -153,8 +153,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn apply_slice_offset(
         &mut self,
         dest: Local,
-        base: &VmValue<'z3, 'tcx>,
-        index: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
+        index: &VmValue<'tcx>,
         index_local: Local,
     ) -> bool {
         let dest_ty = self.frame_body().local_decls[dest].ty;
@@ -172,7 +172,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let Some(len) = self.len_from_value(base) else {
                 return false;
             };
-            let start = Int::fresh_const(self.z3_ctx, "slice_offset_index");
+            let start = Int::fresh_const("slice_offset_index");
             self.push_path_constraint(start.ge(&self.int(0)));
             self.push_path_constraint(if is_slice {
                 start.le(&len)
@@ -188,7 +188,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if is_slice && let Some(mut value) = self.local_value(dest).cloned() {
             let len = self
                 .slice_index_output_len(base, index, index_local)
-                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "slice_offset_len"));
+                .unwrap_or_else(|| Int::fresh_const("slice_offset_len"));
             value.source = ValueSource::SliceLen(len);
             self.set_local(dest, value);
         }
@@ -197,9 +197,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn slice_index_start(
         &self,
-        index: &VmValue<'z3, 'tcx>,
+        index: &VmValue<'tcx>,
         index_local: Local,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         self.slice_index_start_at(index.ty, &index.z3_term, index_local, &[])
     }
 
@@ -209,10 +209,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn slice_index_start_at(
         &self,
         ty: Ty<'tcx>,
-        term: &Int<'z3>,
+        term: &Int,
         index_local: Local,
         path: &[usize],
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let start_field = || self.index_field(index_local, path, 0);
         match ty.kind() {
             TyKind::Uint(rustc_middle::ty::UintTy::Usize) => Some(term.clone()),
@@ -237,10 +237,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn slice_index_output_len(
         &self,
-        base: &VmValue<'z3, 'tcx>,
-        index: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
+        index: &VmValue<'tcx>,
         index_local: Local,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         self.slice_index_output_len_at(base, index.ty, &index.z3_term, index_local, &[])
     }
 
@@ -248,12 +248,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `index_local`, as in [`Self::slice_index_start_at`].
     pub(crate) fn slice_index_output_len_at(
         &self,
-        base: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
         ty: Ty<'tcx>,
-        term: &Int<'z3>,
+        term: &Int,
         index_local: Local,
         path: &[usize],
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let TyKind::Adt(def, _) = ty.kind() else {
             return None;
         };
@@ -279,7 +279,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Field `k` of the index stored at field `path` of `index_local`.
-    fn index_field(&self, index_local: Local, path: &[usize], k: usize) -> Option<Int<'z3>> {
+    fn index_field(&self, index_local: Local, path: &[usize], k: usize) -> Option<Int> {
         let mut path = path.to_vec();
         path.push(k);
         self.field_value(index_local, &path)

@@ -35,7 +35,7 @@ pub(crate) enum UnknownReason {
 }
 
 impl UnknownReason {
-    pub(crate) fn from_solver(solver: &z3::Solver<'_>) -> Self {
+    pub(crate) fn from_solver(solver: &z3::Solver) -> Self {
         Self::SmtUnknown(
             solver
                 .get_reason_unknown()

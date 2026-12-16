@@ -31,7 +31,10 @@ pub(crate) struct AllocId(pub usize);
 pub(crate) enum MemoryEventKind {
     Drop,
     Use,
-    UseAfterDrop { drop: ActiveMirLocation, local: usize },
+    UseAfterDrop {
+        drop: ActiveMirLocation,
+        local: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -57,15 +60,15 @@ pub(crate) struct MemoryEvent {
 
 /// Allocation category and optional element count.
 #[derive(Clone, Debug)]
-pub(crate) enum AllocKind<'z3> {
+pub(crate) enum AllocKind {
     /// A modeled object, such as a struct, scalar, or heap pointee.
     Object,
     /// Externally supplied storage with an optional element count.
-    External { len: Option<Int<'z3>> },
+    External { len: Option<Int> },
     /// A slice/array buffer with a known element count.
-    Slice { len: Int<'z3> },
+    Slice { len: Int },
     /// Storage returned by a modeled allocation or reallocation call.
-    Allocator { len: Option<Int<'z3>> },
+    Allocator { len: Option<Int> },
 }
 
 /// The element type of an allocation's contents, either a concrete [`Ty`] or
@@ -103,28 +106,28 @@ impl<'tcx> From<Option<Ty<'tcx>>> for ElementTy<'tcx> {
 
 /// Properties shared by every pointer element in the stored contents.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ElementPointerFacts<'z3, 'tcx> {
+pub(crate) struct ElementPointerFacts<'tcx> {
     /// Every element pointer points at a valid value of this type.
     pub target_ty: Option<Ty<'tcx>>,
     /// Every element pointer is aligned for this type.
     pub aligned_ty: Option<Ty<'tcx>>,
     /// Every element pointer backs at least this many values of the given type.
-    pub allocated: Option<(Ty<'tcx>, Int<'z3>)>,
+    pub allocated: Option<(Ty<'tcx>, Int)>,
     /// Every element pointer has trusted ownership; aliasing is checked separately.
     pub own_pointees: bool,
 }
 
 /// An object or byte-range bound recorded on an allocation.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AllocBoundFact<'z3, 'tcx> {
+pub(crate) enum AllocBoundFact<'tcx> {
     /// Object bound; `len` is present only for slices and strings.
     Object {
-        address: Int<'z3>,
+        address: Int,
         ty: Ty<'tcx>,
-        len: Option<Int<'z3>>,
+        len: Option<Int>,
     },
     /// Byte range beginning at `address` with length `size`.
-    Bytes { address: Int<'z3>, size: Int<'z3> },
+    Bytes { address: Int, size: Int },
 }
 
 /// Per-allocation *content* facts: whether the allocation's contents are
@@ -133,7 +136,7 @@ pub(crate) enum AllocBoundFact<'z3, 'tcx> {
 /// These describe the stored bytes/values, so they live on [`MemoryContent`]
 /// next to that data, rather than on [`Allocation`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ContentFacts<'z3, 'tcx> {
+pub(crate) struct ContentFacts<'tcx> {
     /// The allocation formerly owned by a moved-out value in this slot.
     pub moved_out_owner: Option<AllocId>,
     /// Whether the allocation contains a readable value.
@@ -147,7 +150,7 @@ pub(crate) struct ContentFacts<'z3, 'tcx> {
     /// Trusted `ValidCStr` contract or invariant evidence.
     pub cstr_trusted: bool,
     /// Byte ranges trusted as UTF-8 by `ValidString` contracts.
-    pub utf8_trusted: Vec<(Int<'z3>, Int<'z3>)>,
+    pub utf8_trusted: Vec<(Int, Int)>,
     /// Destination element type licensed by `SplitTransmute`; `None` grants none.
     pub split_transmute_to: Option<Ty<'tcx>>,
 }
@@ -157,25 +160,25 @@ pub(crate) struct ContentFacts<'z3, 'tcx> {
 /// The allocation is stored in a [`MemoryUnit`] at index `AllocId.0` (an
 /// `AllocId` is a monotonic counter that doubles as the vector index).
 #[derive(Clone, Debug)]
-pub(crate) struct Allocation<'z3, 'tcx> {
+pub(crate) struct Allocation<'tcx> {
     /// Allocation category and optional element count.
-    pub kind: AllocKind<'z3>,
+    pub kind: AllocKind,
     /// Symbolic base address.
-    pub base: Int<'z3>,
+    pub base: Int,
     /// Size in bytes, possibly symbolic.
-    pub size: Int<'z3>,
+    pub size: Int,
     /// Alignment in bytes, possibly symbolic for a generic type.
-    pub align: Int<'z3>,
+    pub align: Int,
     /// Element type of the stored object or slice.
     pub element_ty: ElementTy<'tcx>,
     /// Pointer term licensed by an `Owning` precondition.
-    pub owning: Option<Int<'z3>>,
+    pub owning: Option<Int>,
     /// Region guaranteed by a reference parameter or contract. `None` grants no lifetime.
     pub liveness: Option<Region<'tcx>>,
     /// Object and byte-range bounds licensed by contracts.
-    pub bounds: Vec<AllocBoundFact<'z3, 'tcx>>,
+    pub bounds: Vec<AllocBoundFact<'tcx>>,
     /// Backing storage and byte offset of a view.
-    pub parent: Option<Provenance<'z3>>,
+    pub parent: Option<Provenance>,
     /// Whether the allocation is dead after storage ends or a drop.
     pub dead: bool,
     /// Whether an unresolved `Fn*` call may have freed this allocation.
@@ -184,15 +187,15 @@ pub(crate) struct Allocation<'z3, 'tcx> {
     pub drop_may_free: bool,
 }
 
-impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
+impl<'tcx> Allocation<'tcx> {
     /// Construct a fresh allocation with all live/dead/invariant flags in
     /// their initial state.
     pub(crate) fn new(
-        base: Int<'z3>,
-        size: Int<'z3>,
-        align: Int<'z3>,
+        base: Int,
+        size: Int,
+        align: Int,
         element_ty: Option<Ty<'tcx>>,
-        kind: AllocKind<'z3>,
+        kind: AllocKind,
     ) -> Self {
         Allocation {
             kind,
@@ -210,7 +213,7 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn record_bound(&mut self, bound: AllocBoundFact<'z3, 'tcx>) {
+    pub(crate) fn record_bound(&mut self, bound: AllocBoundFact<'tcx>) {
         if !self.bounds.contains(&bound) {
             self.bounds.push(bound);
         }
@@ -233,7 +236,7 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
     ///
     /// The length may be smaller than the allocation's capacity (for example,
     /// for `Vec`); `slice_len_from_value` can infer it from size when absent.
-    pub(crate) fn slice_len(&self) -> Option<&Int<'z3>> {
+    pub(crate) fn slice_len(&self) -> Option<&Int> {
         match &self.kind {
             AllocKind::Slice { len } => Some(len),
             AllocKind::External { len } | AllocKind::Allocator { len } => len.as_ref(),
@@ -242,7 +245,7 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
     }
 
     /// Record a slice's logical length without changing its allocated size.
-    pub(crate) fn set_slice_len(&mut self, len: Int<'z3>) {
+    pub(crate) fn set_slice_len(&mut self, len: Int) {
         self.kind = match &self.kind {
             AllocKind::Allocator { .. } => AllocKind::Allocator { len: Some(len) },
             AllocKind::External { .. } => AllocKind::External { len: Some(len) },
@@ -258,41 +261,41 @@ impl<'z3, 'tcx> Allocation<'z3, 'tcx> {
 /// anchored layers — lifecycle ([`Allocation`]), content ([`ContentFacts`]),
 /// and value ([`ValueFacts`] on each [`VmValue`]) — see each type's doc.
 #[derive(Clone)]
-pub(crate) struct MemoryUnit<'z3, 'tcx> {
+pub(crate) struct MemoryUnit<'tcx> {
     /// Allocation identity, layout, and lifecycle facts.
-    pub(crate) allocation: Allocation<'z3, 'tcx>,
+    pub(crate) allocation: Allocation<'tcx>,
     /// Bytes, typed values, and content facts stored in the allocation.
-    pub(crate) content: MemoryContent<'z3, 'tcx>,
+    pub(crate) content: MemoryContent<'tcx>,
 }
 
 /// The per-allocation byte and typed-value layers. Typed values use a view type
 /// so fields from different casts do not collide. Unwritten bytes read as the
 /// `UNINIT` sentinel.
 #[derive(Default, Clone)]
-pub(crate) struct MemoryContent<'z3, 'tcx> {
+pub(crate) struct MemoryContent<'tcx> {
     /// Symbolic byte array; absent until the first byte write.
-    pub(crate) byte_array: Option<Array<'z3>>,
+    pub(crate) byte_array: Option<Array>,
     /// Concrete written byte offsets; symbolic writes update only `byte_array`.
     pub(crate) byte_written: FxHashSet<usize>,
     /// Typed values keyed by view type and field path; `[]` is the whole value.
-    pub(crate) values: FxHashMap<(Ty<'tcx>, Vec<usize>), VmValue<'z3, 'tcx>>,
+    pub(crate) values: FxHashMap<(Ty<'tcx>, Vec<usize>), VmValue<'tcx>>,
     /// Ended values keyed by offset and type in the backing allocation.
     pub(crate) dropped_values: FxHashMap<(u64, Ty<'tcx>), DroppedValue>,
     /// `(address, type)` facts established by `Typed` contracts.
-    pub(crate) typed_facts: FxHashSet<(Int<'z3>, Ty<'tcx>)>,
+    pub(crate) typed_facts: FxHashSet<(Int, Ty<'tcx>)>,
     /// Values written at symbolic array indices.
-    pub(crate) indexed_elements: Vec<(Int<'z3>, VmValue<'z3, 'tcx>)>,
+    pub(crate) indexed_elements: Vec<(Int, VmValue<'tcx>)>,
     /// Whether indexed writes invalidate fallback reads from typed fields.
     pub(crate) indexed_elements_modified: bool,
     /// Initialized prefix copied into this allocation, with its element type.
-    pub(crate) copied_prefix: Option<(Ty<'tcx>, Int<'z3>)>,
+    pub(crate) copied_prefix: Option<(Ty<'tcx>, Int)>,
     /// Initialization and validity facts about the stored contents.
-    pub(crate) facts: ContentFacts<'z3, 'tcx>,
+    pub(crate) facts: ContentFacts<'tcx>,
     /// Properties of every pointer element stored here.
-    pub(crate) element_facts: ElementPointerFacts<'z3, 'tcx>,
+    pub(crate) element_facts: ElementPointerFacts<'tcx>,
 }
 
-impl MemoryContent<'_, '_> {
+impl MemoryContent<'_> {
     pub(crate) fn clear_byte_writes(&mut self) {
         self.byte_array = None;
         self.byte_written.clear();
@@ -310,12 +313,8 @@ pub(crate) struct RawOwnerShare {
     remaining_shares: usize,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
-    pub(crate) fn ownership_share(
-        &self,
-        value: &VmValue<'z3, 'tcx>,
-        owner: DefId,
-    ) -> Option<usize> {
+impl<'tcx> VmExecutor<'tcx> {
+    pub(crate) fn ownership_share(&self, value: &VmValue<'tcx>, owner: DefId) -> Option<usize> {
         let transfer = self
             .path_state
             .raw_owner_shares
@@ -354,7 +353,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn grant_ownership_share(&mut self, value: &VmValue<'z3, 'tcx>, owner: DefId) {
+    pub(crate) fn grant_ownership_share(&mut self, value: &VmValue<'tcx>, owner: DefId) {
         if self.ownership_share(value, owner).is_some()
             && let Some(id) = value.facts.into_raw_id
         {
@@ -364,7 +363,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn consume_ownership_share(
         &mut self,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
         owner: DefId,
         may_free: bool,
     ) {
@@ -391,7 +390,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.record_memory_event(alloc_id, local, MemoryEventKind::Use);
     }
 
-    pub(crate) fn record_memory_event(&self, alloc_id: AllocId, local: Local, kind: MemoryEventKind) {
+    pub(crate) fn record_memory_event(
+        &self,
+        alloc_id: AllocId,
+        local: Local,
+        kind: MemoryEventKind,
+    ) {
         if let Some(events) = &self.path_state.memory_events {
             events.borrow_mut().push(MemoryEvent {
                 alloc_id,
@@ -410,12 +414,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// re-derived by every caller).
     pub(crate) fn allocate_slice(
         &mut self,
-        len: Int<'z3>,
-        elem_size: Int<'z3>,
-        align: Int<'z3>,
+        len: Int,
+        elem_size: Int,
+        align: Int,
         element_ty: Option<Ty<'tcx>>,
-    ) -> (AllocId, Int<'z3>) {
-        let size = Int::mul(self.z3_ctx, &[&len, &elem_size]);
+    ) -> (AllocId, Int) {
+        let size = Int::mul(&[&len, &elem_size]);
         let (id, base) = self.allocate_with_kind(size, align, element_ty, AllocKind::Object);
         self.alloc_mut(id).set_slice_len(len);
         (id, base)
@@ -424,11 +428,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Allocate symbolic storage of `kind` and return its ID and base address.
     pub(crate) fn allocate_with_kind(
         &mut self,
-        size: Int<'z3>,
-        align: Int<'z3>,
+        size: Int,
+        align: Int,
         element_ty: Option<Ty<'tcx>>,
-        kind: AllocKind<'z3>,
-    ) -> (AllocId, Int<'z3>) {
+        kind: AllocKind,
+    ) -> (AllocId, Int) {
         let id = AllocId(self.path_state.mem_units.len());
         let base = {
             let prefix = if matches!(
@@ -440,7 +444,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 "heap"
             };
             let name = format!("{prefix}_{}", id.0);
-            Int::new_const(self.z3_ctx, name.as_str())
+            Int::new_const(name.as_str())
         };
         let alloc = Allocation::new(base.clone(), size, align, element_ty, kind);
         self.path_state.mem_units.push(MemoryUnit {
@@ -451,22 +455,22 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Access an allocation by its `AllocId` while keeping VM storage private.
-    pub(crate) fn alloc(&self, id: AllocId) -> &Allocation<'z3, 'tcx> {
+    pub(crate) fn alloc(&self, id: AllocId) -> &Allocation<'tcx> {
         &self.path_state.mem_units[id.0].allocation
     }
 
     /// Mutably access an allocation by its `AllocId`.
-    pub(crate) fn alloc_mut(&mut self, id: AllocId) -> &mut Allocation<'z3, 'tcx> {
+    pub(crate) fn alloc_mut(&mut self, id: AllocId) -> &mut Allocation<'tcx> {
         &mut self.path_state.mem_units[id.0].allocation
     }
 
     /// Indexed access to an allocation's contents by its `AllocId`.
-    pub(crate) fn content(&self, id: AllocId) -> &MemoryContent<'z3, 'tcx> {
+    pub(crate) fn content(&self, id: AllocId) -> &MemoryContent<'tcx> {
         &self.path_state.mem_units[id.0].content
     }
 
     /// Mutable indexed access to an allocation's contents by its `AllocId`.
-    pub(crate) fn content_mut(&mut self, id: AllocId) -> &mut MemoryContent<'z3, 'tcx> {
+    pub(crate) fn content_mut(&mut self, id: AllocId) -> &mut MemoryContent<'tcx> {
         &mut self.path_state.mem_units[id.0].content
     }
 
@@ -477,14 +481,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Whether a contract established UTF-8 validity for this exact byte range.
-    pub(crate) fn is_utf8_trusted(&self, id: AllocId, start: &Int<'z3>, len: &Int<'z3>) -> bool {
+    pub(crate) fn is_utf8_trusted(&self, id: AllocId, start: &Int, len: &Int) -> bool {
         self.content(id)
             .facts
             .utf8_trusted
             .iter()
             .any(|(trusted_start, trusted_len)| {
-                self.path_implies(&start._eq(trusted_start))
-                    && self.path_implies(&len._eq(trusted_len))
+                self.path_implies(&start.eq(trusted_start))
+                    && self.path_implies(&len.eq(trusted_len))
             })
     }
 

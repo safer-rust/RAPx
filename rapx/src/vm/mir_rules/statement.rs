@@ -15,13 +15,13 @@ use super::eval_rvalue;
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 
-pub(crate) fn exec_assume<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, operand: &Operand<'tcx>) {
+pub(crate) fn exec_assume<'tcx>(state: &mut VmExecutor<'tcx>, operand: &Operand<'tcx>) {
     let value = state.value_of_operand(operand);
-    state.push_path_constraint(value.z3_term._eq(&state.int(0)).not());
+    state.push_path_constraint(value.z3_term.eq(&state.int(0)).not());
 }
 
-pub(crate) fn refine_contract_method_const<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn refine_contract_method_const<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     statement: &Statement<'tcx>,
 ) {
     let StatementKind::Assign(assign) = &statement.kind else {
@@ -55,8 +55,8 @@ pub(crate) fn refine_contract_method_const<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn exec_copy_nonoverlapping<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn exec_copy_nonoverlapping<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     copy: &CopyNonOverlapping<'tcx>,
 ) {
     let source = state.value_of_operand(&copy.src);
@@ -65,8 +65,8 @@ pub(crate) fn exec_copy_nonoverlapping<'z3, 'tcx>(
     state.copy_memory_values(&source, &target, &count);
 }
 
-pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn exec_set_discriminant<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     place: &Place<'tcx>,
     variant_index: VariantIdx,
 ) {
@@ -102,7 +102,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
         || target_alloc.is_some_and(|alloc_id| {
             state.load_value(alloc_id, ty, &[]).is_some_and(|value| {
                 matches!(&value.source, ValueSource::PendingEnumVariant(pending)
-                if pending._eq(&term).simplify().as_bool() == Some(true))
+                if pending.eq(&term).simplify().as_bool() == Some(true))
             }) && fields.iter().enumerate().all(|(index, _)| {
                 state
                     .load_value(alloc_id, ty, &[index])
@@ -115,7 +115,7 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
     let value_term = if fields.is_empty() {
         term.clone()
     } else {
-        Int::fresh_const(state.z3_ctx, "enum_value")
+        Int::fresh_const("enum_value")
     };
     let mut value = VmValue::new(value_term, ty);
     value.source = ValueSource::KnownDiscriminant(term);
@@ -188,8 +188,8 @@ pub(crate) fn exec_set_discriminant<'z3, 'tcx>(
     }
 }
 
-fn prepare_enum_field_write<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+fn prepare_enum_field_write<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     place: &Place<'tcx>,
     rvalue: &Rvalue<'tcx>,
 ) -> Option<bool> {
@@ -231,12 +231,12 @@ fn prepare_enum_field_write<'z3, 'tcx>(
     let target = state.variant_discriminant_term(ty, variant)?;
     if !pending
         .as_ref()
-        .is_some_and(|term| term._eq(&target).simplify().as_bool() == Some(true))
+        .is_some_and(|term| term.eq(&target).simplify().as_bool() == Some(true))
     {
         let same_active = state
             .load_value(alloc_id, ty, &[])
             .and_then(VmValue::discriminant)
-            .is_some_and(|current| current._eq(&target).simplify().as_bool() == Some(true));
+            .is_some_and(|current| current.eq(&target).simplify().as_bool() == Some(true));
         if pending.is_some() || !same_active {
             state.invalidate_field_descendants(place.local, &[]);
             if start == 1 {
@@ -264,8 +264,8 @@ fn prepare_enum_field_write<'z3, 'tcx>(
     Some(initialized)
 }
 
-pub(crate) fn exec_assign<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn exec_assign<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     place: &Place<'tcx>,
     rvalue: &Rvalue<'tcx>,
 ) {
@@ -737,14 +737,14 @@ pub(crate) fn exec_assign<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn exec_storage_live<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, local: Local) {
+pub(crate) fn exec_storage_live<'tcx>(state: &mut VmExecutor<'tcx>, local: Local) {
     state.ensure_local_allocation(local);
     let alloc_id = state.path_state.current_frame.local_alloc[&local];
     *state.content_mut(alloc_id) = MemoryContent::default();
     state.alloc_mut(alloc_id).dead = false;
 }
 
-pub(crate) fn exec_storage_dead<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, local: Local) {
+pub(crate) fn exec_storage_dead<'tcx>(state: &mut VmExecutor<'tcx>, local: Local) {
     if let Some(alloc_id) = state
         .path_state
         .current_frame
@@ -756,10 +756,10 @@ pub(crate) fn exec_storage_dead<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, lo
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Record byte-level values when assigning to a place with projections.
     /// This handles patterns like `buf[i] = 0u8` (nul-store) and `arr[i] = val`.
-    fn record_projected_store(&mut self, place: &Place<'tcx>, value: &VmValue<'z3, 'tcx>) {
+    fn record_projected_store(&mut self, place: &Place<'tcx>, value: &VmValue<'tcx>) {
         // Resolve the complete place, including the pointer's existing offset.
         // Recomputing only field offsets loses preceding pointer arithmetic.
         let Some(address) = self.address_of_place(place) else {
@@ -805,7 +805,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Track indexed element values skipped by `record_projected_store`.
-    fn record_indexed_store(&mut self, place: &Place<'tcx>, value: &VmValue<'z3, 'tcx>) {
+    fn record_indexed_store(&mut self, place: &Place<'tcx>, value: &VmValue<'tcx>) {
         let index_count = place
             .projection
             .iter()
@@ -861,13 +861,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.storage_location(provenance.alloc_id, &provenance.offset);
                 let start = offset.div(&self.int(element_size));
                 let count = self.int(self.size_of_ty(array_ty) / element_size);
-                let end = Int::add(self.z3_ctx, &[&start, &count]);
+                let end = Int::add(&[&start, &count]);
                 let retained = self
                     .content(alloc_id)
                     .indexed_elements
                     .iter()
                     .filter(|(index, _)| {
-                        let distinct = Bool::or(self.z3_ctx, &[&index.lt(&start), &index.ge(&end)]);
+                        let distinct = Bool::or(&[&index.lt(&start), &index.ge(&end)]);
                         self.path_implies(&distinct)
                     })
                     .cloned()
@@ -933,7 +933,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     )
                 {
                     for (element, old) in elements.into_iter().enumerate() {
-                        let selected = index_term._eq(&self.int(element as u64));
+                        let selected = index_term.eq(&self.int(element as u64));
                         let updated =
                             VmValue::new(selected.ite(&value.z3_term, &old.z3_term), value.ty);
                         self.set_field_value(place.local, vec![element], updated);

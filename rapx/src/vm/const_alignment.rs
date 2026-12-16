@@ -12,7 +12,7 @@ use rustc_middle::{
 
 use super::VmExecutor;
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(super) fn assume_required_const_alignments(&mut self) {
         let Some(required) = &self.frame_body().required_consts else {
             return;

@@ -224,6 +224,9 @@ pub(crate) fn verify_smt_timeout_ms() -> Option<u32> {
     })
 }
 
+/// Time in milliseconds for an optional proof that machine arithmetic cannot wrap.
+pub(crate) const Z3_RANGE_PROBE_TIMEOUT_MS: u32 = 25;
+
 /// Z3 work units per arithmetic tactic, independent of wall-clock time.
 pub(crate) const Z3_ARITH_RLIMIT: u32 = 150_000;
 /// Work units per speculative bit-vector conversion query.

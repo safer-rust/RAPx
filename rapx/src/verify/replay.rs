@@ -7,16 +7,15 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};
 
 /// Keep ordinary and conditional-ensures states isolated: they assume different facts.
-pub(super) struct VmCache<'z3, 'tcx> {
+pub(super) struct VmCache<'tcx> {
     tcx: TyCtxt<'tcx>,
     pub(super) budget: super::TargetTimeBudget,
-    ordinary: SharedCache<'z3, 'tcx>,
-    conditional: SharedCache<'z3, 'tcx>,
+    ordinary: SharedCache<'tcx>,
+    conditional: SharedCache<'tcx>,
 }
 
-impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
+impl<'tcx> VmCache<'tcx> {
     pub(super) fn new(
-        context: &'z3 z3::Context,
         tcx: TyCtxt<'tcx>,
         target: DefId,
         body: Option<&'tcx Body<'tcx>>,
@@ -25,12 +24,12 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         Self {
             tcx,
             budget,
-            ordinary: SharedCache::new(context, tcx, target, body),
-            conditional: SharedCache::new(context, tcx, target, body),
+            ordinary: SharedCache::new(tcx, target, body),
+            conditional: SharedCache::new(tcx, target, body),
         }
     }
 
-    pub(super) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'z3, 'tcx> {
+    pub(super) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'tcx> {
         let budget = self.budget;
         self.ordinary.states_for_with(
             goal,
@@ -46,10 +45,7 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         )
     }
 
-    pub(super) fn conditional_states_for(
-        &mut self,
-        goal: ProofGoal<'tcx>,
-    ) -> &CachedGoal<'z3, 'tcx> {
+    pub(super) fn conditional_states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'tcx> {
         let tcx = self.tcx;
         let budget = self.budget;
         self.conditional.states_for_with(

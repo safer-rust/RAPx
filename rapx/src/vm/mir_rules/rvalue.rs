@@ -19,11 +19,11 @@ use super::super::state::{
 use crate::def_ids::type_ids;
 use crate::util::{mir_scan, mir_utils};
 
-pub(crate) fn eval_use<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_use<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     place: &Place<'tcx>,
     operand: &Operand<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     if let Operand::Constant(constant) = operand
         && let Some(static_id) = constant.check_static_ptr(state.tcx)
         && state.tcx.is_mutable_static(static_id)
@@ -48,10 +48,10 @@ pub(crate) fn eval_use<'z3, 'tcx>(
 }
 
 /// Constrain symbolic MIR alignment to at least 1 and size to at least 0.
-fn constrain_layout_constant<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+fn constrain_layout_constant<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     operand: &Operand<'tcx>,
-    val: &VmValue<'z3, 'tcx>,
+    val: &VmValue<'tcx>,
 ) {
     let Operand::Constant(constant) = operand else {
         return;
@@ -67,11 +67,11 @@ fn constrain_layout_constant<'z3, 'tcx>(
     state.push_path_constraint(val.z3_term.ge(&state.int(minimum)));
 }
 
-pub(crate) fn eval_ref<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_ref<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
         if place
@@ -203,7 +203,7 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         state.assert_pointee_struct_invariants(dest_ty, dest_place.local);
         val
     } else {
-        let term = Int::fresh_const(state.z3_ctx, "ref_addr");
+        let term = Int::fresh_const("ref_addr");
         VmValue {
             z3_term: term,
             ty: dest_ty,
@@ -219,11 +219,11 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_raw_ptr<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(addr) = state.address_of_place(place) {
         let alloc_align = state.alloc_align_of(&addr);
@@ -252,7 +252,7 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
             source: ValueSource::None,
         }
     } else {
-        let term = Int::fresh_const(state.z3_ctx, "rawptr_addr");
+        let term = Int::fresh_const("rawptr_addr");
         VmValue {
             z3_term: term,
             ty: dest_ty,
@@ -269,12 +269,12 @@ pub(crate) fn eval_raw_ptr<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_binary_op<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_binary_op<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     op: BinOp,
     pair: &(Operand<'tcx>, Operand<'tcx>),
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let (lhs_op, rhs_op) = pair;
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
 
@@ -320,7 +320,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             && dest_place.projection.is_empty()
             && let Some(layout) = state.integer_layout(fields[0])
         {
-            let result = binop_with_overflow(state.z3_ctx, layout, op, &lhs.z3_term, &rhs.z3_term);
+            let result = binop_with_overflow(layout, op, &lhs.z3_term, &rhs.z3_term);
             let mut value = VmValue::new(result.value, fields[0]);
             value.facts.init = true;
             if matches!(op, BinOp::AddWithOverflow | BinOp::SubWithOverflow)
@@ -336,18 +336,15 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             state.set_field_value(dest_place.local, vec![1], overflow);
             // Like ordinary tuples, the aggregate has a placeholder term;
             // only its scalar fields participate in numeric reasoning.
-            return VmValue::new(Int::fresh_const(state.z3_ctx, "overflow_tuple"), dest_ty);
+            return VmValue::new(Int::fresh_const("overflow_tuple"), dest_ty);
         }
         state.record_unsupported("checked arithmetic destination");
-        return VmValue::new(
-            Int::fresh_const(state.z3_ctx, "checked_arithmetic"),
-            dest_ty,
-        );
+        return VmValue::new(Int::fresh_const("checked_arithmetic"), dest_ty);
     }
     if matches!(lhs.ty.kind(), TyKind::Float(_)) || matches!(rhs.ty.kind(), TyKind::Float(_)) {
         // Integer comparisons do not preserve IEEE floating-point ordering.
         state.record_unsupported("floating-point binary operation");
-        return VmValue::new(Int::fresh_const(state.z3_ctx, "float_binary"), dest_ty);
+        return VmValue::new(Int::fresh_const("float_binary"), dest_ty);
     }
     let bitwise_bool = matches!(lhs.ty.kind(), TyKind::Bool)
         && matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
@@ -359,21 +356,18 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
     }) {
         let term = match op {
             BinOp::Div | BinOp::Rem => {
-                let nonzero = rhs.z3_term._eq(&state.int(0)).not();
+                let nonzero = rhs.z3_term.eq(&state.int(0)).not();
                 let defined = if layout.signed {
-                    let overflow = Bool::and(
-                        state.z3_ctx,
-                        &[
-                            &lhs.z3_term._eq(&layout.min(state.z3_ctx)),
-                            &rhs.z3_term._eq(&Int::from_i64(state.z3_ctx, -1)),
-                        ],
-                    );
-                    Bool::and(state.z3_ctx, &[&nonzero, &overflow.not()])
+                    let overflow = Bool::and(&[
+                        &lhs.z3_term.eq(&layout.min()),
+                        &rhs.z3_term.eq(&Int::from_i64(-1)),
+                    ]);
+                    Bool::and(&[&nonzero, &overflow.not()])
                 } else {
                     nonzero
                 };
                 let (quotient, remainder) = if layout.signed {
-                    signed_div_rem(state.z3_ctx, &lhs.z3_term, &rhs.z3_term)
+                    signed_div_rem(&lhs.z3_term, &rhs.z3_term)
                 } else {
                     (
                         lhs.z3_term.div(&rhs.z3_term),
@@ -387,25 +381,19 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
                 };
                 // MIR Assert constrains the normal successor. Do not silently
                 // assume definedness here if that control-flow fact is absent.
-                Some(defined.ite(
-                    &normal,
-                    &Int::fresh_const(state.z3_ctx, "undefined_div_rem"),
-                ))
+                Some(defined.ite(&normal, &Int::fresh_const("undefined_div_rem")))
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 Some(layout.bitwise(op, &lhs.z3_term, &rhs.z3_term))
             }
             BinOp::Shl | BinOp::Shr | BinOp::ShlUnchecked | BinOp::ShrUnchecked => {
-                let valid = Bool::and(
-                    state.z3_ctx,
-                    &[
-                        &rhs.z3_term.ge(&state.int(0)),
-                        &rhs.z3_term.lt(&state.int(u64::from(layout.bits))),
-                    ],
-                );
+                let valid = Bool::and(&[
+                    &rhs.z3_term.ge(&state.int(0)),
+                    &rhs.z3_term.lt(&state.int(u64::from(layout.bits))),
+                ]);
                 if !state.path_implies(&valid) {
                     state.record_unsupported("shift amount outside operand width");
-                    return VmValue::new(Int::fresh_const(state.z3_ctx, "shift"), dest_ty);
+                    return VmValue::new(Int::fresh_const("shift"), dest_ty);
                 }
                 Some(layout.shift(op, &lhs.z3_term, &rhs.z3_term))
             }
@@ -434,7 +422,7 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             | BinOp::ShrUnchecked
     ) {
         state.record_unsupported("numeric operand layout");
-        return VmValue::new(Int::fresh_const(state.z3_ctx, "numeric"), dest_ty);
+        return VmValue::new(Int::fresh_const("numeric"), dest_ty);
     }
     let raw_term = state.eval_binary_term(op, &lhs.z3_term, &rhs.z3_term);
     let term = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
@@ -457,8 +445,8 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
             BinOp::Lt => Some(lhs.z3_term.lt(&rhs.z3_term)),
             BinOp::Ge => Some(lhs.z3_term.ge(&rhs.z3_term)),
             BinOp::Gt => Some(lhs.z3_term.gt(&rhs.z3_term)),
-            BinOp::Eq => Some(lhs.z3_term._eq(&rhs.z3_term)),
-            BinOp::Ne => Some(lhs.z3_term._eq(&rhs.z3_term).not()),
+            BinOp::Eq => Some(lhs.z3_term.eq(&rhs.z3_term)),
+            BinOp::Ne => Some(lhs.z3_term.eq(&rhs.z3_term).not()),
             _ => None,
         });
     VmValue {
@@ -482,18 +470,18 @@ pub(crate) fn eval_binary_op<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_unary_op<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_unary_op<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     op: UnOp,
     operand: &Operand<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let val = state.value_of_operand(operand);
     if let Some(layout) = state.integer_layout(val.ty) {
         let term = match op {
-            UnOp::Not => Some(layout.bitnot(state.z3_ctx, &val.z3_term)),
-            UnOp::Neg => Some(layout.wrap(state.z3_ctx, &(-val.z3_term.clone()))),
+            UnOp::Not => Some(layout.bitnot(&val.z3_term)),
+            UnOp::Neg => Some(layout.wrap(&(-val.z3_term.clone()))),
             _ => None,
         };
         if let Some(term) = term {
@@ -516,22 +504,22 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
         if is_dst {
             state
                 .len_from_value(&val)
-                .unwrap_or_else(|| Int::fresh_const(state.z3_ctx, "ptr_metadata"))
+                .unwrap_or_else(|| Int::fresh_const("ptr_metadata"))
         } else {
             // A *sized* pointee has `()` metadata.  Re-type the value as unit
             // so `aggregate_raw_ptr` (`Rvalue::Aggregate(RawPtr(..))`) can
             // recognize the thin-pointer case and fold it to the data pointer
             // instead of materializing a fresh fat-pointer symbol.
             result_ty = state.tcx.types.unit;
-            Int::fresh_const(state.z3_ctx, "ptr_metadata")
+            Int::fresh_const("ptr_metadata")
         }
     } else if op == UnOp::Not && matches!(val.ty.kind(), TyKind::Bool) {
         val.z3_term
-            ._eq(&state.int(0))
+            .eq(&state.int(0))
             .ite(&state.int(1), &state.int(0))
     } else {
         state.record_unsupported("unary operation operand type");
-        Int::fresh_const(state.z3_ctx, "unary")
+        Int::fresh_const("unary")
     };
     let mut facts = val.facts;
     if matches!(op, UnOp::PtrMetadata) {
@@ -547,7 +535,7 @@ pub(crate) fn eval_unary_op<'z3, 'tcx>(
     }
 }
 
-fn pointer_free_bits<'z3, 'tcx>(state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+fn pointer_free_bits<'tcx>(state: &VmExecutor<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
     if depth > 8 {
         return false;
     }
@@ -568,12 +556,12 @@ fn pointer_free_bits<'z3, 'tcx>(state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>, dep
     }
 }
 
-pub(crate) fn eval_cast<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_cast<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     kind: CastKind,
     operand: &Operand<'tcx>,
     cast_ty: Ty<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let mut src_val = state.value_of_operand(operand);
     state.try_materialize_const_bytes(&mut src_val, operand);
     let src_val = if matches!(kind, CastKind::BoxDerefTransmute) {
@@ -607,12 +595,12 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
             || state.integer_layout(src_ty).is_some_and(|source| {
                 let widening = (source.signed == layout.signed && source.bits <= layout.bits)
                     || (!source.signed && layout.signed && source.bits < layout.bits);
-                widening && state.path_implies(&source.in_range(state.z3_ctx, &src_val.z3_term))
+                widening && state.path_implies(&source.in_range(&src_val.z3_term))
             });
         let term = if preserves_value {
             src_val.z3_term
         } else {
-            layout.wrap(state.z3_ctx, &src_val.z3_term).simplify()
+            layout.wrap(&src_val.z3_term).simplify()
         };
         // An integer cast does not establish pointer validity or provenance.
         return VmValue::new(term, cast_ty);
@@ -681,7 +669,7 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     if src_is_ptr && dest_is_int {
         state.push_path_constraint(term.ge(&state.int(0)));
         if src_val.facts.non_null {
-            state.push_path_constraint(term._eq(&state.int(0)).not());
+            state.push_path_constraint(term.eq(&state.int(0)).not());
         }
     }
     VmValue {
@@ -739,12 +727,12 @@ pub(crate) fn eval_cast<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_aggregate<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_aggregate<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     kind: &AggregateKind<'tcx>,
     operands: &IndexVec<FieldIdx, Operand<'tcx>>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
 
     // `intrinsics::aggregate_raw_ptr` lowers to `Rvalue::Aggregate(RawPtr(..))`
@@ -794,7 +782,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
             ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
         )
     }) {
-        return VmValue::new(Int::fresh_const(state.z3_ctx, "aggregate"), dest_ty);
+        return VmValue::new(Int::fresh_const("aggregate"), dest_ty);
     }
 
     // Preserve the operand's value and provenance when constructing a
@@ -842,7 +830,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
             source: ValueSource::None,
         };
     }
-    let term = Int::fresh_const(state.z3_ctx, "aggregate");
+    let term = Int::fresh_const("aggregate");
     let dest_local = dest_place.local;
     let dest_prefix = if dest_place.projection.iter().all(|projection| {
         matches!(
@@ -904,7 +892,7 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
         if let Some(op_place) = operand.place()
             && op_place.projection.is_empty()
         {
-            let nested: Vec<(Vec<usize>, VmValue<'z3, 'tcx>)> = state
+            let nested: Vec<(Vec<usize>, VmValue<'tcx>)> = state
                 .field_paths(op_place.local)
                 .into_iter()
                 .filter_map(|p| {
@@ -999,11 +987,11 @@ pub(crate) fn eval_aggregate<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_discriminant<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_discriminant<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     // If the ADT's variant is known symbolically (e.g. `Iterator::next` returns
     // `Some` iff the iterator was non-empty), reuse that term so
@@ -1015,7 +1003,7 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
     let term = place_val
         .as_ref()
         .and_then(|v| v.discriminant().cloned())
-        .unwrap_or_else(|| Int::fresh_const(state.z3_ctx, "discriminant"));
+        .unwrap_or_else(|| Int::fresh_const("discriminant"));
     // For Ordering (repr i8, values: Less=-1 Equal=0 Greater=1), the
     // discriminant index equals the repr value + 1.  Connect the fresh
     // discriminant term to the ADT value so that SwitchInt constraints propagate
@@ -1026,8 +1014,8 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
         && type_ids::is_std_ordering(adt_def.did())
         && adt_def.is_enum()
     {
-        let discr_minus_one = Int::sub(state.z3_ctx, &[&term, &state.int(1)]);
-        state.push_path_constraint(pv.z3_term._eq(&discr_minus_one));
+        let discr_minus_one = Int::sub(&[&term, &state.int(1)]);
+        state.push_path_constraint(pv.z3_term.eq(&discr_minus_one));
         let two = state.int(2);
         state.push_path_constraint(term.ge(&state.int(0)));
         state.push_path_constraint(term.le(&two));
@@ -1039,36 +1027,36 @@ pub(crate) fn eval_discriminant<'z3, 'tcx>(
     value
 }
 
-pub(crate) fn eval_copy_for_deref<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_copy_for_deref<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     place: &Place<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     if let Some(val) = state.value_of_place(place) {
         val
     } else {
-        let term = Int::fresh_const(state.z3_ctx, "copy_for_deref");
+        let term = Int::fresh_const("copy_for_deref");
         VmValue::new(term, dest_ty)
     }
 }
 
-pub(crate) fn eval_fresh_value<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_fresh_value<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     name: &str,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
-    let term = Int::fresh_const(state.z3_ctx, name);
+    let term = Int::fresh_const(name);
     VmValue::new(term, dest_ty)
 }
 
 /// Give each mutable static a stable allocation without assuming its current value.
-fn eval_global_static_ptr<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+fn eval_global_static_ptr<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     def_id: DefId,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let pointer_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let object_ty = state.tcx.type_of(def_id).skip_binder();
     let (alloc_id, base) = if let Some(&alloc_id) = state.path_state.static_allocs.get(&def_id) {
@@ -1100,11 +1088,11 @@ fn eval_global_static_ptr<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_thread_local_ref<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     def_id: DefId,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let Some(static_ty) = mir_utils::pointee_ty(dest_ty) else {
         state.path_state.diagnostics.mark_unsupported();
@@ -1135,7 +1123,7 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
         return eval_fresh_value(state, dest_place, "thread_local");
     }
     let scalar_term = if mutable {
-        Some(Int::fresh_const(state.z3_ctx, "thread_local_initial"))
+        Some(Int::fresh_const("thread_local_initial"))
     } else {
         bytes
             .filter(|bytes| bytes.len() == size as usize)
@@ -1191,11 +1179,11 @@ pub(crate) fn eval_thread_local_ref<'z3, 'tcx>(
     }
 }
 
-pub(crate) fn eval_repeat<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_repeat<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     operand: &Operand<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let TyKind::Array(..) = dest_ty.kind() else {
         state.path_state.diagnostics.mark_unsupported();
@@ -1203,7 +1191,7 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
     };
     let value = state.value_of_operand(operand);
     if let Some((alloc_id, index, count)) = symbolic_repeat_target(state, dest_place) {
-        let base = Int::mul(state.z3_ctx, &[&index, &state.int(count)]);
+        let base = Int::mul(&[&index, &state.int(count)]);
         state.store_repeated_indexed_elements(alloc_id, base, count, value);
         return eval_fresh_value(state, dest_place, "repeat");
     }
@@ -1270,10 +1258,10 @@ pub(crate) fn eval_repeat<'z3, 'tcx>(
     eval_fresh_value(state, dest_place, "repeat")
 }
 
-pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
+pub(crate) fn symbolic_repeat_target<'tcx>(
+    state: &VmExecutor<'tcx>,
     place: &Place<'tcx>,
-) -> Option<(AllocId, Int<'z3>, u64)> {
+) -> Option<(AllocId, Int, u64)> {
     let TyKind::Array(element_ty, length) = place.ty(state.frame_body(), state.tcx).ty.kind()
     else {
         return None;
@@ -1314,23 +1302,23 @@ pub(crate) fn symbolic_repeat_target<'z3, 'tcx>(
     Some((alloc_id, index, count))
 }
 
-pub(crate) fn eval_wrap_unsafe_binder<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_wrap_unsafe_binder<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     operand: &Operand<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let mut value = state.value_of_operand(operand);
     value.ty = dest_ty;
     value
 }
 
-pub(crate) fn eval_reborrow<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn eval_reborrow<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
     source_place: &Place<'tcx>,
     mutability: rustc_middle::ty::Mutability,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
     let source_ty = source_place.ty(state.frame_body(), state.tcx).ty;
     let same_adt = matches!(
@@ -1386,15 +1374,15 @@ pub(crate) fn eval_reborrow<'z3, 'tcx>(
     value
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Keep an exposed pointer's allocation origin through address addition or subtraction.
     fn provenance_for_address_arithmetic(
         &self,
         op: BinOp,
-        lhs: &VmValue<'z3, 'tcx>,
-        rhs: &VmValue<'z3, 'tcx>,
-        result: &Int<'z3>,
-    ) -> Option<Provenance<'z3>> {
+        lhs: &VmValue<'tcx>,
+        rhs: &VmValue<'tcx>,
+        result: &Int,
+    ) -> Option<Provenance> {
         if rhs.provenance.is_some()
             || !matches!(
                 op,
@@ -1413,7 +1401,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // Derive the offset from the final term so integer wrapping stays consistent.
         Some(Provenance {
             alloc_id: origin.alloc_id,
-            offset: Int::sub(self.z3_ctx, &[result, base]),
+            offset: Int::sub(&[result, base]),
             offset_kind: None,
         })
     }
@@ -1422,9 +1410,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn facts_for_binary_op(
         &self,
         op: BinOp,
-        lhs: &VmValue<'z3, 'tcx>,
-        rhs: &VmValue<'z3, 'tcx>,
-    ) -> ValueFacts<'z3> {
+        lhs: &VmValue<'tcx>,
+        rhs: &VmValue<'tcx>,
+    ) -> ValueFacts {
         let align_n = match op {
             BinOp::Add
             | BinOp::AddWithOverflow
@@ -1479,7 +1467,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Check if a value is known to be a multiple of `align` (e.g. the result
     /// of a Mul by a constant factor of `align`).
-    fn rhs_is_aligned_multiple(&self, val: &VmValue<'z3, 'tcx>, align: &Int<'z3>) -> bool {
+    fn rhs_is_aligned_multiple(&self, val: &VmValue<'tcx>, align: &Int) -> bool {
         if let Some(au) = align.simplify().as_u64() {
             if let Some(a) = val
                 .facts

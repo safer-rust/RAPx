@@ -37,7 +37,7 @@ pub(crate) use relevant_item::RelevantItem;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};
 use std::cell::RefCell;
-use z3::{Context, ast::Int};
+use z3::ast::Int;
 
 use crate::{
     compat::{FxHashMap, FxHashSet},
@@ -58,20 +58,19 @@ use self::{
 /// # Agent Rules
 /// Do not add new fields without human approval.
 #[derive(Clone)]
-pub(crate) struct VmExecutor<'z3, 'tcx> {
+pub(crate) struct VmExecutor<'tcx> {
     /// Function being verified, retained while inlined callee frames execute.
     target_def_id: DefId,
     /// Target MIR instantiated for selected generic arguments, including bounded array lengths.
     /// `None` uses the original optimized MIR, even for generic functions.
     instantiated_target_body: Option<&'tcx Body<'tcx>>,
     /// Shared Z3 context.
-    pub(crate) z3_ctx: &'z3 Context,
     /// Compiler type context.
     pub(crate) tcx: TyCtxt<'tcx>,
     /// Internal constructor MIR policy for this VM run.
     constructor_mir_mode: ConstructorMirMode,
     /// Mutable state cloned when execution branches into separate paths.
-    path_state: VmState<'z3, 'tcx>,
+    path_state: VmState<'tcx>,
 }
 
 /// Path-local memory, constraints, frames, and diagnostics.
@@ -79,19 +78,19 @@ pub(crate) struct VmExecutor<'z3, 'tcx> {
 /// # Agent Rules
 /// Do not add new fields without human approval.
 #[derive(Clone)]
-struct VmState<'z3, 'tcx> {
+struct VmState<'tcx> {
     /// Currently executing MIR frame and its local allocation bindings.
     current_frame: FrameState<'tcx>,
     /// Caller frames saved by path-replay inlining.
-    caller_frames: Vec<SavedCallerFrame<'z3, 'tcx>>,
+    caller_frames: Vec<SavedCallerFrame<'tcx>>,
     /// Allocation units indexed by `AllocId`.
-    mem_units: Vec<MemoryUnit<'z3, 'tcx>>,
+    mem_units: Vec<MemoryUnit<'tcx>>,
     /// Stable allocation for each static across MIR locals and frames.
     static_allocs: FxHashMap<DefId, AllocId>,
     /// Path conditions and term caches.
-    constraints: Constraints<'z3, 'tcx>,
+    constraints: Constraints<'tcx>,
     /// Scratch state for recursive inlining.
-    inline: InlineCtx<'z3, 'tcx>,
+    inline: InlineCtx<'tcx>,
     /// Refcount shares carried by raw pointers returned from owners.
     raw_owner_shares: Vec<RawOwnerShare>,
     /// Allocation roots licensed by declared `Alias` contract sources.
@@ -100,12 +99,12 @@ struct VmState<'z3, 'tcx> {
     memory_events: Option<RefCell<Vec<MemoryEvent>>>,
     /// Stable `&self` results reused by contracts only when the method, caller,
     /// receiver allocation and offset, fields, and slice length still match.
-    method_result_cache: Vec<CachedMethodResult<'z3, 'tcx>>,
+    method_result_cache: Vec<CachedMethodResult<'tcx>>,
     /// Path diagnostics and the MIR location used to attribute new records.
     diagnostics: Diagnostics,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Whether a declared alias contract accepts this allocation's root.
     pub(crate) fn has_alias_hazard(&self, alloc_id: AllocId) -> bool {
         self.path_state
@@ -115,7 +114,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Create an executor with fresh state for one path.
     pub(crate) fn new(
-        z3_ctx: &'z3 Context,
         tcx: TyCtxt<'tcx>,
         target_def_id: DefId,
         instantiated_target_body: Option<&'tcx Body<'tcx>>,
@@ -125,15 +123,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // an unwritten offset reads it back, so `select != UNINIT` decides
         // whether a byte was written.
         let mut constraints = Constraints::default();
-        let uninit = Int::fresh_const(z3_ctx, "uninit_byte");
+        let uninit = Int::fresh_const("uninit_byte");
         constraints.term_caches.uninit_byte = Some(uninit.clone());
-        constraints
-            .assertions
-            .push(uninit.ge(&Int::from_u64(z3_ctx, 256)));
+        constraints.assertions.push(uninit.ge(&Int::from_u64(256)));
         Self {
             target_def_id,
             instantiated_target_body,
-            z3_ctx,
             tcx,
             constructor_mir_mode,
             path_state: VmState {

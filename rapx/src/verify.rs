@@ -5,7 +5,7 @@
 //! the relevant MIR symbolically, and discharge each property with Z3.
 
 use crate::verify::replay::VmCache;
-use crate::vm::session::new_z3_context;
+use crate::vm::solver::with_solver_context;
 
 mod checkpoint;
 mod conditional_ensures;
@@ -94,24 +94,25 @@ impl<'tcx> VerifyDriver<'tcx> {
         all_results: &mut Vec<PropertyCheckResult<'tcx>>,
         limits: &mut VerificationLimits,
     ) {
-        let z3_ctx = new_z3_context();
-        let mut cache = VmCache::new(&z3_ctx, self.tcx, target.def_id, target.body, budget);
-        for repeat in 0..=max_repeat {
-            let (results, round_limits) = FunctionVerifier::verify_checkpoints(
-                self.tcx,
-                target,
-                repeat,
-                Rc::clone(&self.config),
-                &mut cache,
-                progress,
-            );
-            limits.merge(round_limits);
-            all_results.extend(results);
-            if budget.expired() {
-                limits.timed_out = true;
-                break;
+        with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            let mut cache = VmCache::new(self.tcx, target.def_id, target.body, budget);
+            for repeat in 0..=max_repeat {
+                let (results, round_limits) = FunctionVerifier::verify_checkpoints(
+                    self.tcx,
+                    target,
+                    repeat,
+                    Rc::clone(&self.config),
+                    &mut cache,
+                    progress,
+                );
+                limits.merge(round_limits);
+                all_results.extend(results);
+                if budget.expired() {
+                    limits.timed_out = true;
+                    break;
+                }
             }
-        }
+        })
     }
 
     /// Verify one function target: its checkpoints, then its invariants at

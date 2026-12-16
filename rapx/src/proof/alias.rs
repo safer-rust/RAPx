@@ -58,12 +58,12 @@ impl VmOrigin {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Trace the origin of a pointer value through VM provenance.
     ///
     /// Given a VmValue (extracted from a query argument), follows
     /// its provenance back to determine where the allocation came from.
-    pub(crate) fn resolve_origin(&self, value: &VmValue<'z3, 'tcx>) -> Option<VmOrigin> {
+    pub(crate) fn resolve_origin(&self, value: &VmValue<'tcx>) -> Option<VmOrigin> {
         let Some(prov) = &value.provenance else {
             return None;
         };
@@ -114,7 +114,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The parameter whose allocation `value` points into, directly or through
     /// views split from it (`split_at`, `from_raw_parts` keep a `parent` edge).
     /// A view of a local re-borrow such as `rest` lives no longer than it.
-    pub(crate) fn source_param(&self, value: &VmValue<'z3, 'tcx>) -> Option<Local> {
+    pub(crate) fn source_param(&self, value: &VmValue<'tcx>) -> Option<Local> {
         let alloc_id = value.provenance_alloc_id()?;
         (1..=self.frame_body().arg_count)
             .map(Local::from_usize)
@@ -149,9 +149,9 @@ pub(crate) enum VmAliasResult {
     Unknown,
 }
 
-fn origin_alias_hazard_accepted<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
-    origin_val: &VmValue<'z3, 'tcx>,
+fn origin_alias_hazard_accepted<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    origin_val: &VmValue<'tcx>,
 ) -> bool {
     origin_val
         .provenance_alloc_id()
@@ -166,13 +166,13 @@ fn origin_alias_hazard_accepted<'z3, 'tcx>(
 /// a new `&mut` only where their bytes may overlap, unless the new view is
 /// split from it: `split_at_mut` keeps two disjoint halves live. `view_size`
 /// is the byte size of the new view, when it is known.
-fn flow_xor_violation<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn flow_xor_violation<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
-    origin_val: &VmValue<'z3, 'tcx>,
+    origin_val: &VmValue<'tcx>,
     unique: bool,
     stmt_index: usize,
-    view_size: Option<Int<'z3>>,
+    view_size: Option<Int>,
 ) -> Option<VmAliasResult> {
     let origin_arg = query.args.first()?;
     let origin_place = alias_hazard::operand_mir_place(origin_arg)?;
@@ -255,17 +255,14 @@ fn flow_xor_violation<'z3, 'tcx>(
 
 /// The bytes a reference of type `ref_ty` covers: its pointee, or `len()`
 /// elements of a slice. `None` when the length or the layout is unknown.
-fn reference_byte_size<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn reference_byte_size<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     ref_ty: Ty<'tcx>,
-    len: impl FnOnce() -> Option<Int<'z3>>,
-) -> Option<Int<'z3>> {
+    len: impl FnOnce() -> Option<Int>,
+) -> Option<Int> {
     let pointee = mir_utils::pointee_ty(ref_ty)?;
     match pointee.kind_ref() {
-        TyKind::Slice(elem) => Some(Int::mul(
-            vm_state.z3_ctx,
-            &[&len()?, &vm_state.contract_size_of(*elem)],
-        )),
+        TyKind::Slice(elem) => Some(Int::mul(&[&len()?, &vm_state.contract_size_of(*elem)])),
         TyKind::Str => len(),
         TyKind::Alias(..) => None,
         _ if mir_utils::ty_has_type_param(pointee)
@@ -279,26 +276,22 @@ fn reference_byte_size<'z3, 'tcx>(
 
 /// Whether `[a, a + a_size)` and `[b, b + b_size)` may share a byte on this
 /// path; `None` when the solver cannot tell.
-fn byte_ranges_may_overlap<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
-    a: &Int<'z3>,
-    a_size: &Int<'z3>,
-    b: &Int<'z3>,
-    b_size: &Int<'z3>,
+fn byte_ranges_may_overlap<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    a: &Int,
+    a_size: &Int,
+    b: &Int,
+    b_size: &Int,
 ) -> Option<bool> {
-    let ctx = vm_state.z3_ctx;
     let zero = vm_state.int(0);
-    let solver = z3::Solver::new(ctx);
+    let solver = z3::Solver::new();
     vm_state.assert_all(&solver);
-    solver.assert(&Bool::and(
-        ctx,
-        &[
-            &a_size.gt(&zero),
-            &b_size.gt(&zero),
-            &a.lt(&Int::add(ctx, &[b, b_size])),
-            &b.lt(&Int::add(ctx, &[a, a_size])),
-        ],
-    ));
+    solver.assert(&Bool::and(&[
+        &a_size.gt(&zero),
+        &b_size.gt(&zero),
+        &a.lt(&Int::add(&[b, b_size])),
+        &b.lt(&Int::add(&[a, a_size])),
+    ]));
     match crate::vm::solver::check(&solver) {
         z3::SatResult::Unsat => Some(false),
         z3::SatResult::Sat => Some(true),
@@ -306,8 +299,8 @@ fn byte_ranges_may_overlap<'z3, 'tcx>(
     }
 }
 
-fn escaped_parameter_origin<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn escaped_parameter_origin<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     origin_arg: &Operand<'tcx>,
 ) -> Option<(usize, Vec<usize>)> {
@@ -323,8 +316,8 @@ fn escaped_parameter_origin<'z3, 'tcx>(
 /// Run the full alias hazard check for the VM backend.
 ///
 /// This is the function the `PropertyChecker::check_alias` delegates to.
-pub(crate) fn check_alias_vm<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+pub(crate) fn check_alias_vm<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     property: &Property<'tcx>,
 ) -> VmAliasResult {
@@ -643,8 +636,8 @@ pub(crate) fn check_alias_vm<'z3, 'tcx>(
 /// Prove a shared NonNull round trip only for the original, unshifted
 /// reference. The receiver points at the wrapper, while the contract's
 /// projected target points at the data borrowed from the caller.
-fn check_nonnull_shared_return<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn check_nonnull_shared_return<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     property: &Property<'tcx>,
 ) -> Option<VmAliasResult> {
@@ -678,8 +671,8 @@ fn check_nonnull_shared_return<'z3, 'tcx>(
     )
 }
 
-fn check_view_alias<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn check_view_alias<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     kind: HazardKind,
     source_arg: usize,
@@ -1107,8 +1100,8 @@ fn self_adt<'tcx>(
     crate::analysis::alias::adt_from_ty(inner)
 }
 
-fn check_ownership_transfer_alias<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn check_ownership_transfer_alias<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     source_arg: usize,
 ) -> VmAliasResult {
@@ -1139,8 +1132,8 @@ fn check_ownership_transfer_alias<'z3, 'tcx>(
     VmAliasResult::Proved
 }
 
-fn check_read_memory_alias<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn check_read_memory_alias<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     source_arg: usize,
 ) -> VmAliasResult {
@@ -1178,8 +1171,8 @@ fn check_read_memory_alias<'z3, 'tcx>(
     )
 }
 
-fn check_copy_memory_alias<'z3, 'tcx>(
-    vm_state: &VmExecutor<'z3, 'tcx>,
+fn check_copy_memory_alias<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     source_arg: usize,
 ) -> VmAliasResult {

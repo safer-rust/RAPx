@@ -22,11 +22,11 @@ use crate::util::mir_utils;
 /// of the non-linear byte form `(k+count)·S <= len·S` (undecidable in Z3 NIA
 /// for a generic `S`).
 #[derive(Clone, Debug)]
-pub(crate) enum OffsetKind<'z3> {
+pub(crate) enum OffsetKind {
     /// Compile-time field offset (`offset_of!`), including a first field at 0.
     Field,
     /// Element index and byte stride; byte offset is `index · stride`.
-    Element { index: Int<'z3>, stride: Int<'z3> },
+    Element { index: Int, stride: Int },
     /// A byte-strided or otherwise unclassifiable offset (`byte_add`).
     Byte,
 }
@@ -34,13 +34,13 @@ pub(crate) enum OffsetKind<'z3> {
 /// Pointer provenance: which allocation, at what byte offset, and (when known)
 /// what structure that offset has.
 #[derive(Clone, Debug)]
-pub(crate) struct Provenance<'z3> {
+pub(crate) struct Provenance {
     /// The allocation this pointer derives from.
     pub alloc_id: AllocId,
     /// Byte offset from the allocation base; zero for a base pointer.
-    pub offset: Int<'z3>,
+    pub offset: Int,
     /// Offset structure; `None` means a base or an unclassified address calculation.
-    pub offset_kind: Option<OffsetKind<'z3>>,
+    pub offset_kind: Option<OffsetKind>,
 }
 
 /// Value-level facts about a symbolic value (nullness, alignment, bounds, and
@@ -55,7 +55,7 @@ pub(crate) struct Provenance<'z3> {
 /// two `ValueFacts` would silently report semantically-equal values as
 /// unequal.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ValueFacts<'z3> {
+pub(crate) struct ValueFacts {
     /// The pointer value is known to be non-null.
     pub non_null: bool,
     /// A shared-reference origin forbids writes through this pointer.
@@ -67,9 +67,9 @@ pub(crate) struct ValueFacts<'z3> {
     /// The pointer is known to stay within its allocation.
     pub in_bounds: bool,
     /// Slice bounds established for this index value by `InBound` contracts.
-    pub index_bounds: Option<Box<Vec<IndexBoundFact<'z3>>>>,
+    pub index_bounds: Option<Box<Vec<IndexBoundFact>>>,
     /// Known divisor `n` for which `z3_term % n == 0`, possibly symbolic.
-    pub align_n: Option<Int<'z3>>,
+    pub align_n: Option<Int>,
     /// ID of the raw owner share carried by this pointer and its copies.
     pub into_raw_id: Option<usize>,
 }
@@ -102,13 +102,13 @@ pub(crate) fn shared_ref_is_read_only<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> 
 
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.
 #[derive(Clone, Debug)]
-pub(crate) struct IndexBoundFact<'z3> {
+pub(crate) struct IndexBoundFact {
     /// Address of the slice whose bound was checked.
-    pub slice_addr: Int<'z3>,
+    pub slice_addr: Int,
     /// Slice length at the time of the bound check.
-    pub slice_len: Int<'z3>,
+    pub slice_len: Int,
     /// Scalar index value or aggregate index address captured by the bound fact.
-    pub index_term: Int<'z3>,
+    pub index_term: Int,
 }
 
 /// A symbolic value tracked by the VM.
@@ -125,21 +125,21 @@ pub(crate) struct IndexBoundFact<'z3> {
 /// asserted into the solver at check time:
 ///   `z3_term == alloc[provenance.alloc_id].base + provenance.offset`
 #[derive(Clone, Debug)]
-pub(crate) struct VmValue<'z3, 'tcx> {
+pub(crate) struct VmValue<'tcx> {
     /// Symbolic address or scalar value, according to `ty`.
-    pub z3_term: Int<'z3>,
+    pub z3_term: Int,
     /// Rust type used to interpret the symbolic term.
     pub ty: Ty<'tcx>,
     /// Allocation origin and offset, when this is a pointer.
-    pub provenance: Option<Provenance<'z3>>,
+    pub provenance: Option<Provenance>,
     /// Facts that travel with this value through copies and calls.
-    pub facts: ValueFacts<'z3>,
+    pub facts: ValueFacts,
     /// Semantic origin used by guard and arithmetic reasoning.
-    pub source: ValueSource<'z3>,
+    pub source: ValueSource,
 }
 
-impl<'z3, 'tcx> VmValue<'z3, 'tcx> {
-    pub(crate) fn new(term: Int<'z3>, ty: Ty<'tcx>) -> Self {
+impl<'tcx> VmValue<'tcx> {
+    pub(crate) fn new(term: Int, ty: Ty<'tcx>) -> Self {
         VmValue {
             z3_term: term,
             ty,
@@ -155,7 +155,7 @@ impl<'z3, 'tcx> VmValue<'z3, 'tcx> {
     }
 
     /// Symbolic enum discriminant, if known.
-    pub(crate) fn discriminant(&self) -> Option<&Int<'z3>> {
+    pub(crate) fn discriminant(&self) -> Option<&Int> {
         match &self.source {
             ValueSource::KnownDiscriminant(d) => Some(d),
             _ => None,
@@ -163,7 +163,7 @@ impl<'z3, 'tcx> VmValue<'z3, 'tcx> {
     }
 
     /// Direct boolean condition of a comparison result, if any.
-    pub(crate) fn bool_cond(&self) -> Option<&Bool<'z3>> {
+    pub(crate) fn bool_cond(&self) -> Option<&Bool> {
         match &self.source {
             ValueSource::Comparison { cond, .. } => Some(cond),
             _ => None,
@@ -177,7 +177,7 @@ impl<'z3, 'tcx> VmValue<'z3, 'tcx> {
 /// enum discriminant, or arithmetic result. Operand sources support guard
 /// inference and division reasoning.
 #[derive(Clone, Debug)]
-pub(crate) enum ValueSource<'z3> {
+pub(crate) enum ValueSource {
     /// No extra semantics.
     None,
     /// A literal bound to an inlined callee parameter at this call site.
@@ -187,20 +187,20 @@ pub(crate) enum ValueSource<'z3> {
     /// Bytes carried by a constant byte-array reference through generic calls.
     ConstBytes(Vec<u8>),
     /// Length metadata carried by a slice pointer or reference.
-    SliceLen(Int<'z3>),
+    SliceLen(Int),
     /// A compile-time `offset_of!` field offset.
     FieldOffset,
     /// Original pointer relation for address checks; integer arithmetic grants no provenance.
     ExposedAddress {
-        address: Int<'z3>,
-        provenance: Provenance<'z3>,
+        address: Int,
+        provenance: Provenance,
     },
     /// Borrow of a field path rooted at a caller local.
     FieldBorrow { base: Local, fields: Vec<usize> },
     /// A known enum discriminant.
-    KnownDiscriminant(Int<'z3>),
+    KnownDiscriminant(Int),
     /// Variant whose payload fields are being written before `SetDiscriminant`.
-    PendingEnumVariant(Int<'z3>),
+    PendingEnumVariant(Int),
     /// A comparison result (`Eq`/`Ne`/`Le`/`Lt`/`Ge`/`Gt`): the operands and
     /// the direct boolean condition (`offset <= len`) carried alongside the
     /// ite-encoded term.
@@ -208,7 +208,7 @@ pub(crate) enum ValueSource<'z3> {
         lhs: Option<PlaceKey>,
         rhs: Option<PlaceKey>,
         op: BinOp,
-        cond: Bool<'z3>,
+        cond: Bool,
     },
     /// A non-comparison binary-op result (`Add`/`Sub`/…/`Div`/`Rem`): the
     /// operands and operator.
@@ -219,7 +219,7 @@ pub(crate) enum ValueSource<'z3> {
     },
 }
 
-impl<'z3> ValueSource<'z3> {
+impl ValueSource {
     /// The `(lhs, rhs, op)` of a binary-op/comparison result, if this value is
     /// one.
     pub(crate) fn operands(&self) -> Option<(&Option<PlaceKey>, &Option<PlaceKey>, BinOp)> {
@@ -232,7 +232,7 @@ impl<'z3> ValueSource<'z3> {
 
     /// Just the field-offset part of this source: `FieldOffset` if it is one,
     /// otherwise `None`.
-    pub(crate) fn field_offset_only(&self) -> ValueSource<'z3> {
+    pub(crate) fn field_offset_only(&self) -> ValueSource {
         match self {
             ValueSource::FieldOffset => ValueSource::FieldOffset,
             _ => ValueSource::None,

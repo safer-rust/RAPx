@@ -16,11 +16,11 @@ use crate::compat::{FxHashMap, FxHashSet};
 /// linear.  Everything is path-scoped and monotonic: it accumulates as the VM
 /// steps and is never reset within a path (or across inlined frames).
 #[derive(Default, Clone)]
-pub(crate) struct Constraints<'z3, 'tcx> {
+pub(crate) struct Constraints<'tcx> {
     /// Path conditions, call preconditions, and layout facts asserted to Z3.
-    pub(crate) assertions: Vec<Bool<'z3>>,
+    pub(crate) assertions: Vec<Bool>,
     /// Path-scoped term provenance caches used to keep expressions compact.
-    pub(crate) term_caches: TermCaches<'z3, 'tcx>,
+    pub(crate) term_caches: TermCaches<'tcx>,
 }
 
 /// Term-provenance caches, one per phenomenon the VM must shape by hand.
@@ -31,33 +31,33 @@ pub(crate) struct Constraints<'z3, 'tcx> {
 /// provenance later to emit a compact, degree-≤2 term instead.  Each cache is
 /// independent — they share only the path-scoped, monotonic lifetime.
 #[derive(Default, Clone)]
-pub(crate) struct TermCaches<'z3, 'tcx> {
+pub(crate) struct TermCaches<'tcx> {
     /// Shared symbolic `sizeof_T` term for each generic type.
-    pub(crate) sizes: FxHashMap<Ty<'tcx>, Int<'z3>>,
+    pub(crate) sizes: FxHashMap<Ty<'tcx>, Int>,
     /// Positive size terms already proved on this path. Assertions only accumulate.
-    pub(crate) non_zst: FxHashSet<Int<'z3>>,
+    pub(crate) non_zst: FxHashSet<Int>,
     /// Shared symbolic `align_T` term for each generic type.
-    pub(crate) aligns: FxHashMap<Ty<'tcx>, Int<'z3>>,
+    pub(crate) aligns: FxHashMap<Ty<'tcx>, Int>,
     /// Shared byte-array sentinel outside the `u8` range.
-    pub(crate) uninit_byte: Option<Int<'z3>>,
+    pub(crate) uninit_byte: Option<Int>,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Record a Z3 condition that must hold on the current execution path.
-    pub(crate) fn push_path_constraint(&mut self, condition: Bool<'z3>) {
+    pub(crate) fn push_path_constraint(&mut self, condition: Bool) {
         self.path_state.constraints.assertions.push(condition);
     }
 
-    pub(crate) fn cached_size(&self, ty: Ty<'tcx>) -> Option<&Int<'z3>> {
+    pub(crate) fn cached_size(&self, ty: Ty<'tcx>) -> Option<&Int> {
         self.path_state.constraints.term_caches.sizes.get(&ty)
     }
 
-    pub(crate) fn cached_align(&self, ty: Ty<'tcx>) -> Option<&Int<'z3>> {
+    pub(crate) fn cached_align(&self, ty: Ty<'tcx>) -> Option<&Int> {
         self.path_state.constraints.term_caches.aligns.get(&ty)
     }
 
     /// Assert path conditions and invariant constraints into a solver.
-    pub(crate) fn assert_all(&self, solver: &Solver<'z3>) {
+    pub(crate) fn assert_all(&self, solver: &Solver) {
         self.assert_path_constraints(solver);
         let zero = self.int(0);
         for unit in &self.path_state.mem_units {
@@ -70,7 +70,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Only for complete feasibility queries. A later property could refer
     /// to an address that is independent of the current path.
-    pub(crate) fn assert_query_constraints(&self, solver: &Solver<'z3>) {
+    pub(crate) fn assert_query_constraints(&self, solver: &Solver) {
         self.assert_path_constraints(solver);
         self.assert_locals(solver);
         let zero = self.int(0);
@@ -89,7 +89,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             };
             if positive
                 && alloc.base.is_const()
-                && alloc.base.decl().kind() == DeclKind::UNINTERPRETED
+                && alloc.base.decl().kind() == DeclKind::Uninterpreted
             {
                 deferred.push((alloc, align));
             } else {
@@ -112,7 +112,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn assert_locals(&self, solver: &Solver<'z3>) {
+    fn assert_locals(&self, solver: &Solver) {
         // Whole values (`path == []`) and field values (`path == [i, ..]`) both
         // live in the memory-contents layer.  Field paths exclude the whole
         // value (see [`Self::field_paths`]), so assert the whole value and the
@@ -136,28 +136,36 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn assert_path_constraints(&self, solver: &z3::Solver<'z3>) {
+    pub(crate) fn assert_path_constraints(&self, solver: &z3::Solver) {
         for cond in &self.path_state.constraints.assertions {
             solver.assert(cond);
         }
     }
 
-    pub(crate) fn path_implies(&self, condition: &Bool<'z3>) -> bool {
+    pub(crate) fn path_implies(&self, condition: &Bool) -> bool {
+        self.path_implies_with(condition, super::solver::check)
+    }
+
+    pub(super) fn path_implies_with(
+        &self,
+        condition: &Bool,
+        check: impl FnOnce(&Solver) -> SatResult,
+    ) -> bool {
         if condition.simplify().as_bool() == Some(true) {
             return true;
         }
-        let solver = Solver::new(self.z3_ctx);
+        let solver = Solver::new();
         for assertion in &self.path_state.constraints.assertions {
             solver.assert(assertion);
         }
         solver.assert(&condition.not());
-        super::solver::check(&solver) == SatResult::Unsat
+        check(&solver) == SatResult::Unsat
     }
 
     /// Assert a single symbolic value's known invariant constraints.
-    fn assert_value_constraints(&self, solver: &z3::Solver<'z3>, value: &VmValue<'z3, 'tcx>) {
+    fn assert_value_constraints(&self, solver: &z3::Solver, value: &VmValue<'tcx>) {
         if value.facts.non_null {
-            solver.assert(&value.z3_term._eq(&self.int(0)).not());
+            solver.assert(&value.z3_term.eq(&self.int(0)).not());
         }
         if let Some(ref prov) = value.provenance {
             let is_scalar = matches!(
@@ -169,8 +177,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             );
             if !is_scalar {
                 let alloc = self.alloc(prov.alloc_id);
-                let expected = Int::add(self.z3_ctx, &[&alloc.base, &prov.offset]);
-                solver.assert(&value.z3_term._eq(&expected));
+                let expected = Int::add(&[&alloc.base, &prov.offset]);
+                solver.assert(&value.z3_term.eq(&expected));
             }
         }
         if matches!(
@@ -193,16 +201,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 }
 
-fn assert_address<'z3>(
-    solver: &Solver<'z3>,
-    alloc: &Allocation<'z3, '_>,
-    zero: &Int<'z3>,
-    align: Option<u64>,
-) {
+fn assert_address(solver: &Solver, alloc: &Allocation<'_>, zero: &Int, align: Option<u64>) {
     if !alloc.is_raw_storage() {
-        solver.assert(&alloc.base._eq(zero).not());
+        solver.assert(&alloc.base.eq(zero).not());
     }
     if align != Some(1) {
-        solver.assert(&alloc.base.rem(&alloc.align)._eq(zero));
+        solver.assert(&alloc.base.rem(&alloc.align).eq(zero));
     }
 }

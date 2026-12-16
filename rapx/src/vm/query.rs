@@ -14,13 +14,13 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Int};
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Resolve a property's target using the query's call arguments.
     pub(crate) fn callsite_contract_target_value(
         &self,
         args: &[Operand<'tcx>],
         property: &Property<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let place = match property.args().first()?.expr()? {
             ContractExpr::Const(index) => ContractPlace {
                 base: PlaceBase::Arg(usize::try_from(*index).ok()?),
@@ -41,7 +41,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         args: &[Operand<'tcx>],
         place: &ContractPlace,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         if place.projections.is_empty() {
             return match place.base {
                 PlaceBase::Return => self.local_value(Local::from_usize(0)).cloned(),
@@ -176,26 +176,21 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn has_bounded_object_span(
         &self,
         alloc_id: AllocId,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
         ty: Ty<'tcx>,
     ) -> bool {
         self.bounded_span(value, ty)
             .is_some_and(|span| self.alloc(alloc_id).bounds.contains(&span))
     }
 
-    pub(crate) fn has_bounded_range(
-        &self,
-        alloc_id: AllocId,
-        address: &Int<'z3>,
-        bytes: &Int<'z3>,
-    ) -> bool {
+    pub(crate) fn has_bounded_range(&self, alloc_id: AllocId, address: &Int, bytes: &Int) -> bool {
         let ranges = &self.alloc(alloc_id).bounds;
         if ranges.is_empty() {
             return false;
         }
-        let solver = z3::Solver::new(self.z3_ctx);
+        let solver = z3::Solver::new();
         self.assert_path_constraints(&solver);
-        let end = Int::add(self.z3_ctx, &[address, bytes]);
+        let end = Int::add(&[address, bytes]);
         ranges.iter().any(|bound| {
             let AllocBoundFact::Bytes {
                 address: start,
@@ -204,23 +199,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             else {
                 return false;
             };
-            let limit = Int::add(self.z3_ctx, &[start, size]);
-            let covered = z3::ast::Bool::and(
-                self.z3_ctx,
-                &[
-                    &address.ge(start),
-                    &address.le(&limit),
-                    &end.ge(start),
-                    &end.le(&limit),
-                ],
-            );
+            let limit = Int::add(&[start, size]);
+            let covered = z3::ast::Bool::and(&[
+                &address.ge(start),
+                &address.le(&limit),
+                &end.ge(start),
+                &end.le(&limit),
+            ]);
             solver.push();
             // A recorded byte range has nonnegative length, including when
             // its usize count is no longer a live local in this frame.
             solver.assert(&size.ge(&self.int(0)));
             solver.assert(&covered.not());
             let proved = crate::vm::solver::check(&solver) == z3::SatResult::Unsat;
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             proved
         })
     }
@@ -241,7 +233,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         query: &QueryContext<'tcx>,
         place: &ContractPlace,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         if !place.projections.is_empty() {
             let fields = place.plain_field_path()?;
             let local = match place.base {
@@ -280,10 +272,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// the *stack* provenance of the referent; the properties that matter
     /// (`Allocated`/`Owning`/`ValidPtr`) concern the heap object inside, so
     /// resolve through the referent local's owned heap field.
-    pub(crate) fn resolve_pointer_provenance(
-        &self,
-        mut value: VmValue<'z3, 'tcx>,
-    ) -> VmValue<'z3, 'tcx> {
+    pub(crate) fn resolve_pointer_provenance(&self, mut value: VmValue<'tcx>) -> VmValue<'tcx> {
         if matches!(
             value.ty.kind(),
             rustc_middle::ty::TyKind::Ref(..) | rustc_middle::ty::TyKind::RawPtr(..)
@@ -299,7 +288,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Whether `value` has tracked alignment or sits at a base with known alignment above 1.
-    pub(crate) fn is_value_aligned(&self, value: &VmValue<'z3, 'tcx>) -> bool {
+    pub(crate) fn is_value_aligned(&self, value: &VmValue<'tcx>) -> bool {
         value.facts.align_n.is_some()
             || value.provenance.as_ref().is_some_and(|p| {
                 p.offset.simplify().as_u64() == Some(0)
@@ -318,11 +307,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// initialized element from storage that may be going out of scope, so the
     /// `Init`/`Allocated` requirement concerns the write, not the allocation's
     /// live/dead flag.
-    pub(crate) fn is_maybe_uninit_ptr(
-        &self,
-        value: &VmValue<'z3, 'tcx>,
-        alloc_id: AllocId,
-    ) -> bool {
+    pub(crate) fn is_maybe_uninit_ptr(&self, value: &VmValue<'tcx>, alloc_id: AllocId) -> bool {
         value.facts.init
             && value.facts.non_null
             && self.is_value_aligned(value)
@@ -348,9 +333,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// unknown. Other objects return `None`.
     pub(crate) fn unsized_slice_len(
         &self,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
         required_ty: Option<Ty<'tcx>>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let accessed = required_ty
             .filter(|ty| !matches!(ty.kind(), TyKind::Alias(..)))
             .or_else(|| mir_utils::pointee_ty(value.ty))?;
@@ -359,7 +344,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         Some(
             self.len_from_value(value)
-                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "slice_access_len")),
+                .unwrap_or_else(|| Int::fresh_const("slice_access_len")),
         )
     }
 
@@ -367,10 +352,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// model for concrete and generic pointee types.
     pub(crate) fn access_bytes(
         &self,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
         required_ty: Option<Ty<'tcx>>,
-        count: Int<'z3>,
-    ) -> Int<'z3> {
+        count: Int,
+    ) -> Int {
         // An array's size is its length times its element size, even when the
         // layout is unknown (`[T; N]`).
         let elem_ty = required_ty
@@ -385,7 +370,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .map(|ty| self.size_sym_read(ty))
             .unwrap_or_else(|| self.int(1));
         let count = match self.unsized_slice_len(value, required_ty) {
-            Some(len) => Int::mul(self.z3_ctx, &[&count, &len]),
+            Some(len) => Int::mul(&[&count, &len]),
             None => count,
         };
         if let (Some(elem), Some(count)) =
@@ -395,6 +380,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 return self.int(bytes);
             }
         }
-        Int::mul(self.z3_ctx, &[&elem_size, &count])
+        Int::mul(&[&elem_size, &count])
     }
 }

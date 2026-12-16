@@ -24,9 +24,9 @@ use z3::{
 use super::PropertyChecker;
 
 impl PropertyChecker {
-    pub(super) fn check_slice_offset<'z3, 'tcx>(
+    pub(super) fn check_slice_offset<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -71,9 +71,9 @@ impl PropertyChecker {
         if !exact_start {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         state.assert_all(&solver);
-        let address_wrong = actual.z3_term._eq(&expected.z3_term).not();
+        let address_wrong = actual.z3_term.eq(&expected.z3_term).not();
         let output_is_slice = mir_utils::pointee_ty(actual.ty)
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
         let wrong = if output_is_slice {
@@ -83,10 +83,7 @@ impl PropertyChecker {
             ) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            Bool::or(
-                vm_state.z3_ctx,
-                &[&address_wrong, &actual_len.z3_term._eq(&expected_len).not()],
-            )
+            Bool::or(&[&address_wrong, &actual_len.z3_term.eq(&expected_len).not()])
         } else {
             address_wrong
         };
@@ -107,13 +104,13 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_in_bound<'z3, 'tcx>(
+    pub(super) fn check_in_bound<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         if property.for_each().is_some() {
             return CheckResult::ProvedByRule;
         }
@@ -238,15 +235,15 @@ impl PropertyChecker {
                 .and_then(|a| self.resolve_arg_term(vm_state, query, a))
                 .unwrap_or_else(|| vm_state.int(1));
             let count_term = match &slice_len {
-                Some(len) => Int::mul(vm_state.z3_ctx, &[&count_term, len]),
+                Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
             };
-            let covered = Int::add(vm_state.z3_ctx, &[&k, &count_term]);
+            let covered = Int::add(&[&k, &count_term]);
             solver.push();
-            solver.assert(&z3::ast::Bool::or(
-                vm_state.z3_ctx,
-                &[&covered.gt(&len), &k.lt(&vm_state.int(0))],
-            ));
+            solver.assert(&z3::ast::Bool::or(&[
+                &covered.gt(&len),
+                &k.lt(&vm_state.int(0)),
+            ]));
             // A zero-sized element covers no bytes, like `zst_guard`. Its
             // index can exceed `isize::MAX` and look negative here.
             if let Some(size) = vm_state.generic_elem_size(alloc_id) {
@@ -258,7 +255,7 @@ impl PropertyChecker {
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
             };
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             return r;
         }
 
@@ -291,7 +288,7 @@ impl PropertyChecker {
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
             };
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             return r;
         }
 
@@ -299,7 +296,7 @@ impl PropertyChecker {
         // not use it either as a proof or as the bound in the SMT query.
         if alloc.has_unbounded_size() {
             let start = if pointer_sub {
-                Int::sub(vm_state.z3_ctx, &[&value.z3_term, &access])
+                Int::sub(&[&value.z3_term, &access])
             } else {
                 value.z3_term.clone()
             };
@@ -310,23 +307,23 @@ impl PropertyChecker {
             };
         }
 
-        let bound = Int::add(vm_state.z3_ctx, &[&base, &size]);
+        let bound = Int::add(&[&base, &size]);
         // `sub` walks *backwards*: the accessed range is `[value - access, value)`,
         // so the lower bound is `value - access >= base` and the upper bound is
         // `value <= base + size`.  `add` (and everything else) walks forwards.
         let (above_negated, below_negated) = if pointer_sub {
-            let walked = Int::sub(vm_state.z3_ctx, &[&value.z3_term, &access]);
+            let walked = Int::sub(&[&value.z3_term, &access]);
             (value.z3_term.gt(&bound), walked.lt(&base))
         } else {
-            let covered = Int::add(vm_state.z3_ctx, &[&value.z3_term, &access]);
+            let covered = Int::add(&[&value.z3_term, &access]);
             (covered.gt(&bound), value.z3_term.lt(&base))
         };
-        let negated = z3::ast::Bool::or(vm_state.z3_ctx, &[&above_negated, &below_negated]);
+        let negated = z3::ast::Bool::or(&[&above_negated, &below_negated]);
 
         // Generic element size: discharge by a case split on `S = 0` (ZST) vs
         // `S ≥ 1` (non-ZST) rather than a single nonlinear query.
         if let Some(s) = vm_state.generic_elem_size(alloc_id) {
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             let on_sat = if fallback_for_generic {
                 CheckResult::Unknown(UnknownReason::Unimplemented)
             } else {
@@ -346,16 +343,16 @@ impl PropertyChecker {
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         r
     }
 
-    pub(super) fn count_is_offset_of<'z3, 'tcx>(
+    pub(super) fn count_is_offset_of<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
     ) -> bool {
         let Some(count_arg) = property.args().get(2) else {
             return false;
@@ -412,10 +409,10 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_in_bound_slice<'z3, 'tcx>(
+    pub(super) fn check_in_bound_slice<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -527,7 +524,7 @@ impl PropertyChecker {
             index_val.z3_term.clone()
         };
         let valid = if let Some(start) = range_start {
-            Bool::and(vm_state.z3_ctx, &[&start.le(&end), &end.le(&len)])
+            Bool::and(&[&start.le(&end), &end.le(&len)])
         } else if is_range {
             end.le(&len)
         } else {
@@ -539,15 +536,15 @@ impl PropertyChecker {
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         r
     }
 
-    pub(super) fn extract_range_end<'z3, 'tcx>(
+    pub(super) fn extract_range_end<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         op: &Operand<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let place = match op {
             Operand::Copy(p) | Operand::Move(p) => p,
             _ => return None,
@@ -584,12 +581,12 @@ impl PropertyChecker {
         self.extract_range_field(vm_state, op, end_idx?.as_usize())
     }
 
-    fn extract_range_field<'z3, 'tcx>(
+    fn extract_range_field<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         op: &Operand<'tcx>,
         field_idx: usize,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let place = match op {
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => p,
             _ => return None,
@@ -616,16 +613,16 @@ impl PropertyChecker {
         None
     }
 
-    pub(super) fn check_non_overlap<'z3, 'tcx>(
+    pub(super) fn check_non_overlap<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
         if property.args().len() == 1 {
             return self.check_non_overlap_indices(vm_state, query, property);
         }
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         let Some(v1) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
@@ -675,31 +672,28 @@ impl PropertyChecker {
         if elem_size == 0 {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let range = Int::mul(vm_state.z3_ctx, &[&vm_state.int(elem_size), &count_term]);
-        let src_end = Int::add(vm_state.z3_ctx, &[&v1.z3_term, &range]);
-        let dst_end = Int::add(vm_state.z3_ctx, &[&v2.z3_term, &range]);
+        let range = Int::mul(&[&vm_state.int(elem_size), &count_term]);
+        let src_end = Int::add(&[&v1.z3_term, &range]);
+        let dst_end = Int::add(&[&v2.z3_term, &range]);
         solver.push();
-        let overlap = Bool::and(
-            vm_state.z3_ctx,
-            &[
-                &range.gt(&vm_state.int(0)),
-                &v1.z3_term.lt(&dst_end),
-                &v2.z3_term.lt(&src_end),
-            ],
-        );
+        let overlap = Bool::and(&[
+            &range.gt(&vm_state.int(0)),
+            &v1.z3_term.lt(&dst_end),
+            &v2.z3_term.lt(&src_end),
+        ]);
         solver.assert(&overlap);
         let r = match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         r
     }
 
-    fn check_non_overlap_indices<'z3, 'tcx>(
+    fn check_non_overlap_indices<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -712,7 +706,7 @@ impl PropertyChecker {
         let Some(n) =
             mir_utils::eval_array_len(vm_state.tcx, len).and_then(|n| usize::try_from(n).ok())
         else {
-            let solver = Solver::new(vm_state.z3_ctx);
+            let solver = Solver::new();
             vm_state.assert_all(&solver);
             match crate::vm::solver::check(&solver) {
                 SatResult::Unsat => return CheckResult::ProvedBySmt,
@@ -810,7 +804,7 @@ impl PropertyChecker {
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         match crate::vm::solver::check(&solver) {
             SatResult::Unsat => return CheckResult::ProvedBySmt,
@@ -822,21 +816,19 @@ impl PropertyChecker {
         for (i, (left_start, left_end)) in elements.iter().enumerate() {
             for (right_start, right_end) in elements.iter().skip(i + 1) {
                 let overlap = match (left_end, right_end, range_inclusive) {
-                    (Some(left_end), Some(right_end), Some(true)) => Bool::and(
-                        vm_state.z3_ctx,
-                        &[&left_start.le(right_end), &right_start.le(left_end)],
-                    ),
-                    (Some(left_end), Some(right_end), Some(false)) => Bool::and(
-                        vm_state.z3_ctx,
-                        &[&left_start.lt(right_end), &right_start.lt(left_end)],
-                    ),
-                    (None, None, None) => left_start._eq(right_start),
+                    (Some(left_end), Some(right_end), Some(true)) => {
+                        Bool::and(&[&left_start.le(right_end), &right_start.le(left_end)])
+                    }
+                    (Some(left_end), Some(right_end), Some(false)) => {
+                        Bool::and(&[&left_start.lt(right_end), &right_start.lt(left_end)])
+                    }
+                    (None, None, None) => left_start.eq(right_start),
                     _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
                 };
                 solver.push();
                 solver.assert(&overlap);
                 let result = crate::vm::solver::check(&solver);
-                solver.pop(1);
+                solver.pop(1).expect("solver scope was pushed");
                 match result {
                     SatResult::Unsat => {}
                     SatResult::Sat => return CheckResult::Failed,
@@ -849,9 +841,9 @@ impl PropertyChecker {
         CheckResult::ProvedBySmt
     }
 
-    pub(super) fn all_predicates_are_slice_size_invariant<'z3, 'tcx>(
+    pub(super) fn all_predicates_are_slice_size_invariant<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         predicates: &[crate::contract::NumericPredicate<'tcx>],
     ) -> bool {
@@ -861,9 +853,9 @@ impl PropertyChecker {
                 .all(|p| self.predicate_is_slice_size_invariant(vm_state, query, p))
     }
 
-    pub(super) fn predicate_is_slice_size_invariant<'z3, 'tcx>(
+    pub(super) fn predicate_is_slice_size_invariant<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         pred: &crate::contract::NumericPredicate<'tcx>,
     ) -> bool {
@@ -904,9 +896,9 @@ impl PropertyChecker {
         self.count_derives_from_slice_param(vm_state, query, count_expr, resolved_ty)
     }
 
-    pub(super) fn count_derives_from_slice_param<'z3, 'tcx>(
+    pub(super) fn count_derives_from_slice_param<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         count_expr: &ContractExpr<'tcx>,
         elem_ty: Ty<'tcx>,
@@ -959,11 +951,11 @@ impl PropertyChecker {
         false
     }
 
-    pub(super) fn is_slice_ref_with_elem<'z3, 'tcx>(
+    pub(super) fn is_slice_ref_with_elem<'tcx>(
         &self,
         ty: Ty<'tcx>,
         elem_ty: Ty<'tcx>,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
     ) -> bool {
         let rustc_middle::ty::TyKind::Ref(_, inner, _) = ty.kind() else {
@@ -978,9 +970,9 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn same_erased_ty<'z3, 'tcx>(
+    pub(super) fn same_erased_ty<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         a: Ty<'tcx>,
         b: Ty<'tcx>,
     ) -> bool {

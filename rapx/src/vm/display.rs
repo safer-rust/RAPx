@@ -4,7 +4,7 @@ use std::fmt;
 
 use super::{VmExecutor, state::ValueFacts};
 
-impl fmt::Debug for VmExecutor<'_, '_> {
+impl fmt::Debug for VmExecutor<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmExecutor")
             .field(
@@ -17,7 +17,7 @@ impl fmt::Debug for VmExecutor<'_, '_> {
     }
 }
 
-impl fmt::Display for ValueFacts<'_> {
+impl fmt::Display for ValueFacts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut flags = Vec::new();
         if self.non_null {

@@ -7,7 +7,7 @@ use crate::{
     def_ids::other_api,
     proof::{query::prove_property, replay::VmCache},
     util::resolve,
-    vm::{query_context::QueryContext, session::new_z3_context},
+    vm::{query_context::QueryContext, solver::with_solver_context},
 };
 use annotate_snippets::Level;
 use rustc_hir::def_id::DefId;
@@ -48,40 +48,41 @@ impl PerfCheck for EncodingCheck {
         if candidates.is_empty() {
             return;
         }
-        let context = new_z3_context();
-        let mut cache = VmCache::new(&context, tcx, def_id, None);
-        let target = ContractExpr::Place(ContractPlace::arg(0));
-        let property = Property::new_atom(
-            PropertyKind::ValidString,
-            vec![
-                PropertyArg::Expr(target.clone()),
-                PropertyArg::Ty(tcx.types.u8),
-                PropertyArg::Expr(ContractExpr::Len(Box::new(target), None)),
-            ],
-        );
-        for (block, data, callee, args, destination) in candidates {
-            let query = QueryContext {
-                caller: def_id,
-                callee: Some(callee),
-                args: args.iter().map(|arg| arg.node.clone()).collect(),
-                destination: destination.as_local(),
-                block,
-                stmt_index: data.statements.len(),
-                is_mut_ref: false,
-                operation_name: tcx.def_path_str(callee),
-            };
-            if super::proof::prove_all_prefixes(
-                tcx,
-                def_id,
-                body,
-                block,
-                super::proof::PrefixKind::ByteVec,
-                &mut cache,
-                |state, checks| prove_property(state, &query, &property, checks),
-            ) {
-                self.proved.push(data.rapx_terminator().source_info.span);
+        with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            let mut cache = VmCache::new(tcx, def_id, None);
+            let target = ContractExpr::Place(ContractPlace::arg(0));
+            let property = Property::new_atom(
+                PropertyKind::ValidString,
+                vec![
+                    PropertyArg::Expr(target.clone()),
+                    PropertyArg::Ty(tcx.types.u8),
+                    PropertyArg::Expr(ContractExpr::Len(Box::new(target), None)),
+                ],
+            );
+            for (block, data, callee, args, destination) in candidates {
+                let query = QueryContext {
+                    caller: def_id,
+                    callee: Some(callee),
+                    args: args.iter().map(|arg| arg.node.clone()).collect(),
+                    destination: destination.as_local(),
+                    block,
+                    stmt_index: data.statements.len(),
+                    is_mut_ref: false,
+                    operation_name: tcx.def_path_str(callee),
+                };
+                if super::proof::prove_all_prefixes(
+                    tcx,
+                    def_id,
+                    body,
+                    block,
+                    super::proof::PrefixKind::ByteVec,
+                    &mut cache,
+                    |state, checks| prove_property(state, &query, &property, checks),
+                ) {
+                    self.proved.push(data.rapx_terminator().source_info.span);
+                }
             }
-        }
+        })
     }
 
     fn report(&self, body_span: Span, function: &str) {

@@ -171,7 +171,7 @@ impl Diagnostics {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn diagnostics(&self) -> &Diagnostics {
         &self.path_state.diagnostics
     }
@@ -187,7 +187,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn record_unsupported(&mut self, operation: &str) {
         let location = self.path_state.diagnostics.location_label(self.tcx);
         self.path_state

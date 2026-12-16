@@ -39,7 +39,7 @@ use rustc_middle::{
 };
 use rustc_span::{ExpnKind, MacroKind, Pos, Span, sym};
 use std::path::Path;
-use z3::{Config, Context, SatResult, Solver};
+use z3::{SatResult, Solver};
 
 fn source_location(tcx: TyCtxt<'_>, span: Span) -> String {
     let pos = tcx.sess.source_map().lookup_char_pos(span.lo());
@@ -817,14 +817,13 @@ fn block_items<'tcx>(
 }
 
 /// Replay shared path prefixes once, stopping before the last block.
-fn states_before_block<'z3, 'tcx>(
+fn states_before_block<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &'tcx Body<'tcx>,
     path: &[usize],
-    context: &'z3 Context,
-    cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'z3, 'tcx>>>,
-) -> Vec<VmExecutor<'z3, 'tcx>> {
+    cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'tcx>>>,
+) -> Vec<VmExecutor<'tcx>> {
     let cached_len = (1..=path.len())
         .rev()
         .find(|&len| cache.contains_key(&path[..len]));
@@ -832,7 +831,6 @@ fn states_before_block<'z3, 'tcx>(
         (cache[&path[..len]].clone(), len - 1)
     } else {
         let vm = VmSession::new(
-            context,
             tcx,
             def_id,
             None,
@@ -859,15 +857,14 @@ fn states_before_block<'z3, 'tcx>(
 }
 
 /// Prove a CFG edge infeasible under every enumerated prefix reaching its source.
-fn edge_is_unreachable<'z3, 'tcx>(
+fn edge_is_unreachable<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &'tcx Body<'tcx>,
     prefixes: &[Vec<usize>],
     from: usize,
     to: usize,
-    context: &'z3 Context,
-    cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'z3, 'tcx>>>,
+    cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'tcx>>>,
 ) -> bool {
     let mut examined = false;
     for path in prefixes {
@@ -887,7 +884,7 @@ fn edge_is_unreachable<'z3, 'tcx>(
                 return false;
             }
             examined = true;
-            let states = states_before_block(tcx, def_id, body, &path[..=position], context, cache);
+            let states = states_before_block(tcx, def_id, body, &path[..=position], cache);
             if states.is_empty() {
                 return false;
             }
@@ -910,7 +907,7 @@ fn edge_is_unreachable<'z3, 'tcx>(
                 {
                     return false;
                 }
-                let solver = Solver::new(context);
+                let solver = Solver::new();
                 state.assert_path_constraints(&solver);
                 if crate::vm::solver::check(&solver) != SatResult::Unsat {
                     return false;
@@ -1172,102 +1169,101 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     for path in &prefixes {
         reached.extend(path.iter().copied());
     }
-    let mut config = Config::new();
-    config.set_timeout_msec(DESLOPIFY_BOGUS_Z3_TIMEOUT_MS);
-    let context = Context::new(&config);
-    let mut prefix_cache = FxHashMap::default();
-    let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
-    let mut impossible_edges = FxHashSet::default();
-    let definitions = constant_definitions(body);
-    for (from, block) in graph.cfg.blocks.iter().enumerate() {
-        let constant_target = definitions
-            .as_ref()
-            .and_then(|defs| constant_switch_target(tcx, def_id, body, defs, from));
-        for &to in &block.next {
-            incoming[to].push(from);
-            if !block.is_cleanup
-                && !graph.cfg.blocks[to].is_cleanup
-                && block.next.len() > 1
-                && (constant_target.is_some_and(|target| target != to)
-                    || (!loop_affected.contains(&from)
-                        && reached.contains(&from)
-                        && edge_is_unreachable(
-                            tcx,
-                            def_id,
-                            body,
-                            &prefixes,
-                            from,
-                            to,
-                            &context,
-                            &mut prefix_cache,
-                        )))
-            {
-                impossible_edges.insert((from, to));
+
+    crate::vm::solver::with_solver_context(Some(DESLOPIFY_BOGUS_Z3_TIMEOUT_MS), || {
+        let mut prefix_cache = FxHashMap::default();
+        let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
+        let mut impossible_edges = FxHashSet::default();
+        let definitions = constant_definitions(body);
+        for (from, block) in graph.cfg.blocks.iter().enumerate() {
+            let constant_target = definitions
+                .as_ref()
+                .and_then(|defs| constant_switch_target(tcx, def_id, body, defs, from));
+            for &to in &block.next {
+                incoming[to].push(from);
+                if !block.is_cleanup
+                    && !graph.cfg.blocks[to].is_cleanup
+                    && block.next.len() > 1
+                    && (constant_target.is_some_and(|target| target != to)
+                        || (!loop_affected.contains(&from)
+                            && reached.contains(&from)
+                            && edge_is_unreachable(
+                                tcx,
+                                def_id,
+                                body,
+                                &prefixes,
+                                from,
+                                to,
+                                &mut prefix_cache,
+                            )))
+                {
+                    impossible_edges.insert((from, to));
+                }
             }
         }
-    }
-    // Require an incoming edge before propagating unreachability; optimized MIR
-    // may retain isolated blocks that have no corresponding source branch.
-    let mut unreachable = FxHashSet::default();
-    loop {
-        let mut changed = false;
-        for bb in 1..incoming.len() {
-            if graph.cfg.blocks[bb].is_cleanup || unreachable.contains(&bb) {
-                continue;
+        // Require an incoming edge before propagating unreachability; optimized MIR
+        // may retain isolated blocks that have no corresponding source branch.
+        let mut unreachable = FxHashSet::default();
+        loop {
+            let mut changed = false;
+            for bb in 1..incoming.len() {
+                if graph.cfg.blocks[bb].is_cleanup || unreachable.contains(&bb) {
+                    continue;
+                }
+                if !incoming[bb].is_empty()
+                    && incoming[bb].iter().all(|&from| {
+                        unreachable.contains(&from) || impossible_edges.contains(&(from, bb))
+                    })
+                {
+                    unreachable.insert(bb);
+                    changed = true;
+                }
             }
-            if !incoming[bb].is_empty()
-                && incoming[bb].iter().all(|&from| {
-                    unreachable.contains(&from) || impossible_edges.contains(&(from, bb))
+            if !changed {
+                break;
+            }
+        }
+        let mut blocks: Vec<_> = unreachable.into_iter().collect();
+        blocks.sort_unstable();
+        if blocks.is_empty() {
+            return 0;
+        }
+        let inactive_cfg = inactive_cfg_arms(tcx, def_id);
+        if inactive_cfg.is_empty() {
+            return report_unreachable_blocks(tcx, def_id, body, &blocks);
+        }
+        let mut cfg_blocks: FxHashSet<_> = blocks
+            .iter()
+            .copied()
+            .filter(|&bb| {
+                block_source_span(tcx, body, bb).is_some_and(|span| {
+                    inactive_cfg
+                        .iter()
+                        .any(|arm| arm.lo() <= span.lo() && span.hi() <= arm.hi())
                 })
-            {
-                unreachable.insert(bb);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut blocks: Vec<_> = unreachable.into_iter().collect();
-    blocks.sort_unstable();
-    if blocks.is_empty() {
-        return 0;
-    }
-    let inactive_cfg = inactive_cfg_arms(tcx, def_id);
-    if inactive_cfg.is_empty() {
-        return report_unreachable_blocks(tcx, def_id, body, &blocks);
-    }
-    let mut cfg_blocks: FxHashSet<_> = blocks
-        .iter()
-        .copied()
-        .filter(|&bb| {
-            block_source_span(tcx, body, bb).is_some_and(|span| {
-                inactive_cfg
-                    .iter()
-                    .any(|arm| arm.lo() <= span.lo() && span.hi() <= arm.hi())
             })
-        })
-        .collect();
-    // Join blocks inherit the inactive arm when all their predecessors do.
-    loop {
-        let mut changed = false;
-        for &bb in &blocks {
-            if cfg_blocks.contains(&bb) {
-                continue;
+            .collect();
+        // Join blocks inherit the inactive arm when all their predecessors do.
+        loop {
+            let mut changed = false;
+            for &bb in &blocks {
+                if cfg_blocks.contains(&bb) {
+                    continue;
+                }
+                let follows_cfg_arm = !incoming[bb].is_empty()
+                    && incoming[bb].iter().all(|from| cfg_blocks.contains(from));
+                if follows_cfg_arm {
+                    cfg_blocks.insert(bb);
+                    changed = true;
+                }
             }
-            let follows_cfg_arm = !incoming[bb].is_empty()
-                && incoming[bb].iter().all(|from| cfg_blocks.contains(from));
-            if follows_cfg_arm {
-                cfg_blocks.insert(bb);
-                changed = true;
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
-        }
-    }
-    blocks.retain(|bb| !cfg_blocks.contains(bb));
-    report_unreachable_blocks(tcx, def_id, body, &blocks)
+        blocks.retain(|bb| !cfg_blocks.contains(bb));
+        report_unreachable_blocks(tcx, def_id, body, &blocks)
+    })
 }
 
 fn block_source_span(tcx: TyCtxt<'_>, body: &Body<'_>, bb: usize) -> Option<Span> {

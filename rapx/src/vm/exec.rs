@@ -37,7 +37,7 @@ fn collect_generic_type_pairs<'tcx>(
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Execute `items` on initialized VM states, retaining forked branches
     /// and dropping paths that cannot follow the selected successor.
     /// The outcome retains stopped states and their diagnostics/events.
@@ -45,7 +45,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         states: Vec<Self>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
-    ) -> ExecutionOutcome<'z3, 'tcx> {
+    ) -> ExecutionOutcome<'tcx> {
         Self::execute_items_with_budget(states, items, cleanup, None)
     }
 
@@ -55,7 +55,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
         budget: Option<TargetTimeBudget>,
-    ) -> ExecutionOutcome<'z3, 'tcx> {
+    ) -> ExecutionOutcome<'tcx> {
         for item in items {
             let mut next = Vec::new();
             for mut state in states {
@@ -231,7 +231,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         // parameter — follow both chains so the local that actually
         // materialized the fields is found. The chains name caller locals, so
         // resolve them before entering the callee frame.
-        let mut arg_fields: Vec<(usize, Vec<usize>, VmValue<'z3, 'tcx>)> = Vec::new();
+        let mut arg_fields: Vec<(usize, Vec<usize>, VmValue<'tcx>)> = Vec::new();
         let mut bound_fields: FxHashSet<(usize, Vec<usize>)> = FxHashSet::default();
         for (i, caller_local) in param_sources.iter().enumerate() {
             let Some(caller_local) = caller_local else {
@@ -324,31 +324,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 CallArg::Local(_) => continue,
                 CallArg::Literal(value) => {
                     let width = self.size_of_ty(ty).saturating_mul(8);
-                    let text = if matches!(ty.kind(), rustc_middle::ty::TyKind::Int(_))
+                    let term = if matches!(ty.kind(), rustc_middle::ty::TyKind::Int(_))
                         && (1..=128).contains(&width)
                     {
                         let shift = 128 - width as u32;
-                        (((*value << shift) as i128) >> shift).to_string()
+                        Int::from_i128(((*value << shift) as i128) >> shift)
                     } else {
-                        value.to_string()
+                        Int::from_u128(*value)
                     };
-                    (
-                        Int::from_str(self.z3_ctx, &text).expect("valid integer literal"),
-                        ValueSource::CallsiteConst,
-                    )
+                    (term, ValueSource::CallsiteConst)
                 }
-                CallArg::Symbol(text) => (
-                    Int::new_const(self.z3_ctx, format!("const_{text}")),
-                    ValueSource::None,
-                ),
-                CallArg::FieldOffset => (
-                    Int::fresh_const(self.z3_ctx, "field_offset"),
-                    ValueSource::FieldOffset,
-                ),
-                CallArg::Opaque => (
-                    Int::fresh_const(self.z3_ctx, "opaque_call_arg"),
-                    ValueSource::None,
-                ),
+                CallArg::Symbol(text) => {
+                    (Int::new_const(format!("const_{text}")), ValueSource::None)
+                }
+                CallArg::FieldOffset => {
+                    (Int::fresh_const("field_offset"), ValueSource::FieldOffset)
+                }
+                CallArg::Opaque => (Int::fresh_const("opaque_call_arg"), ValueSource::None),
             };
             let mut value = VmValue::new(term, ty);
             value.source = source;
@@ -396,7 +388,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .local_alloc
             .get(&Local::from_usize(0))
             .is_some_and(|id| self.content(*id).facts.inner_uninit);
-        let ret_fields: Vec<(Vec<usize>, VmValue<'z3, 'tcx>)> = self
+        let ret_fields: Vec<(Vec<usize>, VmValue<'tcx>)> = self
             .field_paths(Local::from_usize(0))
             .into_iter()
             .filter_map(|f| {

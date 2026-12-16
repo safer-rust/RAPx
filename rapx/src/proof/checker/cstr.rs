@@ -76,13 +76,13 @@ fn body_parents<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> FxHashMap<Local, 
 }
 
 impl PropertyChecker {
-    pub(super) fn check_valid_cstr<'z3, 'tcx>(
+    pub(super) fn check_valid_cstr<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         let value = self.target_value(vm_state, query, property).or_else(|| {
             query
@@ -157,9 +157,9 @@ impl PropertyChecker {
     /// where all element operands are constants.
     /// `start_offset` is the byte offset within the allocation where the C string begins
     /// (non-zero when pointer arithmetic like `.add(n)` is used).
-    fn check_valid_cstr_from_known_nul<'z3, 'tcx>(
+    fn check_valid_cstr_from_known_nul<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         alloc_id: AllocId,
         start_offset: usize,
     ) -> Option<CheckResult> {
@@ -217,12 +217,12 @@ impl PropertyChecker {
 
     /// Check NUL termination using per-byte symbolic values tracked in `bytes`.
     /// Prove that every possible buffer has exactly one NUL at the end.
-    fn check_valid_cstr_from_byte_values<'z3, 'tcx>(
+    fn check_valid_cstr_from_byte_values<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         alloc_id: AllocId,
-        alloc_size: &Int<'z3>,
+        alloc_size: &Int,
     ) -> Option<CheckResult> {
         let byte_pairs = vm_state.alloc_byte_values(alloc_id);
         if byte_pairs.is_empty() {
@@ -236,9 +236,9 @@ impl PropertyChecker {
             byte_pairs.iter().find_map(|(offset, _)| {
                 let candidate = u64::try_from(*offset).ok()?.checked_add(1)?;
                 solver.push();
-                solver.assert(&alloc_size._eq(&vm_state.int(candidate)).not());
+                solver.assert(&alloc_size.eq(&vm_state.int(candidate)).not());
                 let implied = crate::vm::solver::check(solver) == z3::SatResult::Unsat;
-                solver.pop(1);
+                solver.pop(1).expect("solver scope was pushed");
                 implied.then_some(candidate)
             })
         });
@@ -249,10 +249,10 @@ impl PropertyChecker {
             // interior-NUL violation (a counterexample where two NULs coexist).
             if byte_pairs.len() >= 2 {
                 solver.push();
-                solver.assert(&byte_pairs[0].1._eq(&vm_state.int(0)));
-                solver.assert(&byte_pairs[1].1._eq(&vm_state.int(0)));
+                solver.assert(&byte_pairs[0].1.eq(&vm_state.int(0)));
+                solver.assert(&byte_pairs[1].1.eq(&vm_state.int(0)));
                 let r = crate::vm::solver::check(solver);
-                solver.pop(1);
+                solver.pop(1).expect("solver scope was pushed");
                 if r == z3::SatResult::Sat {
                     return Some(CheckResult::Failed);
                 }
@@ -272,7 +272,7 @@ impl PropertyChecker {
             .iter()
             .take_while(|(offset, _)| *offset < size)
             .map(|(offset, term)| {
-                let is_nul = term._eq(&vm_state.int(0));
+                let is_nul = term.eq(&vm_state.int(0));
                 if *offset == size - 1 {
                     is_nul.not()
                 } else {
@@ -280,7 +280,7 @@ impl PropertyChecker {
                 }
             })
             .collect();
-        let invalid = Bool::or(vm_state.z3_ctx, &violations.iter().collect::<Vec<_>>());
+        let invalid = Bool::or(&violations.iter().collect::<Vec<_>>());
         let result = self.smt_check(solver, &invalid);
         // Offsets are unique. Missing bytes can still invalidate the string.
         if violations.len() < size && result.is_proved() {
@@ -291,7 +291,7 @@ impl PropertyChecker {
 
     /// Prove `ValidCStr` from a unique NUL store in MIR when byte tracking is absent.
     fn check_valid_cstr_nul_store<'tcx>(
-        vm_state: &VmExecutor<'_, 'tcx>,
+        vm_state: &VmExecutor<'_>,
         query: &QueryContext<'tcx>,
     ) -> Option<CheckResult> {
         let target_local = first_arg_local(query)?;
@@ -372,9 +372,9 @@ impl PropertyChecker {
     /// Fallback: scan the MIR body for constant byte assignments to the target
     /// pointer's root local. Uses worklist-based analysis (handles as_ptr chains
     /// and branches), falling back to simple local chain for Aggregate cases.
-    fn check_valid_cstr_from_mir_constants<'z3, 'tcx>(
+    fn check_valid_cstr_from_mir_constants<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
     ) -> Option<CheckResult> {
         let target_local = first_arg_local(query)?;

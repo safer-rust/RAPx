@@ -20,13 +20,13 @@ use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Check all numeric disjuncts against one shared counterexample.
-    pub(super) fn check_valid_num_disjunction<'z3, 'tcx>(
+    pub(super) fn check_valid_num_disjunction<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> Option<CheckResult> {
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         let mut disjuncts = Vec::new();
         for disjunct in property.disjuncts() {
@@ -65,10 +65,10 @@ impl PropertyChecker {
                 return None;
             }
             let parts: Vec<_> = conjuncts.iter().collect();
-            disjuncts.push(Bool::and(vm_state.z3_ctx, &parts));
+            disjuncts.push(Bool::and(&parts));
         }
         let parts: Vec<_> = disjuncts.iter().collect();
-        let condition = Bool::or(vm_state.z3_ctx, &parts);
+        let condition = Bool::or(&parts);
         solver.assert(&condition.not());
         Some(match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
@@ -77,9 +77,9 @@ impl PropertyChecker {
         })
     }
 
-    pub(super) fn check_valid_num<'z3, 'tcx>(
+    pub(super) fn check_valid_num<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -102,7 +102,7 @@ impl PropertyChecker {
         {
             return CheckResult::ProvedByRule;
         }
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         for bound in vm_state.size_upper_bounds() {
             solver.assert(&bound);
@@ -130,22 +130,22 @@ impl PropertyChecker {
             .and_then(|ty| vm_state.integer_layout(ty))
         {
             solver.push();
-            solver.assert(&layout.in_range(vm_state.z3_ctx, &value.z3_term).not());
+            solver.assert(&layout.in_range(&value.z3_term).not());
             let result = match crate::vm::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
             };
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             return result;
         }
         CheckResult::ProvedByRule
     }
 
     /// The mask reductions are defined only for lanes equal to zero or all ones.
-    fn check_simd_reduction_mask<'z3, 'tcx>(
+    fn check_simd_reduction_mask<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
     ) -> CheckResult {
         let Some(Operand::Copy(place) | Operand::Move(place)) = query.args.first() else {
@@ -163,27 +163,24 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let all_ones = if layout.signed {
-            Int::from_i64(vm_state.z3_ctx, -1)
+            Int::from_i64(-1)
         } else {
-            layout.max(vm_state.z3_ctx)
+            layout.max()
         };
         let mut invalid = Vec::with_capacity(len);
         for index in 0..len {
             let Some(lane) = vm_state.field_value(place.local, &[0, index]) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            invalid.push(Bool::and(
-                vm_state.z3_ctx,
-                &[
-                    &lane.z3_term._eq(&vm_state.int(0)).not(),
-                    &lane.z3_term._eq(&all_ones).not(),
-                ],
-            ));
+            invalid.push(Bool::and(&[
+                &lane.z3_term.eq(&vm_state.int(0)).not(),
+                &lane.z3_term.eq(&all_ones).not(),
+            ]));
         }
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         vm_state.assert_all(&solver);
         let invalid_lanes: Vec<_> = invalid.iter().collect();
-        solver.assert(&Bool::or(vm_state.z3_ctx, &invalid_lanes));
+        solver.assert(&Bool::or(&invalid_lanes));
         match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
@@ -194,12 +191,12 @@ impl PropertyChecker {
     /// If `expr` is a `SliceIndex` range parameter (e.g. `..n`), return its
     /// *exclusive* end term, so `ValidNum(index < CAPACITY)` compares `n` (not
     /// the opaque range value).
-    fn range_end_of_lhs<'z3, 'tcx>(
+    fn range_end_of_lhs<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let cp = match expr {
             ContractExpr::Place(cp) => cp,
             _ => return None,
@@ -218,10 +215,10 @@ impl PropertyChecker {
         Some(end.z3_term.clone())
     }
 
-    pub(super) fn eval_numeric_predicate<'z3, 'tcx>(
+    pub(super) fn eval_numeric_predicate<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         query: Option<&QueryContext<'tcx>>,
         pred: &crate::contract::NumericPredicate<'tcx>,
     ) -> Option<CheckResult> {
@@ -263,12 +260,12 @@ impl PropertyChecker {
             SatResult::Sat => Some(CheckResult::Failed),
             _ => None,
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         // If NIA left the check inconclusive and the predicate involves a
         // multiplication, retry with bit-blasting (`nla2bv`), which is decidable
         // for the bounded integer variables the range axioms pin down.
         if r.is_none() && (self.expr_has_mul(&pred.lhs) || self.expr_has_mul(&pred.rhs)) {
-            let bv_solver = Tactic::new(vm_state.z3_ctx, "nla2bv").solver();
+            let bv_solver = Tactic::new("nla2bv").solver();
             vm_state.assert_all(&bv_solver);
             self.inject_nia_axioms(vm_state, &bv_solver, query, &pred.lhs);
             self.inject_nia_axioms(vm_state, &bv_solver, query, &pred.rhs);
@@ -316,10 +313,10 @@ impl PropertyChecker {
     /// Inject `T::MIN <= term <= T::MAX` for every integer-typed place in
     /// `expr`, so that range-redundant bounds (e.g. `lhs - rhs <= u32::MAX`
     /// for `unchecked_sub`) become provable from the operands' types alone.
-    fn inject_int_range_axioms<'z3, 'tcx>(
+    fn inject_int_range_axioms<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
     ) {
@@ -334,7 +331,7 @@ impl PropertyChecker {
                 let Some(term) = self.eval_contract_expr(vm_state, query, expr) else {
                     return;
                 };
-                let domain = layout.in_range(vm_state.z3_ctx, &term);
+                let domain = layout.in_range(&term);
                 if domain.as_bool() != Some(true) {
                     solver.assert(&domain);
                 }
@@ -367,10 +364,10 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn inject_nia_axioms<'z3, 'tcx>(
+    pub(super) fn inject_nia_axioms<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
     ) {
@@ -384,14 +381,14 @@ impl PropertyChecker {
                     self.eval_contract_expr(vm_state, query, lhs),
                     self.eval_contract_expr(vm_state, query, rhs),
                 ) {
-                    let mul_term = Int::mul(vm_state.z3_ctx, &[&l.div(&r), &r]);
+                    let mul_term = Int::mul(&[&l.div(&r), &r]);
                     // Contract division is mathematical Z3 Int division, whose
                     // matching remainder is modulo, including negative divisors.
                     // No identity is valid for a zero divisor.
                     let rem_term = l.modulo(&r);
-                    let sum_term = Int::add(vm_state.z3_ctx, &[&mul_term, &rem_term]);
-                    let nonzero = r._eq(&vm_state.int(0)).not();
-                    solver.assert(&nonzero.implies(&l._eq(&sum_term)));
+                    let sum_term = Int::add(&[&mul_term, &rem_term]);
+                    let nonzero = r.eq(&vm_state.int(0)).not();
+                    solver.assert(&nonzero.implies(&l.eq(&sum_term)));
                     solver.assert(&nonzero.implies(&rem_term.ge(&vm_state.int(0))));
                 }
             }

@@ -40,7 +40,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Check a checkpoint's properties in path order.
     pub(super) fn check_checkpoint_properties(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[Property<'tcx>],
     ) -> Vec<(String, usize, CheckResult)> {
@@ -122,7 +122,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Replay one combined slice per path, then check its properties.
     fn check_flattened_conjuncts(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[&Property<'tcx>],
     ) -> Vec<Vec<Option<(CheckResult, String)>>> {
@@ -240,7 +240,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     #[allow(clippy::too_many_arguments)]
     fn check_goal_properties(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         goal: &ProofGoal<'tcx>,
         deref_position: Option<usize>,
@@ -314,7 +314,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     fn check_cached_states(
-        cached: &CachedGoal<'_, 'tcx>,
+        cached: &CachedGoal<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
         budget: crate::limit::TargetTimeBudget,
@@ -771,7 +771,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Replay one exit path and check all properties active on it.
     pub(super) fn check_exit_goal(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         tree: &PathTree,
         checkpoint: CheckpointLocation,
         properties: &[&Property<'tcx>],
@@ -792,7 +792,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         };
         let goal = self.prepare_goal(tree, goal, entry_facts);
         let tcx = self.tcx;
-        let check = |cached: &CachedGoal<'_, 'tcx>| -> Vec<CheckResult> {
+        let check = |cached: &CachedGoal<'tcx>| -> Vec<CheckResult> {
             if budget.expired() {
                 return Vec::new();
             }

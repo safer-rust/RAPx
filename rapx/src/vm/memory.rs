@@ -13,25 +13,20 @@ use rustc_middle::{
     ty::{IntTy, Mutability, Ty, TyKind, TypingEnv, UintTy},
 };
 use z3::{
-    Context, FuncDecl, Sort,
+    FuncDecl, Sort,
     ast::{Array, Ast, Bool, Int},
 };
 
 use super::state::{
-    ARRAY_INDEX_MAX, AllocBoundFact, AllocId, AllocKind, Allocation, ElementTy, MemoryContent,
-    DroppedValue, MemoryEvent, MemoryEventKind, MemoryUnit, OffsetKind, Provenance, ValueFacts,
-    ValueSource, VmExecutor, VmValue,
-    shared_ref_is_read_only,
+    ARRAY_INDEX_MAX, AllocBoundFact, AllocId, AllocKind, Allocation, DroppedValue, ElementTy,
+    MemoryContent, MemoryEvent, MemoryEventKind, MemoryUnit, OffsetKind, Provenance, ValueFacts,
+    ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
 };
 use super::{ByteOrder, integer};
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Translate a view-relative byte offset to its backing allocation.
-    pub(crate) fn storage_location(
-        &self,
-        alloc_id: AllocId,
-        offset: &Int<'z3>,
-    ) -> (AllocId, Int<'z3>) {
+    pub(crate) fn storage_location(&self, alloc_id: AllocId, offset: &Int) -> (AllocId, Int) {
         let mut root = alloc_id;
         let mut offset = offset.clone();
         for _ in 0..self.path_state.mem_units.len() {
@@ -46,11 +41,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn record_dropped_value(
         &mut self,
-        provenance: &Provenance<'z3>,
+        provenance: &Provenance,
         ty: Ty<'tcx>,
         local: Local,
     ) {
-        let Some(site) = self.diagnostics().active_mir else { return };
+        let Some(site) = self.diagnostics().active_mir else {
+            return;
+        };
         if self.path_state.memory_events.is_none() || self.allocation_is_dead(provenance.alloc_id) {
             return;
         }
@@ -61,40 +58,51 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let (root, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
         let Some(start) = offset.as_u64() else { return };
         let size = self.size_of_ty(ty);
-        let Some(end) = start.checked_add(size).filter(|&end| end > start) else { return };
+        let Some(end) = start.checked_add(size).filter(|&end| end > start) else {
+            return;
+        };
         self.record_typed_value_use(provenance, ty, local);
         let key = (start, self.tcx.erase_and_anonymize_regions(ty));
-        self.content_mut(root).dropped_values.entry(key).or_insert(DroppedValue {
-            end,
-            site,
-            local: local.as_usize(),
-        });
+        self.content_mut(root)
+            .dropped_values
+            .entry(key)
+            .or_insert(DroppedValue {
+                end,
+                site,
+                local: local.as_usize(),
+            });
     }
 
     pub(crate) fn record_typed_value_use(
         &self,
-        provenance: &Provenance<'z3>,
+        provenance: &Provenance,
         ty: Ty<'tcx>,
         local: Local,
     ) {
         let root = self.root_alloc(provenance.alloc_id);
-        if self.content(root).dropped_values.is_empty() || self.allocation_is_dead(provenance.alloc_id) {
+        if self.content(root).dropped_values.is_empty()
+            || self.allocation_is_dead(provenance.alloc_id)
+        {
             return;
         }
         let (_, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
         let Some(start) = offset.as_u64() else { return };
         let key = (start, self.tcx.erase_and_anonymize_regions(ty));
         if let Some(dropped) = self.content(root).dropped_values.get(&key) {
-            self.record_memory_event(root, local, MemoryEventKind::UseAfterDrop {
-                drop: dropped.site,
-                local: dropped.local,
-            });
+            self.record_memory_event(
+                root,
+                local,
+                MemoryEventKind::UseAfterDrop {
+                    drop: dropped.site,
+                    local: dropped.local,
+                },
+            );
         }
     }
 
     pub(crate) fn invalidate_dropped_values(
         &mut self,
-        provenance: &Provenance<'z3>,
+        provenance: &Provenance,
         ty: Ty<'tcx>,
         count: Option<u64>,
     ) {
@@ -111,7 +119,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let values = &mut self.content_mut(root).dropped_values;
         match range {
             _ if size == Some(0) => {}
-            Some(range) => values.retain(|(start, _), dropped| *start >= range.end || dropped.end <= range.start),
+            Some(range) => values
+                .retain(|(start, _), dropped| *start >= range.end || dropped.end <= range.start),
             None => values.clear(),
         }
     }
@@ -119,16 +128,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn storage_index(
         &self,
         alloc_id: AllocId,
-        index: &Int<'z3>,
+        index: &Int,
         ty: Ty<'tcx>,
-    ) -> Option<(AllocId, Int<'z3>)> {
+    ) -> Option<(AllocId, Int)> {
         let size = self.size_of_ty(ty);
         if size == 0 {
             return None;
         }
         let stride = self.int(size);
         let (root, offset) = self.storage_location(alloc_id, &(index * &stride));
-        self.path_implies(&offset.rem(&stride)._eq(&self.int(0)))
+        self.path_implies(&offset.rem(&stride).eq(&self.int(0)))
             .then(|| (root, offset.div(&stride).simplify()))
     }
 
@@ -143,11 +152,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Whether a pointer permits a write on this path; zero-byte writes do not access memory.
     pub(crate) fn permits_write(
         &self,
-        pointer: &VmValue<'z3, 'tcx>,
-        count: Option<&Int<'z3>>,
+        pointer: &VmValue<'tcx>,
+        count: Option<&Int>,
         caller: DefId,
     ) -> bool {
-        if count.is_some_and(|count| self.path_implies(&count._eq(&self.int(0)))) {
+        if count.is_some_and(|count| self.path_implies(&count.eq(&self.int(0)))) {
             return true;
         }
         if mir_utils::pointee_ty(pointer.ty)
@@ -162,9 +171,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The key of a bounded span. Unsized slices and strings also need their length.
     pub(crate) fn bounded_span(
         &self,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
         ty: Ty<'tcx>,
-    ) -> Option<AllocBoundFact<'z3, 'tcx>> {
+    ) -> Option<AllocBoundFact<'tcx>> {
         let len = match ty.kind_ref() {
             TyKind::Slice(_) | TyKind::Str => Some(self.len_from_value(value)?),
             // A projection such as `I::Output` may be unsized, so its length,
@@ -181,9 +190,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn copy_memory_values(
         &mut self,
-        source: &VmValue<'z3, 'tcx>,
-        target: &VmValue<'z3, 'tcx>,
-        count: &VmValue<'z3, 'tcx>,
+        source: &VmValue<'tcx>,
+        target: &VmValue<'tcx>,
+        count: &VmValue<'tcx>,
     ) {
         let concrete_count = count.z3_term.simplify().as_u64();
         if concrete_count == Some(0) {
@@ -277,11 +286,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         }
         let mut copied = if concrete_count == Some(1) {
-            source_value.unwrap_or_else(|| {
-                VmValue::new(Int::fresh_const(self.z3_ctx, "copy_value"), pointee_ty)
-            })
+            source_value.unwrap_or_else(|| VmValue::new(Int::fresh_const("copy_value"), pointee_ty))
         } else {
-            VmValue::new(Int::fresh_const(self.z3_ctx, "copy_value"), pointee_ty)
+            VmValue::new(Int::fresh_const("copy_value"), pointee_ty)
         };
         copied.facts.init |= source_initialized;
         if scratch_target {
@@ -309,9 +316,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// element types avoids treating padding in initialized values as initialized bytes.
     pub(crate) fn initialized_prefix_covers(
         &self,
-        prov: &Provenance<'z3>,
+        prov: &Provenance,
         ty: Ty<'tcx>,
-        count: &Int<'z3>,
+        count: &Int,
     ) -> bool {
         let Some((prefix_ty, len)) = &self.content(prov.alloc_id).copied_prefix else {
             return false;
@@ -352,19 +359,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return false;
         };
         let zero = self.int(0);
-        self.path_implies(&Bool::and(
-            self.z3_ctx,
-            &[&index.ge(&zero), &count.ge(&zero), &(index + count).le(len)],
-        ))
+        self.path_implies(&Bool::and(&[
+            &index.ge(&zero),
+            &count.ge(&zero),
+            &(index + count).le(len),
+        ]))
     }
 
     /// Copy a prefix into raw allocator storage without initializing spare capacity.
     /// Snapshot the source before invalidating the destination, including for `ptr::copy`.
     fn copy_allocator_prefix(
         &mut self,
-        source: &VmValue<'z3, 'tcx>,
-        target: &VmValue<'z3, 'tcx>,
-        count: &VmValue<'z3, 'tcx>,
+        source: &VmValue<'tcx>,
+        target: &VmValue<'tcx>,
+        count: &VmValue<'tcx>,
         ty: Ty<'tcx>,
     ) -> bool {
         let Some((src, dst)) = source.provenance.as_ref().zip(target.provenance.as_ref()) else {
@@ -376,11 +384,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             return false;
         }
-        let bytes = Int::mul(self.z3_ctx, &[&count.z3_term, &self.size_sym(ty)]);
+        let bytes = Int::mul(&[&count.z3_term, &self.size_sym(ty)]);
         let snapshot = self.content(src.alloc_id).clone();
         let source_ty = self.alloc(src.alloc_id).element_ty.clone();
         let initialized = if let Some((elem, len)) = &snapshot.copied_prefix {
-            let available = Int::mul(self.z3_ctx, &[len, &self.size_sym(*elem)]);
+            let available = Int::mul(&[len, &self.size_sym(*elem)]);
             Some(bytes.le(&available).ite(&bytes, &available))
         } else if snapshot.facts.init
             && !snapshot.facts.may_be_uninit
@@ -409,7 +417,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     .indexed_elements
                     .into_iter()
                     .filter(|(index, _)| {
-                        let end = Int::mul(self.z3_ctx, &[&(index + 1_u64), &stride]);
+                        let end = Int::mul(&[&(index + 1_u64), &stride]);
                         self.path_implies(&end.le(&bytes))
                     })
                     .collect()
@@ -469,7 +477,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// the pointee uninitialized, unless that location is declared
     /// `MaybeUninit`: the storage element type is, or a `MaybeUninit` field is
     /// written through a pointer of the storage element type.
-    pub(crate) fn mark_uninit_write(&mut self, pointer: &VmValue<'z3, 'tcx>, value_ty: Ty<'tcx>) {
+    pub(crate) fn mark_uninit_write(&mut self, pointer: &VmValue<'tcx>, value_ty: Ty<'tcx>) {
         let Some(alloc_id) = pointer.provenance_alloc_id() else {
             return;
         };
@@ -489,8 +497,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn swap_memory_values(
         &mut self,
-        left: &VmValue<'z3, 'tcx>,
-        right: &VmValue<'z3, 'tcx>,
+        left: &VmValue<'tcx>,
+        right: &VmValue<'tcx>,
     ) -> bool {
         if let Some((left_local, right_local)) = self
             .find_local_by_address(&left.z3_term)
@@ -561,8 +569,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn write_provenance_allocation(
         &mut self,
-        pointer: &VmValue<'z3, 'tcx>,
-        value: VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
+        value: VmValue<'tcx>,
     ) -> bool {
         let mut pointer = pointer.clone();
         if let Some(prov) = &mut pointer.provenance {
@@ -587,8 +595,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// an integer buffer while keeping its original allocation element type.
     fn write_reinterpreted_integer_allocation(
         &mut self,
-        pointer: &VmValue<'z3, 'tcx>,
-        value: VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
+        value: VmValue<'tcx>,
     ) -> bool {
         let Some(prov) = pointer.provenance.as_ref() else {
             return false;
@@ -627,7 +635,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         true
     }
 
-    pub(crate) fn invalidate_provenance_allocation(&mut self, pointer: &VmValue<'z3, 'tcx>) {
+    pub(crate) fn invalidate_provenance_allocation(&mut self, pointer: &VmValue<'tcx>) {
         let Some(provenance) = pointer.provenance.as_ref() else {
             return;
         };
@@ -650,11 +658,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         content.clear_byte_writes();
     }
 
-    fn write_field_allocation(
-        &mut self,
-        pointer: &VmValue<'z3, 'tcx>,
-        value: VmValue<'z3, 'tcx>,
-    ) -> bool {
+    fn write_field_allocation(&mut self, pointer: &VmValue<'tcx>, value: VmValue<'tcx>) -> bool {
         let Some(provenance) = pointer.provenance.as_ref() else {
             return false;
         };
@@ -719,9 +723,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn read_field_allocation(
         &self,
-        pointer: &VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
         pointee_ty: Ty<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let provenance = pointer.provenance.as_ref()?;
         let (alloc_id, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
         let offset = offset.as_u64()?;
@@ -761,7 +765,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         root_ty: Ty<'tcx>,
         offset: u64,
         pointee_ty: Ty<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let path = if offset == 0 && root_ty == pointee_ty {
             Vec::new()
         } else {
@@ -805,9 +809,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Copy materialized fields when a pointer reads one element of an array allocation.
     pub(crate) fn array_element_fields_at_pointer(
         &self,
-        pointer: &VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
         element_ty: Ty<'tcx>,
-    ) -> Vec<(Vec<usize>, VmValue<'z3, 'tcx>)> {
+    ) -> Vec<(Vec<usize>, VmValue<'tcx>)> {
         let Some(provenance) = &pointer.provenance else {
             return Vec::new();
         };
@@ -931,10 +935,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Find the array view and element index for a pointer into a known array.
-    fn concrete_array_view(
-        &self,
-        pointer: &VmValue<'z3, 'tcx>,
-    ) -> Option<(AllocId, Ty<'tcx>, usize)> {
+    fn concrete_array_view(&self, pointer: &VmValue<'tcx>) -> Option<(AllocId, Ty<'tcx>, usize)> {
         let provenance = pointer.provenance.as_ref()?;
         let pointee_ty = mir_utils::pointee_ty(pointer.ty)?;
         let size = self.size_of_ty(pointee_ty);
@@ -964,11 +965,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some((provenance.alloc_id, view_ty, index as usize))
     }
 
-    fn write_indexed_allocation(
-        &mut self,
-        pointer: &VmValue<'z3, 'tcx>,
-        value: VmValue<'z3, 'tcx>,
-    ) -> bool {
+    fn write_indexed_allocation(&mut self, pointer: &VmValue<'tcx>, value: VmValue<'tcx>) -> bool {
         let Some(provenance) = pointer.provenance.as_ref() else {
             return false;
         };
@@ -1022,8 +1019,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             if element_size <= 256 {
                 for byte in 0..element_size {
-                    let offset = Int::add(self.z3_ctx, &[&provenance.offset, &self.int(byte)]);
-                    let unknown = Int::fresh_const(self.z3_ctx, "written_byte");
+                    let offset = Int::add(&[&provenance.offset, &self.int(byte)]);
+                    let unknown = Int::fresh_const("written_byte");
                     self.byte_write(provenance.alloc_id, &offset, &unknown);
                 }
             } else {
@@ -1048,7 +1045,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &mut self,
         place: &Place<'tcx>,
         fields: &[usize],
-        value: VmValue<'z3, 'tcx>,
+        value: VmValue<'tcx>,
     ) {
         let Some(mut pointer) = self.address_of_place(place) else {
             self.record_unsupported("indexed assignment address");
@@ -1096,12 +1093,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn address_of_place(&mut self, place: &Place<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
+    pub(crate) fn address_of_place(&mut self, place: &Place<'tcx>) -> Option<VmValue<'tcx>> {
         self.ensure_local_allocation(place.local);
         self.allocated_place_address(place)
     }
 
-    fn allocated_place_address(&self, place: &Place<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
+    fn allocated_place_address(&self, place: &Place<'tcx>) -> Option<VmValue<'tcx>> {
         let local_alloc = *self
             .path_state
             .current_frame
@@ -1134,7 +1131,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut read_only = self
             .local_value(place.local)
             .is_some_and(|value| value.facts.read_only);
-        let mut provenance: Option<Provenance<'z3>> = self
+        let mut provenance: Option<Provenance> = self
             .path_state
             .current_frame
             .local_alloc
@@ -1163,10 +1160,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 let elem_sz = self.int(self.size_of_ty(elem_ty).max(1));
                 let idx = self.local_value(local)?.z3_term.clone();
-                let scaled = Int::mul(self.z3_ctx, &[&idx, &elem_sz]);
-                term = Int::add(self.z3_ctx, &[&term, &scaled]);
+                let scaled = Int::mul(&[&idx, &elem_sz]);
+                term = Int::add(&[&term, &scaled]);
                 if let Some(ref mut prov) = provenance {
-                    prov.offset = Int::add(self.z3_ctx, &[&prov.offset, &scaled]);
+                    prov.offset = Int::add(&[&prov.offset, &scaled]);
                 }
                 current_ty = elem_ty;
                 indexed = true;
@@ -1186,15 +1183,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 let index = self.int(offset);
                 let index = if from_end {
-                    Int::sub(self.z3_ctx, &[&len, &index])
+                    Int::sub(&[&len, &index])
                 } else {
                     index
                 };
                 let stride = self.int(self.size_of_ty(elem_ty).max(1));
-                let scaled = Int::mul(self.z3_ctx, &[&index, &stride]);
-                term = Int::add(self.z3_ctx, &[&term, &scaled]);
+                let scaled = Int::mul(&[&index, &stride]);
+                term = Int::add(&[&term, &scaled]);
                 if let Some(ref mut prov) = provenance {
-                    prov.offset = Int::add(self.z3_ctx, &[&prov.offset, &scaled]);
+                    prov.offset = Int::add(&[&prov.offset, &scaled]);
                 }
                 current_ty = elem_ty;
                 indexed = true;
@@ -1262,9 +1259,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             provenance = Some(fv_prov);
                         }
                         None => {
-                            term = Int::add(self.z3_ctx, &[&term, &field_off]);
+                            term = Int::add(&[&term, &field_off]);
                             if let Some(ref mut prov) = provenance {
-                                prov.offset = Int::add(self.z3_ctx, &[&prov.offset, &field_off]);
+                                prov.offset = Int::add(&[&prov.offset, &field_off]);
                             }
                         }
                     }
@@ -1327,7 +1324,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let name = format!("addr__{}", local.as_usize());
         // MIR local indices are frame-local. Reusing their names aliases caller
         // and callee stack slots and can redirect deferred writes.
-        let base = Int::fresh_const(self.z3_ctx, name.as_str());
+        let base = Int::fresh_const(name.as_str());
         let id = AllocId(self.path_state.mem_units.len());
         // For arrays, track the element type (not the array type) so that
         // len() computes `size / elem_size` correctly.  When the element size
@@ -1349,7 +1346,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let n_term = self.const_len_term(const_len);
                 let size = match n_term.as_u64() {
                     Some(n) => self.int(n.saturating_mul(elem_size)),
-                    None => Int::mul(self.z3_ctx, &[&n_term, &self.int(elem_size)]),
+                    None => Int::mul(&[&n_term, &self.int(elem_size)]),
                 };
                 (size, Some(*elem), Some(n_term))
             }
@@ -1405,11 +1402,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .unwrap_or(1)
     }
 
-    pub(crate) fn allocation_size(&self, alloc_id: AllocId) -> &Int<'z3> {
+    pub(crate) fn allocation_size(&self, alloc_id: AllocId) -> &Int {
         &self.alloc(alloc_id).size
     }
 
-    pub(crate) fn allocation_base(&self, alloc_id: AllocId) -> &Int<'z3> {
+    pub(crate) fn allocation_base(&self, alloc_id: AllocId) -> &Int {
         &self.alloc(alloc_id).base
     }
 
@@ -1432,12 +1429,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `>= 0` (so `T` may be a ZST).  Using the same constant everywhere (ptr
     /// strides, access counts, allocation sizes) lets SMT cancel the factor in
     /// `InBound`.
-    pub(crate) fn size_sym(&mut self, ty: Ty<'tcx>) -> Int<'z3> {
+    pub(crate) fn size_sym(&mut self, ty: Ty<'tcx>) -> Int {
         let ty = peel_slice_elem(ty);
         if let TyKind::Array(elem, count) = ty.kind_ref() {
             let count = self.const_len_term(count);
             let elem_size = self.size_sym(*elem);
-            return Int::mul(self.z3_ctx, &[&count, &elem_size]);
+            return Int::mul(&[&count, &elem_size]);
         }
         let size = self.size_of_ty(ty);
         if size > 0 || !mir_utils::ty_has_type_param(ty) {
@@ -1449,7 +1446,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(s) = self.path_state.constraints.term_caches.sizes.get(&ty) {
             return s.clone();
         }
-        let s = Int::fresh_const(self.z3_ctx, &format!("sizeof_{ty}"));
+        let s = Int::fresh_const(&format!("sizeof_{ty}"));
         self.path_state
             .constraints
             .term_caches
@@ -1476,16 +1473,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The array length `N` as a Z3 term (concrete value or symbolic const
     /// generic).  The symbolic name mirrors `value_of_operand`'s formatting so it
     /// is *identical* to the `const N` term appearing in path conditions.
-    pub(crate) fn const_len_term(&self, const_len: &rustc_middle::ty::Const<'tcx>) -> Int<'z3> {
+    pub(crate) fn const_len_term(&self, const_len: &rustc_middle::ty::Const<'tcx>) -> Int {
         match const_len.try_to_target_usize(self.tcx) {
             Some(v) => self.int(v),
-            None => Int::new_const(
-                self.z3_ctx,
-                format!(
-                    "const_{:?}",
-                    rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len)
-                ),
-            ),
+            None => Int::new_const(format!(
+                "const_{:?}",
+                rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len)
+            )),
         }
     }
 
@@ -1495,12 +1489,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// it).  Non-ZST concrete types return their constant byte size; a concrete
     /// ZST or a not-yet-created generic constant falls back to `1` — a non-zero
     /// element size keeps `size / elem_size` derivations from dividing by zero.
-    pub(crate) fn size_sym_read(&self, ty: Ty<'tcx>) -> Int<'z3> {
+    pub(crate) fn size_sym_read(&self, ty: Ty<'tcx>) -> Int {
         let ty = peel_slice_elem(ty);
         if let TyKind::Array(elem, count) = ty.kind_ref() {
             let count = self.const_len_term(count);
             let elem_size = self.size_sym_read(*elem);
-            return Int::mul(self.z3_ctx, &[&count, &elem_size]);
+            return Int::mul(&[&count, &elem_size]);
         }
         let size = self.size_of_ty(ty);
         if size > 0 {
@@ -1521,7 +1515,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// `sizeof_T <= isize::MAX` for each symbolic size: no value is larger.
     /// Only size bounds (`ValidNum`) need it, and adding it to every path
     /// condition slows down unrelated nonlinear queries.
-    pub(crate) fn size_upper_bounds(&self) -> Vec<Bool<'z3>> {
+    pub(crate) fn size_upper_bounds(&self) -> Vec<Bool> {
         self.path_state
             .constraints
             .term_caches
@@ -1533,7 +1527,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// `size_of::<ty>()` as a contract term: the exact size when the layout is
     /// known (0 for a ZST), otherwise the shared symbolic size from `size_sym`.
-    pub(crate) fn contract_size_of(&self, ty: Ty<'tcx>) -> Int<'z3> {
+    pub(crate) fn contract_size_of(&self, ty: Ty<'tcx>) -> Int {
         if mir_utils::ty_has_type_param(ty) {
             self.size_sym_read(ty)
         } else {
@@ -1566,7 +1560,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// a generic type parameter (so it may be `0` for a ZST or `≥ 1` for a
     /// non-ZST).  Returns `None` for concrete element types, where the size is a
     /// known constant and no case split is needed.
-    pub(crate) fn generic_elem_size(&self, alloc_id: AllocId) -> Option<Int<'z3>> {
+    pub(crate) fn generic_elem_size(&self, alloc_id: AllocId) -> Option<Int> {
         let elem_ty = self.alloc(alloc_id).element_ty.as_ty()?;
         if !mir_utils::ty_has_type_param(elem_ty) {
             return None;
@@ -1586,7 +1580,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// of its alignment).  For a generic struct, its alignment is additionally
     /// constrained to be a multiple of each field's alignment, so a field
     /// pointer (`(*node).value`) inherits the container's alignment.
-    pub(crate) fn align_sym(&mut self, ty: Ty<'tcx>) -> Int<'z3> {
+    pub(crate) fn align_sym(&mut self, ty: Ty<'tcx>) -> Int {
         let ty = peel_slice_elem(ty);
         if let TyKind::Array(elem, _) = ty.kind_ref() {
             return self.align_sym(*elem);
@@ -1601,7 +1595,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if let Some(a) = self.path_state.constraints.term_caches.aligns.get(&ty) {
             return a.clone();
         }
-        let a = Int::fresh_const(self.z3_ctx, &format!("align_{ty}"));
+        let a = Int::fresh_const(&format!("align_{ty}"));
         self.path_state
             .constraints
             .term_caches
@@ -1639,7 +1633,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             for field in variant.fields.iter() {
                 let field_ty = mir_utils::field_ty(self.tcx, field, substs);
                 let field_align = self.align_sym(field_ty);
-                self.push_path_constraint(a.rem(&field_align)._eq(&self.int(0)));
+                self.push_path_constraint(a.rem(&field_align).eq(&self.int(0)));
                 // Linear lower bound: a struct/union's alignment is at least
                 // each field's alignment (both powers of two), so Z3 can
                 // decide `align_struct >= align_field` without chaining the
@@ -1659,7 +1653,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
         let size = self.size_sym(ty);
-        self.push_path_constraint(size.rem(&a)._eq(&self.int(0)));
+        self.push_path_constraint(size.rem(&a).eq(&self.int(0)));
         a
     }
 
@@ -1668,7 +1662,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// alignment when the constant has not been created yet (e.g. a generic `U`
     /// that only appears in a cast/contract, never as an allocation element
     /// type).  Concrete types return their constant alignment.
-    pub(crate) fn align_sym_read(&self, ty: Ty<'tcx>) -> Int<'z3> {
+    pub(crate) fn align_sym_read(&self, ty: Ty<'tcx>) -> Int {
         let ty = peel_slice_elem(ty);
         if let TyKind::Array(elem, _) = ty.kind_ref() {
             return self.align_sym_read(*elem);
@@ -1696,7 +1690,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// field reference (`Allocated(&alloc)`) can be discharged against the
     /// struct allocation (`sizeof_A <= 8 + 8 + sizeof_A`).  Returns `None` for
     /// non-ADT or enum types.
-    pub(crate) fn struct_size_sym(&mut self, ty: Ty<'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn struct_size_sym(&mut self, ty: Ty<'tcx>) -> Option<Int> {
         let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
             return None;
         };
@@ -1714,13 +1708,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let field_size = self
                 .struct_size_sym(field_ty)
                 .unwrap_or_else(|| self.size_sym(field_ty));
-            total = Int::add(self.z3_ctx, &[&total, &field_size]);
+            total = Int::add(&[&total, &field_size]);
         }
         Some(total)
     }
 
     /// The shared `UNINIT` sentinel (≥ 256, outside the `u8` range).
-    fn uninit_byte(&self) -> Int<'z3> {
+    fn uninit_byte(&self) -> Int {
         self.path_state
             .constraints
             .term_caches
@@ -1730,10 +1724,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// A fresh `Array<Int, Int>` whose every offset reads `UNINIT`.
-    fn fresh_byte_array(&self) -> Array<'z3> {
+    fn fresh_byte_array(&self) -> Array {
         // `const_array(domain, value)` takes the *index* sort; the array sort is
         // inferred as `Array<domain, value_sort>` (here `Array<Int, Int>`).
-        Array::const_array(self.z3_ctx, &Sort::int(self.z3_ctx), &self.uninit_byte())
+        Array::const_array(&Sort::int(), &self.uninit_byte())
     }
 
     /// Read `byte[i]` at a (possibly symbolic) offset; unwritten offsets read `UNINIT`.
@@ -1742,7 +1736,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// repeated `byte_write` / `copy_byte_tracking`) collapses to its constant
     /// byte value when `i` is concrete, rather than leaking the nested
     /// `select`/`store` expression into downstream SMT obligations.
-    pub(crate) fn byte_read(&self, alloc_id: AllocId, i: &Int<'z3>) -> Int<'z3> {
+    pub(crate) fn byte_read(&self, alloc_id: AllocId, i: &Int) -> Int {
         let (alloc_id, i) = self.storage_location(alloc_id, i);
         match &self.path_state.mem_units[alloc_id.0].content.byte_array {
             Some(arr) => arr
@@ -1754,7 +1748,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn fill_byte_array(&mut self, pointer: &VmValue<'z3, 'tcx>, byte: u64) -> bool {
+    pub(crate) fn fill_byte_array(&mut self, pointer: &VmValue<'tcx>, byte: u64) -> bool {
         let Some(ty) = mir_utils::pointee_ty(pointer.ty) else {
             return false;
         };
@@ -1841,7 +1835,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Write `byte[i] = v`.
-    pub(crate) fn byte_write(&mut self, alloc_id: AllocId, i: &Int<'z3>, v: &Int<'z3>) {
+    pub(crate) fn byte_write(&mut self, alloc_id: AllocId, i: &Int, v: &Int) {
         let (alloc_id, offset) = self.storage_location(alloc_id, i);
         self.clear_write_evidence(alloc_id);
         let arr = self.path_state.mem_units[alloc_id.0]
@@ -1860,13 +1854,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Record a per-byte symbolic value at a concrete offset in an allocation.
-    pub(crate) fn record_byte_value(&mut self, alloc_id: AllocId, offset: usize, term: Int<'z3>) {
+    pub(crate) fn record_byte_value(&mut self, alloc_id: AllocId, offset: usize, term: Int) {
         self.byte_write(alloc_id, &self.int(offset as u64), &term);
     }
 
     /// Mark a byte as initialized (written) with an unknown value.
     pub(crate) fn mark_byte_init(&mut self, alloc_id: AllocId, offset: usize) {
-        let unknown = Int::fresh_const(self.z3_ctx, "byte_unknown");
+        let unknown = Int::fresh_const("byte_unknown");
         self.byte_write(alloc_id, &self.int(offset as u64), &unknown);
     }
 
@@ -1884,7 +1878,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return false;
         }
         let v = self.byte_read(alloc_id, &offset);
-        self.path_implies(&v._eq(&self.uninit_byte()).not())
+        self.path_implies(&v.eq(&self.uninit_byte()).not())
     }
 
     /// Whether a byte at a concrete offset is known NUL.
@@ -1905,7 +1899,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Enumerate `(offset, term)` pairs for the *written* bytes of an allocation,
     /// in ascending offset order.
-    pub(crate) fn alloc_byte_values(&self, alloc_id: AllocId) -> Vec<(usize, Int<'z3>)> {
+    pub(crate) fn alloc_byte_values(&self, alloc_id: AllocId) -> Vec<(usize, Int)> {
         let (root, start) = self.storage_location(alloc_id, &self.int(0));
         let Some(start) = start.as_u64() else {
             return Vec::new();
@@ -1977,7 +1971,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         alloc_id: AllocId,
         view_ty: Ty<'tcx>,
         path: &[usize],
-    ) -> Option<&VmValue<'z3, 'tcx>> {
+    ) -> Option<&VmValue<'tcx>> {
         self.path_state.mem_units[alloc_id.0]
             .content
             .values
@@ -1994,7 +1988,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         alloc_id: AllocId,
         view_ty: Ty<'tcx>,
         path: Vec<usize>,
-        value: VmValue<'z3, 'tcx>,
+        value: VmValue<'tcx>,
     ) {
         let content = self.content_mut(alloc_id);
         content.facts.moved_out_owner = None;
@@ -2009,18 +2003,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         start: usize,
         len: usize,
         order: ByteOrder,
-    ) -> Option<Bool<'z3>> {
+    ) -> Option<Bool> {
         let end = start.checked_add(len)?;
         if !(start..end).all(|i| self.is_byte_init(alloc_id, i)) {
             return None;
         }
-        let mut bytes: Vec<Int<'z3>> = (start..end)
+        let mut bytes: Vec<Int> = (start..end)
             .map(|i| self.byte_read(alloc_id, &self.int(i as u64)))
             .collect();
         if order == ByteOrder::Reverse {
             bytes.reverse();
         }
-        Some(utf8_validity_dfa(self.z3_ctx, &bytes))
+        Some(utf8_validity_dfa(&bytes))
     }
 }
 
@@ -2031,24 +2025,24 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 /// followed by exactly `k-1` continuation bytes.  Value-range refinements
 /// reject overlong encodings, surrogates (U+D800..=U+DFFF), and code points
 /// above U+10FFFF.
-fn utf8_validity_dfa<'z3>(z3_ctx: &'z3 Context, bytes: &[Int<'z3>]) -> Bool<'z3> {
-    let zero = Int::from_u64(z3_ctx, 0);
-    let one = Int::from_u64(z3_ctx, 1);
-    let two = Int::from_u64(z3_ctx, 2);
-    let three = Int::from_u64(z3_ctx, 3);
+fn utf8_validity_dfa(bytes: &[Int]) -> Bool {
+    let zero = Int::from_u64(0);
+    let one = Int::from_u64(1);
+    let two = Int::from_u64(2);
+    let three = Int::from_u64(3);
 
-    let c_0x80 = Int::from_u64(z3_ctx, 0x80);
-    let c_0xc0 = Int::from_u64(z3_ctx, 0xC0);
-    let c_0xc2 = Int::from_u64(z3_ctx, 0xC2);
-    let c_0xe0 = Int::from_u64(z3_ctx, 0xE0);
-    let c_0xf0 = Int::from_u64(z3_ctx, 0xF0);
-    let c_0xf5 = Int::from_u64(z3_ctx, 0xF5);
-    let c_0xa0 = Int::from_u64(z3_ctx, 0xA0);
-    let c_0x90 = Int::from_u64(z3_ctx, 0x90);
-    let c_0xed = Int::from_u64(z3_ctx, 0xED);
-    let c_0xf4 = Int::from_u64(z3_ctx, 0xF4);
+    let c_0x80 = Int::from_u64(0x80);
+    let c_0xc0 = Int::from_u64(0xC0);
+    let c_0xc2 = Int::from_u64(0xC2);
+    let c_0xe0 = Int::from_u64(0xE0);
+    let c_0xf0 = Int::from_u64(0xF0);
+    let c_0xf5 = Int::from_u64(0xF5);
+    let c_0xa0 = Int::from_u64(0xA0);
+    let c_0x90 = Int::from_u64(0x90);
+    let c_0xed = Int::from_u64(0xED);
+    let c_0xf4 = Int::from_u64(0xF4);
 
-    let mut valid = Bool::from_bool(z3_ctx, true);
+    let mut valid = Bool::from_bool(true);
     let mut state = zero.clone();
     let mut lead = zero.clone();
 
@@ -2060,18 +2054,18 @@ fn utf8_validity_dfa<'z3>(z3_ctx: &'z3 Context, bytes: &[Int<'z3>]) -> Bool<'z3>
         let is_4lead = b.ge(&c_0xf0) & b.lt(&c_0xf5);
 
         let refine_3 =
-            (lead._eq(&c_0xe0).not() | b.ge(&c_0xa0)) & (lead._eq(&c_0xed).not() | b.lt(&c_0xa0));
+            (lead.eq(&c_0xe0).not() | b.ge(&c_0xa0)) & (lead.eq(&c_0xed).not() | b.lt(&c_0xa0));
         let refine_4 =
-            (lead._eq(&c_0xf0).not() | b.ge(&c_0x90)) & (lead._eq(&c_0xf4).not() | b.lt(&c_0x90));
+            (lead.eq(&c_0xf0).not() | b.ge(&c_0x90)) & (lead.eq(&c_0xf4).not() | b.lt(&c_0x90));
 
         let valid_s0 = is_ascii.clone() | is_2lead.clone() | is_3lead.clone() | is_4lead.clone();
         let valid_s1 = is_cont.clone();
         let valid_s2 = is_cont.clone() & refine_3;
         let valid_s3 = is_cont.clone() & refine_4;
 
-        let state0 = state._eq(&zero);
-        let state1 = state._eq(&one);
-        let state2 = state._eq(&two);
+        let state0 = state.eq(&zero);
+        let state1 = state.eq(&one);
+        let state2 = state.eq(&two);
 
         let byte_valid = Bool::ite(
             &state0,
@@ -2097,7 +2091,7 @@ fn utf8_validity_dfa<'z3>(z3_ctx: &'z3 Context, bytes: &[Int<'z3>]) -> Bool<'z3>
         state = new_state;
     }
 
-    valid &= state._eq(&zero);
+    valid &= state.eq(&zero);
     valid
 }
 
@@ -2109,12 +2103,12 @@ fn peel_slice_elem(ty: Ty<'_>) -> Ty<'_> {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Find the local whose symbolic address matches `term` (the address a
     /// reference value points at). Used to resolve a `&self`/`&mut self`
     /// receiver (often a reborrow temp) back to the referent local that carries
     /// the materialized field values.
-    pub(crate) fn find_local_by_address(&self, term: &Int<'z3>) -> Option<Local> {
+    pub(crate) fn find_local_by_address(&self, term: &Int) -> Option<Local> {
         for (local, id) in &self.path_state.current_frame.local_alloc {
             if self.path_state.mem_units[id.0].allocation.base == *term {
                 return Some(*local);
@@ -2125,9 +2119,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn write_through_pointer(
         &mut self,
-        pointer: &VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
         path: Vec<usize>,
-        value: VmValue<'z3, 'tcx>,
+        value: VmValue<'tcx>,
     ) -> bool {
         if path.is_empty()
             && let Some(provenance) = &pointer.provenance
@@ -2304,10 +2298,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn indexed_element_target(
-        &self,
-        place: &Place<'tcx>,
-    ) -> Option<(AllocId, Int<'z3>)> {
+    pub(crate) fn indexed_element_target(&self, place: &Place<'tcx>) -> Option<(AllocId, Int)> {
         let element_ty = place.ty(self.frame_body(), self.tcx).ty;
         if !matches!(
             element_ty.kind_ref(),
@@ -2358,8 +2349,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                     let term = self.local_value(local)?.z3_term.clone();
                     let stride = self.int(inner_size / element_size);
-                    let step = Int::mul(self.z3_ctx, &[&term, &stride]);
-                    index = Int::add(self.z3_ctx, &[&index, &step]);
+                    let step = Int::mul(&[&term, &stride]);
+                    index = Int::add(&[&index, &step]);
                     current_ty = inner;
                     indexed = true;
                 }
@@ -2382,8 +2373,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     };
                     let term = self.int(position);
                     let stride = self.int(inner_size / element_size);
-                    let step = Int::mul(self.z3_ctx, &[&term, &stride]);
-                    index = Int::add(self.z3_ctx, &[&index, &step]);
+                    let step = Int::mul(&[&term, &stride]);
+                    index = Int::add(&[&index, &step]);
                     current_ty = inner;
                     indexed = true;
                 }
@@ -2433,7 +2424,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }?;
             let offset = &value.provenance.as_ref()?.offset;
             let stride = self.int(element_size);
-            if !self.path_implies(&offset.rem(&stride)._eq(&self.int(0))) {
+            if !self.path_implies(&offset.rem(&stride).eq(&self.int(0))) {
                 return None;
             }
             index += offset.div(&stride);
@@ -2444,8 +2435,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn store_indexed_element(
         &mut self,
         alloc_id: AllocId,
-        index: Int<'z3>,
-        value: VmValue<'z3, 'tcx>,
+        index: Int,
+        value: VmValue<'tcx>,
     ) {
         let Some((alloc_id, index)) = self.storage_index(alloc_id, &index, value.ty) else {
             self.forget_memory_values(alloc_id);
@@ -2455,7 +2446,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .content(alloc_id)
             .indexed_elements
             .iter()
-            .filter(|(stored_index, _)| self.path_implies(&stored_index._eq(&index).not()))
+            .filter(|(stored_index, _)| self.path_implies(&stored_index.eq(&index).not()))
             .cloned()
             .collect();
         let content = self.content_mut(alloc_id);
@@ -2467,28 +2458,28 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn store_repeated_indexed_elements(
         &mut self,
         alloc_id: AllocId,
-        base: Int<'z3>,
+        base: Int,
         count: u64,
-        value: VmValue<'z3, 'tcx>,
+        value: VmValue<'tcx>,
     ) {
         let Some((alloc_id, base)) = self.storage_index(alloc_id, &base, value.ty) else {
             self.forget_memory_values(alloc_id);
             return;
         };
-        let end = Int::add(self.z3_ctx, &[&base, &self.int(count)]);
+        let end = Int::add(&[&base, &self.int(count)]);
         let retained = self
             .content(alloc_id)
             .indexed_elements
             .iter()
             .filter(|(index, _)| {
-                let outside = Bool::or(self.z3_ctx, &[&index.lt(&base), &index.ge(&end)]);
+                let outside = Bool::or(&[&index.lt(&base), &index.ge(&end)]);
                 self.path_implies(&outside)
             })
             .cloned()
             .collect::<Vec<_>>();
         let mut elements = retained;
         for offset in 0..count {
-            let index = Int::add(self.z3_ctx, &[&base, &self.int(offset)]);
+            let index = Int::add(&[&base, &self.int(offset)]);
             elements.push((index, value.clone()));
         }
         let content = self.content_mut(alloc_id);
@@ -2499,9 +2490,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn stored_indexed_value(
         &self,
         alloc_id: AllocId,
-        index: &Int<'z3>,
+        index: &Int,
         ty: Ty<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let (alloc_id, index) = self.storage_index(alloc_id, index, ty)?;
         let elements = &self.content(alloc_id).indexed_elements;
         if let Some((_, value)) = elements
@@ -2512,7 +2503,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(value.clone());
         }
         for (stored_index, value) in elements.iter().rev() {
-            if value.ty == ty && self.path_implies(&index._eq(stored_index)) {
+            if value.ty == ty && self.path_implies(&index.eq(stored_index)) {
                 return Some(value.clone());
             }
         }
@@ -2520,7 +2511,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if (elements.is_empty() && self.content(alloc_id).indexed_elements_modified)
             || elements
                 .iter()
-                .any(|(written, _)| !self.path_implies(&index._eq(written).not()))
+                .any(|(written, _)| !self.path_implies(&index.eq(written).not()))
         {
             return None;
         }
@@ -2547,9 +2538,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn shared_input_scalar(
         &self,
         alloc_id: AllocId,
-        offset: &Int<'z3>,
+        offset: &Int,
         ty: Ty<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         if !matches!(
             ty.kind_ref(),
             TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
@@ -2583,10 +2574,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if bits == 0 || bits > 128 {
                 return None;
             }
-            let domain = Sort::int(self.z3_ctx);
-            let range = Sort::bitvector(self.z3_ctx, bits);
+            let domain = Sort::int();
+            let range = Sort::bitvector(bits);
             let read = FuncDecl::new(
-                self.z3_ctx,
                 format!("shared_slice_{}_{}", alloc_id.0, ty),
                 &[&domain],
                 &range,
@@ -2601,7 +2591,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Extract a VmValue from a MIR operand.
-    pub(crate) fn value_of_operand(&self, operand: &Operand<'tcx>) -> VmValue<'z3, 'tcx> {
+    pub(crate) fn value_of_operand(&self, operand: &Operand<'tcx>) -> VmValue<'tcx> {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => {
                 let mut value = self
@@ -2637,7 +2627,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             self.int(self.size_of_ty(ty))
                         };
                         return VmValue::new(
-                            size._eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
+                            size.eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
                             constant.const_.ty(),
                         );
                     }
@@ -2696,9 +2686,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .flatten();
                 let term = wide_literal
                     .or_else(|| int_val.and_then(|value| self.scalar_bits_term(ty, value as u128)))
-                    .unwrap_or_else(|| {
-                        Int::new_const(self.z3_ctx, format!("const_{:?}", constant.const_))
-                    });
+                    .unwrap_or_else(|| Int::new_const(format!("const_{:?}", constant.const_)));
                 let enum_discriminant = enum_variant.and_then(|variant| {
                     self.variant_discriminant_term(ty, VariantIdx::from_usize(variant as usize))
                 });
@@ -2728,7 +2716,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 }
             }
             Operand::RuntimeChecks(_) => VmValue::new(
-                Int::fresh_const(self.z3_ctx, "runtime_checks"),
+                Int::fresh_const("runtime_checks"),
                 self.frame_body().local_decls[Local::from_usize(0)].ty,
             ),
         }
@@ -2738,7 +2726,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// materialized scalar field values — the field→byte direction of the cast
     /// cross-view materialization.  Returns `None` when `offset` does not land
     /// inside a concrete scalar field (so the caller falls back to the base).
-    fn byte_from_field(&self, alloc_id: AllocId, ty: Ty<'tcx>, offset: usize) -> Option<Int<'z3>> {
+    fn byte_from_field(&self, alloc_id: AllocId, ty: Ty<'tcx>, offset: usize) -> Option<Int> {
         let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
             return None;
         };
@@ -2769,8 +2757,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         alloc_id: AllocId,
         array_ty: Ty<'tcx>,
-        index: &Int<'z3>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+        index: &Int,
+    ) -> Option<VmValue<'tcx>> {
         let TyKind::Array(element_ty, length) = array_ty.kind_ref() else {
             return None;
         };
@@ -2793,17 +2781,17 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         let mut term = repeated
             .map(|value| value.z3_term.clone())
-            .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "array_index"));
+            .unwrap_or_else(|| Int::fresh_const("array_index"));
         for (element, value) in elements {
             term = index
-                ._eq(&self.int(element as u64))
+                .eq(&self.int(element as u64))
                 .ite(&value.z3_term, &term);
         }
         Some(VmValue::new(term, *element_ty))
     }
 
     /// Look up the value stored at a MIR place.
-    pub(crate) fn value_of_place(&self, place: &Place<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
+    pub(crate) fn value_of_place(&self, place: &Place<'tcx>) -> Option<VmValue<'tcx>> {
         if place
             .projection
             .iter()
@@ -2817,8 +2805,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if self.path_state.memory_events.is_some()
             && let Some(alloc_id) = self.local_alloc_id(place.local)
         {
-            let base = self.local_value(place.local).and_then(VmValue::provenance_alloc_id);
-            if [Some(alloc_id), base].into_iter().flatten()
+            let base = self
+                .local_value(place.local)
+                .and_then(VmValue::provenance_alloc_id);
+            if [Some(alloc_id), base]
+                .into_iter()
+                .flatten()
                 .any(|id| !self.content(self.root_alloc(id)).dropped_values.is_empty())
                 && let Some(address) = self.allocated_place_address(place)
                 && let Some(provenance) = &address.provenance
@@ -2976,7 +2968,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 || index_count > 1
                 || indexed_target_modified);
         if last_is_index && let Some((alloc_id, index)) = self.indexed_element_target(place) {
-            let offset = Int::mul(self.z3_ctx, &[&index, &self.int(self.size_of_ty(place_ty))]);
+            let offset = Int::mul(&[&index, &self.int(self.size_of_ty(place_ty))]);
             if let Some(value) = self.shared_input_scalar(alloc_id, &offset, place_ty) {
                 return Some(value);
             }
@@ -3104,7 +3096,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // Match a slice iterator's dereference with earlier indexed writes.
                 let size = self.size_of_ty(place_ty);
                 if size > 0
-                    && self.path_implies(&provenance.offset.rem(&self.int(size))._eq(&self.int(0)))
+                    && self.path_implies(&provenance.offset.rem(&self.int(size)).eq(&self.int(0)))
                 {
                     let index = provenance.offset.div(&self.int(size));
                     if let Some(value) = self
@@ -3365,9 +3357,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let elem_sz = self.size_of_ty(inner_ty) as usize;
                 let step = elem_sz.max(1);
                 if let Some(index_val) = self.local_value(*local) {
-                    let scaled =
-                        Int::mul(self.z3_ctx, &[&index_val.z3_term, &self.int(step as u64)]);
-                    let offset = Int::add(self.z3_ctx, &[&prov.offset, &scaled]);
+                    let scaled = Int::mul(&[&index_val.z3_term, &self.int(step as u64)]);
+                    let offset = Int::add(&[&prov.offset, &scaled]);
                     // Byte storage holds unsigned bit patterns. Decode only
                     // byte-sized integers here; wider values need assembly of
                     // all their bytes before applying the integer layout.
@@ -3395,7 +3386,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             .unwrap_or(false);
                         if !is_uninit {
                             return Some(VmValue {
-                                z3_term: layout.wrap(self.z3_ctx, &term).simplify(),
+                                z3_term: layout.wrap(&term).simplify(),
                                 ty: place_ty,
                                 provenance: None,
                                 facts: ValueFacts::default(),
@@ -3413,7 +3404,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         && let Some(b) = self.byte_from_field(alloc_id, ty, off as usize)
                     {
                         return Some(VmValue {
-                            z3_term: layout.wrap(self.z3_ctx, &b).simplify(),
+                            z3_term: layout.wrap(&b).simplify(),
                             ty: place_ty,
                             provenance: None,
                             facts: ValueFacts::default(),
@@ -3485,8 +3476,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The value carries no `non_null` (or any other) assumption: a raw pointer
     /// whose provenance was lost may still be null, so assuming non-null here
     /// would let `NonNull`/null-guard checks pass unsoundly.
-    pub(crate) fn unknown_value_for_place(&self, place: &Place<'tcx>) -> VmValue<'z3, 'tcx> {
+    pub(crate) fn unknown_value_for_place(&self, place: &Place<'tcx>) -> VmValue<'tcx> {
         let ty = place.ty(self.frame_body(), self.tcx).ty;
-        VmValue::new(Int::fresh_const(self.z3_ctx, "unknown"), ty)
+        VmValue::new(Int::fresh_const("unknown"), ty)
     }
 }

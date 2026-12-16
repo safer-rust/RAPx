@@ -16,7 +16,7 @@ use super::state::{
     Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
 };
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Initialize MIR locals and their symbolic parameter constraints at function entry.
     pub(crate) fn init_parameters(&mut self) {
         let arg_count = self.frame_body().arg_count;
@@ -95,7 +95,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     | TyKind::Int(_)
                     | TyKind::Uint(_)
                     | TyKind::Float(_) => {
-                        let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
+                        let val = Int::fresh_const(&format!("arg_{}", local_idx));
                         self.set_local(
                             local,
                             VmValue {
@@ -108,7 +108,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         );
                     }
                     _ => {
-                        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+                        let term = Int::fresh_const(&format!("param_{}", local_idx));
                         self.set_local(
                             local,
                             VmValue {
@@ -137,7 +137,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             } else {
                 let term = match ty.kind() {
                     TyKind::Ref(..) | TyKind::RawPtr(..) => self.local_address(local),
-                    _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
+                    _ => Int::fresh_const(&format!("local_{}", local_idx)),
                 };
                 self.set_local(
                     local,
@@ -241,7 +241,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let step = elem_size.max(1) as usize;
             for i in 0..16 {
                 let offset = i * step;
-                let byte = Int::fresh_const(self.z3_ctx, &format!("slice_{local_idx}_idx_{i}"));
+                let byte = Int::fresh_const(&format!("slice_{local_idx}_idx_{i}"));
                 self.record_byte_value(alloc_id, offset, byte);
             }
         }

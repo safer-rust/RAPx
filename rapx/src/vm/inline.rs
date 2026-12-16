@@ -17,26 +17,24 @@ use crate::compat::{FxHashMap, FxHashSet, Spanned};
 use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
 use crate::util::{mir_utils, resolve};
 
-type InlineWorkItem<'z3, 'tcx> = (
-    VmExecutor<'z3, 'tcx>,
-    BasicBlock,
-    FxHashMap<BasicBlock, usize>,
-);
+type InlineWorkItem<'tcx> = (VmExecutor<'tcx>, BasicBlock, FxHashMap<BasicBlock, usize>);
 
-enum InlineStep<'z3, 'tcx> {
+enum InlineStep<'tcx> {
     Complete(bool),
-    Fork(Vec<InlineWorkItem<'z3, 'tcx>>),
+    Fork(Vec<InlineWorkItem<'tcx>>),
     Incomplete,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     fn inline_feasibility(&self) -> SatResult {
-        let solver = Solver::new(self.z3_ctx);
+        let solver = Solver::new();
         let safedrop = self.path_state.memory_events.is_some();
         if safedrop {
-            let mut params = Params::new(self.z3_ctx);
+            let mut params = Params::new();
             params.set_u32("timeout", crate::limit::SAFEDROP_INLINE_TIMEOUT_MS);
-            solver.set_params(&params);
+            if solver.set_params(&params).is_err() {
+                return SatResult::Unknown;
+            }
         }
         if self.path_state.inline.symbolic_generic_const_inline {
             self.assert_path_constraints(&solver);
@@ -107,10 +105,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn eval_contract_method(
         &self,
         method: DefId,
-        receiver: VmValue<'z3, 'tcx>,
+        receiver: VmValue<'tcx>,
         receiver_local: Option<Local>,
-        args: Vec<Int<'z3>>,
-    ) -> Option<Int<'z3>> {
+        args: Vec<Int>,
+    ) -> Option<Int> {
         if !super::method_cache::stable_contract_query(self.tcx, method) {
             return None;
         }
@@ -131,9 +129,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn eval_contract_method_paths(
         &self,
         method: DefId,
-        values: &[VmValue<'z3, 'tcx>],
+        values: &[VmValue<'tcx>],
         receiver_local: Option<Local>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let mut state = self.clone();
         let input_ty = state
             .tcx
@@ -204,7 +202,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     }
                     let term = state.local_value(Local::from_usize(0))?.z3_term.clone();
                     let constraints = &state.path_state.constraints.assertions[baseline..];
-                    let guard = Bool::and(self.z3_ctx, &constraints.iter().collect::<Vec<_>>());
+                    let guard = Bool::and(&constraints.iter().collect::<Vec<_>>());
                     returns.push((guard, term));
                 }
                 TerminatorKind::Goto { target, .. } => pending.push((state, *target, visited)),
@@ -235,9 +233,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if returns.is_empty() {
             return None;
         }
-        let guards: Vec<&Bool<'z3>> = returns.iter().map(|(guard, _)| guard).collect();
-        let coverage = Bool::or(self.z3_ctx, &guards);
-        let solver = Solver::new(self.z3_ctx);
+        let guards: Vec<&Bool> = returns.iter().map(|(guard, _)| guard).collect();
+        let coverage = Bool::or(&guards);
+        let solver = Solver::new();
         self.assert_all(&solver);
         solver.assert(&coverage.not());
         if super::solver::check(&solver) != SatResult::Unsat {
@@ -263,7 +261,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         callee_def_id: DefId,
         instance: Option<Instance<'tcx>>,
         call_args: &[Spanned<Operand<'tcx>>],
-        arg_values: &[VmValue<'z3, 'tcx>],
+        arg_values: &[VmValue<'tcx>],
         caller_arg_locals: &[Option<Local>],
         dest: Local,
     ) -> bool {
@@ -271,7 +269,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             // Keep an unknown return value and stop replaying this path after
             // the call; reachable checks report incomplete inlining.
             let dest_ty = self.frame_body().local_decls[dest].ty;
-            let truncated_term = Int::fresh_const(self.z3_ctx, "inline_truncated");
+            let truncated_term = Int::fresh_const("inline_truncated");
             self.path_state.inline.inline_truncated = true;
             self.set_local(dest, VmValue::new(truncated_term, dest_ty));
             return true;
@@ -309,9 +307,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let value = tuple_local
                     .and_then(|local| self.field_value(local, &[index]).cloned())
                     .filter(|value| value.ty == ty)
-                    .unwrap_or_else(|| {
-                        VmValue::new(Int::fresh_const(self.z3_ctx, "rust_call_arg"), ty)
-                    });
+                    .unwrap_or_else(|| VmValue::new(Int::fresh_const("rust_call_arg"), ty));
                 values.push(value);
                 locals.push(None);
             }
@@ -328,7 +324,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let dest_ty = self.frame_body().local_decls[dest].ty;
             self.set_local(
                 dest,
-                VmValue::new(Int::fresh_const(self.z3_ctx, "inline_result"), dest_ty),
+                VmValue::new(Int::fresh_const("inline_result"), dest_ty),
             );
             return true;
         }
@@ -498,7 +494,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             for state in states {
                 if state.local_value(Local::from_usize(0)).is_none() {
-                    let term = Int::fresh_const(state.z3_ctx, "zst_return");
+                    let term = Int::fresh_const("zst_return");
                     state.set_local(Local::from_usize(0), VmValue::new(term, return_ty));
                 }
             }
@@ -528,7 +524,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .diagnostics
                 .merge_inline_fallback(&explored_diagnostics);
             let dest_ty = self.frame_body().local_decls[dest].ty;
-            let unknown_term = Int::fresh_const(self.z3_ctx, "inline_branch_unknown");
+            let unknown_term = Int::fresh_const("inline_branch_unknown");
             if may_recurse || self.path_state.memory_events.is_some() {
                 self.path_state.inline.inline_truncated = true;
             }
@@ -650,7 +646,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let prior = self.local_value(local).cloned();
         *self.content_mut(alloc_id) = MemoryContent::default();
         let ty = self.frame_body().local_decls[local].ty;
-        let unknown_term = Int::fresh_const(self.z3_ctx, "inline_write_unknown");
+        let unknown_term = Int::fresh_const("inline_write_unknown");
         let mut unknown = VmValue::new(unknown_term, ty);
         if let Some(prior) = prior
             && prior.provenance_alloc_id() == Some(alloc_id)
@@ -669,7 +665,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn inline_execute_single(&mut self) -> InlineStep<'z3, 'tcx> {
+    fn inline_execute_single(&mut self) -> InlineStep<'tcx> {
         let array_limit = self.array_inline_visit_budget();
         let visit_limit = array_limit.unwrap_or(1);
         let mut visited = FxHashMap::default();
@@ -799,7 +795,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn inline_execute_branches(
         &mut self,
         pre_uninit: &[AllocId],
-        mut pending: Vec<InlineWorkItem<'z3, 'tcx>>,
+        mut pending: Vec<InlineWorkItem<'tcx>>,
     ) -> Option<Vec<Self>> {
         let array_limit = self.array_inline_visit_budget();
         let visit_limit = array_limit.unwrap_or(1);
@@ -959,7 +955,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let terminator = &data.rapx_terminator();
             match &terminator.kind {
                 TerminatorKind::Return => {
-                    let solver = Solver::new(state.z3_ctx);
+                    let solver = Solver::new();
                     state.assert_all(&solver);
                     if super::solver::check(&solver) == SatResult::Sat {
                         for id in candidates {
@@ -1039,7 +1035,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn replay_deferred_writes(
         &mut self,
-        writes: Vec<(Local, Vec<usize>, VmValue<'z3, 'tcx>)>,
+        writes: Vec<(Local, Vec<usize>, VmValue<'tcx>)>,
     ) {
         for (local, path, value) in writes {
             let arg_idx = local.as_usize().checked_sub(1);

@@ -36,13 +36,13 @@ use super::{
 
 /// Replay `items` like [`VmExecutor::execute_items`], and add the conditional
 /// `ensures` of each call whose `when` is proved before the call.
-pub(crate) fn execute_items<'z3, 'tcx>(
+pub(crate) fn execute_items<'tcx>(
     tcx: TyCtxt<'tcx>,
-    states: Vec<VmExecutor<'z3, 'tcx>>,
+    states: Vec<VmExecutor<'tcx>>,
     items: &[RelevantItem<'tcx>],
     cleanup: CleanupPolicy,
     budget: crate::limit::TargetTimeBudget,
-) -> ExecutionOutcome<'z3, 'tcx> {
+) -> ExecutionOutcome<'tcx> {
     let mut replay = ConditionalReplay {
         tcx,
         checkpoints: FxHashMap::default(),
@@ -138,13 +138,13 @@ struct ConditionalReplay<'tcx> {
 }
 
 impl<'tcx> ConditionalReplay<'tcx> {
-    fn run<'z3>(
+    fn run(
         &mut self,
-        mut states: Vec<VmExecutor<'z3, 'tcx>>,
+        mut states: Vec<VmExecutor<'tcx>>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
         budget: crate::limit::TargetTimeBudget,
-    ) -> Vec<VmExecutor<'z3, 'tcx>> {
+    ) -> Vec<VmExecutor<'tcx>> {
         let mut start = 0;
         let mut index = 0;
         while index < items.len() {
@@ -215,9 +215,9 @@ impl<'tcx> ConditionalReplay<'tcx> {
 
     /// The conditional call starting at `items[index]`. `state` is only used
     /// to read MIR bodies, so it need not have reached `index` yet.
-    fn conditional_call<'z3>(
+    fn conditional_call(
         &self,
-        state: &VmExecutor<'z3, 'tcx>,
+        state: &VmExecutor<'tcx>,
         items: &[RelevantItem<'tcx>],
         index: usize,
     ) -> Option<CallWithConditionalEnsures<'tcx>> {
@@ -281,9 +281,9 @@ impl<'tcx> ConditionalReplay<'tcx> {
 
     /// The `ensures` of the clauses whose `when` is proved on `state`, just
     /// before the call.
-    fn proved_facts<'z3>(
+    fn proved_facts(
         &mut self,
-        state: &VmExecutor<'z3, 'tcx>,
+        state: &VmExecutor<'tcx>,
         call: &CallWithConditionalEnsures<'tcx>,
     ) -> Vec<Property<'tcx>> {
         // The premise is checked like a precondition of the call, so it needs
@@ -346,10 +346,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
 }
 
 /// Bind the call's arguments for its callee contract.
-fn call_bindings<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
-    args: &CallArgs<'tcx>,
-) -> Vec<CallArgBinding> {
+fn call_bindings<'tcx>(state: &VmExecutor<'tcx>, args: &CallArgs<'tcx>) -> Vec<CallArgBinding> {
     match args {
         CallArgs::Operands(operands) => operands
             .iter()

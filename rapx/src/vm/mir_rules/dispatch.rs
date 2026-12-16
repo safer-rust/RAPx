@@ -13,11 +13,7 @@ fn mir_variant(rendered: &str) -> &str {
 
 struct RvalueEntry {
     name: &'static str,
-    eval: for<'z3, 'tcx> fn(
-        &mut VmExecutor<'z3, 'tcx>,
-        &Place<'tcx>,
-        &Rvalue<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>>,
+    eval: for<'tcx> fn(&mut VmExecutor<'tcx>, &Place<'tcx>, &Rvalue<'tcx>) -> Option<VmValue<'tcx>>,
 }
 
 macro_rules! rvalue_registry {
@@ -27,11 +23,11 @@ macro_rules! rvalue_registry {
         $(
             $(#[$meta])*
             #[allow(unused_variables)]
-            fn $handler<'z3, 'tcx>(
-                $state: &mut VmExecutor<'z3, 'tcx>,
+            fn $handler<'tcx>(
+                $state: &mut VmExecutor<'tcx>,
                 $place: &Place<'tcx>,
                 $rv: &Rvalue<'tcx>,
-            ) -> Option<VmValue<'z3, 'tcx>> {
+            ) -> Option<VmValue<'tcx>> {
                 if let Rvalue::$variant $args = $rv {
                     Some($eval)
                 } else {
@@ -61,8 +57,8 @@ rvalue_registry!(state, place, rv;
     rule_reborrow: Reborrow(_, mutability, source) => rvalue::eval_reborrow(state, place, source, *mutability),
 );
 
-fn unsupported_statement<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+fn unsupported_statement<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     stmt: &Statement<'tcx>,
 ) -> &'static str {
     let rendered = format!("{:?}", stmt.kind);
@@ -75,7 +71,7 @@ fn unsupported_statement<'z3, 'tcx>(
 
 struct StatementEntry {
     name: &'static str,
-    apply: for<'z3, 'tcx> fn(&mut VmExecutor<'z3, 'tcx>, &Statement<'tcx>) -> bool,
+    apply: for<'tcx> fn(&mut VmExecutor<'tcx>, &Statement<'tcx>) -> bool,
 }
 
 macro_rules! statement_registry {
@@ -88,7 +84,7 @@ macro_rules! statement_registry {
     ) => {
         $(
             $(#[$meta])*
-            fn $handler<'z3, 'tcx>($state: &mut VmExecutor<'z3, 'tcx>, $stmt: &Statement<'tcx>) -> bool {
+            fn $handler<'tcx>($state: &mut VmExecutor<'tcx>, $stmt: &Statement<'tcx>) -> bool {
                 if let StatementKind::$variant $args = &$stmt.kind {
                     $exec;
                     true
@@ -98,7 +94,7 @@ macro_rules! statement_registry {
             }
         )*
         $(
-            fn $inner_handler<'z3, 'tcx>($state: &mut VmExecutor<'z3, 'tcx>, $stmt: &Statement<'tcx>) -> bool {
+            fn $inner_handler<'tcx>($state: &mut VmExecutor<'tcx>, $stmt: &Statement<'tcx>) -> bool {
                 if let StatementKind::Intrinsic($intrinsic) = &$stmt.kind
                     && let NonDivergingIntrinsic::$inner_variant($inner_arg) = &**$intrinsic
                 {
@@ -117,10 +113,7 @@ macro_rules! statement_registry {
     };
 }
 
-fn noop_statement_rule<'z3, 'tcx>(
-    _state: &mut VmExecutor<'z3, 'tcx>,
-    stmt: &Statement<'tcx>,
-) -> bool {
+fn noop_statement_rule<'tcx>(_state: &mut VmExecutor<'tcx>, stmt: &Statement<'tcx>) -> bool {
     matches!(
         stmt.kind,
         StatementKind::FakeRead(..)
@@ -147,8 +140,8 @@ statement_registry!(state, stmt;
     ; NoOp => noop_statement_rule
 );
 
-fn unsupported_terminator<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+fn unsupported_terminator<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     term: &Terminator<'tcx>,
 ) -> &'static str {
     let rendered = format!("{:?}", term.kind);
@@ -161,8 +154,8 @@ fn unsupported_terminator<'z3, 'tcx>(
 
 struct TerminatorEntry {
     name: &'static str,
-    apply: for<'z3, 'tcx> fn(
-        &mut VmExecutor<'z3, 'tcx>,
+    apply: for<'tcx> fn(
+        &mut VmExecutor<'tcx>,
         &Terminator<'tcx>,
         Option<BasicBlock>,
     ) -> Option<RuleFlow>,
@@ -174,8 +167,8 @@ macro_rules! terminator_registry {
     ) => {
         $(
             #[allow(unused_variables)]
-            fn $handler<'z3, 'tcx>(
-                $state: &mut VmExecutor<'z3, 'tcx>,
+            fn $handler<'tcx>(
+                $state: &mut VmExecutor<'tcx>,
                 $term: &Terminator<'tcx>,
                 $successor: Option<BasicBlock>,
             ) -> Option<RuleFlow> {
@@ -193,8 +186,8 @@ macro_rules! terminator_registry {
     };
 }
 
-fn control_only_terminator_rule<'z3, 'tcx>(
-    _state: &mut VmExecutor<'z3, 'tcx>,
+fn control_only_terminator_rule<'tcx>(
+    _state: &mut VmExecutor<'tcx>,
     term: &Terminator<'tcx>,
     _successor: Option<BasicBlock>,
 ) -> Option<RuleFlow> {
@@ -240,7 +233,7 @@ terminator_registry!(state, term, successor;
     },
 );
 
-pub(super) fn exec_statement<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, stmt: &Statement<'tcx>) {
+pub(super) fn exec_statement<'tcx>(state: &mut VmExecutor<'tcx>, stmt: &Statement<'tcx>) {
     let was_unsupported = state.path_state.diagnostics.is_unsupported();
     let name = STATEMENT_REGISTRY
         .iter()
@@ -260,8 +253,8 @@ pub(super) fn exec_statement<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, stmt:
     log::trace!("vm statement rule: {name}");
 }
 
-pub(super) fn exec_terminator<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(super) fn exec_terminator<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     term: &Terminator<'tcx>,
     successor: Option<BasicBlock>,
 ) -> RuleFlow {
@@ -288,11 +281,11 @@ pub(super) fn exec_terminator<'z3, 'tcx>(
     RuleFlow::Continue
 }
 
-pub(super) fn eval_rvalue<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(super) fn eval_rvalue<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     place: &Place<'tcx>,
     rv: &Rvalue<'tcx>,
-) -> VmValue<'z3, 'tcx> {
+) -> VmValue<'tcx> {
     let was_unsupported = state.path_state.diagnostics.is_unsupported();
     let (name, value) = RVALUE_REGISTRY
         .iter()

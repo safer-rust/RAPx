@@ -10,9 +10,18 @@ env:
 
 jobs:
   latest:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v4
+    - &install-z3
+      name: Install Z3
+      run: |
+        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        brew install z3
+        z3_prefix="$(brew --prefix z3)"
+        printf '%s\n' "$z3_prefix/bin" >> "$GITHUB_PATH"
+        printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig%s\n' "$z3_prefix" "${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+        printf 'LD_LIBRARY_PATH=%s/lib%s\n' "$z3_prefix" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
     - name: Setup toolchain
       run: |
         rustup toolchain install nightly --profile minimal
@@ -25,9 +34,10 @@ jobs:
       run: cd rapx && cargo test -- --test-threads=1
 
   asterinas:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v4
+    - *install-z3
     - name: Setup toolchain
       run: |
         rustup toolchain install nightly-2026-11-16 --profile minimal
@@ -40,12 +50,13 @@ jobs:
       run: cd rapx && cargo test -- --test-threads=1
 
   verify-std:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     continue-on-error: true
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-11-19
     steps:
     - uses: actions/checkout@v4
+    - *install-z3
     - name: Setup toolchain
       run: |
         rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
@@ -62,7 +73,7 @@ jobs:
         git clone https://github.com/safer-rust/rapx-verify-rust-std.git
         cd rapx-verify-rust-std
         export RAPX_SYSROOT=$(rustc --print sysroot)
-        export LD_LIBRARY_PATH="$RAPX_SYSROOT/lib"
+        export LD_LIBRARY_PATH="$RAPX_SYSROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         export RUSTFLAGS="--cfg=rapx -Aduplicate_features -Zcrate-attr=feature(register_tool) -Zcrate-attr=register_tool(rapx)"
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(pwd)/library"
         cd library/core

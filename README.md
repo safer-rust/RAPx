@@ -42,6 +42,9 @@ from the project root. RAPx recursively finds workspaces and audits each member 
 
 ## Quick Start
 
+Install the Z3 development library (version 4.13.3 or newer). On Ubuntu 26.04,
+install the `libz3-dev` and `pkg-config` packages.
+
 Install the latest `nightly` toolchain, on which rapx is compiled. This just needs to be done once on your machine. If the toolchain exists,
 this will do nothing.
 

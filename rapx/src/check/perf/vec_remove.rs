@@ -6,13 +6,12 @@ use crate::{
     def_ids::other_api,
     proof::{query::prove_predicate, replay::VmCache},
     util::resolve,
-    vm::session::new_z3_context,
+    vm::solver::with_solver_context,
 };
 use annotate_snippets::Level;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::TerminatorKind, ty::TyCtxt};
 use rustc_span::Span;
-use z3::ast::Ast;
 
 pub(super) struct VecRemoveCheck {
     proved: Vec<Span>,
@@ -40,24 +39,25 @@ impl PerfCheck for VecRemoveCheck {
         if candidates.is_empty() {
             return;
         }
-        let context = new_z3_context();
-        let mut cache = VmCache::new(&context, tcx, def_id, None);
-        for (block, data, args) in candidates {
-            if super::proof::prove_all_prefixes(
-                tcx,
-                def_id,
-                body,
-                block,
-                super::proof::PrefixKind::ReadOnly,
-                &mut cache,
-                |state, checks| {
-                    let index = state.value_of_operand(&args[1].node).z3_term;
-                    prove_predicate(state, &index._eq(&state.int(0)), checks)
-                },
-            ) {
-                self.proved.push(data.rapx_terminator().source_info.span);
+        with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            let mut cache = VmCache::new(tcx, def_id, None);
+            for (block, data, args) in candidates {
+                if super::proof::prove_all_prefixes(
+                    tcx,
+                    def_id,
+                    body,
+                    block,
+                    super::proof::PrefixKind::ReadOnly,
+                    &mut cache,
+                    |state, checks| {
+                        let index = state.value_of_operand(&args[1].node).z3_term;
+                        prove_predicate(state, &index.eq(&state.int(0)), checks)
+                    },
+                ) {
+                    self.proved.push(data.rapx_terminator().source_info.span);
+                }
             }
-        }
+        })
     }
 
     fn report(&self, body_span: Span, function: &str) {

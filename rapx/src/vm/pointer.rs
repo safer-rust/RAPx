@@ -17,9 +17,9 @@ use crate::{
     util::mir_utils,
 };
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Pointee size, using a concrete allocation type when the pointer is generic.
-    fn pointer_element_size(&self, ptr: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    fn pointer_element_size(&self, ptr: &VmValue<'tcx>) -> Option<Int> {
         let pointee = mir_utils::pointee_ty(ptr.ty)?;
         let ty = if matches!(pointee.kind(), TyKind::Param(_)) {
             ptr.provenance_alloc_id()
@@ -36,9 +36,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Use tracked element indices before dividing byte offsets by element size.
     pub(crate) fn pointer_element_distance(
         &self,
-        ptr: &VmValue<'z3, 'tcx>,
-        end: &VmValue<'z3, 'tcx>,
-    ) -> Option<Int<'z3>> {
+        ptr: &VmValue<'tcx>,
+        end: &VmValue<'tcx>,
+    ) -> Option<Int> {
         let pp = ptr.provenance.as_ref()?;
         let ep = end.provenance.as_ref()?;
         if pp.alloc_id != ep.alloc_id {
@@ -47,7 +47,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if mir_utils::pointee_ty(ptr.ty)? != mir_utils::pointee_ty(end.ty)? {
             return None;
         }
-        let elem_of = |p: &Provenance<'z3>| -> Option<Int<'z3>> {
+        let elem_of = |p: &Provenance| -> Option<Int> {
             match &p.offset_kind {
                 Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
                 Some(OffsetKind::Field) | None if p.offset.simplify().as_u64() == Some(0) => {
@@ -64,7 +64,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             _ => true,
         };
         if same_stride && let (Some(pe), Some(ee)) = (elem_of(pp), elem_of(ep)) {
-            return Some(Int::sub(self.z3_ctx, &[&ee, &pe]));
+            return Some(Int::sub(&[&ee, &pe]));
         }
         let size = self.pointer_element_size(ptr)?;
         let positive = size.simplify().as_u64().is_some_and(|size| size > 0)
@@ -78,7 +78,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if !positive {
             return None;
         }
-        let diff = Int::sub(self.z3_ctx, &[&ep.offset, &pp.offset]);
+        let diff = Int::sub(&[&ep.offset, &pp.offset]);
         Some(diff.div(&size))
     }
 
@@ -86,9 +86,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn pointer_index_comparison(
         &mut self,
         op: BinOp,
-        lhs: &VmValue<'z3, 'tcx>,
-        rhs: &VmValue<'z3, 'tcx>,
-    ) -> Option<Bool<'z3>> {
+        lhs: &VmValue<'tcx>,
+        rhs: &VmValue<'tcx>,
+    ) -> Option<Bool> {
         if !matches!(op, BinOp::Eq | BinOp::Ne) {
             return None;
         }
@@ -106,7 +106,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             return None;
         }
-        let element = |prov: &Provenance<'z3>| match &prov.offset_kind {
+        let element = |prov: &Provenance| match &prov.offset_kind {
             Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
             None | Some(OffsetKind::Field) if prov.offset.simplify().as_u64() == Some(0) => {
                 Some(self.int(0))
@@ -147,7 +147,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .term_caches
             .non_zst
             .insert(stride);
-        let eq = left._eq(&right);
+        let eq = left.eq(&right);
         Some(if matches!(op, BinOp::Eq) {
             eq
         } else {
@@ -215,9 +215,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Recover a transparent pointer payload when its field was not stored.
     pub(crate) fn transparent_enum_payload_value(
         &self,
-        enum_value: &VmValue<'z3, 'tcx>,
+        enum_value: &VmValue<'tcx>,
         variant_index: usize,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let (pointer_variant, _) = self.transparent_enum_ptr_pointee(enum_value.ty)?;
         if pointer_variant != variant_index {
             return None;
@@ -323,12 +323,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Return `None` for byte alignment, which adds no alignment guarantee.
-    pub(crate) fn non_trivial_align(align: Int<'z3>) -> Option<Int<'z3>> {
+    pub(crate) fn non_trivial_align(align: Int) -> Option<Int> {
         (align.simplify().as_u64() != Some(1)).then_some(align)
     }
 
     /// The provenance allocation's alignment, when it is non-trivial (≠ 1).
-    pub(crate) fn alloc_align_of(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn alloc_align_of(&self, val: &VmValue<'tcx>) -> Option<Int> {
         val.provenance
             .as_ref()
             .map(|p| self.alloc(p.alloc_id).align.clone())
@@ -338,10 +338,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Preserve base alignment only when the byte offset is its multiple.
     fn compute_pointer_add_align(
         &self,
-        base: &VmValue<'z3, 'tcx>,
-        offset: &VmValue<'z3, 'tcx>,
-        stride: &Int<'z3>,
-    ) -> Option<Int<'z3>> {
+        base: &VmValue<'tcx>,
+        offset: &VmValue<'tcx>,
+        stride: &Int,
+    ) -> Option<Int> {
         let base_align = base.facts.align_n.as_ref()?;
         if stride.simplify().as_u64() == Some(0) || offset.z3_term.simplify().as_u64() == Some(0) {
             return Some(base_align.clone());
@@ -365,7 +365,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             return None;
         }
-        let stride_divisible = stride.rem(base_align)._eq(&self.int(0));
+        let stride_divisible = stride.rem(base_align).eq(&self.int(0));
         if self
             .path_state
             .constraints
@@ -376,8 +376,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return Some(base_align.clone());
         }
         let offset_align = offset.facts.align_n.as_ref()?;
-        let combined = Int::mul(self.z3_ctx, &[offset_align, stride]);
-        let divisible = combined.rem(base_align)._eq(&self.int(0));
+        let combined = Int::mul(&[offset_align, stride]);
+        let divisible = combined.rem(base_align).eq(&self.int(0));
         (self.path_state.constraints.assertions.contains(&divisible)
             || self.path_implies(&divisible))
         .then(|| base_align.clone())
@@ -388,9 +388,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn pointer_stride_term(
         &mut self,
         dest: Local,
-        base: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
         stride: Option<u64>,
-    ) -> Int<'z3> {
+    ) -> Int {
         match stride {
             Some(s) => self.int(s),
             None => {
@@ -419,8 +419,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn apply_pointer_add(
         &mut self,
         dest: Local,
-        base: &VmValue<'z3, 'tcx>,
-        offset: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
+        offset: &VmValue<'tcx>,
         stride: Option<u64>,
         dereferenceable: bool,
     ) {
@@ -441,13 +441,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let adjusted_offset = if stride == Some(1) {
             offset_term.clone()
         } else {
-            Int::mul(self.z3_ctx, &[&offset_term, &stride_term])
+            Int::mul(&[&offset_term, &stride_term])
         };
-        let combine = |l: &Int<'z3>, r: &Int<'z3>| {
+        let combine = |l: &Int, r: &Int| {
             if subtract {
-                Int::sub(self.z3_ctx, &[l, r])
+                Int::sub(&[l, r])
             } else {
-                Int::add(self.z3_ctx, &[l, r])
+                Int::add(&[l, r])
             }
         };
         let new_term = combine(&base.z3_term, &adjusted_offset);

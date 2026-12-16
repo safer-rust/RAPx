@@ -20,9 +20,9 @@ use z3::{SatResult, Solver, ast::Ast};
 use super::PropertyChecker;
 
 impl PropertyChecker {
-    pub(super) fn check_typed<'z3, 'tcx>(
+    pub(super) fn check_typed<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -265,9 +265,9 @@ impl PropertyChecker {
         crate::def_ids::strips_to_maybe_uninit(ty)
     }
 
-    pub(super) fn check_size<'z3, 'tcx>(
+    pub(super) fn check_size<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -302,6 +302,21 @@ impl PropertyChecker {
                     .then(|| vm_state.known_size_of_ty(ty))
                     .flatten();
                 if known_size.is_none() {
+                    let Ok(expected) = u64::try_from(*c) else {
+                        return CheckResult::Unknown(UnknownReason::Unimplemented);
+                    };
+                    if let TyKind::Adt(adt, args) = ty.kind_ref()
+                        && adt.is_struct()
+                        && adt.non_enum_variant().fields.iter().any(|field| {
+                            let field_ty = mir_utils::field_ty(vm_state.tcx, field, args);
+                            vm_state
+                                .known_size_of_ty(field_ty)
+                                .is_some_and(|size| size > expected)
+                        })
+                    {
+                        // A struct must hold each of its fields.
+                        return CheckResult::Failed;
+                    }
                     // A generic type, or an unknown layout such as `[T; N]`,
                     // is compared through its symbolic size.
                     let size = if self.is_generic_ty(ty) {
@@ -312,16 +327,13 @@ impl PropertyChecker {
                     let Some(size) = size else {
                         return CheckResult::Unknown(UnknownReason::Unimplemented);
                     };
-                    let Ok(expected) = u64::try_from(*c) else {
-                        return CheckResult::Unknown(UnknownReason::Unimplemented);
-                    };
-                    let equal = size._eq(&vm_state.int(expected));
-                    let solver = Solver::new(vm_state.z3_ctx);
+                    let equal = size.eq(&vm_state.int(expected));
+                    let solver = Solver::new();
                     vm_state.assert_all(&solver);
                     solver.push();
                     solver.assert(&equal.not());
                     let proved = crate::vm::solver::check(&solver);
-                    solver.pop(1);
+                    solver.pop(1).expect("solver scope was pushed");
                     if proved == SatResult::Unsat {
                         return CheckResult::ProvedBySmt;
                     }
@@ -344,9 +356,9 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_no_padding<'z3, 'tcx>(
+    pub(super) fn check_no_padding<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -364,11 +376,7 @@ impl PropertyChecker {
     /// Conservative "no padding" test: `Some(true)` when the type definitely has
     /// no padding bytes, `Some(false)` when it definitely does, `None` when it
     /// cannot be determined (generic / enum / union / opaque).
-    fn type_has_no_padding<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'_, 'tcx>,
-        ty: Ty<'tcx>,
-    ) -> Option<bool> {
+    fn type_has_no_padding<'tcx>(&self, vm_state: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> Option<bool> {
         let tcx = vm_state.tcx;
         if self.is_generic_ty(ty) {
             return None;

@@ -25,11 +25,11 @@ use z3::{
 
 use super::PropertyChecker;
 
-fn place_has_absent_variant<'z3, 'tcx>(
-    vm: &VmExecutor<'z3, 'tcx>,
+fn place_has_absent_variant<'tcx>(
+    vm: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     place: &ContractPlace,
-    cache: &PropertyCache<'z3>,
+    cache: &PropertyCache,
 ) -> bool {
     for (index, projection) in place.projections.iter().enumerate() {
         let ContractProjection::Downcast { variant_index, .. } = projection else {
@@ -54,7 +54,7 @@ fn place_has_absent_variant<'z3, 'tcx>(
         else {
             continue;
         };
-        let condition = discr._eq(&target).not();
+        let condition = discr.eq(&target).not();
         let absent = *cache
             .absent_variants
             .borrow_mut()
@@ -67,11 +67,11 @@ fn place_has_absent_variant<'z3, 'tcx>(
     false
 }
 
-fn expr_has_absent_variant<'z3, 'tcx>(
-    vm: &VmExecutor<'z3, 'tcx>,
+fn expr_has_absent_variant<'tcx>(
+    vm: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     expr: &ContractExpr<'tcx>,
-    cache: &PropertyCache<'z3>,
+    cache: &PropertyCache,
 ) -> bool {
     match expr {
         ContractExpr::Place(place) => place_has_absent_variant(vm, query, place, cache),
@@ -105,22 +105,22 @@ fn expr_has_absent_variant<'z3, 'tcx>(
 }
 
 impl PropertyChecker {
-    pub(super) fn target_value<'z3, 'tcx>(
+    pub(super) fn target_value<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         vm_state.callsite_contract_target_value(&query.args, property)
     }
 
     /// An enum payload is vacuous for another variant; `iter()` keeps its element rule.
-    pub(super) fn is_vacuous_projected_property<'z3, 'tcx>(
+    pub(super) fn is_vacuous_projected_property<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        cache: &PropertyCache<'z3>,
+        cache: &PropertyCache,
     ) -> bool {
         if property.args().iter().any(|arg| match arg {
             PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
@@ -158,9 +158,9 @@ impl PropertyChecker {
     /// not known non-null (e.g. an `Option::None` or an unmodeled value).  The
     /// implicit counterpart is [`Self::is_vacuous_projected_property`], which
     /// handles enum payloads and `iter()` projections without an explicit guard.
-    pub(super) fn is_null<'z3, 'tcx>(
+    pub(super) fn is_null<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         place: &ContractPlace,
     ) -> bool {
@@ -208,11 +208,7 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn smt_check<'z3>(
-        &self,
-        solver: &Solver<'z3>,
-        condition: &Bool<'z3>,
-    ) -> CheckResult {
+    pub(super) fn smt_check(&self, solver: &Solver, condition: &Bool) -> CheckResult {
         crate::proof::query::check_negated(solver, condition)
     }
 
@@ -220,21 +216,21 @@ impl PropertyChecker {
     /// element size `S`: the ZST branch (`S = 0`) and the non-ZST branch
     /// (`S ≥ 1`, where the `S` factor cancels).  Both branches must be UNSAT.
     /// `on_sat` is the result when either branch is satisfiable.
-    pub(super) fn smt_check_size_split<'z3, 'tcx>(
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        elem_size: &Int<'z3>,
-        goal_negated: &Bool<'z3>,
+    pub(super) fn smt_check_size_split<'tcx>(
+        vm_state: &VmExecutor<'tcx>,
+        elem_size: &Int,
+        goal_negated: &Bool,
         on_sat: CheckResult,
     ) -> CheckResult {
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
 
         solver.push();
         vm_state.assert_all(&solver);
-        solver.assert(&elem_size._eq(&vm_state.int(0)));
+        solver.assert(&elem_size.eq(&vm_state.int(0)));
         solver.assert(goal_negated);
         let r_zst = crate::vm::solver::check(&solver);
         let zst_reason = (r_zst == SatResult::Unknown).then(|| UnknownReason::from_solver(&solver));
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
 
         solver.push();
         vm_state.assert_all(&solver);
@@ -247,7 +243,7 @@ impl PropertyChecker {
         };
         let non_zst_reason =
             (r_non_zst == SatResult::Unknown).then(|| UnknownReason::from_solver(&solver));
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
 
         match (r_zst, r_non_zst) {
             (SatResult::Unsat, SatResult::Unsat) => CheckResult::ProvedBySmt,
@@ -260,12 +256,12 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn resolve_arg_term<'z3, 'tcx>(
+    pub(super) fn resolve_arg_term<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         arg: &PropertyArg<'tcx>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         match arg {
             PropertyArg::Expr(ContractExpr::Const(n))
             | PropertyArg::ForEach(ContractExpr::Const(n))
@@ -288,9 +284,9 @@ impl PropertyChecker {
     /// `[Target, Ty, Expr]` layout) evaluates to the constant `0`, making any
     /// InBound/Allocated byte-range check trivially satisfied.  `count_arg`
     /// overrides the index for two-argument forms like `Init(self, n)`.
-    pub(super) fn count_is_zero<'z3, 'tcx>(
+    pub(super) fn count_is_zero<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
         count_arg: usize,
@@ -303,15 +299,15 @@ impl PropertyChecker {
             == Some(0)
     }
 
-    pub(super) fn access_bytes<'z3, 'tcx>(
+    pub(super) fn access_bytes<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         property: &Property<'tcx>,
         ty_arg: usize,
         count_arg: usize,
         query: &QueryContext<'tcx>,
-        value: &VmValue<'z3, 'tcx>,
-    ) -> Int<'z3> {
+        value: &VmValue<'tcx>,
+    ) -> Int {
         let required_ty = property
             .try_type_arg_at(ty_arg)
             .map(|ty| vm_state.instantiate_callsite_ty(query, ty));
@@ -323,9 +319,9 @@ impl PropertyChecker {
         vm_state.access_bytes(value, required_ty, count)
     }
 
-    pub(super) fn zst_guard<'z3, 'tcx>(
+    pub(super) fn zst_guard<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> bool {
@@ -333,9 +329,9 @@ impl PropertyChecker {
         self.is_zst_type(vm_state, query, required_ty)
     }
 
-    pub(super) fn is_zst_type<'z3, 'tcx>(
+    pub(super) fn is_zst_type<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         ty: Option<Ty<'tcx>>,
     ) -> bool {
@@ -353,11 +349,7 @@ impl PropertyChecker {
         false
     }
 
-    pub(super) fn is_concrete_zst<'z3, 'tcx>(
-        &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        ty: Ty<'tcx>,
-    ) -> bool {
+    pub(super) fn is_concrete_zst<'tcx>(&self, vm_state: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> bool {
         // An unknown layout is not a ZST: `[T; N]` may have any size.
         !self.is_generic_ty(ty) && vm_state.known_size_of_ty(ty) == Some(0)
     }
@@ -369,9 +361,9 @@ impl PropertyChecker {
         )
     }
 
-    pub(super) fn resolve_ty_params<'z3, 'tcx>(
+    pub(super) fn resolve_ty_params<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         ty: Ty<'tcx>,
     ) -> Ty<'tcx> {
@@ -408,20 +400,20 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn eval_contract_expr<'z3, 'tcx>(
+    pub(super) fn eval_contract_expr<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         vm_state.eval_contract_tree(expr, query)
     }
 
-    pub(super) fn trace_value<'z3, 'tcx>(
+    pub(super) fn trace_value<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         op: &Operand<'tcx>,
-    ) -> VmValue<'z3, 'tcx> {
+    ) -> VmValue<'tcx> {
         let place = match op {
             Operand::Copy(p) | Operand::Move(p) => p,
             _ => return vm_state.value_of_operand(op),

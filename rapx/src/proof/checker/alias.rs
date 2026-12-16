@@ -19,9 +19,9 @@ use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Reject a write through a pointer derived from a shared reference.
-    pub(super) fn check_write_access<'z3, 'tcx>(
+    pub(super) fn check_write_access<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -40,9 +40,9 @@ impl PropertyChecker {
     }
 
     /// Prove that a raw pointer came from an owner of the declared type on this path.
-    pub(super) fn check_ptr_from<'z3, 'tcx>(
+    pub(super) fn check_ptr_from<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -79,9 +79,9 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_alias<'z3, 'tcx>(
+    pub(super) fn check_alias<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -92,9 +92,9 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_owning<'z3, 'tcx>(
+    pub(super) fn check_owning<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {

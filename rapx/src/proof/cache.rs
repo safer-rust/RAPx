@@ -6,8 +6,8 @@ use z3::ast::Bool;
 
 /// Query results for one immutable VM state. Never share across execution steps.
 #[derive(Default)]
-pub(crate) struct PropertyCache<'z3> {
+pub(crate) struct PropertyCache {
     pub(crate) reachability: Cell<Option<z3::SatResult>>,
     /// False includes an inconclusive proof; it never discharges a property.
-    pub(crate) absent_variants: RefCell<FxHashMap<Bool<'z3>, bool>>,
+    pub(crate) absent_variants: RefCell<FxHashMap<Bool, bool>>,
 }

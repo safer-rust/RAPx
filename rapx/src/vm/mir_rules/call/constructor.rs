@@ -12,11 +12,11 @@ use crate::util::mir_utils;
 
 use super::super::super::state::{AllocKind, Provenance, VmExecutor, VmValue};
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn materialize_constructor_result(
         &mut self,
         destination: Local,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         first_operand: Option<&Operand<'tcx>>,
         callee: rustc_hir::def_id::DefId,
     ) {
@@ -61,7 +61,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         {
             let offset = mir_utils::layout_of_ty(self.tcx, callee, inner_ty)
                 .map(|layout| self.int(layout.fields.offset(value_field).bytes()))
-                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "raw_owner_data_offset"));
+                .unwrap_or_else(|| Int::fresh_const("raw_owner_data_offset"));
             let mut field = pointer.clone();
             field.ty = field_ty;
             field.z3_term = &pointer.z3_term - &offset;
@@ -71,7 +71,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 offset_kind: None,
             });
             field.facts.into_raw_id = None;
-            let mut result = VmValue::new(Int::fresh_const(self.z3_ctx, "raw_owner"), ty);
+            let mut result = VmValue::new(Int::fresh_const("raw_owner"), ty);
             result.facts.init = true;
             self.set_local(destination, result);
             self.set_field_value(destination, path, field);
@@ -174,7 +174,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         self.set_local(
             destination,
-            VmValue::new(Int::fresh_const(self.z3_ctx, "ctor_unknown"), ty),
+            VmValue::new(Int::fresh_const("ctor_unknown"), ty),
         );
     }
 }

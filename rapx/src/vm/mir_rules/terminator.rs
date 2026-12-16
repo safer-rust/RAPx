@@ -11,8 +11,8 @@ use crate::util::def_use::PlaceKey;
 use crate::util::mir_utils;
 
 /// Select a known discriminator before trying MIR-wide constant folds.
-pub(crate) fn forced_inline_switch_target<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
+pub(crate) fn forced_inline_switch_target<'tcx>(
+    state: &VmExecutor<'tcx>,
     body: &Body<'tcx>,
     discr: &Operand<'tcx>,
     targets: &SwitchTargets,
@@ -32,8 +32,8 @@ pub(crate) fn forced_inline_switch_target<'z3, 'tcx>(
     )
 }
 
-fn inline_switch_discr_const<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
+fn inline_switch_discr_const<'tcx>(
+    state: &VmExecutor<'tcx>,
     body: &Body<'tcx>,
     discr: &Operand<'tcx>,
 ) -> Option<u64> {
@@ -84,8 +84,8 @@ fn inline_switch_discr_const<'z3, 'tcx>(
     folded
 }
 
-pub(crate) fn exec_switch_int<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn exec_switch_int<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     discr: &Operand<'tcx>,
     targets: &SwitchTargets,
     switch_succ: Option<BasicBlock>,
@@ -124,15 +124,15 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
                     state.record_unsupported("SwitchInt target width");
                     return RuleFlow::Continue;
                 };
-                let equal = discr_val.z3_term._eq(&term);
+                let equal = discr_val.z3_term.eq(&term);
                 conditions.push(if is_default { equal.not() } else { equal });
             }
         }
         let conditions: Vec<_> = conditions.iter().collect();
         state.push_path_constraint(if is_default {
-            Bool::and(state.z3_ctx, &conditions)
+            Bool::and(&conditions)
         } else {
-            Bool::or(state.z3_ctx, &conditions)
+            Bool::or(&conditions)
         });
 
         let target_for = |value| {
@@ -158,8 +158,8 @@ pub(crate) fn exec_switch_int<'z3, 'tcx>(
     RuleFlow::Continue
 }
 
-pub(crate) fn exec_assert<'z3, 'tcx>(
-    state: &mut VmExecutor<'z3, 'tcx>,
+pub(crate) fn exec_assert<'tcx>(
+    state: &mut VmExecutor<'tcx>,
     cond: &Operand<'tcx>,
     expected: bool,
 ) {
@@ -169,12 +169,12 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
     // can unfold it (mirrors `exec_switchint`).
     let cmp_cond = cond_val.bool_cond().cloned();
     if expected {
-        state.push_path_constraint(cond_val.z3_term._eq(&state.int(0)).not());
+        state.push_path_constraint(cond_val.z3_term.eq(&state.int(0)).not());
         if let Some(c) = &cmp_cond {
             state.push_path_constraint(c.clone());
         }
     } else {
-        state.push_path_constraint(cond_val.z3_term._eq(&state.int(0)));
+        state.push_path_constraint(cond_val.z3_term.eq(&state.int(0)));
         if let Some(c) = &cmp_cond {
             state.push_path_constraint(c.not());
         }
@@ -185,7 +185,7 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
     state.infer_guard_align(cond, expected);
 }
 
-pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Place<'tcx>) {
+pub(crate) fn exec_drop<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>) {
     if let Some(alloc_id) = state
         .path_state
         .current_frame
@@ -257,7 +257,7 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// The `(lhs, rhs, op)` of the binary-op/comparison source recorded on the
     /// value bound to `pk`'s local, if any.
     fn op_source_of(
@@ -309,7 +309,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         if let Some(rhs_local) = div_rhs.as_ref().and_then(|pk| pk.local())
                             && let Some(rhs_val) = self.local_value(rhs_local)
                         {
-                            let align = Int::add(self.z3_ctx, &[&rhs_val.z3_term, &self.int(1)]);
+                            let align = Int::add(&[&rhs_val.z3_term, &self.int(1)]);
                             self.mark_align_n(&div_lhs, align);
                         }
                     }
@@ -319,7 +319,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn mark_align_n(&mut self, src_pk: &Option<PlaceKey>, align: Int<'z3>) {
+    fn mark_align_n(&mut self, src_pk: &Option<PlaceKey>, align: Int) {
         if let Some(src_pk) = src_pk
             && let Some(local) = src_pk.local()
             && let Some(mut val) = self.local_value(local).cloned()
@@ -377,9 +377,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 }
 
-fn resolve_u64_from_place_key<'z3, 'tcx>(
+fn resolve_u64_from_place_key<'tcx>(
     pk: &Option<PlaceKey>,
-    state: &VmExecutor<'z3, 'tcx>,
+    state: &VmExecutor<'tcx>,
 ) -> Option<u64> {
     let pk = pk.as_ref()?;
     let local = pk.local()?;
