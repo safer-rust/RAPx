@@ -180,7 +180,8 @@ impl DataflowGraph {
                         AggregateKind::Adt(def_id, ..) => {
                             self.nodes[dst].ops[seq] = NodeOp::Aggregate(AggKind::Adt(def_id))
                         }
-                        AggregateKind::Closure(def_id, ..) => {
+                        AggregateKind::Closure(def_id, ..)
+                        | AggregateKind::CoroutineClosure(def_id, ..) => {
                             self.closures.insert(def_id);
                             self.nodes[dst].ops[seq] = NodeOp::Aggregate(AggKind::Closure(def_id))
                         }
@@ -189,10 +190,6 @@ impl DataflowGraph {
                         }
                         AggregateKind::RawPtr(_, _mutability) => {
                             self.nodes[dst].ops[seq] = NodeOp::Aggregate(AggKind::RawPtr)
-                        }
-                        _ => {
-                            rap_debug!("{:?}", boxed_kind);
-                            todo!()
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 //! Symbolic VM state and execution rules.
 
+mod const_alignment;
 mod constraints;
 pub(crate) mod constructor_policy;
 mod contract;

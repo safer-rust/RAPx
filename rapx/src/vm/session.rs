@@ -63,6 +63,7 @@ impl<'z3, 'tcx> VmSession<'z3, 'tcx> {
             state.enable_memory_events();
         }
         state.init_parameters();
+        state.assume_required_const_alignments();
         for property in entry_facts {
             if !state.execution_status().can_continue() {
                 break;

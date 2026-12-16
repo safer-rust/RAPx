@@ -326,6 +326,13 @@ sound_tests! {
     align_sound_26: "verify_units/align_sound_26" => "sound_contract_type_param_binds_generic",
 }
 
+#[test]
+fn align_required_const() {
+    let output = run_with_args("verify_units/align_sound_27", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "cast_words", "SOUND");
+    assert_function_result(&output, "cast_words_mut", "SOUND");
+}
+
 unsound_tests! {
     align_unsound_01: "verify_units/align_unsound_01"  => "unsound_enum_paths_inside_scc" => "Align",
     align_unsound_02: "verify_units/align_unsound_02"  => "unsound_scc_selects_mixed_source" => "Align",
@@ -2081,6 +2088,8 @@ fn filter_by_crate() {
 fn thread_safe_sound_cases() {
     let output = run_with_args("verify_units/thread_safe_sound_01", CMD_VERIFY_TARGETED);
     assert_contain(&output, "unsafe impl Send for ReadOnlyPtr");
+    let recursive = extract_block_after(&output, "unsafe impl Send for Recursive");
+    assert_contain(recursive.split("unsafe impl ").next().unwrap(), "verdict: SAFE");
     assert_contain(&output, "unsafe impl Send for MyRc");
     assert_contain(&output, "unsafe impl Send for MyCell");
     assert_contain(&output, "unsafe impl Sync for MyCell");
