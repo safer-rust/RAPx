@@ -1104,6 +1104,12 @@ unsound_hazard_tests! {
     lifetime_escape_unsound_06_mut: "verify_units/lifetime_escape_unsound_06" => "subslice_mut_unbounded" => "Alias",
 }
 
+// A property proved without the conditional `ensures` of `get_unchecked_mut`
+// stays proved when they are added for `Alias`.
+unsound_hazard_tests! {
+    alias_unsound_32: "verify_units/alias_unsound_32" => "unsound_shared_element" => "Alias",
+}
+
 // An *independent* `*mut T` must be assumed to alias the shared `&[T]`
 // (raw pointers carry no borrow information): Ptr2Ref from it is an Alias
 // hazard, not discharged by the presence of a shared reference.  The raw
