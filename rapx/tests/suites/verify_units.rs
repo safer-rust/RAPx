@@ -1080,9 +1080,6 @@ unsound_hazard_tests! {
     alias_unsound_23_nonzero_copy: "verify_units/alias_unsound_23" => "unsound_nonzero_copy_through_shared" => "WriteAccess",
     alias_unsound_23_shared_mut_view: "verify_units/alias_unsound_23" => "unsound_mut_view_through_shared_borrow" => "WriteAccess",
     alias_unsound_29: "verify_units/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
-    // Two live `&mut` views that overlap: a split with one element too many.
-    alias_unsound_31: "verify_units/alias_unsound_31" => "unsound_split_mut_overlap" => "Alias",
-    alias_unsound_31_reversed: "verify_units/alias_unsound_31" => "unsound_split_mut_overlap_reversed" => "Alias",
     // Re-borrowing `y: &'b str` and returning it as `&'a str` (`'a: 'b`)
     // claims a region longer than the source's: the returned region outlives
     // the source reference's region, so the escape is a lifetime violation.
@@ -1152,6 +1149,19 @@ unsound_weak_tests! {
     alias_unsound_17: "verify_units/alias_unsound_17" => "TraitSlot::as_slice_mut" => "Alias",
 }
 
+// Two live `&mut` views that overlap: a split with one element too many. The
+// returned views overlap too.
+#[test]
+fn alias_unsound_31() {
+    let output = run_with_args("verify_units/alias_unsound_31", CMD_VERIFY_TARGETED);
+    for name in ["unsound_split_mut_overlap", "unsound_split_mut_overlap_reversed"] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "[hazard] Alias | Failed");
+        assert_contain(block, "NonOverlap | Failed");
+    }
+}
+
 #[test]
 fn alias_unsound_07() {
     let output = run_with_args("verify_units/alias_unsound_07", &["verify"]);
@@ -1185,6 +1195,17 @@ sound_tests_multi! {
         "sound_forward_some",
         "sound_live_slices",
     ],
+    // Returned references must not overlap when one of them is `&mut`.
+    nonoverlap_sound_04: "verify_units/nonoverlap_sound_04" => [
+        "sound_two_elements",
+        "sound_two_elements_written",
+        "sound_adjacent",
+        "sound_shared_twice",
+        "sound_zero_sized",
+        "sound_two_indices",
+        "sound_index_array",
+        "sound_range_array",
+    ],
 }
 
 unsound_tests_multi! {
@@ -1193,6 +1214,14 @@ unsound_tests_multi! {
         "unsound_forward_another" => "NonOverlap",
         "unsound_ranges_from_zero" => "NonOverlap",
         "unsound_live_slices" => "Alias",
+    ],
+    nonoverlap_unsound_03: "verify_units/nonoverlap_unsound_03" => [
+        "unsound_first_twice" => "NonOverlap",
+        "unsound_first_twice_in_array" => "NonOverlap",
+        "unsound_first_twice_written" => "NonOverlap",
+        "unsound_partial_overlap" => "NonOverlap",
+        "unsound_two_indices" => "NonOverlap",
+        "unsound_index_array" => "NonOverlap",
     ],
 }
 

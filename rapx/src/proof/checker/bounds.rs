@@ -6,8 +6,10 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::type_invariants::reference_elements;
 use crate::contract::{BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, RelOp};
 use crate::def_ids::type_ids;
+use crate::proof::alias::references_overlap;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
@@ -691,7 +693,8 @@ impl PropertyChecker {
         r
     }
 
-    /// `NonOverlap` with one argument, an array of indices.
+    /// `NonOverlap` with one argument: an array of indices, or a tuple or an
+    /// array of references.
     fn check_pairwise_non_overlap<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -716,7 +719,10 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let ty = vm_state.frame_body().local_decls[local].ty;
-        let overlaps = if let TyKind::Array(_, len) = ty.kind_ref()
+        let references = reference_elements(vm_state.tcx, ty);
+        let overlaps = if !references.is_empty() {
+            reference_pair_overlaps(vm_state, local, &references)
+        } else if let TyKind::Array(_, len) = ty.kind_ref()
             && mir_utils::eval_array_len(vm_state.tcx, len).is_none()
         {
             // Fewer than two elements do not overlap.
@@ -881,4 +887,37 @@ impl PropertyChecker {
             && vm_state.size_of_ty(b) > 0
             && vm_state.size_of_ty(a) == vm_state.size_of_ty(b)
     }
+}
+
+/// For every pair of `references` in `local` with a `&mut`, the condition that
+/// they share a byte. `None` when one has no value or no known size.
+fn reference_pair_overlaps<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    local: Local,
+    references: &[(Vec<usize>, Ty<'tcx>)],
+) -> Option<Vec<Bool>> {
+    let values = references
+        .iter()
+        .map(|(path, ty)| Some((vm_state.field_value(local, path)?, *ty)))
+        .collect::<Option<Vec<_>>>()?;
+    let mut overlaps = Vec::new();
+    for (i, left) in values.iter().enumerate() {
+        for right in &values[i + 1..] {
+            if !left.1.is_mutable_ptr() && !right.1.is_mutable_ptr() {
+                continue;
+            }
+            // References into different allocations do not overlap. One without
+            // provenance was not made from a pointer here, so the borrow
+            // checker keeps it apart from the others.
+            let root = |value: &VmValue<'tcx>| {
+                value
+                    .provenance_alloc_id()
+                    .map(|id| vm_state.root_alloc(id))
+            };
+            if root(left.0).is_some() && root(left.0) == root(right.0) {
+                overlaps.push(references_overlap(vm_state, *left, *right)?);
+            }
+        }
+    }
+    Some(overlaps)
 }
