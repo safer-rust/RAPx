@@ -620,10 +620,10 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         if property.args().len() == 1 {
-            return self.check_non_overlap_indices(vm_state, query, property);
+            return self.check_pairwise_non_overlap(vm_state, query, property);
         }
         let solver = Solver::new();
-        vm_state.assert_all(&solver);
+        vm_state.assert_overlap_query(&solver);
         let Some(v1) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -691,154 +691,55 @@ impl PropertyChecker {
         r
     }
 
-    fn check_non_overlap_indices<'tcx>(
+    /// `NonOverlap` with one argument, an array of indices.
+    fn check_pairwise_non_overlap<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(array) = self.target_value(vm_state, query, property) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        let TyKind::Array(elem_ty, len) = array.ty.kind_ref() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        let Some(n) =
-            mir_utils::eval_array_len(vm_state.tcx, len).and_then(|n| usize::try_from(n).ok())
+        let Some(place) = property
+            .target_place()
+            .filter(|place| place.projections.is_empty())
         else {
-            let solver = Solver::new();
-            vm_state.assert_all(&solver);
-            match crate::vm::solver::check(&solver) {
-                SatResult::Unsat => return CheckResult::ProvedBySmt,
-                SatResult::Unknown => {
-                    return CheckResult::Unknown(UnknownReason::from_solver(&solver));
-                }
-                SatResult::Sat => {}
-            }
-            let n = vm_state.const_len_term(len);
-            solver.assert(&n.ge(&vm_state.int(2)));
-            return match crate::vm::solver::check(&solver) {
-                SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
-                SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-            };
-        };
-        if n < 2 {
-            return CheckResult::ProvedByRule;
-        }
-        let range_inclusive = if *elem_ty == vm_state.tcx.types.usize {
-            None
-        } else if let TyKind::Adt(def, args) = elem_ty.kind()
-            && args.types().next() == Some(vm_state.tcx.types.usize)
-        {
-            match vm_state.tcx.def_path_str(def.did()).as_str() {
-                "core::ops::range::Range"
-                | "core::ops::Range"
-                | "core::range::Range"
-                | "std::ops::Range" => Some(false),
-                "core::ops::range::RangeInclusive"
-                | "core::ops::RangeInclusive"
-                | "core::range::RangeInclusive"
-                | "std::ops::RangeInclusive" => Some(true),
-                _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-            }
-        } else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(place) = property.target_place() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        if !place.projections.is_empty() {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
         let local = match place.base {
             PlaceBase::Arg(index) => query
                 .args
                 .get(index)
                 .and_then(Operand::place)
                 .map(|p| p.local),
-            PlaceBase::Local(index) => Some(Local::from_usize(index)),
-            PlaceBase::Return => Some(Local::from_usize(0)),
+            PlaceBase::Local(_) | PlaceBase::Return => Some(place.base.to_local()),
         };
         let Some(local) = local else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(elements) = (0..n)
-            .map(|i| {
-                let start_path = if range_inclusive.is_some() {
-                    vec![i, 0]
-                } else {
-                    vec![i]
-                };
-                let start = vm_state
-                    .field_value(local, &start_path)
-                    .map(|value| value.z3_term.clone())
-                    .or_else(|| {
-                        // Scalar array elements may be stored as indexed bytes after a whole-value move.
-                        if range_inclusive.is_some() {
-                            return None;
-                        }
-                        let provenance = array.provenance.as_ref()?;
-                        if vm_state
-                            .content(provenance.alloc_id)
-                            .indexed_elements_modified
-                        {
-                            return None;
-                        }
-                        let base = usize::try_from(provenance.offset.simplify().as_u64()?).ok()?;
-                        let size = usize::try_from(vm_state.size_of_ty(*elem_ty)).ok()?;
-                        if size == 0 {
-                            return None;
-                        }
-                        let offset = base.checked_add(i.checked_mul(size)?)?;
-                        vm_state.term_from_bytes(provenance.alloc_id, offset, size)
-                    })?;
-                let end = if range_inclusive.is_some() {
-                    Some(vm_state.field_value(local, &[i, 1])?.z3_term.clone())
-                } else {
-                    None
-                };
-                Some((start, end))
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
+        let ty = vm_state.frame_body().local_decls[local].ty;
+        let overlaps = if let TyKind::Array(_, len) = ty.kind_ref()
+            && mir_utils::eval_array_len(vm_state.tcx, len).is_none()
+        {
+            // Fewer than two elements do not overlap.
+            vm_state
+                .path_implies(&vm_state.const_len_term(len).lt(&vm_state.int(2)))
+                .then(Vec::new)
+        } else {
+            vm_state.index_pair_overlaps(local)
+        };
+        let Some(overlaps) = overlaps else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
+        if overlaps.is_empty() {
+            return CheckResult::ProvedByRule;
+        }
         let solver = Solver::new();
-        vm_state.assert_all(&solver);
+        vm_state.assert_overlap_query(&solver);
+        solver.assert(&Bool::or(&overlaps.iter().collect::<Vec<_>>()));
         match crate::vm::solver::check(&solver) {
-            SatResult::Unsat => return CheckResult::ProvedBySmt,
-            SatResult::Unknown => {
-                return CheckResult::Unknown(UnknownReason::from_solver(&solver));
-            }
-            SatResult::Sat => {}
+            SatResult::Unsat => CheckResult::ProvedBySmt,
+            SatResult::Sat => CheckResult::Failed,
+            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         }
-        for (i, (left_start, left_end)) in elements.iter().enumerate() {
-            for (right_start, right_end) in elements.iter().skip(i + 1) {
-                let overlap = match (left_end, right_end, range_inclusive) {
-                    (Some(left_end), Some(right_end), Some(true)) => {
-                        Bool::and(&[&left_start.le(right_end), &right_start.le(left_end)])
-                    }
-                    (Some(left_end), Some(right_end), Some(false)) => {
-                        Bool::and(&[&left_start.lt(right_end), &right_start.lt(left_end)])
-                    }
-                    (None, None, None) => left_start.eq(right_start),
-                    _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-                };
-                solver.push();
-                solver.assert(&overlap);
-                let result = crate::vm::solver::check(&solver);
-                solver.pop(1).expect("solver scope was pushed");
-                match result {
-                    SatResult::Unsat => {}
-                    SatResult::Sat => return CheckResult::Failed,
-                    SatResult::Unknown => {
-                        return CheckResult::Unknown(UnknownReason::from_solver(&solver));
-                    }
-                }
-            }
-        }
-        CheckResult::ProvedBySmt
     }
 
     pub(super) fn all_predicates_are_slice_size_invariant<'tcx>(

@@ -1177,6 +1177,23 @@ sound_tests_multi! {
         "sound_zero_copy_same_pointer",
         "sound_symbolic_disjoint_copy",
     ],
+    // `NonOverlap(indices)` is a fact inside the function that requires it.
+    nonoverlap_sound_03: "verify_units/nonoverlap_sound_03" => [
+        "sound_forward_indices",
+        "sound_forward_ranges",
+        "sound_forward_inclusive_ranges",
+        "sound_forward_some",
+        "sound_live_slices",
+    ],
+}
+
+unsound_tests_multi! {
+    nonoverlap_unsound_02: "verify_units/nonoverlap_unsound_02" => [
+        "unsound_forward_indices" => "NonOverlap",
+        "unsound_forward_another" => "NonOverlap",
+        "unsound_ranges_from_zero" => "NonOverlap",
+        "unsound_live_slices" => "Alias",
+    ],
 }
 
 #[test]

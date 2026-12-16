@@ -285,7 +285,7 @@ fn byte_ranges_may_overlap<'tcx>(
 ) -> Option<bool> {
     let zero = vm_state.int(0);
     let solver = z3::Solver::new();
-    vm_state.assert_all(&solver);
+    vm_state.assert_overlap_query(&solver);
     solver.assert(&Bool::and(&[
         &a_size.gt(&zero),
         &b_size.gt(&zero),
