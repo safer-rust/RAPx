@@ -49,12 +49,49 @@ pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
             PlaceBase::Local(index + 1),
         ));
     }
+    let output = local_ty(0, fn_sig.output());
     results.extend(get_type_invariants_from_json(
         tcx,
-        local_ty(0, fn_sig.output()),
+        output,
         PlaceBase::Return,
     ));
+    // The caller holds all returned references at once, so no other one may
+    // overlap a returned `&mut`.
+    let references = reference_elements(tcx, output);
+    if references.len() > 1 && references.iter().any(|(_, ty)| ty.is_mutable_ptr()) {
+        results.push(Property::new_atom(
+            PropertyKind::NonOverlap,
+            vec![PropertyArg::Expr(ContractExpr::Place(
+                ContractPlace::local(0, Vec::new()),
+            ))],
+        ));
+    }
     results
+}
+
+/// The references a value of type `ty` holds directly or in the elements of
+/// tuples and arrays of known length, with their field paths.
+pub(crate) fn reference_elements<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Vec<(Vec<usize>, Ty<'tcx>)> {
+    let elements: Vec<Ty<'tcx>> = match ty.kind_ref() {
+        TyKind::Ref(..) => return vec![(Vec::new(), ty)],
+        TyKind::Tuple(fields) => fields.iter().collect(),
+        TyKind::Array(elem_ty, len) => match len.try_to_target_usize(tcx) {
+            Some(len) => vec![*elem_ty; len as usize],
+            None => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let mut references = Vec::new();
+    for (index, elem_ty) in elements.into_iter().enumerate() {
+        for (mut path, ty) in reference_elements(tcx, elem_ty) {
+            path.insert(0, index);
+            references.push((path, ty));
+        }
+    }
+    references
 }
 
 pub(crate) fn has_json_type_invariants<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {

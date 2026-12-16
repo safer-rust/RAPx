@@ -14,11 +14,11 @@ use crate::def_ids::type_ids;
 use crate::util::def_use::PlaceKey;
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
-use crate::vm::state::{VmExecutor, VmValue};
+use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Operand, ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
-use z3::ast::{Bool, Int};
+use z3::ast::{Ast, Bool, Int};
 
 /// Information about a value's ultimate origin.
 #[derive(Clone, Debug)]
@@ -274,6 +274,75 @@ fn reference_byte_size<'tcx>(
     }
 }
 
+/// The condition that two references share a byte; `None` when the size of one
+/// is not known. References to elements of one allocation are compared by
+/// element index, which stays linear for a generic element size.
+pub(super) fn references_overlap<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    (left, left_ty): (&VmValue<'tcx>, Ty<'tcx>),
+    (right, right_ty): (&VmValue<'tcx>, Ty<'tcx>),
+) -> Option<Bool> {
+    if left.provenance_alloc_id() == right.provenance_alloc_id()
+        && let (Some((left_start, left_len, left_stride)), Some((right_start, right_len, stride))) = (
+            element_range(vm_state, left, left_ty),
+            element_range(vm_state, right, right_ty),
+        )
+        && left_stride.simplify() == stride.simplify()
+    {
+        return Some(Bool::and(&[
+            &stride.gt(&vm_state.int(0)),
+            &ranges_overlap(vm_state, &left_start, &left_len, &right_start, &right_len),
+        ]));
+    }
+    let left_size = reference_byte_size(vm_state, left_ty, || vm_state.len_from_value(left))?;
+    let right_size = reference_byte_size(vm_state, right_ty, || vm_state.len_from_value(right))?;
+    Some(ranges_overlap(
+        vm_state,
+        &left.z3_term,
+        &left_size,
+        &right.z3_term,
+        &right_size,
+    ))
+}
+
+/// The elements a reference covers, as its first index, length and stride in
+/// its allocation, when its address was computed by element index.
+fn element_range<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    value: &VmValue<'tcx>,
+    ref_ty: Ty<'tcx>,
+) -> Option<(Int, Int, Int)> {
+    let Some(OffsetKind::Element { index, stride }) = &value.provenance.as_ref()?.offset_kind
+    else {
+        return None;
+    };
+    let pointee = mir_utils::pointee_ty(ref_ty)?;
+    let (elem_ty, len) = match pointee.kind_ref() {
+        TyKind::Slice(elem) => (*elem, vm_state.len_from_value(value)?),
+        TyKind::Str | TyKind::Alias(..) => return None,
+        _ => (pointee, vm_state.int(1)),
+    };
+    (vm_state.contract_size_of(elem_ty).simplify() == stride.simplify())
+        .then(|| (index.clone(), len, stride.clone()))
+}
+
+/// `[a, a + a_size)` and `[b, b + b_size)` have a common point.
+fn ranges_overlap<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    a: &Int,
+    a_size: &Int,
+    b: &Int,
+    b_size: &Int,
+) -> Bool {
+    let zero = vm_state.int(0);
+    Bool::and(&[
+        &a_size.gt(&zero),
+        &b_size.gt(&zero),
+        &a.lt(&Int::add(&[b, b_size])),
+        &b.lt(&Int::add(&[a, a_size])),
+    ])
+}
+
 /// Whether `[a, a + a_size)` and `[b, b + b_size)` may share a byte on this
 /// path; `None` when the solver cannot tell.
 fn byte_ranges_may_overlap<'tcx>(
@@ -283,15 +352,9 @@ fn byte_ranges_may_overlap<'tcx>(
     b: &Int,
     b_size: &Int,
 ) -> Option<bool> {
-    let zero = vm_state.int(0);
     let solver = z3::Solver::new();
-    vm_state.assert_all(&solver);
-    solver.assert(&Bool::and(&[
-        &a_size.gt(&zero),
-        &b_size.gt(&zero),
-        &a.lt(&Int::add(&[b, b_size])),
-        &b.lt(&Int::add(&[a, a_size])),
-    ]));
+    vm_state.assert_overlap_query(&solver);
+    solver.assert(&ranges_overlap(vm_state, a, a_size, b, b_size));
     match crate::vm::solver::check(&solver) {
         z3::SatResult::Unsat => Some(false),
         z3::SatResult::Sat => Some(true),

@@ -324,6 +324,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.assert_allocated_fact(property);
                 }
             }
+            PropertyKind::NonOverlap => self.assert_non_overlap_indices(property),
             PropertyKind::Allocated => {
                 if property.for_each().is_none() {
                     self.assert_allocated_fact(property);
@@ -890,6 +891,23 @@ impl<'tcx> VmExecutor<'tcx> {
             self.push_path_constraint(range_len.ge(&self.int(0)));
             self.push_path_constraint(Int::add(&[&start, &range_len]).le(&slice_len));
         }
+    }
+
+    /// `NonOverlap(indices)` over an array of indices: no two of them overlap.
+    fn assert_non_overlap_indices(&mut self, property: &Property<'tcx>) {
+        let [PropertyArg::Expr(ContractExpr::Place(place))] = property.args() else {
+            return;
+        };
+        if matches!(place.base, PlaceBase::Return) || !place.projections.is_empty() {
+            return;
+        }
+        let Some(overlaps) = self.index_pair_overlaps(place.base.to_local()) else {
+            return;
+        };
+        self.path_state
+            .constraints
+            .disjoint_indices
+            .extend(overlaps.iter().map(Bool::not));
     }
 
     /// Record the numeric `index < len` bound for a single-index
