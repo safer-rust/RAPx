@@ -1801,6 +1801,7 @@ pub struct PathEnumerator<'g, 'tcx> {
     /// Checkpoint where this enumeration may stop without an Alias suffix.
     terminal_target: Option<usize>,
     covered_prefixes: FxHashSet<Vec<usize>>,
+    stop_on_truncation: bool,
 }
 
 impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
@@ -1814,6 +1815,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             coverage_targets: FxHashSet::default(),
             terminal_target: None,
             covered_prefixes: FxHashSet::default(),
+            stop_on_truncation: false,
         }
     }
 
@@ -1838,8 +1840,15 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         self
     }
 
+    pub(crate) fn stop_on_truncation(mut self) -> Self {
+        self.stop_on_truncation = true;
+        self
+    }
+
     fn coverage_limit_reached(&self, tree: &PathTree) -> bool {
-        if self.time_budget.is_some_and(TargetTimeBudget::expired) {
+        if (self.stop_on_truncation && tree.is_truncated())
+            || self.time_budget.is_some_and(TargetTimeBudget::expired)
+        {
             return true;
         }
         let limit = self.path_limit;

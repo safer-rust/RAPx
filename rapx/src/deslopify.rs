@@ -8,7 +8,8 @@ use crate::cli::DeslopifyArgs;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::def_ids::type_ids;
 use crate::limit::{
-    DESLOPIFY_BOGUS_PATH_LIMIT, DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT, DESLOPIFY_BOGUS_Z3_TIMEOUT_MS,
+    DESLOPIFY_BOGUS_ENUMERATION_SECS, DESLOPIFY_BOGUS_PATH_LIMIT,
+    DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT, DESLOPIFY_BOGUS_Z3_TIMEOUT_MS, TargetTimeBudget,
 };
 use crate::target_filter::TargetFilter;
 use crate::util::dashboard::{Dashboard, Task};
@@ -1147,10 +1148,19 @@ fn report_bogus(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
         ) && !loop_affected.contains(&bb.as_usize())
     });
     let prefixes = if has_vm_candidate {
+        let budget = TargetTimeBudget::new(DESLOPIFY_BOGUS_ENUMERATION_SECS);
         let tree = PathEnumerator::new(&graph)
             .with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT)
+            .with_time_budget(Some(budget))
+            .stop_on_truncation()
             .enumerate_paths_repeat(0);
         if tree.is_truncated() {
+            if budget.expired() {
+                rap_warn!(
+                    "[deslopify] path enumeration timed out for {}; checking constant branches only",
+                    tcx.def_path_str(def_id)
+                );
+            }
             Vec::new()
         } else {
             tree.to_vecs()

@@ -23,6 +23,9 @@ pub(crate) const PATH_LIMIT: usize = 256;
 /// Maximum complete paths checked for unreachable code in one function.
 pub(crate) const DESLOPIFY_BOGUS_PATH_LIMIT: usize = 32;
 
+/// Time budget for enumerating paths in one deslopify function.
+pub(crate) const DESLOPIFY_BOGUS_ENUMERATION_SECS: u64 = 2;
+
 /// SMT timeout for one unreachable-edge query.
 pub(crate) const DESLOPIFY_BOGUS_Z3_TIMEOUT_MS: u64 = 1_000;
 
