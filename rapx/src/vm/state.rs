@@ -27,10 +27,18 @@ pub(crate) const ARRAY_INDEX_MAX: usize = usize::MAX;
 pub(crate) struct AllocId(pub usize);
 
 /// Memory operations observed while executing a MIR path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum MemoryEventKind {
     Drop,
     Use,
+    UseAfterDrop { drop: ActiveMirLocation, local: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DroppedValue {
+    pub(crate) end: u64,
+    pub(crate) site: ActiveMirLocation,
+    pub(crate) local: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +134,8 @@ pub(crate) enum AllocBoundFact<'z3, 'tcx> {
 /// next to that data, rather than on [`Allocation`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContentFacts<'z3, 'tcx> {
+    /// The allocation formerly owned by a moved-out value in this slot.
+    pub moved_out_owner: Option<AllocId>,
     /// Whether the allocation contains a readable value.
     pub init: bool,
     /// Whether some explored branch may leave this allocation uninitialized.
@@ -266,6 +276,8 @@ pub(crate) struct MemoryContent<'z3, 'tcx> {
     pub(crate) byte_written: FxHashSet<usize>,
     /// Typed values keyed by view type and field path; `[]` is the whole value.
     pub(crate) values: FxHashMap<(Ty<'tcx>, Vec<usize>), VmValue<'z3, 'tcx>>,
+    /// Ended values keyed by offset and type in the backing allocation.
+    pub(crate) dropped_values: FxHashMap<(u64, Ty<'tcx>), DroppedValue>,
     /// `(address, type)` facts established by `Typed` contracts.
     pub(crate) typed_facts: FxHashSet<(Int<'z3>, Ty<'tcx>)>,
     /// Values written at symbolic array indices.
@@ -379,7 +391,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.record_memory_event(alloc_id, local, MemoryEventKind::Use);
     }
 
-    fn record_memory_event(&self, alloc_id: AllocId, local: Local, kind: MemoryEventKind) {
+    pub(crate) fn record_memory_event(&self, alloc_id: AllocId, local: Local, kind: MemoryEventKind) {
         if let Some(events) = &self.path_state.memory_events {
             events.borrow_mut().push(MemoryEvent {
                 alloc_id,

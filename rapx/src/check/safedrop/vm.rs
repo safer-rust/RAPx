@@ -9,7 +9,7 @@ use crate::util::source::{get_filename, get_name};
 use crate::vm::{
     RelevantItem, VmExecutor,
     constructor_policy::ConstructorMirMode,
-    diagnostics::Diagnostics,
+    diagnostics::{Diagnostics, UNRESOLVED_POINTEE_DROP},
     outcome::{ExecutionOutcome, ExecutionStatus},
     prefix_cache::{PrefixItemKey, PrefixStateCache},
     session::{CleanupPolicy, ExecutionPolicy, VmSession, new_z3_context},
@@ -28,6 +28,7 @@ enum SafeDropEventKind {
     Drop,
     DoubleFree,
     UseAfterFree,
+    UseAfterDrop(LocalSpot),
     DanglingPointer,
 }
 
@@ -39,12 +40,18 @@ struct SafeDropEvent {
     span: Span,
 }
 
-fn classify_event(event: &MemoryEvent) -> Option<SafeDropEvent> {
+fn classify_event(event: &MemoryEvent, target: DefId) -> Option<SafeDropEvent> {
     let kind = match (event.kind, event.was_dead) {
         (MemoryEventKind::Drop, false) => SafeDropEventKind::Drop,
         (MemoryEventKind::Drop, true) => SafeDropEventKind::DoubleFree,
         (MemoryEventKind::Use, true) => SafeDropEventKind::UseAfterFree,
         (MemoryEventKind::Use, false) => return None,
+        (MemoryEventKind::UseAfterDrop { drop, local }, false)
+            if drop.def_id == target && event.site.is_some_and(|site| site.def_id == target) =>
+        {
+            SafeDropEventKind::UseAfterDrop(LocalSpot::new(drop.block, local))
+        }
+        (MemoryEventKind::UseAfterDrop { .. }, _) => return None,
     };
     Some(SafeDropEvent {
         alloc_id: event.alloc_id,
@@ -132,13 +139,16 @@ fn recover_opaque_call<'z3, 'tcx>(
     scalar_args: bool,
 ) {
     let ty = state.frame_body().local_decls[destination].ty;
-    if state
+    const COPY_MEMORY_TARGET_UNAVAILABLE: &str = "CopyMemory target unavailable";
+    if state.diagnostics().only_unsupported_effect_since(before, UNRESOLVED_POINTEE_DROP) {
+        state.recover_unsupported_effect(before, UNRESOLVED_POINTEE_DROP);
+    } else if state
         .diagnostics()
-        .only_copy_memory_target_unavailable_since(before)
+        .only_unsupported_effect_since(before, COPY_MEMORY_TARGET_UNAVAILABLE)
         && matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_string(def.did()))
     {
         if state.try_materialize_struct_result(destination) {
-            state.recover_copy_memory_target(before);
+            state.recover_unsupported_effect(before, COPY_MEMORY_TARGET_UNAVAILABLE);
         }
     } else if scalar_args && state.diagnostics().only_missing_mir_since(before) {
         if !state.try_materialize_struct_result(destination) {
@@ -219,7 +229,9 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
         };
         for state in states.states() {
             let trace = state.memory_events().expect("memory trace enabled");
-            let mut events: Vec<_> = trace.iter().filter_map(classify_event).collect();
+            let mut events: Vec<_> = trace.iter()
+                .filter_map(|event| classify_event(event, def_id))
+                .collect();
             // Earlier events remain useful on a stopped path, but its final
             // state must not be mistaken for the function's exit state.
             if state.execution_status() == ExecutionStatus::Complete
@@ -294,38 +306,35 @@ fn collect_events<'tcx>(
     let mut drops: FxHashMap<AllocId, LocalSpot> = FxHashMap::default();
     for event in events {
         let Some(bb) = event.block else { continue };
-        let is_cleanup = body.basic_blocks[BasicBlock::from_usize(bb)].is_cleanup;
         let trigger = LocalSpot::new(bb, event.local);
-        match event.kind {
+        let drop_spot = match event.kind {
             SafeDropEventKind::Drop => {
                 drops.insert(event.alloc_id, trigger);
+                continue;
             }
-            SafeDropEventKind::DoubleFree
-            | SafeDropEventKind::UseAfterFree
-            | SafeDropEventKind::DanglingPointer => {
-                let drop_spot = drops.get(&event.alloc_id).copied().unwrap_or_default();
-                let (kind, map) = match event.kind {
-                    SafeDropEventKind::DoubleFree if is_cleanup => {
-                        (BugType::DoubleFree, &mut bugs.df_bugs_unwind)
-                    }
-                    SafeDropEventKind::DoubleFree => (BugType::DoubleFree, &mut bugs.df_bugs),
-                    SafeDropEventKind::UseAfterFree => (BugType::UseAfterFree, &mut bugs.uaf_bugs),
-                    SafeDropEventKind::DanglingPointer if is_cleanup => {
-                        (BugType::DanglingPointer, &mut bugs.dp_bugs_unwind)
-                    }
-                    SafeDropEventKind::DanglingPointer => {
-                        (BugType::DanglingPointer, &mut bugs.dp_bugs)
-                    }
-                    SafeDropEventKind::Drop => unreachable!(),
-                };
-                map.entry(event.local).or_insert(TyBug {
-                    drop_spot,
-                    trigger_info: trigger,
-                    span: event.span,
-                    bug_type: kind,
-                });
+            SafeDropEventKind::UseAfterDrop(drop_spot) => drop_spot,
+            _ => drops.get(&event.alloc_id).copied().unwrap_or_default(),
+        };
+        let is_cleanup = body.basic_blocks[BasicBlock::from_usize(bb)].is_cleanup;
+        let (kind, map) = match event.kind {
+            SafeDropEventKind::DoubleFree if is_cleanup => {
+                (BugType::DoubleFree, &mut bugs.df_bugs_unwind)
             }
-        }
+            SafeDropEventKind::DoubleFree => (BugType::DoubleFree, &mut bugs.df_bugs),
+            SafeDropEventKind::UseAfterFree => (BugType::UseAfterFree, &mut bugs.uaf_bugs),
+            SafeDropEventKind::UseAfterDrop(_) => (BugType::UseAfterDrop, &mut bugs.use_after_drop),
+            SafeDropEventKind::DanglingPointer if is_cleanup => {
+                (BugType::DanglingPointer, &mut bugs.dp_bugs_unwind)
+            }
+            SafeDropEventKind::DanglingPointer => (BugType::DanglingPointer, &mut bugs.dp_bugs),
+            SafeDropEventKind::Drop => unreachable!(),
+        };
+        map.entry(event.local).or_insert(TyBug {
+            drop_spot,
+            trigger_info: trigger,
+            span: event.span,
+            bug_type: kind,
+        });
     }
 }
 
@@ -342,5 +351,6 @@ fn report<'tcx>(
     let span = tcx.def_span(def_id);
     bugs.df_bugs_output(body, name, span);
     bugs.uaf_bugs_output(body, name, span);
+    bugs.use_after_drop_output(body, name, span);
     bugs.dp_bug_output(body, name, span);
 }

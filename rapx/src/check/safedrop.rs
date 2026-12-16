@@ -30,6 +30,7 @@ impl<'tcx> SafeDrop<'tcx> {
         crate::util::dashboard::summary::record(&[
             ("SafeDrop targets", target_count),
             ("Use-after-free findings", 0),
+            ("Use-after-drop findings", 0),
             ("Double-free findings", 0),
             ("Dangling pointer findings", 0),
         ]);

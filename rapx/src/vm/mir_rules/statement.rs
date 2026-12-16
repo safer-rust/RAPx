@@ -752,6 +752,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(provenance) = address.provenance else {
             return;
         };
+        self.invalidate_dropped_values(&provenance, value.ty, Some(1));
         let Some(byte_offset) = provenance
             .offset
             .simplify()

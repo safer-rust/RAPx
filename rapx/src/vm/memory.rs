@@ -19,7 +19,8 @@ use z3::{
 
 use super::state::{
     ARRAY_INDEX_MAX, AllocBoundFact, AllocId, AllocKind, Allocation, ElementTy, MemoryContent,
-    MemoryEvent, MemoryUnit, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
+    DroppedValue, MemoryEvent, MemoryEventKind, MemoryUnit, OffsetKind, Provenance, ValueFacts,
+    ValueSource, VmExecutor, VmValue,
     shared_ref_is_read_only,
 };
 use super::{ByteOrder, integer};
@@ -41,6 +42,78 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             root = parent.alloc_id;
         }
         (root, offset.simplify())
+    }
+
+    pub(crate) fn record_dropped_value(
+        &mut self,
+        provenance: &Provenance<'z3>,
+        ty: Ty<'tcx>,
+        local: Local,
+    ) {
+        let Some(site) = self.diagnostics().active_mir else { return };
+        if self.path_state.memory_events.is_none() || self.allocation_is_dead(provenance.alloc_id) {
+            return;
+        }
+        let env = crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id());
+        if !ty.needs_drop(self.tcx, env) || !ty.is_sized(self.tcx, env) {
+            return;
+        }
+        let (root, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        let Some(start) = offset.as_u64() else { return };
+        let size = self.size_of_ty(ty);
+        let Some(end) = start.checked_add(size).filter(|&end| end > start) else { return };
+        self.record_typed_value_use(provenance, ty, local);
+        let key = (start, self.tcx.erase_and_anonymize_regions(ty));
+        self.content_mut(root).dropped_values.entry(key).or_insert(DroppedValue {
+            end,
+            site,
+            local: local.as_usize(),
+        });
+    }
+
+    pub(crate) fn record_typed_value_use(
+        &self,
+        provenance: &Provenance<'z3>,
+        ty: Ty<'tcx>,
+        local: Local,
+    ) {
+        let root = self.root_alloc(provenance.alloc_id);
+        if self.content(root).dropped_values.is_empty() || self.allocation_is_dead(provenance.alloc_id) {
+            return;
+        }
+        let (_, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        let Some(start) = offset.as_u64() else { return };
+        let key = (start, self.tcx.erase_and_anonymize_regions(ty));
+        if let Some(dropped) = self.content(root).dropped_values.get(&key) {
+            self.record_memory_event(root, local, MemoryEventKind::UseAfterDrop {
+                drop: dropped.site,
+                local: dropped.local,
+            });
+        }
+    }
+
+    pub(crate) fn invalidate_dropped_values(
+        &mut self,
+        provenance: &Provenance<'z3>,
+        ty: Ty<'tcx>,
+        count: Option<u64>,
+    ) {
+        let root = self.root_alloc(provenance.alloc_id);
+        if self.content(root).dropped_values.is_empty() || count == Some(0) {
+            return;
+        }
+        let (_, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        let size = self.known_size_of_ty(ty);
+        let range = offset.as_u64().zip(count).and_then(|(start, count)| {
+            let size = size?.checked_mul(count)?;
+            Some(start..start.checked_add(size)?)
+        });
+        let values = &mut self.content_mut(root).dropped_values;
+        match range {
+            _ if size == Some(0) => {}
+            Some(range) => values.retain(|(start, _), dropped| *start >= range.end || dropped.end <= range.start),
+            None => values.clear(),
+        }
     }
 
     fn storage_index(
@@ -120,6 +193,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             self.record_unsupported_effect("CopyMemory pointee type unavailable");
             return;
         };
+        if let Some(provenance) = &target.provenance {
+            self.invalidate_dropped_values(provenance, pointee_ty, concrete_count);
+        }
         if self.copy_allocator_prefix(source, target, count, pointee_ty) {
             return;
         }
@@ -368,6 +444,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn forget_memory_values(&mut self, alloc_id: AllocId) {
         let root = self.root_alloc(alloc_id);
+        self.content_mut(root).dropped_values.clear();
         self.clear_write_evidence(root);
         let aliases: Vec<_> = (0..self.path_state.mem_units.len())
             .map(AllocId)
@@ -467,6 +544,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .filter(|id| self.root_alloc(*id) == root)
             .collect();
         for id in aliases {
+            self.content_mut(id).facts.moved_out_owner = None;
             self.path_state.mem_units[id.0].content.typed_facts.clear();
             self.path_state.mem_units[id.0].content.copied_prefix = None;
             self.path_state.mem_units[id.0]
@@ -1918,10 +1996,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         path: Vec<usize>,
         value: VmValue<'z3, 'tcx>,
     ) {
-        self.path_state.mem_units[alloc_id.0]
-            .content
-            .values
-            .insert((view_ty, path), value);
+        let content = self.content_mut(alloc_id);
+        content.facts.moved_out_owner = None;
+        content.values.insert((view_ty, path), value);
     }
 
     /// Encode UTF-8 validity for a contiguous byte range in the requested order. Return `None` if any
@@ -2052,6 +2129,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         path: Vec<usize>,
         value: VmValue<'z3, 'tcx>,
     ) -> bool {
+        if path.is_empty()
+            && let Some(provenance) = &pointer.provenance
+        {
+            self.invalidate_dropped_values(provenance, value.ty, Some(1));
+        }
         let full_inner_write = pointer.provenance.as_ref().and_then(|prov| {
             let ty = self.alloc(prov.alloc_id).element_ty.as_ty()?;
             match ty.kind_ref() {
@@ -2731,6 +2813,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 .and_then(VmValue::provenance_alloc_id)
         {
             self.record_memory_use(alloc_id, place.local);
+        }
+        if self.path_state.memory_events.is_some()
+            && let Some(alloc_id) = self.local_alloc_id(place.local)
+        {
+            let base = self.local_value(place.local).and_then(VmValue::provenance_alloc_id);
+            if [Some(alloc_id), base].into_iter().flatten()
+                .any(|id| !self.content(self.root_alloc(id)).dropped_values.is_empty())
+                && let Some(address) = self.allocated_place_address(place)
+                && let Some(provenance) = &address.provenance
+            {
+                self.record_typed_value_use(provenance, address.ty, place.local);
+            }
         }
         if place.projection.is_empty() {
             return self.local_value(place.local).cloned();

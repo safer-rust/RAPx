@@ -185,9 +185,7 @@ pub(crate) fn exec_assert<'z3, 'tcx>(
     state.infer_guard_align(cond, expected);
 }
 
-/// Execute a drop and report whether it marked the container's data allocation dead.
-pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Place<'tcx>) -> bool {
-    let mut dropped_data = false;
+pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Place<'tcx>) {
     if let Some(alloc_id) = state
         .path_state
         .current_frame
@@ -249,7 +247,6 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
                         data_id
                     };
                     state.record_memory_drop(backing, source);
-                    dropped_data = true;
                 }
             }
         }
@@ -258,7 +255,6 @@ pub(crate) fn exec_drop<'z3, 'tcx>(state: &mut VmExecutor<'z3, 'tcx>, place: &Pl
             state.invalidate_owner_field(place.local);
         }
     }
-    dropped_data
 }
 
 impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {

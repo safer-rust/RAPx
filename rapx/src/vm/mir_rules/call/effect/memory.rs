@@ -73,6 +73,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.record_unsupported_effect("SwapMemory arguments unavailable");
                     return;
                 };
+                for pointer in [left, right] {
+                    if let Some(provenance) = &pointer.provenance
+                        && let Some(ty) = mir_utils::pointee_ty(pointer.ty)
+                    {
+                        self.invalidate_dropped_values(provenance, ty, Some(1));
+                    }
+                }
                 if !self.swap_memory_values(left, right) {
                     self.record_unsupported_effect("SwapMemory target unsupported");
                 }
@@ -103,6 +110,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                     return;
                 };
+                if let Some(provenance) = &pointer.provenance {
+                    self.invalidate_dropped_values(provenance, ty, concrete_count);
+                }
                 let local = self
                     .find_local_by_address(&pointer.z3_term)
                     .filter(|local| self.frame_body().local_decls[*local].ty == ty);

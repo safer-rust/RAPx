@@ -165,7 +165,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn set_local(&mut self, local: Local, value: VmValue<'z3, 'tcx>) {
         self.ensure_local_allocation(local);
         let alloc_id = self.path_state.current_frame.local_alloc[&local];
-        self.content_mut(alloc_id).facts.may_be_uninit = false;
+        let content = self.content_mut(alloc_id);
+        content.facts.may_be_uninit = false;
+        content.dropped_values.clear();
         let view_ty = self.frame_body().local_decls[local].ty;
         if matches!(view_ty.kind(), TyKind::Adt(def, _)
             if type_ids::is_maybe_uninit_type(def.did()))
@@ -354,6 +356,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// second owner of the heap allocation it no longer owns.
     pub(crate) fn invalidate_owner_field(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
+        let moved_owner = self
+            .container_ptr_field(ty)
+            .filter(|path| self.pointer_ownership_at_path(ty, path).is_some_and(|(_, owning)| owning))
+            .and_then(|_| self.owner_ptr_field(local))
+            .and_then(VmValue::provenance_alloc_id);
         for path in self.container_ptr_fields(ty) {
             if self.pointer_ownership_at_path(ty, &path).is_none() {
                 continue;
@@ -362,6 +369,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 field.provenance = None;
                 self.set_field_value(local, path, field);
             }
+        }
+        if let Some(owner) = moved_owner
+            && let Some(slot) = self.local_alloc_id(local)
+        {
+            self.content_mut(slot).facts.moved_out_owner = Some(owner);
         }
     }
 

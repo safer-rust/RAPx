@@ -1,4 +1,4 @@
-use crate::compat::FxHashMap;
+use crate::compat::{FxHashMap, FxHashSet};
 use annotate_snippets::{Level, Renderer, Snippet};
 use rustc_span::{Span, symbol::Symbol};
 
@@ -26,6 +26,7 @@ impl LocalSpot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BugType {
     UseAfterFree,
+    UseAfterDrop,
     DoubleFree,
     DanglingPointer,
 }
@@ -46,6 +47,7 @@ pub struct BugRecords {
     pub df_bugs: FxHashMap<usize, TyBug>,
     pub df_bugs_unwind: FxHashMap<usize, TyBug>,
     pub uaf_bugs: FxHashMap<usize, TyBug>,
+    pub use_after_drop: FxHashMap<usize, TyBug>,
     pub dp_bugs: FxHashMap<usize, TyBug>,
     pub dp_bugs_unwind: FxHashMap<usize, TyBug>,
 }
@@ -56,6 +58,7 @@ impl BugRecords {
             df_bugs: FxHashMap::default(),
             df_bugs_unwind: FxHashMap::default(),
             uaf_bugs: FxHashMap::default(),
+            use_after_drop: FxHashMap::default(),
             dp_bugs: FxHashMap::default(),
             dp_bugs_unwind: FxHashMap::default(),
         }
@@ -65,6 +68,7 @@ impl BugRecords {
         self.df_bugs.is_empty()
             && self.df_bugs_unwind.is_empty()
             && self.uaf_bugs.is_empty()
+            && self.use_after_drop.is_empty()
             && self.dp_bugs.is_empty()
             && self.dp_bugs_unwind.is_empty()
     }
@@ -98,6 +102,18 @@ impl BugRecords {
             span,
             "Use-after-free detected",
             "Use-after-free detected.",
+            df_uaf_detail,
+        );
+    }
+
+    pub fn use_after_drop_output<'tcx>(&self, body: &Body<'tcx>, fn_name: Symbol, span: Span) {
+        self.emit_bug_reports(
+            body,
+            &self.use_after_drop,
+            fn_name,
+            span,
+            "Use-after-drop detected",
+            "Use-after-drop detected.",
             df_uaf_detail,
         );
     }
@@ -146,9 +162,13 @@ impl BugRecords {
         let filename = span_to_filename(span);
         let renderer = Renderer::styled();
         let mut emitted = 0;
+        let mut reported_drops = FxHashSet::default();
 
         for bug in bugs.values() {
-            if are_spans_in_same_file(span, bug.span) {
+            if are_spans_in_same_file(span, bug.span)
+                && (bug.bug_type != BugType::UseAfterDrop
+                    || reported_drops.insert((bug.drop_spot.bb, bug.span.source_callsite())))
+            {
                 let format_local_info = |id: usize| -> String {
                     if id >= body.local_decls().len() {
                         return format!("UNKNWON(_{}) in {}", id, fn_name.as_str());
@@ -220,6 +240,7 @@ impl BugRecords {
         }
         let label = match first.bug_type {
             BugType::UseAfterFree => "Use-after-free findings",
+            BugType::UseAfterDrop => "Use-after-drop findings",
             BugType::DoubleFree => "Double-free findings",
             BugType::DanglingPointer => "Dangling pointer findings",
         };
@@ -249,6 +270,10 @@ fn df_uaf_detail(
         BugType::UseAfterFree => format!(
             "Use-after-free: Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is used at {}.",
             line, drop_local, trigger_local, drop_local, drop_bb, trigger_local, trigger_bb
+        ),
+        BugType::UseAfterDrop => format!(
+            "Use-after-drop: Location in file {}\n    | MIR detail: {} is dropped at {}; {} accesses the dropped value at {}.",
+            line, drop_local, drop_bb, trigger_local, trigger_bb
         ),
         _ => format!(
             "Double free: Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is dropped at {}.",

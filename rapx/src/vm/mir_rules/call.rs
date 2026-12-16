@@ -20,12 +20,13 @@ use crate::util::{
     mir_utils, resolve,
 };
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
+use crate::vm::diagnostics::UNRESOLVED_POINTEE_DROP;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Instance, InstanceKind, TyKind},
 };
-use z3::ast::Int;
+use z3::ast::{Ast, Int};
 
 #[derive(Clone, Copy)]
 struct CallSite<'a, 'z3, 'tcx> {
@@ -195,6 +196,27 @@ pub(super) fn exec_call<'z3, 'tcx>(
             }
         }
     }
+    if let Some(callee) = callee
+        && let Some(pointer) = arg_values.first()
+        && let Some(provenance) = &pointer.provenance
+        && let Some(ty) = mir_utils::pointee_ty(pointer.ty)
+    {
+        if diagnostic_api::is_ptr_read(state.tcx, callee)
+            && let Some(local) = caller_arg_locals.first().copied().flatten()
+        {
+            state.record_typed_value_use(provenance, ty, local);
+        }
+        if diagnostic_api::is_ptr_write(state.tcx, callee) {
+            let write_bytes = state.tcx.get_diagnostic_name(callee)
+                .is_some_and(|name| name.as_str() == "ptr_write_bytes");
+            let count = if write_bytes {
+                arg_values.get(2).and_then(|count| count.z3_term.simplify().as_u64())
+            } else {
+                Some(1)
+            };
+            state.invalidate_dropped_values(provenance, ty, count);
+        }
+    }
     let finish_policy = model.finish_policy();
     let assert_result_invariants = model.should_assert_result_invariants();
     if state.execute_call_model(model, &site) == RuleFlow::Pruned {
@@ -333,19 +355,47 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 RuleFlow::Continue
             }
             CallModel::Drop(DropCall::Pointee) => {
-                let dropped_data = if let Some(pointer) = arg_values.first()
-                    && let Some(local) = self.find_local_by_address(&pointer.z3_term)
-                {
-                    super::terminator::exec_drop(self, &rustc_middle::mir::Place::from(local))
-                } else {
-                    false
+                let Some(pointer) = arg_values.first() else {
+                    return RuleFlow::Continue;
                 };
-                if !dropped_data
-                    && let Some(pointer) = arg_values.first()
-                    && let Some(alloc_id) = pointer.provenance_alloc_id()
-                {
-                    let local = arg_locals.first().copied().flatten().unwrap_or(destination);
-                    self.record_memory_drop(alloc_id, local);
+                let local = arg_locals.first().copied().flatten().unwrap_or(destination);
+                // A first field can have the same address as its container.
+                let target = self.find_local_by_address(&pointer.z3_term).filter(|&target| {
+                    mir_utils::pointee_ty(pointer.ty).is_some_and(|ty| {
+                        self.tcx.erase_and_anonymize_regions(ty)
+                            == self.tcx.erase_and_anonymize_regions(self.frame_body().local_decls[target].ty)
+                    })
+                });
+                if let Some(target) = target {
+                    let alloc_id = self.local_alloc_id(target).expect("resolved drop target");
+                    let already_freed = self.content(alloc_id).facts.moved_out_owner
+                        .filter(|&owner| self.allocation_is_dead(owner));
+                    if let Some(owner) = already_freed {
+                        self.record_memory_drop(owner, local);
+                    } else if self.allocation_is_dead(alloc_id) {
+                        self.record_memory_use(alloc_id, local);
+                    } else {
+                        super::terminator::exec_drop(self, &rustc_middle::mir::Place::from(target));
+                    }
+                } else {
+                    // Dropping a value in place can access its storage, while
+                    // only the destructor's effects can free an allocation.
+                    if let Some(provenance) = &pointer.provenance {
+                        self.record_memory_use(provenance.alloc_id, local);
+                        let pointee = mir_utils::pointee_ty(pointer.ty);
+                        let ty = if def_ids::is_manually_drop_drop(self.tcx, callee) {
+                            pointee.and_then(|wrapper| match wrapper.kind() {
+                                TyKind::Adt(_, args) => args.types().next(),
+                                _ => None,
+                            })
+                        } else {
+                            pointee
+                        };
+                        if let Some(ty) = ty {
+                            self.record_dropped_value(provenance, ty, local);
+                        }
+                    }
+                    self.record_unsupported_effect(UNRESOLVED_POINTEE_DROP);
                 }
                 RuleFlow::Continue
             }

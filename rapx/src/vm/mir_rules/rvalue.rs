@@ -83,8 +83,9 @@ pub(crate) fn eval_ref<'z3, 'tcx>(
         {
             state.record_memory_use(alloc_id, place.local);
         }
-        if let Some(alloc_id) = addr.provenance_alloc_id() {
-            state.record_memory_use(alloc_id, place.local);
+        if let Some(provenance) = &addr.provenance {
+            state.record_memory_use(provenance.alloc_id, place.local);
+            state.record_typed_value_use(provenance, addr.ty, place.local);
         }
         let alloc_align = state.alloc_align_of(&addr);
         let has_deref = place
