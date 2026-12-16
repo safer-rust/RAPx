@@ -1110,6 +1110,27 @@ unsound_hazard_tests! {
     alias_unsound_32: "verify_units/alias_unsound_32" => "unsound_shared_element" => "Alias",
 }
 
+// A `&mut` may only be made from a pointer that may write, whatever the type of
+// the parameter it points into.
+sound_tests_multi! {
+    alias_sound_24: "verify_units/alias_sound_24" => [
+        "sound_first",
+        "sound_shared_ref",
+        "sound_cell",
+        "sound_zero_sized",
+        "sound_nonnull_as_mut",
+    ],
+}
+
+unsound_tests_multi! {
+    alias_unsound_33: "verify_units/alias_unsound_33" => [
+        "unsound_first" => "Alias",
+        "unsound_whole_slice" => "Alias",
+        "unsound_element" => "Alias",
+        "unsound_nonnull_as_mut" => "Ptr2Ref",
+    ],
+}
+
 // An *independent* `*mut T` must be assumed to alias the shared `&[T]`
 // (raw pointers carry no borrow information): Ptr2Ref from it is an Alias
 // hazard, not discharged by the presence of a shared reference.  The raw
