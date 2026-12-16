@@ -3,6 +3,8 @@
 //! Trace a pointer's allocation back to its source, then check whether a
 //! reference view, ownership transfer, read, or copy violates Alias.
 
+mod read_memory;
+
 use crate::analysis::alias::FieldOrigin;
 use crate::analysis::alias::hazard::{self as alias_hazard, AliasProducer, HazardKind};
 use crate::analysis::dataflow::pointer_flow;
@@ -10,7 +12,7 @@ use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::Property;
-use crate::def_ids::type_ids;
+use crate::def_ids::{diagnostic_api, lang_api, type_ids};
 use crate::util::def_use::PlaceKey;
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
@@ -1224,8 +1226,28 @@ fn check_read_memory_alias<'tcx>(
     }
 
     let tcx = vm_state.tcx;
-    let destination = query.destination;
-    if !alias_hazard::destination_flows_to_return(tcx, query.caller, destination) {
+    if query
+        .callee
+        .is_some_and(|callee| diagnostic_api::is_ptr_read(tcx, callee))
+        && let Some(id) = origin_val.provenance_alloc_id()
+        && let root = vm_state.root_alloc(id)
+        && vm_state
+            .alloc(root)
+            .element_ty
+            .as_ty()
+            .and_then(|ty| ty.ty_adt_def())
+            .is_some_and(|adt| lang_api::matches(tcx, adt.did(), lang_api::LangItem::ManuallyDrop))
+    {
+        if let Some((local, _)) = vm_state.local_allocations().find(|&(_, id)| id == root)
+            && let Some(&source) = mir_utils::operand_mir_place(origin_arg)
+            && read_memory::source_is_abandoned(tcx, query, local, source)
+        {
+            return VmAliasResult::Proved;
+        }
+        return VmAliasResult::Unknown;
+    }
+
+    if !alias_hazard::destination_flows_to_return(tcx, query.caller, query.destination) {
         return VmAliasResult::Proved;
     }
 
