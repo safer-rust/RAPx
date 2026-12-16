@@ -18,7 +18,7 @@ use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{Local, Operand, ProjectionElem, Rvalue, StatementKind};
+use rustc_middle::mir::{Local, Mutability, Operand, ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
 use z3::ast::{Ast, Bool, Int};
 
@@ -386,6 +386,22 @@ pub(crate) fn check_alias_vm<'tcx>(
     query: &QueryContext<'tcx>,
     property: &Property<'tcx>,
 ) -> VmAliasResult {
+    let nonnull_ref = query
+        .callee
+        .and_then(|callee| pointer_flow::nonnull_ref_return(vm_state.tcx, callee));
+    // A `&mut` needs a pointer that may write. The type of the parameter it
+    // points into does not tell: `s.as_ptr().cast_mut()` is read-only even when
+    // `s` is a `&mut`. Calls such as `from_raw_parts_mut` check `WriteAccess`.
+    if (query.is_mut_ref || nonnull_ref == Some(Mutability::Mut))
+        && vm_state
+            .callsite_contract_target_value(&query.args, property)
+            .is_some_and(|pointer| !vm_state.permits_write(&pointer, None, query.caller))
+    {
+        return VmAliasResult::Failed(
+            "&mut through a shared reference writes immutable data".into(),
+        );
+    }
+
     let callee = match query.callee {
         Some(c) => c,
         None => {
@@ -664,10 +680,10 @@ pub(crate) fn check_alias_vm<'tcx>(
     // exclusive view is derived from a raw pointer with no borrow information,
     // so it cannot be exclusive while the enclosing `&mut self` is still live.
     // For a shared view, require evidence about the pointee of the wrapper.
-    if let Some(mutability) = pointer_flow::nonnull_ref_return(vm_state.tcx, callee) {
+    if let Some(mutability) = nonnull_ref {
         let ret_ty = vm_state.frame_body().local_decls[rustc_middle::mir::RETURN_PLACE].ty;
         if mir_utils::type_contains_reference(ret_ty) {
-            if mutability == rustc_middle::mir::Mutability::Mut {
+            if mutability == Mutability::Mut {
                 return VmAliasResult::Failed(
                     "escaping `&mut` derived from a raw pointer without borrow information".into(),
                 );

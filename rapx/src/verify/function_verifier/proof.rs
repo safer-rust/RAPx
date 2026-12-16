@@ -210,18 +210,28 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     && checked.iter().any(|(_, result)| !result.is_proved())
                     && conditional_ensures::has_conditional_call(self.tcx, &goal.items)
                 {
+                    // A proof stands with more facts, but the solver may not
+                    // find it again, so recheck only what is left.
+                    let (unproved, unproved_bound): (Vec<_>, Vec<_>) = selected
+                        .iter()
+                        .zip(&bound)
+                        .zip(&checked)
+                        .filter(|(_, (_, result))| !result.is_proved())
+                        .map(|((property, bound), _)| (*property, bound.clone()))
+                        .unzip();
                     let rechecked = self.check_goal_properties(
                         cache,
                         checkpoint,
                         &goal,
                         deref_position,
-                        &selected,
-                        &bound,
+                        &unproved,
+                        &unproved_bound,
                         needs_post_deref,
                         true,
                     );
                     if !cache.budget.expired() {
-                        checked = rechecked;
+                        checked.retain(|(_, result)| result.is_proved());
+                        checked.extend(rechecked);
                     }
                 }
                 for (index, result) in checked {

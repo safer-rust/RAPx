@@ -162,7 +162,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if mir_utils::pointee_ty(pointer.ty)
             .and_then(|ty| mir_utils::layout_of_ty(self.tcx, caller, ty))
-            .is_some_and(|layout| layout.size.bytes() == 0)
+            .is_some_and(|layout| layout.is_zst())
         {
             return true;
         }
