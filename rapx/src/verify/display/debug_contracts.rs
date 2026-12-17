@@ -63,7 +63,7 @@ fn print_loop_annotations<'tcx>(
                 .sess
                 .source_map()
                 .span_to_diagnostic_string(annotation.span);
-            let name = &annotation.name;
+            let name = format!("rapx::loop::{}", annotation.name);
             let binding = match &annotation.binding {
                 Ok(binding) => binding,
                 Err(error) => {

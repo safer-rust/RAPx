@@ -1,9 +1,10 @@
 //! Source annotations on Rust `while`, `loop` and integer range `for` expressions.
 //!
-//! `loop_requires` describes the first entry, `loop_invariant` the loop head
-//! (first entry and backedges), and `loop_ensures` normal exits including
+//! Rust requires the raw identifier `r#loop` for the `loop` namespace.
+//! `rapx::r#loop::requires` describes the first entry, `rapx::r#loop::invariant`
+//! the loop head (first entry and backedges), and `rapx::r#loop::ensures` normal exits including
 //! `break`. Each takes one or more comma-separated comparisons, for example
-//! `#[rapx::loop_invariant(i <= limit, ValidNum(value == i))]`.
+//! `#[rapx::r#loop::invariant(i <= limit, ValidNum(value == i))]`.
 //! The operators are `==`, `!=`, `<`, `<=`, `>`, and `>=`; operands are names
 //! or unsuffixed integer literals. Bindings are metadata, never assumptions.
 //! For `for i in lo..hi`, the head value of `i` is the iterator's `start`
@@ -13,7 +14,7 @@ mod bind;
 pub(crate) use bind::{LoopAnnotation, collect};
 
 use syn::{
-    Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, parse::Parser,
+    Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, ext::IdentExt, parse::Parser,
     punctuated::Punctuated,
 };
 
@@ -83,15 +84,15 @@ fn comparison(expr: &Expr) -> syn::Result<ExprBinary> {
 fn read_clause(text: &str) -> Option<(String, syn::Result<Vec<ExprBinary>>)> {
     let attr = super::attr::parse_outer_attr.parse_str(text).ok()?;
     let mut path = attr.path().segments.iter();
-    let (Some(tool), Some(clause), None) = (path.next(), path.next(), path.next()) else {
+    let (Some(tool), Some(scope), Some(clause), None) =
+        (path.next(), path.next(), path.next(), path.next())
+    else {
         return None;
     };
     let name = clause.ident.to_string();
     if tool.ident != "rapx"
-        || !matches!(
-            name.as_str(),
-            "loop_requires" | "loop_invariant" | "loop_ensures"
-        )
+        || scope.ident.unraw() != "loop"
+        || !matches!(name.as_str(), "requires" | "invariant" | "ensures")
     {
         return None;
     }
