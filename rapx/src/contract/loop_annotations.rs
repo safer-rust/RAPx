@@ -1,10 +1,9 @@
 //! Source annotations on Rust `while`, `loop` and integer range `for` expressions.
 //!
-//! Rust requires the raw identifier `r#loop` for the `loop` namespace.
-//! `rapx::r#loop::requires` describes the first entry, `rapx::r#loop::invariant`
-//! the loop head (first entry and backedges), and `rapx::r#loop::ensures` normal exits including
-//! `break`. Each takes one or more comma-separated comparisons, for example
-//! `#[rapx::r#loop::invariant(i <= limit, ValidNum(value == i))]`.
+//! `rapx::loops::requires` describes the first entry, `rapx::loops::invariant`
+//! the loop head on entry and on each backedge, and `rapx::loops::ensures`
+//! normal exits including `break`. Each takes one or more comparisons, as in
+//! `#[rapx::loops::invariant(i <= limit, ValidNum(value == i))]`.
 //! The operators are `==`, `!=`, `<`, `<=`, `>`, and `>=`; operands are names
 //! or unsuffixed integer literals. Bindings are metadata, never assumptions.
 //! For `for i in lo..hi`, the head value of `i` is the iterator's `start`
@@ -14,7 +13,7 @@ mod bind;
 pub(crate) use bind::{LoopAnnotation, collect};
 
 use syn::{
-    Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, ext::IdentExt, parse::Parser,
+    Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, parse::Parser,
     punctuated::Punctuated,
 };
 
@@ -91,7 +90,7 @@ fn read_clause(text: &str) -> Option<(String, syn::Result<Vec<ExprBinary>>)> {
     };
     let name = clause.ident.to_string();
     if tool.ident != "rapx"
-        || scope.ident.unraw() != "loop"
+        || scope.ident != "loops"
         || !matches!(name.as_str(), "requires" | "invariant" | "ensures")
     {
         return None;

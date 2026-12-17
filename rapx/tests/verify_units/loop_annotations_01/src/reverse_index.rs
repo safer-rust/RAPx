@@ -3,7 +3,7 @@
 pub fn clear_backwards(bytes: &mut [u8]) {
     let len = bytes.len();
     let mut end = len;
-    #[rapx::r#loop::invariant(end <= len)]
+    #[rapx::loops::invariant(end <= len)]
     while end > 0 {
         end -= 1;
         // SAFETY: end is the previous positive end minus one, and len is unchanged.
