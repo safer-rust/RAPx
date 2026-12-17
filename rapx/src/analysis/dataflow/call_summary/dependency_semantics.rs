@@ -92,12 +92,19 @@ impl WriteSemantics for VerifierCallSemantics {
         body: &Body<'tcx>,
     ) -> Option<Vec<usize>> {
         let callee = helpers::dep_callee_def_id(func)?;
-        if matches!(self, Self::WritePermissions) && Self::has_atomic_write_permission(tcx, callee)
-        {
-            return Some(Vec::new());
+        match self {
+            Self::Dependencies => self.special_dependencies(tcx, caller, callee, func, args, body),
+            Self::WritePermissions => {
+                if Self::has_atomic_write_permission(tcx, callee) {
+                    return Some(Vec::new());
+                }
+                // Callable dependency summaries include captures and arguments that
+                // an opaque call might touch. Permission checks need an actual
+                // write target, so let the caller try resolving and tracing MIR.
+                modeled_dependency_summary(tcx, caller, callee, func, args.len())
+            }
         }
-        self.special_dependencies(tcx, caller, callee, func, args, body)
-            .map(|summary| summary.write_args)
+        .map(|summary| summary.write_args)
     }
 
     fn skip_mir_write(&self, tcx: TyCtxt<'_>, callee: DefId) -> bool {
