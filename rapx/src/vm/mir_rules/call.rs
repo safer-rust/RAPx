@@ -485,6 +485,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 if let Some(callee) = callee {
                     if crate::analysis::dataflow::closure::is_fn_trait_method(self.tcx, callee) {
                         self.apply_function_var_effect(arg_values, arg_locals, destination, callee);
+                        self.track_unknown_call(destination, arg_values, arg_locals);
                         return RuleFlow::Continue;
                     }
                     if self.tcx.trait_of_assoc(callee).is_some() {
@@ -497,6 +498,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     }
                 }
                 self.set_opaque_return(destination);
+                self.track_unknown_call(destination, arg_values, arg_locals);
                 RuleFlow::Continue
             }
         }

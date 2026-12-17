@@ -551,6 +551,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     _ => unknown_effect = true,
                 }
             }
+            self.track_unknown_call(dest, arg_values, caller_arg_locals);
             self.path_state
                 .diagnostics
                 .mark_unsupported_if(unknown_effect);

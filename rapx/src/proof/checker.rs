@@ -242,6 +242,9 @@ impl PropertyChecker {
         if self.is_vacuous_projected_property(vm_state, query, property, cache) {
             return CheckResult::ProvedByRule;
         }
+        if self.is_invariant_of_received_reference(vm_state, property) {
+            return CheckResult::ProvedByRule;
+        }
         if let Property::Atom(atom) = property
             && property.for_each().is_some()
         {

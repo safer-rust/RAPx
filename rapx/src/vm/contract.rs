@@ -554,6 +554,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 read_only: false,
                 interior_mutability_scopes: Vec::new(),
                 dangling: false,
+                received: false,
                 init: true,
                 in_bounds: true,
                 index_bounds: None,

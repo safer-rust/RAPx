@@ -6,7 +6,7 @@ use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
-use rustc_abi::FieldIdx;
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::Local;
@@ -28,6 +28,27 @@ pub(crate) enum CallArgBinding {
     Local(Local),
     Literal(u128),
     Unknown,
+}
+
+/// The type of the part of a `ty` value that `projections` lead to.
+pub(crate) fn projected_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    projections: &[ContractProjection],
+) -> Option<Ty<'tcx>> {
+    projections.iter().try_fold(ty, |ty, projection| {
+        let (variant, field) = match projection {
+            ContractProjection::Field { index } => (0, *index),
+            ContractProjection::Downcast { variant_index, .. } => (*variant_index, 0),
+            ContractProjection::ForEach => return None,
+        };
+        mir_utils::part_ty(
+            tcx,
+            ty,
+            VariantIdx::from_usize(variant),
+            FieldIdx::from_usize(field),
+        )
+    })
 }
 
 /// Extract the bound slice and index locals from an `InBound` property.
@@ -245,6 +266,27 @@ pub(crate) fn rebind_property_place_at<'tcx>(
 /// Move a property's places into the given fields, keeping their base.
 pub(crate) fn prefix_property_fields<'tcx>(property: &mut Property<'tcx>, fields: &[usize]) {
     map_property_places(property, &mut |place| prepend_fields(place, fields));
+}
+
+/// Split a property about one place into that place and the same property
+/// about the base of the place. `None` if the property is about several places.
+pub(crate) fn split_property_place<'tcx>(
+    property: &Property<'tcx>,
+) -> Option<(ContractPlace, Property<'tcx>)> {
+    let mut property = property.clone();
+    let mut places = Vec::new();
+    map_property_places(&mut property, &mut |place| {
+        let base = ContractPlace {
+            base: place.base,
+            projections: Vec::new(),
+        };
+        places.push(std::mem::replace(place, base));
+    });
+    let place = places.pop()?;
+    places
+        .iter()
+        .all(|other| *other == place)
+        .then_some((place, property))
 }
 
 fn prepend_fields(place: &mut ContractPlace, fields: &[usize]) {

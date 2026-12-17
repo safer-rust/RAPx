@@ -474,6 +474,7 @@ pub(crate) fn exec_assign<'tcx>(
         }
     }
     let mut value = eval_rvalue(state, place, rvalue);
+    state.track_assignment(place, rvalue, &mut value);
 
     let has_deref = place
         .projection

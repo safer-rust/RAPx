@@ -122,6 +122,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         );
                     }
                 }
+                self.mark_received(local);
                 // Constrain this parameter and its materialized scalar fields.
                 let mut values = Vec::new();
                 if let Some(value) = self.local_value(local) {

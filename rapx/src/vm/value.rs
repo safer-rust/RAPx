@@ -70,6 +70,9 @@ pub(crate) struct ValueFacts {
     pub interior_mutability_scopes: Vec<InteriorMutabilityScope>,
     /// The pointer is known to be dangling.
     pub dangling: bool,
+    /// The value came from a parameter, a constant or a call, and not from an
+    /// unsafe operation here, so it is valid by its type.
+    pub received: bool,
     /// The value is known to be initialized.
     pub init: bool,
     /// The pointer is known to stay within its allocation.

@@ -368,6 +368,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if concrete_count == Some(0) {
             return;
         }
+        let received = self.track_copy(source, target);
         let Some(pointee_ty) = mir_utils::pointee_ty(target.ty) else {
             self.record_unsupported_effect("CopyMemory pointee type unavailable");
             return;
@@ -461,6 +462,7 @@ impl<'tcx> VmExecutor<'tcx> {
             VmValue::new(Int::fresh_const("copy_value"), pointee_ty)
         };
         copied.facts.init |= source_initialized;
+        copied.facts.received |= received;
         if scratch_target {
             let alloc_id = target.provenance.as_ref().unwrap().alloc_id;
             self.forget_memory_values(alloc_id);
@@ -670,6 +672,8 @@ impl<'tcx> VmExecutor<'tcx> {
         left: &VmValue<'tcx>,
         right: &VmValue<'tcx>,
     ) -> bool {
+        self.track_copy(left, right);
+        self.track_copy(right, left);
         if let Some((left_local, right_local)) = self
             .find_local_by_address(&left.z3_term)
             .zip(self.find_local_by_address(&right.z3_term))
@@ -2167,6 +2171,9 @@ impl<'tcx> VmExecutor<'tcx> {
     ) {
         let content = self.content_mut(alloc_id);
         content.facts.moved_out_owner = None;
+        if path.is_empty() {
+            content.facts.received = value.facts.received;
+        }
         content.values.insert((view_ty, path), value);
     }
 
@@ -2821,6 +2828,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let mut value = self
                     .value_of_place(place)
                     .unwrap_or_else(|| self.unknown_value_for_place(place));
+                value.facts.received = value.facts.received || self.is_received_place(place);
                 if matches!(place.projection.last(), Some(ProjectionElem::Field(field, _)) if field.as_usize() == 0)
                     && matches!(value.ty.kind_ref(), TyKind::Int(_) | TyKind::Uint(_))
                     && let Some(arm) = integer::boost_known_ite_arm(
@@ -2955,6 +2963,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     },
                     _ => ValueFacts::default(),
                 };
+                facts.received = true;
                 self.restrict_shared_writes(ty, &term, None, &mut facts);
                 VmValue {
                     z3_term: term,

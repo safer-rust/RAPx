@@ -1074,15 +1074,9 @@ impl PropertyChecker {
         if value.facts.dangling {
             return CheckResult::Failed;
         }
+        // Non-nullness and initialization do not establish a live allocation.
         let Some(id) = value.provenance_alloc_id() else {
-            // A reference that was not made from a pointer here is live by its
-            // type. For a raw pointer, non-nullness and initialization do not
-            // establish a live allocation.
-            return if value.ty.is_ref() {
-                CheckResult::ProvedByRule
-            } else {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            };
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
         if vm_state.allocation_is_dead(id) {

@@ -10,7 +10,8 @@ impl<'tcx> VmExecutor<'tcx> {
     ) {
         match effect {
             CallEffect::LoadMemory { pointer_arg } => {
-                let value = args.get(*pointer_arg).and_then(|pointer| {
+                let pointer = args.get(*pointer_arg);
+                let value = pointer.and_then(|pointer| {
                     let ty = self.frame_body().local_decls[dest].ty;
                     self.read_field_allocation(pointer, ty)
                 });
@@ -19,6 +20,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.set_local(dest, value);
                 } else {
                     self.set_opaque_return(dest);
+                    if pointer.is_some_and(|pointer| self.is_received_pointee(pointer)) {
+                        self.mark_received(dest);
+                    }
                 }
             }
             CallEffect::StoreMemory {
@@ -32,6 +36,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 };
                 let mut value = value.clone();
                 value.facts.init = true;
+                self.track_write(pointer, &value);
                 if !self.write_through_pointer(pointer, Vec::new(), value) {
                     self.record_unsupported("volatile_store target");
                 }

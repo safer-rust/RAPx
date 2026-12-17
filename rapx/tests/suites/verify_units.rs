@@ -978,6 +978,11 @@ sound_tests_multi! {
         "sound_written_refs",
         "sound_slices_in_array",
     ],
+    // A reference that the function received is valid by its type.
+    alive_sound_07: "verify_units/alive_sound_07" => [
+        "sound_received_slices",
+        "sound_received_element",
+    ],
 }
 
 unsound_tests_multi! {
@@ -995,6 +1000,14 @@ unsound_tests_multi! {
 // A slice in a returned array has the `[T]` invariants of a returned slice.
 unsound_weak_tests! {
     alive_unsound_09_slices: "verify_units/alive_unsound_09" => "unsound_slices_of_local_in_array" => "Allocated",
+}
+
+// A reference that the VM loses track of is not taken for a received one.
+#[test]
+fn alive_unsound_10() {
+    let output = run_with_args("verify_units/alive_unsound_10", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "unsound_selected_ref", "UNKNOWN");
+    assert_function_result(&output, "unsound_stored_ref", "UNKNOWN");
 }
 
 // Alias

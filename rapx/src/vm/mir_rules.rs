@@ -21,6 +21,7 @@ mod rvalue;
 mod statement;
 mod terminator;
 
+pub(in crate::vm) use rvalue::pointer_free_bits;
 pub(crate) use terminator::forced_inline_switch_target;
 
 pub(crate) fn eval_rvalue<'tcx>(

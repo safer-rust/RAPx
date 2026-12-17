@@ -152,6 +152,9 @@ pub(crate) struct ContentFacts<'tcx> {
     pub utf8_trusted: Vec<(Int, Int)>,
     /// Destination element type licensed by `SplitTransmute`; `None` grants none.
     pub split_transmute_to: Option<Ty<'tcx>>,
+    /// Everything stored here was received by the checked function, so every
+    /// value read from here is valid by its type.
+    pub received: bool,
 }
 
 /// A memory allocation: a stack local, a heap object, or external storage.
