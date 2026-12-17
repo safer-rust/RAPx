@@ -61,14 +61,18 @@ impl<'tcx> VmExecutor<'tcx> {
         for (position, projection) in place.projections.iter().enumerate() {
             match projection {
                 ContractProjection::Field { index } => fields.push(*index),
-                ContractProjection::Downcast { variant_index, .. } => {
+                ContractProjection::Downcast {
+                    variant_index,
+                    field_index,
+                    ..
+                } => {
                     let enum_value = if fields.is_empty() {
                         self.local_value(local)
                     } else {
                         self.field_value(local, &fields)
                     }?;
                     let mut payload_path = fields.clone();
-                    payload_path.push(0);
+                    payload_path.push(*field_index);
                     let TyKind::Adt(adt, adt_args) = enum_value.ty.kind() else {
                         return None;
                     };
@@ -76,11 +80,18 @@ impl<'tcx> VmExecutor<'tcx> {
                         return None;
                     }
                     let variant = adt.variants().get(VariantIdx::from_usize(*variant_index))?;
-                    let payload_ty =
-                        mir_utils::field_ty(self.tcx, variant.fields.iter().next()?, adt_args);
+                    let payload_ty = mir_utils::field_ty(
+                        self.tcx,
+                        variant.fields.iter().nth(*field_index)?,
+                        adt_args,
+                    );
                     let payload = self
                         .field_value(local, &payload_path)
-                        .filter(|field| field.ty == payload_ty)
+                        // A reference from a generic callee can name its
+                        // pointee by the callee's types.
+                        .filter(|field| {
+                            field.ty == payload_ty || field.ty.is_ref() && payload_ty.is_ref()
+                        })
                         .cloned()
                         .or_else(|| {
                             self.transparent_enum_payload_value(enum_value, *variant_index)
@@ -88,7 +99,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     if position + 1 == place.projections.len() {
                         return Some(payload);
                     }
-                    fields.push(0);
+                    fields.push(*field_index);
                 }
                 ContractProjection::ForEach => {
                     if let Some(value) = self.field_value(local, &fields) {

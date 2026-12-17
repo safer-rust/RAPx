@@ -14,6 +14,11 @@ pub(crate) fn matches(tcx: TyCtxt<'_>, def_id: DefId, item: LangItem) -> bool {
     tcx.is_lang_item(def_id, item)
 }
 
+/// Whether this wrapper can hold a reference whose pointee is no longer live.
+pub(crate) fn is_maybe_dangling_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    matches(tcx, def_id, LangItem::ManuallyDrop) || matches(tcx, def_id, LangItem::MaybeDangling)
+}
+
 /// Whether this is one of the three callable traits.
 pub(crate) fn is_fn_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
     matches(tcx, trait_id, LangItem::Fn)

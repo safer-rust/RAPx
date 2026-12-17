@@ -6,7 +6,11 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg};
+use crate::contract::{
+    ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg,
+    place::{projected_ty, split_property_place},
+    type_invariants::get_type_invariants_from_json,
+};
 use crate::def_ids::type_ids;
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -151,6 +155,28 @@ impl PropertyChecker {
                 .is_none_or(|value| value.provenance.is_none());
         }
         false
+    }
+
+    /// Whether `property` is a type invariant of a reference that this function
+    /// received. Such a reference is valid by its type.
+    pub(super) fn is_invariant_of_received_reference<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        property: &Property<'tcx>,
+    ) -> bool {
+        let Some((place, invariant)) = split_property_place(property) else {
+            return false;
+        };
+        let key = PlaceKey::from_contract_place(&place);
+        key.local().is_some_and(|local| {
+            let tcx = vm_state.tcx;
+            let local_ty = vm_state.frame_body().local_decls[local].ty;
+            vm_state.is_received_reference(local, &key.fields)
+                && projected_ty(tcx, local_ty, &place.projections).is_some_and(|ty| {
+                    ty.is_ref()
+                        && get_type_invariants_from_json(tcx, ty, place.base).contains(&invariant)
+                })
+        })
     }
 
     /// Whether `place` is null, in the vacuity sense of the `Null(p)` guard:

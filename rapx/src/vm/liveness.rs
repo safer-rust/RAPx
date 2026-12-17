@@ -111,14 +111,7 @@ pub(crate) fn fn_return_region_at<'tcx>(
 ) -> Option<Region<'tcx>> {
     let mut ty = liberate_fn_sig(tcx, def_id)?.output();
     for &(variant, field) in path {
-        ty = match ty.kind_ref() {
-            TyKind::Tuple(fields) => *fields.get(field.as_usize())?,
-            TyKind::Array(elem_ty, _) => *elem_ty,
-            TyKind::Adt(adt, args) => {
-                mir_utils::field_ty(tcx, adt.variants().get(variant)?.fields.get(field)?, args)
-            }
-            _ => return None,
-        };
+        ty = mir_utils::part_ty(tcx, ty, variant, field)?;
     }
     match ty.kind_ref() {
         TyKind::Ref(region, _, _) => Some(*region),

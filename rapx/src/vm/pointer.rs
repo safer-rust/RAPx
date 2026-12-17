@@ -507,6 +507,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 read_only: base.facts.read_only,
                 interior_mutability_scopes: base.facts.interior_mutability_scopes.clone(),
                 dangling: base.facts.dangling,
+                received: false,
                 in_bounds: dereferenceable,
                 index_bounds: None,
                 align_n,

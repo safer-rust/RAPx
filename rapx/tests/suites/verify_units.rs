@@ -978,6 +978,21 @@ sound_tests_multi! {
         "sound_written_refs",
         "sound_slices_in_array",
     ],
+    // A reference that the function received is valid by its type.
+    alive_sound_07: "verify_units/alive_sound_07" => [
+        "sound_received_slices",
+        "sound_received_element",
+    ],
+    // Each reference in a returned enum or struct is checked.
+    alive_sound_08: "verify_units/alive_sound_08" => [
+        "sound_first_chunk_mut",
+        "sound_first_or_len",
+        "sound_option_param",
+        "sound_option_from_get",
+        "sound_split_view",
+        "sound_received_slices",
+        "sound_ends",
+    ],
 }
 
 unsound_tests_multi! {
@@ -990,11 +1005,26 @@ unsound_tests_multi! {
         "unsound_refs_to_local_in_array" => "Alive",
         "unsound_written_refs_to_local" => "Alive",
     ],
+    alive_unsound_11: "verify_units/alive_unsound_11" => [
+        "unsound_first_chunk_of_local" => "Alive",
+        "unsound_split_first_of_local" => "Alive",
+        "unsound_err_of_local" => "Alive",
+        "unsound_view_of_local" => "Alive",
+        "unsound_ends_of_local" => "Alive",
+    ],
 }
 
 // A slice in a returned array has the `[T]` invariants of a returned slice.
 unsound_weak_tests! {
     alive_unsound_09_slices: "verify_units/alive_unsound_09" => "unsound_slices_of_local_in_array" => "Allocated",
+}
+
+// A reference that the VM loses track of is not taken for a received one.
+#[test]
+fn alive_unsound_10() {
+    let output = run_with_args("verify_units/alive_unsound_10", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "unsound_selected_ref", "UNKNOWN");
+    assert_function_result(&output, "unsound_stored_ref", "UNKNOWN");
 }
 
 // Alias

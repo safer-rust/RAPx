@@ -154,6 +154,7 @@ pub(crate) fn eval_ref<'tcx>(
                 index_bounds: None,
                 align_n: slice_elem_align.or(ref_align).or(alloc_align),
                 dangling: false,
+                received: false,
                 into_raw_id: addr.facts.into_raw_id,
             },
             source: match state.local_value(place.local).map(|value| &value.source) {
@@ -559,7 +560,12 @@ pub(crate) fn eval_unary_op<'tcx>(
     }
 }
 
-fn pointer_free_bits<'tcx>(state: &VmExecutor<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+/// Whether a value of type `ty` is known to hold no pointer.
+pub(in crate::vm) fn pointer_free_bits<'tcx>(
+    state: &VmExecutor<'tcx>,
+    ty: Ty<'tcx>,
+    depth: usize,
+) -> bool {
     if depth > 8 {
         return false;
     }
@@ -705,6 +711,7 @@ pub(crate) fn eval_cast<'tcx>(
             read_only: src_val.facts.read_only,
             interior_mutability_scopes: src_val.facts.interior_mutability_scopes.clone(),
             dangling: src_val.facts.dangling || numeric_transmute,
+            received: false,
             init: src_val.facts.init,
             // A cast to a different pointee type may need more bytes than the
             // source element, so its element-bound fact does not transfer.

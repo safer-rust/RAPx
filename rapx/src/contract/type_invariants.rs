@@ -12,7 +12,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::def_ids::type_ids;
+use crate::def_ids::{lang_api, type_ids};
 use crate::util::{fn_info, mir_utils, name::public_def_path};
 use rustc_abi::FieldIdx;
 use rustc_hir::{def::DefKind, def_id::DefId};
@@ -198,36 +198,53 @@ pub(crate) fn get_type_invariants_from_json<'tcx>(
     ty: Ty<'tcx>,
     root: PlaceBase,
 ) -> Vec<Property<'tcx>> {
+    collect_type_invariants(tcx, ty, root, false)
+}
+
+/// The invariants of a type and its parts. `references_only` leaves out those
+/// of other types than references.
+fn collect_type_invariants<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    root: PlaceBase,
+    references_only: bool,
+) -> Vec<Property<'tcx>> {
     if ty.is_unit() || ty.is_primitive() {
         return Vec::new();
     }
-    // A tuple has no entry of its own: each element keeps the invariants of
-    // its type, at `root.<index>`.
-    if let TyKind::Tuple(fields) = ty.kind() {
+    // A type without an entry of its own has the invariants of its parts. A
+    // parameter is only split if it is a tuple: the VM keeps no element values
+    // for an array of references.
+    let is_split = match ty.kind_ref() {
+        TyKind::Tuple(_) => true,
+        // Do not walk an array such as `[u8; 4096]`, whose elements have none.
+        TyKind::Array(elem_ty, _) => {
+            root == PlaceBase::Return
+                && !collect_type_invariants(tcx, *elem_ty, root, references_only).is_empty()
+        }
+        TyKind::Adt(adt, _) => {
+            root == PlaceBase::Return
+                && !has_json_type_invariants(tcx, ty)
+                && !lang_api::is_maybe_dangling_wrapper(tcx, adt.did())
+        }
+        _ => false,
+    };
+    if is_split {
+        // Only references are checked inside a struct or an enum. The VM does
+        // not know the invariants of other types there, such as the `Vec` in
+        // an `Option<Vec<T>>` that a call returned.
+        let references_only = references_only || ty.is_adt();
         let mut results = Vec::new();
-        for (index, field_ty) in fields.iter().enumerate() {
-            for mut property in get_type_invariants_from_json(tcx, field_ty, root) {
-                place::prefix_property_fields(&mut property, &[index]);
+        for (step, part_ty) in place::value_parts(tcx, ty) {
+            for mut property in collect_type_invariants(tcx, part_ty, root, references_only) {
+                place::prefix_property_projection(&mut property, &step);
                 results.push(property);
             }
         }
         return results;
     }
-    // Likewise a returned array of known length. An array parameter is not
-    // split: the VM keeps no element values for an array of references.
-    if root == PlaceBase::Return
-        && let TyKind::Array(elem_ty, len) = ty.kind_ref()
-        && let Some(len) = len.try_to_target_usize(tcx)
-    {
-        let invariants = get_type_invariants_from_json(tcx, *elem_ty, root);
-        let mut results = Vec::new();
-        for index in 0..len as usize {
-            for mut property in invariants.iter().cloned() {
-                place::prefix_property_fields(&mut property, &[index]);
-                results.push(property);
-            }
-        }
-        return results;
+    if references_only && !ty.is_ref() {
+        return Vec::new();
     }
     let db = get_std_type_invariants();
     let (type_path, elem_ty) = type_path_key(tcx, ty);

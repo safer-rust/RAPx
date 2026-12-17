@@ -9,7 +9,7 @@ use crate::def_ids::{
     lang_api::{self, LangItem},
     type_ids,
 };
-use rustc_abi::Size;
+use rustc_abi::{FieldIdx, Size, VariantIdx};
 use rustc_hir::{
     ItemKind,
     def::DefKind,
@@ -1200,6 +1200,26 @@ pub fn field_ty<'tcx>(
     args: impl std::borrow::Borrow<GenericArgsRef<'tcx>>,
 ) -> Ty<'tcx> {
     field.ty(tcx, *args.borrow()).skip_norm_wip()
+}
+
+/// The type of one part of a value: an element of a tuple or an array, or a
+/// field of a struct or of an enum variant. Only an enum uses `variant`.
+pub(crate) fn part_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    variant: VariantIdx,
+    field: FieldIdx,
+) -> Option<Ty<'tcx>> {
+    match ty.kind_ref() {
+        TyKind::Tuple(fields) => fields.get(field.as_usize()).copied(),
+        TyKind::Array(elem_ty, _) => Some(*elem_ty),
+        TyKind::Adt(adt, args) => Some(field_ty(
+            tcx,
+            adt.variants().get(variant)?.fields.get(field)?,
+            args,
+        )),
+        _ => None,
+    }
 }
 
 /// Resolve a field-index path against its root type, including `Some`/`Ok` wrappers.
