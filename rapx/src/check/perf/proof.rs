@@ -35,9 +35,12 @@ pub(in crate::check::perf) fn prove_all_prefixes<'tcx>(
     let Ok(paths) = acyclic_prefixes(body, block, crate::limit::PATH_LIMIT) else {
         return false;
     };
-    if paths.is_empty()
-        || !body_supported(body)
-        || !paths
+    if paths.is_empty() || !body_supported(body) {
+        return false;
+    }
+    // UTF-8 validation requires complete VM replay and a ValidString proof on each reachable state.
+    if kind != PrefixKind::ByteVec
+        && !paths
             .iter()
             .all(|path| prefix_supported(tcx, def_id, body, path, kind))
     {
