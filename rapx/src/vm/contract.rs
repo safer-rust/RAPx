@@ -552,6 +552,7 @@ impl<'tcx> VmExecutor<'tcx> {
             facts: ValueFacts {
                 non_null: true,
                 read_only: false,
+                interior_mutability_scopes: Vec::new(),
                 dangling: false,
                 init: true,
                 in_bounds: true,

@@ -1,18 +1,14 @@
 //! Symbolic values, provenance, and facts carried by a VM value.
 
-#[cfg(not(rapx_ty_kind_ref))]
-use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BinOp, Local},
-    ty::{Mutability, Ty, TyCtxt, TyKind},
+    ty::Ty,
 };
 use z3::ast::{Bool, Int};
 
 use super::state::AllocId;
-use crate::def_ids::type_ids;
 use crate::util::def_use::PlaceKey;
-use crate::util::mir_utils;
 
 /// The structure of a pointer's byte offset, when it has one.
 ///
@@ -44,6 +40,15 @@ pub(crate) struct Provenance {
     pub offset_kind: Option<OffsetKind>,
 }
 
+/// The byte ranges where a shared borrow permits interior mutability.
+#[derive(Clone, Debug)]
+pub(crate) struct InteriorMutabilityScope {
+    pub base: Int,
+    /// Disjoint byte ranges known to be writable. Missing layout is represented
+    /// by `None`, so it cannot discharge a nonempty write.
+    pub ranges: Option<std::rc::Rc<[std::ops::Range<Int>]>>,
+}
+
 /// Value-level facts about a symbolic value (nullness, alignment, bounds, and
 /// relationships to other values). These travel *with* the value — a
 /// [`VmValue`] leaves its allocation when passed as an operand or stashed in
@@ -61,6 +66,8 @@ pub(crate) struct ValueFacts {
     pub non_null: bool,
     /// A shared-reference origin forbids writes through this pointer.
     pub read_only: bool,
+    /// Interior mutability bounds inherited from the pointer's shared borrows.
+    pub interior_mutability_scopes: Vec<InteriorMutabilityScope>,
     /// The pointer is known to be dangling.
     pub dangling: bool,
     /// The value is known to be initialized.
@@ -73,32 +80,6 @@ pub(crate) struct ValueFacts {
     pub align_n: Option<Int>,
     /// ID of the raw owner share carried by this pointer and its copies.
     pub into_raw_id: Option<usize>,
-}
-
-/// Shared references restrict writes except within an `UnsafeCell` element.
-pub(crate) fn shared_ref_is_read_only<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind_ref() else {
-        return false;
-    };
-    let element = match pointee.kind_ref() {
-        TyKind::Slice(element) | TyKind::Array(element, _) => *element,
-        _ => *pointee,
-    };
-    fn is_unsafe_cell_storage<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-        let TyKind::Adt(adt, args) = ty.kind_ref() else {
-            return false;
-        };
-        if type_ids::is_unsafe_cell_type(adt.did()) {
-            return true;
-        }
-        if !adt.is_struct() || !adt.repr().transparent() || adt.non_enum_variant().fields.len() != 1
-        {
-            return false;
-        }
-        let field = adt.non_enum_variant().fields.iter().next().unwrap();
-        is_unsafe_cell_storage(tcx, mir_utils::field_ty(tcx, field, args))
-    }
-    !is_unsafe_cell_storage(tcx, element)
 }
 
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.

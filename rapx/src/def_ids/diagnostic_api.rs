@@ -58,3 +58,8 @@ pub fn is_drop(tcx: TyCtxt<'_>, did: DefId) -> bool {
 pub fn is_drop_in_place(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.is_diagnostic_item(Symbol::intern("ptr_drop_in_place"), did)
 }
+
+/// Whether this is the slice constructor whose second argument is its length.
+pub(crate) fn is_slice_from_raw_parts_mut(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("slice_from_raw_parts_mut"), did)
+}

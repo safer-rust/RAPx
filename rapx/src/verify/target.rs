@@ -23,7 +23,7 @@ use crate::contract::{
     type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
-    intrinsic_api,
+    diagnostic_api, intrinsic_api,
     lang_api::{self, LangItem},
 };
 use crate::target_filter;
@@ -626,6 +626,10 @@ fn call_write_access_properties<'tcx>(
                         ..
                     } if *target_arg == pointer_arg => Some(*count_arg),
                     _ => None,
+                })
+                .or_else(|| {
+                    (pointer_arg == 0 && diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee))
+                        .then_some(1)
                 })
                 .or_else(|| {
                     pointer_copy::copy_flow(tcx, callee)

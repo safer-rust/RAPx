@@ -12,10 +12,7 @@ use super::diagnostics::ActiveMirLocation;
 pub(crate) use super::{
     constraints::Constraints,
     frame::{FrameState, InlineCtx, SavedCallerFrame},
-    value::{
-        IndexBoundFact, OffsetKind, Provenance, ValueFacts, ValueSource, VmValue,
-        shared_ref_is_read_only,
-    },
+    value::{IndexBoundFact, OffsetKind, Provenance, ValueFacts, ValueSource, VmValue},
 };
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::def_ids::other_api;

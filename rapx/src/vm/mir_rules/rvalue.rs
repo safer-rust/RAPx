@@ -13,7 +13,6 @@ use super::super::integer::{IntLayout, binop_with_overflow, signed_div_rem};
 
 use super::super::state::{
     ARRAY_INDEX_MAX, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
-    shared_ref_is_read_only,
 };
 
 use crate::def_ids::type_ids;
@@ -142,13 +141,14 @@ pub(crate) fn eval_ref<'tcx>(
             }
             _ => None,
         };
-        let val = VmValue {
+        let mut val = VmValue {
             z3_term: addr.z3_term,
             ty: dest_ty,
             provenance: addr.provenance,
             facts: ValueFacts {
                 non_null: true,
-                read_only: addr.facts.read_only || shared_ref_is_read_only(state.tcx, dest_ty),
+                read_only: addr.facts.read_only,
+                interior_mutability_scopes: addr.facts.interior_mutability_scopes,
                 init: true,
                 in_bounds: src_in_bounds,
                 index_bounds: None,
@@ -198,6 +198,8 @@ pub(crate) fn eval_ref<'tcx>(
                 }
             },
         };
+        let len = state.len_from_value(&val);
+        state.restrict_shared_writes(dest_ty, &val.z3_term, len, &mut val.facts);
         state.propagate_byte_values_to_ref(place, &val);
         state.propagate_field_values_to_ref(place, dest_place.local);
         // Expose the freshly-created reference's provenance before asserting
@@ -210,16 +212,17 @@ pub(crate) fn eval_ref<'tcx>(
         val
     } else {
         let term = Int::fresh_const("ref_addr");
+        let mut facts = ValueFacts {
+            non_null: true,
+            init: true,
+            ..Default::default()
+        };
+        state.restrict_shared_writes(dest_ty, &term, None, &mut facts);
         VmValue {
             z3_term: term,
             ty: dest_ty,
             provenance: None,
-            facts: ValueFacts {
-                non_null: true,
-                init: true,
-                read_only: shared_ref_is_read_only(state.tcx, dest_ty),
-                ..Default::default()
-            },
+            facts,
             source: ValueSource::None,
         }
     }
@@ -260,6 +263,7 @@ pub(crate) fn eval_raw_ptr<'tcx>(
             facts: ValueFacts {
                 non_null: true,
                 read_only: addr.facts.read_only,
+                interior_mutability_scopes: addr.facts.interior_mutability_scopes,
                 in_bounds: source_in_bounds,
                 align_n: source_align.or(alloc_align),
                 ..Default::default()
@@ -277,6 +281,10 @@ pub(crate) fn eval_raw_ptr<'tcx>(
                 read_only: state
                     .local_value(place.local)
                     .is_some_and(|value| value.facts.read_only),
+                interior_mutability_scopes: state
+                    .local_value(place.local)
+                    .map(|value| value.facts.interior_mutability_scopes.clone())
+                    .unwrap_or_default(),
                 ..Default::default()
             },
             source: ValueSource::None,
@@ -540,6 +548,7 @@ pub(crate) fn eval_unary_op<'tcx>(
     if matches!(op, UnOp::PtrMetadata) {
         // A slice length is metadata, not a pointer carrying write permissions.
         facts.read_only = false;
+        facts.interior_mutability_scopes.clear();
     }
     VmValue {
         z3_term: term,
@@ -694,6 +703,7 @@ pub(crate) fn eval_cast<'tcx>(
         facts: ValueFacts {
             non_null: src_val.facts.non_null || nonnull_to_raw,
             read_only: src_val.facts.read_only,
+            interior_mutability_scopes: src_val.facts.interior_mutability_scopes.clone(),
             dangling: src_val.facts.dangling || numeric_transmute,
             init: src_val.facts.init,
             // A cast to a different pointee type may need more bytes than the
@@ -961,10 +971,18 @@ pub(crate) fn eval_aggregate<'tcx>(
     let is_slice_ptr = matches!(dest_ty.kind(),
         rustc_middle::ty::TyKind::RawPtr(inner, _) | rustc_middle::ty::TyKind::Ref(_, inner, _)
             if matches!(inner.kind(), rustc_middle::ty::TyKind::Slice(_)));
-    let (result_term, result_prov) = if is_slice_ptr {
+    let (result_term, result_prov, facts) = if is_slice_ptr {
         match state.field_value(dest_local, &[0]).cloned() {
-            Some(data) => (data.z3_term.clone(), data.provenance.clone()),
-            None => (term.clone(), None),
+            Some(data) => (
+                data.z3_term,
+                data.provenance,
+                ValueFacts {
+                    read_only: data.facts.read_only,
+                    interior_mutability_scopes: data.facts.interior_mutability_scopes,
+                    ..Default::default()
+                },
+            ),
+            None => (term.clone(), None, ValueFacts::default()),
         }
     } else {
         // `Box<T>` (an aggregate `Box(Unique<T>, A)`) takes its provenance from
@@ -984,7 +1002,7 @@ pub(crate) fn eval_aggregate<'tcx>(
         } else {
             None
         };
-        (term.clone(), box_prov)
+        (term.clone(), box_prov, ValueFacts::default())
     };
     let source = match kind {
         rustc_middle::mir::AggregateKind::Adt(did, variant_idx, ..)
@@ -1003,7 +1021,7 @@ pub(crate) fn eval_aggregate<'tcx>(
         z3_term: result_term,
         ty: dest_ty,
         provenance: result_prov,
-        facts: ValueFacts::default(),
+        facts,
         source,
     }
 }

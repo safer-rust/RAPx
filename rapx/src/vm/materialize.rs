@@ -21,7 +21,6 @@ use crate::util::mir_utils;
 
 use super::state::{
     AllocBoundFact, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
-    shared_ref_is_read_only,
 };
 
 impl<'tcx> VmExecutor<'tcx> {
@@ -316,6 +315,17 @@ impl<'tcx> VmExecutor<'tcx> {
         if let Some(region) = alive_region {
             self.alloc_mut(alloc_id).liveness = Some(region);
         }
+        let mut facts = ValueFacts {
+            non_null: true,
+            init: initialized,
+            ..Default::default()
+        };
+        self.restrict_shared_writes(
+            field_ty,
+            &base,
+            self.slice_len_of_alloc(alloc_id),
+            &mut facts,
+        );
         self.set_field_value(
             local,
             vec![idx],
@@ -327,12 +337,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     offset: self.int(0),
                     offset_kind: None,
                 }),
-                facts: ValueFacts {
-                    non_null: true,
-                    read_only: shared_ref_is_read_only(self.tcx, field_ty),
-                    init: initialized,
-                    ..Default::default()
-                },
+                facts,
                 source: ValueSource::None,
             },
         );

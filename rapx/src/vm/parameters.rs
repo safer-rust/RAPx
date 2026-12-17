@@ -12,9 +12,7 @@ use crate::def_ids::strips_to_maybe_uninit;
 use crate::limit::ARRAY_LENGTH_LIMIT;
 use crate::util::mir_utils;
 
-use super::state::{
-    Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
-};
+use super::state::{Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'tcx> VmExecutor<'tcx> {
     /// Initialize MIR locals and their symbolic parameter constraints at function entry.
@@ -214,8 +212,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let initialized = !strips_to_maybe_uninit(pointee_ty);
 
         // Reference validity is independent of whether its contents are initialized.
-        let facts = ValueFacts {
-            read_only: shared_ref_is_read_only(self.tcx, ty),
+        let mut facts = ValueFacts {
             non_null: true,
             init: initialized,
             in_bounds: true,
@@ -223,6 +220,7 @@ impl<'tcx> VmExecutor<'tcx> {
         };
 
         let (alloc_id, base) = self.allocate_typed_referent(pointee_ty);
+        self.restrict_shared_writes(ty, &base, self.slice_len_of_alloc(alloc_id), &mut facts);
         // MIR erases the borrow region. Keep the signature's region on the
         // referent so casts and copies into raw pointer fields preserve it.
         if let Some(arg) =

@@ -2,7 +2,11 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use std::cell::{Ref, RefCell};
+use std::{
+    cell::{Ref, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
@@ -21,9 +25,9 @@ use z3::{
 use super::state::{
     ARRAY_INDEX_MAX, AllocBoundFact, AllocId, AllocKind, Allocation, DroppedValue, ElementTy,
     MemoryContent, MemoryEvent, MemoryEventKind, MemoryUnit, OffsetKind, Provenance, ValueFacts,
-    ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
+    ValueSource, VmExecutor, VmValue,
 };
-use super::{ByteOrder, integer};
+use super::{ByteOrder, integer, value::InteriorMutabilityScope};
 
 impl<'tcx> VmExecutor<'tcx> {
     /// Translate a view-relative byte offset to its backing allocation.
@@ -150,23 +154,188 @@ impl<'tcx> VmExecutor<'tcx> {
         self.path_state.memory_events.as_ref().map(RefCell::borrow)
     }
 
-    /// Whether a pointer permits a write on this path; zero-byte writes do not access memory.
+    /// Apply the permissions of a newly created shared reference.
+    pub(crate) fn restrict_shared_writes(
+        &self,
+        ty: Ty<'tcx>,
+        base: &Int,
+        len: Option<Int>,
+        facts: &mut ValueFacts,
+    ) {
+        let TyKind::Ref(_, pointee, Mutability::Not) = ty.kind_ref() else {
+            return;
+        };
+        let env = crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id());
+        let element = match pointee.kind_ref() {
+            TyKind::Slice(elem) | TyKind::Array(elem, _) => *elem,
+            _ => *pointee,
+        };
+        // A generic element type does not establish an UnsafeCell boundary.
+        // Retain the verifier's shared-borrow rule for such elements.
+        if pointee.is_freeze(self.tcx, env) || matches!(element.kind_ref(), TyKind::Param(_)) {
+            facts.read_only = true;
+        } else {
+            let ranges = match pointee.kind_ref() {
+                TyKind::Slice(elem) => self.writable_slice_range(*elem, len),
+                _ => self.interior_mutable_ranges(*pointee, 0).map(|ranges| {
+                    ranges
+                        .into_iter()
+                        .map(|r| self.int(r.start)..self.int(r.end))
+                        .collect()
+                }),
+            };
+            let ranges = ranges.map(Rc::from);
+            facts
+                .interior_mutability_scopes
+                .push(InteriorMutabilityScope {
+                    base: base.clone(),
+                    ranges,
+                });
+        }
+    }
+
+    fn writable_slice_range(&self, elem: Ty<'tcx>, len: Option<Int>) -> Option<Vec<Range<Int>>> {
+        let stride = self.known_size_of_ty(elem)?;
+        let ranges = self.interior_mutable_ranges(elem, 0)?;
+        if ranges.is_empty() {
+            return Some(Vec::new());
+        }
+        if ranges.as_slice() == [0..stride] {
+            let end = len? * self.int(stride);
+            let mut result = Vec::new();
+            result.push(self.int(0)..end);
+            return Some(result);
+        }
+        None
+    }
+
+    /// Derive writable byte ranges from the actual layout, including padding.
+    /// A missing layout or unsupported type is not treated as an empty range.
+    fn interior_mutable_ranges(&self, ty: Ty<'tcx>, depth: usize) -> Option<Vec<Range<u64>>> {
+        let caller = self.current_def_id();
+        let env = crate::compat::typing_env_post_analysis(self.tcx, caller);
+        if ty.is_freeze(self.tcx, env) {
+            return Some(Vec::new());
+        }
+        if depth >= MAX_FIELD_DEPTH || !ty.is_sized(self.tcx, env) {
+            return None;
+        }
+
+        let layout = mir_utils::layout_of_ty(self.tcx, caller, ty)?;
+        let size = layout.size.bytes();
+        if size == 0 {
+            return Some(Vec::new());
+        }
+        let mut ranges = Vec::new();
+        match ty.kind_ref() {
+            TyKind::Adt(adt, _) if type_ids::is_unsafe_cell_type(adt.did()) => {
+                ranges.push(0..size);
+            }
+            TyKind::Adt(adt, _) if adt.is_struct() => {
+                for (index, field_ty) in self.aggregate_field_tys(ty).into_iter().enumerate() {
+                    let offset = layout.fields.offset(index).bytes();
+                    let fields = self.interior_mutable_ranges(field_ty, depth + 1)?;
+                    ranges.extend(fields.into_iter().map(|r| offset + r.start..offset + r.end));
+                }
+            }
+            TyKind::Tuple(fields) => {
+                for (index, field_ty) in fields.iter().enumerate() {
+                    let offset = layout.fields.offset(index).bytes();
+                    let fields = self.interior_mutable_ranges(field_ty, depth + 1)?;
+                    ranges.extend(fields.into_iter().map(|r| offset + r.start..offset + r.end));
+                }
+            }
+            TyKind::Array(elem, length) => {
+                let stride = self.known_size_of_ty(*elem)?;
+                let elem_ranges = self.interior_mutable_ranges(*elem, depth + 1)?;
+                if elem_ranges.as_slice() == [0..stride] {
+                    ranges.push(0..size);
+                } else if !elem_ranges.is_empty() {
+                    // Avoid expanding a large array of alternating writable and
+                    // frozen fields into a large number of solver assertions.
+                    let count = length.try_to_target_usize(self.tcx)?;
+                    if count.checked_mul(elem_ranges.len() as u64)? > 64 {
+                        return None;
+                    }
+                    for index in 0..count {
+                        let offset = index * stride;
+                        ranges.extend(elem_ranges.iter().map(|r| offset + r.start..offset + r.end));
+                    }
+                }
+            }
+            _ => return None,
+        }
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<Range<u64>> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut().filter(|last| range.start <= last.end) {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        Some(merged)
+    }
+
+    /// Check whether the requested write may use all its bytes. A count from
+    /// a memory operation counts pointee elements; a slice length is metadata.
     pub(crate) fn permits_write(
         &self,
         pointer: &VmValue<'tcx>,
         count: Option<&Int>,
         caller: DefId,
-    ) -> bool {
-        if count.is_some_and(|count| self.path_implies(&count.eq(&self.int(0)))) {
-            return true;
+    ) -> Option<bool> {
+        let is_zero = |term: &Int| self.path_implies(&term.eq(&self.int(0)));
+        if count.is_some_and(is_zero) {
+            return Some(true);
         }
-        if mir_utils::pointee_ty(pointer.ty)
-            .and_then(|ty| mir_utils::layout_of_ty(self.tcx, caller, ty))
-            .is_some_and(|layout| layout.is_zst())
-        {
-            return true;
+        let pointee = mir_utils::pointee_ty(pointer.ty);
+        let layout_size = |ty| {
+            mir_utils::layout_of_ty(self.tcx, caller, ty)
+                .filter(|layout| layout.is_sized())
+                .map(|layout| self.int(layout.size.bytes()))
+        };
+        let size = pointee.and_then(|ty| match ty.kind_ref() {
+            TyKind::Slice(elem) => Some(self.len_from_value(pointer)? * layout_size(*elem)?),
+            TyKind::Str => self.len_from_value(pointer),
+            _ => layout_size(ty).map(|size| count.map_or_else(|| size.clone(), |n| n * &size)),
+        });
+        if size.as_ref().is_some_and(is_zero) {
+            return Some(true);
         }
-        !pointer.facts.read_only
+        if pointer.facts.read_only {
+            return Some(false);
+        }
+        if pointer.facts.interior_mutability_scopes.is_empty() {
+            return Some(true);
+        }
+        let mut permitted = Some(true);
+        for scope in &pointer.facts.interior_mutability_scopes {
+            let Some(ranges) = &scope.ranges else {
+                permitted = None;
+                continue;
+            };
+            let start = (&pointer.z3_term - &scope.base).simplify();
+            let starts_in_writable_byte =
+                |range: &Range<Int>| Bool::and(&[&start.ge(&range.start), &start.lt(&range.end)]);
+            let Some(size) = &size else {
+                permitted = None;
+                continue;
+            };
+            let end = &start + size;
+            let contained = ranges
+                .iter()
+                .map(|range| Bool::and(&[&starts_in_writable_byte(range), &end.le(&range.end)]))
+                .collect::<Vec<_>>();
+            let allowed = Bool::or(&[&size.eq(&self.int(0)), &Bool::or(&contained)]);
+            if !self.path_implies(&allowed) {
+                if self.path_implies(&allowed.not()) {
+                    return Some(false);
+                }
+                permitted = None;
+            }
+        }
+        permitted
     }
 
     /// The key of a bounded span. Unsized slices and strings also need their length.
@@ -1132,6 +1301,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut read_only = self
             .local_value(place.local)
             .is_some_and(|value| value.facts.read_only);
+        let mut interior_mutability_scopes: Vec<InteriorMutabilityScope> = Vec::new();
         let mut provenance: Option<Provenance> = self
             .path_state
             .current_frame
@@ -1200,11 +1370,6 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             match proj.kind() {
                 ProjectionElem::Field(field_idx, _) => {
-                    if matches!(current_ty.kind_ref(), TyKind::Adt(adt, _)
-                        if type_ids::is_unsafe_cell_type(adt.did()))
-                    {
-                        read_only = false;
-                    }
                     let fidx = field_idx.as_usize();
                     field_path.push(fidx);
                     let field_offset = self.field_offset_in_bytes(current_ty, fidx);
@@ -1220,11 +1385,6 @@ impl<'tcx> VmExecutor<'tcx> {
                         TyKind::Tuple(fields) => *fields.get(fidx)?,
                         _ => return None,
                     };
-                    if matches!(field_ty.kind_ref(), TyKind::Adt(adt, _)
-                        if type_ids::is_unsafe_cell_type(adt.did()))
-                    {
-                        read_only = false;
-                    }
                     // A DST slice field (e.g. `CStr { inner: [u8] }`) carries its
                     // own allocation so its length stays symbolic.  Prefer that
                     // allocation over the parent struct's byte-offset address,
@@ -1256,6 +1416,12 @@ impl<'tcx> VmExecutor<'tcx> {
                     };
                     match field_replacement {
                         Some((fv_term, fv_prov)) => {
+                            // The VM uses a separate allocation for this field.
+                            // Translate the inherited scopes into its address space.
+                            let delta = &fv_term - (&term + &field_off);
+                            for scope in &mut interior_mutability_scopes {
+                                scope.base += &delta;
+                            }
                             term = fv_term;
                             provenance = Some(fv_prov);
                         }
@@ -1272,6 +1438,8 @@ impl<'tcx> VmExecutor<'tcx> {
                     field_path.clear();
                     let pointed = self.local_value(place.local)?;
                     read_only = pointed.facts.read_only;
+                    interior_mutability_scopes
+                        .clone_from(&pointed.facts.interior_mutability_scopes);
                     term = pointed.z3_term.clone();
                     provenance = pointed.provenance.clone();
                     if provenance.is_none()
@@ -1304,6 +1472,7 @@ impl<'tcx> VmExecutor<'tcx> {
             provenance,
             facts: ValueFacts {
                 read_only,
+                interior_mutability_scopes,
                 ..Default::default()
             },
             source: ValueSource::None,
@@ -2778,15 +2947,15 @@ impl<'tcx> VmExecutor<'tcx> {
                 });
                 // rustc validates a reference constant when it evaluates it,
                 // so, like a borrow, it is non-null and aligned to its pointee.
-                let facts = match ty.kind_ref() {
+                let mut facts = match ty.kind_ref() {
                     TyKind::Ref(_, pointee, _) => ValueFacts {
                         non_null: true,
-                        read_only: shared_ref_is_read_only(self.tcx, ty),
                         align_n: Some(self.align_sym_read(*pointee)),
                         ..Default::default()
                     },
                     _ => ValueFacts::default(),
                 };
+                self.restrict_shared_writes(ty, &term, None, &mut facts);
                 VmValue {
                     z3_term: term,
                     ty,

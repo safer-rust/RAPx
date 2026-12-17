@@ -32,10 +32,10 @@ impl PropertyChecker {
             .args()
             .get(1)
             .and_then(|arg| self.resolve_arg_term(vm_state, query, arg));
-        if vm_state.permits_write(&value, count.as_ref(), query.caller) {
-            CheckResult::ProvedByRule
-        } else {
-            CheckResult::Failed
+        match vm_state.permits_write(&value, count.as_ref(), query.caller) {
+            Some(true) => CheckResult::ProvedByRule,
+            Some(false) => CheckResult::Failed,
+            None => CheckResult::Unknown(UnknownReason::Unimplemented),
         }
     }
 
