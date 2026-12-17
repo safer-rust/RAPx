@@ -1351,12 +1351,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 };
                 (size, Some(*elem), Some(n_term))
             }
-            _ => {
-                let size = self
-                    .struct_size_sym(ty)
-                    .unwrap_or_else(|| self.size_sym(ty));
-                (size, Some(ty), None)
-            }
+            _ => (self.object_size_sym(ty), Some(ty), None),
         };
         let mut alloc = Allocation::new(base, size_term, align, element_ty, AllocKind::Object);
         if let Some(len) = slice_len {
@@ -1469,6 +1464,16 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
         s
+    }
+
+    /// Use the same layout size for object allocations and typed accesses.
+    /// If no layout or symbolic size is available, retain the known prefix size.
+    pub(super) fn object_size_sym(&mut self, ty: Ty<'tcx>) -> Int {
+        let size = self.size_sym(ty);
+        if size.as_u64() == Some(0) && self.known_size_of_ty(ty).is_none() {
+            return self.struct_size_sym(ty).unwrap_or(size);
+        }
+        size
     }
 
     /// The array length `N` as a Z3 term (concrete value or symbolic const

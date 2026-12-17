@@ -273,9 +273,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             _ => {
                 let align = self.align_sym(pointee_ty);
-                let size = self
-                    .struct_size_sym(pointee_ty)
-                    .unwrap_or_else(|| self.size_sym(pointee_ty));
+                let size = self.object_size_sym(pointee_ty);
                 self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object)
             }
         }
