@@ -1041,6 +1041,11 @@ sound_tests! {
     // A view re-borrowed from a local sub-slice keeps its parameter's region.
     lifetime_escape_sound_04: "verify_units/lifetime_escape_sound_04" => "subslice_bounded",
     lifetime_escape_sound_04_mut: "verify_units/lifetime_escape_sound_04" => "subslice_mut_bounded",
+    // Views returned in `Some`, also in a tuple inside it, and a view in an
+    // element that is not returned.
+    lifetime_escape_sound_06: "verify_units/lifetime_escape_sound_06" => "first_chunk_bounded",
+    lifetime_escape_sound_06_tuple: "verify_units/lifetime_escape_sound_06" => "split_first_bounded",
+    lifetime_escape_sound_06_other: "verify_units/lifetime_escape_sound_06" => "returns_the_other_element",
 }
 
 #[test]
@@ -1102,6 +1107,10 @@ unsound_hazard_tests! {
     // (`rest`) of the parameter, as in `align_to`.
     lifetime_escape_unsound_06: "verify_units/lifetime_escape_unsound_06" => "subslice_unbounded" => "Alias",
     lifetime_escape_unsound_06_mut: "verify_units/lifetime_escape_unsound_06" => "subslice_mut_unbounded" => "Alias",
+    // The same escape when the view is returned in `Some`, as in
+    // `first_chunk`, also in a tuple inside it.
+    lifetime_escape_unsound_07: "verify_units/lifetime_escape_unsound_07" => "first_chunk_unbounded" => "Alias",
+    lifetime_escape_unsound_07_tuple: "verify_units/lifetime_escape_unsound_07" => "split_first_unbounded" => "Alias",
 }
 
 // A property proved without the conditional `ensures` of `get_unchecked_mut`

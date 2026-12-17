@@ -1000,7 +1000,7 @@ fn escape_region_violation(
             }
         })?;
     // Compare with the region of the returned reference the view flows into,
-    // which is a tuple element when the return value is a tuple.
+    // which may be stored in a tuple, an array or an ADT.
     let path = alias_hazard::destination_return_path(tcx, caller, destination).unwrap_or_default();
     let ret_region = crate::vm::liveness::fn_return_region_at(tcx, caller, &path)?;
     if !crate::vm::liveness::region_outlives(tcx, caller, src_region, ret_region) {
