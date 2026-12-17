@@ -69,3 +69,15 @@ pub fn sound_received_references<'a>(
     assert!(unsafe { *s.as_ptr() } != 0);
     (a, b.pop())
 }
+
+/// SOUND: `&mut **a` borrows through received references only, so the borrow
+/// checker keeps the results apart.
+#[rapx::verify]
+pub fn sound_reborrow_through_references<'a>(
+    s: &[u32; 4],
+    a: &'a mut &'a mut u32,
+    b: &'a mut &'a mut u32,
+) -> (&'a mut u32, &'a mut u32) {
+    assert!(unsafe { *s.as_ptr() } != 0);
+    (&mut **a, &mut **b)
+}

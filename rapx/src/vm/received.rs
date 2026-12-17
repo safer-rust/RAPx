@@ -13,7 +13,7 @@
 use crate::util::{mir_scan, mir_utils};
 use crate::vm::mir_rules::pointer_free_bits;
 use crate::vm::state::{VmExecutor, VmValue};
-use rustc_middle::mir::{CastKind, Local, Place, ProjectionElem, Rvalue};
+use rustc_middle::mir::{CastKind, Local, Mutability, Place, ProjectionElem, Rvalue};
 use rustc_middle::ty::{Ty, TyKind};
 
 impl<'tcx> VmExecutor<'tcx> {
@@ -86,8 +86,18 @@ impl<'tcx> VmExecutor<'tcx> {
         value: &mut VmValue<'tcx>,
     ) {
         match rvalue {
-            Rvalue::Use(operand, ..) => {
-                value.facts.received = self.value_of_operand(operand).facts.received;
+            // rustc splits `&mut **p` into a copy of the `&mut` behind `p` and a
+            // borrow through the copy. As with `&mut *p`, the result is received
+            // only if `p` is a received reference: unsafe code can borrow twice
+            // through a raw pointer.
+            Rvalue::Use(operand, retag) => {
+                let unchecked_reborrow = retag.no()
+                    && value.ty.ref_mutability() == Some(Mutability::Mut)
+                    && operand
+                        .place()
+                        .is_some_and(|place| !self.goes_through_received(&place));
+                value.facts.received =
+                    self.value_of_operand(operand).facts.received && !unchecked_reborrow;
             }
             Rvalue::Ref(_, _, source) => value.facts.received = self.is_received_borrow(source),
             // A transmute to another type does not make a valid value.
@@ -131,11 +141,16 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Whether a reference to `place` is valid because it goes through received
     /// references only.
     fn is_received_borrow(&self, place: &Place<'tcx>) -> bool {
+        self.goes_through_received(place) && self.is_received_place(place)
+    }
+
+    /// Whether `place` is reached through received references only, and not
+    /// through a raw pointer.
+    fn goes_through_received(&self, place: &Place<'tcx>) -> bool {
         !mir_scan::place_has_raw_deref(self.frame_body(), place)
             && self
                 .last_dereferenced_pointer(place)
                 .is_none_or(|pointer| pointer.facts.received)
-            && self.is_received_place(place)
     }
 
     /// Whether the value at `place` is part of a received one.

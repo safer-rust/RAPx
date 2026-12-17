@@ -1372,6 +1372,7 @@ sound_tests_multi! {
         "sound_either_variant",
         "sound_one_of_two_options",
         "sound_received_references",
+        "sound_reborrow_through_references",
     ],
 }
 
@@ -1395,6 +1396,19 @@ unsound_tests_multi! {
         "unsound_pair" => "NonOverlap",
         "unsound_two_options" => "NonOverlap",
     ],
+}
+
+// The VM does not know where the `&mut` points, so it cannot compare the two
+// references, or tell that they are alive.
+#[test]
+fn nonoverlap_unsound_05() {
+    let output = run_with_args("verify_units/nonoverlap_unsound_05", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(
+        &output,
+        "unsound_reborrow_twice",
+        &["NonOverlap", "Alive"],
+        "UNKNOWN",
+    );
 }
 
 #[test]
