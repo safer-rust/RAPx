@@ -89,6 +89,9 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Instantiated MIR shared by path extraction, slicing, and symbolic replay.
     pub body: Option<&'tcx rustc_middle::mir::Body<'tcx>>,
 
+    /// Bound source clauses, kept separate from entry assumptions and proof obligations.
+    pub loop_annotations: Vec<contract::loop_annotations::LoopAnnotation<'tcx>>,
+
     /// This instance checks one length in a bounded array const generic sweep.
     pub array_length_limited: bool,
 
@@ -654,6 +657,8 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     /// All trait impls to verify (marker traits and unsafe traits), one entry
     /// per `impl` block.
     pub trait_targets: Vec<TraitEnsurance<'tcx>>,
+    /// Loop bindings share MIR locals across all instances of a source function.
+    loop_annotation_cache: FxHashMap<DefId, Vec<contract::loop_annotations::LoopAnnotation<'tcx>>>,
     /// Cached contracts for each callee function so repeated callees are parsed once.
     fn_contract_cache: HashMap<(DefId, bool), FnContracts<'tcx>>,
 }
@@ -668,6 +673,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             function_targets: Vec::new(),
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
+            loop_annotation_cache: FxHashMap::default(),
             fn_contract_cache: HashMap::new(),
         }
     }
@@ -942,6 +948,11 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         let mut target = FunctionTarget {
             def_id,
             body,
+            loop_annotations: self
+                .loop_annotation_cache
+                .entry(def_id)
+                .or_insert_with(|| contract::loop_annotations::collect(self.tcx, def_id))
+                .clone(),
             array_length_limited: false,
             callee_bodies,
             owner_struct_def_id,
@@ -1019,6 +1030,11 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         let instance = Instance::new_raw(def_id, args);
                         let mut target = self.build_function_target(def_id, Some(instance));
                         if target.body.is_some() {
+                            for annotation in &mut target.loop_annotations {
+                                if let Ok(binding) = &mut annotation.binding {
+                                    binding.bind_length(param.index, length);
+                                }
+                            }
                             target.array_length_limited = true;
                             targets.push(target);
                         } else {
