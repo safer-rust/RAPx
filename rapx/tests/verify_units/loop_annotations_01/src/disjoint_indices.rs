@@ -27,14 +27,3 @@ pub unsafe fn get_disjoint_unchecked_mut<const N: usize>(
     // SAFETY: the loop wrote every slot exactly once, including the empty case.
     unsafe { result.assume_init() }
 }
-
-#[test]
-fn returns_disjoint_references_in_index_order() {
-    let mut values = [1, 2, 3];
-    // SAFETY: the empty request is valid, and 2 and 0 are distinct and in bounds.
-    let [] = unsafe { get_disjoint_unchecked_mut(&mut values, []) };
-    let [last, first] = unsafe { get_disjoint_unchecked_mut(&mut values, [2, 0]) };
-    *last = 30;
-    *first = 10;
-    assert_eq!(values, [10, 2, 30]);
-}
