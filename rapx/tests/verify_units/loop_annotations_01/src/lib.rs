@@ -1,6 +1,7 @@
-#![feature(register_tool, stmt_expr_attributes)]
+#![feature(register_tool, slice_ptr_get, stmt_expr_attributes)]
 #![register_tool(rapx)]
 
+pub mod disjoint_indices;
 pub mod reverse_index;
 pub mod shift;
 pub mod subtraction;
