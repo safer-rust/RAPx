@@ -23,10 +23,7 @@ use crate::{
         },
         type_invariants::get_type_invariants_from_json,
     },
-    def_ids::{
-        lang_api::{self, LangItem},
-        type_ids,
-    },
+    def_ids::{lang_api, type_ids},
     limit::{ARRAY_LENGTH_LIMIT, MAX_FIELD_DEPTH},
     util::mir_utils,
     vm::{
@@ -1517,7 +1514,11 @@ impl<'tcx> VmExecutor<'tcx> {
         for (position, projection) in place.projections.iter().enumerate() {
             match projection {
                 ContractProjection::Field { index } => fields.push(*index),
-                ContractProjection::Downcast { variant_index, .. } => {
+                ContractProjection::Downcast {
+                    variant_index,
+                    field_index,
+                    ..
+                } => {
                     if position + 1 != place.projections.len() {
                         let container = if fields.is_empty() {
                             self.local_value(local)
@@ -1532,11 +1533,11 @@ impl<'tcx> VmExecutor<'tcx> {
                         if !self.path_implies(&discr.eq(&target)) {
                             return None;
                         }
-                        fields.push(0);
+                        fields.push(*field_index);
                         continue;
                     }
                     let mut payload_path = fields.clone();
-                    payload_path.push(0);
+                    payload_path.push(*field_index);
                     return self.field_value(local, &payload_path).cloned().or_else(|| {
                         if fields.is_empty() {
                             self.local_value(local).cloned()
@@ -1751,11 +1752,9 @@ impl<'tcx> VmExecutor<'tcx> {
         let TyKind::Adt(adt, args) = ty.kind() else {
             return;
         };
-        // These wrappers can hold values whose pointees are no longer live.
         if fields.len() >= MAX_FIELD_DEPTH
             || !adt.is_struct()
-            || lang_api::matches(self.tcx, adt.did(), LangItem::ManuallyDrop)
-            || lang_api::matches(self.tcx, adt.did(), LangItem::MaybeDangling)
+            || lang_api::is_maybe_dangling_wrapper(self.tcx, adt.did())
         {
             return;
         }

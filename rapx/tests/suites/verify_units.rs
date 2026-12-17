@@ -983,6 +983,16 @@ sound_tests_multi! {
         "sound_received_slices",
         "sound_received_element",
     ],
+    // Each reference in a returned enum or struct is checked.
+    alive_sound_08: "verify_units/alive_sound_08" => [
+        "sound_first_chunk_mut",
+        "sound_first_or_len",
+        "sound_option_param",
+        "sound_option_from_get",
+        "sound_split_view",
+        "sound_received_slices",
+        "sound_ends",
+    ],
 }
 
 unsound_tests_multi! {
@@ -994,6 +1004,13 @@ unsound_tests_multi! {
     alive_unsound_09: "verify_units/alive_unsound_09" => [
         "unsound_refs_to_local_in_array" => "Alive",
         "unsound_written_refs_to_local" => "Alive",
+    ],
+    alive_unsound_11: "verify_units/alive_unsound_11" => [
+        "unsound_first_chunk_of_local" => "Alive",
+        "unsound_split_first_of_local" => "Alive",
+        "unsound_err_of_local" => "Alive",
+        "unsound_view_of_local" => "Alive",
+        "unsound_ends_of_local" => "Alive",
     ],
 }
 
