@@ -29,12 +29,14 @@ use z3::{
 
 use super::PropertyChecker;
 
-fn place_has_absent_variant<'tcx>(
+/// The conditions that the enums on the way to `place` hold the variants that
+/// it goes through, as far as the VM knows their discriminants.
+pub(super) fn variant_conditions<'tcx>(
     vm: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     place: &ContractPlace,
-    cache: &PropertyCache,
-) -> bool {
+) -> Vec<Bool> {
+    let mut conditions = Vec::new();
     for (index, projection) in place.projections.iter().enumerate() {
         let ContractProjection::Downcast { variant_index, .. } = projection else {
             continue;
@@ -44,31 +46,32 @@ fn place_has_absent_variant<'tcx>(
         let Some(value) = vm.callsite_contract_place_value(&query.args, &container) else {
             continue;
         };
-        let TyKind::Adt(adt, _) = value.ty.kind_ref() else {
-            continue;
-        };
-        if !adt.is_enum() {
-            continue;
-        }
-        let Some(discr) = value.discriminant() else {
-            continue;
-        };
-        let Some(target) =
-            vm.variant_discriminant_term(value.ty, VariantIdx::from_usize(*variant_index))
-        else {
-            continue;
-        };
-        let condition = discr.eq(&target).not();
-        let absent = *cache
-            .absent_variants
-            .borrow_mut()
-            .entry(condition.clone())
-            .or_insert_with(|| vm.path_implies(&condition));
-        if absent {
-            return true;
+        let variant = VariantIdx::from_usize(*variant_index);
+        if let Some(discr) = value.discriminant()
+            && let Some(target) = vm.variant_discriminant_term(value.ty, variant)
+        {
+            conditions.push(discr.eq(&target));
         }
     }
-    false
+    conditions
+}
+
+fn place_has_absent_variant<'tcx>(
+    vm: &VmExecutor<'tcx>,
+    query: &QueryContext<'tcx>,
+    place: &ContractPlace,
+    cache: &PropertyCache,
+) -> bool {
+    variant_conditions(vm, query, place)
+        .into_iter()
+        .any(|condition| {
+            let absent = condition.not();
+            *cache
+                .absent_variants
+                .borrow_mut()
+                .entry(absent.clone())
+                .or_insert_with(|| vm.path_implies(&absent))
+        })
 }
 
 fn expr_has_absent_variant<'tcx>(

@@ -6,12 +6,12 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::type_invariants::reference_elements;
+use crate::contract::type_invariants::{HeldReference, held_references, must_not_overlap};
 use crate::contract::{BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, RelOp};
 use crate::def_ids::type_ids;
 use crate::proof::alias::references_overlap;
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::mir_utils;
+use crate::util::{def_use::PlaceKey, mir_utils};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{
@@ -23,7 +23,7 @@ use z3::{
     ast::{Ast, Bool, Int},
 };
 
-use super::PropertyChecker;
+use super::{PropertyChecker, util::variant_conditions};
 
 impl PropertyChecker {
     pub(super) fn check_slice_offset<'tcx>(
@@ -719,9 +719,9 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let ty = vm_state.frame_body().local_decls[local].ty;
-        let references = reference_elements(vm_state.tcx, ty);
+        let references = held_references(vm_state.tcx, ty, place.base);
         let overlaps = if !references.is_empty() {
-            reference_pair_overlaps(vm_state, local, &references)
+            reference_pair_overlaps(vm_state, query, references)
         } else if let TyKind::Array(_, len) = ty.kind_ref()
             && mir_utils::eval_array_len(vm_state.tcx, len).is_none()
         {
@@ -889,33 +889,60 @@ impl PropertyChecker {
     }
 }
 
-/// For every pair of `references` in `local` with a `&mut`, the condition that
-/// they share a byte. `None` when one has no value or no known size.
+/// For every pair of `references` that must not overlap, the condition that
+/// they share a byte. `None` when the VM cannot tell for one pair.
 fn reference_pair_overlaps<'tcx>(
     vm_state: &VmExecutor<'tcx>,
-    local: Local,
-    references: &[(Vec<usize>, Ty<'tcx>)],
+    query: &QueryContext<'tcx>,
+    references: Vec<HeldReference<'tcx>>,
 ) -> Option<Vec<Bool>> {
-    let values = references
-        .iter()
-        .map(|(path, ty)| Some((vm_state.field_value(local, path)?, *ty)))
-        .collect::<Option<Vec<_>>>()?;
+    let root = |value: &Option<VmValue<'tcx>>| {
+        let id = value.as_ref()?.provenance_alloc_id()?;
+        Some(vm_state.root_alloc(id))
+    };
+    // The references that this path can return. One with a known address is
+    // compared under the condition that its variant is present.
+    let held: Vec<_> = references
+        .into_iter()
+        .filter_map(|reference| {
+            let present = variant_conditions(vm_state, query, &reference.0);
+            let value = vm_state.callsite_contract_place_value(&query.args, &reference.0);
+            let is_absent = root(&value).is_none()
+                && present
+                    .iter()
+                    .any(|condition| vm_state.path_implies(&condition.not()));
+            (!is_absent).then_some((reference, value, present))
+        })
+        .collect();
     let mut overlaps = Vec::new();
-    for (i, left) in values.iter().enumerate() {
-        for right in &values[i + 1..] {
-            if !left.1.is_mutable_ptr() && !right.1.is_mutable_ptr() {
+    for (i, (left, left_value, left_present)) in held.iter().enumerate() {
+        for (right, right_value, right_present) in &held[i + 1..] {
+            if !must_not_overlap(left, right) {
                 continue;
             }
-            // References into different allocations do not overlap. One without
-            // provenance was not made from a pointer here, so the borrow
-            // checker keeps it apart from the others.
-            let root = |value: &VmValue<'tcx>| {
-                value
-                    .provenance_alloc_id()
-                    .map(|id| vm_state.root_alloc(id))
+            let overlap = match (root(left_value), root(right_value)) {
+                // References into different allocations do not overlap.
+                (Some(a), Some(b)) if a != b => continue,
+                (Some(_), Some(_)) => left_value.as_ref().zip(right_value.as_ref()).and_then(
+                    |(left_value, right_value)| {
+                        references_overlap(vm_state, (left_value, left.1), (right_value, right.1))
+                    },
+                ),
+                _ => None,
             };
-            if root(left.0).is_some() && root(left.0) == root(right.0) {
-                overlaps.push(references_overlap(vm_state, *left, *right)?);
+            if let Some(overlap) = overlap {
+                let conditions = left_present.iter().chain(right_present).chain([&overlap]);
+                overlaps.push(Bool::and(&conditions.collect::<Vec<_>>()));
+                continue;
+            }
+            // The borrow checker keeps received references apart, but not one
+            // that unsafe code made.
+            if ![left, right].into_iter().all(|(place, _)| {
+                let key = PlaceKey::from_contract_place(place);
+                key.local()
+                    .is_some_and(|local| vm_state.is_exclusive_reference(local, &key.fields))
+            }) {
+                return None;
             }
         }
     }

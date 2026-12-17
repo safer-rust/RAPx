@@ -197,6 +197,13 @@ impl<'tcx> VmExecutor<'tcx> {
         pointer_free_bits(self, element, 0) || stores_pointee && self.content(root).facts.received
     }
 
+    /// Whether the borrow checker keeps the reference at `fields` in `local`
+    /// apart from all others of this kind.
+    pub(crate) fn is_exclusive_reference(&self, local: Local, fields: &[usize]) -> bool {
+        self.innermost_value(local, fields)
+            .is_some_and(|value| self.is_received(value))
+    }
+
     /// Whether the reference at `fields` in `local` was received and the VM does
     /// not know its pointee.
     pub(crate) fn is_received_reference(&self, local: Local, fields: &[usize]) -> bool {
