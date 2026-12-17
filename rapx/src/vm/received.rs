@@ -181,10 +181,18 @@ impl<'tcx> VmExecutor<'tcx> {
         // generic code cannot cast to its type parameter.
         let stores_pointee = matches!(element.kind(), TyKind::Param(_))
             || [id, root].into_iter().any(|id| {
-                self.alloc(id).element_ty.as_ty().is_some_and(|ty| {
-                    ty.walk()
-                        .any(|part| part.as_type().is_some_and(|part| part == element))
-                })
+                // The buffer of a `Vec<T>` has the type `u8`. Only its
+                // initialized prefix names `T`.
+                let prefix_ty = self.content(id).copied_prefix.as_ref().map(|(ty, _)| *ty);
+                let stored_tys = self
+                    .alloc(id)
+                    .element_ty
+                    .as_ty()
+                    .into_iter()
+                    .chain(prefix_ty);
+                stored_tys
+                    .flat_map(|ty| ty.walk())
+                    .any(|part| part.as_type() == Some(element))
             });
         pointer_free_bits(self, element, 0) || stores_pointee && self.content(root).facts.received
     }

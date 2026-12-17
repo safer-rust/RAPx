@@ -1070,6 +1070,7 @@ sound_tests_multi! {
     alive_sound_07: "verify_units/alive_sound_07" => [
         "sound_received_slices",
         "sound_received_element",
+        "sound_received_vec_element",
     ],
     // Each reference in a returned enum or struct is checked.
     alive_sound_08: "verify_units/alive_sound_08" => [
