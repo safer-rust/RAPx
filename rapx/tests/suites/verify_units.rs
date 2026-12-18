@@ -1070,6 +1070,7 @@ sound_tests_multi! {
     alive_sound_07: "verify_units/alive_sound_07" => [
         "sound_received_slices",
         "sound_received_element",
+        "sound_received_vec_element",
     ],
     // Each reference in a returned enum or struct is checked.
     alive_sound_08: "verify_units/alive_sound_08" => [
@@ -1364,6 +1365,15 @@ sound_tests_multi! {
         "sound_index_array",
         "sound_range_array",
     ],
+    // The same for references in a returned struct or enum.
+    nonoverlap_sound_05: "verify_units/nonoverlap_sound_05" => [
+        "sound_split_first_chunk_mut",
+        "sound_pair",
+        "sound_either_variant",
+        "sound_one_of_two_options",
+        "sound_received_references",
+        "sound_reborrow_through_references",
+    ],
 }
 
 unsound_tests_multi! {
@@ -1381,6 +1391,24 @@ unsound_tests_multi! {
         "unsound_two_indices" => "NonOverlap",
         "unsound_index_array" => "NonOverlap",
     ],
+    nonoverlap_unsound_04: "verify_units/nonoverlap_unsound_04" => [
+        "unsound_split_first_chunk_mut" => "NonOverlap",
+        "unsound_pair" => "NonOverlap",
+        "unsound_two_options" => "NonOverlap",
+    ],
+}
+
+// The VM does not know where the `&mut` points, so it cannot compare the two
+// references, or tell that they are alive.
+#[test]
+fn nonoverlap_unsound_05() {
+    let output = run_with_args("verify_units/nonoverlap_unsound_05", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(
+        &output,
+        "unsound_reborrow_twice",
+        &["NonOverlap", "Alive"],
+        "UNKNOWN",
+    );
 }
 
 #[test]

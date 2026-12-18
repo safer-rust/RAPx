@@ -21,3 +21,10 @@ pub fn sound_received_element<'a>(s: &[&'a u32], i: usize) -> &'a u32 {
     assert!(i < s.len());
     unsafe { *s.get_unchecked(i) }
 }
+
+// Likewise an element of a `Vec`.
+#[rapx::verify]
+pub fn sound_received_vec_element<'a>(s: &[u32; 4], mut v: Vec<&'a u32>) -> &'a u32 {
+    assert!(unsafe { *s.as_ptr() } == 0);
+    v.pop().unwrap()
+}

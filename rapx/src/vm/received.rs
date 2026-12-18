@@ -13,7 +13,7 @@
 use crate::util::{mir_scan, mir_utils};
 use crate::vm::mir_rules::pointer_free_bits;
 use crate::vm::state::{VmExecutor, VmValue};
-use rustc_middle::mir::{CastKind, Local, Place, ProjectionElem, Rvalue};
+use rustc_middle::mir::{CastKind, Local, Mutability, Place, ProjectionElem, Rvalue};
 use rustc_middle::ty::{Ty, TyKind};
 
 impl<'tcx> VmExecutor<'tcx> {
@@ -86,8 +86,18 @@ impl<'tcx> VmExecutor<'tcx> {
         value: &mut VmValue<'tcx>,
     ) {
         match rvalue {
-            Rvalue::Use(operand, ..) => {
-                value.facts.received = self.value_of_operand(operand).facts.received;
+            // rustc splits `&mut **p` into a copy of the `&mut` behind `p` and a
+            // borrow through the copy. As with `&mut *p`, the result is received
+            // only if `p` is a received reference: unsafe code can borrow twice
+            // through a raw pointer.
+            Rvalue::Use(operand, retag) => {
+                let unchecked_reborrow = retag.no()
+                    && value.ty.ref_mutability() == Some(Mutability::Mut)
+                    && operand
+                        .place()
+                        .is_some_and(|place| !self.goes_through_received(&place));
+                value.facts.received =
+                    self.value_of_operand(operand).facts.received && !unchecked_reborrow;
             }
             Rvalue::Ref(_, _, source) => value.facts.received = self.is_received_borrow(source),
             // A transmute to another type does not make a valid value.
@@ -131,11 +141,16 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Whether a reference to `place` is valid because it goes through received
     /// references only.
     fn is_received_borrow(&self, place: &Place<'tcx>) -> bool {
+        self.goes_through_received(place) && self.is_received_place(place)
+    }
+
+    /// Whether `place` is reached through received references only, and not
+    /// through a raw pointer.
+    fn goes_through_received(&self, place: &Place<'tcx>) -> bool {
         !mir_scan::place_has_raw_deref(self.frame_body(), place)
             && self
                 .last_dereferenced_pointer(place)
                 .is_none_or(|pointer| pointer.facts.received)
-            && self.is_received_place(place)
     }
 
     /// Whether the value at `place` is part of a received one.
@@ -181,12 +196,27 @@ impl<'tcx> VmExecutor<'tcx> {
         // generic code cannot cast to its type parameter.
         let stores_pointee = matches!(element.kind(), TyKind::Param(_))
             || [id, root].into_iter().any(|id| {
-                self.alloc(id).element_ty.as_ty().is_some_and(|ty| {
-                    ty.walk()
-                        .any(|part| part.as_type().is_some_and(|part| part == element))
-                })
+                // The buffer of a `Vec<T>` has the type `u8`. Only its
+                // initialized prefix names `T`.
+                let prefix_ty = self.content(id).copied_prefix.as_ref().map(|(ty, _)| *ty);
+                let stored_tys = self
+                    .alloc(id)
+                    .element_ty
+                    .as_ty()
+                    .into_iter()
+                    .chain(prefix_ty);
+                stored_tys
+                    .flat_map(|ty| ty.walk())
+                    .any(|part| part.as_type() == Some(element))
             });
         pointer_free_bits(self, element, 0) || stores_pointee && self.content(root).facts.received
+    }
+
+    /// Whether the borrow checker keeps the reference at `fields` in `local`
+    /// apart from all others of this kind.
+    pub(crate) fn is_exclusive_reference(&self, local: Local, fields: &[usize]) -> bool {
+        self.innermost_value(local, fields)
+            .is_some_and(|value| self.is_received(value))
     }
 
     /// Whether the reference at `fields` in `local` was received and the VM does

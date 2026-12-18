@@ -57,8 +57,13 @@ pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     ));
     // The caller holds all returned references at once, so no other one may
     // overlap a returned `&mut`.
-    let references = reference_elements(tcx, output);
-    if references.len() > 1 && references.iter().any(|(_, ty)| ty.is_mutable_ptr()) {
+    let references = held_references(tcx, output, PlaceBase::Return);
+    let has_exclusive_pair = references.iter().enumerate().any(|(i, left)| {
+        references[i + 1..]
+            .iter()
+            .any(|right| must_not_overlap(left, right))
+    });
+    if has_exclusive_pair {
         results.push(Property::new_atom(
             PropertyKind::NonOverlap,
             vec![PropertyArg::Expr(ContractExpr::Place(
@@ -69,29 +74,44 @@ pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     results
 }
 
-/// The references a value of type `ty` holds directly or in the elements of
-/// tuples and arrays of known length, with their field paths.
-pub(crate) fn reference_elements<'tcx>(
+/// A reference that a value holds, with its place in the value.
+pub(crate) type HeldReference<'tcx> = (ContractPlace, Ty<'tcx>);
+
+/// The references in a value of type `ty` at `base`, in the same parts that
+/// have type invariants when the value is returned.
+pub(crate) fn held_references<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
-) -> Vec<(Vec<usize>, Ty<'tcx>)> {
-    let elements: Vec<Ty<'tcx>> = match ty.kind_ref() {
-        TyKind::Ref(..) => return vec![(Vec::new(), ty)],
-        TyKind::Tuple(fields) => fields.iter().collect(),
-        TyKind::Array(elem_ty, len) => match len.try_to_target_usize(tcx) {
-            Some(len) => vec![*elem_ty; len as usize],
-            None => return Vec::new(),
-        },
-        _ => return Vec::new(),
-    };
+    base: PlaceBase,
+) -> Vec<HeldReference<'tcx>> {
+    if ty.is_ref() {
+        let projections = Vec::new();
+        return vec![(ContractPlace { base, projections }, ty)];
+    }
     let mut references = Vec::new();
-    for (index, elem_ty) in elements.into_iter().enumerate() {
-        for (mut path, ty) in reference_elements(tcx, elem_ty) {
-            path.insert(0, index);
-            references.push((path, ty));
+    for (step, part_ty) in invariant_parts(tcx, ty, PlaceBase::Return, true).unwrap_or_default() {
+        for (mut place, ty) in held_references(tcx, part_ty, base) {
+            place.projections.insert(0, step.clone());
+            references.push((place, ty));
         }
     }
     references
+}
+
+/// Whether two references in one value must not overlap: one is a `&mut`, and
+/// they are not in different variants of the same enum.
+pub(crate) fn must_not_overlap(left: &HeldReference<'_>, right: &HeldReference<'_>) -> bool {
+    if !left.1.is_mutable_ptr() && !right.1.is_mutable_ptr() {
+        return false;
+    }
+    let mut steps = left.0.projections.iter().zip(&right.0.projections);
+    !matches!(
+        steps.find(|(a, b)| a != b),
+        Some((
+            ContractProjection::Downcast { variant_index: a, .. },
+            ContractProjection::Downcast { variant_index: b, .. },
+        )) if a != b
+    )
 }
 
 pub(crate) fn has_json_type_invariants<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -212,30 +232,13 @@ fn collect_type_invariants<'tcx>(
     if ty.is_unit() || ty.is_primitive() {
         return Vec::new();
     }
-    // A type without an entry of its own has the invariants of its parts. A
-    // parameter is only split if it is a tuple: the VM keeps no element values
-    // for an array of references.
-    let is_split = match ty.kind_ref() {
-        TyKind::Tuple(_) => true,
-        // Do not walk an array such as `[u8; 4096]`, whose elements have none.
-        TyKind::Array(elem_ty, _) => {
-            root == PlaceBase::Return
-                && !collect_type_invariants(tcx, *elem_ty, root, references_only).is_empty()
-        }
-        TyKind::Adt(adt, _) => {
-            root == PlaceBase::Return
-                && !has_json_type_invariants(tcx, ty)
-                && !lang_api::is_maybe_dangling_wrapper(tcx, adt.did())
-        }
-        _ => false,
-    };
-    if is_split {
+    if let Some(parts) = invariant_parts(tcx, ty, root, references_only) {
         // Only references are checked inside a struct or an enum. The VM does
         // not know the invariants of other types there, such as the `Vec` in
         // an `Option<Vec<T>>` that a call returned.
         let references_only = references_only || ty.is_adt();
         let mut results = Vec::new();
-        for (step, part_ty) in place::value_parts(tcx, ty) {
+        for (step, part_ty) in parts {
             for mut property in collect_type_invariants(tcx, part_ty, root, references_only) {
                 place::prefix_property_projection(&mut property, &step);
                 results.push(property);
@@ -281,6 +284,32 @@ fn collect_type_invariants<'tcx>(
         }
     }
     results
+}
+
+/// The parts whose invariants a type without an entry of its own has, or `None`
+/// for another type. A parameter is only split if it is a tuple: the VM keeps
+/// no element values for an array of references.
+fn invariant_parts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    root: PlaceBase,
+    references_only: bool,
+) -> Option<Vec<(ContractProjection, Ty<'tcx>)>> {
+    let is_split = match ty.kind_ref() {
+        TyKind::Tuple(_) => true,
+        // Do not walk an array such as `[u8; 4096]`, whose elements have none.
+        TyKind::Array(elem_ty, _) => {
+            root == PlaceBase::Return
+                && !collect_type_invariants(tcx, *elem_ty, root, references_only).is_empty()
+        }
+        TyKind::Adt(adt, _) => {
+            root == PlaceBase::Return
+                && !has_json_type_invariants(tcx, ty)
+                && !lang_api::is_maybe_dangling_wrapper(tcx, adt.did())
+        }
+        _ => false,
+    };
+    is_split.then(|| place::value_parts(tcx, ty))
 }
 
 fn is_vec_capacity_bound(entry: &JsonProperty) -> bool {
