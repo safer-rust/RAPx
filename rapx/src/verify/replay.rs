@@ -1,17 +1,23 @@
 //! Verification replay policies over the shared proof cache.
 
 use super::conditional_ensures;
+use crate::compat::FxHashMap;
 use crate::proof::replay::{CachedGoal, ProofGoal, VmCache as SharedCache};
+use crate::vm::prefix_cache::{PrefixItemKey, item_keys};
 use crate::vm::{VmExecutor, session::CleanupPolicy};
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::Body, ty::TyCtxt};
+use rustc_middle::{
+    mir::{BasicBlock, Body},
+    ty::TyCtxt,
+};
 
-/// Keep ordinary and conditional-ensures states isolated: they assume different facts.
+/// Keep states with different assumptions in separate caches for this target.
 pub(super) struct VmCache<'tcx> {
     tcx: TyCtxt<'tcx>,
     pub(super) budget: super::TargetTimeBudget,
     ordinary: SharedCache<'tcx>,
     conditional: SharedCache<'tcx>,
+    ranges: FxHashMap<(BasicBlock, Vec<PrefixItemKey<'tcx>>), Option<CachedGoal<'tcx>>>,
 }
 
 impl<'tcx> VmCache<'tcx> {
@@ -26,6 +32,7 @@ impl<'tcx> VmCache<'tcx> {
             budget,
             ordinary: SharedCache::new(tcx, target, body),
             conditional: SharedCache::new(tcx, target, body),
+            ranges: FxHashMap::default(),
         }
     }
 
@@ -43,6 +50,27 @@ impl<'tcx> VmCache<'tcx> {
                 )
             },
         )
+    }
+
+    /// Repeat depths revisit the same first iteration. Reuse its symbolic
+    /// replay only for the same header, entry assumptions and retained MIR.
+    pub(super) fn range_states_for(
+        &mut self,
+        header: BasicBlock,
+        goal: &ProofGoal<'tcx>,
+        replay: impl FnOnce(&mut Self) -> Option<CachedGoal<'tcx>>,
+    ) -> Option<&CachedGoal<'tcx>> {
+        let mut items = vec![PrefixItemKey::EntryFacts(goal.entry_facts.clone())];
+        items.extend(item_keys(&goal.items));
+        let key = (header, items);
+        if !self.ranges.contains_key(&key) {
+            if self.ranges.len() >= crate::limit::VM_CACHE_MAX_ENTRIES {
+                self.ranges.clear();
+            }
+            let states = replay(self);
+            self.ranges.insert(key.clone(), states);
+        }
+        self.ranges.get(&key)?.as_ref()
     }
 
     pub(super) fn conditional_states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'tcx> {

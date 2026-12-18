@@ -34,6 +34,48 @@ fn annotated_loop_operations() {
 }
 
 #[test]
+fn loop_annotations_by_header() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--debug-contracts", "--array-length-limit", "2"],
+    );
+    // The first loop has three attributes and four properties. The second has two of each.
+    let heads: Vec<_> = output.split("loop annotations in ")
+        .filter(|s| s.starts_with("count_up_and_down at ")).collect();
+    assert_eq!(heads.len(), 2, "{output}");
+    assert_contain(heads[0], "rapx::loops::requires: i == 0");
+    assert_contain(heads[0], "rapx::loops::invariant: 0 <= i, i <= limit");
+    assert_contain(heads[0], "rapx::loops::ensures: i == limit");
+    assert_eq!(heads[0].matches("operands:").count(), 4, "{output}");
+    assert_contain(heads[1], "rapx::loops::invariant: i >= 0");
+    assert_contain(heads[1], "rapx::loops::ensures: i == 0");
+    assert_eq!(heads[1].matches("operands:").count(), 2, "{output}");
+
+    // Point to the rejected attribute, including on a function without a verify target.
+    let source = include_str!("../verify_units/loop_annotations_01/src/lib.rs");
+    for clause in ["invariant(i + 1 <= 4)", "ensures(i == 0)"] {
+        let line = source[..source.rfind(clause).unwrap()].lines().count();
+        assert_contain(&output, &format!("invalid loop annotation at src/lib.rs:{line}:"));
+    }
+}
+
+#[test]
+fn loop_ensures_init() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted", "--debug-contracts",
+            "--module", "initialize", "--array-length-limit", "2",
+        ],
+    );
+    assert_not_contain(&output, "invalid loop annotation");
+    assert_contain(&output, "loop annotations in initialize at ");
+    assert_contain(&output, "rapx::loops::ensures: Init(buf, u32, N)");
+    // buf is the first argument. Check all three bound operands, including N = 0.
+    assert_contain(&output, "operands: [_1], [u32], [0, 1, 2]");
+}
+
+#[test]
 fn loop_invariant_disjoint_indices() {
     let output = run_with_args(
         "verify_units/loop_annotations_01",
@@ -49,12 +91,37 @@ fn loop_invariant_disjoint_indices() {
 
     // MIR local numbers vary by compiler. The predicate must read the iterator's
     // start at the head, where the body item is not yet available.
-    let (iterator, item) = output.lines().find_map(|line| {
-        let binding = line.split_once("i: ")?.1.strip_suffix(" in body")?;
-        binding.split_once(".start at head, ")
+    let iterator = output.lines().find_map(|line| {
+        line.split_once("i: ")?.1.strip_suffix(".start at head")
     }).unwrap_or_else(|| panic!("missing range binding\n{output}"));
-    assert_ne!(iterator, item);
     assert_contain(&output, &format!("operands: [{iterator}.start], [0, 1, 2]"));
+}
+
+#[test]
+fn loop_invariant_symbolic_range() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted",
+            "--module", "disjoint_indices", "--array-length-limit", "2",
+        ],
+    );
+    assert_function_result(&output, "disjoint_indices::get_disjoint_unchecked_mut", "SOUND");
+    let checkpoint = |name: &str| {
+        output.split("unsafe checkpoint:").skip(1)
+            .find(|block| block.lines().next().is_some_and(|line| line.contains(name)))
+            .unwrap_or_else(|| panic!("missing {name}\n{output}"))
+    };
+    let assumed = "symbolic index, assumed invariant";
+    for name in ["::get_unchecked (", "::add ("] {
+        let block = checkpoint(name);
+        assert_contain(block, assumed);
+        assert_contain(block, "InBound | Proved");
+    }
+    // A numeric bound alone cannot establish initialization on loop exit.
+    let exit = checkpoint("::assume_init (");
+    assert_not_contain(exit, assumed);
+    assert_contain(exit, "Init | Proved");
 }
 
 #[test]

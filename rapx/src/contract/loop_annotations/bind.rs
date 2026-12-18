@@ -1,60 +1,56 @@
 //! Resolve clauses at the MIR loop head without changing path enumeration or VM facts.
 
-use crate::compat::{MirTerminatorExt as _, attribute_to_string};
-use crate::contract::{ContractExpr, ContractPlace, NumericPredicate, resolve};
-use crate::def_ids::lang_api::{self, LangItem};
+use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations};
+use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
+use crate::contract::{
+    ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind, resolve,
+};
+use crate::def_ids::{
+    diagnostic_api,
+    lang_api::{self, LangItem},
+};
 use itertools::Itertools;
-use quote::ToTokens;
-use rustc_hir::{ExprKind, HirId, LoopSource, MatchSource, Node, StmtKind, def_id::DefId};
+use rustc_hir::{
+    ExprKind, HirId, LoopSource, MatchSource, Node, Pat, PatKind, StmtKind, def_id::DefId,
+};
 use rustc_middle::{
     mir::{BasicBlock, Body, Local, SourceScope, TerminatorKind, VarDebugInfoContents},
     ty::{TyCtxt, TyKind},
 };
-use rustc_span::{DesugaringKind, Span};
+use rustc_span::{DesugaringKind, Span, Symbol};
+use syn::Expr;
 
-#[derive(Clone, Debug)]
-pub(crate) struct LoopAnnotation<'tcx> {
-    pub span: Span,
-    pub name: String,
-    pub binding: Result<LoopBinding<'tcx>, String>,
+/// Per-function collector cache. Only the bound properties are cloned into targets.
+#[derive(Default)]
+pub(crate) struct CollectedLoops<'tcx> {
+    pub by_header: LoopAnnotations<'tcx>,
+    pub errors: Vec<(Span, LoopAnnotationKind, String)>,
+    pub indices: FxHashMap<BasicBlock, LoopIndex>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct LoopBinding<'tcx> {
-    pub header: BasicBlock,
-    pub range: Option<RangeIndex>,
-    pub text: String,
-    pub predicates: Vec<NumericPredicate<'tcx>>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct RangeIndex {
-    pub name: String,
+/// The iterator field that supplies a named index at the loop head.
+pub(crate) struct LoopIndex {
+    pub name: Symbol,
     pub iterator: Local,
-    pub item: Local,
+    pub field: usize,
+    pub field_name: Symbol,
 }
 
-impl LoopBinding<'_> {
-    /// Specialize only the array-length parameter selected by the target collector.
-    /// Other generic parameters retain their original rustc indices.
-    pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
-        for predicate in &mut self.predicates {
-            for operand in [&mut predicate.lhs, &mut predicate.rhs] {
-                if matches!(operand, ContractExpr::ConstParam { index: i, .. } if *i == index) {
-                    *operand = ContractExpr::Const(length as u128);
-                }
-            }
-        }
-    }
+struct LoopHead<'hir> {
+    header: BasicBlock,
+    scope: SourceScope,
+    pattern: Option<&'hir Pat<'hir>>,
+    index: Option<LoopIndex>,
 }
 
-/// Use the same MIR local numbers for the generic body and its substitutions.
-pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<LoopAnnotation<'tcx>> {
+/// Resolve one source loop once, regardless of its number of attributes or instances.
+pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<'tcx> {
+    let mut result = CollectedLoops::default();
     let Some(local) = def_id.as_local() else {
-        return Vec::new();
+        return result;
     };
     let owner = tcx.local_def_id_to_hir_id(local).owner;
-    let mut annotations = Vec::new();
+    let mut loops = FxHashMap::default();
     for &(local_id, attrs) in tcx.hir_attr_map(owner).map.iter() {
         let id = HirId { owner, local_id };
         let expr = match tcx.hir_node(id) {
@@ -62,46 +58,104 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<LoopAnnotat
             Node::Expr(e) => e,
             _ => continue,
         };
+        if tcx.hir_enclosing_body_owner(expr.hir_id) != local {
+            continue;
+        }
         for raw in attrs {
-            if matches!(raw, rustc_attr_ir::Attribute::Parsed(_)) {
-                continue;
-            }
-            let text = attribute_to_string(raw);
-            let Some((name, clause)) = super::read_clause(&text) else {
+            let Some(span) = tool_attribute_span(raw) else {
                 continue;
             };
-            if tcx.hir_enclosing_body_owner(expr.hir_id) != local {
-                continue;
-            }
-            // rustc may attach the same attribute to a statement and its expression.
+            let text = attribute_to_string(raw);
+            // rustc can expose the same attribute on the statement and its expression.
             if id != expr.hir_id
-                && tcx
-                    .hir_attrs(expr.hir_id)
-                    .iter()
-                    .any(|a| attribute_to_string(a) == text)
+                && tcx.hir_attrs(expr.hir_id).iter().any(|other| {
+                    tool_attribute_span(other) == Some(span) && attribute_to_string(other) == text
+                })
             {
                 continue;
             }
-            let binding = clause
-                .map_err(|e| e.to_string())
-                .and_then(|terms| bind(tcx, def_id, expr, &terms));
-            annotations.push(LoopAnnotation {
-                span: expr.span,
-                name,
-                binding,
-            });
+            let Some((name, clause)) = super::read_clause(&text) else {
+                continue;
+            };
+            match clause {
+                Ok(terms) => loops
+                    .entry(expr.hir_id)
+                    .or_insert_with(|| (expr, Vec::new()))
+                    .1
+                    .push((span, name, terms)),
+                Err(err) => result.errors.push((span, name, err.to_string())),
+            }
         }
     }
-    annotations
+
+    let mut heads = FxHashMap::default();
+    for (expr, clauses) in loops.into_values() {
+        match resolve_head(tcx, def_id, expr) {
+            Ok(head) => {
+                heads
+                    .entry(head.header)
+                    .or_insert_with(Vec::new)
+                    .push((head, clauses));
+            }
+            Err(err) => {
+                for (span, name, _) in clauses {
+                    result.errors.push((span, name, err.clone()));
+                }
+            }
+        }
+    }
+
+    for (header, sources) in heads {
+        // Optimizations may collapse source loops. Never conjoin unrelated annotations.
+        let (head, mut clauses) = match sources.into_iter().exactly_one() {
+            Ok(source) => source,
+            Err(conflicts) => {
+                for (_, clauses) in conflicts {
+                    for (span, name, _) in clauses {
+                        result.errors.push((
+                            span,
+                            name,
+                            "ambiguous source loops for MIR header".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+        };
+        let body = tcx.optimized_mir(def_id);
+        clauses.sort_by_key(|(span, ..)| span.lo());
+        for (span, name, terms) in clauses {
+            match bind(tcx, def_id, body, &head, &terms) {
+                Ok(properties) => {
+                    result
+                        .by_header
+                        .entry(header)
+                        .or_default()
+                        .push(LoopAnnotation {
+                            span,
+                            name,
+                            properties,
+                        })
+                }
+                Err(err) => result.errors.push((span, name, err)),
+            }
+        }
+        if let Some(index) = head.index {
+            result.indices.insert(header, index);
+        }
+    }
+    result.errors.sort_by_key(|(span, ..)| span.lo());
+    result
 }
 
-fn bind<'tcx>(
-    tcx: TyCtxt<'tcx>,
+fn resolve_head<'hir>(
+    tcx: TyCtxt<'_>,
     def_id: DefId,
-    expr: &rustc_hir::Expr<'_>,
-    terms: &[syn::ExprBinary],
-) -> Result<LoopBinding<'tcx>, String> {
-    let iterator_span = match expr.kind {
+    expr: &rustc_hir::Expr<'hir>,
+) -> Result<LoopHead<'hir>, String> {
+    // Extract the source pattern from the desugared `Some(pattern) => body`.
+    // A clause about an outer binding, e.g. Init(buf, u32, N), needs no index.
+    let for_loop = match expr.kind {
         ExprKind::Loop(_, _, LoopSource::While | LoopSource::Loop, _)
             if !expr.span.from_expansion() =>
         {
@@ -109,44 +163,70 @@ fn bind<'tcx>(
         }
         ExprKind::DropTemps(inner)
             if let ExprKind::Match(_, [arm], MatchSource::ForLoopDesugar) = inner.kind
-                && matches!(arm.body.kind, ExprKind::Loop(_, _, LoopSource::ForLoop, _)) =>
+                && let ExprKind::Loop(block, _, LoopSource::ForLoop, _) = arm.body.kind
+                && let [stmt] = block.stmts
+                && let StmtKind::Expr(next) = stmt.kind
+                && let ExprKind::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind
+                && let PatKind::Struct(_, [field], _) = some.pat.kind =>
         {
-            Some(arm.pat.span)
+            Some((arm.pat.span, field.pat))
         }
-        _ => return Err("expected a source while, loop or integer range for expression".into()),
+        _ => return Err("expected a source while, loop or for expression".into()),
     };
     if !tcx.is_mir_available(def_id) {
         return Err("no MIR available for loop".into());
     }
     let body = tcx.optimized_mir(def_id);
     let (header, scope) = loop_header(body, expr.span).ok_or("no unique MIR loop header")?;
-    let range = iterator_span
-        .map(|span| {
-            range_index(tcx, body, expr.span, span, scope)
-                .ok_or("expected a single binding over an integer Range")
-        })
-        .transpose()?;
-    let operand = |term: &syn::Expr| -> Result<ContractExpr<'tcx>, String> {
-        let term = super::unparen(term);
-        let syn::Expr::Path(path) = term else {
-            return super::integer_literal(term).map_err(|e| e.to_string());
-        };
-        if path.qself.is_some() {
-            return Err("expected a name".into());
+    let index = for_loop.and_then(|(span, pattern)| loop_index(tcx, body, span, scope, pattern));
+    Ok(LoopHead {
+        header,
+        scope,
+        pattern: for_loop.map(|(_, pat)| pat),
+        index,
+    })
+}
+
+fn bind<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    body: &Body<'tcx>,
+    head: &LoopHead<'_>,
+    terms: &[Expr],
+) -> Result<Vec<Property<'tcx>>, String> {
+    let local = |name: &str| {
+        // A body-only item must not silently resolve to a shadowed outer local.
+        if let Some(pat) = head.pattern {
+            let mut bound = false;
+            pat.each_binding(|_, _, _, ident| bound |= ident.name.as_str() == name);
+            if bound {
+                return Err(format!(
+                    "loop item `{name}` is unavailable at the loop head"
+                ));
+            }
         }
-        let name = path.path.get_ident().ok_or("expected a name")?.to_string();
-        if let Some(index) = &range
-            && index.name == name
+        visible_local(body, head.scope, name)
+    };
+    let integer = |term: &Expr| -> Result<ContractExpr<'tcx>, String> {
+        let term = super::unparen(term);
+        if !matches!(term, Expr::Path(_)) {
+            return super::integer_literal(term);
+        }
+        let name = identifier(term)?;
+        if let Some(index) = &head.index
+            && index.name.as_str() == name
         {
-            // The standard Range has fields (start, end). Its item is not live at the head.
             return Ok(ContractExpr::Place(ContractPlace::local(
                 index.iterator.as_usize(),
-                vec![0],
+                vec![index.field],
             )));
         }
-        if let Some(local) = visible_local(body, scope, &name)? {
+        if let Some(id) = local(&name)? {
+            if !body.local_decls[id].ty.is_integral() {
+                return Err(format!("expected an integer local for `{name}`"));
+            }
             return Ok(ContractExpr::Place(ContractPlace::local(
-                local.as_usize(),
+                id.as_usize(),
                 vec![],
             )));
         }
@@ -163,25 +243,73 @@ fn bind<'tcx>(
         }
         Err(format!("cannot resolve integer `{name}` at the loop head"))
     };
-    let mut predicates = Vec::with_capacity(terms.len());
-    for term in terms {
-        let op = resolve::comparison_op(&term.op).ok_or("expected comparison")?;
-        predicates.push(NumericPredicate::new(
-            operand(&term.left)?,
-            op,
-            operand(&term.right)?,
-        ));
+    let comparison = |term: &Expr| {
+        let Expr::Binary(cmp) = super::unparen(term) else {
+            return Err("expected an integer comparison".to_owned());
+        };
+        let op = resolve::comparison_op(&cmp.op).ok_or("expected a comparison operator")?;
+        let predicate = NumericPredicate::new(integer(&cmp.left)?, op, integer(&cmp.right)?);
+        Ok(Property::from_numeric_predicates(vec![predicate]))
+    };
+    terms
+        .iter()
+        .map(|term| {
+            let Expr::Call(call) = super::unparen(term) else {
+                return comparison(term);
+            };
+            match identifier(&call.func)?.as_str() {
+                "ValidNum" if call.args.len() == 1 => comparison(&call.args[0]),
+                "Init" => {
+                    let (target, ty, count) = call
+                        .args
+                        .iter()
+                        .collect_tuple()
+                        .ok_or("expected Init(target, type, count)")?;
+                    let name = identifier(target)?;
+                    let id = local(&name)?
+                        .ok_or_else(|| format!("cannot resolve Init target `{name}`"))?;
+                    if !matches!(
+                        body.local_decls[id].ty.kind(),
+                        TyKind::Ref(..) | TyKind::RawPtr(..)
+                    ) {
+                        return Err(format!("expected a reference or pointer for `{name}`"));
+                    }
+                    let ty = super::unparen(ty);
+                    if identifier(ty).is_err()
+                        || resolve::parse_const_param(tcx, def_id, ty).is_some()
+                    {
+                        return Err("expected an element type in Init".into());
+                    }
+                    let ty = resolve::parse_type(tcx, def_id, ty, "Init")
+                        .ok_or("unknown Init element type")?;
+                    let count = integer(count)?;
+                    if matches!(count, ContractExpr::Unary { .. }) {
+                        return Err("Init count must be nonnegative".into());
+                    }
+                    let target = ContractExpr::Place(ContractPlace::local(id.as_usize(), vec![]));
+                    Ok(Property::new_atom(
+                        PropertyKind::Init,
+                        vec![
+                            PropertyArg::Expr(target),
+                            PropertyArg::Ty(ty),
+                            PropertyArg::Expr(count),
+                        ],
+                    ))
+                }
+                _ => Err("expected an integer comparison or Init(target, type, count)".into()),
+            }
+        })
+        .collect()
+}
+
+fn identifier(expr: &Expr) -> Result<String, String> {
+    if let Expr::Path(path) = super::unparen(expr)
+        && path.qself.is_none()
+        && let Some(name) = path.path.get_ident()
+    {
+        return Ok(name.to_string());
     }
-    Ok(LoopBinding {
-        header,
-        range,
-        predicates,
-        text: terms
-            .iter()
-            .map(ToTokens::to_token_stream)
-            .format(", ")
-            .to_string(),
-    })
+    Err("expected a name".into())
 }
 
 /// rustc marks the jump to the loop head with the whole source loop's span.
@@ -209,43 +337,51 @@ fn loop_header(body: &Body<'_>, span: Span) -> Option<(BasicBlock, SourceScope)>
 
 /// Use declaration spans rather than the generated name "iter", which is shared
 /// by every desugared for-loop, including nested ones.
-fn range_index(
-    tcx: TyCtxt<'_>,
-    body: &Body<'_>,
-    span: Span,
+fn loop_index<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
     iterator_span: Span,
     scope: SourceScope,
-) -> Option<RangeIndex> {
-    let vars = body.var_debug_info.iter().filter_map(|info| {
-        let VarDebugInfoContents::Place(place) = info.value else {
-            return None;
-        };
-        place.as_local().map(|local| (info, local))
-    });
-    let (_, iterator) = vars
-        .clone()
-        .filter(|(info, _)| {
-            info.source_info.scope == scope && info.source_info.span == iterator_span
+    pattern: &Pat<'_>,
+) -> Option<LoopIndex> {
+    let iterator = body
+        .var_debug_info
+        .iter()
+        .filter(|info| info.source_info.scope == scope && info.source_info.span == iterator_span)
+        .filter_map(|info| match info.value {
+            VarDebugInfoContents::Place(place) => place.as_local(),
+            _ => None,
         })
         .exactly_one()
         .ok()?;
     let TyKind::Adt(adt, args) = body.local_decls[iterator].ty.kind() else {
         return None;
     };
-    if !lang_api::matches(tcx, adt.did(), LangItem::Range) || !args.type_at(0).is_integral() {
+    let (binding, field_name, ty) =
+        if lang_api::matches(tcx, adt.did(), LangItem::Range) && args.type_at(0).is_integral() {
+            (pattern, "start", args.type_at(0))
+        } else if diagnostic_api::is_enumerate(tcx, adt.did())
+            && let PatKind::Tuple([first, _], _) = pattern.kind
+        {
+            (first, "count", tcx.types.usize)
+        } else {
+            return None;
+        };
+    let name = binding.simple_ident()?.name;
+    let (field, def) = adt
+        .non_enum_variant()
+        .fields
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name.as_str() == field_name)?;
+    if crate::util::mir_utils::field_ty(tcx, def, args) != ty {
         return None;
     }
-    let (info, item) = vars
-        .filter(|(info, _)| {
-            let decl = info.source_info.span;
-            span.lo() <= decl.lo() && decl.hi() <= iterator_span.lo()
-        })
-        .exactly_one()
-        .ok()?;
-    (body.local_decls[item].ty == args.type_at(0)).then(|| RangeIndex {
-        name: info.name.to_string(),
+    Some(LoopIndex {
+        name,
         iterator,
-        item,
+        field,
+        field_name: def.name,
     })
 }
 
@@ -266,11 +402,10 @@ fn visible_local(body: &Body<'_>, scope: SourceScope, name: &str) -> Result<Opti
         };
         if let VarDebugInfoContents::Place(place) = info.value
             && let Some(local) = place.as_local()
-            && body.local_decls[local].ty.is_integral()
         {
             return Ok(Some(local));
         }
-        return Err(format!("expected an integer local for `{name}`"));
+        return Err(format!("expected a local for `{name}`"));
     }
     Ok(None)
 }

@@ -1,11 +1,13 @@
 //! Expanded contract display for `--debug-contracts`.
 
 use crate::contract::loop_annotations;
-use crate::contract::{ContractExpr, PlaceBase, PropertyKind, render::display_expr_user_friendly};
+use crate::contract::{
+    ContractExpr, PlaceBase, PropertyArg, PropertyKind, render::display_expr_user_friendly,
+};
 use crate::target_filter::TargetFilter;
 use itertools::Itertools;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::{mir::VarDebugInfoContents, ty::TyCtxt};
 
 use super::{
     dedup_compound_props, fmt_contract_expanded, fmt_ensures_clause, fmt_fn_path_with_generics,
@@ -15,7 +17,7 @@ use crate::{
     compat::FxHashMap,
     util::name::short_fn_name,
     verify::{
-        target::FunctionTarget,
+        target::{FunctionTarget, VerifyTargetCollector},
         trait_ensurance::{MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind},
     },
 };
@@ -23,25 +25,24 @@ use crate::{
 pub(in crate::verify) fn print_contracts_debug<'tcx>(
     tcx: TyCtxt<'tcx>,
     filter: TargetFilter<'_>,
-    targets: &[FunctionTarget<'tcx>],
-    trait_targets: &[TraitEnsurance<'tcx>],
+    collector: &VerifyTargetCollector<'tcx>,
 ) {
-    ContractDebugPrinter { tcx }.print(targets, trait_targets);
-    print_loop_annotations(tcx, filter, targets);
+    ContractDebugPrinter { tcx }.print(&collector.function_targets, &collector.trait_targets);
+    print_loop_annotations(tcx, filter, collector);
 }
 
 /// A loop can carry a source annotation even when its function has no verification target.
 fn print_loop_annotations<'tcx>(
     tcx: TyCtxt<'tcx>,
     filter: TargetFilter<'_>,
-    targets: &[FunctionTarget<'tcx>],
+    collector: &VerifyTargetCollector<'tcx>,
 ) {
     let mut by_function = FxHashMap::default();
-    for target in targets {
+    for target in &collector.function_targets {
         by_function
             .entry(target.def_id)
             .or_insert_with(Vec::new)
-            .push(target.loop_annotations.as_slice());
+            .push(&target.loop_annotations);
     }
     for owner in tcx.hir_crate_items(()).owners() {
         let def_id = owner.to_def_id();
@@ -49,75 +50,118 @@ fn print_loop_annotations<'tcx>(
             continue;
         }
         let extra;
-        let instances = match by_function.remove(&def_id) {
-            Some(instances) => instances,
+        let collected = match collector.loop_annotation_cache.get(&def_id) {
+            Some(cached) => cached,
             None => {
                 extra = loop_annotations::collect(tcx, def_id);
-                vec![extra.as_slice()]
+                &extra
             }
         };
-        let mut printed = crate::compat::FxHashSet::default();
-        // Instances share source order. Show each clause once, with its distinct MIR bindings.
-        for (i, annotation) in instances[0].iter().enumerate() {
+        let instances = by_function
+            .remove(&def_id)
+            .unwrap_or_else(|| vec![&collected.by_header]);
+        for (span, name, error) in &collected.errors {
+            let loc = tcx.sess.source_map().span_to_diagnostic_string(*span);
+            rap_warn!("invalid loop annotation at {loc}: rapx::loops::{name}: {error}");
+        }
+        for (&header, clauses) in collected
+            .by_header
+            .iter()
+            .sorted_by_key(|(_, c)| c[0].span.lo())
+        {
             let loc = tcx
                 .sess
                 .source_map()
-                .span_to_diagnostic_string(annotation.span);
-            let name = format!("rapx::loops::{}", annotation.name);
-            let binding = match &annotation.binding {
-                Ok(binding) => binding,
-                Err(error) => {
-                    rap_warn!("invalid loop annotation at {loc}: {name}: {error}");
-                    continue;
-                }
-            };
-            if printed.insert(annotation.span) {
-                let function = tcx.def_path_str(def_id);
+                .span_to_diagnostic_string(clauses[0].span);
+            let function = tcx.def_path_str(def_id);
+            rap_info!("loop annotations in {function} at {loc} (header {header:?})");
+            let index = collected.indices.get(&header);
+            if let Some(index) = index {
                 rap_info!(
-                    "loop annotations in {function} at {loc} (header {:?})",
-                    binding.header
+                    "  {}: {:?}.{} at head",
+                    index.name,
+                    index.iterator,
+                    index.field_name
                 );
-                if let Some(index) = &binding.range {
-                    rap_info!(
-                        "  {}: {:?}.start at head, {:?} in body",
-                        index.name,
-                        index.iterator,
-                        index.item
-                    );
-                }
             }
-            rap_info!("  {name}: {}", binding.text);
-            for j in 0..binding.predicates.len() {
-                let operands = |left: bool| {
-                    instances
-                        .iter()
-                        .filter_map(|instance| {
-                            let predicate = &instance[i].binding.as_ref().ok()?.predicates[j];
-                            let expr = if left { &predicate.lhs } else { &predicate.rhs };
-                            Some(loop_operand(tcx, expr))
-                        })
-                        .unique()
-                        .join(", ")
-                };
-                rap_info!("    operands: [{}], [{}]", operands(true), operands(false));
+            // Render from the same bound properties as the verification targets.
+            for (i, annotation) in clauses.iter().enumerate() {
+                let text = annotation
+                    .properties
+                    .iter()
+                    .map(|property| match property.args() {
+                        [PropertyArg::Predicates(predicates)] => predicates
+                            .iter()
+                            .map(|p| p.display_with(|e| loop_operand(tcx, e, index, Some(def_id))))
+                            .join(", "),
+                        _ => property.display_for_report(tcx, None, Some(def_id)),
+                    })
+                    .join(", ");
+                rap_info!("  rapx::loops::{}: {text}", annotation.name);
+                for j in 0..annotation.properties.len() {
+                    let mut columns = Vec::<Vec<String>>::new();
+                    for instance in &instances {
+                        let property = &instance[&header][i].properties[j];
+                        let render = |expr| loop_operand(tcx, expr, index, None);
+                        let values = match property.args() {
+                            [PropertyArg::Predicates(ps)] => ps
+                                .iter()
+                                .flat_map(|p| [render(&p.lhs), render(&p.rhs)])
+                                .collect::<Vec<_>>(),
+                            args => args
+                                .iter()
+                                .map(|arg| match arg {
+                                    PropertyArg::Expr(e) => render(e),
+                                    _ => arg.display_for_report(tcx, None, None),
+                                })
+                                .collect(),
+                        };
+                        columns.resize_with(values.len(), Vec::new);
+                        for (column, value) in columns.iter_mut().zip(values) {
+                            column.push(value);
+                        }
+                    }
+                    let operands = columns
+                        .into_iter()
+                        .map(|col| format!("[{}]", col.into_iter().unique().join(", ")))
+                        .join(", ");
+                    rap_info!("    operands: {operands}");
+                }
             }
         }
     }
 }
 
-/// The only projection produced by loop binding is the Range cursor.
-fn loop_operand<'tcx>(tcx: TyCtxt<'tcx>, expr: &ContractExpr<'tcx>) -> String {
-    match expr {
-        ContractExpr::Place(place) if let PlaceBase::Local(n) = place.base => {
-            if place.projections.is_empty() {
-                format!("_{n}")
+fn loop_operand<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    expr: &ContractExpr<'tcx>,
+    index: Option<&loop_annotations::LoopIndex>,
+    source: Option<DefId>,
+) -> String {
+    if let ContractExpr::Place(place) = expr
+        && let PlaceBase::Local(n) = place.base
+    {
+        if let Some(i) = index
+            && n == i.iterator.as_usize()
+            && place.plain_field_path().as_deref() == Some(&[i.field])
+        {
+            return if source.is_some() {
+                i.name.to_string()
             } else {
-                format!("_{n}.start")
-            }
+                format!("_{n}.{}", i.field_name)
+            };
         }
-        ContractExpr::ConstParam { index, name } => format!("{name} (const #{index})"),
-        _ => display_expr_user_friendly(expr, tcx, None, None),
+        let Some(def_id) = source else {
+            return format!("_{n}");
+        };
+        let body = tcx.optimized_mir(def_id);
+        if let Some(info) = body.var_debug_info.iter().find(|info|
+            matches!(info.value, VarDebugInfoContents::Place(p) if p.as_local().is_some_and(|l| l.as_usize() == n))
+        ) {
+            return info.name.to_string();
+        }
     }
+    display_expr_user_friendly(expr, tcx, None, source)
 }
 
 struct ContractDebugPrinter<'tcx> {

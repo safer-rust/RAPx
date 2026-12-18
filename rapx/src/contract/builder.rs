@@ -381,7 +381,11 @@ impl<'tcx> Property<'tcx> {
     }
 
     fn build_validnum(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        let predicates = super::resolve::parse_valid_num(tcx, def_id, exprs);
+        Self::from_numeric_predicates(super::resolve::parse_valid_num(tcx, def_id, exprs))
+    }
+
+    /// Function and loop contracts resolve names in different scopes, then share this atom.
+    pub(super) fn from_numeric_predicates(predicates: Vec<NumericPredicate<'tcx>>) -> Self {
         if predicates.is_empty() {
             Self::new_simple(PropertyKind::Unknown)
         } else {
