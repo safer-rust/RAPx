@@ -34,6 +34,30 @@ fn annotated_loop_operations() {
 }
 
 #[test]
+fn loop_invariant_disjoint_indices() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted", "--debug-contracts",
+            "--module", "disjoint_indices", "--array-length-limit", "2",
+        ],
+    );
+    assert_not_contain(&output, "invalid loop annotation");
+    assert_contain(&output, "loop annotations in disjoint_indices::get_disjoint_unchecked_mut");
+    assert_contain(&output, "(header bb");
+    assert_eq!(output.matches("rapx::loops::invariant: i <= N").count(), 1, "{output}");
+
+    // MIR local numbers vary by compiler. The predicate must read the iterator's
+    // start at the head, where the body item is not yet available.
+    let (iterator, item) = output.lines().find_map(|line| {
+        let binding = line.split_once("i: ")?.1.strip_suffix(" in body")?;
+        binding.split_once(".start at head, ")
+    }).unwrap_or_else(|| panic!("missing range binding\n{output}"));
+    assert_ne!(iterator, item);
+    assert_contain(&output, &format!("operands: [{iterator}.start], [0, 1, 2]"));
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");

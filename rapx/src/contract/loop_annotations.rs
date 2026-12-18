@@ -1,15 +1,19 @@
-//! Source annotations on Rust `while` and `loop` expressions.
+//! Source annotations on Rust `while`, `loop` and integer range `for` expressions.
 //!
-//! `loop_requires` describes the first entry, `loop_invariant` the loop head
-//! (first entry and backedges), and `loop_ensures` normal exits including
-//! `break`. Each takes one or more comma-separated comparisons, for example
-//! `#[rapx::loop_invariant(i <= limit, ValidNum(value == i))]`.
+//! `rapx::loops::requires` describes the first entry, `rapx::loops::invariant`
+//! the loop head on entry and on each backedge, and `rapx::loops::ensures`
+//! normal exits including `break`. Each takes one or more comparisons, as in
+//! `#[rapx::loops::invariant(i <= limit, ValidNum(value == i))]`.
 //! The operators are `==`, `!=`, `<`, `<=`, `>`, and `>=`; operands are names
-//! or unsuffixed integer literals. This pass reads syntax
-//! for `cargo rapx verify --debug-contracts`; it does not resolve or prove it.
+//! or unsuffixed integer literals. Bindings are metadata, never assumptions.
+//! For `for i in lo..hi`, the head value of `i` is the iterator's `start`
+//! before `next`. The body receives a separate local only on `Some`.
+
+mod bind;
+pub(crate) use bind::{LoopAnnotation, collect};
 
 use syn::{
-    Attribute, BinOp, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, parse::Parser,
+    Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, parse::Parser,
     punctuated::Punctuated,
 };
 
@@ -20,23 +24,35 @@ fn unparen(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn check_operand(expr: &Expr) -> syn::Result<()> {
-    let operand = unparen(expr);
-    if matches!(operand, Expr::Path(p) if p.qself.is_none() && p.path.get_ident().is_some()) {
-        return Ok(());
-    }
-    let literal = match operand {
-        Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => unparen(&u.expr),
-        _ => operand,
+fn integer_literal<'tcx>(operand: &Expr) -> syn::Result<super::ContractExpr<'tcx>> {
+    let (literal, negative) = match operand {
+        Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => (unparen(&u.expr), true),
+        _ => (operand, false),
     };
-    if matches!(literal, Expr::Lit(lit) if matches!(&lit.lit, Lit::Int(i) if i.suffix().is_empty()))
-    {
-        return Ok(());
+    let Expr::Lit(syn::ExprLit {
+        lit: Lit::Int(n), ..
+    }) = literal
+    else {
+        return Err(syn::Error::new_spanned(
+            operand,
+            "expected a name or an unsuffixed integer literal",
+        ));
+    };
+    if !n.suffix().is_empty() {
+        return Err(syn::Error::new_spanned(
+            n,
+            "expected an unsuffixed integer literal",
+        ));
     }
-    Err(syn::Error::new_spanned(
-        expr,
-        "expected a name or an unsuffixed integer literal",
-    ))
+    let value = super::ContractExpr::Const(n.base10_parse()?);
+    Ok(if negative {
+        super::ContractExpr::Unary {
+            op: super::UnaryOp::Neg,
+            expr: Box::new(value),
+        }
+    } else {
+        value
+    })
 }
 
 fn comparison(expr: &Expr) -> syn::Result<ExprBinary> {
@@ -55,32 +71,27 @@ fn comparison(expr: &Expr) -> syn::Result<ExprBinary> {
             "expected an integer comparison",
         ));
     };
-    if !matches!(
-        binary.op,
-        BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_)
-    ) {
+    if super::resolve::comparison_op(&binary.op).is_none() {
         return Err(syn::Error::new_spanned(
             binary.op,
             "expected a comparison operator",
         ));
     }
-    check_operand(&binary.left)?;
-    check_operand(&binary.right)?;
     Ok(binary.clone())
 }
 
-pub(crate) fn read_clause(text: &str) -> Option<(String, syn::Result<Vec<ExprBinary>>)> {
+fn read_clause(text: &str) -> Option<(String, syn::Result<Vec<ExprBinary>>)> {
     let attr = super::attr::parse_outer_attr.parse_str(text).ok()?;
     let mut path = attr.path().segments.iter();
-    let (Some(tool), Some(clause), None) = (path.next(), path.next(), path.next()) else {
+    let (Some(tool), Some(scope), Some(clause), None) =
+        (path.next(), path.next(), path.next(), path.next())
+    else {
         return None;
     };
     let name = clause.ident.to_string();
     if tool.ident != "rapx"
-        || !matches!(
-            name.as_str(),
-            "loop_requires" | "loop_invariant" | "loop_ensures"
-        )
+        || scope.ident != "loops"
+        || !matches!(name.as_str(), "requires" | "invariant" | "ensures")
     {
         return None;
     }
