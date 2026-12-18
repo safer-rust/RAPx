@@ -920,13 +920,14 @@ impl PropertyChecker {
                 }
             }
             if let Some(access_val) = access.as_u64()
+                && access_val > 0
                 && let Some(prov) = &value.provenance
-                && let Some(prov_off) = prov.offset.as_u64()
+                && let Some(prov_off) = prov.offset.simplify().as_u64()
+                && let Ok(start) = usize::try_from(prov_off)
+                && let Ok(size) = usize::try_from(access_val)
+                && let Some(end) = start.checked_add(size)
             {
-                let end = prov_off + access_val;
-                let all_init =
-                    (prov_off as usize..end as usize).all(|off| vm_state.is_byte_init(id, off));
-                if all_init && access_val > 0 {
+                if (start..end).all(|off| vm_state.is_byte_init(id, off)) {
                     return CheckResult::ProvedByRule;
                 }
             }

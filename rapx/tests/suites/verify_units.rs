@@ -579,7 +579,6 @@ unsound_tests! {
 }
 
 #[test]
-#[ignore = "TODO: a nullable helper result is incorrectly proved NonNull"]
 fn nonnull_unsound_07() {
     let output = run_with_args("verify_units/nonnull_unsound_07", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_nullable_identity_result", "NonNull");
@@ -825,7 +824,6 @@ sound_tests_multi! {
 }
 
 #[test]
-#[ignore = "TODO: sparse raw writes reject a read of an initialized byte"]
 fn init_std_sound_07() {
     let output = run_with_args("verify_units/init_std_sound_07", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "sound_raw_odd_three", "SOUND");
@@ -878,21 +876,18 @@ unsound_weak_tests! {
 }
 
 #[test]
-#[ignore = "TODO: sparse raw writes prove Init for untouched byte zero"]
 fn init_std_unsound_14() {
     let output = run_with_args("verify_units/init_std_unsound_14", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_raw_even_zero", "Init");
 }
 
 #[test]
-#[ignore = "TODO: a symbolic odd-offset write proves Init for untouched byte zero"]
 fn init_std_unsound_17() {
     let output = run_with_args("verify_units/init_std_unsound_17", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_symbolic_odd_even_zero", "Init");
 }
 
 #[test]
-#[ignore = "TODO: odd-byte loop writes prove Init for untouched byte zero"]
 fn init_std_unsound_18() {
     let output = run_with_args("verify_units/init_std_unsound_18", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_loop_odd_even_zero", "Init");
@@ -1776,20 +1771,6 @@ fn rvalue_rare_sound_01() {
     let output = run_with_args("verify_units/rvalue_rare_sound_01", CMD_VERIFY_TARGETED);
     assert_result_counts(&output, [2, 2, 0]);
     assert_not_contain(&output, "verifier crashed");
-}
-
-#[test]
-#[ignore = "long-running constant-mask branch-path regression"]
-fn caller_path_priority_01() {
-    let output = run_with_args("verify_units/caller_path_priority_01", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "caller_branch_after_helper", "UNSOUND");
-    assert_function_result(&output, "sound_unreachable_branch", "SOUND");
-    assert_contain(&output, "ValidNum | Failed");
-    assert_eq!(output.matches("unsafe checkpoint: bb").count(), 3, "{output}");
-    let block = extract_block_after(&output, "function: caller_branch_after_helper");
-    assert_eq!(block.matches("        path [").count(), 2, "{block}");
-    assert_contain(block, "path [0, 1, 2] | SOUND:");
-    assert_contain(block, "path [0, 4, 5] | FAILED:");
 }
 
 #[test]

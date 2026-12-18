@@ -585,13 +585,6 @@ impl<'tcx> VmExecutor<'tcx> {
             let mut val = return_val.unwrap();
             let dest_ty = state.frame_body().local_decls[dest].ty;
             val.ty = dest_ty;
-            if val
-                .provenance
-                .as_ref()
-                .is_some_and(|p| p.offset.as_u64() == Some(0))
-            {
-                val.facts.non_null = true;
-            }
             state.set_local(dest, val);
             if return_inner_uninit
                 && let Some(&dest_id) = state.path_state.current_frame.local_alloc.get(&dest)

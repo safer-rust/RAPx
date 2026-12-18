@@ -414,13 +414,6 @@ impl<'tcx> VmExecutor<'tcx> {
         if let Some(mut v) = ret.clone() {
             let dest_ty = self.frame_body().local_decls[Local::from_usize(dest)].ty;
             v.ty = dest_ty;
-            let at_base = v
-                .provenance
-                .as_ref()
-                .is_some_and(|p| p.offset.as_u64() == Some(0));
-            if at_base {
-                v.facts.non_null = true;
-            }
             self.set_local(Local::from_usize(dest), v);
             if let Some(owner) =
                 crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
