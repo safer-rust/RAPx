@@ -1,16 +1,17 @@
-//! Source annotations on Rust `while`, `loop` and integer range `for` expressions.
+//! Source annotations on Rust `while`, `loop` and `for` expressions.
 //!
 //! `rapx::loops::requires` describes the first entry, `rapx::loops::invariant`
 //! the loop head on entry and on each backedge, and `rapx::loops::ensures`
-//! normal exits including `break`. Each takes one or more comparisons, as in
-//! `#[rapx::loops::invariant(i <= limit, ValidNum(value == i))]`.
-//! The operators are `==`, `!=`, `<`, `<=`, `>`, and `>=`; operands are names
-//! or unsuffixed integer literals. Bindings are metadata, never assumptions.
-//! For `for i in lo..hi`, the head value of `i` is the iterator's `start`
-//! before `next`. The body receives a separate local only on `Some`.
+//! normal exits including `break`. Examples:
+//! `#[rapx::loops::invariant(i <= limit, ValidNum(value == i))]`
+//! `#[rapx::loops::ensures(Init(buf, u32, N))]`
+//! Numeric operands are names or unsuffixed integer literals.
+//! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
+//! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
+//! receives a separate local on `Some`. Bindings are metadata, never assumptions.
 
 mod bind;
-pub(crate) use bind::{CollectedLoops, collect};
+pub(crate) use bind::{CollectedLoops, LoopIndex, collect};
 
 use super::{ContractExpr, Property, PropertyArg};
 use crate::compat::FxHashMap;
@@ -18,8 +19,7 @@ use rustc_middle::mir::BasicBlock;
 use rustc_span::Span;
 
 use syn::{
-    Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, parse::Parser,
-    punctuated::Punctuated,
+    Attribute, Expr, Lit, MacroDelimiter, Meta, Token, parse::Parser, punctuated::Punctuated,
 };
 
 /// Local to one MIR body. All clauses at a head share the same binding context.
@@ -52,21 +52,27 @@ pub(crate) struct LoopAnnotation<'tcx> {
 }
 
 impl LoopAnnotation<'_> {
-    /// The loop grammar currently admits only comparisons of names and literals.
     /// Substitute the selected array length without touching other const parameters.
     pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
+        let bind = |expr: &mut ContractExpr<'_>| {
+            if matches!(expr, ContractExpr::ConstParam { index: i, .. } if *i == index) {
+                *expr = ContractExpr::Const(length as u128);
+            }
+        };
         for property in &mut self.properties {
             let Property::Atom(atom) = property else {
                 continue;
             };
-            let [PropertyArg::Predicates(predicates)] = atom.args.as_mut_slice() else {
-                continue;
-            };
-            for predicate in predicates {
-                for operand in [&mut predicate.lhs, &mut predicate.rhs] {
-                    if matches!(operand, ContractExpr::ConstParam { index: i, .. } if *i == index) {
-                        *operand = ContractExpr::Const(length as u128);
+            for arg in &mut atom.args {
+                match arg {
+                    PropertyArg::Expr(expr) => bind(expr),
+                    PropertyArg::Predicates(predicates) => {
+                        for predicate in predicates {
+                            bind(&mut predicate.lhs);
+                            bind(&mut predicate.rhs);
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -80,29 +86,23 @@ fn unparen(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn integer_literal<'tcx>(operand: &Expr) -> syn::Result<super::ContractExpr<'tcx>> {
-    let (literal, negative) = match operand {
+fn integer_literal<'tcx>(expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
+    let (literal, negative) = match expr {
         Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => (unparen(&u.expr), true),
-        _ => (operand, false),
+        _ => (expr, false),
     };
     let Expr::Lit(syn::ExprLit {
         lit: Lit::Int(n), ..
     }) = literal
     else {
-        return Err(syn::Error::new_spanned(
-            operand,
-            "expected a name or an unsuffixed integer literal",
-        ));
+        return Err("expected a name or an unsuffixed integer literal".into());
     };
     if !n.suffix().is_empty() {
-        return Err(syn::Error::new_spanned(
-            n,
-            "expected an unsuffixed integer literal",
-        ));
+        return Err("expected an unsuffixed integer literal".into());
     }
-    let value = super::ContractExpr::Const(n.base10_parse()?);
+    let value = ContractExpr::Const(n.base10_parse().map_err(|e| e.to_string())?);
     Ok(if negative {
-        super::ContractExpr::Unary {
+        ContractExpr::Unary {
             op: super::UnaryOp::Neg,
             expr: Box::new(value),
         }
@@ -111,32 +111,7 @@ fn integer_literal<'tcx>(operand: &Expr) -> syn::Result<super::ContractExpr<'tcx
     })
 }
 
-fn comparison(expr: &Expr) -> syn::Result<ExprBinary> {
-    let mut expr = unparen(expr);
-    if let Expr::Call(call) = expr
-        && let Expr::Path(path) = &*call.func
-        && path.qself.is_none()
-        && path.path.is_ident("ValidNum")
-        && call.args.len() == 1
-    {
-        expr = unparen(&call.args[0]);
-    }
-    let Expr::Binary(binary) = expr else {
-        return Err(syn::Error::new_spanned(
-            expr,
-            "expected an integer comparison",
-        ));
-    };
-    if super::resolve::comparison_op(&binary.op).is_none() {
-        return Err(syn::Error::new_spanned(
-            binary.op,
-            "expected a comparison operator",
-        ));
-    }
-    Ok(binary.clone())
-}
-
-fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<ExprBinary>>)> {
+fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>)> {
     let attr = super::attr::parse_outer_attr.parse_str(text).ok()?;
     let mut path = attr.path().segments.iter();
     let (Some(tool), Some(scope), Some(clause), None) =
@@ -156,7 +131,7 @@ fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<ExprBi
     Some((name, parse_predicates(&attr)))
 }
 
-fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<ExprBinary>> {
+fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<Expr>> {
     if !matches!(&attr.meta, Meta::List(list) if matches!(list.delimiter, MacroDelimiter::Paren(_)))
     {
         return Err(syn::Error::new_spanned(
@@ -171,5 +146,5 @@ fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<ExprBinary>> {
             "expected at least one loop predicate",
         ));
     }
-    terms.iter().map(comparison).collect()
+    Ok(terms.into_iter().collect())
 }

@@ -952,9 +952,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             loop_annotations: self
                 .loop_annotation_cache
                 .entry(def_id)
-                .or_insert_with(|| {
-                    loop_annotations::collect(self.tcx, def_id, self.config.debug_contracts)
-                })
+                .or_insert_with(|| loop_annotations::collect(self.tcx, def_id))
                 .by_header
                 .clone(),
             array_length_limited: false,

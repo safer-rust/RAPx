@@ -13,6 +13,11 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
 
+/// Whether `did` identifies the standard `Enumerate` iterator adapter.
+pub(crate) fn is_enumerate(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("Enumerate"), did)
+}
+
 /// Whether `did` is `mem::size_of` or `mem::align_of`.
 pub fn is_mem_size_or_align_of(tcx: TyCtxt<'_>, did: DefId) -> bool {
     is_mem_size_of(tcx, did) || tcx.is_diagnostic_item(Symbol::intern("mem_align_of"), did)

@@ -116,6 +116,10 @@ impl<'tcx> NumericPredicate<'tcx> {
         struct_def_id: Option<DefId>,
         fn_def_id: Option<DefId>,
     ) -> String {
+        self.display_with(|expr| display_expr_user_friendly(expr, tcx, struct_def_id, fn_def_id))
+    }
+
+    pub(crate) fn display_with(&self, operand: impl Fn(&ContractExpr<'tcx>) -> String) -> String {
         let op_str = match self.op {
             RelOp::Eq => "==",
             RelOp::Ne => "!=",
@@ -124,12 +128,7 @@ impl<'tcx> NumericPredicate<'tcx> {
             RelOp::Gt => ">",
             RelOp::Ge => ">=",
         };
-        format!(
-            "{} {} {}",
-            display_expr_user_friendly(&self.lhs, tcx, struct_def_id, fn_def_id),
-            op_str,
-            display_expr_user_friendly(&self.rhs, tcx, struct_def_id, fn_def_id),
-        )
+        format!("{} {op_str} {}", operand(&self.lhs), operand(&self.rhs))
     }
 }
 

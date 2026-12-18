@@ -7,7 +7,7 @@ use crate::contract::{
 use crate::target_filter::TargetFilter;
 use itertools::Itertools;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::{mir::VarDebugInfoContents, ty::TyCtxt};
 
 use super::{
     dedup_compound_props, fmt_contract_expanded, fmt_ensures_clause, fmt_fn_path_with_generics,
@@ -53,7 +53,7 @@ fn print_loop_annotations<'tcx>(
         let collected = match collector.loop_annotation_cache.get(&def_id) {
             Some(cached) => cached,
             None => {
-                extra = loop_annotations::collect(tcx, def_id, true);
+                extra = loop_annotations::collect(tcx, def_id);
                 &extra
             }
         };
@@ -64,55 +64,104 @@ fn print_loop_annotations<'tcx>(
             let loc = tcx.sess.source_map().span_to_diagnostic_string(*span);
             rap_warn!("invalid loop annotation at {loc}: rapx::loops::{name}: {error}");
         }
-        for source in &collected.debug {
-            let header = source.header;
-            let loc = tcx.sess.source_map().span_to_diagnostic_string(source.span);
+        for (&header, clauses) in collected
+            .by_header
+            .iter()
+            .sorted_by_key(|(_, c)| c[0].span.lo())
+        {
+            let loc = tcx
+                .sess
+                .source_map()
+                .span_to_diagnostic_string(clauses[0].span);
             let function = tcx.def_path_str(def_id);
             rap_info!("loop annotations in {function} at {loc} (header {header:?})");
-            if let Some(range) = &source.range {
-                rap_info!("  {range}");
+            let index = collected.indices.get(&header);
+            if let Some(index) = index {
+                rap_info!(
+                    "  {}: {:?}.{} at head",
+                    index.name,
+                    index.iterator,
+                    index.field_name
+                );
             }
-            // A specialization changes only operand values. Use source order within the
-            // header because macro-generated attributes can share a span.
-            for (i, text) in source.clauses.iter().enumerate() {
-                let annotation = &collected.by_header[&header][i];
+            // Render from the same bound properties as the verification targets.
+            for (i, annotation) in clauses.iter().enumerate() {
+                let text = annotation
+                    .properties
+                    .iter()
+                    .map(|property| match property.args() {
+                        [PropertyArg::Predicates(predicates)] => predicates
+                            .iter()
+                            .map(|p| p.display_with(|e| loop_operand(tcx, e, index, Some(def_id))))
+                            .join(", "),
+                        _ => property.display_for_report(tcx, None, Some(def_id)),
+                    })
+                    .join(", ");
                 rap_info!("  rapx::loops::{}: {text}", annotation.name);
                 for j in 0..annotation.properties.len() {
-                    let (mut left, mut right) = (Vec::new(), Vec::new());
+                    let mut columns = Vec::<Vec<String>>::new();
                     for instance in &instances {
-                        let clause = &instance[&header][i];
-                        debug_assert_eq!(clause.span, annotation.span);
-                        if let [PropertyArg::Predicates(predicates)] = clause.properties[j].args() {
-                            for predicate in predicates {
-                                left.push(loop_operand(tcx, &predicate.lhs));
-                                right.push(loop_operand(tcx, &predicate.rhs));
-                            }
+                        let property = &instance[&header][i].properties[j];
+                        let render = |expr| loop_operand(tcx, expr, index, None);
+                        let values = match property.args() {
+                            [PropertyArg::Predicates(ps)] => ps
+                                .iter()
+                                .flat_map(|p| [render(&p.lhs), render(&p.rhs)])
+                                .collect::<Vec<_>>(),
+                            args => args
+                                .iter()
+                                .map(|arg| match arg {
+                                    PropertyArg::Expr(e) => render(e),
+                                    _ => arg.display_for_report(tcx, None, None),
+                                })
+                                .collect(),
+                        };
+                        columns.resize_with(values.len(), Vec::new);
+                        for (column, value) in columns.iter_mut().zip(values) {
+                            column.push(value);
                         }
                     }
-                    rap_info!(
-                        "    operands: [{}], [{}]",
-                        left.into_iter().unique().join(", "),
-                        right.into_iter().unique().join(", ")
-                    );
+                    let operands = columns
+                        .into_iter()
+                        .map(|col| format!("[{}]", col.into_iter().unique().join(", ")))
+                        .join(", ");
+                    rap_info!("    operands: {operands}");
                 }
             }
         }
     }
 }
 
-/// The only projection produced by loop binding is the Range cursor.
-fn loop_operand<'tcx>(tcx: TyCtxt<'tcx>, expr: &ContractExpr<'tcx>) -> String {
-    match expr {
-        ContractExpr::Place(place) if let PlaceBase::Local(n) = place.base => {
-            if place.projections.is_empty() {
-                format!("_{n}")
+fn loop_operand<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    expr: &ContractExpr<'tcx>,
+    index: Option<&loop_annotations::LoopIndex>,
+    source: Option<DefId>,
+) -> String {
+    if let ContractExpr::Place(place) = expr
+        && let PlaceBase::Local(n) = place.base
+    {
+        if let Some(i) = index
+            && n == i.iterator.as_usize()
+            && place.plain_field_path().as_deref() == Some(&[i.field])
+        {
+            return if source.is_some() {
+                i.name.to_string()
             } else {
-                format!("_{n}.start")
-            }
+                format!("_{n}.{}", i.field_name)
+            };
         }
-        ContractExpr::ConstParam { index, name } => format!("{name} (const #{index})"),
-        _ => display_expr_user_friendly(expr, tcx, None, None),
+        let Some(def_id) = source else {
+            return format!("_{n}");
+        };
+        let body = tcx.optimized_mir(def_id);
+        if let Some(info) = body.var_debug_info.iter().find(|info|
+            matches!(info.value, VarDebugInfoContents::Place(p) if p.as_local().is_some_and(|l| l.as_usize() == n))
+        ) {
+            return info.name.to_string();
+        }
     }
+    display_expr_user_friendly(expr, tcx, None, source)
 }
 
 struct ContractDebugPrinter<'tcx> {

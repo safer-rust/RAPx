@@ -60,6 +60,22 @@ fn loop_annotations_by_header() {
 }
 
 #[test]
+fn loop_ensures_init() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted", "--debug-contracts",
+            "--module", "initialize", "--array-length-limit", "2",
+        ],
+    );
+    assert_not_contain(&output, "invalid loop annotation");
+    assert_contain(&output, "loop annotations in initialize at ");
+    assert_contain(&output, "rapx::loops::ensures: Init(buf, u32, N)");
+    // buf is the first argument. Check all three bound operands, including N = 0.
+    assert_contain(&output, "operands: [_1], [u32], [0, 1, 2]");
+}
+
+#[test]
 fn loop_invariant_disjoint_indices() {
     let output = run_with_args(
         "verify_units/loop_annotations_01",
@@ -75,11 +91,9 @@ fn loop_invariant_disjoint_indices() {
 
     // MIR local numbers vary by compiler. The predicate must read the iterator's
     // start at the head, where the body item is not yet available.
-    let (iterator, item) = output.lines().find_map(|line| {
-        let binding = line.split_once("i: ")?.1.strip_suffix(" in body")?;
-        binding.split_once(".start at head, ")
+    let iterator = output.lines().find_map(|line| {
+        line.split_once("i: ")?.1.strip_suffix(".start at head")
     }).unwrap_or_else(|| panic!("missing range binding\n{output}"));
-    assert_ne!(iterator, item);
     assert_contain(&output, &format!("operands: [{iterator}.start], [0, 1, 2]"));
 }
 

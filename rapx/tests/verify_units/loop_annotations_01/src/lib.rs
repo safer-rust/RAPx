@@ -1,11 +1,22 @@
 #![feature(register_tool, slice_ptr_get, stmt_expr_attributes)]
 #![register_tool(rapx)]
 
+use std::mem::MaybeUninit;
+
 pub mod disjoint_indices;
 pub mod reverse_index;
 pub mod shift;
 pub mod subtraction;
 pub mod wrapping_index;
+
+#[rapx::verify]
+pub fn initialize<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    // On loop exit, all N slots must contain initialized u32 values.
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    for slot in buf.iter_mut() {
+        slot.write(42);
+    }
+}
 
 pub fn count_up_and_down(input: i32) -> i32 {
     let limit = input.max(0);
