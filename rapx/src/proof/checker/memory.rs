@@ -919,19 +919,25 @@ impl PropertyChecker {
                     return CheckResult::ProvedByRule;
                 }
             }
+            let requires_field_evidence = vm_state.init_requires_field_evidence(id, requested_ty);
             if let Some(access_val) = access.as_u64()
                 && access_val > 0
                 && let Some(prov) = &value.provenance
-                && let Some(prov_off) = prov.offset.simplify().as_u64()
-                && let Ok(start) = usize::try_from(prov_off)
-                && let Ok(size) = usize::try_from(access_val)
-                && let Some(end) = start.checked_add(size)
             {
-                if (start..end).all(|off| vm_state.is_byte_init(id, off)) {
+                if let Some(prov_off) = prov.offset.simplify().as_u64()
+                    && let Ok(start) = usize::try_from(prov_off)
+                    && let Ok(size) = usize::try_from(access_val)
+                    && let Some(end) = start.checked_add(size)
+                    && (start..end).all(|off| vm_state.is_byte_init(id, off))
+                {
+                    return CheckResult::ProvedByRule;
+                }
+                if requires_field_evidence && vm_state.initialized_fields_cover(prov, access_val) {
                     return CheckResult::ProvedByRule;
                 }
             }
-            if vm_state.content(id).facts.init && !backing_maybe_uninit {
+            if vm_state.content(id).facts.init && !backing_maybe_uninit && !requires_field_evidence
+            {
                 let size = vm_state.allocation_size(id);
                 if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
                     // `size_val == 0` means the element type is generic
@@ -957,11 +963,16 @@ impl PropertyChecker {
             {
                 return CheckResult::ProvedByRule;
             }
-            let size = vm_state.allocation_size(id).clone();
-            if let Some(size_val) = size.as_u64() {
-                let size_usize = (size_val as usize).min(4096);
-                let all_init = (0..size_usize).all(|off| vm_state.is_byte_init(id, off));
-                if all_init && size_val > 0 && vm_state.path_implies(&access.le(&size)) {
+            if let Some(prov) = &value.provenance
+                && let Some(size) = vm_state.allocation_size(id).as_u64()
+            {
+                let checked_prefix = size.min(4096);
+                let end = Int::add(&[&prov.offset, &access]);
+                if checked_prefix > 0
+                    && (0..checked_prefix as usize).all(|off| vm_state.is_byte_init(id, off))
+                    && vm_state.path_implies(&prov.offset.ge(&vm_state.int(0)))
+                    && vm_state.path_implies(&end.le(&vm_state.int(checked_prefix)))
+                {
                     return CheckResult::ProvedByRule;
                 }
             }
@@ -974,6 +985,7 @@ impl PropertyChecker {
             let origin_val = vm_state.value_of_operand(origin_op);
             if let Some(prov) = &origin_val.provenance
                 && vm_state.content(prov.alloc_id).facts.init
+                && !vm_state.init_requires_field_evidence(prov.alloc_id, requested_ty)
             {
                 let size = vm_state.allocation_size(prov.alloc_id);
                 if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
@@ -986,7 +998,9 @@ impl PropertyChecker {
             }
             if let Operand::Copy(place) | Operand::Move(place) = origin_op {
                 for alloc_id in self.trace_alloc_ids(vm_state, place.local) {
-                    if vm_state.content(alloc_id).facts.init {
+                    if vm_state.content(alloc_id).facts.init
+                        && !vm_state.init_requires_field_evidence(alloc_id, requested_ty)
+                    {
                         let size = vm_state.allocation_size(alloc_id);
                         if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64())
                         {

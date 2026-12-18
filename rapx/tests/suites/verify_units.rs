@@ -852,10 +852,12 @@ unsound_tests_multi! {
 
 // Regression for #335: aggregate validity does not initialize every byte.
 #[test]
-#[ignore = "issue #335: an aggregate containing an uninitialized byte still proves Init"]
 fn init_std_unsound_11() {
     let output = run_with_args("verify_units/init_std_unsound_11", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_initialized_prefix_with_one_byte_hole", "Init");
+    assert_unproved(&output, "unsound_nested_initialized_prefix_with_one_byte_hole", "Init");
+    assert_function_result(&output, "sound_initialized_prefix_before_hole", "SOUND");
+    assert_function_result(&output, "sound_fully_initialized_large_array", "SOUND");
 }
 
 #[test]

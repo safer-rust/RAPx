@@ -2821,6 +2821,104 @@ impl<'tcx> VmExecutor<'tcx> {
         (initialized == size).then_some(size)
     }
 
+    /// A typed aggregate can be readable even if its `MaybeUninit` fields are
+    /// not safe to read through a different type.
+    pub(crate) fn init_requires_field_evidence(
+        &self,
+        alloc_id: AllocId,
+        requested_ty: Option<Ty<'tcx>>,
+    ) -> bool {
+        let Some(requested) = requested_ty else {
+            return false;
+        };
+        let Some(backing) = self.alloc(self.root_alloc(alloc_id)).element_ty.as_ty() else {
+            return false;
+        };
+        fn element_ty(mut ty: Ty<'_>) -> Ty<'_> {
+            while let TyKind::Array(inner, _) | TyKind::Slice(inner) = ty.kind_ref() {
+                ty = *inner;
+            }
+            ty
+        }
+        element_ty(backing) != element_ty(requested) && self.has_maybe_uninit_field(backing)
+    }
+
+    fn has_maybe_uninit_field(&self, ty: Ty<'tcx>) -> bool {
+        let mut seen = crate::compat::FxHashSet::default();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match ty.kind_ref() {
+                TyKind::Adt(adt, args) => {
+                    if type_ids::is_maybe_uninit_type(adt.did()) {
+                        return true;
+                    }
+                    pending.extend(
+                        adt.all_fields()
+                            .map(|field| mir_utils::field_ty(self.tcx, field, args)),
+                    );
+                }
+                TyKind::Tuple(fields) => pending.extend(fields.iter()),
+                TyKind::Array(element, _) | TyKind::Slice(element) => pending.push(*element),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Prove a byte range from the layout and values of initialized fields.
+    pub(crate) fn initialized_fields_cover(&self, prov: &Provenance, access: u64) -> bool {
+        let (id, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let Some(start) = offset.as_u64() else {
+            return false;
+        };
+        let Some(end) = start.checked_add(access) else {
+            return false;
+        };
+        let Some(ty) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        if !matches!(ty.kind_ref(), TyKind::Tuple(..))
+            && !matches!(ty.kind_ref(), TyKind::Adt(adt, _) if adt.is_struct())
+        {
+            return false;
+        }
+        let Some(layout) = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty) else {
+            return false;
+        };
+        let rustc_abi::FieldsShape::Arbitrary { offsets, .. } = &layout.fields else {
+            return false;
+        };
+        let mut fields: Vec<_> = offsets
+            .iter()
+            .zip(self.aggregate_field_tys(ty))
+            .enumerate()
+            .filter_map(|(index, (offset, field_ty))| {
+                let value = self.load_value(id, ty, &[index])?;
+                if value.ty != field_ty || !value.facts.init {
+                    return None;
+                }
+                let size = self.fully_initialized_type_size(field_ty, MAX_FIELD_DEPTH)?;
+                let offset = offset.bytes();
+                Some((offset, offset.checked_add(size)?))
+            })
+            .collect();
+        fields.sort_unstable();
+        let mut covered = start;
+        for (field_start, field_end) in fields {
+            if field_start > covered {
+                break;
+            }
+            covered = covered.max(field_end);
+            if covered >= end {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Extract a VmValue from a MIR operand.
     pub(crate) fn value_of_operand(&self, operand: &Operand<'tcx>) -> VmValue<'tcx> {
         match operand {
