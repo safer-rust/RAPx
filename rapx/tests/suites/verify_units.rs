@@ -98,6 +98,33 @@ fn loop_invariant_disjoint_indices() {
 }
 
 #[test]
+fn loop_invariant_symbolic_range() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted",
+            "--module", "disjoint_indices", "--array-length-limit", "2",
+        ],
+    );
+    assert_function_result(&output, "disjoint_indices::get_disjoint_unchecked_mut", "SOUND");
+    let checkpoint = |name: &str| {
+        output.split("unsafe checkpoint:").skip(1)
+            .find(|block| block.lines().next().is_some_and(|line| line.contains(name)))
+            .unwrap_or_else(|| panic!("missing {name}\n{output}"))
+    };
+    let assumed = "symbolic index, assumed invariant";
+    for name in ["::get_unchecked (", "::add ("] {
+        let block = checkpoint(name);
+        assert_contain(block, assumed);
+        assert_contain(block, "InBound | Proved");
+    }
+    // A numeric bound alone cannot establish initialization on loop exit.
+    let exit = checkpoint("::assume_init (");
+    assert_not_contain(exit, assumed);
+    assert_contain(exit, "Init | Proved");
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");

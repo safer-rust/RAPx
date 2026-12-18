@@ -184,7 +184,21 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     results.push(path_results);
                     continue;
                 }
+                let header = self.range_header(checkpoint, &goal.path);
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
+                if let Some(header) = header
+                    && !drop_alias
+                    && let Some(checks) =
+                        self.check_range_goal(cache, checkpoint, &goal, header, &bound)
+                {
+                    let label =
+                        format!("{description} (symbolic index, assumed invariant at {header:?})");
+                    for ((index, _), result) in selected.iter().zip(checks) {
+                        path_results[*index] = Some((result, label.clone()));
+                    }
+                    results.push(path_results);
+                    continue;
+                }
                 let deref_position = needs_post_deref
                     .then(|| {
                         goal.items.iter().rposition(|item| {
@@ -319,6 +333,37 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 };
                 Self::check_cached_states(states, &query, bound_property, budget)
                     .map(|result| (*index, result))
+            })
+            .collect()
+    }
+
+    /// Use the abstract index only when it proves every numeric obligation.
+    /// Otherwise retain the original path and its diagnostics.
+    fn check_range_goal(
+        &self,
+        cache: &mut VmCache<'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+        goal: &ProofGoal<'tcx>,
+        header: BasicBlock,
+        bound: &[Property<'tcx>],
+    ) -> Option<Vec<CheckResult>> {
+        if !bound.iter().all(|p| {
+            matches!(
+                p.kind(),
+                Some(PropertyKind::InBound | PropertyKind::ValidNum)
+            )
+        }) {
+            return None;
+        }
+        let budget = cache.budget;
+        let states =
+            cache.range_states_for(header, goal, |cache| self.range_states(cache, goal, header))?;
+        let query = checkpoint.query_context(self.tcx);
+        bound
+            .iter()
+            .map(|property| {
+                Self::check_cached_states(states, &query, property, budget)
+                    .filter(CheckResult::is_proved)
             })
             .collect()
     }

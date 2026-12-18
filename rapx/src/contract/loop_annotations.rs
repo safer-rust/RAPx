@@ -8,7 +8,8 @@
 //! Numeric operands are names or unsuffixed integer literals.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
-//! receives a separate local on `Some`. Bindings are metadata, never assumptions.
+//! receives a separate local on `Some`. Numeric range invariants can be assumed
+//! locally during symbolic replay. No clause is a function precondition.
 
 mod bind;
 pub(crate) use bind::{CollectedLoops, LoopIndex, collect};
