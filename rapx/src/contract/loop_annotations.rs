@@ -10,12 +10,68 @@
 //! before `next`. The body receives a separate local only on `Some`.
 
 mod bind;
-pub(crate) use bind::{LoopAnnotation, collect};
+pub(crate) use bind::{CollectedLoops, collect};
+
+use super::{ContractExpr, Property, PropertyArg};
+use crate::compat::FxHashMap;
+use rustc_middle::mir::BasicBlock;
+use rustc_span::Span;
 
 use syn::{
     Attribute, Expr, ExprBinary, Lit, MacroDelimiter, Meta, Token, parse::Parser,
     punctuated::Punctuated,
 };
+
+/// Local to one MIR body. All clauses at a head share the same binding context.
+pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation<'tcx>>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LoopAnnotationKind {
+    Requires,
+    Invariant,
+    Ensures,
+}
+
+impl std::fmt::Display for LoopAnnotationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Requires => "requires",
+            Self::Invariant => "invariant",
+            Self::Ensures => "ensures",
+        })
+    }
+}
+
+/// One source attribute. Its kind determines when its properties apply.
+/// These properties never enter the function's caller requirements.
+#[derive(Clone, Debug)]
+pub(crate) struct LoopAnnotation<'tcx> {
+    pub span: Span,
+    pub name: LoopAnnotationKind,
+    pub properties: Vec<Property<'tcx>>,
+}
+
+impl LoopAnnotation<'_> {
+    /// The loop grammar currently admits only comparisons of names and literals.
+    /// Substitute the selected array length without touching other const parameters.
+    pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
+        for property in &mut self.properties {
+            let Property::Atom(atom) = property else {
+                continue;
+            };
+            let [PropertyArg::Predicates(predicates)] = atom.args.as_mut_slice() else {
+                continue;
+            };
+            for predicate in predicates {
+                for operand in [&mut predicate.lhs, &mut predicate.rhs] {
+                    if matches!(operand, ContractExpr::ConstParam { index: i, .. } if *i == index) {
+                        *operand = ContractExpr::Const(length as u128);
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn unparen(mut expr: &Expr) -> &Expr {
     while let Expr::Paren(p) = expr {
@@ -80,7 +136,7 @@ fn comparison(expr: &Expr) -> syn::Result<ExprBinary> {
     Ok(binary.clone())
 }
 
-fn read_clause(text: &str) -> Option<(String, syn::Result<Vec<ExprBinary>>)> {
+fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<ExprBinary>>)> {
     let attr = super::attr::parse_outer_attr.parse_str(text).ok()?;
     let mut path = attr.path().segments.iter();
     let (Some(tool), Some(scope), Some(clause), None) =
@@ -88,13 +144,15 @@ fn read_clause(text: &str) -> Option<(String, syn::Result<Vec<ExprBinary>>)> {
     else {
         return None;
     };
-    let name = clause.ident.to_string();
-    if tool.ident != "rapx"
-        || scope.ident != "loops"
-        || !matches!(name.as_str(), "requires" | "invariant" | "ensures")
-    {
+    if tool.ident != "rapx" || scope.ident != "loops" {
         return None;
     }
+    let name = match clause.ident.to_string().as_str() {
+        "requires" => LoopAnnotationKind::Requires,
+        "invariant" => LoopAnnotationKind::Invariant,
+        "ensures" => LoopAnnotationKind::Ensures,
+        _ => return None,
+    };
     Some((name, parse_predicates(&attr)))
 }
 

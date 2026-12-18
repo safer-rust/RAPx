@@ -111,6 +111,17 @@ pub fn get_all_attrs<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> &'tcx [Attribute
     tcx.get_all_attrs(def_id)
 }
 
+/// rustc added options to tool attributes, changing the shape of `Tool`.
+pub(crate) fn tool_attribute_span(attr: &Attribute) -> Option<rustc_span::Span> {
+    match attr {
+        #[cfg(rapx_tool_attr_options)]
+        Attribute::Tool { item, .. } => Some(item.span),
+        #[cfg(not(rapx_tool_attr_options))]
+        Attribute::Tool(item) => Some(item.span),
+        _ => None,
+    }
+}
+
 pub fn attribute_to_string(attr: &Attribute) -> String {
     struct Ann;
     impl rustc_hir_pretty::PpAnn for Ann {}

@@ -286,12 +286,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config))
         });
         if self.config.debug_contracts {
-            print_contracts_debug(
-                self.tcx,
-                self.config.filter.as_filter(),
-                &collector.function_targets,
-                &collector.trait_targets,
-            );
+            print_contracts_debug(self.tcx, self.config.filter.as_filter(), &collector);
             return;
         }
 

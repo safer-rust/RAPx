@@ -1,7 +1,9 @@
 //! Expanded contract display for `--debug-contracts`.
 
 use crate::contract::loop_annotations;
-use crate::contract::{ContractExpr, PlaceBase, PropertyKind, render::display_expr_user_friendly};
+use crate::contract::{
+    ContractExpr, PlaceBase, PropertyArg, PropertyKind, render::display_expr_user_friendly,
+};
 use crate::target_filter::TargetFilter;
 use itertools::Itertools;
 use rustc_hir::def_id::DefId;
@@ -15,7 +17,7 @@ use crate::{
     compat::FxHashMap,
     util::name::short_fn_name,
     verify::{
-        target::FunctionTarget,
+        target::{FunctionTarget, VerifyTargetCollector},
         trait_ensurance::{MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind},
     },
 };
@@ -23,25 +25,24 @@ use crate::{
 pub(in crate::verify) fn print_contracts_debug<'tcx>(
     tcx: TyCtxt<'tcx>,
     filter: TargetFilter<'_>,
-    targets: &[FunctionTarget<'tcx>],
-    trait_targets: &[TraitEnsurance<'tcx>],
+    collector: &VerifyTargetCollector<'tcx>,
 ) {
-    ContractDebugPrinter { tcx }.print(targets, trait_targets);
-    print_loop_annotations(tcx, filter, targets);
+    ContractDebugPrinter { tcx }.print(&collector.function_targets, &collector.trait_targets);
+    print_loop_annotations(tcx, filter, collector);
 }
 
 /// A loop can carry a source annotation even when its function has no verification target.
 fn print_loop_annotations<'tcx>(
     tcx: TyCtxt<'tcx>,
     filter: TargetFilter<'_>,
-    targets: &[FunctionTarget<'tcx>],
+    collector: &VerifyTargetCollector<'tcx>,
 ) {
     let mut by_function = FxHashMap::default();
-    for target in targets {
+    for target in &collector.function_targets {
         by_function
             .entry(target.def_id)
             .or_insert_with(Vec::new)
-            .push(target.loop_annotations.as_slice());
+            .push(&target.loop_annotations);
     }
     for owner in tcx.hir_crate_items(()).owners() {
         let def_id = owner.to_def_id();
@@ -49,57 +50,51 @@ fn print_loop_annotations<'tcx>(
             continue;
         }
         let extra;
-        let instances = match by_function.remove(&def_id) {
-            Some(instances) => instances,
+        let collected = match collector.loop_annotation_cache.get(&def_id) {
+            Some(cached) => cached,
             None => {
-                extra = loop_annotations::collect(tcx, def_id);
-                vec![extra.as_slice()]
+                extra = loop_annotations::collect(tcx, def_id, true);
+                &extra
             }
         };
-        let mut printed = crate::compat::FxHashSet::default();
-        // Instances share source order. Show each clause once, with its distinct MIR bindings.
-        for (i, annotation) in instances[0].iter().enumerate() {
-            let loc = tcx
-                .sess
-                .source_map()
-                .span_to_diagnostic_string(annotation.span);
-            let name = format!("rapx::loops::{}", annotation.name);
-            let binding = match &annotation.binding {
-                Ok(binding) => binding,
-                Err(error) => {
-                    rap_warn!("invalid loop annotation at {loc}: {name}: {error}");
-                    continue;
-                }
-            };
-            if printed.insert(annotation.span) {
-                let function = tcx.def_path_str(def_id);
-                rap_info!(
-                    "loop annotations in {function} at {loc} (header {:?})",
-                    binding.header
-                );
-                if let Some(index) = &binding.range {
+        let instances = by_function
+            .remove(&def_id)
+            .unwrap_or_else(|| vec![&collected.by_header]);
+        for (span, name, error) in &collected.errors {
+            let loc = tcx.sess.source_map().span_to_diagnostic_string(*span);
+            rap_warn!("invalid loop annotation at {loc}: rapx::loops::{name}: {error}");
+        }
+        for source in &collected.debug {
+            let header = source.header;
+            let loc = tcx.sess.source_map().span_to_diagnostic_string(source.span);
+            let function = tcx.def_path_str(def_id);
+            rap_info!("loop annotations in {function} at {loc} (header {header:?})");
+            if let Some(range) = &source.range {
+                rap_info!("  {range}");
+            }
+            // A specialization changes only operand values. Use source order within the
+            // header because macro-generated attributes can share a span.
+            for (i, text) in source.clauses.iter().enumerate() {
+                let annotation = &collected.by_header[&header][i];
+                rap_info!("  rapx::loops::{}: {text}", annotation.name);
+                for j in 0..annotation.properties.len() {
+                    let (mut left, mut right) = (Vec::new(), Vec::new());
+                    for instance in &instances {
+                        let clause = &instance[&header][i];
+                        debug_assert_eq!(clause.span, annotation.span);
+                        if let [PropertyArg::Predicates(predicates)] = clause.properties[j].args() {
+                            for predicate in predicates {
+                                left.push(loop_operand(tcx, &predicate.lhs));
+                                right.push(loop_operand(tcx, &predicate.rhs));
+                            }
+                        }
+                    }
                     rap_info!(
-                        "  {}: {:?}.start at head, {:?} in body",
-                        index.name,
-                        index.iterator,
-                        index.item
+                        "    operands: [{}], [{}]",
+                        left.into_iter().unique().join(", "),
+                        right.into_iter().unique().join(", ")
                     );
                 }
-            }
-            rap_info!("  {name}: {}", binding.text);
-            for j in 0..binding.predicates.len() {
-                let operands = |left: bool| {
-                    instances
-                        .iter()
-                        .filter_map(|instance| {
-                            let predicate = &instance[i].binding.as_ref().ok()?.predicates[j];
-                            let expr = if left { &predicate.lhs } else { &predicate.rhs };
-                            Some(loop_operand(tcx, expr))
-                        })
-                        .unique()
-                        .join(", ")
-                };
-                rap_info!("    operands: [{}], [{}]", operands(true), operands(false));
             }
         }
     }

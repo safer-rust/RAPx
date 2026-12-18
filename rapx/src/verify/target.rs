@@ -19,6 +19,7 @@ use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
     ensures::{EnsuresClause, get_trait_method_ensures},
+    loop_annotations::{self, CollectedLoops, LoopAnnotations},
     resolve::int_type_min_max,
     type_invariants::build_type_invariants_for_fn_params,
 };
@@ -90,7 +91,7 @@ pub(crate) struct FunctionTarget<'tcx> {
     pub body: Option<&'tcx rustc_middle::mir::Body<'tcx>>,
 
     /// Bound source clauses, kept separate from entry assumptions and proof obligations.
-    pub loop_annotations: Vec<contract::loop_annotations::LoopAnnotation<'tcx>>,
+    pub loop_annotations: LoopAnnotations<'tcx>,
 
     /// This instance checks one length in a bounded array const generic sweep.
     pub array_length_limited: bool,
@@ -658,7 +659,7 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     /// per `impl` block.
     pub trait_targets: Vec<TraitEnsurance<'tcx>>,
     /// Loop bindings share MIR locals across all instances of a source function.
-    loop_annotation_cache: FxHashMap<DefId, Vec<contract::loop_annotations::LoopAnnotation<'tcx>>>,
+    pub(super) loop_annotation_cache: FxHashMap<DefId, CollectedLoops<'tcx>>,
     /// Cached contracts for each callee function so repeated callees are parsed once.
     fn_contract_cache: HashMap<(DefId, bool), FnContracts<'tcx>>,
 }
@@ -951,7 +952,10 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             loop_annotations: self
                 .loop_annotation_cache
                 .entry(def_id)
-                .or_insert_with(|| contract::loop_annotations::collect(self.tcx, def_id))
+                .or_insert_with(|| {
+                    loop_annotations::collect(self.tcx, def_id, self.config.debug_contracts)
+                })
+                .by_header
                 .clone(),
             array_length_limited: false,
             callee_bodies,
@@ -1030,10 +1034,8 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         let instance = Instance::new_raw(def_id, args);
                         let mut target = self.build_function_target(def_id, Some(instance));
                         if target.body.is_some() {
-                            for annotation in &mut target.loop_annotations {
-                                if let Ok(binding) = &mut annotation.binding {
-                                    binding.bind_length(param.index, length);
-                                }
+                            for annotation in target.loop_annotations.values_mut().flatten() {
+                                annotation.bind_length(param.index, length);
                             }
                             target.array_length_limited = true;
                             targets.push(target);

@@ -34,6 +34,32 @@ fn annotated_loop_operations() {
 }
 
 #[test]
+fn loop_annotations_by_header() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--debug-contracts", "--array-length-limit", "2"],
+    );
+    // The first loop has three attributes and four properties. The second has two of each.
+    let heads: Vec<_> = output.split("loop annotations in ")
+        .filter(|s| s.starts_with("count_up_and_down at ")).collect();
+    assert_eq!(heads.len(), 2, "{output}");
+    assert_contain(heads[0], "rapx::loops::requires: i == 0");
+    assert_contain(heads[0], "rapx::loops::invariant: 0 <= i, i <= limit");
+    assert_contain(heads[0], "rapx::loops::ensures: i == limit");
+    assert_eq!(heads[0].matches("operands:").count(), 4, "{output}");
+    assert_contain(heads[1], "rapx::loops::invariant: i >= 0");
+    assert_contain(heads[1], "rapx::loops::ensures: i == 0");
+    assert_eq!(heads[1].matches("operands:").count(), 2, "{output}");
+
+    // Point to the rejected attribute, including on a function without a verify target.
+    let source = include_str!("../verify_units/loop_annotations_01/src/lib.rs");
+    for clause in ["invariant(i + 1 <= 4)", "ensures(i == 0)"] {
+        let line = source[..source.rfind(clause).unwrap()].lines().count();
+        assert_contain(&output, &format!("invalid loop annotation at src/lib.rs:{line}:"));
+    }
+}
+
+#[test]
 fn loop_invariant_disjoint_indices() {
     let output = run_with_args(
         "verify_units/loop_annotations_01",

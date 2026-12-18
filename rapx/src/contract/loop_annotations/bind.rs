@@ -1,7 +1,8 @@
 //! Resolve clauses at the MIR loop head without changing path enumeration or VM facts.
 
-use crate::compat::{MirTerminatorExt as _, attribute_to_string};
-use crate::contract::{ContractExpr, ContractPlace, NumericPredicate, resolve};
+use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations};
+use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
+use crate::contract::{ContractExpr, ContractPlace, NumericPredicate, Property, resolve};
 use crate::def_ids::lang_api::{self, LangItem};
 use itertools::Itertools;
 use quote::ToTokens;
@@ -12,49 +13,36 @@ use rustc_middle::{
 };
 use rustc_span::{DesugaringKind, Span};
 
-#[derive(Clone, Debug)]
-pub(crate) struct LoopAnnotation<'tcx> {
-    pub span: Span,
-    pub name: String,
-    pub binding: Result<LoopBinding<'tcx>, String>,
+/// Per-function collector cache. Only the bound properties are cloned into targets.
+#[derive(Default)]
+pub(crate) struct CollectedLoops<'tcx> {
+    pub by_header: LoopAnnotations<'tcx>,
+    pub errors: Vec<(Span, LoopAnnotationKind, String)>,
+    pub debug: Vec<LoopDebug>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct LoopBinding<'tcx> {
+/// Source spelling and the body item are only needed by `--debug-contracts`.
+pub(crate) struct LoopDebug {
     pub header: BasicBlock,
-    pub range: Option<RangeIndex>,
-    pub text: String,
-    pub predicates: Vec<NumericPredicate<'tcx>>,
+    pub span: Span,
+    pub range: Option<String>,
+    pub clauses: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct RangeIndex {
-    pub name: String,
-    pub iterator: Local,
-    pub item: Local,
+struct RangeIndex {
+    name: String,
+    iterator: Local,
+    item: Local,
 }
 
-impl LoopBinding<'_> {
-    /// Specialize only the array-length parameter selected by the target collector.
-    /// Other generic parameters retain their original rustc indices.
-    pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
-        for predicate in &mut self.predicates {
-            for operand in [&mut predicate.lhs, &mut predicate.rhs] {
-                if matches!(operand, ContractExpr::ConstParam { index: i, .. } if *i == index) {
-                    *operand = ContractExpr::Const(length as u128);
-                }
-            }
-        }
-    }
-}
-
-/// Use the same MIR local numbers for the generic body and its substitutions.
-pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<LoopAnnotation<'tcx>> {
+/// Resolve one source loop once, regardless of its number of attributes or instances.
+pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, debug: bool) -> CollectedLoops<'tcx> {
+    let mut result = CollectedLoops::default();
     let Some(local) = def_id.as_local() else {
-        return Vec::new();
+        return result;
     };
     let owner = tcx.local_def_id_to_hir_id(local).owner;
-    let mut annotations = Vec::new();
+    let mut loops = FxHashMap::default();
     for &(local_id, attrs) in tcx.hir_attr_map(owner).map.iter() {
         let id = HirId { owner, local_id };
         let expr = match tcx.hir_node(id) {
@@ -62,45 +50,122 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<LoopAnnotat
             Node::Expr(e) => e,
             _ => continue,
         };
+        if tcx.hir_enclosing_body_owner(expr.hir_id) != local {
+            continue;
+        }
         for raw in attrs {
-            if matches!(raw, rustc_attr_ir::Attribute::Parsed(_)) {
-                continue;
-            }
-            let text = attribute_to_string(raw);
-            let Some((name, clause)) = super::read_clause(&text) else {
+            let Some(span) = tool_attribute_span(raw) else {
                 continue;
             };
-            if tcx.hir_enclosing_body_owner(expr.hir_id) != local {
-                continue;
-            }
-            // rustc may attach the same attribute to a statement and its expression.
+            let text = attribute_to_string(raw);
+            // rustc can expose the same attribute on the statement and its expression.
             if id != expr.hir_id
-                && tcx
-                    .hir_attrs(expr.hir_id)
-                    .iter()
-                    .any(|a| attribute_to_string(a) == text)
+                && tcx.hir_attrs(expr.hir_id).iter().any(|other| {
+                    tool_attribute_span(other) == Some(span) && attribute_to_string(other) == text
+                })
             {
                 continue;
             }
-            let binding = clause
-                .map_err(|e| e.to_string())
-                .and_then(|terms| bind(tcx, def_id, expr, &terms));
-            annotations.push(LoopAnnotation {
-                span: expr.span,
-                name,
-                binding,
-            });
+            let Some((name, clause)) = super::read_clause(&text) else {
+                continue;
+            };
+            match clause {
+                Ok(terms) => loops
+                    .entry(expr.hir_id)
+                    .or_insert_with(|| (expr, Vec::new()))
+                    .1
+                    .push((span, name, terms)),
+                Err(err) => result.errors.push((span, name, err.to_string())),
+            }
         }
     }
-    annotations
+
+    let mut heads = FxHashMap::default();
+    for (expr, clauses) in loops.into_values() {
+        match resolve_head(tcx, def_id, expr) {
+            Ok((header, scope, range)) => {
+                heads
+                    .entry(header)
+                    .or_insert_with(Vec::new)
+                    .push((expr.span, scope, range, clauses));
+            }
+            Err(err) => {
+                for (span, name, _) in clauses {
+                    result.errors.push((span, name, err.clone()));
+                }
+            }
+        }
+    }
+
+    for (header, sources) in heads {
+        // Optimizations may collapse source loops. Never conjoin unrelated annotations.
+        let (loop_span, scope, range, mut clauses) = match sources.into_iter().exactly_one() {
+            Ok(source) => source,
+            Err(conflicts) => {
+                for (_, _, _, clauses) in conflicts {
+                    for (span, name, _) in clauses {
+                        result.errors.push((
+                            span,
+                            name,
+                            "ambiguous source loops for MIR header".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+        };
+        let body = tcx.optimized_mir(def_id);
+        let mut annotations = Vec::new();
+        let mut texts = Vec::new();
+        clauses.sort_by_key(|(span, ..)| span.lo());
+        for (span, name, terms) in clauses {
+            match bind(tcx, def_id, body, scope, range.as_ref(), &terms) {
+                Ok(properties) => {
+                    annotations.push(LoopAnnotation {
+                        span,
+                        name,
+                        properties,
+                    });
+                    if debug {
+                        texts.push(
+                            terms
+                                .iter()
+                                .map(ToTokens::to_token_stream)
+                                .format(", ")
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(err) => result.errors.push((span, name, err)),
+            }
+        }
+        if !annotations.is_empty() {
+            result.by_header.insert(header, annotations);
+            if debug {
+                result.debug.push(LoopDebug {
+                    header,
+                    span: loop_span,
+                    range: range.map(|i| {
+                        format!(
+                            "{}: {:?}.start at head, {:?} in body",
+                            i.name, i.iterator, i.item
+                        )
+                    }),
+                    clauses: texts,
+                });
+            }
+        }
+    }
+    result.debug.sort_by_key(|entry| entry.span.lo());
+    result.errors.sort_by_key(|(span, ..)| span.lo());
+    result
 }
 
-fn bind<'tcx>(
-    tcx: TyCtxt<'tcx>,
+fn resolve_head(
+    tcx: TyCtxt<'_>,
     def_id: DefId,
     expr: &rustc_hir::Expr<'_>,
-    terms: &[syn::ExprBinary],
-) -> Result<LoopBinding<'tcx>, String> {
+) -> Result<(BasicBlock, SourceScope, Option<RangeIndex>), String> {
     let iterator_span = match expr.kind {
         ExprKind::Loop(_, _, LoopSource::While | LoopSource::Loop, _)
             if !expr.span.from_expansion() =>
@@ -126,6 +191,17 @@ fn bind<'tcx>(
                 .ok_or("expected a single binding over an integer Range")
         })
         .transpose()?;
+    Ok((header, scope, range))
+}
+
+fn bind<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    body: &Body<'tcx>,
+    scope: SourceScope,
+    range: Option<&RangeIndex>,
+    terms: &[syn::ExprBinary],
+) -> Result<Vec<Property<'tcx>>, String> {
     let operand = |term: &syn::Expr| -> Result<ContractExpr<'tcx>, String> {
         let term = super::unparen(term);
         let syn::Expr::Path(path) = term else {
@@ -135,7 +211,7 @@ fn bind<'tcx>(
             return Err("expected a name".into());
         }
         let name = path.path.get_ident().ok_or("expected a name")?.to_string();
-        if let Some(index) = &range
+        if let Some(index) = range
             && index.name == name
         {
             // The standard Range has fields (start, end). Its item is not live at the head.
@@ -163,25 +239,15 @@ fn bind<'tcx>(
         }
         Err(format!("cannot resolve integer `{name}` at the loop head"))
     };
-    let mut predicates = Vec::with_capacity(terms.len());
-    for term in terms {
-        let op = resolve::comparison_op(&term.op).ok_or("expected comparison")?;
-        predicates.push(NumericPredicate::new(
-            operand(&term.left)?,
-            op,
-            operand(&term.right)?,
-        ));
-    }
-    Ok(LoopBinding {
-        header,
-        range,
-        predicates,
-        text: terms
-            .iter()
-            .map(ToTokens::to_token_stream)
-            .format(", ")
-            .to_string(),
-    })
+    // Each comma-separated term is a property. ValidNum(a, b) instead denotes an interval.
+    terms
+        .iter()
+        .map(|term| {
+            let op = resolve::comparison_op(&term.op).ok_or("expected comparison")?;
+            let predicate = NumericPredicate::new(operand(&term.left)?, op, operand(&term.right)?);
+            Ok(Property::from_numeric_predicates(vec![predicate]))
+        })
+        .collect()
 }
 
 /// rustc marks the jump to the loop head with the whole source loop's span.
