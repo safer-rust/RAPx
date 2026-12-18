@@ -27,8 +27,7 @@ impl PropertyChecker {
         unique.then_some(value)
     }
 
-    /// Check tracked UTF-8 bytes, separating proved validity, proved
-    /// invalidity, and unresolved symbolic contents.
+    /// Check whether any feasible input violates UTF-8 validity.
     fn check_utf8_alloc<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -57,26 +56,11 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
-        solver.push();
-        solver.assert(&valid);
-        let r = crate::vm::solver::check(solver);
-        let unknown_reason = (r == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
-        solver.pop(1).expect("solver scope was pushed");
-        if r == SatResult::Unsat {
-            return CheckResult::Failed;
-        }
-        if r == SatResult::Unknown {
-            return CheckResult::Unknown(unknown_reason.unwrap());
-        }
-        solver.push();
-        solver.assert(&valid.not());
-        let r = crate::vm::solver::check(solver);
-        let unknown_reason = (r == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
-        solver.pop(1).expect("solver scope was pushed");
-        match r {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
-            SatResult::Unknown => CheckResult::Unknown(unknown_reason.unwrap()),
+        // Inconsistent VM constraints would make every counterexample query unsatisfiable.
+        match crate::vm::solver::check(solver) {
+            SatResult::Sat => self.smt_check(solver, &valid.not()),
+            SatResult::Unsat => CheckResult::Unknown(UnknownReason::Unimplemented),
+            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
         }
     }
 
