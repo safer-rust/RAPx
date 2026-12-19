@@ -72,7 +72,7 @@ jobs:
     - name: Verify core::slice against rapx-verify-rust-std
       run: |
         set -o pipefail
-        git clone https://github.com/safer-rust/rapx-verify-rust-std.git
+        git clone --branch dev https://github.com/safer-rust/rapx-verify-rust-std.git
         cd rapx-verify-rust-std
         export RAPX_SYSROOT=$(rustc --print sysroot)
         export LD_LIBRARY_PATH="$RAPX_SYSROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -83,11 +83,12 @@ jobs:
     - name: Check verification results
       run: |
         SOUND_COUNT=$(grep -c 'result: SOUND' /tmp/rapx-verify-output.txt || true)
+        LIKELY_SOUND_COUNT=$(grep -c 'result: LIKELY SOUND' /tmp/rapx-verify-output.txt || true)
         UNKNOWN_COUNT=$(grep -c 'result: UNKNOWN' /tmp/rapx-verify-output.txt || true)
         UNSOUND_COUNT=$(grep -c 'result: UNSOUND' /tmp/rapx-verify-output.txt || true)
-        echo "SOUND: $SOUND_COUNT, UNKNOWN: $UNKNOWN_COUNT, UNSOUND: $UNSOUND_COUNT"
-        if [ "$SOUND_COUNT" -ne 38 ] || [ "$UNKNOWN_COUNT" -ne 0 ] || [ "$UNSOUND_COUNT" -ne 0 ]; then
-          echo "Expected 38 SOUND, 0 UNKNOWN, and 0 UNSOUND"
+        echo "SOUND: $SOUND_COUNT, LIKELY SOUND: $LIKELY_SOUND_COUNT, UNKNOWN: $UNKNOWN_COUNT, UNSOUND: $UNSOUND_COUNT"
+        if [ "$((SOUND_COUNT + LIKELY_SOUND_COUNT))" -ne 38 ] || [ "$UNKNOWN_COUNT" -ne 0 ] || [ "$UNSOUND_COUNT" -ne 0 ]; then
+          echo "Expected 38 SOUND or LIKELY SOUND in total, 0 UNKNOWN, and 0 UNSOUND"
           echo "---- tail of verify output ----"
           tail -60 /tmp/rapx-verify-output.txt || true
           exit 1

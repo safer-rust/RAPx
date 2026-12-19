@@ -142,7 +142,6 @@ impl<'tcx> LoopPlan<'tcx> {
                     facts,
                     result: None,
                 };
-                abstract_graph.abstract_paths = true;
                 abstract_graph.refresh_scc();
                 return Some((
                     abstract_graph,
@@ -274,7 +273,6 @@ impl<'tcx> LoopPlan<'tcx> {
                 .next = exits;
         }
         let mut abstract_graph = abstract_graph?;
-        abstract_graph.abstract_paths = true;
         abstract_graph.refresh_scc();
         Some((abstract_graph, plan))
     }

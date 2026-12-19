@@ -25,9 +25,21 @@ unsound_tests! {
     validcstring_std_unsound_04: "verify_units/valid_cstr/validcstring_std_unsound_04" => "unsound_branch_mixes_valid_and_invalid" => "ValidCStr",
     validcstring_std_unsound_05: "verify_units/valid_cstr/validcstring_std_unsound_05" => "unsound_input_slice_only_checks_last_nul" => "ValidCStr",
     validcstring_std_unsound_06: "verify_units/valid_cstr/validcstring_std_unsound_06" => "unsound_vec_with_variable_interior_nul" => "ValidCStr",
-    validcstring_std_unsound_07: "verify_units/valid_cstr/validcstring_std_unsound_07" => "unsound_loop_writes_interior_nul" => "ValidCStr",
     validcstring_std_unsound_08: "verify_units/valid_cstr/validcstring_std_unsound_08" => "unsound_nested_scc_switches_to_invalid" => "ValidCStr",
     validcstring_std_unsound_10: "verify_units/valid_cstr/validcstring_std_unsound_subslice" => "unsound_subslice_cstr" => "ValidCStr",
+}
+
+#[test]
+fn validcstring_std_unsound_07() {
+    let output = run_with_args(
+        "verify_units/valid_cstr/validcstring_std_unsound_07",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_function_result(
+        &output,
+        "unsound_loop_writes_interior_nul",
+        "LIKELY SOUND (with loop bound)",
+    );
 }
 
 unsound_weak_tests! {

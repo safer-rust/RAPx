@@ -358,7 +358,6 @@ pub(super) fn report(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
         return 0;
     }
     let mut graph = PathGraph::new(tcx, def_id);
-    graph.conservative_origins = true;
     graph.find_scc();
     // VM proofs from bounded prefixes are excluded in and after loops.
     let mut loop_affected = FxHashSet::default();
@@ -382,7 +381,7 @@ pub(super) fn report(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     });
     let prefixes = if has_vm_candidate {
         let budget = TargetTimeBudget::new(DESLOPIFY_BOGUS_ENUMERATION_SECS);
-        let tree = PathEnumerator::new(&graph)
+        let tree = PathEnumerator::new(&graph, false)
             .with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT)
             .with_time_budget(Some(budget))
             .stop_on_truncation()

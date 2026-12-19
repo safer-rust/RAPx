@@ -7,7 +7,7 @@ fn conditional_ensures_verify() {
     assert_function_result(&output, "caller_premise", "SOUND");
     assert_function_result(&output, "caller_from_ref", "SOUND");
     assert_function_result(&output, "caller_in_callee", "SOUND");
-    assert_function_result(&output, "caller_generic", "SOUND");
+    assert_function_result(&output, "caller_generic", "LIKELY SOUND (with mono limit)");
     assert_function_result(&output, "caller_no_premise", "UNSOUND");
     // An implementation assumes the premise and must prove the conclusion.
     let same = output
@@ -109,10 +109,8 @@ fn trait_obj_inline_default_limit() {
     let output = run_with_args("verify_units/trait_resolution/trait_obj_inline_01", CMD_VERIFY_TARGETED);
     // Single-implementor trait: inlined, so the sole impl's `dangling()` pointer
     // proves NonNull.
-    assert_function_result(&output, "single_impl_sound", "SOUND");
-    assert_function_result(&output, "multi_impl_truncated", "SOUND");
-    let block = extract_block_after(&output, "function: multi_impl_truncated");
-    assert_contain(block, "result: SOUND (with mono limit)");
+    assert_function_result(&output, "single_impl_sound", "LIKELY SOUND (with mono limit)");
+    assert_function_result(&output, "multi_impl_truncated", "LIKELY SOUND (with mono limit)");
 }
 
 #[test]
@@ -124,11 +122,11 @@ fn trait_obj_inline_limit_four() {
     // All four impls inlined: `Dd`'s null pointer now fails NonNull.
     assert_function_result(&output, "multi_impl_truncated", "UNSOUND");
     let typed = extract_block_after(&output, "function: typed_trait_argument");
-    assert_contain(typed, "result: SOUND (with mono limit)");
+    assert_contain(typed, "result: LIKELY SOUND (with mono limit)");
     let default_method = extract_block_after(&output, "function: default_method_dispatch");
-    assert_contain(default_method, "result: SOUND (with mono limit)");
+    assert_contain(default_method, "result: LIKELY SOUND (with mono limit)");
     let unresolved_default = extract_block_after(&output, "function: unresolved_default_dispatch");
-    assert_contain(unresolved_default, "result: SOUND (with mono limit)");
+    assert_contain(unresolved_default, "result: LIKELY SOUND (with mono limit)");
 }
 
 // Generic Monomorphization
@@ -145,5 +143,5 @@ fn generic_mono() {
     // every impl).
     assert_function_result(&output, "generic_ptr", "UNSOUND");
     let block = extract_block_after(&output, "function: generic_known_impl");
-    assert_contain(block, "result: SOUND (with mono limit)");
+    assert_contain(block, "result: LIKELY SOUND (with mono limit)");
 }

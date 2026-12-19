@@ -62,9 +62,8 @@ impl<'tcx> PathAnalyzer<'tcx> {
         }
 
         let mut graph = PathGraph::new(tcx, def_id);
-        graph.conservative_origins = true;
         graph.find_scc();
-        let mut enumerator = PathEnumerator::new(&graph);
+        let mut enumerator = PathEnumerator::new(&graph, false);
         let paths = enumerator.enumerate_paths_repeat(postfix_repeat);
 
         Some((graph, paths))

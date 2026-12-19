@@ -21,7 +21,7 @@ pub(super) fn target_prefixes(
     // A target inside a loop may be visited again.
     let terminal = edges[&target].is_empty().then_some(target.as_usize());
     let repeat = repeat_budget(graph);
-    let tree = PathEnumerator::new(graph)
+    let tree = PathEnumerator::new(graph, plan.is_some())
         .with_coverage_targets([target.as_usize()])
         .with_terminal_target(terminal)
         .with_time_budget(Some(TargetTimeBudget::new(limit::PERF_PATH_TIMEOUT_SECS)))

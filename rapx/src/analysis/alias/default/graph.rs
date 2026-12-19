@@ -93,7 +93,7 @@ impl<'tcx> AliasGraph<'tcx> {
     }
 
     pub fn enumerate_paths(&self) -> PathTree {
-        let mut enumerator = PathEnumerator::new(&self.path_graph);
+        let mut enumerator = PathEnumerator::new(&self.path_graph, false);
         enumerator.enumerate_paths()
     }
 
@@ -155,7 +155,7 @@ impl<'tcx> std::fmt::Display for AliasGraph<'tcx> {
         writeln!(f, "  def_id: {:?}", self.def_id())?;
         writeln!(f, "  values: {:?}", self.values)?;
         writeln!(f, "  cfg_blocks: {:?}", self.path_graph.cfg.blocks)?;
-        writeln!(f, "  disc_info: {:?}", self.path_graph.disc_info)?;
+        writeln!(f, "  disc_info: {:?}", self.path_graph.disc_info())?;
         write!(f, "}}")
     }
 }

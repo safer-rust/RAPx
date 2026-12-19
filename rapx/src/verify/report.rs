@@ -19,6 +19,10 @@ pub(crate) struct VerificationLimits {
 }
 
 impl VerificationLimits {
+    pub(crate) fn has_coverage_limit(&self) -> bool {
+        self.path_limited || self.loop_bounded || self.mono_limited || self.array_length_limited
+    }
+
     pub(crate) fn merge(&mut self, other: Self) {
         self.timed_out |= other.timed_out;
         self.path_limited |= other.path_limited;

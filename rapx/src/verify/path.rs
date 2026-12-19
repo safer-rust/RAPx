@@ -175,12 +175,15 @@ impl<'tcx> PathInliner<'tcx> {
             .iter()
             .filter(|location| location.caller == self.def_id)
             .map(|location| location.block.as_usize());
-        let caller_paths = PathEnumerator::new(abstract_graph.unwrap_or(&self.caller_graph))
-            .with_path_limit(self.config.path_limit())
-            .with_time_budget(self.budget)
-            .with_coverage_targets(coverage_targets)
-            .with_terminal_target(terminal_target)
-            .enumerate_paths_from(plan.entry_block(), self.allow_repeat);
+        let caller_paths = PathEnumerator::new(
+            abstract_graph.unwrap_or(&self.caller_graph),
+            abstract_graph.is_some(),
+        )
+        .with_path_limit(self.config.path_limit())
+        .with_time_budget(self.budget)
+        .with_coverage_targets(coverage_targets)
+        .with_terminal_target(terminal_target)
+        .enumerate_paths_from(plan.entry_block(), self.allow_repeat);
         if self.budget.is_some_and(TargetTimeBudget::expired) {
             let mut tree = PathTree::new();
             tree.mark_truncated();
@@ -358,7 +361,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             PathGraph::new(self.call_index.tcx(), callee)
         };
         local_graph.find_scc();
-        let local_paths = PathEnumerator::new(&local_graph)
+        let local_paths = PathEnumerator::new(&local_graph, false)
             .with_path_limit(self.limit)
             .with_time_budget(self.budget)
             .enumerate_paths_repeat(self.allow_repeat);

@@ -179,45 +179,37 @@ pub(crate) struct ConstraintSet {
 /// CFG augmented with per-block facts and discriminant metadata
 /// for path reachability analysis.
 ///
-/// `PathGraph` wraps a `ControlFlowGraph` and adds block-indexed data
-/// that track assignments, constants, and copy chains.  These are used by
-/// `check_transition` to update a set of
-/// discriminant constraints while traversing the CFG, enabling early
-/// pruning of infeasible `SwitchInt` branches during path enumeration.
+/// The graph combines per-block assignments and function-wide value sources
+/// to update constraints and prune infeasible branches during enumeration.
 #[derive(Clone)]
 pub struct PathGraph<'tcx> {
     /// Function CFG with SCC metadata attached to its blocks.
     pub cfg: ControlFlowGraph<'tcx>,
+    facts: ReachabilityFacts,
+}
+
+/// MIR facts collected once and reused for path reachability checks.
+#[derive(Clone)]
+struct ReachabilityFacts {
     /// Statement assignments and recognized value origins, indexed by MIR block.
-    pub block_info: Vec<BlockFacts>,
+    block_info: Vec<BlockFacts>,
     /// Enum discriminant sources and variant counts used to resolve switch branches.
-    pub disc_info: DiscriminantInfo,
-    /// Requires a single known definition for global origin lookup.
-    pub(crate) conservative_origins: bool,
-    /// Defers branch feasibility checks to symbolic VM replay.
-    pub(crate) abstract_paths: bool,
+    disc_info: DiscriminantInfo,
     /// Maps an encoded aggregate field to the local used to initialize it.
-    pub aggregate_field_sources: FxHashMap<usize, usize>,
-    /// Maps cast destinations to source locals that path checks can reuse.
-    pub cast_chains: FxHashMap<usize, usize>,
+    aggregate_field_sources: FxHashMap<usize, usize>,
     /// Maps a destination local to the encoded field it was copied or moved from.
-    pub field_projection_source: FxHashMap<usize, usize>,
+    field_projection_source: FxHashMap<usize, usize>,
+    /// Maps cast destinations to source locals that path checks can reuse.
+    cast_chains: FxHashMap<usize, usize>,
 }
 
 /// Scan a function's MIR and collect its per-block constant/discriminant
 /// metadata and source maps.
-#[allow(clippy::type_complexity)]
 fn build_function_info<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &Body<'tcx>,
-) -> (
-    Vec<BlockFacts>,
-    DiscriminantInfo,
-    FxHashMap<usize, usize>,
-    FxHashMap<usize, usize>,
-    FxHashMap<usize, usize>,
-) {
+) -> ReachabilityFacts {
     let basicblocks = &body.basic_blocks;
     let mut block_info = Vec::new();
     let mut disc_info = DiscriminantInfo::default();
@@ -516,13 +508,13 @@ fn build_function_info<'tcx>(
         cast_chains.remove(&dest);
     }
 
-    (
+    ReachabilityFacts {
         block_info,
         disc_info,
         aggregate_field_sources,
         field_projection_source,
         cast_chains,
-    )
+    }
 }
 
 impl<'tcx> PathGraph<'tcx> {
@@ -651,19 +643,13 @@ impl<'tcx> PathGraph<'tcx> {
         if retain_body {
             cfg.set_body_override(body.clone());
         }
-        let (block_info, disc_info, aggregate_field_sources, field_projection_source, cast_chains) =
-            build_function_info(tcx, def_id, body);
+        let facts = build_function_info(tcx, def_id, body);
+        PathGraph { cfg, facts }
+    }
 
-        PathGraph {
-            cfg,
-            block_info,
-            disc_info,
-            conservative_origins: false,
-            abstract_paths: false,
-            aggregate_field_sources,
-            field_projection_source,
-            cast_chains,
-        }
+    /// Enum discriminant sources and variant counts collected from MIR.
+    pub fn disc_info(&self) -> &DiscriminantInfo {
+        &self.facts.disc_info
     }
 
     pub fn find_scc(&mut self) {
@@ -713,7 +699,7 @@ impl<'tcx> PathGraph<'tcx> {
     /// their type through field projections in nested destructuring patterns
     /// rather than explicit construction).
     fn get_variant_count(&self, local: usize) -> Option<usize> {
-        if let Some(&count) = self.disc_info.variant_count_of.get(&local) {
+        if let Some(&count) = self.facts.disc_info.variant_count_of.get(&local) {
             return Some(count);
         }
         let body = self.cfg.body();
@@ -730,16 +716,8 @@ impl<'tcx> PathGraph<'tcx> {
     /// Check a single transition `cur -> next` for reachability and update
     /// discriminant constraints. Returns `false` if the transition is
     /// provably unreachable.
-    pub(crate) fn check_transition(&self, cur: usize, next: usize, cs: &mut ConstraintSet) -> bool {
-        if cur >= self.cfg.blocks.len() || next >= self.cfg.blocks.len() {
-            return false;
-        }
-
-        if self.abstract_paths {
-            return true;
-        }
-
-        if let Some(info) = self.block_info.get(cur) {
+    fn check_transition(&self, cur: usize, next: usize, cs: &mut ConstraintSet) -> bool {
+        if let Some(info) = self.facts.block_info.get(cur) {
             for local in &info.assigned_locals {
                 // Clear both the local and its canonical form (a loop counter
                 // `i = (_add).0` canonicalizes to `(_add, 0)`).
@@ -776,7 +754,7 @@ impl<'tcx> PathGraph<'tcx> {
             };
             if let Some(local) = assigned {
                 cs.bounds.remove(&local);
-                if let Some(block_info) = self.block_info.get(cur) {
+                if let Some(block_info) = self.facts.block_info.get(cur) {
                     if let Some(&val) = block_info
                         .origin
                         .get(&local)
@@ -835,7 +813,7 @@ impl<'tcx> PathGraph<'tcx> {
         }
 
         // Carry bounds from a field's source to the constructed aggregate field.
-        for (&encoded, &src) in &self.aggregate_field_sources {
+        for (&encoded, &src) in &self.facts.aggregate_field_sources {
             let canon = self.canonical_field(src);
             if let Some(src_bounds) = cs.bounds.get(&canon).cloned() {
                 let entry = cs.bounds.entry(encoded).or_default();
@@ -912,6 +890,7 @@ impl<'tcx> PathGraph<'tcx> {
         };
         let cond_local = p.local.as_usize();
         let Some(LocalOrigin::Expr(Expr::Cmp { op, lhs, rhs })) = self
+            .facts
             .block_info
             .iter()
             .find_map(|info| info.origin.get(&cond_local).cloned())
@@ -1007,12 +986,12 @@ impl<'tcx> PathGraph<'tcx> {
             if !seen.insert(cur) {
                 return cur;
             }
-            if let Some(&encoded) = self.field_projection_source.get(&cur) {
+            if let Some(&encoded) = self.facts.field_projection_source.get(&cur) {
                 cur = encoded;
                 continue;
             }
             let mut next: Option<usize> = None;
-            for info in &self.block_info {
+            for info in &self.facts.block_info {
                 if let Some(&src) = info.origin.get(&cur).and_then(LocalOrigin::as_copy) {
                     next = Some(src);
                     break;
@@ -1031,7 +1010,7 @@ impl<'tcx> PathGraph<'tcx> {
         {
             return Some(val);
         }
-        for info in &self.block_info {
+        for info in &self.facts.block_info {
             if let Some(&val) = info.origin.get(&local).and_then(LocalOrigin::as_const)
                 && val <= 1
             {
@@ -1085,7 +1064,7 @@ impl<'tcx> PathGraph<'tcx> {
             if let Some(v) = self.resolve_simple_bool(cur, cs) {
                 return Some(if negated { 1 - v } else { v });
             }
-            for info in &self.block_info {
+            for info in &self.facts.block_info {
                 if let Some(&src) = info.origin.get(&cur).and_then(LocalOrigin::as_copy) {
                     stack.push((src, negated));
                 }
@@ -1101,7 +1080,7 @@ impl<'tcx> PathGraph<'tcx> {
                     }
                 }
             }
-            if let Some(&src) = self.cast_chains.get(&cur) {
+            if let Some(&src) = self.facts.cast_chains.get(&cur) {
                 stack.push((src, negated));
             }
         }
@@ -1120,7 +1099,7 @@ impl<'tcx> PathGraph<'tcx> {
             TerminatorKind::SwitchInt { discr, targets } => {
                 let discr_local = discr.place().map(|p| p.local.as_usize());
                 let constraint_local = discr_local
-                    .and_then(|l| self.disc_info.source_of.get(&l).copied())
+                    .and_then(|l| self.facts.disc_info.source_of.get(&l).copied())
                     .or(discr_local);
 
                 // Collect all possible successor blocks for this switch.
@@ -1213,7 +1192,7 @@ impl<'tcx> PathGraph<'tcx> {
                 // `x == 0` switch branch (e.g. `RawVec::allocate_in`'s
                 // zero-capacity path) is pruned.
                 if let Some(discr_local) = discr_local
-                    && let Some(info) = self.block_info.get(cur)
+                    && let Some(info) = self.facts.block_info.get(cur)
                     && let Some(LocalOrigin::Expr(Expr::Cmp { op, lhs, rhs })) =
                         info.origin.get(&discr_local).cloned()
                     && matches!(
@@ -1230,7 +1209,7 @@ impl<'tcx> PathGraph<'tcx> {
                 // Try to infer the discriminant from a comparison source
                 // (e.g. `_X = Ne(ptr, 0)`) when we know whether `ptr` is null.
                 if let Some(discr_local) = discr_local
-                    && let Some(info) = self.block_info.get(cur)
+                    && let Some(info) = self.facts.block_info.get(cur)
                     && let Some(LocalOrigin::Expr(Expr::Cmp { op, lhs, rhs })) =
                         info.origin.get(&discr_local).cloned()
                     && matches!(op, BinOp::Ne | BinOp::Eq)
@@ -1298,7 +1277,7 @@ impl<'tcx> PathGraph<'tcx> {
                 // (not derived via add increments, which may be imprecise across
                 // SCC boundaries).
                 if let Some(discr_local) = discr_local
-                    && let Some(info) = self.block_info.get(cur)
+                    && let Some(info) = self.facts.block_info.get(cur)
                     && let Some(LocalOrigin::Expr(Expr::Cmp { op, lhs, rhs })) =
                         info.origin.get(&discr_local).cloned()
                     && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
@@ -1358,7 +1337,7 @@ impl<'tcx> PathGraph<'tcx> {
                 // `i < bytes.len()` on the body branch, which later prunes an
                 // infeasible `i >= bytes.len()` branch.
                 if let Some(discr_local) = discr_local
-                    && let Some(info) = self.block_info.get(cur)
+                    && let Some(info) = self.facts.block_info.get(cur)
                     && let Some(LocalOrigin::Expr(Expr::Cmp { op, lhs, rhs })) =
                         info.origin.get(&discr_local).cloned()
                     && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
@@ -1451,7 +1430,7 @@ impl<'tcx> PathGraph<'tcx> {
     }
 
     fn backprop_constraint(&self, cur: usize, local: usize, val: usize, cs: &mut ConstraintSet) {
-        let Some(info) = self.block_info.get(cur) else {
+        let Some(info) = self.facts.block_info.get(cur) else {
             return;
         };
         let mut current = local;
@@ -1467,7 +1446,7 @@ impl<'tcx> PathGraph<'tcx> {
     /// Only use a global origin when the MIR local has a single definition.
     fn unique_origin(&self, local: usize) -> Option<&LocalOrigin> {
         let mut origin = None;
-        for info in &self.block_info {
+        for info in &self.facts.block_info {
             for &assigned in &info.assigned_locals {
                 if assigned == local {
                     if origin.is_some() {
@@ -1481,18 +1460,6 @@ impl<'tcx> PathGraph<'tcx> {
             }
         }
         origin
-    }
-
-    fn candidate_origins(&self, local: usize) -> impl Iterator<Item = &LocalOrigin> {
-        let limit = if self.conservative_origins {
-            usize::from(self.unique_origin(local).is_some())
-        } else {
-            usize::MAX
-        };
-        self.block_info
-            .iter()
-            .filter_map(move |info| info.origin.get(&local))
-            .take(limit)
     }
 
     /// Recursively resolve a local's value through constraint copies,
@@ -1511,17 +1478,16 @@ impl<'tcx> PathGraph<'tcx> {
             {
                 return Some(val);
             }
-            for origin in self.candidate_origins(cur) {
-                if let Some(&src) = origin.as_copy() {
-                    stack.push(src);
-                }
-                if let Some(&val) = origin.as_const() {
-                    return Some(val);
-                }
+            let Some(origin) = self.unique_origin(cur) else {
+                continue;
+            };
+            if let Some(&src) = origin.as_copy() {
+                stack.push(src);
             }
-            if (!self.conservative_origins || self.unique_origin(cur).is_some())
-                && let Some(&cast_src) = self.cast_chains.get(&cur)
-            {
+            if let Some(&val) = origin.as_const() {
+                return Some(val);
+            }
+            if let Some(&cast_src) = self.facts.cast_chains.get(&cur) {
                 stack.push(cast_src);
             }
         }
@@ -1544,55 +1510,52 @@ impl<'tcx> PathGraph<'tcx> {
                     return val.checked_sub((-offset) as usize);
                 }
             }
-            // Follow constraint copies in any block (per-block metadata).
-            for origin in self.candidate_origins(cur) {
-                if let Some(&src) = origin.as_copy() {
-                    stack.push((src, offset));
+            let Some(origin) = self.unique_origin(cur) else {
+                continue;
+            };
+            if let Some(&src) = origin.as_copy() {
+                stack.push((src, offset));
+            }
+            if let Some(&val) = origin.as_const() {
+                if offset >= 0 {
+                    return Some(val + offset as usize);
+                } else {
+                    return val.checked_sub((-offset) as usize);
                 }
-                if let Some(&val) = origin.as_const() {
-                    if offset >= 0 {
-                        return Some(val + offset as usize);
-                    } else {
-                        return val.checked_sub((-offset) as usize);
-                    }
-                }
-                if let LocalOrigin::Expr(Expr::Add {
-                    lhs,
-                    rhs: Rhs::Const(incr_amt),
-                }) = origin
-                {
-                    stack.push((*lhs, offset + *incr_amt as isize));
-                }
-                if let LocalOrigin::Expr(Expr::Rem {
-                    src: rem_src,
-                    divisor: rem_div,
-                }) = origin
-                    && let Some(src_val) = self.resolve_local_value(*rem_src, cs)
-                {
-                    let rem = src_val % *rem_div;
-                    let result = if offset >= 0 {
-                        Some(rem + offset as usize)
-                    } else {
-                        rem.checked_sub((-offset) as usize)
-                    };
-                    if let Some(v) = result {
-                        return Some(v);
-                    }
+            }
+            if let LocalOrigin::Expr(Expr::Add {
+                lhs,
+                rhs: Rhs::Const(incr_amt),
+            }) = origin
+            {
+                stack.push((*lhs, offset + *incr_amt as isize));
+            }
+            if let LocalOrigin::Expr(Expr::Rem {
+                src: rem_src,
+                divisor: rem_div,
+            }) = origin
+                && let Some(src_val) = self.resolve_local_value(*rem_src, cs)
+            {
+                let rem = src_val % *rem_div;
+                let result = if offset >= 0 {
+                    Some(rem + offset as usize)
+                } else {
+                    rem.checked_sub((-offset) as usize)
+                };
+                if let Some(v) = result {
+                    return Some(v);
                 }
             }
             // Follow global cast chains.
-            if (!self.conservative_origins || self.unique_origin(cur).is_some())
-                && let Some(&cast_src) = self.cast_chains.get(&cur)
-            {
+            if let Some(&cast_src) = self.facts.cast_chains.get(&cur) {
                 stack.push((cast_src, offset));
             }
             // Follow field projection -> aggregate source.
-            if (!self.conservative_origins || self.unique_origin(cur).is_some())
-                && let Some(&encoded) = self.field_projection_source.get(&cur)
+            if let Some(&encoded) = self.facts.field_projection_source.get(&cur)
                 && let Some((agg_local, field_idx)) = decode_aggregate_field(encoded)
             {
                 let key = encode_aggregate_field(agg_local, field_idx);
-                if let Some(&source) = self.aggregate_field_sources.get(&key) {
+                if let Some(&source) = self.facts.aggregate_field_sources.get(&key) {
                     stack.push((source, offset));
                 }
             }
@@ -1662,12 +1625,12 @@ impl<'tcx> PathGraph<'tcx> {
             {
                 return true;
             }
-            for info in &self.block_info {
+            for info in &self.facts.block_info {
                 if let Some(&src) = info.origin.get(&cur).and_then(LocalOrigin::as_copy) {
                     stack.push(src);
                 }
             }
-            if let Some(&cast_src) = self.cast_chains.get(&cur) {
+            if let Some(&cast_src) = self.facts.cast_chains.get(&cur) {
                 stack.push(cast_src);
             }
         }
@@ -1687,12 +1650,12 @@ impl<'tcx> PathGraph<'tcx> {
             {
                 return true;
             }
-            for info in &self.block_info {
+            for info in &self.facts.block_info {
                 if let Some(&src) = info.origin.get(&cur).and_then(LocalOrigin::as_copy) {
                     stack.push(src);
                 }
             }
-            if let Some(&cast_src) = self.cast_chains.get(&cur) {
+            if let Some(&cast_src) = self.facts.cast_chains.get(&cur) {
                 stack.push(cast_src);
             }
         }
@@ -1755,7 +1718,7 @@ impl ConstraintHash {
         let mut constraints: ConstraintSet = ConstraintSet::default();
 
         for &block in path.iter() {
-            if let Some(info) = graph.block_info.get(block) {
+            if let Some(info) = graph.facts.block_info.get(block) {
                 for local in &info.assigned_locals {
                     if let Some(&src) = info.origin.get(local).and_then(LocalOrigin::as_copy) {
                         if let Some(&src_val) = constraints.consts.get(&src) {
@@ -1810,6 +1773,8 @@ impl ConstraintHash {
 /// verification composes paths across calls.
 pub struct PathEnumerator<'g, 'tcx> {
     graph: &'g PathGraph<'tcx>,
+    /// Leave feasibility to symbolic replay when enumerating a loop summary CFG.
+    defer_feasibility_checks: bool,
     path_limit: usize,
     path_count: usize,
     time_budget: Option<TargetTimeBudget>,
@@ -1824,9 +1789,10 @@ pub struct PathEnumerator<'g, 'tcx> {
 }
 
 impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
-    pub fn new(graph: &'g PathGraph<'tcx>) -> Self {
+    pub fn new(graph: &'g PathGraph<'tcx>, defer_feasibility_checks: bool) -> Self {
         PathEnumerator {
             graph,
+            defer_feasibility_checks,
             path_limit: crate::limit::PATH_LIMIT,
             path_count: 0,
             time_budget: None,
@@ -1838,6 +1804,13 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             covered_prefixes: FxHashSet::default(),
             stop_on_truncation: false,
         }
+    }
+
+    fn check_transition(&self, cur: usize, next: usize, cs: &mut ConstraintSet) -> bool {
+        let block_count = self.graph.cfg.blocks.len();
+        cur < block_count
+            && next < block_count
+            && (self.defer_feasibility_checks || self.graph.check_transition(cur, next, cs))
     }
 
     pub fn with_path_limit(mut self, limit: usize) -> Self {
@@ -2031,9 +2004,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             if !self.loop_bounded {
                 self.loop_bounded = self.graph.cfg_block(cur).next.iter().any(|&next| {
                     (!record_exit || next == scc.enter || scc.nodes.contains(&next))
-                        && self
-                            .graph
-                            .check_transition(cur, next, &mut constraints.clone())
+                        && self.check_transition(cur, next, &mut constraints.clone())
                 });
             }
             return;
@@ -2062,10 +2033,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 let mut child_constraints = constraints.clone();
                 let mut reachable = true;
                 for pair in child_path.blocks.windows(2) {
-                    if !self
-                        .graph
-                        .check_transition(pair[0], pair[1], &mut child_constraints)
-                    {
+                    if !self.check_transition(pair[0], pair[1], &mut child_constraints) {
                         reachable = false;
                         break;
                     }
@@ -2080,11 +2048,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 let mut branch_counts = segment_counts.clone();
                 for &next in &child_path.exit_successors {
                     let mut next_constraints = child_constraints.clone();
-                    if !self.graph.check_transition(
-                        *path.last().unwrap(),
-                        next,
-                        &mut next_constraints,
-                    ) {
+                    if !self.check_transition(*path.last().unwrap(), next, &mut next_constraints) {
                         continue;
                     }
                     path.push(next);
@@ -2117,10 +2081,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 continue;
             }
             let mut next_constraints = constraints.clone();
-            if !self
-                .graph
-                .check_transition(cur, next, &mut next_constraints)
-            {
+            if !self.check_transition(cur, next, &mut next_constraints) {
                 continue;
             }
             let mut branch_counts = saved_counts.clone();
@@ -2193,10 +2154,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 let mut reachable = true;
                 if seg.blocks.len() > 1 {
                     for pair in seg.blocks.windows(2) {
-                        if !self
-                            .graph
-                            .check_transition(pair[0], pair[1], &mut seg_constraints)
-                        {
+                        if !self.check_transition(pair[0], pair[1], &mut seg_constraints) {
                             reachable = false;
                             break;
                         }
@@ -2223,7 +2181,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 } else {
                     for &next in &seg.exit_successors {
                         let mut next_constraints = seg_constraints.clone();
-                        if !self.graph.check_transition(
+                        if !self.check_transition(
                             *path.last().unwrap(),
                             next,
                             &mut next_constraints,
@@ -2260,10 +2218,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 break;
             }
             let mut next_constraints = cs.clone();
-            if !self
-                .graph
-                .check_transition(current, next, &mut next_constraints)
-            {
+            if !self.check_transition(current, next, &mut next_constraints) {
                 continue;
             }
             path.push(next);

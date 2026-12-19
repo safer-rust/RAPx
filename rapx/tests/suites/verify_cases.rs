@@ -14,8 +14,6 @@ fn linked_list_nonnull() {
         "LinkedList::<T>::new",
         "LinkedList::<T>::len",
         "LinkedList::<T>::is_empty",
-        "LinkedList::<T>::clear",
-        "LinkedList::<T>::from_vec",
         "LinkedList::<T>::push_back",
         "LinkedList::<T>::pop_front",
         "LinkedList::<T>::pop_back",
@@ -26,6 +24,8 @@ fn linked_list_nonnull() {
     ] {
         assert_function_result(&output, func, "SOUND");
     }
+    assert_function_result(&output, "LinkedList::<T>::clear", "LIKELY SOUND (with loop bound)");
+    assert_function_result(&output, "LinkedList::<T>::from_vec", "LIKELY SOUND");
 }
 
 // ================ LinkedList RawPtr Sound ================
@@ -39,7 +39,6 @@ fn linked_list_rawptr() {
         "LinkedList::<T>::push_back",
         "LinkedList::<T>::pop_front",
         "LinkedList::<T>::pop_back",
-        "LinkedList::<T>::from_vec",
         "LinkedList::<T: Copy>::front_copy",
         "LinkedList::<T: Copy>::back_copy",
         "LinkedList::<T: Copy>::front_mut_copy",
@@ -47,6 +46,7 @@ fn linked_list_rawptr() {
     ] {
         assert_function_result(&output, func, "SOUND");
     }
+    assert_function_result(&output, "LinkedList::<T>::from_vec", "LIKELY SOUND (with path limit, loop bound)");
     // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still
     // points to the freed node, and dropping the list then reads it. This
     // was missed while `Node<T>` counted as a zero-sized type.
@@ -313,7 +313,7 @@ fn hashmap() {
 #[test]
 fn bump_allocator() {
     let output = run_with_args("verify_cases/allocators/bump_allocator", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "BumpAllocator::new", "SOUND");
+    assert_function_result(&output, "BumpAllocator::new", "LIKELY SOUND (with loop bound)");
     assert_function_result(&output, "BumpAllocator::alloc", "SOUND");
     assert_function_result(&output, "BumpAllocator::reset", "SOUND");
 }

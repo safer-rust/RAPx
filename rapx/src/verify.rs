@@ -345,6 +345,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         let target_count = function_attempts.len();
         crate::util::dashboard::summary::record(&[
             ("SOUND verdicts", 0),
+            ("LIKELY SOUND verdicts", 0),
             ("UNSOUND verdicts", 0),
             ("UNKNOWN verdicts", 0),
             ("Timed-out verdicts", 0),
@@ -411,7 +412,7 @@ impl<'tcx> VerifyDriver<'tcx> {
 
             if all_results.is_empty()
                 && generic_failures.is_empty()
-                && !limits.path_limited
+                && !limits.has_coverage_limit()
                 && !limits.timed_out
             {
                 if !has_obligations {

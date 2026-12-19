@@ -105,7 +105,7 @@ fn loop_ensures_init_summary() {
         // The call uses a summary, while the function-exit invariant still unrolls the loop.
         (
             "full_slice",
-            "SOUND (with loop bound, assumed loop contract)",
+            "LIKELY SOUND (with loop bound, assumed loop contract)",
         ),
     ] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
@@ -249,7 +249,7 @@ fn verify_loop_init_contracts() {
         "read_then_append",
     ] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "SOUND");
+        assert_successful_verdict(&output, function);
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "loop contract proof: SOUND");
         assert_contain(proof, "proved ensures");
@@ -309,7 +309,11 @@ fn loop_invariant_symbolic_range() {
         "get_disjoint_unchecked_mut",
         &["verify", "--mode", "targeted", "--array-length-limit", "2"],
     );
-    assert_function_result(&output, "get_disjoint_unchecked_mut", "SOUND");
+    assert_function_result(
+        &output,
+        "get_disjoint_unchecked_mut",
+        "LIKELY SOUND (with loop bound, array length limit, assumed loop contract)",
+    );
     let checkpoint = |name: &str| {
         output
             .split("unsafe checkpoint:")

@@ -494,7 +494,6 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
         crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
         rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
     } else if failed == 0 && unknown == 0 {
-        crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
         let mut labels = Vec::new();
         if limits.path_limited {
             labels.push("path limit");
@@ -511,10 +510,16 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
         if limits.assumed_loop_contract {
             labels.push("assumed loop contract");
         }
-        if labels.is_empty() {
-            rap_info!(green, "  result: SOUND");
+        if limits.has_coverage_limit() {
+            crate::util::dashboard::summary::record(&[("LIKELY SOUND verdicts", 1)]);
+            rap_warn!("  result: LIKELY SOUND (with {})", labels.join(", "));
         } else {
-            rap_info!(green, "  result: SOUND (with {})", labels.join(", "));
+            crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
+            if labels.is_empty() {
+                rap_info!(green, "  result: SOUND");
+            } else {
+                rap_info!(green, "  result: SOUND (with {})", labels.join(", "));
+            }
         }
     } else if failed > 0 {
         crate::util::dashboard::summary::record(&[("UNSOUND verdicts", 1)]);

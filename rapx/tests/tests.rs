@@ -206,6 +206,15 @@ fn assert_function_result(output: &str, function: &str, result_pat: &str) {
     );
 }
 
+fn assert_successful_verdict(output: &str, function: &str) {
+    assert_contain(output, &format!("function: {function}"));
+    let block = extract_block_after(output, &format!("function: {function}"));
+    assert!(
+        block.contains("result: SOUND") || block.contains("result: LIKELY SOUND"),
+        "Expected SOUND or LIKELY SOUND for {function}\nBlock:\n{block}"
+    );
+}
+
 /// Like assert_unproved_exclusive but expects a different result string (e.g. "HAZARD").
 fn assert_unproved_exclusive_with_result(
     output: &str,
@@ -309,7 +318,7 @@ const CMD_VERIFY_REPEAT_2: &[&str] = &[
 macro_rules! verify_sound {
     ($dir:literal, $func:literal) => {{
         let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-        $crate::assert_function_result(&output, $func, "SOUND");
+        $crate::assert_successful_verdict(&output, $func);
     }};
 }
 
@@ -343,7 +352,7 @@ macro_rules! unsound_tests {
 }
 
 /// Declare one test per entry that runs `verify` once on `dir` and asserts
-/// every listed function is SOUND. Use for a fixture holding several sound
+/// every listed function's checked paths pass. Use for a fixture holding several sound
 /// functions, so it is verified once instead of once per function.
 macro_rules! sound_tests_multi {
     ($($name:ident: $dir:literal => [$($func:literal),+ $(,)?]),+ $(,)?) => {
@@ -352,7 +361,7 @@ macro_rules! sound_tests_multi {
             fn $name() {
                 let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
                 $(
-                    $crate::assert_function_result(&output, $func, "SOUND");
+                    $crate::assert_successful_verdict(&output, $func);
                 )+
             }
         )+
