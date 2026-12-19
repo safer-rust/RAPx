@@ -60,7 +60,7 @@ pub fn format_path_annotated(path: &[usize], graph: &PathGraph<'_>) -> String {
 pub struct PathTree {
     root: Option<PathNode>,
     /// Maps global block IDs in inlined paths to (function, local MIR block index).
-    inlined_block: Vec<(DefId, usize)>,
+    inline_block_mapping: Vec<(DefId, usize)>,
     /// Argument and return bindings for callee entry blocks.
     call_bindings: FxHashMap<usize, CallBinding>,
     /// Parent entry block of each callee entry block.
@@ -105,7 +105,7 @@ impl PathTree {
     pub fn new() -> Self {
         PathTree {
             root: None,
-            inlined_block: Vec::new(),
+            inline_block_mapping: Vec::new(),
             call_bindings: FxHashMap::default(),
             call_parents: FxHashMap::default(),
             expanded_call_blocks: FxHashSet::default(),
@@ -145,7 +145,7 @@ impl PathTree {
 
     pub fn filter_paths(&self, keep: impl Fn(&[usize]) -> bool) -> Self {
         let mut filtered = Self::new();
-        filtered.inlined_block = self.inlined_block.clone();
+        filtered.inline_block_mapping = self.inline_block_mapping.clone();
         filtered.call_bindings = self.call_bindings.clone();
         filtered.call_parents = self.call_parents.clone();
         filtered.expanded_call_blocks = self.expanded_call_blocks.clone();
@@ -172,7 +172,7 @@ impl PathTree {
         parents: FxHashMap<usize, usize>,
         expanded_calls: FxHashSet<usize>,
     ) {
-        self.inlined_block = map;
+        self.inline_block_mapping = map;
         self.call_bindings = bindings;
         self.call_parents = parents;
         self.expanded_call_blocks = expanded_calls;
@@ -181,12 +181,12 @@ impl PathTree {
     /// Resolve `block` to `(def_id, local_index)`, or `None` for single-function
     /// trees (where `block` is already a local index of the single function).
     pub fn block_fn_of(&self, block: usize) -> Option<(DefId, usize)> {
-        self.inlined_block.get(block).copied()
+        self.inline_block_mapping.get(block).copied()
     }
 
     /// All `(def_id, local_index)` entries, indexed by global block number.
     pub fn block_fns(&self) -> &[(DefId, usize)] {
-        &self.inlined_block
+        &self.inline_block_mapping
     }
 
     /// Argument and return binding for a callee entry block.
@@ -302,7 +302,7 @@ impl PathTree {
     /// still resolves inlined-callee blocks.
     pub fn subtree_to(&self, target_block: usize) -> PathTree {
         let mut sub = PathTree::new();
-        sub.inlined_block = self.inlined_block.clone();
+        sub.inline_block_mapping = self.inline_block_mapping.clone();
         sub.call_bindings = self.call_bindings.clone();
         sub.call_parents = self.call_parents.clone();
         sub.expanded_call_blocks = self.expanded_call_blocks.clone();
