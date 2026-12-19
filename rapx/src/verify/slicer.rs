@@ -433,7 +433,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 // the callee's statements are already sliced via the path, so
                 // treating the call as atomic would double-count it.
                 let node_items_start = items.len();
-                if !tree.is_expanded_call(node.block) || tree.call_binding(child.block).is_none() {
+                if !tree.is_inlined_call_edge(node.block, child.block) {
                     // The successor this path takes out of `node` (only used for
                     // `SwitchInt`, whose branch is resolved here rather than by
                     // the forward VM). `child.block` is a global index; map back

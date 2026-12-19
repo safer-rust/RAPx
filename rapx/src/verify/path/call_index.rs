@@ -69,20 +69,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
         if self.trait_impl_limited {
             tree.mark_trait_impl_limited();
         }
-        let mut parents = FxHashMap::default();
-        for (&call_block, entries) in &self.entries {
-            let parent = call_block - self.blocks[call_block].1;
-            for &entry in entries {
-                parents.insert(entry, parent);
-            }
-        }
-        let expanded_calls = self.entries.keys().copied().collect();
-        tree.set_block_metadata(
-            self.blocks.clone(),
-            self.bindings.clone(),
-            parents,
-            expanded_calls,
-        );
+        tree.set_block_metadata(self.blocks.clone(), self.bindings.clone());
     }
 
     pub(crate) fn blocks(&self) -> &[(DefId, usize)] {
@@ -166,26 +153,21 @@ impl<'tcx> CallSiteIndex<'tcx> {
         Some(block - local + target.as_usize())
     }
 
-    fn call_chain_contains(
-        &self,
-        block: usize,
-        callee: DefId,
-        parent_of_entry: &FxHashMap<usize, usize>,
-    ) -> bool {
+    fn call_chain_contains(&self, block: usize, callee: DefId) -> bool {
         let mut entry = block - self.blocks[block].1;
         loop {
             if self.blocks[entry].0 == callee {
                 return true;
             }
-            let Some(&parent) = parent_of_entry.get(&entry) else {
+            let Some(binding) = self.bindings.get(&entry) else {
                 return false;
             };
-            entry = parent - self.blocks[parent].1;
+            let call_block = binding.call_block;
+            entry = call_block - self.blocks[call_block].1;
         }
     }
 
     pub(crate) fn collect(&mut self, budget: Option<crate::limit::TargetTimeBudget>) {
-        let mut parent_of_entry: FxHashMap<usize, usize> = FxHashMap::default();
         let mut next_block = 0;
         loop {
             let block_count = self.blocks.len();
@@ -293,11 +275,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                                 for candidate in
                                     candidates.into_iter().take(self.config.trait_impl_limit())
                                 {
-                                    if !self.call_chain_contains(
-                                        block,
-                                        candidate.def_id,
-                                        &parent_of_entry,
-                                    ) {
+                                    if !self.call_chain_contains(block, candidate.def_id) {
                                         pending.push((block, candidate.def_id, candidate.instance));
                                     }
                                 }
@@ -395,7 +373,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     });
                 if crate::def_ids::intrinsic_api::is_intrinsic(self.tcx, callee)
                     || !self.tcx.is_mir_available(callee)
-                    || self.call_chain_contains(block, callee, &parent_of_entry)
+                    || self.call_chain_contains(block, callee)
                     || (crate::verify::call_summary::effects::has_registered_effect(
                         self.tcx,
                         Some(callee),
@@ -436,11 +414,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 if budget.is_some_and(crate::limit::TargetTimeBudget::expired) {
                     return;
                 }
-                let entry = self.blocks.len();
                 self.insert(block, callee, instance);
-                if self.blocks.len() > entry {
-                    parent_of_entry.insert(entry, block);
-                }
             }
         }
         for entries in self.entries.values_mut() {
@@ -481,6 +455,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
             })
             .collect();
         let binding = CallBinding {
+            call_block,
             args,
             dest_local: destination.local.as_usize(),
         };
