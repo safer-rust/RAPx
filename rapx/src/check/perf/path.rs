@@ -3,11 +3,8 @@
 use crate::analysis::path::graph::{PathEnumerator, PathGraph};
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::limit::{self, TargetTimeBudget};
-use rustc_hir::def_id::DefId;
-use rustc_middle::{
-    mir::{BasicBlock, Body, START_BLOCK},
-    ty::TyCtxt,
-};
+use crate::verify::loop_contract::LoopPlan;
+use rustc_middle::mir::{BasicBlock, Body, START_BLOCK};
 
 pub(super) struct TargetPrefix {
     pub blocks: Vec<BasicBlock>,
@@ -15,19 +12,16 @@ pub(super) struct TargetPrefix {
     pub cutoff: bool,
 }
 
-pub(super) fn target_prefixes<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    body: &Body<'tcx>,
+pub(super) fn target_prefixes(
+    graph: &PathGraph<'_>,
     target: BasicBlock,
+    plan: Option<&LoopPlan<'_>>,
 ) -> Option<Vec<TargetPrefix>> {
-    let edges = edges_to(body, target);
+    let edges = edges_to(graph.cfg.body(), target, plan);
     // A target inside a loop may be visited again.
     let terminal = edges[&target].is_empty().then_some(target.as_usize());
-    let mut graph = PathGraph::new_with_body(tcx, def_id, body);
-    graph.find_scc();
-    let repeat = repeat_budget(&graph);
-    let tree = PathEnumerator::new(&graph)
+    let repeat = repeat_budget(graph);
+    let tree = PathEnumerator::new(graph)
         .with_coverage_targets([target.as_usize()])
         .with_terminal_target(terminal)
         .with_time_budget(Some(TargetTimeBudget::new(limit::PERF_PATH_TIMEOUT_SECS)))
@@ -66,12 +60,28 @@ pub(super) fn target_prefixes<'tcx>(
 }
 
 /// Follow predecessors backwards, retaining the forward edges that can reach `target`.
-fn edges_to(body: &Body<'_>, target: BasicBlock) -> FxHashMap<BasicBlock, FxHashSet<BasicBlock>> {
+fn edges_to(
+    body: &Body<'_>,
+    target: BasicBlock,
+    plan: Option<&LoopPlan<'_>>,
+) -> FxHashMap<BasicBlock, FxHashSet<BasicBlock>> {
+    let mut summarized = FxHashSet::default();
+    let mut exit_preds: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    for (header, exit) in plan.into_iter().flat_map(LoopPlan::exit_edges) {
+        summarized.insert(header);
+        exit_preds.entry(exit).or_default().push(header);
+    }
     let mut edges = FxHashMap::default();
     edges.insert(target, FxHashSet::default());
     let mut pending = vec![target];
     while let Some(bb) = pending.pop() {
-        for &pred in &body.basic_blocks.predecessors()[bb] {
+        // Mirror the replacement of summarized headers and retain the raw MIR
+        // predecessors elsewhere so omitted edges still count as cutoffs.
+        let predecessors = body.basic_blocks.predecessors()[bb]
+            .iter()
+            .filter(|pred| !summarized.contains(pred))
+            .chain(exit_preds.get(&bb).into_iter().flatten());
+        for &pred in predecessors {
             let successors = edges.entry(pred).or_insert_with(|| {
                 pending.push(pred);
                 FxHashSet::default()

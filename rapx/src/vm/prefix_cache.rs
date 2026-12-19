@@ -3,14 +3,17 @@
 use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::BasicBlock;
+use rustc_middle::{
+    mir::{BasicBlock, Local},
+    ty::Ty,
+};
 
 use crate::analysis::path::CallArg;
 use crate::compat::FxHashMap;
 use crate::contract::Property;
 use crate::limit::VM_CACHE_MAX_ENTRIES;
 
-use super::{RelevantItem, VmExecutor, outcome::ExecutionOutcome};
+use super::{LoopContractStep, RelevantItem, VmExecutor, outcome::ExecutionOutcome};
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) enum PrefixItemKey<'tcx> {
@@ -18,6 +21,11 @@ pub(crate) enum PrefixItemKey<'tcx> {
     EntryFacts(Vec<Property<'tcx>>),
     /// SafeDrop states with memory-event recording enabled.
     MemoryEvents,
+    LoopContract(LoopContractStep<'tcx>),
+    LoopBufferWrite(Local, Local, Ty<'tcx>, bool),
+    LoopBufferLen(Local, Local),
+    LoopBufferRead(Local, Local, Ty<'tcx>),
+    LoopScalarLoad(Local),
     /// Function, MIR block, and statement index.
     Statement(DefId, BasicBlock, usize),
     /// Function, MIR block, and selected successor.
@@ -114,6 +122,22 @@ pub(crate) fn item_keys<'tcx>(items: &[RelevantItem<'tcx>]) -> Vec<PrefixItemKey
     items
         .iter()
         .map(|item| match item {
+            RelevantItem::LoopContract(step) => PrefixItemKey::LoopContract(step.clone()),
+            RelevantItem::LoopBufferWrite {
+                buffer,
+                index,
+                element,
+                initialized,
+            } => PrefixItemKey::LoopBufferWrite(*buffer, *index, *element, *initialized),
+            RelevantItem::LoopBufferRead {
+                buffer,
+                index,
+                element,
+            } => PrefixItemKey::LoopBufferRead(*buffer, *index, *element),
+            RelevantItem::LoopScalarLoad { dest } => PrefixItemKey::LoopScalarLoad(*dest),
+            RelevantItem::LoopBufferLen { buffer, dest } => {
+                PrefixItemKey::LoopBufferLen(*buffer, *dest)
+            }
             RelevantItem::Statement {
                 def_id,
                 block,

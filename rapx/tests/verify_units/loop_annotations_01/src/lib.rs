@@ -4,6 +4,11 @@
 use std::mem::MaybeUninit;
 
 pub mod disjoint_indices;
+pub mod exit_effect;
+pub mod induction;
+pub mod init_effect;
+pub mod memory_induction;
+pub mod multi_exit;
 pub mod reverse_index;
 pub mod shift;
 pub mod subtraction;

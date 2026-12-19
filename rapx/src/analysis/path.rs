@@ -71,6 +71,7 @@ pub struct PathTree {
     /// Set when enumeration stopped at a path or depth limit, so the tree
     /// holds only some of the paths.
     truncated: bool,
+    loop_bounded: bool,
     trait_impl_limited: bool,
 }
 
@@ -111,6 +112,7 @@ impl PathTree {
             call_parents: FxHashMap::default(),
             expanded_call_blocks: FxHashSet::default(),
             truncated: false,
+            loop_bounded: false,
             trait_impl_limited: false,
         }
     }
@@ -121,6 +123,14 @@ impl PathTree {
 
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    pub(crate) fn is_loop_bounded(&self) -> bool {
+        self.loop_bounded
+    }
+
+    pub(crate) fn mark_loop_bounded(&mut self) {
+        self.loop_bounded = true;
     }
 
     pub fn is_trait_impl_limited(&self) -> bool {
@@ -146,6 +156,7 @@ impl PathTree {
         filtered.call_parents = self.call_parents.clone();
         filtered.expanded_call_blocks = self.expanded_call_blocks.clone();
         filtered.truncated = self.truncated;
+        filtered.loop_bounded = self.loop_bounded;
         filtered.trait_impl_limited = self.trait_impl_limited;
         for path in self.to_vecs() {
             if keep(&path) {
@@ -308,6 +319,7 @@ impl PathTree {
         sub.call_parents = self.call_parents.clone();
         sub.expanded_call_blocks = self.expanded_call_blocks.clone();
         sub.truncated = self.truncated;
+        sub.loop_bounded = self.loop_bounded;
         sub.trait_impl_limited = self.trait_impl_limited;
         let _ = self.walk_prefixes(target_block, &mut |prefix| {
             sub.insert(prefix);

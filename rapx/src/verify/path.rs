@@ -29,18 +29,29 @@ use crate::analysis::path::{
     PathTree,
     graph::{PathEnumerator, PathGraph},
 };
-use crate::compat::FxHashMap;
+use crate::compat::{FxHashMap, FxHashSet};
 use crate::limit::TargetTimeBudget;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::verify::{checkpoint::CheckpointLocation, config::VerifyConfig};
+use crate::contract::loop_annotations::LoopAnnotations;
+use crate::verify::{
+    checkpoint::{Checkpoint, CheckpointLocation},
+    config::{PostfixRepeat, VerifyConfig},
+    loop_contract::{LoopPlan, LoopProofStatuses},
+};
 
 /// Instantiated MIR bodies for direct generic callees.
 pub(crate) type CalleeBodies<'tcx> = FxHashMap<DefId, &'tcx Body<'tcx>>;
 
 /// Entry-local paths and truncation flags for one fixed body and repeat limit.
-type CalleePathCache = FxHashMap<usize, (Rc<Vec<Vec<usize>>>, bool)>;
+type CalleePathCache = FxHashMap<usize, CalleePaths>;
+
+struct CalleePaths {
+    paths: Rc<Vec<Vec<usize>>>,
+    truncated: bool,
+    loop_bounded: bool,
+}
 
 /// Builds verification paths by expanding selected calls into callee paths.
 ///
@@ -97,33 +108,84 @@ impl<'tcx> PathInliner<'tcx> {
     }
 
     pub(crate) fn run(&mut self) -> PathTree {
-        self.extract_paths(&[], None)
+        self.extract_paths(&[], None, None, 0)
     }
 
     pub(crate) fn run_with_bodies(
         &mut self,
         checkpoints: &[CheckpointLocation],
         terminal_target: Option<usize>,
-    ) -> (PathTree, CalleeBodies<'tcx>, EntryBodies<'tcx>) {
-        let tree = self.extract_paths(checkpoints, terminal_target);
-        (tree, self.callee_bodies.clone(), self.entry_bodies.clone())
+        annotations: &LoopAnnotations<'tcx>,
+        proofs: &LoopProofStatuses,
+        loop_checkpoint: Option<&Checkpoint<'tcx>>,
+    ) -> (
+        PathTree,
+        CalleeBodies<'tcx>,
+        EntryBodies<'tcx>,
+        LoopPlan<'tcx>,
+    ) {
+        let (graph, mut plan) = terminal_target
+            .filter(|_| matches!(self.config.postfix_repeat, PostfixRepeat::Auto))
+            .and_then(|target| {
+                LoopPlan::prepare(
+                    &self.caller_graph,
+                    annotations,
+                    proofs,
+                    target,
+                    loop_checkpoint,
+                )
+            })
+            .map_or_else(
+                || (None, LoopPlan::default()),
+                |(graph, plan)| (Some(graph), plan),
+            );
+        let tree = self.extract_paths(
+            checkpoints,
+            terminal_target,
+            graph.as_ref(),
+            plan.entry_block(),
+        );
+        if let Some(target) = terminal_target
+            && !plan.exits.is_empty()
+        {
+            let mut used = FxHashSet::default();
+            for path in tree.iter() {
+                if let Some(end) = path.iter().rposition(|&block| block == target) {
+                    used.extend(
+                        path[..=end]
+                            .windows(2)
+                            .map(|edge| (edge[0], edge[1]))
+                            .filter(|edge| plan.exits.contains_key(edge)),
+                    );
+                }
+            }
+            plan.exits.retain(|edge, _| used.contains(edge));
+        }
+        (
+            tree,
+            self.callee_bodies.clone(),
+            self.entry_bodies.clone(),
+            plan,
+        )
     }
 
     fn extract_paths(
         &mut self,
         checkpoints: &[CheckpointLocation],
         terminal_target: Option<usize>,
+        abstract_graph: Option<&PathGraph<'tcx>>,
+        start: usize,
     ) -> PathTree {
         let coverage_targets = checkpoints
             .iter()
             .filter(|location| location.caller == self.def_id)
             .map(|location| location.block.as_usize());
-        let caller_paths = PathEnumerator::new(&self.caller_graph)
+        let caller_paths = PathEnumerator::new(abstract_graph.unwrap_or(&self.caller_graph))
             .with_path_limit(self.config.path_limit())
             .with_time_budget(self.budget)
             .with_coverage_targets(coverage_targets)
             .with_terminal_target(terminal_target)
-            .enumerate_paths_repeat(self.allow_repeat);
+            .enumerate_paths_from(start, self.allow_repeat);
         if self.budget.is_some_and(TargetTimeBudget::expired) {
             let mut tree = PathTree::new();
             tree.mark_truncated();
@@ -150,6 +212,7 @@ struct PathComposer<'g, 'tcx> {
     limit: usize,
     cache: &'g mut CalleePathCache,
     truncated: bool,
+    loop_bounded: bool,
     budget: Option<TargetTimeBudget>,
 }
 
@@ -167,6 +230,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             limit: path_limit,
             cache,
             truncated: false,
+            loop_bounded: false,
             budget,
         }
     }
@@ -223,6 +287,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         {
             result.mark_truncated();
         }
+        if self.loop_bounded || caller_paths.is_loop_bounded() {
+            result.mark_loop_bounded();
+        }
         result
     }
 
@@ -268,12 +335,14 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
     }
 
     fn callee_paths(&mut self, entry: usize) -> Rc<Vec<Vec<usize>>> {
-        if let Some((paths, truncated)) = self.cache.get(&entry) {
-            self.truncated |= truncated;
-            return Rc::clone(paths);
+        if let Some(cached) = self.cache.get(&entry) {
+            self.truncated |= cached.truncated;
+            self.loop_bounded |= cached.loop_bounded;
+            return Rc::clone(&cached.paths);
         }
-        // Cache this callee's truncation independently of earlier caller paths.
-        let previous_truncated = std::mem::replace(&mut self.truncated, false);
+        // Cache this callee's limits independently of earlier caller paths.
+        let previous_truncated = std::mem::take(&mut self.truncated);
+        let previous_loop_bound = std::mem::take(&mut self.loop_bounded);
         let callee = self.call_index.blocks()[entry].0;
         let body = self.call_index.body(entry);
         let mut local_graph = if self.call_index.has_body_override(entry) {
@@ -287,6 +356,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             .with_time_budget(self.budget)
             .enumerate_paths_repeat(self.allow_repeat);
         self.truncated |= local_paths.is_truncated();
+        self.loop_bounded |= local_paths.is_loop_bounded();
         let mut result = Vec::new();
         for path in local_paths.to_vecs() {
             if self.budget.is_some_and(TargetTimeBudget::expired) {
@@ -309,9 +379,16 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             }
         }
         let result = Rc::new(result);
-        self.cache
-            .insert(entry, (Rc::clone(&result), self.truncated));
+        self.cache.insert(
+            entry,
+            CalleePaths {
+                paths: Rc::clone(&result),
+                truncated: self.truncated,
+                loop_bounded: self.loop_bounded,
+            },
+        );
         self.truncated |= previous_truncated;
+        self.loop_bounded |= previous_loop_bound;
         result
     }
 }

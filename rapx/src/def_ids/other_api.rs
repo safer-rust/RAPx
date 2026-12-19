@@ -15,6 +15,31 @@ use crate::def_ids::lang_api;
 
 use super::{diagnostic_api, is_std_api, type_ids};
 
+/// Standard constructors that build a MaybeUninit value without accessing external storage.
+pub(crate) fn is_maybe_uninit_constructor(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.opt_item_name(id)
+        .is_some_and(|name| matches!(name.as_str(), "new" | "uninit"))
+        && is_maybe_uninit_method(tcx, id)
+}
+
+/// Standard borrowing conversion from MaybeUninit<T> to &T.
+pub(crate) fn is_maybe_uninit_assume_init_ref(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.opt_item_name(id)
+        .is_some_and(|name| name.as_str() == "assume_init_ref")
+        && is_maybe_uninit_method(tcx, id)
+}
+
+fn is_maybe_uninit_method(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    is_std_api(tcx, id)
+        && tcx.inherent_impl_of_assoc(id).is_some_and(|impl_id| {
+            tcx.type_of(impl_id)
+                .instantiate_identity()
+                .skip_norm_wip()
+                .ty_adt_def()
+                .is_some_and(|adt| type_ids::is_maybe_uninit_type(adt.did()))
+        })
+}
+
 /// Standard `Vec::insert` and `Vec::remove`, whose index is the second argument.
 pub(crate) fn is_vec_indexed_shift(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.opt_item_name(did).is_some_and(|name| {
@@ -62,6 +87,26 @@ pub(crate) fn is_vec_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
                 .ty_adt_def()
                 .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
         })
+}
+
+/// The standard slice's inherent `len` method, excluding user-defined lookalikes.
+pub(crate) fn is_slice_len(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    if !is_std_api(tcx, did)
+        || !tcx
+            .opt_item_name(did)
+            .is_some_and(|name| name.as_str() == "len")
+    {
+        return false;
+    }
+    tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
+        matches!(
+            tcx.type_of(impl_id)
+                .instantiate_identity()
+                .skip_norm_wip()
+                .kind(),
+            TyKind::Slice(_)
+        )
+    })
 }
 
 /// Identify the standard functions returning a pointer to an owned shared payload.

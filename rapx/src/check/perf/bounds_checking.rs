@@ -16,7 +16,7 @@ use z3::ast::{Bool, Int};
 use crate::{
     check::perf::{PerfCheck, report::PerfReport},
     compat::MirTerminatorExt as _,
-    proof::{query::prove_predicate, replay::VmCache},
+    proof::query::prove_predicate,
     vm::solver::with_solver_context,
 };
 
@@ -39,7 +39,9 @@ impl PerfCheck for BoundsCheck {
             return;
         }
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-            let mut cache = VmCache::new(tcx, def_id, None);
+            let Some(mut proof) = super::proof::PerfProof::new(tcx, def_id, body) else {
+                return;
+            };
             for (block, data) in candidates {
                 let terminator = data.rapx_terminator();
                 let TerminatorKind::Assert {
@@ -54,26 +56,19 @@ impl PerfCheck for BoundsCheck {
                 let AssertKind::BoundsCheck { len, index } = &**msg else {
                     continue;
                 };
-                let proved = super::proof::prove_all_prefixes(
-                    tcx,
-                    def_id,
-                    body,
-                    block,
-                    &mut cache,
-                    |state, checks| {
-                        let index = state.value_of_operand(index).z3_term;
-                        let len = state.value_of_operand(len).z3_term;
-                        let condition = state.value_of_operand(cond).z3_term;
-                        let zero = Int::from_u64(0);
-                        let success = if *expected {
-                            condition.eq(&zero).not()
-                        } else {
-                            condition.eq(&zero)
-                        };
-                        let predicate = Bool::and(&[&index.ge(&zero), &index.lt(&len), &success]);
-                        prove_predicate(state, &predicate, checks)
-                    },
-                );
+                let proved = proof.prove_at(block, |state, checks| {
+                    let index = state.value_of_operand(index).z3_term;
+                    let len = state.value_of_operand(len).z3_term;
+                    let condition = state.value_of_operand(cond).z3_term;
+                    let zero = Int::from_u64(0);
+                    let success = if *expected {
+                        condition.eq(&zero).not()
+                    } else {
+                        condition.eq(&zero)
+                    };
+                    let predicate = Bool::and(&[&index.ge(&zero), &index.lt(&len), &success]);
+                    prove_predicate(state, &predicate, checks)
+                });
                 if proved {
                     self.proved.push(terminator.source_info.span);
                 }

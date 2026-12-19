@@ -1,6 +1,6 @@
 //! Verification replay policies over the shared proof cache.
 
-use super::conditional_ensures;
+use super::{conditional_ensures, loop_contract::LoopProofStatuses};
 use crate::compat::FxHashMap;
 use crate::proof::replay::{CachedGoal, ProofGoal, VmCache as SharedCache};
 use crate::vm::prefix_cache::{PrefixItemKey, item_keys};
@@ -15,6 +15,8 @@ use rustc_middle::{
 pub(super) struct VmCache<'tcx> {
     tcx: TyCtxt<'tcx>,
     pub(super) budget: super::TargetTimeBudget,
+    pub(super) loop_proofs: LoopProofStatuses,
+    pub(super) used_range_invariant: bool,
     ordinary: SharedCache<'tcx>,
     conditional: SharedCache<'tcx>,
     ranges: FxHashMap<(BasicBlock, Vec<PrefixItemKey<'tcx>>), Option<CachedGoal<'tcx>>>,
@@ -30,6 +32,8 @@ impl<'tcx> VmCache<'tcx> {
         Self {
             tcx,
             budget,
+            loop_proofs: LoopProofStatuses::default(),
+            used_range_invariant: false,
             ordinary: SharedCache::new(tcx, target, body),
             conditional: SharedCache::new(tcx, target, body),
             ranges: FxHashMap::default(),

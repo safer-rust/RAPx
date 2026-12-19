@@ -5,7 +5,7 @@ use crate::{
     compat::MirTerminatorExt as _,
     contract::{ContractExpr, ContractPlace, Property, PropertyArg, PropertyKind},
     def_ids::other_api,
-    proof::{query::prove_property, replay::VmCache},
+    proof::query::prove_property,
     util::resolve,
     vm::{query_context::QueryContext, solver::with_solver_context},
 };
@@ -49,7 +49,9 @@ impl PerfCheck for EncodingCheck {
             return;
         }
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-            let mut cache = VmCache::new(tcx, def_id, None);
+            let Some(mut proof) = super::proof::PerfProof::new(tcx, def_id, body) else {
+                return;
+            };
             let target = ContractExpr::Place(ContractPlace::arg(0));
             let property = Property::new_atom(
                 PropertyKind::ValidString,
@@ -70,14 +72,9 @@ impl PerfCheck for EncodingCheck {
                     is_mut_ref: false,
                     operation_name: tcx.def_path_str(callee),
                 };
-                if super::proof::prove_all_prefixes(
-                    tcx,
-                    def_id,
-                    body,
-                    block,
-                    &mut cache,
-                    |state, checks| prove_property(state, &query, &property, checks),
-                ) {
+                if proof.prove_at(block, |state, checks| {
+                    prove_property(state, &query, &property, checks)
+                }) {
                     self.proved.push(data.rapx_terminator().source_info.span);
                 }
             }

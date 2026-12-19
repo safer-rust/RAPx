@@ -76,6 +76,179 @@ fn loop_ensures_init() {
 }
 
 #[test]
+fn loop_ensures_init_summary() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--module", "init_effect"],
+    );
+    for (function, verdict) in [
+        ("init_effect::full_buffer", "SOUND (with assumed loop contract)"),
+        // The call uses a summary, while the function-exit invariant still unrolls the loop.
+        ("init_effect::full_slice", "SOUND (with loop bound, assumed loop contract)"),
+    ] {
+        assert_function_result(&output, function, verdict);
+        let full = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(full, "assumed ensures");
+        assert_contain(full, "Init | Proved");
+    }
+
+    for function in ["init_effect::overwritten_tail", "init_effect::overwritten_after_summary"] {
+        assert_function_result(&output, function, "UNKNOWN");
+        let partial = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(partial, "assumed ensures");
+        assert_contain(partial, "Init | Unknown");
+    }
+}
+
+#[test]
+fn loop_invariant_init_summary() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--module", "init_effect"],
+    );
+    let previous = "init_effect::read_previous_iteration";
+    assert_function_result(&output, previous, "SOUND");
+    let proof = extract_block_after(&output, &format!("function: {previous}"));
+    assert_contain(proof, "proved invariant");
+    assert_not_contain(proof, "with assumed loop contract");
+    assert_not_contain(proof, "loop bound");
+    assert_contain(proof, "Init | Proved");
+
+    let overwrite = "init_effect::read_after_previous_overwrite";
+    assert_function_result(&output, overwrite, "UNKNOWN");
+    let proof = extract_block_after(&output, &format!("function: {overwrite}"));
+    assert_contain(proof, "assumed invariant");
+    assert_contain(proof, "Init | Unknown");
+
+    let rebound = extract_block_after(&output, "function: init_effect::rebound_buffer");
+    assert_not_contain(rebound, "assumed invariant");
+    assert_contain(rebound, "Init |");
+}
+
+#[test]
+fn loop_ensures_normal_break_exits() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--module", "multi_exit"],
+    );
+    for function in ["multi_exit::condition_or_break", "multi_exit::two_breaks"] {
+        assert_function_result(&output, function, "SOUND");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "proved ensures");
+        assert_not_contain(proof, "with assumed loop contract");
+        assert_contain(proof, "ValidNum | Proved");
+    }
+
+    for (function, property) in [
+        ("multi_exit::break_changes_value", "ValidNum"),
+        ("multi_exit::break_overwrites_tail", "Init"),
+    ] {
+        assert_function_result(&output, function, "UNKNOWN");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "assumed ensures");
+        assert_contain(proof, &format!("{property} | Unknown"));
+    }
+
+    for function in [
+        "multi_exit::return_before_loop_exit",
+        "multi_exit::break_to_outer",
+        "multi_exit::checkpoint_before_break",
+    ] {
+        assert_function_result(&output, function, "UNSOUND");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_not_contain(proof, "assumed ensures");
+    }
+}
+
+#[test]
+fn verify_independent_loop_contracts() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--module", "induction"],
+    );
+    let correct = "induction::condition_or_break";
+    assert_function_result(&output, correct, "SOUND");
+    let proof = extract_block_after(&output, &format!("function: {correct}"));
+    for phase in ["first entry", "backedge", "normal exit"] {
+        assert_contain(proof, phase);
+    }
+    assert_not_contain(proof, "assumed loop contract");
+
+    let bad_entry = "induction::false_on_entry";
+    assert_function_result(&output, bad_entry, "UNSOUND");
+    let proof = extract_block_after(&output, &format!("function: {bad_entry}"));
+    assert_contain(proof, "first entry");
+    assert_contain(proof, "ValidNum | Failed");
+
+    for (function, phase) in [
+        ("induction::false_on_backedge", "backedge"),
+        ("induction::false_on_continue", "backedge"),
+        ("induction::false_on_break", "normal exit"),
+    ] {
+        assert_function_result(&output, function, "UNKNOWN");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, phase);
+        assert_contain(proof, "obligation does not follow from the loop invariant");
+    }
+    assert_function_result(&output, "induction::malformed_contract", "UNKNOWN");
+
+    let limited = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--module", correct, "--path-limit", "1"],
+    );
+    assert_function_result(&limited, correct, "UNKNOWN");
+    assert_contain(&limited, "coverage incomplete");
+
+    let memory = "init_effect::full_buffer";
+    let unsupported = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--module", memory],
+    );
+    assert_function_result(&unsupported, memory, "SOUND (with assumed loop contract)");
+    assert_contain(&unsupported, "loop contract proof: UNKNOWN");
+
+    let refuted = "induction::refuted_assumption";
+    assert_function_result(&output, refuted, "UNSOUND");
+    let proof = extract_block_after(&output, &format!("function: {refuted}"));
+    assert_contain(proof, "unsafe checkpoint:");
+    assert_not_contain(proof, "assumed invariant");
+}
+
+#[test]
+fn verify_loop_init_contracts() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--module", "memory_induction"],
+    );
+    for function in [
+        "memory_induction::certified_array",
+        "memory_induction::certified_slice",
+        "memory_induction::extend_caller_prefix",
+        "memory_induction::read_then_append",
+    ] {
+        assert_function_result(&output, function, "SOUND");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "loop contract proof: SOUND");
+        assert_contain(proof, "proved ensures");
+        assert_not_contain(proof, "with assumed loop contract");
+    }
+
+    for function in ["memory_induction::skip_write", "memory_induction::overwrite_prefix"] {
+        assert_function_result(&output, function, "SOUND (with assumed loop contract)");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "loop contract proof: UNKNOWN");
+        assert_contain(proof, "the initialized prefix does not cover the loop obligation");
+    }
+
+    let reading = "memory_induction::read_at_prefix_end";
+    assert_function_result(&output, reading, "UNKNOWN");
+    let proof = extract_block_after(&output, &format!("function: {reading}"));
+    assert_contain(proof, "loop read is not covered by the initialized prefix");
+    assert_contain(proof, "assumed invariant");
+    assert_not_contain(proof, "proved invariant");
+}
+
+#[test]
 fn loop_invariant_disjoint_indices() {
     let output = run_with_args(
         "verify_units/loop_annotations_01",
@@ -122,6 +295,54 @@ fn loop_invariant_symbolic_range() {
     let exit = checkpoint("::assume_init (");
     assert_not_contain(exit, assumed);
     assert_contain(exit, "Init | Proved");
+}
+
+#[test]
+fn loop_exit_effect_with_deeper_repeat() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted", "--module", "exit_effect", "--postfix-repeat", "13",
+        ],
+    );
+    assert_unproved_exclusive(&output, "exit_effect::delayed_loop_write", &["ValidNum"]);
+}
+
+#[test]
+fn loop_exit_effect_with_auto_repeat() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--module", "exit_effect"],
+    );
+    assert_function_result(&output, "exit_effect::delayed_loop_write", "UNKNOWN");
+    let delayed = extract_block_after(&output, "function: exit_effect::delayed_loop_write");
+    assert_contain(delayed, "assumed ensures");
+    assert_not_contain(delayed, "ValidNum | Failed");
+    assert_function_result(&output, "exit_effect::inconsistent_loop_exit", "UNKNOWN");
+    assert_contain(&output, "inconsistent loop contract");
+
+    let exact = "exit_effect::exact_loop_exit";
+    assert_function_result(&output, exact, "SOUND");
+    let exact_proof = extract_block_after(&output, &format!("function: {exact}"));
+    assert_contain(exact_proof, "proved ensures");
+    assert_not_contain(exact_proof, "with assumed loop contract");
+
+    for (name, assumption) in [
+        ("check_inside_loop", "assumed invariant"),
+        ("check_inside_loop", "assumed ensures"),
+        ("check_before_loop_effect", "assumed invariant"),
+    ] {
+        let function = format!("exit_effect::{name}");
+        assert_function_result(&output, &function, "SOUND (with assumed loop contract)");
+        let block = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(block, assumption);
+        assert_contain(block, "ValidNum | Proved");
+    }
+
+    let effect_before_check =
+        extract_block_after(&output, "function: exit_effect::loop_effect_before_check");
+    assert_not_contain(effect_before_check, "assumed invariant");
+    assert_contain(effect_before_check, "ValidNum | Failed");
 }
 
 #[test]
@@ -1869,7 +2090,7 @@ fn loop_repeat_threshold_repeat1_all() {
         "repeat1_sound_repeat2_unsound_validnum_counter",
         "repeat1_sound_repeat2_unsound_validnum_parity_oscillation",
     ] {
-        assert_function_result(&output, func, "SOUND");
+        assert_function_result(&output, func, "SOUND (with loop bound)");
     }
 }
 

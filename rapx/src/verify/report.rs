@@ -12,16 +12,20 @@ use crate::verify::checkpoint::CheckpointLocation;
 pub(crate) struct VerificationLimits {
     pub timed_out: bool,
     pub path_limited: bool,
+    pub loop_bounded: bool,
     pub mono_limited: bool,
     pub array_length_limited: bool,
+    pub assumed_loop_contract: bool,
 }
 
 impl VerificationLimits {
     pub(crate) fn merge(&mut self, other: Self) {
         self.timed_out |= other.timed_out;
         self.path_limited |= other.path_limited;
+        self.loop_bounded |= other.loop_bounded;
         self.mono_limited |= other.mono_limited;
         self.array_length_limited |= other.array_length_limited;
+        self.assumed_loop_contract |= other.assumed_loop_contract;
     }
 }
 

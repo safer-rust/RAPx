@@ -93,6 +93,9 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Bound source clauses, kept separate from entry assumptions and proof obligations.
     pub loop_annotations: LoopAnnotations<'tcx>,
 
+    /// Loop annotations that could not be bound to a proof target.
+    pub loop_annotation_errors: Vec<(Span, loop_annotations::LoopAnnotationKind, String)>,
+
     /// This instance checks one length in a bounded array const generic sweep.
     pub array_length_limited: bool,
 
@@ -946,15 +949,15 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             struct_invariants.clear();
         }
 
+        let loops = self
+            .loop_annotation_cache
+            .entry(def_id)
+            .or_insert_with(|| loop_annotations::collect(self.tcx, def_id));
         let mut target = FunctionTarget {
             def_id,
             body,
-            loop_annotations: self
-                .loop_annotation_cache
-                .entry(def_id)
-                .or_insert_with(|| loop_annotations::collect(self.tcx, def_id))
-                .by_header
-                .clone(),
+            loop_annotations: loops.by_header.clone(),
+            loop_annotation_errors: loops.errors.clone(),
             array_length_limited: false,
             callee_bodies,
             owner_struct_def_id,
@@ -1221,7 +1224,16 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             && !function_has_rapx_struct_invariant(self.tcx, def_id)
             && !function_has_trait_ensurance(self.tcx, def_id)
         {
-            return;
+            if !self.crate_name_matches(def_id) || !self.module_path_matches(def_id) {
+                return;
+            }
+            let loops = self
+                .loop_annotation_cache
+                .entry(def_id)
+                .or_insert_with(|| loop_annotations::collect(self.tcx, def_id));
+            if loops.by_header.is_empty() && loops.errors.is_empty() {
+                return;
+            }
         }
 
         if !self.crate_name_matches(def_id) {
@@ -1244,7 +1256,10 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
                     && first.raw_ptr_deref_checks.is_empty()
                     && first.static_mut_checks.is_empty()
                 {
-                    if first.invariants.is_empty() {
+                    if first.invariants.is_empty()
+                        && first.loop_annotations.is_empty()
+                        && first.loop_annotation_errors.is_empty()
+                    {
                         let root = crate::analysis::safety_flow::root::scan_mir(self.tcx, def_id);
                         if root.is_none() {
                             return;

@@ -48,8 +48,8 @@ pub struct VerifyConfig {
     #[arg(long)]
     pub prepare_targets: bool,
     /// Number of extra SCC postfix repetitions allowed during path enumeration.
-    /// `auto` (default) estimates the needed repetitions for each target.
-    /// A number N checks repeat counts from 0 through N.
+    /// `auto` (default) uses supported loop contracts and estimates the remaining repetitions.
+    /// A number N checks repeat counts from 0 through N without loop contract summaries.
     #[arg(long, default_value = "auto", value_parser = clap::value_parser!(PostfixRepeat))]
     pub postfix_repeat: PostfixRepeat,
     /// Verification mode: `scan` auto-detects unannotated unsafe targets (default), `targeted` verifies `#[rapx::verify]` functions.

@@ -171,7 +171,26 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     break;
                 }
                 let mut path_results = vec![None; properties.len()];
-                let description = goal.path.describe_caller_indices(tree);
+                let contract_steps: Vec<_> = goal
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        if let RelevantItem::LoopContract(step) = item {
+                            let evidence = if step.proved { "proved" } else { "assumed" };
+                            Some(format!(
+                                "{evidence} {} at {:?}",
+                                step.kind, step.target.header
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let abstract_path = !contract_steps.is_empty();
+                let mut description = goal.path.describe_caller_indices(tree);
+                if abstract_path {
+                    description.push_str(&format!(" ({})", contract_steps.join(", ")));
+                }
                 if drop_alias {
                     let result = self.check_drop_on_prefix(checkpoint, &goal.path.blocks);
                     for (index, property) in properties.iter().enumerate() {
@@ -187,10 +206,16 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 let header = self.range_header(checkpoint, &goal.path);
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
                 if let Some(header) = header
+                    && !cache
+                        .loop_proofs
+                        .get(&header)
+                        .is_some_and(|proof| proof.refuted)
+                    && !abstract_path
                     && !drop_alias
                     && let Some(checks) =
                         self.check_range_goal(cache, checkpoint, &goal, header, &bound)
                 {
+                    cache.used_range_invariant = true;
                     let label =
                         format!("{description} (symbolic index, assumed invariant at {header:?})");
                     for ((index, _), result) in selected.iter().zip(checks) {
@@ -249,6 +274,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     }
                 }
                 for (index, result) in checked {
+                    let result = if abstract_path && result == CheckResult::Failed {
+                        CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![
+                            "loop contract does not imply the checkpoint requirement".into(),
+                        ]))
+                    } else {
+                        result
+                    };
                     path_results[index] = Some((result, description.clone()));
                 }
                 results.push(path_results);
@@ -598,6 +630,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 } => Some(
                     global_block.expect("sliced MIR item has no global block") - block.as_usize(),
                 ),
+                RelevantItem::LoopContract(_) => Some(0),
                 _ => None,
             };
             if let Some(mut entry) = entry {

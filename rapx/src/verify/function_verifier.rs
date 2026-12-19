@@ -30,6 +30,7 @@ use super::{
     TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
+    loop_contract::LoopProofStatuses,
     path::PathInliner,
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
     slicer::BackwardSlicer,
@@ -60,8 +61,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         VerificationLimits {
             timed_out: false,
             path_limited: self.path_tree.is_truncated(),
+            loop_bounded: self.path_tree.is_loop_bounded(),
             mono_limited: self.path_tree.is_trait_impl_limited(),
             array_length_limited: self.target.array_length_limited,
+            assumed_loop_contract: self.slicer.assumes_loop_contract(),
         }
     }
 
@@ -82,7 +85,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             target.callee_bodies.clone(),
             Some(budget),
         );
-        Self::from_inliner(tcx, target, None, &mut inliner)
+        Self::from_inliner(
+            tcx,
+            target,
+            None,
+            &mut inliner,
+            &LoopProofStatuses::default(),
+        )
     }
 
     fn from_inliner(
@@ -90,6 +99,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         target: &'target FunctionTarget<'tcx>,
         checkpoint: Option<&Checkpoint<'tcx>>,
         inliner: &mut PathInliner<'tcx>,
+        proofs: &LoopProofStatuses,
     ) -> Self {
         let locations = checkpoint.map_or_else(
             || {
@@ -108,8 +118,23 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     .any(|property| property.contains_kind(PropertyKind::Alias))
             })
             .map(|checkpoint| checkpoint.block.as_usize());
-        let (path_tree, callee_bodies, entry_bodies) =
-            inliner.run_with_bodies(&locations, terminal_target);
+        let loop_checkpoint = checkpoint.filter(|checkpoint| {
+            let properties = target.properties_for_callsite(checkpoint);
+            !properties.is_empty()
+                && properties.iter().all(|property| {
+                    matches!(
+                        property.kind(),
+                        Some(PropertyKind::ValidNum | PropertyKind::Init)
+                    )
+                })
+        });
+        let (path_tree, callee_bodies, entry_bodies, loop_plan) = inliner.run_with_bodies(
+            &locations,
+            terminal_target,
+            &target.loop_annotations,
+            proofs,
+            loop_checkpoint,
+        );
         Self {
             tcx,
             target,
@@ -120,7 +145,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 target.body,
                 callee_bodies,
                 entry_bodies,
-            ),
+            )
+            .with_loop_plan(loop_plan),
         }
     }
 
@@ -166,13 +192,15 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             if cache.budget.expired() {
                 break;
             }
-            let verifier = Self::from_inliner(tcx, target, Some(checkpoint), inliner);
+            let verifier =
+                Self::from_inliner(tcx, target, Some(checkpoint), inliner, &cache.loop_proofs);
             limits.merge(verifier.limits());
             if cache.budget.expired() {
                 break;
             }
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
         }
+        limits.assumed_loop_contract |= cache.used_range_invariant;
         (results, limits)
     }
 

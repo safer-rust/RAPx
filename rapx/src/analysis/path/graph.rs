@@ -191,6 +191,8 @@ pub struct PathGraph<'tcx> {
     pub disc_info: DiscriminantInfo,
     /// Excludes global origins of MIR locals with multiple assignments.
     pub(crate) conservative_origins: bool,
+    /// Abstract paths leave branch feasibility to VM replay.
+    pub(crate) abstract_paths: bool,
     /// Global store: maps encoded `(local, field_idx)` to source local from Aggregates.
     pub aggregate_field_sources: FxHashMap<usize, usize>,
     /// Casts through which path checks may reuse the source local.
@@ -654,6 +656,7 @@ impl<'tcx> PathGraph<'tcx> {
             block_info,
             disc_info,
             conservative_origins: false,
+            abstract_paths: false,
             aggregate_field_sources,
             field_projection_source,
             cast_chains,
@@ -663,6 +666,13 @@ impl<'tcx> PathGraph<'tcx> {
     pub fn find_scc(&mut self) {
         self.cfg.find_scc();
         self.populate_all_child_sccs();
+    }
+
+    pub(crate) fn refresh_scc(&mut self) {
+        for (index, block) in self.cfg.blocks.iter_mut().enumerate() {
+            block.scc = SccInfo::new(index);
+        }
+        self.find_scc();
     }
 
     pub fn def_id(&self) -> DefId {
@@ -720,6 +730,10 @@ impl<'tcx> PathGraph<'tcx> {
     pub(crate) fn check_transition(&self, cur: usize, next: usize, cs: &mut ConstraintSet) -> bool {
         if cur >= self.cfg.blocks.len() || next >= self.cfg.blocks.len() {
             return false;
+        }
+
+        if self.abstract_paths {
+            return true;
         }
 
         if let Some(info) = self.block_info.get(cur) {
@@ -1795,7 +1809,8 @@ pub struct PathEnumerator<'g, 'tcx> {
     graph: &'g PathGraph<'tcx>,
     path_limit: usize,
     time_budget: Option<TargetTimeBudget>,
-    scc_paths: FxHashMap<(usize, usize), Rc<Vec<SccPath>>>,
+    scc_paths: FxHashMap<(usize, usize), (Rc<Vec<SccPath>>, bool)>,
+    loop_bounded: bool,
     visited_sccs: FxHashSet<(usize, ConstraintHash)>,
     coverage_targets: FxHashSet<usize>,
     /// Checkpoint where this enumeration may stop without an Alias suffix.
@@ -1811,6 +1826,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             path_limit: crate::limit::PATH_LIMIT,
             time_budget: None,
             scc_paths: FxHashMap::default(),
+            loop_bounded: false,
             visited_sccs: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
             terminal_target: None,
@@ -1884,15 +1900,20 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     /// Enumeration uses the configured path limit to bound the result and
     /// marks the tree truncated when that bound is reached.
     pub fn enumerate_paths_repeat(&mut self, postfix_repeat: usize) -> PathTree {
-        let mut tree = PathTree::new();
+        self.enumerate_paths_from(0, postfix_repeat)
+    }
 
-        if self.graph.cfg.blocks.is_empty() {
+    pub(crate) fn enumerate_paths_from(&mut self, start: usize, postfix_repeat: usize) -> PathTree {
+        let mut tree = PathTree::new();
+        self.loop_bounded = false;
+
+        if start >= self.graph.cfg.blocks.len() {
             return tree;
         }
 
         self.collect_whole_cfg_paths(
-            0,
-            &mut vec![0],
+            start,
+            &mut vec![start],
             &mut tree,
             0,
             postfix_repeat,
@@ -1900,6 +1921,9 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         );
         if self.time_budget.is_some_and(TargetTimeBudget::expired) {
             tree.mark_truncated();
+        }
+        if self.loop_bounded {
+            tree.mark_loop_bounded();
         }
 
         tree
@@ -1917,7 +1941,8 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         postfix_repeat: usize,
     ) -> Rc<Vec<SccPath>> {
         let cache_key = (scc.enter, postfix_repeat);
-        if let Some(cached) = self.scc_paths.get(&cache_key) {
+        if let Some((cached, loop_bounded)) = self.scc_paths.get(&cache_key) {
+            self.loop_bounded |= *loop_bounded;
             return cached.clone();
         }
 
@@ -1926,6 +1951,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         let mut path = vec![start];
         let mut segment_counts = FxHashMap::default();
 
+        let previous_loop_bound = std::mem::take(&mut self.loop_bounded);
         self.dfs_scc_tree(
             scc,
             start,
@@ -1943,7 +1969,9 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             self.scc_paths.clear();
         }
         let out = Rc::new(out);
-        self.scc_paths.insert(cache_key, out.clone());
+        self.scc_paths
+            .insert(cache_key, (out.clone(), self.loop_bounded));
+        self.loop_bounded |= previous_loop_bound;
 
         out
     }
@@ -1951,8 +1979,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     /// Recursive DFS through one level of the SCC tree.
     ///
     /// Enumerates structurally possible paths through the SCC to exit points.
-    /// No constraint tracking — `check_postfix_segment` prunes repeated
-    /// loop-body segments purely by block-id sequence.
+    /// The repetition check counts loop-body segments by block-id sequence.
     ///
     /// When `postfix_repeat > 0`, allows the same postfix segment to repeat
     /// up to `postfix_repeat` additional times beyond the first occurrence.
@@ -1989,10 +2016,18 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             && path.len() > 1
             && !check_postfix_segment(path, scc.enter, segment_counts, postfix_repeat)
         {
-            if (postfix_repeat > 0 || segment_counts.len() > 1)
-                && scc.exits.iter().any(|e| e.exit == cur)
-            {
+            let record_exit = (postfix_repeat > 0 || segment_counts.len() > 1)
+                && scc.exits.iter().any(|e| e.exit == cur);
+            if record_exit {
                 self.record_unique_path(path, scc, out, seen_paths);
+            }
+            if !self.loop_bounded {
+                self.loop_bounded = self.graph.cfg_block(cur).next.iter().any(|&next| {
+                    (!record_exit || next == scc.enter || scc.nodes.contains(&next))
+                        && self
+                            .graph
+                            .check_transition(cur, next, &mut constraints.clone())
+                });
             }
             return;
         }

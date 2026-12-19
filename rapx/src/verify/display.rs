@@ -393,6 +393,7 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
     let exit_sections = [
         ("invariants(", "invariants"),
         ("postconditions(", "postconditions"),
+        ("loop contracts(", "loop contracts"),
     ];
     let checkpoint_groups: Vec<_> = groups
         .iter()
@@ -423,8 +424,12 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
             continue;
         }
         rap_info!("  --- {title} ---");
-        for ((_, checkpoint, _), results) in exit_groups {
-            rap_info!("      checkpoint bb{}:", checkpoint.block.as_usize());
+        for ((_, checkpoint, name), results) in exit_groups {
+            if prefix == "loop contracts(" {
+                rap_info!("      {name}");
+            } else {
+                rap_info!("      checkpoint bb{}:", checkpoint.block.as_usize());
+            }
             emit_property_rows(results);
         }
     }
@@ -456,7 +461,32 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
     all_results: &[PropertyCheckResult<'tcx>],
     limits: VerificationLimits,
 ) {
-    let (failed, unknown) = emit_results_counts_and_checkpoints(all_results);
+    let (failed, mut unknown) = emit_results_counts_and_checkpoints(all_results);
+    let mut loop_results = 0;
+    let mut loop_unknown = 0;
+    let mut loop_failed = false;
+    for result in all_results {
+        if result.callee_name.starts_with("loop contracts(") {
+            loop_results += 1;
+            if result.property.contract_kind() != ContractKind::Option_ {
+                loop_unknown += usize::from(matches!(result.result, CheckResult::Unknown(_)));
+                loop_failed |= result.result == CheckResult::Failed;
+            }
+        }
+    }
+    if loop_results > 0 && loop_results < all_results.len() {
+        // The safety verdict still records assumptions used by its paths.
+        // An inconclusive loop proof is reported separately, and a
+        // demonstrated contract violation also fails the function.
+        unknown -= loop_unknown;
+        if loop_failed {
+            rap_warn!("  loop contract proof: UNSOUND");
+        } else if loop_unknown > 0 {
+            rap_warn!("  loop contract proof: UNKNOWN");
+        } else {
+            rap_info!("  loop contract proof: SOUND");
+        }
+    }
     if limits.timed_out {
         crate::util::dashboard::summary::record(&[("Timed-out verdicts", 1)]);
     }
@@ -469,11 +499,17 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
         if limits.path_limited {
             labels.push("path limit");
         }
+        if limits.loop_bounded {
+            labels.push("loop bound");
+        }
         if limits.mono_limited {
             labels.push("mono limit");
         }
         if limits.array_length_limited {
             labels.push("array length limit");
+        }
+        if limits.assumed_loop_contract {
+            labels.push("assumed loop contract");
         }
         if labels.is_empty() {
             rap_info!(green, "  result: SOUND");

@@ -4,7 +4,7 @@ use crate::{
     check::perf::{PerfCheck, report::PerfReport},
     compat::MirTerminatorExt as _,
     def_ids::other_api,
-    proof::{query::prove_predicate, replay::VmCache},
+    proof::query::prove_predicate,
     util::resolve,
     vm::solver::with_solver_context,
 };
@@ -40,19 +40,14 @@ impl PerfCheck for VecRemoveCheck {
             return;
         }
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-            let mut cache = VmCache::new(tcx, def_id, None);
+            let Some(mut proof) = super::proof::PerfProof::new(tcx, def_id, body) else {
+                return;
+            };
             for (block, data, args) in candidates {
-                if super::proof::prove_all_prefixes(
-                    tcx,
-                    def_id,
-                    body,
-                    block,
-                    &mut cache,
-                    |state, checks| {
-                        let index = state.value_of_operand(&args[1].node).z3_term;
-                        prove_predicate(state, &index.eq(&state.int(0)), checks)
-                    },
-                ) {
+                if proof.prove_at(block, |state, checks| {
+                    let index = state.value_of_operand(&args[1].node).z3_term;
+                    prove_predicate(state, &index.eq(&state.int(0)), checks)
+                }) {
                     self.proved.push(data.rapx_terminator().source_info.span);
                 }
             }

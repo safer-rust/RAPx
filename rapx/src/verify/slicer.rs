@@ -28,7 +28,10 @@ use crate::contract;
 use crate::limit::TargetTimeBudget;
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation};
-use crate::verify::path::{CalleeBodies, EntryBodies};
+use crate::verify::{
+    loop_contract::LoopPlan,
+    path::{CalleeBodies, EntryBodies},
+};
 
 use super::path::Path;
 pub(crate) use crate::vm::RelevantItem;
@@ -57,6 +60,7 @@ pub(crate) struct BackwardSlicer<'tcx> {
     instance_body: Option<&'tcx Body<'tcx>>,
     callee_bodies: CalleeBodies<'tcx>,
     entry_bodies: EntryBodies<'tcx>,
+    loop_plan: LoopPlan<'tcx>,
     flow_cache: RefCell<HashMap<(DefId, usize), Rc<DataflowGraph>>>,
 }
 
@@ -75,8 +79,18 @@ impl<'tcx> BackwardSlicer<'tcx> {
             instance_body,
             callee_bodies,
             entry_bodies,
+            loop_plan: LoopPlan::default(),
             flow_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn with_loop_plan(mut self, loop_plan: LoopPlan<'tcx>) -> Self {
+        self.loop_plan = loop_plan;
+        self
+    }
+
+    pub(super) fn assumes_loop_contract(&self) -> bool {
+        self.loop_plan.assumed()
     }
 
     fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {
@@ -215,6 +229,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
         for (block_path, backward_items, _relevant, _) in leaf_results {
             let mut items = backward_items;
             items.reverse();
+            if let Some(entry) = self.loop_plan.entry_item() {
+                items.insert(0, entry);
+            }
             results.push(SlicedPath {
                 path: Path {
                     target: checkpoint_loc,
@@ -341,6 +358,29 @@ impl<'tcx> BackwardSlicer<'tcx> {
             for (mut child_path, child_items, child_relevant, mut frames) in child_results {
                 let mut relevant = child_relevant;
                 let mut items = child_items;
+                if let Some(step) = visitor.loop_plan.exits.get(&(node.block, child.block)) {
+                    relevant.locals.retain(|local| !step.havoc.contains(local));
+                    relevant.places.retain(|place| {
+                        !place
+                            .local()
+                            .is_some_and(|local| step.havoc.contains(&local))
+                    });
+                    for &local in &step.buffers {
+                        relevant.insert_local(local);
+                    }
+                    for fact in &step.facts {
+                        let inputs = RelevantPlaces::from_property(fact);
+                        for local in inputs.locals {
+                            if !step.havoc.contains(&local) {
+                                relevant.insert_local(local);
+                            }
+                        }
+                    }
+                    items.push(RelevantItem::LoopContract(step.clone()));
+                    child_path.insert(0, node.block);
+                    results.push((child_path, items, relevant, frames));
+                    continue;
+                }
                 // Entering an inlined callee in backward order: map its return
                 // and mutable parameters to callee locals, then park caller
                 // relevance until the callee entry is reached.

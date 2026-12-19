@@ -508,6 +508,7 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return false;
         }
+        let zero = self.int(0);
         let index = if offset.as_u64() == Some(0) {
             self.int(0)
         } else if stride.as_u64() == Some(1) {
@@ -528,9 +529,19 @@ impl<'tcx> VmExecutor<'tcx> {
             // the index hint when it describes that same address.
             index.clone()
         } else {
-            return false;
+            // A MIR reborrow can carry a symbolic byte offset without an
+            // element index. Check alignment and containment directly.
+            if !stride.as_u64().is_some_and(|width| width > 0) {
+                return false;
+            }
+            let end = &offset + count * &stride;
+            return self.path_implies(&Bool::and(&[
+                &offset.ge(&zero),
+                &offset.rem(&stride).eq(&zero),
+                &count.ge(&zero),
+                &end.le(len * &stride),
+            ]));
         };
-        let zero = self.int(0);
         self.path_implies(&Bool::and(&[
             &index.ge(&zero),
             &count.ge(&zero),
@@ -643,6 +654,102 @@ impl<'tcx> VmExecutor<'tcx> {
             content.facts.utf8_trusted.clear();
             content.facts.split_transmute_to = None;
         }
+    }
+
+    /// Forget content facts for the backing storage and every view of it.
+    /// Allocation metadata, such as liveness and extent, survives the loop.
+    pub(super) fn forget_loop_buffer(&mut self, id: AllocId) {
+        let root = self.root_alloc(id);
+        self.forget_memory_values(root);
+        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
+            if self.root_alloc(id) == root {
+                let content = self.content_mut(id);
+                content.facts = Default::default();
+                content.dropped_values.clear();
+            }
+        }
+    }
+
+    /// Check initialization of an indexed read using the same typed prefix
+    /// rule as ordinary Init obligations.
+    pub(super) fn loop_buffer_read_is_initialized(
+        &self,
+        buffer: Local,
+        index: Local,
+        element: Ty<'tcx>,
+    ) -> bool {
+        let Some(value) = self.local_value(buffer) else {
+            return false;
+        };
+        let Some(length) = self.len_from_value(value) else {
+            return false;
+        };
+        let Some(prov) = &value.provenance else {
+            return false;
+        };
+        let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let Some(index) = self.local_value(index).map(|value| &value.z3_term) else {
+            return false;
+        };
+        if offset.as_u64() != Some(0) || !self.path_implies(&index.lt(&length)) {
+            return false;
+        }
+        let stride = self.size_sym_read(element);
+        let projected = Provenance {
+            alloc_id: root,
+            offset: index * &stride,
+            offset_kind: Some(OffsetKind::Element {
+                index: index.clone(),
+                stride,
+            }),
+        };
+        self.initialized_prefix_covers(&projected, element, &self.int(1))
+    }
+
+    /// Transfer the typed initialization guarantee across one indexed store.
+    /// A store may extend an adjacent prefix or shorten it at the written index.
+    pub(super) fn update_loop_initialized_prefix(
+        &mut self,
+        buffer: Local,
+        index: Local,
+        element: Ty<'tcx>,
+        initialized: bool,
+    ) -> bool {
+        let Some(value) = self.local_value(buffer) else {
+            return false;
+        };
+        let Some(length) = self.len_from_value(value) else {
+            return false;
+        };
+        let Some(prov) = value.provenance.as_ref() else {
+            return false;
+        };
+        let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let Some(index) = self.local_value(index).map(|value| value.z3_term.clone()) else {
+            return false;
+        };
+        let zero = self.int(0);
+        if offset.as_u64() != Some(0)
+            || !self.path_implies(&Bool::and(&[&index.ge(&zero), &index.lt(&length)]))
+        {
+            return false;
+        }
+        let prefix = self
+            .content(root)
+            .copied_prefix
+            .as_ref()
+            .filter(|(ty, _)| *ty == element)
+            .map_or(zero, |(_, count)| count.clone());
+        let next = if initialized {
+            let extended = &prefix + self.int(1);
+            index.eq(&prefix).ite(&extended, &prefix)
+        } else {
+            index.lt(&prefix).ite(&index, &prefix)
+        };
+
+        self.forget_loop_buffer(root);
+        self.content_mut(root).copied_prefix = Some((element, next));
+        true
     }
 
     /// A possibly uninitialized `value_ty` written through `pointer` may leave

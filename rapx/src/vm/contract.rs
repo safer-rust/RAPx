@@ -134,13 +134,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// allocation that is not yet initialized, such as a slice of the
     /// initialized part of a buffer, adds nothing.
     fn assert_init_postcondition(&mut self, property: &Property<'tcx>) {
-        let Some(ty) = property.try_type_arg_at(1) else {
-            return;
-        };
-        if crate::def_ids::strips_to_maybe_uninit(ty) {
-            return;
-        }
-        let Some(value) = self.contract_target_value(property) else {
+        let Some((value, ty, count)) = self.init_postcondition_range(property) else {
             return;
         };
         let Some(id) = value.provenance_alloc_id() else {
@@ -149,16 +143,6 @@ impl<'tcx> VmExecutor<'tcx> {
         if self.content(id).facts.init {
             return;
         }
-        let count = match property.args().get(2) {
-            Some(arg) => match self.resolve_contract_count(arg) {
-                Some(count) => count,
-                None => return,
-            },
-            None => self.int(1),
-        };
-        let Some(count) = self.contract_elem_count(&value, ty, &count) else {
-            return;
-        };
         let bytes = Int::mul(&[&count, &self.size_sym_read(ty)]);
         let whole = Bool::and(&[
             &value.z3_term.eq(self.allocation_base(id)),
@@ -167,6 +151,81 @@ impl<'tcx> VmExecutor<'tcx> {
         if self.path_implies(&whole) {
             self.content_mut(id).facts.init = true;
         }
+    }
+
+    fn init_postcondition_range(
+        &self,
+        property: &Property<'tcx>,
+    ) -> Option<(VmValue<'tcx>, Ty<'tcx>, Int)> {
+        let ty = property.try_type_arg_at(1)?;
+        if crate::def_ids::strips_to_maybe_uninit(ty) {
+            return None;
+        }
+        let value = self.contract_target_value(property)?;
+        let count = if let Some(arg) = property.args().get(2) {
+            self.resolve_contract_count(arg)?
+        } else {
+            self.int(1)
+        };
+        let count = self.contract_elem_count(&value, ty, &count)?;
+        Some((value, ty, count))
+    }
+
+    /// Materialize an assumed typed prefix on its backing buffer. Validate
+    /// the range against the reference's length and the backing allocation.
+    pub(super) fn assume_loop_initialized_prefix(&mut self, property: &Property<'tcx>) -> bool {
+        let Some((value, ty, count)) = self.init_postcondition_range(property) else {
+            return false;
+        };
+        let Some(prov) = value.provenance.as_ref() else {
+            return false;
+        };
+        let Some(length) = self.len_from_value(&value) else {
+            return false;
+        };
+        let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        if offset.as_u64() != Some(0) {
+            return false;
+        }
+        let bytes = &count * self.size_sym_read(ty);
+        if !self.path_implies(&Bool::and(&[
+            &count.ge(self.int(0)),
+            &count.le(&length),
+            &bytes.le(self.allocation_size(root)),
+        ])) {
+            return false;
+        }
+        let content = self.content_mut(root);
+        // All loop Init clauses for this buffer use the same element type.
+        // Keep an existing longer prefix when several clauses apply.
+        if let Some((elem, old)) = &content.copied_prefix
+            && *elem == ty
+        {
+            let count = count.ge(old).ite(&count, old);
+            content.copied_prefix = Some((ty, count));
+        } else {
+            content.copied_prefix = Some((ty, count));
+        }
+        true
+    }
+
+    /// Form a loop proof obligation from the prefix established by replay.
+    pub(crate) fn loop_init_predicate(&self, property: &Property<'tcx>) -> Option<Bool> {
+        let (value, ty, count) = self.init_postcondition_range(property)?;
+        let prov = value.provenance.as_ref()?;
+        let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        if offset.as_u64() != Some(0) {
+            return None;
+        }
+        let len = self.len_from_value(&value)?;
+        let zero = self.int(0);
+        let covered = self
+            .content(root)
+            .copied_prefix
+            .as_ref()
+            .filter(|(elem, _)| *elem == ty)
+            .map_or_else(|| count.eq(&zero), |(_, prefix)| count.le(prefix));
+        Some(Bool::and(&[count.ge(&zero), count.le(&len), covered]))
     }
 
     fn collect_alias_hazard_allocs(&self, property: &Property<'tcx>, out: &mut FxHashSet<AllocId>) {
@@ -815,7 +874,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Evaluate a numeric predicate to a Z3 Bool for path-condition assertion.
-    fn eval_predicate_as_bool(
+    pub(crate) fn eval_predicate_as_bool(
         &self,
         pred: &crate::contract::NumericPredicate<'tcx>,
     ) -> Option<Bool> {

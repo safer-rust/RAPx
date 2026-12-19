@@ -82,8 +82,138 @@ impl<'tcx> VmExecutor<'tcx> {
         ExecutionOutcome::new(states)
     }
 
+    fn apply_loop_contract(&mut self, step: &super::LoopContractStep<'tcx>) {
+        use crate::contract::PropertyArg;
+
+        self.path_state.diagnostics.active_mir = None;
+        for &local in &step.havoc {
+            let ty = self.frame_body().local_decls[local].ty;
+            self.havoc_loop_value(local, &[], ty);
+        }
+
+        for &local in &step.buffers {
+            let Some(id) = self
+                .local_value(local)
+                .and_then(VmValue::provenance_alloc_id)
+            else {
+                self.record_unsupported_effect("could not resolve loop buffer storage");
+                return;
+            };
+            self.forget_loop_buffer(id);
+        }
+
+        let solver = z3::Solver::new();
+        self.assert_path_constraints(&solver);
+        solver.push();
+        let mut conditions = Vec::new();
+        for property in &step.facts {
+            if property.kind() == Some(crate::contract::PropertyKind::Init) {
+                continue;
+            }
+            let [PropertyArg::Predicates(predicates)] = property.args() else {
+                unreachable!("loop planner only selects numeric predicates");
+            };
+            for predicate in predicates {
+                let Some(condition) = self.eval_predicate_as_bool(predicate) else {
+                    self.record_unsupported_effect("could not evaluate loop contract");
+                    return;
+                };
+                solver.assert(&condition);
+                conditions.push(condition);
+            }
+        }
+        // Reject contradictory annotations without treating the path as dead.
+        // Include the typed domains of the havoc values and the entry facts.
+        match super::solver::check(&solver) {
+            z3::SatResult::Sat => {
+                for condition in conditions {
+                    self.push_path_constraint(condition);
+                }
+                for property in &step.facts {
+                    if property.kind() == Some(crate::contract::PropertyKind::Init)
+                        && !self.assume_loop_initialized_prefix(property)
+                    {
+                        self.record_unsupported_effect("could not establish loop Init range");
+                        return;
+                    }
+                }
+            }
+            z3::SatResult::Unsat => {
+                // An already infeasible prefix can legitimately be omitted.
+                if solver.pop(1).is_err() || super::solver::check(&solver) != z3::SatResult::Unsat {
+                    self.record_unsupported_effect("inconsistent loop contract");
+                }
+            }
+            z3::SatResult::Unknown => {
+                self.record_unsupported_effect("loop contract feasibility unknown")
+            }
+        }
+    }
+
+    fn havoc_loop_value(&mut self, local: Local, path: &[usize], ty: Ty<'tcx>) {
+        let term = self.fresh_integer_input("loop_value", ty);
+        if ty.is_bool() {
+            self.push_path_constraint(term.ge(0) & term.le(1));
+        }
+        self.write_local_path(local, path.to_vec(), VmValue::new(term, ty));
+        if let TyKind::Tuple(fields) = ty.kind() {
+            for (index, field) in fields.iter().enumerate() {
+                let mut field_path = path.to_vec();
+                field_path.push(index);
+                self.havoc_loop_value(local, &field_path, field);
+            }
+        }
+    }
+
     fn execute_item(&mut self, item: &RelevantItem<'tcx>, cleanup: CleanupPolicy) -> bool {
         match item {
+            RelevantItem::LoopContract(step) => {
+                self.apply_loop_contract(step);
+                true
+            }
+            RelevantItem::LoopBufferWrite {
+                buffer,
+                index,
+                element,
+                initialized,
+            } => {
+                self.path_state.diagnostics.active_mir = None;
+                if !self.update_loop_initialized_prefix(*buffer, *index, *element, *initialized) {
+                    self.record_unsupported_effect("could not model indexed loop write");
+                }
+                true
+            }
+            RelevantItem::LoopBufferRead {
+                buffer,
+                index,
+                element,
+            } => {
+                self.path_state.diagnostics.active_mir = None;
+                if !self.loop_buffer_read_is_initialized(*buffer, *index, *element) {
+                    self.record_unsupported_effect(
+                        "loop read is not covered by the initialized prefix",
+                    );
+                }
+                true
+            }
+            RelevantItem::LoopScalarLoad { dest } => {
+                self.path_state.diagnostics.active_mir = None;
+                let ty = self.frame_body().local_decls[*dest].ty;
+                self.havoc_loop_value(*dest, &[], ty);
+                true
+            }
+            RelevantItem::LoopBufferLen { buffer, dest } => {
+                self.path_state.diagnostics.active_mir = None;
+                if let Some(length) = self
+                    .local_value(*buffer)
+                    .and_then(|value| self.len_from_value(value))
+                {
+                    self.set_local(*dest, VmValue::new(length, self.tcx.types.usize));
+                } else {
+                    self.record_unsupported_effect("could not resolve loop buffer length");
+                }
+                true
+            }
             RelevantItem::Statement {
                 def_id,
                 block,

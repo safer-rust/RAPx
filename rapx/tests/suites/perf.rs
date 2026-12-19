@@ -2,8 +2,15 @@
 fn perf_bounds_len() {
     let output = run_with_args("perf/bounds_len", &["perf"]);
     assert_not_contain(&output, "RAPx|ERROR|");
-    // Finite loop exploration is not a proof for arbitrary iterations.
-    assert_not_contain(&output, "Proved redundant bounds check");
+    let proved: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("Proved redundant bounds check:"))
+        .collect();
+    assert_eq!(proved.len(), 1, "{output}");
+    assert!(
+        proved[0].ends_with("Proved redundant bounds check: proved_loop_exit"),
+        "{output}"
+    );
 }
 
 #[test]

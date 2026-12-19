@@ -12,6 +12,7 @@ mod conditional_ensures;
 pub(crate) mod config;
 mod display;
 mod function_verifier;
+pub(crate) mod loop_contract;
 mod loop_handling;
 mod marker_trait;
 mod path;
@@ -91,11 +92,13 @@ impl<'tcx> VerifyDriver<'tcx> {
         max_repeat: usize,
         budget: TargetTimeBudget,
         progress: &VerifyProgress,
+        proofs: loop_contract::LoopProofStatuses,
         all_results: &mut Vec<PropertyCheckResult<'tcx>>,
         limits: &mut VerificationLimits,
     ) {
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
             let mut cache = VmCache::new(self.tcx, target.def_id, target.body, budget);
+            cache.loop_proofs = proofs;
             for repeat in 0..=max_repeat {
                 let (results, round_limits) = FunctionVerifier::verify_checkpoints(
                     self.tcx,
@@ -106,6 +109,9 @@ impl<'tcx> VerifyDriver<'tcx> {
                     progress,
                 );
                 limits.merge(round_limits);
+                // Only the deepest round determines whether the repeat bound
+                // could still omit iterations for checkpoints.
+                limits.loop_bounded = round_limits.loop_bounded;
                 all_results.extend(results);
                 if budget.expired() {
                     limits.timed_out = true;
@@ -129,18 +135,37 @@ impl<'tcx> VerifyDriver<'tcx> {
             verdict.limits.timed_out = true;
             return verdict;
         }
-        let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
-        let mut limits = VerificationLimits::default();
+        let (mut all_results, proofs) =
+            if target.loop_annotations.is_empty() && target.loop_annotation_errors.is_empty() {
+                (Vec::new(), loop_contract::LoopProofStatuses::default())
+            } else {
+                progress.set_phase("checking loop contracts");
+                with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+                    loop_contract::verify_loop_contracts(
+                        self.tcx,
+                        target,
+                        self.config.path_limit(),
+                        budget,
+                    )
+                })
+            };
+
+        let mut limits = VerificationLimits {
+            timed_out: budget.expired(),
+            ..VerificationLimits::default()
+        };
         let max_repeat = self.max_repeat_for_target(target);
-        // Check each repeat depth, collecting checkpoint results and coverage limits.
-        self.run_repeat_rounds(
-            target,
-            max_repeat,
-            budget,
-            progress,
-            &mut all_results,
-            &mut limits,
-        );
+        if !limits.timed_out {
+            self.run_repeat_rounds(
+                target,
+                max_repeat,
+                budget,
+                progress,
+                proofs,
+                &mut all_results,
+                &mut limits,
+            );
+        }
 
         // Recheck collected invariants at function exits after checkpoint verification.
         if !limits.timed_out && !target.invariants.is_empty() {

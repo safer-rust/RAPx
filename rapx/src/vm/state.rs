@@ -289,7 +289,7 @@ pub(crate) struct MemoryContent<'tcx> {
     pub(crate) indexed_elements: Vec<(Int, VmValue<'tcx>)>,
     /// Whether indexed writes invalidate fallback reads from typed fields.
     pub(crate) indexed_elements_modified: bool,
-    /// Initialized prefix copied into this allocation, with its element type.
+    /// Typed prefix known to be initialized by a copy or a contract.
     pub(crate) copied_prefix: Option<(Ty<'tcx>, Int)>,
     /// Initialization and validity facts about the stored contents.
     pub(crate) facts: ContentFacts<'tcx>,

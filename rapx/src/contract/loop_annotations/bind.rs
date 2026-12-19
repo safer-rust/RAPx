@@ -40,6 +40,7 @@ struct LoopHead<'hir> {
     header: BasicBlock,
     scope: SourceScope,
     pattern: Option<&'hir Pat<'hir>>,
+    loop_span: Option<Span>,
     index: Option<LoopIndex>,
 }
 
@@ -134,6 +135,7 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .push(LoopAnnotation {
                             span,
                             name,
+                            loop_span: head.loop_span,
                             properties,
                         })
                 }
@@ -183,6 +185,7 @@ fn resolve_head<'hir>(
         header,
         scope,
         pattern: for_loop.map(|(_, pat)| pat),
+        loop_span: for_loop.is_none().then_some(expr.span),
         index,
     })
 }

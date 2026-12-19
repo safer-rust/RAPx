@@ -9,7 +9,9 @@
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
-//! locally during symbolic replay. No clause is a function precondition.
+//! locally during symbolic replay. Supported loops can assume numeric facts and
+//! initialized prefixes at an arbitrary iteration or on a summarized exit.
+//! No clause is a function precondition.
 
 mod bind;
 pub(crate) use bind::{CollectedLoops, LoopIndex, collect};
@@ -26,7 +28,7 @@ use syn::{
 /// Local to one MIR body. All clauses at a head share the same binding context.
 pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation<'tcx>>>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum LoopAnnotationKind {
     Requires,
     Invariant,
@@ -49,6 +51,8 @@ impl std::fmt::Display for LoopAnnotationKind {
 pub(crate) struct LoopAnnotation<'tcx> {
     pub span: Span,
     pub name: LoopAnnotationKind,
+    /// Source extent of a plain `loop` or `while`, including its break arms.
+    pub loop_span: Option<Span>,
     pub properties: Vec<Property<'tcx>>,
 }
 
