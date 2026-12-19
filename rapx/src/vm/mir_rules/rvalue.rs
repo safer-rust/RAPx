@@ -614,6 +614,18 @@ pub(crate) fn eval_cast<'tcx>(
         src_val
     };
     let src_ty = src_val.ty;
+    // A const/mut cast with the same MIR pointee preserves the caller's
+    // instantiated pointee when replaying an uninstantiated callee body.
+    let cast_ty = if matches!(kind, CastKind::PtrToPtr)
+        && let TyKind::RawPtr(target, mutability) = cast_ty.kind_ref()
+        && let TyKind::RawPtr(source, _) = operand.ty(state.frame_body(), state.tcx).kind_ref()
+        && source == target
+        && let TyKind::RawPtr(pointee, _) = src_ty.kind_ref()
+    {
+        Ty::new_ptr(state.tcx, *pointee, *mutability)
+    } else {
+        cast_ty
+    };
     if matches!(kind, CastKind::IntToInt)
         && matches!(src_ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
         && let Some(layout) = state.integer_layout(cast_ty)

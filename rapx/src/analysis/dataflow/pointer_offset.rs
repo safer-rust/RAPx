@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BinOp, Body, Local, Operand, Rvalue, StatementKind, TerminatorKind},
+    mir::{BinOp, Body, Local, Operand, Rvalue, StatementKind, SwitchTargets, TerminatorKind},
     ty::{TyCtxt, TypingEnv},
 };
 
@@ -49,11 +49,15 @@ fn pointer_offset(tcx: TyCtxt<'_>, callee: DefId, depth: usize) -> Option<Pointe
     let mut zst_switches = Vec::new();
     let mut ub_switches = Vec::new();
     let only_zst_or_ub_switches = body.basic_blocks.iter_enumerated().all(|(bb, block)| {
-        let TerminatorKind::SwitchInt { discr, .. } = &block.rapx_terminator().kind else {
+        let TerminatorKind::SwitchInt { discr, targets } = &block.rapx_terminator().kind else {
             return true;
         };
         if zst_property_operand(tcx, body, discr, pointee) {
             zst_switches.push(bb);
+            true
+        } else if matches!(discr, Operand::RuntimeChecks(_))
+            && is_precondition_check_branch(tcx, body, targets)
+        {
             true
         } else if ub_check_result_operand(tcx, body, discr) {
             ub_switches.push(bb);
@@ -86,6 +90,19 @@ fn pointer_offset(tcx: TyCtxt<'_>, callee: DefId, depth: usize) -> Option<Pointe
         zst_branch,
         &mut HashSet::new(),
     )
+}
+
+/// A runtime check in the non-ZST branch can insert a precondition call
+/// whose normal continuation is the same block as the unchecked branch.
+fn is_precondition_check_branch(tcx: TyCtxt<'_>, body: &Body<'_>, targets: &SwitchTargets) -> bool {
+    let checked = &body.basic_blocks[targets.target_for_value(1)];
+    checked.statements.is_empty()
+        && matches!(&checked.rapx_terminator().kind,
+            TerminatorKind::Call { func, destination, target: Some(target), .. }
+                if *target == targets.target_for_value(0)
+                    && body.local_decls[destination.local].ty.is_unit()
+                    && mir_utils::dep_callee_def_id(func)
+                        .is_some_and(|callee| other_api::is_ub_check(tcx, callee)))
 }
 
 /// A debug UB check may branch before the ZST switch without changing the result.
