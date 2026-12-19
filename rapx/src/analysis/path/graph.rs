@@ -186,18 +186,21 @@ pub(crate) struct ConstraintSet {
 /// pruning of infeasible `SwitchInt` branches during path enumeration.
 #[derive(Clone)]
 pub struct PathGraph<'tcx> {
+    /// Function CFG with SCC metadata attached to its blocks.
     pub cfg: ControlFlowGraph<'tcx>,
+    /// Statement assignments and recognized value origins, indexed by MIR block.
     pub block_info: Vec<BlockFacts>,
+    /// Enum discriminant sources and variant counts used to resolve switch branches.
     pub disc_info: DiscriminantInfo,
-    /// Excludes global origins of MIR locals with multiple assignments.
+    /// Requires a single known definition for global origin lookup.
     pub(crate) conservative_origins: bool,
-    /// Abstract paths leave branch feasibility to VM replay.
+    /// Defers branch feasibility checks to symbolic VM replay.
     pub(crate) abstract_paths: bool,
-    /// Global store: maps encoded `(local, field_idx)` to source local from Aggregates.
+    /// Maps an encoded aggregate field to the local used to initialize it.
     pub aggregate_field_sources: FxHashMap<usize, usize>,
-    /// Casts through which path checks may reuse the source local.
+    /// Maps cast destinations to source locals that path checks can reuse.
     pub cast_chains: FxHashMap<usize, usize>,
-    /// Global store: maps `_dest` to encoded `(base, field_idx)` from field-projection copies.
+    /// Maps a destination local to the encoded field it was copied or moved from.
     pub field_projection_source: FxHashMap<usize, usize>,
 }
 
