@@ -10,7 +10,7 @@ use crate::graphs::{
 use crate::util::mir_utils;
 use rustc_middle::{
     mir::{
-        AggregateKind, BasicBlock, BinOp, Body, Local, Operand, ProjectionElem, Rvalue,
+        AggregateKind, BasicBlock, BinOp, Body, CastKind, Local, Operand, ProjectionElem, Rvalue,
         StatementKind, SwitchTargets, Terminator, TerminatorKind, UnOp, UnwindAction,
     },
     ty::{TyCtxt, TyKind},
@@ -21,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::limit::{
-    SCC_MAX_DEPTH, SCC_MAX_PATH_LEN, SCC_MAX_SEEN_PATHS, SCC_PATH_CACHE_LIMIT,
+    SCC_MAX_DEPTH, SCC_MAX_PATH_LEN, SCC_MAX_SEEN_PATHS, SCC_PATH_CACHE_LIMIT, TargetTimeBudget,
     WHOLE_CFG_PATH_DEPTH_LIMIT,
 };
 
@@ -193,7 +193,7 @@ pub struct PathGraph<'tcx> {
     pub(crate) conservative_origins: bool,
     /// Global store: maps encoded `(local, field_idx)` to source local from Aggregates.
     pub aggregate_field_sources: FxHashMap<usize, usize>,
-    /// Global store: maps `dest` to `src` for pointer-cast chains.
+    /// Casts through which path checks may reuse the source local.
     pub cast_chains: FxHashMap<usize, usize>,
     /// Global store: maps `_dest` to encoded `(base, field_idx)` from field-projection copies.
     pub field_projection_source: FxHashMap<usize, usize>,
@@ -219,6 +219,7 @@ fn build_function_info<'tcx>(
     let mut aggregate_field_sources: FxHashMap<usize, usize> = FxHashMap::default();
     let mut field_projection_source: FxHashMap<usize, usize> = FxHashMap::default();
     let mut cast_chains: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut opaque_int_casts = FxHashSet::default();
 
     for i in 0..basicblocks.len() {
         let bb = &basicblocks[BasicBlock::from(i)];
@@ -471,6 +472,22 @@ fn build_function_info<'tcx>(
                             );
                         }
                     }
+                    Rvalue::Cast(CastKind::IntToInt, operand, target) => {
+                        // Path constants are raw bits. Even a value-preserving signed
+                        // widening can change them. Leave such casts to the VM.
+                        let pointer_bits = tcx.data_layout.pointer_size().bits();
+                        if place.projection.is_empty()
+                            && let Some(src) = mir_utils::extract_local(operand)
+                            && let TyKind::Uint(from) = body.local_decls[src].ty.kind()
+                            && let TyKind::Uint(to) = target.kind()
+                            && from.bit_width().unwrap_or(pointer_bits)
+                                <= to.bit_width().unwrap_or(pointer_bits)
+                        {
+                            cast_chains.insert(dest, src.as_usize());
+                        } else {
+                            opaque_int_casts.insert(dest);
+                        }
+                    }
                     Rvalue::Cast(_, operand, _) => {
                         if let Operand::Copy(src) | Operand::Move(src) = operand
                             && matches!(
@@ -487,6 +504,11 @@ fn build_function_info<'tcx>(
         }
 
         block_info.push(info);
+    }
+
+    // The map is global: another block may cast into the same local.
+    for dest in opaque_int_casts {
+        cast_chains.remove(&dest);
     }
 
     (
@@ -853,12 +875,14 @@ impl<'tcx> PathGraph<'tcx> {
                 return c
                     .const_
                     .try_eval_bool(self.cfg.tcx, typing_env)
-                    .unwrap_or(true);
+                    .is_none_or(|value| value == *expected);
             }
             Operand::RuntimeChecks(_) => return true,
         };
+        // The assert passes when `cond == expected`: overflow and
+        // division-by-zero checks are `assert(!cond)`.
         self.resolve_bool_local(cond_local, cs)
-            .is_none_or(|v| v == 1)
+            .is_none_or(|v| (v == 1) == *expected)
     }
 
     /// Mark `lhs` as non-zero when the assert condition is `lhs > 0` / `!= 0`.
@@ -1770,12 +1794,14 @@ impl ConstraintHash {
 pub struct PathEnumerator<'g, 'tcx> {
     graph: &'g PathGraph<'tcx>,
     path_limit: usize,
+    time_budget: Option<TargetTimeBudget>,
     scc_paths: FxHashMap<(usize, usize), Rc<Vec<SccPath>>>,
     visited_sccs: FxHashSet<(usize, ConstraintHash)>,
     coverage_targets: FxHashSet<usize>,
     /// Checkpoint where this enumeration may stop without an Alias suffix.
     terminal_target: Option<usize>,
     covered_prefixes: FxHashSet<Vec<usize>>,
+    stop_on_truncation: bool,
 }
 
 impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
@@ -1783,16 +1809,23 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         PathEnumerator {
             graph,
             path_limit: crate::limit::PATH_LIMIT,
+            time_budget: None,
             scc_paths: FxHashMap::default(),
             visited_sccs: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
             terminal_target: None,
             covered_prefixes: FxHashSet::default(),
+            stop_on_truncation: false,
         }
     }
 
     pub fn with_path_limit(mut self, limit: usize) -> Self {
         self.path_limit = limit;
+        self
+    }
+
+    pub(crate) fn with_time_budget(mut self, time_budget: Option<TargetTimeBudget>) -> Self {
+        self.time_budget = time_budget;
         self
     }
 
@@ -1807,7 +1840,17 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         self
     }
 
+    pub(crate) fn stop_on_truncation(mut self) -> Self {
+        self.stop_on_truncation = true;
+        self
+    }
+
     fn coverage_limit_reached(&self, tree: &PathTree) -> bool {
+        if (self.stop_on_truncation && tree.is_truncated())
+            || self.time_budget.is_some_and(TargetTimeBudget::expired)
+        {
+            return true;
+        }
         let limit = self.path_limit;
         if self.coverage_targets.is_empty() {
             tree.len() >= limit
@@ -1855,6 +1898,9 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             postfix_repeat,
             &ConstraintSet::default(),
         );
+        if self.time_budget.is_some_and(TargetTimeBudget::expired) {
+            tree.mark_truncated();
+        }
 
         tree
     }
@@ -1926,7 +1972,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         seen_paths: &mut FxHashSet<Vec<usize>>,
         depth: usize,
     ) {
-        if depth > SCC_MAX_DEPTH {
+        if depth > SCC_MAX_DEPTH || self.time_budget.is_some_and(TargetTimeBudget::expired) {
             return;
         }
         if out.len() >= SCC_MAX_SEEN_PATHS {
@@ -1967,6 +2013,9 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             let child_paths = self.find_scc_paths_repeat(cur, &child_scc, postfix_repeat);
 
             for child_path in child_paths.iter() {
+                if self.time_budget.is_some_and(TargetTimeBudget::expired) {
+                    break;
+                }
                 let orig_len = path.len();
                 let mut child_constraints = constraints.clone();
                 let mut reachable = true;
@@ -2018,6 +2067,9 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         let successors: Vec<usize> = self.graph.cfg.block(cur).next.iter().copied().collect();
         let saved_counts = segment_counts.clone();
         for next in successors {
+            if self.time_budget.is_some_and(TargetTimeBudget::expired) {
+                break;
+            }
             if next != scc.enter && !scc.nodes.contains(&next) {
                 self.record_unique_path(path, scc, out, seen_paths);
                 continue;
@@ -2161,6 +2213,10 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         }
 
         for next in successors {
+            if self.time_budget.is_some_and(TargetTimeBudget::expired) {
+                tree.mark_truncated();
+                break;
+            }
             let mut next_constraints = cs.clone();
             if !self
                 .graph

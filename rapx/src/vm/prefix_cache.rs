@@ -37,12 +37,12 @@ struct PrefixEdge<'tcx> {
 /// Cache replay outcomes at caller-selected boundaries within one target and
 /// Z3 context. Initialization and cleanup/recovery policy must remain fixed
 /// for this cache's lifetime; entry facts are separated by the root key.
-pub(crate) struct PrefixStateCache<'z3, 'tcx> {
+pub(crate) struct PrefixStateCache<'tcx> {
     /// Each edge identifies a MIR chunk after its parent prefix.
-    edges: FxHashMap<PrefixEdge<'tcx>, (usize, Rc<ExecutionOutcome<'z3, 'tcx>>)>,
+    edges: FxHashMap<PrefixEdge<'tcx>, (usize, Rc<ExecutionOutcome<'tcx>>)>,
 }
 
-impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
+impl<'tcx> PrefixStateCache<'tcx> {
     pub(crate) fn new() -> Self {
         Self {
             edges: FxHashMap::default(),
@@ -55,12 +55,9 @@ impl<'z3, 'tcx> PrefixStateCache<'z3, 'tcx> {
         root: PrefixItemKey<'tcx>,
         items: &[RelevantItem<'tcx>],
         chunk_ends: &[usize],
-        initial: impl FnOnce() -> Vec<VmExecutor<'z3, 'tcx>>,
-        mut execute: impl FnMut(
-            Vec<VmExecutor<'z3, 'tcx>>,
-            &[RelevantItem<'tcx>],
-        ) -> ExecutionOutcome<'z3, 'tcx>,
-    ) -> Rc<ExecutionOutcome<'z3, 'tcx>> {
+        initial: impl FnOnce() -> Vec<VmExecutor<'tcx>>,
+        mut execute: impl FnMut(Vec<VmExecutor<'tcx>>, &[RelevantItem<'tcx>]) -> ExecutionOutcome<'tcx>,
+    ) -> Rc<ExecutionOutcome<'tcx>> {
         let max_edges = VM_CACHE_MAX_ENTRIES.saturating_mul(4).max(1);
         debug_assert!(chunk_ends.last().copied().unwrap_or(0) <= items.len());
         if self.edges.len() >= max_edges {

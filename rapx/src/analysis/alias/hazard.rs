@@ -13,6 +13,7 @@ use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use std::collections::{HashMap, HashSet};
 
+use rustc_abi::{FIRST_VARIANT, FieldIdx, VariantIdx};
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
@@ -541,60 +542,126 @@ pub(crate) fn destination_flows_to_return(
     destination_return_path(tcx, caller, destination).is_some()
 }
 
+/// A field path through tuples, arrays and ADTs. The variant of a field is 0
+/// unless its type is an enum, and element `i` of an array is field `i`.
+pub(crate) type VariantFieldPath = Vec<(VariantIdx, FieldIdx)>;
+
 /// Where `destination` is stored in the return place: `[]` when it is returned
-/// as a whole, `[i]` when it is element `i` of a returned tuple. `None` when it
-/// does not flow to the return place.
+/// as a whole, otherwise the fields that lead to it, such as element `i` of a
+/// tuple or the payload of `Some`. `None` when it does not flow to the return
+/// place.
 pub(crate) fn destination_return_path(
     tcx: TyCtxt<'_>,
     caller: DefId,
     destination: Option<Local>,
-) -> Option<Vec<usize>> {
+) -> Option<VariantFieldPath> {
     let destination = destination?;
     if destination.as_usize() == 0 {
         return Some(Vec::new());
     }
     let body = tcx.optimized_mir(caller);
-    if body.local_decls[Local::from_usize(0)].ty == body.local_decls[destination].ty {
-        return Some(Vec::new());
-    }
-    let mut aliases: HashMap<Local, PlaceKey> = HashMap::new();
-    aliases.insert(
-        destination,
-        PlaceKey {
-            base: PlaceBaseKey::Local(destination.as_usize()),
-            fields: Vec::new(),
-        },
-    );
-    for block in body.basic_blocks.iter() {
-        for statement in &block.statements {
-            let StatementKind::Assign(assign) = &statement.kind else {
-                continue;
+    // A temporary may have the return type but only control a branch.
+    // Follow value flow to _0, including copies across out-of-order blocks.
+    // Each entry is a local that holds the view and where it is stored in it.
+    let mut views = vec![(destination, Vec::new())];
+    let mut next = 0;
+    while let Some((local, path)) = views.get(next).cloned() {
+        next += 1;
+        for block in body.basic_blocks.iter() {
+            let term = &block.rapx_terminator().kind;
+            let flows = block.statements.iter().filter_map(|statement| {
+                let StatementKind::Assign(assign) = &statement.kind else {
+                    return None;
+                };
+                let (target, rvalue) = assign.as_ref();
+                let mut target_path = field_path(target);
+                target_path.extend(view_path_in_rvalue(rvalue, local, &path)?);
+                Some((target.local, target_path))
+            });
+            // Conservatively allow calls to forward views through pointers
+            // and aggregates. A scalar observation cannot carry the borrow.
+            let call = match term {
+                TerminatorKind::Call {
+                    destination: out, ..
+                } if terminator_uses_any_local(term, &HashSet::from([local]))
+                    && !out.ty(&body.local_decls, tcx).ty.is_primitive() =>
+                {
+                    Some((out.local, field_path(out)))
+                }
+                _ => None,
             };
-            let (target, rvalue) = assign.as_ref();
-            if !rvalue_mentions_local(rvalue, destination, &aliases) {
-                continue;
+            for view in flows.chain(call) {
+                if view.0 == rustc_middle::mir::RETURN_PLACE {
+                    return Some(view.1);
+                }
+                if !views.contains(&view) {
+                    views.push(view);
+                }
             }
-            if target.local.as_usize() == 0 {
-                return Some(match (&target.projection[..], rvalue) {
-                    ([ProjectionElem::Field(index, _)], _) => vec![index.as_usize()],
-                    ([], Rvalue::Aggregate(kind, operands))
-                        if matches!(**kind, AggregateKind::Tuple) =>
-                    {
-                        operands
-                            .iter()
-                            .position(|operand| {
-                                mir_utils::operand_mir_place(operand)
-                                    .is_some_and(|place| aliases.contains_key(&place.local))
-                            })
-                            .map_or_else(Vec::new, |index| vec![index])
-                    }
-                    _ => Vec::new(),
-                });
-            }
-            aliases.insert(target.local, aliases[&destination].clone());
         }
     }
     None
+}
+
+/// The fields a place selects, up to its first dereference.
+fn field_path(place: &Place<'_>) -> VariantFieldPath {
+    let mut path = Vec::new();
+    let mut variant = FIRST_VARIANT;
+    for projection in place.projection {
+        match projection {
+            ProjectionElem::Downcast(_, index) => variant = index,
+            ProjectionElem::Field(field, _) => {
+                path.push((std::mem::replace(&mut variant, FIRST_VARIANT), field));
+            }
+            ProjectionElem::Deref => break,
+            _ => {}
+        }
+    }
+    path
+}
+
+/// Where a view stored at `path` of `local` is stored in the value of `rvalue`.
+/// `None` when `rvalue` does not carry the view.
+fn view_path_in_rvalue(
+    rvalue: &Rvalue<'_>,
+    local: Local,
+    path: &[(VariantIdx, FieldIdx)],
+) -> Option<VariantFieldPath> {
+    // The part of `path` left below the fields `place` selects. A path may end
+    // early, at the result of a call.
+    let below = |place: &Place<'_>| {
+        let selected = field_path(place);
+        let common = selected.len().min(path.len());
+        (place.local == local && selected[..common] == path[..common])
+            .then(|| path[common..].to_vec())
+    };
+    // Loading the pointee by value does not copy the reference that was
+    // dereferenced.
+    let loaded = |place: &Place<'_>| below(place).filter(|_| !place.is_indirect());
+    match rvalue {
+        // Borrowing through a projection keeps the view.
+        Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => below(place).map(|_| Vec::new()),
+        Rvalue::Aggregate(kind, operands) => {
+            operands.iter_enumerated().find_map(|(field, operand)| {
+                let stored = loaded(operand_mir_place(operand)?)?;
+                let mut path = match **kind {
+                    // The data pointer and the pointer made from it.
+                    AggregateKind::RawPtr(..) => Vec::new(),
+                    AggregateKind::Adt(_, variant, _, _, union_field) => {
+                        vec![(variant, union_field.unwrap_or(field))]
+                    }
+                    _ => vec![(FIRST_VARIANT, field)],
+                };
+                path.extend(stored);
+                Some(path)
+            })
+        }
+        // A cast yields a pointer, or other fields after a transmute.
+        Rvalue::Cast(_, operand, _) => loaded(operand_mir_place(operand)?).map(|_| Vec::new()),
+        Rvalue::Use(operand, ..) => loaded(operand_mir_place(operand)?),
+        Rvalue::CopyForDeref(place) => loaded(place),
+        _ => None,
+    }
 }
 
 pub(crate) fn self_field_origin(
@@ -1008,29 +1075,6 @@ fn self_field_key(self_local: Local, field_index: usize) -> PlaceKey {
         base: PlaceBaseKey::Local(self_local.as_usize()),
         fields: vec![field_index],
     }
-}
-
-fn rvalue_mentions_local(
-    rvalue: &Rvalue<'_>,
-    local: Local,
-    aliases: &HashMap<Local, PlaceKey>,
-) -> bool {
-    // A reborrow `&*view` is the same view, so it keeps flowing.
-    if let Rvalue::Ref(_, _, place) = rvalue
-        && matches!(&place.projection[..], [ProjectionElem::Deref])
-        && (place.local == local || aliases.contains_key(&place.local))
-    {
-        return true;
-    }
-    mir_utils::rvalue_any_place_matching(rvalue, &mut |place| {
-        // A deref of `local` reads the pointee rather than flowing `local`'s
-        // value toward the return place, so it does not count as a copy.
-        let has_deref = place
-            .projection
-            .iter()
-            .any(|p| matches!(p, ProjectionElem::Deref));
-        !has_deref && (place.local == local || aliases.contains_key(&place.local))
-    })
 }
 
 // ── Local hazard scanning ────────────────────────────────────────
@@ -1589,7 +1633,8 @@ fn terminator_invalidates_vec_owner<'tcx>(
     let TerminatorKind::Call { func, args, .. } = terminator else {
         return false;
     };
-    let writes = call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func);
+    let writes =
+        call_write::callsite_write_args(&VerifierCallSemantics::Dependencies, tcx, caller, func);
     args.iter().enumerate().any(|(index, arg)| {
         if !writes.as_ref().is_none_or(|writes| writes.contains(&index)) {
             return false;

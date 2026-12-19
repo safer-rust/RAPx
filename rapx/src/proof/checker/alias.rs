@@ -19,9 +19,9 @@ use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Reject a write through a pointer derived from a shared reference.
-    pub(super) fn check_write_access<'z3, 'tcx>(
+    pub(super) fn check_write_access<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -32,17 +32,17 @@ impl PropertyChecker {
             .args()
             .get(1)
             .and_then(|arg| self.resolve_arg_term(vm_state, query, arg));
-        if vm_state.permits_write(&value, count.as_ref(), query.caller) {
-            CheckResult::ProvedByRule
-        } else {
-            CheckResult::Failed
+        match vm_state.permits_write(&value, count.as_ref(), query.caller) {
+            Some(true) => CheckResult::ProvedByRule,
+            Some(false) => CheckResult::Failed,
+            None => CheckResult::Unknown(UnknownReason::Unimplemented),
         }
     }
 
     /// Prove that a raw pointer came from an owner of the declared type on this path.
-    pub(super) fn check_ptr_from<'z3, 'tcx>(
+    pub(super) fn check_ptr_from<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -79,22 +79,22 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_alias<'z3, 'tcx>(
+    pub(super) fn check_alias<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
-        _property: &Property<'tcx>,
+        property: &Property<'tcx>,
     ) -> CheckResult {
-        match check_alias_vm(vm_state, query) {
+        match check_alias_vm(vm_state, query, property) {
             VmAliasResult::Proved => CheckResult::ProvedByRule,
             VmAliasResult::Failed(_msg) => CheckResult::Failed,
             VmAliasResult::Unknown => CheckResult::Unknown(UnknownReason::Unimplemented),
         }
     }
 
-    pub(super) fn check_owning<'z3, 'tcx>(
+    pub(super) fn check_owning<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {

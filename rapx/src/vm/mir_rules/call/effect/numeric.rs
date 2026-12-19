@@ -7,13 +7,9 @@ use crate::vm::integer::binop_with_overflow;
 use rustc_middle::mir::{BinOp, Const, RETURN_PLACE, StatementKind, TerminatorKind};
 use z3::ast::BV;
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Apply the standard gcd effect when a symbolic const passes two type sizes to it.
-    pub(crate) fn apply_const_gcd_effect(
-        &mut self,
-        operand: &Operand<'tcx>,
-        val: &VmValue<'z3, 'tcx>,
-    ) {
+    pub(crate) fn apply_const_gcd_effect(&mut self, operand: &Operand<'tcx>, val: &VmValue<'tcx>) {
         let Operand::Constant(constant) = operand else {
             return;
         };
@@ -120,23 +116,23 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let a = self.size_sym(a_ty);
         let b = self.size_sym(b_ty);
         let g = &val.z3_term;
-        self.push_path_constraint(a.rem(g)._eq(&self.int(0)));
-        self.push_path_constraint(b.rem(g)._eq(&self.int(0)));
+        self.push_path_constraint(a.rem(g).eq(&self.int(0)));
+        self.push_path_constraint(b.rem(g).eq(&self.int(0)));
         // Z3 may not derive this identity from nonlinear divisibility alone.
         let a_div_g = a.div(g);
         let b_div_g = b.div(g);
-        let lhs = Int::mul(self.z3_ctx, &[&a_div_g, &b]);
-        let rhs = Int::mul(self.z3_ctx, &[&b_div_g, &a]);
-        self.push_path_constraint(lhs._eq(&rhs));
+        let lhs = Int::mul(&[&a_div_g, &b]);
+        let rhs = Int::mul(&[&b_div_g, &a]);
+        self.push_path_constraint(lhs.eq(&rhs));
     }
 
     fn apply_binary_num(
         &mut self,
         dest: Local,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         lhs_arg: usize,
         rhs_arg: usize,
-        f: impl Fn(&Int<'z3>, &Int<'z3>) -> Int<'z3>,
+        f: impl Fn(&Int, &Int) -> Int,
     ) {
         if let (Some(lhs), Some(rhs)) = (args.get(lhs_arg), args.get(rhs_arg)) {
             let dest_ty = self.frame_body().local_decls[dest].ty;
@@ -147,7 +143,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(super) fn apply_numeric_effect(
         &mut self,
         effect: &CallEffect,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         dest: Local,
     ) {
         match effect {
@@ -165,12 +161,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             CallEffect::ReturnAdd { lhs_arg, rhs_arg } => {
                 self.apply_binary_num(dest, args, *lhs_arg, *rhs_arg, |lhs, rhs| {
-                    Int::add(self.z3_ctx, &[lhs, rhs])
+                    Int::add(&[lhs, rhs])
                 });
             }
             CallEffect::ReturnMul { lhs_arg, rhs_arg } => {
                 self.apply_binary_num(dest, args, *lhs_arg, *rhs_arg, |lhs, rhs| {
-                    Int::mul(self.z3_ctx, &[lhs, rhs])
+                    Int::mul(&[lhs, rhs])
                 });
             }
             CallEffect::ReturnBoundedArithmetic {
@@ -186,20 +182,20 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     };
                     let raw = match op {
                         BoundedArithmeticOp::SaturatingAdd | BoundedArithmeticOp::WrappingAdd => {
-                            Int::add(self.z3_ctx, &[&lhs.z3_term, &rhs.z3_term])
+                            Int::add(&[&lhs.z3_term, &rhs.z3_term])
                         }
                         BoundedArithmeticOp::SaturatingSub | BoundedArithmeticOp::WrappingSub => {
-                            Int::sub(self.z3_ctx, &[&lhs.z3_term, &rhs.z3_term])
+                            Int::sub(&[&lhs.z3_term, &rhs.z3_term])
                         }
                     };
                     let term = match op {
                         BoundedArithmeticOp::SaturatingAdd | BoundedArithmeticOp::SaturatingSub => {
-                            let min = layout.min(self.z3_ctx);
-                            let max = layout.max(self.z3_ctx);
+                            let min = layout.min();
+                            let max = layout.max();
                             raw.lt(&min).ite(&min, &raw.gt(&max).ite(&max, &raw))
                         }
                         BoundedArithmeticOp::WrappingAdd | BoundedArithmeticOp::WrappingSub => {
-                            layout.wrap(self.z3_ctx, &raw)
+                            layout.wrap(&raw)
                         }
                     };
                     self.set_local(dest, VmValue::new(term, dest_ty));
@@ -233,8 +229,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         OverflowOp::Sub => BinOp::SubWithOverflow,
                         OverflowOp::Mul => BinOp::MulWithOverflow,
                     };
-                    let result =
-                        binop_with_overflow(self.z3_ctx, layout, op, &lhs.z3_term, &rhs.z3_term);
+                    let result = binop_with_overflow(layout, op, &lhs.z3_term, &rhs.z3_term);
 
                     // Match ordinary tuple construction: the root is a fresh
                     // aggregate placeholder, and the scalar fields carry the
@@ -242,8 +237,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     // when the tuple is copied or moved.
                     self.ensure_local_allocation(dest);
                     let alloc_id = self.path_state.current_frame.local_alloc[&dest];
-                    let mut root =
-                        VmValue::new(Int::fresh_const(self.z3_ctx, "overflow_tuple"), dest_ty);
+                    let mut root = VmValue::new(Int::fresh_const("overflow_tuple"), dest_ty);
                     root.facts.init = true;
                     self.write_local_path(dest, Vec::new(), root);
                     let mut value = VmValue::new(result.value, fields[0]);
@@ -259,10 +253,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             CallEffect::ReturnNonZeroIff { arg } => {
                 if let Some(a) = args.get(*arg) {
                     let dest_ty = self.frame_body().local_decls[dest].ty;
-                    let term =
-                        Int::fresh_const(self.z3_ctx, &format!("ret_nz_iff_{}", dest.as_usize()));
+                    let term = Int::fresh_const(&format!("ret_nz_iff_{}", dest.as_usize()));
                     self.push_path_constraint(
-                        term._eq(&self.int(0))._eq(&a.z3_term._eq(&self.int(0))),
+                        term.eq(&self.int(0)).eq(&a.z3_term.eq(&self.int(0))),
                     );
                     self.set_local(dest, VmValue::new(term, dest_ty));
                 }
@@ -275,7 +268,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     };
                     let width = u32::from(layout.bits);
                     let bits = BV::from_int(&value.z3_term, width);
-                    let bit_one = BV::from_u64(self.z3_ctx, 1, 1);
+                    let bit_one = BV::from_u64(1, 1);
                     let leading = matches!(effect, CallEffect::ReturnLeadingZeros { .. });
                     let mut term = self.int(u64::from(width));
                     // Interpret signed values by their width-bit representation.
@@ -286,7 +279,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let count = if leading { width - bit - 1 } else { bit };
                         term = bits
                             .extract(bit, bit)
-                            ._eq(&bit_one)
+                            .eq(&bit_one)
                             .ite(&self.int(u64::from(count)), &term);
                     }
                     let dest_ty = self.frame_body().local_decls[dest].ty;

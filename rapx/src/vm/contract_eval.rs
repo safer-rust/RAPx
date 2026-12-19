@@ -16,14 +16,14 @@ use z3::ast::{Ast, Int};
 use crate::vm::state::{VmExecutor, VmValue};
 use crate::vm::u128_term;
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn eval_contract_tree(
         &self,
         expr: &ContractExpr<'tcx>,
         query: Option<&QueryContext<'tcx>>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         match expr {
-            ContractExpr::Const(value) => Some(u128_term(self.z3_ctx, *value)),
+            ContractExpr::Const(value) => Some(u128_term(*value)),
             ContractExpr::Binary { op, lhs, rhs } => {
                 let left = self.eval_contract_tree(lhs, query)?;
                 let right = self.eval_contract_tree(rhs, query)?;
@@ -87,11 +87,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn instantiate_callsite_const(
-        &self,
-        query: &QueryContext<'tcx>,
-        index: u32,
-    ) -> Option<Int<'z3>> {
+    fn instantiate_callsite_const(&self, query: &QueryContext<'tcx>, index: u32) -> Option<Int> {
         let body = self.frame_body();
         let terminator = &body.basic_blocks[query.block].rapx_terminator();
         let TerminatorKind::Call { func, .. } = &terminator.kind else {
@@ -117,13 +113,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let param_ty = param_ty.skip_norm_wip();
                 Some(match value {
                     Some(value) => self.int(value),
-                    None => Int::new_const(
-                        self.z3_ctx,
-                        format!(
-                            "const_{:?}",
-                            rustc_middle::mir::Const::Ty(param_ty, actual_const)
-                        ),
-                    ),
+                    None => Int::new_const(format!(
+                        "const_{:?}",
+                        rustc_middle::mir::Const::Ty(param_ty, actual_const)
+                    )),
                 })
             }
             _ => None,
@@ -147,7 +140,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         method: DefId,
         args: &[ContractExpr<'tcx>],
         query: Option<&QueryContext<'tcx>>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let value = self.eval_contract_expr_to_value(query, receiver)?;
         let local = match receiver {
             ContractExpr::Place(cp) => match cp.base {
@@ -170,7 +163,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         match expr {
             ContractExpr::SizeOf(ty) => {
                 // A callee's type parameter takes the caller's type at this call.
@@ -196,7 +189,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             ContractExpr::StrongRefCount { ptr, field_path } => {
                 let query = query?;
-                let owner_ty = crate::util::name::get_adt_self_ty(self.tcx, query.callee?)?;
+                let callee = query.callee?;
+                let owner_ty = crate::util::name::get_adt_self_ty(self.tcx, callee)?;
                 let value = self.eval_contract_expr_to_value(Some(query), ptr)?;
                 let value = self.resolve_pointer_provenance(value);
                 self.strong_ref_count_at(&value, owner_ty, field_path)
@@ -260,7 +254,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         match expr {
             ContractExpr::Place(cp) => {
                 if cp
@@ -306,7 +300,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         query: Option<&QueryContext<'tcx>>,
         cp: &crate::contract::ContractPlace,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         if cp
             .projections
             .iter()
@@ -354,7 +348,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn eval_contract_operand(&self, op: &Operand<'tcx>) -> Option<Int<'z3>> {
+    fn eval_contract_operand(&self, op: &Operand<'tcx>) -> Option<Int> {
         match op {
             Operand::Constant(c) => {
                 let const_text = format!("{:?}", c.const_);
@@ -375,9 +369,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 Some(
                     mir_utils::const_int_from_debug(&const_text)
                         .map(|v| self.int(v))
-                        .unwrap_or_else(|| {
-                            Int::new_const(self.z3_ctx, format!("const_{:?}", c.const_))
-                        }),
+                        .unwrap_or_else(|| Int::new_const(format!("const_{:?}", c.const_))),
                 )
             }
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
@@ -391,7 +383,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         &self,
         query: &QueryContext<'tcx>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         let ContractExpr::Place(cp) = expr else {
             return None;
         };
@@ -421,7 +413,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             if let Some(len) = self.std_slice_iter_len(scan_local) {
                 if length
                     .as_ref()
-                    .is_some_and(|previous: &Int<'z3>| previous.simplify() != len.simplify())
+                    .is_some_and(|previous: &Int| previous.simplify() != len.simplify())
                 {
                     return None;
                 }

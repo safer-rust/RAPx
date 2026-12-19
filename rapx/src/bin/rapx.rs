@@ -12,9 +12,12 @@ use rapx::{
 use rustc_session::EarlyDiagCtxt;
 use std::env;
 
-fn run_complier(callback: &mut RapCallback) {
+fn run_complier(callback: &mut RapCallback, jobs: usize) {
     let mut args = env::args().collect::<Vec<_>>();
     args.extend(RAPX_DEFAULT_ARGS.iter().map(ToString::to_string));
+    if jobs > 1 {
+        args.push(format!("-Zthreads={jobs}"));
+    }
     // Finally, add the default flags of RAPx
     rap_trace!("Final arguments to rustc: {:?}", args);
 
@@ -48,9 +51,21 @@ fn main() {
     let cli = RapCli::parse_from(cli_args);
     let rapx_args = cli.args;
     rapx_args.init_env();
+    let jobs = match &rapx_args.command {
+        cli::Commands::Verify(_) | cli::Commands::Check(_) => rapx_args.jobs.get(),
+        _ => 1,
+    };
+    rapx::util::dashboard::enable(
+        env::var("RAPX_PROGRESS_TERMINAL").as_deref() == Ok("fullscreen")
+            || (rapx_args.progress == cli::ProgressMode::Dashboard
+                && matches!(
+                    &rapx_args.command,
+                    cli::Commands::Verify(_) | cli::Commands::Check(_)
+                )),
+    );
 
     let mut callback = RapCallback::new(rapx_args);
     rap_trace!("rap received arguments: {:#?}", env::args());
     rap_info!("Start analysis with RAPx.");
-    run_complier(&mut callback);
+    run_complier(&mut callback, jobs);
 }

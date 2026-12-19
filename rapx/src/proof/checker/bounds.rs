@@ -6,10 +6,12 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::type_invariants::{HeldReference, held_references, must_not_overlap};
 use crate::contract::{BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, RelOp};
 use crate::def_ids::type_ids;
+use crate::proof::alias::references_overlap;
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::mir_utils;
+use crate::util::{def_use::PlaceKey, mir_utils};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{
@@ -21,12 +23,12 @@ use z3::{
     ast::{Ast, Bool, Int},
 };
 
-use super::PropertyChecker;
+use super::{PropertyChecker, util::variant_conditions};
 
 impl PropertyChecker {
-    pub(super) fn check_slice_offset<'z3, 'tcx>(
+    pub(super) fn check_slice_offset<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -71,9 +73,9 @@ impl PropertyChecker {
         if !exact_start {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let solver = Solver::new(vm_state.z3_ctx);
+        let solver = Solver::new();
         state.assert_all(&solver);
-        let address_wrong = actual.z3_term._eq(&expected.z3_term).not();
+        let address_wrong = actual.z3_term.eq(&expected.z3_term).not();
         let output_is_slice = mir_utils::pointee_ty(actual.ty)
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
         let wrong = if output_is_slice {
@@ -83,15 +85,12 @@ impl PropertyChecker {
             ) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            Bool::or(
-                vm_state.z3_ctx,
-                &[&address_wrong, &actual_len.z3_term._eq(&expected_len).not()],
-            )
+            Bool::or(&[&address_wrong, &actual_len.z3_term.eq(&expected_len).not()])
         } else {
             address_wrong
         };
         solver.assert(&wrong);
-        match solver.check() {
+        match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat
                 if actual.z3_term == base.z3_term
@@ -107,14 +106,13 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_in_bound<'z3, 'tcx>(
+    pub(super) fn check_in_bound<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let solver = Solver::new(vm_state.z3_ctx);
-        vm_state.assert_all(&solver);
+        let solver = Solver::new();
         if property.for_each().is_some() {
             return CheckResult::ProvedByRule;
         }
@@ -122,6 +120,7 @@ impl PropertyChecker {
         if let Some(ContractExpr::IndexAccess { .. }) =
             property.args().first().and_then(PropertyArg::expr)
         {
+            vm_state.assert_all(&solver);
             return self.check_in_bound_slice(vm_state, &solver, query, property);
         }
 
@@ -238,26 +237,27 @@ impl PropertyChecker {
                 .and_then(|a| self.resolve_arg_term(vm_state, query, a))
                 .unwrap_or_else(|| vm_state.int(1));
             let count_term = match &slice_len {
-                Some(len) => Int::mul(vm_state.z3_ctx, &[&count_term, len]),
+                Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
             };
-            let covered = Int::add(vm_state.z3_ctx, &[&k, &count_term]);
+            let covered = Int::add(&[&k, &count_term]);
             solver.push();
-            solver.assert(&z3::ast::Bool::or(
-                vm_state.z3_ctx,
-                &[&covered.gt(&len), &k.lt(&vm_state.int(0))],
-            ));
+            solver.assert(&z3::ast::Bool::or(&[
+                &covered.gt(&len),
+                &k.lt(&vm_state.int(0)),
+            ]));
             // A zero-sized element covers no bytes, like `zst_guard`. Its
             // index can exceed `isize::MAX` and look negative here.
             if let Some(size) = vm_state.generic_elem_size(alloc_id) {
                 solver.assert(&size.gt(&vm_state.int(0)));
             }
-            let r = match solver.check() {
+            vm_state.assert_query_constraints(&solver);
+            let r = match crate::vm::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
             };
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             return r;
         }
 
@@ -284,12 +284,13 @@ impl PropertyChecker {
                 .map(|ty| vm_state.size_sym_read(ty))
                 .unwrap_or_else(|| vm_state.int(1));
             solver.assert(&access.le(&field_size).not());
-            let r = match solver.check() {
+            vm_state.assert_query_constraints(&solver);
+            let r = match crate::vm::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
             };
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             return r;
         }
 
@@ -297,7 +298,7 @@ impl PropertyChecker {
         // not use it either as a proof or as the bound in the SMT query.
         if alloc.has_unbounded_size() {
             let start = if pointer_sub {
-                Int::sub(vm_state.z3_ctx, &[&value.z3_term, &access])
+                Int::sub(&[&value.z3_term, &access])
             } else {
                 value.z3_term.clone()
             };
@@ -308,23 +309,23 @@ impl PropertyChecker {
             };
         }
 
-        let bound = Int::add(vm_state.z3_ctx, &[&base, &size]);
+        let bound = Int::add(&[&base, &size]);
         // `sub` walks *backwards*: the accessed range is `[value - access, value)`,
         // so the lower bound is `value - access >= base` and the upper bound is
         // `value <= base + size`.  `add` (and everything else) walks forwards.
         let (above_negated, below_negated) = if pointer_sub {
-            let walked = Int::sub(vm_state.z3_ctx, &[&value.z3_term, &access]);
+            let walked = Int::sub(&[&value.z3_term, &access]);
             (value.z3_term.gt(&bound), walked.lt(&base))
         } else {
-            let covered = Int::add(vm_state.z3_ctx, &[&value.z3_term, &access]);
+            let covered = Int::add(&[&value.z3_term, &access]);
             (covered.gt(&bound), value.z3_term.lt(&base))
         };
-        let negated = z3::ast::Bool::or(vm_state.z3_ctx, &[&above_negated, &below_negated]);
+        let negated = z3::ast::Bool::or(&[&above_negated, &below_negated]);
 
         // Generic element size: discharge by a case split on `S = 0` (ZST) vs
         // `S ≥ 1` (non-ZST) rather than a single nonlinear query.
         if let Some(s) = vm_state.generic_elem_size(alloc_id) {
-            solver.pop(1);
+            solver.pop(1).expect("solver scope was pushed");
             let on_sat = if fallback_for_generic {
                 CheckResult::Unknown(UnknownReason::Unimplemented)
             } else {
@@ -334,7 +335,8 @@ impl PropertyChecker {
         }
 
         solver.assert(&negated);
-        let sat_result = solver.check();
+        vm_state.assert_query_constraints(&solver);
+        let sat_result = crate::vm::solver::check(&solver);
         let r = match sat_result {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat if fallback_for_generic => {
@@ -343,16 +345,16 @@ impl PropertyChecker {
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         r
     }
 
-    pub(super) fn count_is_offset_of<'z3, 'tcx>(
+    pub(super) fn count_is_offset_of<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
     ) -> bool {
         let Some(count_arg) = property.args().get(2) else {
             return false;
@@ -409,10 +411,10 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_in_bound_slice<'z3, 'tcx>(
+    pub(super) fn check_in_bound_slice<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
-        solver: &Solver<'z3>,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -517,40 +519,34 @@ impl PropertyChecker {
         });
 
         solver.push();
+        // As in `into_slice_range`, an inclusive end `end` is the exclusive end `end + 1`.
+        let end = if is_range && inclusive {
+            index_val.z3_term.clone() + &vm_state.int(1)
+        } else {
+            index_val.z3_term.clone()
+        };
         let valid = if let Some(start) = range_start {
-            let end_valid = if inclusive {
-                index_val.z3_term.lt(&len)
-            } else {
-                index_val.z3_term.le(&len)
-            };
-            Bool::and(
-                vm_state.z3_ctx,
-                &[&start.le(&index_val.z3_term), &end_valid],
-            )
+            Bool::and(&[&start.le(&end), &end.le(&len)])
         } else if is_range {
-            if inclusive {
-                index_val.z3_term.lt(&len)
-            } else {
-                index_val.z3_term.le(&len)
-            }
+            end.le(&len)
         } else {
             index_val.z3_term.lt(&len)
         };
         solver.assert(&valid.not());
-        let r = match solver.check() {
+        let r = match crate::vm::solver::check(solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         r
     }
 
-    pub(super) fn extract_range_end<'z3, 'tcx>(
+    pub(super) fn extract_range_end<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         op: &Operand<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let place = match op {
             Operand::Copy(p) | Operand::Move(p) => p,
             _ => return None,
@@ -587,12 +583,12 @@ impl PropertyChecker {
         self.extract_range_field(vm_state, op, end_idx?.as_usize())
     }
 
-    fn extract_range_field<'z3, 'tcx>(
+    fn extract_range_field<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         op: &Operand<'tcx>,
         field_idx: usize,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let place = match op {
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => p,
             _ => return None,
@@ -619,17 +615,17 @@ impl PropertyChecker {
         None
     }
 
-    pub(super) fn check_non_overlap<'z3, 'tcx>(
+    pub(super) fn check_non_overlap<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
         if property.args().len() == 1 {
-            return self.check_non_overlap_indices(vm_state, query, property);
+            return self.check_pairwise_non_overlap(vm_state, query, property);
         }
-        let solver = Solver::new(vm_state.z3_ctx);
-        vm_state.assert_all(&solver);
+        let solver = Solver::new();
+        vm_state.assert_overlap_query(&solver);
         let Some(v1) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -678,183 +674,83 @@ impl PropertyChecker {
         if elem_size == 0 {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let range = Int::mul(vm_state.z3_ctx, &[&vm_state.int(elem_size), &count_term]);
-        let src_end = Int::add(vm_state.z3_ctx, &[&v1.z3_term, &range]);
-        let dst_end = Int::add(vm_state.z3_ctx, &[&v2.z3_term, &range]);
+        let range = Int::mul(&[&vm_state.int(elem_size), &count_term]);
+        let src_end = Int::add(&[&v1.z3_term, &range]);
+        let dst_end = Int::add(&[&v2.z3_term, &range]);
         solver.push();
-        let overlap = Bool::and(
-            vm_state.z3_ctx,
-            &[
-                &range.gt(&vm_state.int(0)),
-                &v1.z3_term.lt(&dst_end),
-                &v2.z3_term.lt(&src_end),
-            ],
-        );
+        let overlap = Bool::and(&[
+            &range.gt(&vm_state.int(0)),
+            &v1.z3_term.lt(&dst_end),
+            &v2.z3_term.lt(&src_end),
+        ]);
         solver.assert(&overlap);
-        let r = match solver.check() {
+        let r = match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1);
+        solver.pop(1).expect("solver scope was pushed");
         r
     }
 
-    fn check_non_overlap_indices<'z3, 'tcx>(
+    /// `NonOverlap` with one argument: an array of indices, or a tuple or an
+    /// array of references.
+    fn check_pairwise_non_overlap<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(array) = self.target_value(vm_state, query, property) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        let TyKind::Array(elem_ty, len) = array.ty.kind_ref() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        let Some(n) =
-            mir_utils::eval_array_len(vm_state.tcx, len).and_then(|n| usize::try_from(n).ok())
+        let Some(place) = property
+            .target_place()
+            .filter(|place| place.projections.is_empty())
         else {
-            let solver = Solver::new(vm_state.z3_ctx);
-            vm_state.assert_all(&solver);
-            match solver.check() {
-                SatResult::Unsat => return CheckResult::ProvedBySmt,
-                SatResult::Unknown => {
-                    return CheckResult::Unknown(UnknownReason::from_solver(&solver));
-                }
-                SatResult::Sat => {}
-            }
-            let n = vm_state.const_len_term(len);
-            solver.assert(&n.ge(&vm_state.int(2)));
-            return match solver.check() {
-                SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
-                SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-            };
-        };
-        if n < 2 {
-            return CheckResult::ProvedByRule;
-        }
-        let range_inclusive = if *elem_ty == vm_state.tcx.types.usize {
-            None
-        } else if let TyKind::Adt(def, args) = elem_ty.kind()
-            && args.types().next() == Some(vm_state.tcx.types.usize)
-        {
-            match vm_state.tcx.def_path_str(def.did()).as_str() {
-                "core::ops::range::Range"
-                | "core::ops::Range"
-                | "core::range::Range"
-                | "std::ops::Range" => Some(false),
-                "core::ops::range::RangeInclusive"
-                | "core::ops::RangeInclusive"
-                | "core::range::RangeInclusive"
-                | "std::ops::RangeInclusive" => Some(true),
-                _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-            }
-        } else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(place) = property.target_place() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        if !place.projections.is_empty() {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
         let local = match place.base {
             PlaceBase::Arg(index) => query
                 .args
                 .get(index)
                 .and_then(Operand::place)
                 .map(|p| p.local),
-            PlaceBase::Local(index) => Some(Local::from_usize(index)),
-            PlaceBase::Return => Some(Local::from_usize(0)),
+            PlaceBase::Local(_) | PlaceBase::Return => Some(place.base.to_local()),
         };
         let Some(local) = local else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(elements) = (0..n)
-            .map(|i| {
-                let start_path = if range_inclusive.is_some() {
-                    vec![i, 0]
-                } else {
-                    vec![i]
-                };
-                let start = vm_state
-                    .field_value(local, &start_path)
-                    .map(|value| value.z3_term.clone())
-                    .or_else(|| {
-                        // Scalar array elements may be stored as indexed bytes after a whole-value move.
-                        if range_inclusive.is_some() {
-                            return None;
-                        }
-                        let provenance = array.provenance.as_ref()?;
-                        if vm_state
-                            .content(provenance.alloc_id)
-                            .indexed_elements_modified
-                        {
-                            return None;
-                        }
-                        let base = usize::try_from(provenance.offset.simplify().as_u64()?).ok()?;
-                        let size = usize::try_from(vm_state.size_of_ty(*elem_ty)).ok()?;
-                        if size == 0 {
-                            return None;
-                        }
-                        let offset = base.checked_add(i.checked_mul(size)?)?;
-                        vm_state.term_from_bytes(provenance.alloc_id, offset, size)
-                    })?;
-                let end = if range_inclusive.is_some() {
-                    Some(vm_state.field_value(local, &[i, 1])?.z3_term.clone())
-                } else {
-                    None
-                };
-                Some((start, end))
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
+        let ty = vm_state.frame_body().local_decls[local].ty;
+        let references = held_references(vm_state.tcx, ty, place.base);
+        let overlaps = if !references.is_empty() {
+            reference_pair_overlaps(vm_state, query, references)
+        } else if let TyKind::Array(_, len) = ty.kind_ref()
+            && mir_utils::eval_array_len(vm_state.tcx, len).is_none()
+        {
+            // Fewer than two elements do not overlap.
+            vm_state
+                .path_implies(&vm_state.const_len_term(len).lt(&vm_state.int(2)))
+                .then(Vec::new)
+        } else {
+            vm_state.index_pair_overlaps(local)
+        };
+        let Some(overlaps) = overlaps else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let solver = Solver::new(vm_state.z3_ctx);
-        vm_state.assert_all(&solver);
-        match solver.check() {
-            SatResult::Unsat => return CheckResult::ProvedBySmt,
-            SatResult::Unknown => {
-                return CheckResult::Unknown(UnknownReason::from_solver(&solver));
-            }
-            SatResult::Sat => {}
+        if overlaps.is_empty() {
+            return CheckResult::ProvedByRule;
         }
-        for (i, (left_start, left_end)) in elements.iter().enumerate() {
-            for (right_start, right_end) in elements.iter().skip(i + 1) {
-                let overlap = match (left_end, right_end, range_inclusive) {
-                    (Some(left_end), Some(right_end), Some(true)) => Bool::and(
-                        vm_state.z3_ctx,
-                        &[&left_start.le(right_end), &right_start.le(left_end)],
-                    ),
-                    (Some(left_end), Some(right_end), Some(false)) => Bool::and(
-                        vm_state.z3_ctx,
-                        &[&left_start.lt(right_end), &right_start.lt(left_end)],
-                    ),
-                    (None, None, None) => left_start._eq(right_start),
-                    _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-                };
-                solver.push();
-                solver.assert(&overlap);
-                let result = solver.check();
-                solver.pop(1);
-                match result {
-                    SatResult::Unsat => {}
-                    SatResult::Sat => return CheckResult::Failed,
-                    SatResult::Unknown => {
-                        return CheckResult::Unknown(UnknownReason::from_solver(&solver));
-                    }
-                }
-            }
+        let solver = Solver::new();
+        vm_state.assert_overlap_query(&solver);
+        solver.assert(&Bool::or(&overlaps.iter().collect::<Vec<_>>()));
+        match crate::vm::solver::check(&solver) {
+            SatResult::Unsat => CheckResult::ProvedBySmt,
+            SatResult::Sat => CheckResult::Failed,
+            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         }
-        CheckResult::ProvedBySmt
     }
 
-    pub(super) fn all_predicates_are_slice_size_invariant<'z3, 'tcx>(
+    pub(super) fn all_predicates_are_slice_size_invariant<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         predicates: &[crate::contract::NumericPredicate<'tcx>],
     ) -> bool {
@@ -864,9 +760,9 @@ impl PropertyChecker {
                 .all(|p| self.predicate_is_slice_size_invariant(vm_state, query, p))
     }
 
-    pub(super) fn predicate_is_slice_size_invariant<'z3, 'tcx>(
+    pub(super) fn predicate_is_slice_size_invariant<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         pred: &crate::contract::NumericPredicate<'tcx>,
     ) -> bool {
@@ -907,9 +803,9 @@ impl PropertyChecker {
         self.count_derives_from_slice_param(vm_state, query, count_expr, resolved_ty)
     }
 
-    pub(super) fn count_derives_from_slice_param<'z3, 'tcx>(
+    pub(super) fn count_derives_from_slice_param<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         count_expr: &ContractExpr<'tcx>,
         elem_ty: Ty<'tcx>,
@@ -962,11 +858,11 @@ impl PropertyChecker {
         false
     }
 
-    pub(super) fn is_slice_ref_with_elem<'z3, 'tcx>(
+    pub(super) fn is_slice_ref_with_elem<'tcx>(
         &self,
         ty: Ty<'tcx>,
         elem_ty: Ty<'tcx>,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
     ) -> bool {
         let rustc_middle::ty::TyKind::Ref(_, inner, _) = ty.kind() else {
@@ -981,9 +877,9 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn same_erased_ty<'z3, 'tcx>(
+    pub(super) fn same_erased_ty<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         a: Ty<'tcx>,
         b: Ty<'tcx>,
     ) -> bool {
@@ -991,4 +887,64 @@ impl PropertyChecker {
             && vm_state.size_of_ty(b) > 0
             && vm_state.size_of_ty(a) == vm_state.size_of_ty(b)
     }
+}
+
+/// For every pair of `references` that must not overlap, the condition that
+/// they share a byte. `None` when the VM cannot tell for one pair.
+fn reference_pair_overlaps<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    query: &QueryContext<'tcx>,
+    references: Vec<HeldReference<'tcx>>,
+) -> Option<Vec<Bool>> {
+    let root = |value: &Option<VmValue<'tcx>>| {
+        let id = value.as_ref()?.provenance_alloc_id()?;
+        Some(vm_state.root_alloc(id))
+    };
+    // The references that this path can return. One with a known address is
+    // compared under the condition that its variant is present.
+    let held: Vec<_> = references
+        .into_iter()
+        .filter_map(|reference| {
+            let present = variant_conditions(vm_state, query, &reference.0);
+            let value = vm_state.callsite_contract_place_value(&query.args, &reference.0);
+            let is_absent = root(&value).is_none()
+                && present
+                    .iter()
+                    .any(|condition| vm_state.path_implies(&condition.not()));
+            (!is_absent).then_some((reference, value, present))
+        })
+        .collect();
+    let mut overlaps = Vec::new();
+    for (i, (left, left_value, left_present)) in held.iter().enumerate() {
+        for (right, right_value, right_present) in &held[i + 1..] {
+            if !must_not_overlap(left, right) {
+                continue;
+            }
+            let overlap = match (root(left_value), root(right_value)) {
+                // References into different allocations do not overlap.
+                (Some(a), Some(b)) if a != b => continue,
+                (Some(_), Some(_)) => left_value.as_ref().zip(right_value.as_ref()).and_then(
+                    |(left_value, right_value)| {
+                        references_overlap(vm_state, (left_value, left.1), (right_value, right.1))
+                    },
+                ),
+                _ => None,
+            };
+            if let Some(overlap) = overlap {
+                let conditions = left_present.iter().chain(right_present).chain([&overlap]);
+                overlaps.push(Bool::and(&conditions.collect::<Vec<_>>()));
+                continue;
+            }
+            // The borrow checker keeps received references apart, but not one
+            // that unsafe code made.
+            if ![left, right].into_iter().all(|(place, _)| {
+                let key = PlaceKey::from_contract_place(place);
+                key.local()
+                    .is_some_and(|local| vm_state.is_exclusive_reference(local, &key.fields))
+            }) {
+                return None;
+            }
+        }
+    }
+    Some(overlaps)
 }

@@ -1,10 +1,12 @@
 //! Fixed execution policy and target shared by VM consumers.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::Body, ty::TyCtxt};
-use z3::{Config, Context};
+use rustc_middle::{
+    mir::{Body, ConstOperand, Location, visit::Visitor},
+    ty::TyCtxt,
+};
 
-use crate::contract::Property;
+use crate::{compat::FxHashSet, contract::Property, util::mir_scan};
 
 use super::{VmExecutor, constructor_policy::ConstructorMirMode};
 
@@ -24,45 +26,54 @@ pub(crate) struct ExecutionPolicy {
 
 /// One target and Z3 context. Caches associated with a session must never be
 /// reused with a different target, instantiated body, or initialization policy.
-pub(crate) struct VmSession<'z3, 'tcx> {
-    context: &'z3 Context,
+pub(crate) struct VmSession<'tcx> {
     tcx: TyCtxt<'tcx>,
     target: DefId,
     body: Option<&'tcx Body<'tcx>>,
     policy: ExecutionPolicy,
+    mutable_statics: FxHashSet<DefId>,
 }
 
-impl<'z3, 'tcx> VmSession<'z3, 'tcx> {
+impl<'tcx> VmSession<'tcx> {
     pub(crate) fn new(
-        context: &'z3 Context,
         tcx: TyCtxt<'tcx>,
         target: DefId,
         body: Option<&'tcx Body<'tcx>>,
         policy: ExecutionPolicy,
     ) -> Self {
+        let mut statics = MutableStatics {
+            tcx,
+            definitions: FxHashSet::default(),
+        };
+        if let Some(body) = body.or_else(|| {
+            tcx.is_mir_available(target)
+                .then(|| tcx.optimized_mir(target))
+        }) {
+            statics.visit_body(body);
+        }
         Self {
-            context,
             tcx,
             target,
             body,
             policy,
+            mutable_statics: statics.definitions,
         }
     }
 
     /// Initialize parameters and explicitly supplied assumptions. Failed
     /// assumption modeling remains visible in the returned state's status.
-    pub(crate) fn initial_state(&self, entry_facts: &[Property<'tcx>]) -> VmExecutor<'z3, 'tcx> {
-        let mut state = VmExecutor::new(
-            self.context,
-            self.tcx,
-            self.target,
-            self.body,
-            self.policy.constructors,
-        );
+    pub(crate) fn initial_state(&self, entry_facts: &[Property<'tcx>]) -> VmExecutor<'tcx> {
+        let mut state = VmExecutor::new(self.tcx, self.target, self.body, self.policy.constructors);
         if self.policy.memory_events {
             state.enable_memory_events();
         }
         state.init_parameters();
+        // A checkpoint can query the constant address before executing the
+        // assignment or call that mentions it.
+        for &def_id in &self.mutable_statics {
+            state.materialize_mutable_static(def_id);
+        }
+        state.assume_required_const_alignments();
         for property in entry_facts {
             if !state.execution_status().can_continue() {
                 break;
@@ -73,9 +84,18 @@ impl<'z3, 'tcx> VmSession<'z3, 'tcx> {
     }
 }
 
-/// Default solver context for analyses that use the shared VM timeout.
-pub(crate) fn new_z3_context() -> Context {
-    let mut config = Config::new();
-    config.set_timeout_msec(crate::limit::Z3_TIMEOUT_MS);
-    Context::new(&config)
+struct MutableStatics<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    definitions: FxHashSet<DefId>,
+}
+
+impl<'tcx> Visitor<'tcx> for MutableStatics<'tcx> {
+    fn visit_const_operand(&mut self, operand: &ConstOperand<'tcx>, _: Location) {
+        if let Some((def_id, _)) = mir_scan::static_pointer(self.tcx, operand)
+            && self.tcx.is_mutable_static(def_id)
+            && !self.tcx.is_foreign_item(def_id)
+        {
+            self.definitions.insert(def_id);
+        }
+    }
 }

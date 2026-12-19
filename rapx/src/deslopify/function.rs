@@ -3,6 +3,7 @@
 use super::diagnostics::report_source_span;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::target_filter::TargetFilter;
+use crate::util::dashboard::Task;
 use crate::util::span::span_to_filename;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -37,6 +38,7 @@ impl<'tcx> Visitor<'tcx> for FunctionReferences<'tcx> {
 fn collect_function_references(tcx: TyCtxt<'_>) -> FxHashMap<DefId, FxHashSet<DefId>> {
     let mut references = FxHashMap::default();
     for owner in tcx.hir_body_owners() {
+        let _task = Task::start(tcx, owner.to_def_id(), "collecting function references");
         let body = tcx.hir_body_owned_by(owner);
         let mut visitor = FunctionReferences {
             typeck: tcx.typeck_body(body.id()),

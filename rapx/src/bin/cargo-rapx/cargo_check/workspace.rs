@@ -3,7 +3,7 @@ use cargo_metadata::{
     camino::{Utf8Path, Utf8PathBuf},
 };
 use rapx::util::log::rap_error_and_exit;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Run cargo check in each member folder under current workspace.
 pub fn shallow_run() {
@@ -44,6 +44,56 @@ fn get_member_folders(meta: &Metadata) -> Vec<&Utf8Path> {
 
 type Workspaces = BTreeMap<Utf8PathBuf, Metadata>;
 
+pub(crate) enum Discovery {
+    Inspecting(Utf8PathBuf),
+    Workspace(Metadata),
+}
+
+/// Report local workspaces as they are found, without resolving dependencies.
+pub(crate) fn discover_for_menu(dir: &Utf8Path, mut report: impl FnMut(Discovery) -> bool) {
+    let mut roots = HashSet::new();
+    let mut known = HashSet::new();
+    let manifests = walkdir::WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !matches!(entry.file_name().to_str(), Some(".git" | "target"))
+        })
+        .filter_map(|entry| manifest_path(entry.ok()?));
+    for manifest in manifests {
+        if known.contains(&manifest) {
+            continue;
+        }
+        if !report(Discovery::Inspecting(manifest.clone())) {
+            return;
+        }
+        let result = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&manifest)
+            .no_deps()
+            .exec();
+        match result {
+            Ok(metadata) => {
+                if metadata.workspace_members.is_empty() {
+                    continue;
+                }
+                known.extend(metadata.workspace_packages().into_iter().map(|pkg| {
+                    pkg.manifest_path
+                        .canonicalize_utf8()
+                        .unwrap_or_else(|_| pkg.manifest_path.clone())
+                }));
+                if roots.insert(metadata.workspace_root.clone())
+                    && !report(Discovery::Workspace(metadata))
+                {
+                    return;
+                }
+            }
+            Err(error) => rap_debug!("Could not inspect {manifest}: {error}"),
+        }
+    }
+}
+
 fn workspace(cargo_toml: &Utf8Path) -> Metadata {
     let exec = cargo_metadata::MetadataCommand::new()
         .manifest_path(cargo_toml)
@@ -78,14 +128,16 @@ fn workspaces(cargo_tomls: &[Utf8PathBuf]) -> Workspaces {
 fn get_cargo_tomls_deep_recursively(dir: &str) -> Vec<Utf8PathBuf> {
     walkdir::WalkDir::new(dir)
         .into_iter()
-        .filter_map(|entry| {
-            if let Ok(e) = entry {
-                if e.file_type().is_file() && e.file_name().to_str()? == "Cargo.toml" {
-                    let path = Utf8PathBuf::from_path_buf(e.into_path());
-                    return path.ok()?.canonicalize_utf8().ok();
-                }
-            }
-            None
-        })
+        .filter_map(|entry| manifest_path(entry.ok()?))
         .collect()
+}
+
+fn manifest_path(entry: walkdir::DirEntry) -> Option<Utf8PathBuf> {
+    if !entry.file_type().is_file() || entry.file_name() != "Cargo.toml" {
+        return None;
+    }
+    Utf8PathBuf::from_path_buf(entry.into_path())
+        .ok()?
+        .canonicalize_utf8()
+        .ok()
 }

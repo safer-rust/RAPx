@@ -5,7 +5,7 @@
 //! the relevant MIR symbolically, and discharge each property with Z3.
 
 use crate::verify::replay::VmCache;
-use crate::vm::session::new_z3_context;
+use crate::vm::solver::with_solver_context;
 
 mod checkpoint;
 mod conditional_ensures;
@@ -15,6 +15,7 @@ mod function_verifier;
 mod loop_handling;
 mod marker_trait;
 mod path;
+mod progress;
 mod replay;
 mod report;
 mod slicer;
@@ -24,6 +25,7 @@ mod trait_ensurance;
 pub(crate) use self::target::PrepareTargets;
 pub(crate) use crate::analysis::dataflow::call_summary;
 
+use crate::limit::TargetTimeBudget;
 use std::rc::Rc;
 
 use rustc_hir::{Safety, def_id::DefId};
@@ -38,7 +40,8 @@ use self::{
     function_verifier::FunctionVerifier,
     loop_handling::LoopSensitivityAnalyzer,
     marker_trait::MarkerTraitVerifier,
-    report::{PropertyCheckResult, VerificationLimits},
+    progress::VerifyProgress,
+    report::{CheckResult, PropertyCheckResult, VerificationLimits},
     target::{FunctionTarget, VerifyTargetCollector},
     trait_ensurance::TraitEnsuranceKind,
 };
@@ -48,6 +51,7 @@ use crate::contract::{
     ContractKind, annotation::get_call_requires_from_annotation,
     compound::register_compound_properties, ensures::get_trait_method_ensures,
 };
+use crate::util::dashboard::{Dashboard, Task};
 use crate::util::mir_scan::get_fn_safety;
 
 /// Collects verification targets, schedules checks, and emits their summaries.
@@ -61,6 +65,7 @@ pub(crate) struct VerifyDriver<'tcx> {
 #[derive(Default)]
 struct FunctionVerdicts<'tcx> {
     results: Vec<PropertyCheckResult<'tcx>>,
+    generic_failures: Vec<PropertyCheckResult<'tcx>>,
     has_obligations: bool,
     missing_target_contract: bool,
     limits: VerificationLimits,
@@ -84,39 +89,72 @@ impl<'tcx> VerifyDriver<'tcx> {
         &self,
         target: &FunctionTarget<'tcx>,
         max_repeat: usize,
+        budget: TargetTimeBudget,
+        progress: &VerifyProgress,
         all_results: &mut Vec<PropertyCheckResult<'tcx>>,
         limits: &mut VerificationLimits,
     ) {
-        let z3_ctx = new_z3_context();
-        let mut cache = VmCache::new(&z3_ctx, self.tcx, target.def_id, target.body);
-        for repeat in 0..=max_repeat {
-            let (results, round_limits) = FunctionVerifier::verify_checkpoints(
-                self.tcx,
-                target,
-                repeat,
-                Rc::clone(&self.config),
-                &mut cache,
-            );
-            limits.merge(round_limits);
-            all_results.extend(results);
-        }
+        with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            let mut cache = VmCache::new(self.tcx, target.def_id, target.body, budget);
+            for repeat in 0..=max_repeat {
+                let (results, round_limits) = FunctionVerifier::verify_checkpoints(
+                    self.tcx,
+                    target,
+                    repeat,
+                    Rc::clone(&self.config),
+                    &mut cache,
+                    progress,
+                );
+                limits.merge(round_limits);
+                all_results.extend(results);
+                if budget.expired() {
+                    limits.timed_out = true;
+                    break;
+                }
+            }
+        })
     }
 
     /// Verify one function target: its checkpoints, then its invariants at
     /// function exits.
-    fn verify_function_target(&self, target: &FunctionTarget<'tcx>) -> FunctionVerdicts<'tcx> {
+    fn verify_function_target(
+        &self,
+        target: &FunctionTarget<'tcx>,
+        budget: TargetTimeBudget,
+        progress: &VerifyProgress,
+    ) -> FunctionVerdicts<'tcx> {
+        // The generic attempt shares this target's budget.
+        if budget.expired() {
+            let mut verdict = FunctionVerdicts::default();
+            verdict.limits.timed_out = true;
+            return verdict;
+        }
         let mut all_results: Vec<PropertyCheckResult<'_>> = Vec::new();
         let mut limits = VerificationLimits::default();
         let max_repeat = self.max_repeat_for_target(target);
         // Check each repeat depth, collecting checkpoint results and coverage limits.
-        self.run_repeat_rounds(target, max_repeat, &mut all_results, &mut limits);
+        self.run_repeat_rounds(
+            target,
+            max_repeat,
+            budget,
+            progress,
+            &mut all_results,
+            &mut limits,
+        );
 
         // Recheck collected invariants at function exits after checkpoint verification.
-        if !target.invariants.is_empty() {
-            let verifier =
-                FunctionVerifier::new(self.tcx, target, max_repeat, Rc::clone(&self.config));
+        if !limits.timed_out && !target.invariants.is_empty() {
+            progress.set_phase("checking exit invariants");
+            let verifier = FunctionVerifier::new(
+                self.tcx,
+                target,
+                max_repeat,
+                Rc::clone(&self.config),
+                budget,
+            );
             limits.merge(verifier.limits());
-            all_results.extend(verifier.verify_invariants());
+            all_results.extend(verifier.verify_invariants(budget));
+            limits.timed_out = budget.expired();
         }
 
         let no_obligations = all_results.is_empty()
@@ -136,6 +174,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         limits.array_length_limited |= target.array_length_limited;
         FunctionVerdicts {
             results: all_results,
+            generic_failures: Vec::new(),
             has_obligations: !no_obligations,
             missing_target_contract: false,
             limits,
@@ -143,95 +182,166 @@ impl<'tcx> VerifyDriver<'tcx> {
     }
 }
 
-impl<'tcx> Analysis for VerifyDriver<'tcx> {
-    /// Collect targets, run each function verifier, and emit a compact summary.
-    ///
-    /// For each target, extracts paths with increasing `postfix-repeat`
-    /// levels from 0 to the configured maximum, running verification at each
-    /// level. Earlier rounds use fewer loop unrollings; later rounds incrementally
-    /// add deeper paths.
-    fn run(&mut self) {
-        register_compound_properties(self.tcx);
-        rap_info!("[rapx::verify] Collecting verification targets");
-        let mut collector = VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config));
-        if self.config.debug_contracts {
-            print_contracts_debug(
-                self.tcx,
-                &collector.function_targets,
-                &collector.trait_targets,
-            );
-            return;
+impl<'tcx> VerifyDriver<'tcx> {
+    fn verify_function_group(
+        &self,
+        def_id: DefId,
+        targets: Vec<(usize, FunctionTarget<'tcx>)>,
+        collector: &mut VerifyTargetCollector<'tcx>,
+        target_count: usize,
+    ) -> FunctionVerdicts<'tcx> {
+        let target_path = self.tcx.def_path_str(def_id);
+        let mut entry = FunctionVerdicts::default();
+        if !self.config.aggressive
+            && get_fn_safety(self.tcx, def_id) == Safety::Unsafe
+            && get_call_requires_from_annotation(self.tcx, def_id).is_empty()
+        {
+            entry.missing_target_contract = true;
+            Dashboard::skip(targets.len());
+            return entry;
         }
-
-        // Merge target results per function so monomorphized instances are reported once.
-        let mut function_verdicts: FxHashMap<DefId, FunctionVerdicts<'tcx>> = FxHashMap::default();
-        // Whether the generic body of a monomorphized function was proved SOUND.
-        let mut generic_attempts: FxHashMap<DefId, bool> = FxHashMap::default();
-        let function_targets = std::mem::take(&mut collector.function_targets);
-        let target_count = function_targets.len();
-        rap_info!("[rapx::verify] Collected {target_count} function targets");
-        for (index, target) in function_targets.iter().enumerate() {
-            // An unannotated unsafe target has no stated assumptions for its caller inputs.
-            if !self.config.aggressive
-                && get_fn_safety(self.tcx, target.def_id) == Safety::Unsafe
-                && get_call_requires_from_annotation(self.tcx, target.def_id).is_empty()
-            {
-                function_verdicts
-                    .entry(target.def_id)
-                    .or_default()
-                    .missing_target_contract = true;
-                continue;
-            }
-            // A function is monomorphized because a trait call may lose dataflow
-            // without its implementation. Contracts may still model that call, so
-            // the generic body is verified first. If it is proved SOUND, the proof
-            // holds for every implementation, and the instances are not needed.
-            if generic_attempts.get(&target.def_id) == Some(&true) {
-                continue;
-            }
-            let target_path = self.tcx.def_path_str(target.def_id);
-            let progress = index + 1;
-            let started = std::time::Instant::now();
+        let mut tried_generic = false;
+        let mut targets = targets.into_iter();
+        while let Some((progress, target)) = targets.next() {
+            let budget = TargetTimeBudget::new(self.config.target_timeout);
+            let task = Task::start(self.tcx, def_id, "preparing");
             rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
-            let generic_proved = if target.body.is_some() && !target.array_length_limited {
-                match generic_attempts.get(&target.def_id) {
-                    Some(proved) => *proved,
-                    None => {
-                        let generic = collector.build_function_target(target.def_id, None);
-                        let verdict = self.verify_function_target(&generic);
-                        let proved = !verdict.results.is_empty()
-                            && verdict.results.iter().all(|r| {
-                                r.property.contract_kind() == ContractKind::Option_
-                                    || r.result.is_proved()
-                            });
-                        if proved {
-                            function_verdicts.insert(target.def_id, verdict);
-                        }
-                        generic_attempts.insert(target.def_id, proved);
-                        proved
-                    }
+            let mut proved = false;
+            if !tried_generic && target.body.is_some() && !target.array_length_limited {
+                tried_generic = true;
+                let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
+                    progress.set_phase("preparing generic body");
+                    let generic = collector.build_function_target(def_id, None);
+                    budget.run(|| self.verify_function_target(&generic, budget, progress))
+                });
+                proved = !verdict.limits.timed_out
+                    && !verdict.results.is_empty()
+                    && verdict.results.iter().all(|r| {
+                        r.property.contract_kind() == ContractKind::Option_ || r.result.is_proved()
+                    });
+                if proved {
+                    entry = verdict;
+                } else if verdict.limits.timed_out {
+                    // Abstract calls can affect feasibility. Keep their failures separate.
+                    entry
+                        .generic_failures
+                        .extend(verdict.results.into_iter().filter(|result| {
+                            result.property.contract_kind() != ContractKind::Option_
+                                && result.result == CheckResult::Failed
+                        }));
                 }
-            } else {
-                false
-            };
-            if !generic_proved {
-                let verdict = self.verify_function_target(target);
-                let entry = function_verdicts.entry(target.def_id).or_default();
+            }
+            if !proved {
+                let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
+                    budget.run(|| self.verify_function_target(&target, budget, progress))
+                });
+                if verdict.limits.timed_out {
+                    if let Some(task) = &task {
+                        task.mark_timeout();
+                    }
+                    rap_warn!(
+                        "[rapx::verify] Target timeout ({}s): {target_path}",
+                        self.config.target_timeout
+                    );
+                }
                 entry.results.extend(verdict.results);
                 entry.has_obligations |= verdict.has_obligations;
                 entry.limits.merge(verdict.limits);
             }
             rap_info!(
                 "[rapx::verify] [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
-                started.elapsed().as_secs_f64()
+                budget.elapsed().as_secs_f64()
             );
+            if proved {
+                Dashboard::skip(targets.len());
+                break;
+            }
+        }
+        entry
+    }
+}
+
+impl<'tcx> Analysis for VerifyDriver<'tcx> {
+    fn run(&mut self) {
+        self.run_with_jobs(1);
+    }
+}
+
+impl<'tcx> VerifyDriver<'tcx> {
+    /// Collect targets, run each function verifier, and emit a compact summary.
+    ///
+    /// For each target, extracts paths with increasing `postfix-repeat`
+    /// levels from 0 to the configured maximum, running verification at each
+    /// level. Earlier rounds use fewer loop unrollings; later rounds incrementally
+    /// add deeper paths.
+    pub(crate) fn run_with_jobs(&mut self, jobs: usize) {
+        register_compound_properties(self.tcx);
+        let dashboard = if self.config.debug_contracts {
+            None
+        } else {
+            Dashboard::start("verify", self.tcx)
+        };
+        rap_info!("[rapx::verify] Collecting verification targets");
+        let mut collector = VerifyProgress::run("target collection", None, |_| {
+            VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config))
+        });
+        if self.config.debug_contracts {
+            print_contracts_debug(self.tcx, self.config.filter.as_filter(), &collector);
+            return;
         }
 
+        let function_targets = std::mem::take(&mut collector.function_targets);
+        let target_count = function_targets.len();
+        crate::util::dashboard::summary::record(&[
+            ("SOUND verdicts", 0),
+            ("UNSOUND verdicts", 0),
+            ("UNKNOWN verdicts", 0),
+            ("Timed-out verdicts", 0),
+        ]);
+        if let Some(dashboard) = &dashboard {
+            dashboard.set_total(target_count);
+        }
+        rap_info!("[rapx::verify] Collected {target_count} function targets");
+        let mut groups = indexmap::IndexMap::<DefId, Vec<_>>::new();
+        for (index, target) in function_targets.into_iter().enumerate() {
+            groups
+                .entry(target.def_id)
+                .or_default()
+                .push((index + 1, target));
+        }
+        let tcx = self.tcx;
+        let config = self.config.as_ref();
+        let mut function_verdicts: FxHashMap<_, _> = if jobs == 1 {
+            groups
+                .into_iter()
+                .map(|(def_id, targets)| {
+                    (
+                        def_id,
+                        self.verify_function_group(def_id, targets, &mut collector, target_count),
+                    )
+                })
+                .collect()
+        } else {
+            crate::analysis::map_targets(jobs, groups, |(def_id, targets)| {
+                let config = Rc::new(config.clone());
+                let mut collector = VerifyTargetCollector::new(tcx, Rc::clone(&config));
+                let driver = VerifyDriver::new(tcx, config);
+                (
+                    def_id,
+                    driver.verify_function_group(def_id, targets, &mut collector, target_count),
+                )
+            })
+            .into_iter()
+            .collect()
+        };
+
+        drop(dashboard);
         let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();
         ordered.sort_by_key(|d| self.tcx.def_path_str(*d));
         for def_id in ordered {
             let FunctionVerdicts {
                 results: all_results,
+                generic_failures,
                 has_obligations,
                 missing_target_contract,
                 limits,
@@ -239,6 +349,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
             let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
 
             if missing_target_contract {
+                crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
                 rap_info!("============================================================");
                 rap_info!("[rapx::verify] function: {target_path}");
                 rap_info!("============================================================");
@@ -247,8 +358,13 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 continue;
             }
 
-            if all_results.is_empty() && !limits.path_limited {
+            if all_results.is_empty()
+                && generic_failures.is_empty()
+                && !limits.path_limited
+                && !limits.timed_out
+            {
                 if !has_obligations {
+                    crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
                     rap_info!("============================================================");
                     rap_info!("[rapx::verify] function: {target_path}");
                     rap_info!("============================================================");
@@ -258,7 +374,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                 continue;
             }
 
-            emit_verify_summary(&target_path, &all_results, limits);
+            emit_verify_summary(&target_path, &all_results, &generic_failures, limits);
         }
 
         let marker_verifier = MarkerTraitVerifier::new(self.tcx);
@@ -313,6 +429,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                         rap_info!("      - {call}");
                     }
                     if clauses.is_empty() || !self.tcx.is_mir_available(item.def_id) {
+                        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
                         rap_warn!("      result: UNKNOWN (contract or MIR unavailable)");
                         continue;
                     }
@@ -320,15 +437,23 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                     let max_repeat = self.max_repeat_for_target(&target);
                     let mut results = Vec::new();
                     let mut limits = VerificationLimits::default();
+                    let budget = TargetTimeBudget::new(self.config.target_timeout);
                     for repeat in 0..=max_repeat {
                         let verifier = FunctionVerifier::new(
                             self.tcx,
                             &target,
                             repeat,
                             Rc::clone(&self.config),
+                            budget,
                         );
                         limits.merge(verifier.limits());
-                        results.extend(verifier.verify_postconditions(&clauses));
+                        results.extend(
+                            budget.run(|| verifier.verify_postconditions(&clauses, budget)),
+                        );
+                        if budget.expired() {
+                            limits.timed_out = true;
+                            break;
+                        }
                     }
                     emit_results_and_verdict(&results, limits);
                 }
@@ -342,6 +467,7 @@ impl<'tcx> Analysis for VerifyDriver<'tcx> {
                             fmt_ensures_clause(self.tcx, clause, trait_target.self_ty_def_id, None);
                         rap_info!("      - {call}");
                     }
+                    crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
                     rap_warn!("      result: UNKNOWN (default method body not checked)");
                 }
             }

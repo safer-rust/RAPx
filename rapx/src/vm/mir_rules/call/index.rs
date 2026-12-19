@@ -5,23 +5,23 @@ use crate::def_ids::lang_api::{self, LangItem};
 
 use super::super::super::state::{VmExecutor, VmValue};
 
-pub(super) struct BuiltinIndexPlan<'z3, 'tcx> {
-    base: VmValue<'z3, 'tcx>,
-    index: VmValue<'z3, 'tcx>,
+pub(super) struct BuiltinIndexPlan<'tcx> {
+    base: VmValue<'tcx>,
+    index: VmValue<'tcx>,
     index_local: Local,
-    start: Int<'z3>,
-    base_len: Int<'z3>,
-    output_len: Option<Int<'z3>>,
+    start: Int,
+    base_len: Int,
+    output_len: Option<Int>,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(super) fn prepare_builtin_index(
         &self,
         callee: Option<rustc_hir::def_id::DefId>,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         arg_locals: &[Option<Local>],
         dest: Local,
-    ) -> Option<BuiltinIndexPlan<'z3, 'tcx>> {
+    ) -> Option<BuiltinIndexPlan<'tcx>> {
         let Some(callee) = callee else {
             return None;
         };
@@ -76,7 +76,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         })
     }
 
-    pub(super) fn apply_builtin_index(&mut self, plan: BuiltinIndexPlan<'z3, 'tcx>, dest: Local) {
+    pub(super) fn apply_builtin_index(&mut self, plan: BuiltinIndexPlan<'tcx>, dest: Local) {
         let BuiltinIndexPlan {
             base,
             index,

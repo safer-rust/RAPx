@@ -40,7 +40,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Check a checkpoint's properties in path order.
     pub(super) fn check_checkpoint_properties(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[Property<'tcx>],
     ) -> Vec<(String, usize, CheckResult)> {
@@ -99,6 +99,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             let description = children
                 .iter()
                 .find_map(|child| child.as_ref().map(|(_, path)| path.clone()))?;
+            if children.iter().any(Option::is_none) {
+                // An unfinished conjunction can still have a completed counterexample.
+                return children
+                    .into_iter()
+                    .flatten()
+                    .find(|(result, _)| *result == CheckResult::Failed);
+            }
             let result = children
                 .into_iter()
                 .map(|child| child.expect("each path checks every conjunct"))
@@ -115,7 +122,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Replay one combined slice per path, then check its properties.
     fn check_flattened_conjuncts(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[&Property<'tcx>],
     ) -> Vec<Vec<Option<(CheckResult, String)>>> {
@@ -156,10 +163,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             };
             for goal in self
                 .slicer
-                .visit_path_tree_batch(tree, checkpoint, &slice_properties)
+                .visit_path_tree_batch(tree, checkpoint, &slice_properties, cache.budget)
                 .into_iter()
                 .rev()
             {
+                if cache.budget.expired() {
+                    break;
+                }
                 let mut path_results = vec![None; properties.len()];
                 let description = goal.path.describe_caller_indices(tree);
                 if drop_alias {
@@ -174,7 +184,21 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     results.push(path_results);
                     continue;
                 }
+                let header = self.range_header(checkpoint, &goal.path);
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
+                if let Some(header) = header
+                    && !drop_alias
+                    && let Some(checks) =
+                        self.check_range_goal(cache, checkpoint, &goal, header, &bound)
+                {
+                    let label =
+                        format!("{description} (symbolic index, assumed invariant at {header:?})");
+                    for ((index, _), result) in selected.iter().zip(checks) {
+                        path_results[*index] = Some((result, label.clone()));
+                    }
+                    results.push(path_results);
+                    continue;
+                }
                 let deref_position = needs_post_deref
                     .then(|| {
                         goal.items.iter().rposition(|item| {
@@ -196,19 +220,33 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     needs_post_deref,
                     false,
                 );
-                if checked.iter().any(|(_, result)| !result.is_proved())
+                if !cache.budget.expired()
+                    && checked.iter().any(|(_, result)| !result.is_proved())
                     && conditional_ensures::has_conditional_call(self.tcx, &goal.items)
                 {
-                    checked = self.check_goal_properties(
+                    // A proof stands with more facts, but the solver may not
+                    // find it again, so recheck only what is left.
+                    let (unproved, unproved_bound): (Vec<_>, Vec<_>) = selected
+                        .iter()
+                        .zip(&bound)
+                        .zip(&checked)
+                        .filter(|(_, (_, result))| !result.is_proved())
+                        .map(|((property, bound), _)| (*property, bound.clone()))
+                        .unzip();
+                    let rechecked = self.check_goal_properties(
                         cache,
                         checkpoint,
                         &goal,
                         deref_position,
-                        &selected,
-                        &bound,
+                        &unproved,
+                        &unproved_bound,
                         needs_post_deref,
                         true,
                     );
+                    if !cache.budget.expired() {
+                        checked.retain(|(_, result)| result.is_proved());
+                        checked.extend(rechecked);
+                    }
                 }
                 for (index, result) in checked {
                     path_results[index] = Some((result, description.clone()));
@@ -226,7 +264,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     #[allow(clippy::too_many_arguments)]
     fn check_goal_properties(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         goal: &ProofGoal<'tcx>,
         deref_position: Option<usize>,
@@ -235,6 +273,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         needs_post_deref: bool,
         conditional: bool,
     ) -> Vec<(usize, CheckResult)> {
+        let budget = cache.budget;
+        if budget.expired() {
+            return Vec::new();
+        }
         let query = checkpoint.query_context(self.tcx);
         let split = deref_position.unwrap_or(goal.items.len());
         let pre_goal = ProofGoal {
@@ -247,37 +289,99 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         } else {
             cache.states_for(pre_goal)
         };
+        if budget.expired() {
+            return Vec::new();
+        }
         let post_states = deref_position.map(|_| {
             let states = cached.iter().map(|(state, _)| state.clone()).collect();
             let items = &goal.items[split..];
             let outcome = if conditional {
-                conditional_ensures::execute_items(tcx, states, items, CleanupPolicy::NormalOnly)
+                conditional_ensures::execute_items(
+                    tcx,
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    budget,
+                )
             } else {
-                VmExecutor::execute_items(states, items, CleanupPolicy::NormalOnly)
+                VmExecutor::execute_items_with_budget(
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    Some(budget),
+                )
             };
             CachedGoal::new(outcome.into())
         });
+        if budget.expired() {
+            return Vec::new();
+        }
         selected
             .iter()
             .zip(bound)
-            .map(|((index, property), bound_property)| {
+            .map_while(|((index, property), bound_property)| {
+                if budget.expired() {
+                    return None;
+                }
                 let post_deref = needs_post_deref && property.kind() == Some(PropertyKind::Alias);
                 if post_deref && post_states.is_none() {
-                    return (*index, CheckResult::Unknown(UnknownReason::Unimplemented));
+                    return Some((*index, CheckResult::Unknown(UnknownReason::Unimplemented)));
                 }
                 let states = match &post_states {
                     Some(states) if post_deref => states,
                     _ => cached,
                 };
-                let result = states
-                    .iter()
-                    .map(|(state, checks)| {
-                        PropertyChecker.check(state, &query, bound_property, checks)
-                    })
-                    .fold(CheckResult::ProvedByRule, CheckResult::and);
-                (*index, result)
+                Self::check_cached_states(states, &query, bound_property, budget)
+                    .map(|result| (*index, result))
             })
             .collect()
+    }
+
+    /// Use the abstract index only when it proves every numeric obligation.
+    /// Otherwise retain the original path and its diagnostics.
+    fn check_range_goal(
+        &self,
+        cache: &mut VmCache<'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+        goal: &ProofGoal<'tcx>,
+        header: BasicBlock,
+        bound: &[Property<'tcx>],
+    ) -> Option<Vec<CheckResult>> {
+        if !bound.iter().all(|p| {
+            matches!(
+                p.kind(),
+                Some(PropertyKind::InBound | PropertyKind::ValidNum)
+            )
+        }) {
+            return None;
+        }
+        let budget = cache.budget;
+        let states =
+            cache.range_states_for(header, goal, |cache| self.range_states(cache, goal, header))?;
+        let query = checkpoint.query_context(self.tcx);
+        bound
+            .iter()
+            .map(|property| {
+                Self::check_cached_states(states, &query, property, budget)
+                    .filter(CheckResult::is_proved)
+            })
+            .collect()
+    }
+
+    fn check_cached_states(
+        cached: &CachedGoal<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        budget: crate::limit::TargetTimeBudget,
+    ) -> Option<CheckResult> {
+        let mut result = CheckResult::ProvedByRule;
+        for (state, checks) in cached.iter() {
+            if budget.expired() {
+                return (result == CheckResult::Failed).then_some(result);
+            }
+            result = result.and(PropertyChecker.check(state, query, property, checks));
+        }
+        Some(result)
     }
 
     /// Check every path suffix after a `ManuallyDrop::drop` checkpoint.
@@ -722,13 +826,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Replay one exit path and check all properties active on it.
     pub(super) fn check_exit_goal(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         tree: &PathTree,
         checkpoint: CheckpointLocation,
         properties: &[&Property<'tcx>],
         entry_facts: &[Property<'tcx>],
         goal: SlicedPath<'tcx>,
     ) -> Vec<CheckResult> {
+        let budget = cache.budget;
         let def_id = self.target.def_id;
         let query = QueryContext {
             caller: def_id,
@@ -742,28 +847,26 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         };
         let goal = self.prepare_goal(tree, goal, entry_facts);
         let tcx = self.tcx;
-        let check = |cached: &CachedGoal<'_, 'tcx>| -> Vec<CheckResult> {
+        let check = |cached: &CachedGoal<'tcx>| -> Vec<CheckResult> {
+            if budget.expired() {
+                return Vec::new();
+            }
             properties
                 .iter()
-                .map(|property| {
-                    cached
-                        .iter()
-                        .map(|(state, checks)| {
-                            PropertyChecker.check(state, &query, property, checks)
-                        })
-                        .fold(CheckResult::ProvedByRule, CheckResult::and)
-                })
+                .map_while(|property| Self::check_cached_states(cached, &query, property, budget))
                 .collect()
         };
         let results = check(cache.states_for(goal.clone()));
         // As at checkpoints, conditional `ensures` are only replayed when a
         // property is left unproved.
-        if results.iter().all(CheckResult::is_proved)
+        if budget.expired()
+            || results.iter().all(CheckResult::is_proved)
             || !conditional_ensures::has_conditional_call(tcx, &goal.items)
         {
             return results;
         }
-        check(cache.conditional_states_for(goal))
+        let rechecked = check(cache.conditional_states_for(goal));
+        if budget.expired() { results } else { rechecked }
     }
 
     /// Add inline frame boundaries and entry facts to a sliced path.

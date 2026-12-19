@@ -1,6 +1,7 @@
 use crate::audit::safety_doc::model::{DocStatus, UnsafeApiEntry, UnsafeApiKind, VisibilityKind};
 use crate::compat;
 use crate::target_filter;
+use crate::util::dashboard::Task;
 use rustc_hir::{
     ImplItem, ImplItemKind, Item, ItemKind, Safety, TraitItem, TraitItemKind,
     def_id::{LOCAL_CRATE, LocalDefId},
@@ -110,6 +111,7 @@ impl<'tcx> Visitor<'tcx> for DocAuditVisitor<'tcx> {
 
     fn visit_item(&mut self, item: &'tcx Item<'tcx>) {
         let local_id = item.owner_id.def_id;
+        let task = Task::start(self.tcx, local_id.to_def_id(), "reviewing item");
         match &item.kind {
             ItemKind::Fn { sig, .. } if sig.header.is_unsafe() => {
                 let vis = self.item_visibility(local_id);
@@ -121,10 +123,16 @@ impl<'tcx> Visitor<'tcx> for DocAuditVisitor<'tcx> {
             }
             _ => {}
         }
+        drop(task);
         walk_item(self, item);
     }
 
     fn visit_trait_item(&mut self, trait_item: &'tcx TraitItem<'tcx>) {
+        let task = Task::start(
+            self.tcx,
+            trait_item.owner_id.def_id.to_def_id(),
+            "reviewing trait item",
+        );
         if let TraitItemKind::Fn(sig, _) = &trait_item.kind
             && sig.header.is_unsafe()
         {
@@ -132,10 +140,16 @@ impl<'tcx> Visitor<'tcx> for DocAuditVisitor<'tcx> {
             let vis = self.item_visibility(local_id);
             self.record_doc_item(local_id, trait_item.span, UnsafeApiKind::UnsafeTraitFn, vis);
         }
+        drop(task);
         walk_trait_item(self, trait_item);
     }
 
     fn visit_impl_item(&mut self, impl_item: &'tcx ImplItem<'tcx>) {
+        let task = Task::start(
+            self.tcx,
+            impl_item.owner_id.def_id.to_def_id(),
+            "reviewing impl item",
+        );
         if let ImplItemKind::Fn(sig, _) = &impl_item.kind
             && sig.header.is_unsafe()
         {
@@ -151,6 +165,7 @@ impl<'tcx> Visitor<'tcx> for DocAuditVisitor<'tcx> {
                 self.record_doc_item(local_id, impl_item.span, UnsafeApiKind::UnsafeMethod, vis);
             }
         }
+        drop(task);
         walk_impl_item(self, impl_item);
     }
 }

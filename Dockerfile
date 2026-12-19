@@ -1,4 +1,4 @@
-FROM ubuntu:22.04
+FROM ubuntu:26.04
 LABEL authors="vaynnecol"
 
 ENV PATH=/root/.cargo/bin:${PATH}
@@ -10,6 +10,8 @@ RUN apt-get update && \
     git \
     ninja-build \
     clang \
+    libz3-dev \
+    pkg-config \
     python3 \
     make \
     cmake && \

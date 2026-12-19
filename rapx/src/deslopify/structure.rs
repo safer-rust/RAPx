@@ -4,6 +4,7 @@ use super::diagnostics::report_source_span;
 use crate::compat::FxHashSet;
 use crate::def_ids::type_ids;
 use crate::target_filter::TargetFilter;
+use crate::util::dashboard::Task;
 use rustc_hir::def::{CtorOf, DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{self, Visitor};
@@ -83,6 +84,7 @@ pub(super) fn report(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> (usize, usize
         if !filter.matches(tcx, did) || tcx.def_span(did).from_expansion() {
             continue;
         }
+        let _task = Task::start(tcx, did, "checking struct");
         let adt = tcx.adt_def(did);
         if !references.used.contains(&did)
             && !tcx

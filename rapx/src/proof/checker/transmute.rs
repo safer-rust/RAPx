@@ -13,9 +13,9 @@ use crate::vm::state::VmExecutor;
 use super::PropertyChecker;
 
 impl PropertyChecker {
-    pub(super) fn check_valid_transmute<'z3, 'tcx>(
+    pub(super) fn check_valid_transmute<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -35,9 +35,9 @@ impl PropertyChecker {
         }
     }
 
-    pub(super) fn check_trait<'z3, 'tcx>(
+    pub(super) fn check_trait<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -96,9 +96,9 @@ impl PropertyChecker {
         CheckResult::Unknown(UnknownReason::Unimplemented)
     }
 
-    pub(super) fn check_split_transmute<'z3, 'tcx>(
+    pub(super) fn check_split_transmute<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
@@ -184,7 +184,7 @@ impl PropertyChecker {
     }
 
     /// Return an exact type size when its layout is available.
-    fn ty_size<'z3, 'tcx>(vm_state: &VmExecutor<'z3, 'tcx>, ty: Ty<'tcx>) -> Option<u64> {
+    fn ty_size<'tcx>(vm_state: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> Option<u64> {
         let sz = vm_state.size_of_ty(ty);
         if sz > 0 {
             return Some(sz);

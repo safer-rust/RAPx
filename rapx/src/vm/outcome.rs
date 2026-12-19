@@ -32,29 +32,29 @@ impl ExecutionStatus {
 /// continuation. In particular, an empty result is not a coverage certificate.
 #[must_use]
 #[derive(Clone)]
-pub(crate) struct ExecutionOutcome<'z3, 'tcx> {
-    states: Vec<VmExecutor<'z3, 'tcx>>,
+pub(crate) struct ExecutionOutcome<'tcx> {
+    states: Vec<VmExecutor<'tcx>>,
 }
 
-impl<'z3, 'tcx> ExecutionOutcome<'z3, 'tcx> {
-    pub(crate) fn new(states: Vec<VmExecutor<'z3, 'tcx>>) -> Self {
+impl<'tcx> ExecutionOutcome<'tcx> {
+    pub(crate) fn new(states: Vec<VmExecutor<'tcx>>) -> Self {
         Self { states }
     }
 
     /// Includes incomplete states; inspect `execution_status` before treating
     /// any of them as the state at the requested endpoint.
-    pub(crate) fn states(&self) -> &[VmExecutor<'z3, 'tcx>] {
+    pub(crate) fn states(&self) -> &[VmExecutor<'tcx>] {
         &self.states
     }
 
     /// Preserve every surviving state when resuming or applying a caller's
     /// recovery policy. Recovery must not discard earlier diagnostic evidence.
-    pub(crate) fn into_states(self) -> Vec<VmExecutor<'z3, 'tcx>> {
+    pub(crate) fn into_states(self) -> Vec<VmExecutor<'tcx>> {
         self.states
     }
 }
 
-impl VmExecutor<'_, '_> {
+impl VmExecutor<'_> {
     /// Shared replay status; detailed causes remain in `diagnostics()`.
     pub(crate) fn execution_status(&self) -> ExecutionStatus {
         if self.diagnostics().is_unsupported() {

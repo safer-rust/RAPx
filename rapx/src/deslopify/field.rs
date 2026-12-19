@@ -5,6 +5,7 @@ use crate::analysis::dataflow::access::Access;
 use crate::compat::FxHashMap;
 use crate::def_ids::type_ids;
 use crate::target_filter::TargetFilter;
+use crate::util::dashboard::Task;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{TyCtxt, TyKind};
@@ -55,6 +56,7 @@ pub(super) fn report(
         if !repr.rust() || repr.packed() || repr.align.is_some() {
             continue;
         }
+        let _task = Task::start(tcx, did, "checking fields");
         // External crates may read fields of reachable types without local MIR evidence.
         let redundant: Vec<_> = adt
             .non_enum_variant()

@@ -128,6 +128,7 @@ impl Callbacks for RapCallback {
         rustc_public::rustc_internal::run(tcx, || {
             def_ids::type_ids::init(tcx);
             start_analyzer(tcx, self);
+            util::dashboard::summary::publish();
         })
         .expect("Failed to run rustc_public.");
 
@@ -151,11 +152,11 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
             if args.uaf.is_some() || check_all {
                 rap_info!("[rapx::check] Use-after-free detection");
-                SafeDrop::new(tcx).start_filtered(filter);
+                SafeDrop::new(tcx).start_filtered(filter, callback.args.jobs.get());
             }
             if args.mleak || check_all {
                 rap_info!("[rapx::check] Memory leakage detection");
-                rCanary::new(tcx).start_filtered(filter);
+                rCanary::new(tcx).start_filtered(filter, callback.args.jobs.get());
             }
         }
 
@@ -246,7 +247,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             if config.prepare_targets {
                 PrepareTargets::new(tcx, config).run();
             } else {
-                VerifyDriver::new(tcx, config).run();
+                VerifyDriver::new(tcx, config).run_with_jobs(callback.args.jobs.get());
             }
         }
 

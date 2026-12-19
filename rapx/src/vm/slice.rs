@@ -2,8 +2,11 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use rustc_middle::{mir::Local, ty::TyKind};
-use z3::ast::Int;
+use rustc_middle::{
+    mir::Local,
+    ty::{Ty, TyKind},
+};
+use z3::ast::{Bool, Int};
 
 use crate::def_ids::{
     lang_api::{self, LangItem},
@@ -13,12 +16,12 @@ use crate::util::mir_utils;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Whether a declared index bound applies to this slice and index value.
     pub(crate) fn has_matching_index_access_fact(
         &self,
-        slice_val: &VmValue<'z3, 'tcx>,
-        index_val: &VmValue<'z3, 'tcx>,
+        slice_val: &VmValue<'tcx>,
+        index_val: &VmValue<'tcx>,
     ) -> bool {
         let Some(slice_len) = self.len_from_value(slice_val) else {
             return false;
@@ -85,7 +88,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Return a recorded slice length or an array type's declared length.
-    pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int<'z3>> {
+    pub(crate) fn slice_len_of_alloc(&self, alloc_id: AllocId) -> Option<Int> {
         let alloc = self.alloc(alloc_id);
         if let Some(len) = alloc.slice_len() {
             return Some(len.clone());
@@ -98,7 +101,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Resolve `core::ops::IndexRange::len()` as `end - start`.
-    pub(crate) fn try_index_range_len(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn try_index_range_len(&self, val: &VmValue<'tcx>) -> Option<Int> {
         let TyKind::Adt(adt_def, _) = val.ty.kind() else {
             return None;
         };
@@ -122,11 +125,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .get(&(val.ty, vec![field_index("end")?]))?
             .z3_term
             .clone();
-        Some(Int::sub(self.z3_ctx, &[&end, &start]))
+        Some(Int::sub(&[&end, &start]))
     }
 
     /// Resolve range length or slice length from metadata and backing storage.
-    pub(crate) fn len_from_value(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn len_from_value(&self, val: &VmValue<'tcx>) -> Option<Int> {
         if let ValueSource::SliceLen(len) = &val.source {
             return Some(len.clone());
         }
@@ -150,8 +153,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn apply_slice_offset(
         &mut self,
         dest: Local,
-        base: &VmValue<'z3, 'tcx>,
-        index: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
+        index: &VmValue<'tcx>,
         index_local: Local,
     ) -> bool {
         let dest_ty = self.frame_body().local_decls[dest].ty;
@@ -169,7 +172,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let Some(len) = self.len_from_value(base) else {
                 return false;
             };
-            let start = Int::fresh_const(self.z3_ctx, "slice_offset_index");
+            let start = Int::fresh_const("slice_offset_index");
             self.push_path_constraint(start.ge(&self.int(0)));
             self.push_path_constraint(if is_slice {
                 start.le(&len)
@@ -185,7 +188,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         if is_slice && let Some(mut value) = self.local_value(dest).cloned() {
             let len = self
                 .slice_index_output_len(base, index, index_local)
-                .unwrap_or_else(|| Int::fresh_const(self.z3_ctx, "slice_offset_len"));
+                .unwrap_or_else(|| Int::fresh_const("slice_offset_len"));
             value.source = ValueSource::SliceLen(len);
             self.set_local(dest, value);
         }
@@ -194,15 +197,25 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn slice_index_start(
         &self,
-        index: &VmValue<'z3, 'tcx>,
+        index: &VmValue<'tcx>,
         index_local: Local,
-    ) -> Option<Int<'z3>> {
-        let start_field = || {
-            self.field_value(index_local, &[0])
-                .map(|value| value.z3_term.clone())
-        };
-        match index.ty.kind() {
-            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => Some(index.z3_term.clone()),
+    ) -> Option<Int> {
+        self.slice_index_start_at(index.ty, &index.z3_term, index_local, &[])
+    }
+
+    /// [`Self::slice_index_start`] for an index of type `ty` and value `term`
+    /// stored at field `path` of `index_local`, such as one element of an
+    /// array of indices. An empty `path` is the whole local.
+    pub(crate) fn slice_index_start_at(
+        &self,
+        ty: Ty<'tcx>,
+        term: &Int,
+        index_local: Local,
+        path: &[usize],
+    ) -> Option<Int> {
+        let start_field = || self.index_field(index_local, path, 0);
+        match ty.kind() {
+            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => Some(term.clone()),
             TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
                 mir_utils::RangeKind::RangeTo => Some(self.int(0)),
                 mir_utils::RangeKind::RangeFrom
@@ -224,34 +237,105 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn slice_index_output_len(
         &self,
-        base: &VmValue<'z3, 'tcx>,
-        index: &VmValue<'z3, 'tcx>,
+        base: &VmValue<'tcx>,
+        index: &VmValue<'tcx>,
         index_local: Local,
-    ) -> Option<Int<'z3>> {
-        let TyKind::Adt(def, _) = index.ty.kind() else {
+    ) -> Option<Int> {
+        self.slice_index_output_len_at(base, index.ty, &index.z3_term, index_local, &[])
+    }
+
+    /// [`Self::slice_index_output_len`] for an index stored at field `path` of
+    /// `index_local`, as in [`Self::slice_index_start_at`].
+    pub(crate) fn slice_index_output_len_at(
+        &self,
+        base: &VmValue<'tcx>,
+        ty: Ty<'tcx>,
+        term: &Int,
+        index_local: Local,
+        path: &[usize],
+    ) -> Option<Int> {
+        if !ty.is_adt() {
             return None;
+        }
+        let (start, end) = self.slice_index_range_at(ty, term, index_local, path)?;
+        let end = match end {
+            Some(end) => end,
+            None => self.len_from_value(base)?,
         };
-        let start = self.slice_index_start(index, index_local)?;
+        Some(end - &start)
+    }
+
+    /// The positions an index selects, as in [`Self::slice_index_start_at`]:
+    /// the first one, and the one after the last, which is `None` when the
+    /// index runs to the end of the slice.
+    fn slice_index_range_at(
+        &self,
+        ty: Ty<'tcx>,
+        term: &Int,
+        index_local: Local,
+        path: &[usize],
+    ) -> Option<(Int, Option<Int>)> {
+        let start = self.slice_index_start_at(ty, term, index_local, path)?;
+        let TyKind::Adt(def, _) = ty.kind() else {
+            let end = &start + &self.int(1);
+            return Some((start, Some(end)));
+        };
+        let field = |k: usize| self.index_field(index_local, path, k);
         let end = match mir_utils::range_kind(self.tcx, def.did()) {
-            mir_utils::RangeKind::Range => self.field_value(index_local, &[1])?.z3_term.clone(),
-            mir_utils::RangeKind::RangeInclusive => {
-                self.field_value(index_local, &[1])?.z3_term.clone() + &self.int(1)
-            }
-            mir_utils::RangeKind::RangeTo => self.field_value(index_local, &[0])?.z3_term.clone(),
-            mir_utils::RangeKind::RangeFrom => self.len_from_value(base)?,
-            mir_utils::RangeKind::Other if type_ids::is_index_range(def.did()) => {
-                self.field_value(index_local, &[1])?.z3_term.clone()
-            }
+            mir_utils::RangeKind::Range => Some(field(1)?),
+            mir_utils::RangeKind::RangeInclusive => Some(field(1)? + &self.int(1)),
+            mir_utils::RangeKind::RangeTo => Some(field(0)?),
+            mir_utils::RangeKind::RangeFrom => None,
+            mir_utils::RangeKind::Other if type_ids::is_index_range(def.did()) => Some(field(1)?),
             mir_utils::RangeKind::Other => {
                 if lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive) {
-                    self.field_value(index_local, &[0])?.z3_term.clone() + &self.int(1)
+                    Some(field(0)? + &self.int(1))
                 } else if lang_api::matches(self.tcx, def.did(), LangItem::RangeFull) {
-                    self.len_from_value(base)?
+                    None
                 } else {
                     return None;
                 }
             }
         };
-        Some(end - &start)
+        Some((start, end))
+    }
+
+    /// For every pair of elements of the index array `local`, the condition
+    /// that they overlap, as `GetDisjointMutIndex::is_overlapping` defines it.
+    /// `None` when the length is not known or an element has no value.
+    pub(crate) fn index_pair_overlaps(&self, local: Local) -> Option<Vec<Bool>> {
+        let TyKind::Array(elem_ty, len) = self.frame_body().local_decls[local].ty.kind_ref() else {
+            return None;
+        };
+        let n = usize::try_from(mir_utils::eval_array_len(self.tcx, len)?).ok()?;
+        let ranges = (0..n)
+            .map(|i| {
+                let element = self.field_value(local, &[i])?;
+                self.slice_index_range_at(*elem_ty, &element.z3_term, local, &[i])
+            })
+            .collect::<Option<Vec<_>>>()?;
+        // An index without an end, such as `start..`, ends after every start.
+        let starts_before = |start: &Int, end: &Option<Int>| match end {
+            Some(end) => start.lt(end),
+            None => Bool::from_bool(true),
+        };
+        let mut overlaps = Vec::new();
+        for (i, (left_start, left_end)) in ranges.iter().enumerate() {
+            for (right_start, right_end) in &ranges[i + 1..] {
+                overlaps.push(Bool::and(&[
+                    &starts_before(left_start, right_end),
+                    &starts_before(right_start, left_end),
+                ]));
+            }
+        }
+        Some(overlaps)
+    }
+
+    /// Field `k` of the index stored at field `path` of `index_local`.
+    fn index_field(&self, index_local: Local, path: &[usize], k: usize) -> Option<Int> {
+        let mut path = path.to_vec();
+        path.push(k);
+        self.field_value(index_local, &path)
+            .map(|value| value.z3_term.clone())
     }
 }

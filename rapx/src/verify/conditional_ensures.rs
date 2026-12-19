@@ -36,17 +36,18 @@ use super::{
 
 /// Replay `items` like [`VmExecutor::execute_items`], and add the conditional
 /// `ensures` of each call whose `when` is proved before the call.
-pub(crate) fn execute_items<'z3, 'tcx>(
+pub(crate) fn execute_items<'tcx>(
     tcx: TyCtxt<'tcx>,
-    states: Vec<VmExecutor<'z3, 'tcx>>,
+    states: Vec<VmExecutor<'tcx>>,
     items: &[RelevantItem<'tcx>],
     cleanup: CleanupPolicy,
-) -> ExecutionOutcome<'z3, 'tcx> {
+    budget: crate::limit::TargetTimeBudget,
+) -> ExecutionOutcome<'tcx> {
     let mut replay = ConditionalReplay {
         tcx,
         checkpoints: FxHashMap::default(),
     };
-    ExecutionOutcome::new(replay.run(states, items, cleanup))
+    ExecutionOutcome::new(replay.run(states, items, cleanup, budget))
 }
 
 /// The conditional `ensures` clauses of a call to `callee`. Its unconditional
@@ -137,15 +138,19 @@ struct ConditionalReplay<'tcx> {
 }
 
 impl<'tcx> ConditionalReplay<'tcx> {
-    fn run<'z3>(
+    fn run(
         &mut self,
-        mut states: Vec<VmExecutor<'z3, 'tcx>>,
+        mut states: Vec<VmExecutor<'tcx>>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
-    ) -> Vec<VmExecutor<'z3, 'tcx>> {
+        budget: crate::limit::TargetTimeBudget,
+    ) -> Vec<VmExecutor<'tcx>> {
         let mut start = 0;
         let mut index = 0;
         while index < items.len() {
+            if budget.expired() {
+                return Vec::new();
+            }
             let Some(call) = states
                 .first()
                 .and_then(|state| self.conditional_call(state, items, index))
@@ -153,17 +158,34 @@ impl<'tcx> ConditionalReplay<'tcx> {
                 index += 1;
                 continue;
             };
-            states = VmExecutor::execute_items(states, &items[start..index], cleanup).into_states();
+            states = VmExecutor::execute_items_with_budget(
+                states,
+                &items[start..index],
+                cleanup,
+                Some(budget),
+            )
+            .into_states();
             let mut next = Vec::new();
             for state in states {
+                if budget.expired() {
+                    return Vec::new();
+                }
                 let facts = match call.destination {
                     Some(_) => self.proved_facts(&state, &call),
                     None => Vec::new(),
                 };
                 let bindings = call_bindings(&state, &call.args);
-                let after = VmExecutor::execute_items(vec![state], &items[index..=index], cleanup)
-                    .into_states();
-                let mut after = self.run(after, &items[index + 1..call.end], cleanup);
+                let after = VmExecutor::execute_items_with_budget(
+                    vec![state],
+                    &items[index..=index],
+                    cleanup,
+                    Some(budget),
+                )
+                .into_states();
+                let mut after = self.run(after, &items[index + 1..call.end], cleanup, budget);
+                if budget.expired() {
+                    return Vec::new();
+                }
                 if let Some(destination) = call.destination {
                     for state in &mut after {
                         if state.diagnostics().is_unsupported() {
@@ -187,14 +209,15 @@ impl<'tcx> ConditionalReplay<'tcx> {
             start = call.end;
             index = call.end;
         }
-        VmExecutor::execute_items(states, &items[start..], cleanup).into_states()
+        VmExecutor::execute_items_with_budget(states, &items[start..], cleanup, Some(budget))
+            .into_states()
     }
 
     /// The conditional call starting at `items[index]`. `state` is only used
     /// to read MIR bodies, so it need not have reached `index` yet.
-    fn conditional_call<'z3>(
+    fn conditional_call(
         &self,
-        state: &VmExecutor<'z3, 'tcx>,
+        state: &VmExecutor<'tcx>,
         items: &[RelevantItem<'tcx>],
         index: usize,
     ) -> Option<CallWithConditionalEnsures<'tcx>> {
@@ -258,9 +281,9 @@ impl<'tcx> ConditionalReplay<'tcx> {
 
     /// The `ensures` of the clauses whose `when` is proved on `state`, just
     /// before the call.
-    fn proved_facts<'z3>(
+    fn proved_facts(
         &mut self,
-        state: &VmExecutor<'z3, 'tcx>,
+        state: &VmExecutor<'tcx>,
         call: &CallWithConditionalEnsures<'tcx>,
     ) -> Vec<Property<'tcx>> {
         // The premise is checked like a precondition of the call, so it needs
@@ -323,10 +346,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
 }
 
 /// Bind the call's arguments for its callee contract.
-fn call_bindings<'z3, 'tcx>(
-    state: &VmExecutor<'z3, 'tcx>,
-    args: &CallArgs<'tcx>,
-) -> Vec<CallArgBinding> {
+fn call_bindings<'tcx>(state: &VmExecutor<'tcx>, args: &CallArgs<'tcx>) -> Vec<CallArgBinding> {
     match args {
         CallArgs::Operands(operands) => operands
             .iter()

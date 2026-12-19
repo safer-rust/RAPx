@@ -25,6 +25,56 @@ check_contain_test!(check_uaf_09, "check/uaf_9",  CMD_CHECK_UAF, "Use-after-free
 // Disabled: test was already broken before the path-pruning changes (ICE in alias analysis).
 check_contain_test!(check_uaf_11, "check/uaf_11", CMD_CHECK_UAF, "Use-after-free detected in function \"use_old_pointer_after_realloc\"");
 
+#[test]
+fn check_in_place_drop_storage() {
+    let output = run_with_args("check/in_place_drop_storage", CMD_CHECK_UAF);
+    for function in [
+        "drop_member_then_read_sibling",
+        "drop_stack_member_then_read_sibling",
+        "drop_then_deallocate",
+    ] {
+        assert_contain(&output, &format!("Finished {function}"));
+        assert_not_contain(&output, &format!("detected in function \"{function}\""));
+    }
+    for function in [
+        "deallocate_then_read",
+        "deallocate_then_drop",
+        "drop_then_deallocate_then_read",
+    ] {
+        assert_contain(&output, &format!("Use-after-free detected in function \"{function}\""));
+    }
+}
+
+#[test]
+fn check_use_after_drop() {
+    let output = run_with_args("check/in_place_drop_storage", CMD_CHECK_UAF);
+    for function in [
+        "borrow_dropped_member",
+        "read_dropped_member",
+        "write_sibling_then_borrow_dropped_member",
+        "drop_same_member_twice",
+        "reinitialize_first_and_borrow_dropped_second",
+    ] {
+        assert_contain(&output, &format!("Use-after-free detected in function \"{function}\""));
+    }
+    for function in [
+        "read_sibling_of_same_type",
+        "reinitialize_dropped_member",
+    ] {
+        assert_contain(&output, &format!("Finished {function}"));
+        assert_not_contain(&output, &format!("detected in function \"{function}\""));
+    }
+}
+
+#[test]
+fn check_use_after_drop_reported_once() {
+    let output = run_with_args(
+        "check/in_place_drop_storage",
+        &["check", "-f", "--module", "read_dropped_member"],
+    );
+    assert_eq!(output.matches("Use-after-drop: Location").count(), 1, "{output}");
+}
+
 // Dangling pointer false positives
 check_not_contain_test!(check_uaf_false_01, "check/uaf_false_1",  CMD_CHECK_UAF, "detected");
 check_not_contain_test!(check_uaf_false_02, "check/uaf_false_2",  CMD_CHECK_UAF, "detected");

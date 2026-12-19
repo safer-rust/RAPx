@@ -27,21 +27,21 @@ pub(crate) struct ProofGoal<'tcx> {
 }
 
 /// Symbolic states shared by properties that retain the same MIR and entry facts.
-pub(crate) struct VmCache<'z3, 'tcx> {
-    session: VmSession<'z3, 'tcx>,
+pub(crate) struct VmCache<'tcx> {
+    session: VmSession<'tcx>,
     /// Shared prefixes with node IDs and VM states, keyed by parent node and next MIR chunk.
-    prefixes: PrefixStateCache<'z3, 'tcx>,
+    prefixes: PrefixStateCache<'tcx>,
     /// Requested proof prefixes, including incomplete outcomes, and query caches.
-    states: FxHashMap<Vec<GoalItemKey<'tcx>>, CachedGoal<'z3, 'tcx>>,
+    states: FxHashMap<Vec<GoalItemKey<'tcx>>, CachedGoal<'tcx>>,
 }
 
-pub(crate) struct CachedGoal<'z3, 'tcx> {
-    outcome: Rc<ExecutionOutcome<'z3, 'tcx>>,
-    checks: Vec<PropertyCache<'z3>>,
+pub(crate) struct CachedGoal<'tcx> {
+    outcome: Rc<ExecutionOutcome<'tcx>>,
+    checks: Vec<PropertyCache>,
 }
 
-impl<'z3, 'tcx> CachedGoal<'z3, 'tcx> {
-    pub(crate) fn new(outcome: Rc<ExecutionOutcome<'z3, 'tcx>>) -> Self {
+impl<'tcx> CachedGoal<'tcx> {
+    pub(crate) fn new(outcome: Rc<ExecutionOutcome<'tcx>>) -> Self {
         let checks = outcome
             .states()
             .iter()
@@ -55,23 +55,15 @@ impl<'z3, 'tcx> CachedGoal<'z3, 'tcx> {
     }
 
     /// Every surviving state, including incomplete states, paired with its query cache.
-    pub(crate) fn iter(
-        &self,
-    ) -> impl Iterator<Item = (&VmExecutor<'z3, 'tcx>, &PropertyCache<'z3>)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&VmExecutor<'tcx>, &PropertyCache)> {
         self.outcome.states().iter().zip(&self.checks)
     }
 }
 
-impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
-    pub(crate) fn new(
-        context: &'z3 z3::Context,
-        tcx: TyCtxt<'tcx>,
-        target: DefId,
-        body: Option<&'tcx Body<'tcx>>,
-    ) -> Self {
+impl<'tcx> VmCache<'tcx> {
+    pub(crate) fn new(tcx: TyCtxt<'tcx>, target: DefId, body: Option<&'tcx Body<'tcx>>) -> Self {
         Self {
             session: VmSession::new(
-                context,
                 tcx,
                 target,
                 body,
@@ -85,7 +77,7 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'z3, 'tcx> {
+    pub(crate) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'tcx> {
         self.states_for_with(
             goal,
             |_, ends| ends,
@@ -99,11 +91,8 @@ impl<'z3, 'tcx> VmCache<'z3, 'tcx> {
         &mut self,
         goal: ProofGoal<'tcx>,
         boundaries: impl FnOnce(&[RelevantItem<'tcx>], Vec<usize>) -> Vec<usize>,
-        execute: impl FnMut(
-            Vec<VmExecutor<'z3, 'tcx>>,
-            &[RelevantItem<'tcx>],
-        ) -> ExecutionOutcome<'z3, 'tcx>,
-    ) -> &CachedGoal<'z3, 'tcx> {
+        execute: impl FnMut(Vec<VmExecutor<'tcx>>, &[RelevantItem<'tcx>]) -> ExecutionOutcome<'tcx>,
+    ) -> &CachedGoal<'tcx> {
         // Keep entry facts in the cache key; the remaining keys correspond to MIR items.
         let mut key = vec![GoalItemKey::EntryFacts(goal.entry_facts.clone())];
         key.extend(item_keys(&goal.items));

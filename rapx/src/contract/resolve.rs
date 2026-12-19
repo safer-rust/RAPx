@@ -35,7 +35,12 @@ pub(crate) fn parse_contract_expr<'tcx>(
             .opt_associated_item(method)
             .and_then(|item| item.impl_container(tcx))
             .is_some_and(|impl_id| {
-                matches!(tcx.type_of(impl_id).skip_binder().kind(), TyKind::Slice(_))
+                let self_ty = tcx.type_of(impl_id).skip_binder();
+                matches!(self_ty.kind(), TyKind::Slice(_))
+                    // A raw slice pointer's `len` is its slice length too.
+                    || (expr_method.method == "len"
+                        && matches!(self_ty.kind(), TyKind::RawPtr(pointee, _)
+                            if matches!(pointee.kind(), TyKind::Slice(_))))
             })
     {
         return ContractExpr::MethodCall {
@@ -229,7 +234,7 @@ pub(crate) fn int_type_min_max<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<
     }
 }
 
-fn parse_const_param<'tcx>(
+pub(super) fn parse_const_param<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     expr: &Expr,
@@ -406,6 +411,18 @@ pub(crate) fn parse_valid_num<'tcx>(
     }
 }
 
+pub(super) fn comparison_op(op: &syn::BinOp) -> Option<RelOp> {
+    Some(match op {
+        syn::BinOp::Le(_) => RelOp::Le,
+        syn::BinOp::Lt(_) => RelOp::Lt,
+        syn::BinOp::Ge(_) => RelOp::Ge,
+        syn::BinOp::Gt(_) => RelOp::Gt,
+        syn::BinOp::Eq(_) => RelOp::Eq,
+        syn::BinOp::Ne(_) => RelOp::Ne,
+        _ => return None,
+    })
+}
+
 fn parse_numeric_predicate<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -423,15 +440,7 @@ fn parse_numeric_predicate<'tcx>(
     let Expr::Binary(binary) = expr else {
         return None;
     };
-    let op = match binary.op {
-        syn::BinOp::Le(_) => RelOp::Le,
-        syn::BinOp::Lt(_) => RelOp::Lt,
-        syn::BinOp::Ge(_) => RelOp::Ge,
-        syn::BinOp::Gt(_) => RelOp::Gt,
-        syn::BinOp::Eq(_) => RelOp::Eq,
-        syn::BinOp::Ne(_) => RelOp::Ne,
-        _ => return None,
-    };
+    let op = comparison_op(&binary.op)?;
     let parse_operand = |operand: &Expr| {
         if matches!(operand, Expr::MethodCall(_)) {
             parse_contract_expr(tcx, def_id, operand, "predicate")

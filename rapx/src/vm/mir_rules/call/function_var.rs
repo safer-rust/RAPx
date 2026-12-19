@@ -11,12 +11,12 @@ use super::super::super::state::{AllocId, VmExecutor, VmValue};
 use crate::analysis::dataflow::closure;
 use crate::compat::FxHashSet;
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Abstract an unresolved `Fn*` call, including scalar writes and results.
     /// Opaque argument shapes use the conservative memory effect below.
     pub(crate) fn apply_function_var_effect(
         &mut self,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         caller_arg_locals: &[Option<Local>],
         dest: Local,
         callee: DefId,
@@ -79,7 +79,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     fn apply_opaque_function_var_effect(
         &mut self,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         caller_arg_locals: &[Option<Local>],
         dest: Local,
         callee: DefId,
@@ -178,7 +178,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
         }
 
-        let term = Int::fresh_const(self.z3_ctx, "function_var_result");
+        let term = Int::fresh_const("function_var_result");
         if matches!(ty.kind_ref(), TyKind::Bool) {
             self.push_path_constraint(term.ge(&self.int(0)));
             self.push_path_constraint(term.le(&self.int(1)));
@@ -192,7 +192,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Write through the pointer so field and whole-object updates share MIR semantics.
     fn apply_scalar_function_var_effect(
         &mut self,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         caller_arg_locals: &[Option<Local>],
         dest: Local,
         result_ty: Ty<'tcx>,
@@ -269,7 +269,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 (min, max)
             };
-            let term = Int::fresh_const(self.z3_ctx, "function_var_write");
+            let term = Int::fresh_const("function_var_write");
             self.push_path_constraint(term.ge(&min));
             self.push_path_constraint(term.le(&max));
             let mut value = VmValue::new(term, ty);
@@ -289,7 +289,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 (min, max)
             };
-            let term = Int::fresh_const(self.z3_ctx, "function_var_result");
+            let term = Int::fresh_const("function_var_result");
             self.push_path_constraint(term.ge(&min));
             self.push_path_constraint(term.le(&max));
             term

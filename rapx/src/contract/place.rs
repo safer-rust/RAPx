@@ -6,7 +6,7 @@ use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
-use rustc_abi::FieldIdx;
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::Local;
@@ -28,6 +28,73 @@ pub(crate) enum CallArgBinding {
     Local(Local),
     Literal(u128),
     Unknown,
+}
+
+/// The parts of a value of type `ty`, with the step to each one: the elements
+/// of a tuple or an array of known length, and the fields of a struct or of
+/// each enum variant.
+pub(crate) fn value_parts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Vec<(ContractProjection, Ty<'tcx>)> {
+    match ty.kind_ref() {
+        TyKind::Tuple(fields) => fields
+            .iter()
+            .enumerate()
+            .map(|(index, field_ty)| (ContractProjection::Field { index }, field_ty))
+            .collect(),
+        TyKind::Array(elem_ty, len) => (0..len.try_to_target_usize(tcx).unwrap_or(0) as usize)
+            .map(|index| (ContractProjection::Field { index }, *elem_ty))
+            .collect(),
+        TyKind::Adt(adt, args) if !adt.is_union() => adt
+            .variants()
+            .iter_enumerated()
+            .flat_map(|(variant_index, variant)| {
+                variant
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, field)| {
+                        let step = if adt.is_enum() {
+                            ContractProjection::Downcast {
+                                variant_index: variant_index.as_usize(),
+                                variant_name: variant.name.to_string(),
+                                field_index: index,
+                            }
+                        } else {
+                            ContractProjection::Field { index }
+                        };
+                        (step, mir_utils::field_ty(tcx, field, args))
+                    })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The type of the part of a `ty` value that `projections` lead to.
+pub(crate) fn projected_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    projections: &[ContractProjection],
+) -> Option<Ty<'tcx>> {
+    projections.iter().try_fold(ty, |ty, projection| {
+        let (variant, field) = match projection {
+            ContractProjection::Field { index } => (0, *index),
+            ContractProjection::Downcast {
+                variant_index,
+                field_index,
+                ..
+            } => (*variant_index, *field_index),
+            ContractProjection::ForEach => return None,
+        };
+        mir_utils::part_ty(
+            tcx,
+            ty,
+            VariantIdx::from_usize(variant),
+            FieldIdx::from_usize(field),
+        )
+    })
 }
 
 /// Extract the bound slice and index locals from an `InBound` property.
@@ -242,9 +309,36 @@ pub(crate) fn rebind_property_place_at<'tcx>(
     });
 }
 
-/// Move a property's places into the given fields, keeping their base.
-pub(crate) fn prefix_property_fields<'tcx>(property: &mut Property<'tcx>, fields: &[usize]) {
-    map_property_places(property, &mut |place| prepend_fields(place, fields));
+/// Move a property's places one step into a containing value, keeping their
+/// base.
+pub(crate) fn prefix_property_projection(
+    property: &mut Property<'_>,
+    projection: &ContractProjection,
+) {
+    map_property_places(property, &mut |place| {
+        place.projections.insert(0, projection.clone());
+    });
+}
+
+/// Split a property about one place into that place and the same property
+/// about the base of the place. `None` if the property is about several places.
+pub(crate) fn split_property_place<'tcx>(
+    property: &Property<'tcx>,
+) -> Option<(ContractPlace, Property<'tcx>)> {
+    let mut property = property.clone();
+    let mut places = Vec::new();
+    map_property_places(&mut property, &mut |place| {
+        let base = ContractPlace {
+            base: place.base,
+            projections: Vec::new(),
+        };
+        places.push(std::mem::replace(place, base));
+    });
+    let place = places.pop()?;
+    places
+        .iter()
+        .all(|other| *other == place)
+        .then_some((place, property))
 }
 
 fn prepend_fields(place: &mut ContractPlace, fields: &[usize]) {
@@ -355,6 +449,7 @@ pub(crate) fn parse_contract_place<'tcx>(
         place.projections.push(ContractProjection::Downcast {
             variant_index: variant_index.as_usize(),
             variant_name: variant.name.to_string(),
+            field_index: 0,
         });
         return Some(place);
     }
@@ -382,6 +477,7 @@ fn resolved_contract_place(
     place.projections.push(ContractProjection::Downcast {
         variant_index,
         variant_name: variant_name.to_string(),
+        field_index: 0,
     });
     place.projections.extend(
         fields

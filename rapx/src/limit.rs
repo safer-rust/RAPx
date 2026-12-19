@@ -23,6 +23,9 @@ pub(crate) const PATH_LIMIT: usize = 256;
 /// Maximum complete paths checked for unreachable code in one function.
 pub(crate) const DESLOPIFY_BOGUS_PATH_LIMIT: usize = 32;
 
+/// Time budget for enumerating paths in one deslopify function.
+pub(crate) const DESLOPIFY_BOGUS_ENUMERATION_SECS: u64 = 2;
+
 /// SMT timeout for one unreachable-edge query.
 pub(crate) const DESLOPIFY_BOGUS_Z3_TIMEOUT_MS: u64 = 1_000;
 
@@ -94,6 +97,12 @@ pub(crate) const ARRAY_LENGTH_LIMIT: usize = 10;
 /// only manifest after more iterations can be missed).
 pub(crate) const MAX_AUTO_REPEAT: usize = 8;
 
+/// Extra SCC repetitions for a single, non-branching loop in a perf query.
+pub(crate) const PERF_SIMPLE_LOOP_REPEAT: usize = 32;
+
+/// Cooperative enumeration timeout per perf candidate, in seconds.
+pub(crate) const PERF_PATH_TIMEOUT_SECS: u64 = 2;
+
 pub(crate) const MAX_EXACT_RANGE_REPEAT: usize = 32;
 
 /// Fallback loop-carried distance used when a sink is loop-sensitive but the
@@ -156,6 +165,86 @@ pub(crate) const VM_PREFIX_STRIDE: usize = 16;
 // ─────────────────────────────────────────────────────────────────────────────
 // SMT solver
 // ─────────────────────────────────────────────────────────────────────────────
+
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+thread_local! {
+    // Verification runs on the compiler thread. Solver and inline helpers
+    // reached during replay use the same deadline as the outer driver.
+    static ACTIVE_VERIFY_BUDGET: Cell<Option<TargetTimeBudget>> = const { Cell::new(None) };
+}
+
+/// A single clock shared by all repeat rounds and exit checks for a target.
+#[derive(Clone, Copy)]
+pub(crate) struct TargetTimeBudget {
+    started: Instant,
+    seconds: u64,
+}
+
+impl TargetTimeBudget {
+    pub(crate) fn new(seconds: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            seconds,
+        }
+    }
+
+    pub(crate) fn elapsed(self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        self.seconds != 0 && self.elapsed().as_secs() >= self.seconds
+    }
+
+    pub(crate) fn run<T>(self, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<TargetTimeBudget>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE_VERIFY_BUDGET.set(self.0);
+            }
+        }
+        let _restore = Restore(ACTIVE_VERIFY_BUDGET.replace((self.seconds != 0).then_some(self)));
+        work()
+    }
+}
+
+pub(crate) fn verify_budget_expired() -> bool {
+    ACTIVE_VERIFY_BUDGET
+        .get()
+        .is_some_and(TargetTimeBudget::expired)
+}
+
+/// Remaining solver time, capped by the ordinary per-query timeout.
+/// Zero indicates an expired verification budget and must never be passed to Z3.
+pub(crate) fn verify_smt_timeout_ms() -> Option<u32> {
+    let budget = ACTIVE_VERIFY_BUDGET.get()?;
+    let remaining = Duration::from_secs(budget.seconds).saturating_sub(budget.elapsed());
+    Some(if remaining.is_zero() {
+        0
+    } else {
+        remaining.as_millis().clamp(1, u128::from(Z3_TIMEOUT_MS)) as u32
+    })
+}
+
+/// Time in milliseconds for an optional proof that machine arithmetic cannot wrap.
+pub(crate) const Z3_RANGE_PROBE_TIMEOUT_MS: u32 = 25;
+
+/// Z3 work units per arithmetic tactic, independent of wall-clock time.
+pub(crate) const Z3_ARITH_RLIMIT: u32 = 150_000;
+/// Work units per speculative bit-vector conversion query.
+pub(crate) const Z3_CONVERSION_RLIMIT: u32 = 50_000;
+/// Work units for proving a bound with a symbolic divisor.
+pub(crate) const Z3_DIVISION_RLIMIT: u32 = 3_000_000;
+
+/// Cooperative time budget for one verification target, in seconds.
+pub(crate) const VERIFY_TARGET_TIMEOUT_SECS: u64 = 60;
+
+/// Interval between progress messages during a verification phase.
+pub(crate) const VERIFY_PROGRESS_INTERVAL_SECS: u64 = 5;
 
 /// Timeout for a Z3 context, in milliseconds.
 pub(crate) const Z3_TIMEOUT_MS: u64 = 10_000;

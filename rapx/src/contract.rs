@@ -31,6 +31,7 @@ pub(crate) mod builder;
 pub(crate) mod compound;
 pub(crate) mod ensures;
 pub(crate) mod json;
+pub(crate) mod loop_annotations;
 pub(crate) mod pest;
 pub(crate) mod place;
 pub(crate) mod render;
@@ -83,10 +84,11 @@ impl PlaceBase {
 pub(crate) enum ContractProjection {
     /// Select a struct/tuple field by index; its type is derived when needed.
     Field { index: usize },
-    /// Select the single payload field of an enum variant.
+    /// Select a field of an enum variant, e.g. the payload of `Some`.
     Downcast {
         variant_index: usize,
         variant_name: String,
+        field_index: usize,
     },
     /// Treat `iter()` or `each_element()` syntax as a per-element projection.
     ForEach,

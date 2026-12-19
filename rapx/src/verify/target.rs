@@ -19,11 +19,12 @@ use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
     ensures::{EnsuresClause, get_trait_method_ensures},
+    loop_annotations::{self, CollectedLoops, LoopAnnotations},
     resolve::int_type_min_max,
     type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{
-    intrinsic_api,
+    diagnostic_api, intrinsic_api,
     lang_api::{self, LangItem},
 };
 use crate::target_filter;
@@ -52,7 +53,7 @@ use std::rc::Rc;
 
 use super::{
     config::VerifyConfig,
-    path::{CalleeBodies, PathExtractor},
+    path::{CalleeBodies, PathInliner},
     trait_ensurance::{
         MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind, build_marker_trait_obligations,
         marker_trait_kind,
@@ -88,6 +89,9 @@ pub(crate) struct FunctionTarget<'tcx> {
 
     /// Instantiated MIR shared by path extraction, slicing, and symbolic replay.
     pub body: Option<&'tcx rustc_middle::mir::Body<'tcx>>,
+
+    /// Bound source clauses, kept separate from entry assumptions and proof obligations.
+    pub loop_annotations: LoopAnnotations<'tcx>,
 
     /// This instance checks one length in a bounded array const generic sweep.
     pub array_length_limited: bool,
@@ -563,6 +567,9 @@ fn call_write_access_properties<'tcx>(
     func: &Operand<'tcx>,
     arg_count: usize,
 ) -> Vec<Property<'tcx>> {
+    if VerifierCallSemantics::has_atomic_write_permission(tcx, callee) {
+        return Vec::new();
+    }
     let effects = effects::lookup_effect(tcx, caller, Some(callee), func).unwrap_or_default();
     let mut writes: HashSet<usize> = effects.iter().flat_map(CallEffect::written_args).collect();
     if let Some(index) = call_write::write_target_arg(tcx, Some(callee)) {
@@ -570,8 +577,13 @@ fn call_write_access_properties<'tcx>(
     }
     if writes.is_empty() {
         writes.extend(
-            call_write::callsite_write_args(&VerifierCallSemantics, tcx, caller, func)
-                .unwrap_or_default(),
+            call_write::callsite_write_args(
+                &VerifierCallSemantics::WritePermissions,
+                tcx,
+                caller,
+                func,
+            )
+            .unwrap_or_default(),
         );
     }
     // A call that returns `&mut` from a raw-pointer argument
@@ -620,6 +632,10 @@ fn call_write_access_properties<'tcx>(
                     _ => None,
                 })
                 .or_else(|| {
+                    (pointer_arg == 0 && diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee))
+                        .then_some(1)
+                })
+                .or_else(|| {
                     pointer_copy::copy_flow(tcx, callee)
                         .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
                         .map(|_| 2)
@@ -642,14 +658,15 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     /// All trait impls to verify (marker traits and unsafe traits), one entry
     /// per `impl` block.
     pub trait_targets: Vec<TraitEnsurance<'tcx>>,
+    /// Loop bindings share MIR locals across all instances of a source function.
+    pub(super) loop_annotation_cache: FxHashMap<DefId, CollectedLoops<'tcx>>,
     /// Cached contracts for each callee function so repeated callees are parsed once.
     fn_contract_cache: HashMap<(DefId, bool), FnContracts<'tcx>>,
 }
 
 impl<'tcx> VerifyTargetCollector<'tcx> {
-    /// Collect verification targets from the crate currently being compiled.
-    pub(crate) fn collect_all(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
-        let mut collector = Self {
+    pub(super) fn new(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
+        Self {
             tcx,
             config,
             crate_filter_matched: false,
@@ -657,8 +674,14 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             function_targets: Vec::new(),
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
+            loop_annotation_cache: FxHashMap::default(),
             fn_contract_cache: HashMap::new(),
-        };
+        }
+    }
+
+    /// Collect verification targets from the crate currently being compiled.
+    pub(crate) fn collect_all(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
+        let mut collector = Self::new(tcx, config);
         tcx.hir_visit_all_item_likes_in_crate(&mut collector);
         collector.check_module_filter_result();
         collector
@@ -926,6 +949,12 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         let mut target = FunctionTarget {
             def_id,
             body,
+            loop_annotations: self
+                .loop_annotation_cache
+                .entry(def_id)
+                .or_insert_with(|| loop_annotations::collect(self.tcx, def_id))
+                .by_header
+                .clone(),
             array_length_limited: false,
             callee_bodies,
             owner_struct_def_id,
@@ -938,7 +967,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         };
         // Built-in invariants are entry facts, but exit obligations only when
         // this function contains a checkable unsafe operation.
-        let type_invariants = build_type_invariants_for_fn_params(self.tcx, def_id);
+        let type_invariants = build_type_invariants_for_fn_params(self.tcx, def_id, body);
         target
             .caller_requires
             .extend(type_invariants.iter().cloned());
@@ -1003,6 +1032,9 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         let instance = Instance::new_raw(def_id, args);
                         let mut target = self.build_function_target(def_id, Some(instance));
                         if target.body.is_some() {
+                            for annotation in target.loop_annotations.values_mut().flatten() {
+                                annotation.bind_length(param.index, length);
+                            }
                             target.array_length_limited = true;
                             targets.push(target);
                         } else {
@@ -1082,7 +1114,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         if let Some(ref filter) = self.config.filter.module_filter
             && !self.module_filter_matched
         {
-            rap_warn!("[rapx::verify] --module \"{filter}\" matched no functions in the crate");
+            rap_warn!("[rapx::verify] --module \"{filter}\" matched no verification targets");
         }
     }
 }
@@ -1504,13 +1536,14 @@ impl<'tcx> PrepareTargets<'tcx> {
             return path_map;
         }
 
-        let tree = PathExtractor::new_with_body(
+        let tree = PathInliner::new_with_body(
             self.tcx,
             Rc::clone(&self.config),
             target.def_id,
             0,
             target.body,
             target.callee_bodies.clone(),
+            None,
         )
         .run();
 

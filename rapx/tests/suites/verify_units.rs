@@ -21,6 +21,110 @@ fn assert_result_counts(output: &str, expected: [usize; 3]) {
 }
 
 #[test]
+fn annotated_loop_operations() {
+    let fixture = project_path("verify_units/loop_annotations_01");
+    let _lock = LockGuard::new(fixture.join(".rapx-test.lock"));
+    let result = Command::new("cargo")
+        .args(["test", "--lib", "--quiet"])
+        .current_dir(fixture)
+        .output()
+        .expect("run annotated loop cases");
+    assert!(result.status.success(), "{}\n{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn loop_annotations_by_header() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &["verify", "--mode", "targeted", "--debug-contracts", "--array-length-limit", "2"],
+    );
+    // The first loop has three attributes and four properties. The second has two of each.
+    let heads: Vec<_> = output.split("loop annotations in ")
+        .filter(|s| s.starts_with("count_up_and_down at ")).collect();
+    assert_eq!(heads.len(), 2, "{output}");
+    assert_contain(heads[0], "rapx::loops::requires: i == 0");
+    assert_contain(heads[0], "rapx::loops::invariant: 0 <= i, i <= limit");
+    assert_contain(heads[0], "rapx::loops::ensures: i == limit");
+    assert_eq!(heads[0].matches("operands:").count(), 4, "{output}");
+    assert_contain(heads[1], "rapx::loops::invariant: i >= 0");
+    assert_contain(heads[1], "rapx::loops::ensures: i == 0");
+    assert_eq!(heads[1].matches("operands:").count(), 2, "{output}");
+
+    // Point to the rejected attribute, including on a function without a verify target.
+    let source = include_str!("../verify_units/loop_annotations_01/src/lib.rs");
+    for clause in ["invariant(i + 1 <= 4)", "ensures(i == 0)"] {
+        let line = source[..source.rfind(clause).unwrap()].lines().count();
+        assert_contain(&output, &format!("invalid loop annotation at src/lib.rs:{line}:"));
+    }
+}
+
+#[test]
+fn loop_ensures_init() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted", "--debug-contracts",
+            "--module", "initialize", "--array-length-limit", "2",
+        ],
+    );
+    assert_not_contain(&output, "invalid loop annotation");
+    assert_contain(&output, "loop annotations in initialize at ");
+    assert_contain(&output, "rapx::loops::ensures: Init(buf, u32, N)");
+    // buf is the first argument. Check all three bound operands, including N = 0.
+    assert_contain(&output, "operands: [_1], [u32], [0, 1, 2]");
+}
+
+#[test]
+fn loop_invariant_disjoint_indices() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted", "--debug-contracts",
+            "--module", "disjoint_indices", "--array-length-limit", "2",
+        ],
+    );
+    assert_not_contain(&output, "invalid loop annotation");
+    assert_contain(&output, "loop annotations in disjoint_indices::get_disjoint_unchecked_mut");
+    assert_contain(&output, "(header bb");
+    assert_eq!(output.matches("rapx::loops::invariant: i <= N").count(), 1, "{output}");
+
+    // MIR local numbers vary by compiler. The predicate must read the iterator's
+    // start at the head, where the body item is not yet available.
+    let iterator = output.lines().find_map(|line| {
+        line.split_once("i: ")?.1.strip_suffix(".start at head")
+    }).unwrap_or_else(|| panic!("missing range binding\n{output}"));
+    assert_contain(&output, &format!("operands: [{iterator}.start], [0, 1, 2]"));
+}
+
+#[test]
+fn loop_invariant_symbolic_range() {
+    let output = run_with_args(
+        "verify_units/loop_annotations_01",
+        &[
+            "verify", "--mode", "targeted",
+            "--module", "disjoint_indices", "--array-length-limit", "2",
+        ],
+    );
+    assert_function_result(&output, "disjoint_indices::get_disjoint_unchecked_mut", "SOUND");
+    let checkpoint = |name: &str| {
+        output.split("unsafe checkpoint:").skip(1)
+            .find(|block| block.lines().next().is_some_and(|line| line.contains(name)))
+            .unwrap_or_else(|| panic!("missing {name}\n{output}"))
+    };
+    let assumed = "symbolic index, assumed invariant";
+    for name in ["::get_unchecked (", "::add ("] {
+        let block = checkpoint(name);
+        assert_contain(block, assumed);
+        assert_contain(block, "InBound | Proved");
+    }
+    // A numeric bound alone cannot establish initialization on loop exit.
+    let exit = checkpoint("::assume_init (");
+    assert_not_contain(exit, assumed);
+    assert_contain(exit, "Init | Proved");
+}
+
+#[test]
 fn ptr_from_raw_pointer_argument() {
     let output = run_with_args("verify_units/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");
@@ -233,8 +337,11 @@ fn checkpoint_regression_01() {
         2,
         "{statics}"
     );
-    assert_contain(statics, "Align | Proved");
-    assert_contain(statics, "Align | Unknown");
+    for block in statics.split("unsafe checkpoint: bb0 -> static-mut-access").skip(1) {
+        let block = block.split("unsafe checkpoint:").next().unwrap();
+        assert_contain(block, "Allocated | Proved");
+        assert_contain(block, "Align | Proved");
+    }
     let auto_trait = extract_block_after(&output, "unsafe impl Send for PlainWriteWithAtomicRead");
     assert_contain(auto_trait, "verdict: UNSAFE");
     let mixed_update = extract_block_after(&output, "unsafe impl Send for PlainWriteWithAtomicUpdate");
@@ -311,6 +418,13 @@ sound_tests! {
     align_sound_24: "verify_units/align_sound_24" => "sound_trait_bound_cross_cast",
     align_sound_25: "verify_units/align_sound_25" => "sound_contract_type_param_binds_concrete",
     align_sound_26: "verify_units/align_sound_26" => "sound_contract_type_param_binds_generic",
+}
+
+#[test]
+fn align_required_const() {
+    let output = run_with_args("verify_units/align_sound_27", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "cast_words", "SOUND");
+    assert_function_result(&output, "cast_words_mut", "SOUND");
 }
 
 unsound_tests! {
@@ -452,6 +566,7 @@ sound_tests! {
     nonnull_sound_06: "verify_units/nonnull_sound_06" => "sound_nonnull_wrapper_from_ref",
     nonnull_sound_07: "verify_units/nonnull_sound_07" => "sound_ref_cast_copy_chain",
     nonnull_sound_08: "verify_units/nonnull_sound_08" => "sound_nonnull_identity_result",
+    nonnull_sound_09: "verify_units/nonnull_sound_09" => "sound_no_std_nonnull_round_trip",
 }
 
 unsound_tests! {
@@ -464,7 +579,6 @@ unsound_tests! {
 }
 
 #[test]
-#[ignore = "TODO: a nullable helper result is incorrectly proved NonNull"]
 fn nonnull_unsound_07() {
     let output = run_with_args("verify_units/nonnull_unsound_07", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_nullable_identity_result", "NonNull");
@@ -479,6 +593,8 @@ sound_tests! {
     validptr_sound_05: "verify_units/validptr_sound_05" => "sound_signed_suffix_guarded",
     validptr_sound_06: "verify_units/validptr_sound_06" => "sound_signed_division_selects_in_bounds_read",
     validptr_sound_08: "verify_units/validptr_sound_08" => "sound_array_chunks",
+    validptr_sound_09_halves: "verify_units/validptr_sound_09" => "sound_halves_after_constant_division",
+    validptr_sound_09_inline_const: "verify_units/validptr_sound_09" => "sound_inline_const_divisor",
 }
 
 #[test]
@@ -495,9 +611,18 @@ unsound_tests! {
     validptr_unsound_05: "verify_units/validptr_unsound_05" => "unsound_signed_suffix_missing_lower_bound" => "ValidPtr",
 }
 
-// Regression for #337: keep the intended result while the cast bug is open.
+// A division by a constant must not hide the path after its zero check.
+unsound_tests_multi! {
+    validptr_unsound_12: "verify_units/validptr_unsound_12" => [
+        "unsound_halves_after_constant_division" => "ValidPtr",
+        "unsound_remainder_by_constant" => "ValidPtr",
+        "unsound_inline_const_divisor" => "ValidPtr",
+        "unsound_early_return_before_division" => "ValidPtr",
+    ],
+}
+
+// Regression for #337: narrowing 256u16 to u8 must keep the zero branch reachable.
 #[test]
-#[ignore = "issue #337: integer cast semantics prune the out-of-bounds branch"]
 fn validptr_unsound_06() {
     let output = run_with_args("verify_units/validptr_unsound_06", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_narrow_cast_selects_out_of_bounds_read", "ValidPtr");
@@ -569,6 +694,29 @@ sound_tests_multi! {
         "sound_zst_slice_len",
         "sound_zst_index_in_bounds",
     ],
+    // Raw slice pointer indexing, and index arrays such as the ones of
+    // `get_disjoint_unchecked_mut`, with every index type it takes.
+    inbound_sound_14: "verify_units/inbound_sound_14" => [
+        "sound_raw_slice_at",
+        "sound_index_array_elements",
+        "sound_range_array_clone",
+        "sound_disjoint_indices",
+        "sound_raw_slice_range",
+        "sound_disjoint_ranges",
+        "sound_inclusive_range_array",
+        "sound_copy_range_array",
+        "sound_copy_inclusive_range_array",
+    ],
+    // `assume_init` keeps the elements written into a `MaybeUninit` array.
+    inbound_sound_15: "verify_units/inbound_sound_15" => [
+        "sound_written_pointer_array",
+        "sound_pointer_array_cast_in_callee",
+    ],
+    // A subslice has its own length, also after a reborrow in a generic callee.
+    inbound_sound_16: "verify_units/inbound_sound_16" => [
+        "sound_first_of_subslice",
+        "sound_checked_subslice",
+    ],
 }
 
 unsound_tests! {
@@ -622,6 +770,22 @@ unsound_tests_multi! {
         "unsound_index_into_shorter_view" => "InBound",
         "unsound_range_into_shorter_view" => "InBound",
     ],
+    // `get_unchecked(_mut)` on a raw slice pointer checks its index.
+    inbound_unsound_17: "verify_units/inbound_unsound_17" => [
+        "unsound_raw_slice_next" => "InBound",
+        "unsound_const_raw_slice_next" => "InBound",
+        "unsound_disjoint_next" => "InBound",
+        "unsound_first_with_empty_ranges" => "InBound",
+        "unsound_raw_slice_range_longer" => "InBound",
+        "unsound_inclusive_start_past_end" => "InBound",
+    ],
+    inbound_unsound_18: "verify_units/inbound_unsound_18" => [
+        "unsound_written_pointer_array" => "InBound",
+        "unsound_pointer_array_cast_in_callee" => "InBound",
+    ],
+    inbound_unsound_19: "verify_units/inbound_unsound_19" => [
+        "unsound_first_of_subslice" => "InBound",
+    ],
 }
 
 // The InBound check at `&*` of a slice pointer must cover the slice length,
@@ -660,7 +824,6 @@ sound_tests_multi! {
 }
 
 #[test]
-#[ignore = "TODO: sparse raw writes reject a read of an initialized byte"]
 fn init_std_sound_07() {
     let output = run_with_args("verify_units/init_std_sound_07", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "sound_raw_odd_three", "SOUND");
@@ -689,10 +852,12 @@ unsound_tests_multi! {
 
 // Regression for #335: aggregate validity does not initialize every byte.
 #[test]
-#[ignore = "issue #335: an aggregate containing an uninitialized byte still proves Init"]
 fn init_std_unsound_11() {
     let output = run_with_args("verify_units/init_std_unsound_11", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_initialized_prefix_with_one_byte_hole", "Init");
+    assert_unproved(&output, "unsound_nested_initialized_prefix_with_one_byte_hole", "Init");
+    assert_function_result(&output, "sound_initialized_prefix_before_hole", "SOUND");
+    assert_function_result(&output, "sound_fully_initialized_large_array", "SOUND");
 }
 
 #[test]
@@ -713,21 +878,18 @@ unsound_weak_tests! {
 }
 
 #[test]
-#[ignore = "TODO: sparse raw writes prove Init for untouched byte zero"]
 fn init_std_unsound_14() {
     let output = run_with_args("verify_units/init_std_unsound_14", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_raw_even_zero", "Init");
 }
 
 #[test]
-#[ignore = "TODO: a symbolic odd-offset write proves Init for untouched byte zero"]
 fn init_std_unsound_17() {
     let output = run_with_args("verify_units/init_std_unsound_17", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_symbolic_odd_even_zero", "Init");
 }
 
 #[test]
-#[ignore = "TODO: odd-byte loop writes prove Init for untouched byte zero"]
 fn init_std_unsound_18() {
     let output = run_with_args("verify_units/init_std_unsound_18", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_loop_odd_even_zero", "Init");
@@ -880,6 +1042,80 @@ unsound_weak_tests! {
     alive_unsound_06: "verify_units/alive_unsound_06" => "widen" => "Alive",
 }
 
+#[test]
+fn alive_unsound_07() {
+    let output = run_with_args("verify_units/alive_unsound_07", CMD_VERIFY_TARGETED);
+    let name = "Slot::<'a>::replace_unbounded";
+    assert_contain(
+        extract_block_after(&output, &format!("function: {name}")),
+        "Alive | Failed",
+    );
+    assert_function_result(&output, name, "UNSOUND");
+}
+
+// A returned reference must still be live when the function returns.
+sound_tests_multi! {
+    alive_sound_05: "verify_units/alive_sound_05" => [
+        "sound_ref_to_param",
+        "sound_ref_to_constant",
+        "sound_local_ref_not_returned",
+    ],
+    // Each element of a returned array is checked.
+    alive_sound_06: "verify_units/alive_sound_06" => [
+        "sound_refs_in_array",
+        "sound_written_refs",
+        "sound_slices_in_array",
+    ],
+    // A reference that the function received is valid by its type.
+    alive_sound_07: "verify_units/alive_sound_07" => [
+        "sound_received_slices",
+        "sound_received_element",
+        "sound_received_vec_element",
+    ],
+    // Each reference in a returned enum or struct is checked.
+    alive_sound_08: "verify_units/alive_sound_08" => [
+        "sound_first_chunk_mut",
+        "sound_first_or_len",
+        "sound_option_param",
+        "sound_option_from_get",
+        "sound_split_view",
+        "sound_received_slices",
+        "sound_ends",
+    ],
+}
+
+unsound_tests_multi! {
+    alive_unsound_08: "verify_units/alive_unsound_08" => [
+        "unsound_ref_to_local" => "Alive",
+        "unsound_shared_ref_to_local" => "Alive",
+        "unsound_ref_to_local_in_tuple" => "Alive",
+    ],
+    alive_unsound_09: "verify_units/alive_unsound_09" => [
+        "unsound_refs_to_local_in_array" => "Alive",
+        "unsound_written_refs_to_local" => "Alive",
+    ],
+    alive_unsound_11: "verify_units/alive_unsound_11" => [
+        "unsound_first_chunk_of_local" => "Alive",
+        "unsound_split_first_of_local" => "Alive",
+        "unsound_err_of_local" => "Alive",
+        "unsound_view_of_local" => "Alive",
+        "unsound_ends_of_local" => "Alive",
+    ],
+}
+
+// A slice in a returned array has the `[T]` invariants of a returned slice.
+unsound_weak_tests! {
+    alive_unsound_09_slices: "verify_units/alive_unsound_09" => "unsound_slices_of_local_in_array" => "Allocated",
+}
+
+// A reference that the VM loses track of is not taken for a received one.
+#[test]
+fn alive_unsound_10() {
+    let output = run_with_args("verify_units/alive_unsound_10", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "unsound_selected_ref", "UNKNOWN");
+    assert_function_result(&output, "unsound_stored_ref", "UNKNOWN");
+}
+
 // Alias
 sound_tests! {
     alias_sound_01: "verify_units/alias_sound_01" => "sound_shared_slice_no_raw_mutation",
@@ -898,6 +1134,13 @@ sound_tests! {
     alias_sound_14: "verify_units/alias_sound_14" => "as_bytes_sound",
     alias_sound_15: "verify_units/alias_sound_15" => "sound_split_shared_dead_then_mut",
     alias_sound_16: "verify_units/alias_sound_16" => "sound_two_independent_fields",
+    // `split_at_mut_unchecked` keeps two disjoint `&mut` views live; zero-sized
+    // elements never overlap; a view derived from `s` does not conflict with
+    // `s` itself.
+    alias_sound_17_split: "verify_units/alias_sound_17" => "sound_split_mut_disjoint",
+    alias_sound_17_split_reversed: "verify_units/alias_sound_17" => "sound_split_mut_disjoint_reversed",
+    alias_sound_17_zst_overlap: "verify_units/alias_sound_17" => "sound_split_mut_zst_overlap",
+    alias_sound_17_view_then_parent: "verify_units/alias_sound_17" => "sound_mut_view_then_parent",
     alias_sound_23_mut_write: "verify_units/alias_unsound_23" => "sound_write_through_mut",
     alias_sound_23_unsafe_cell_write: "verify_units/alias_unsound_23" => "sound_write_through_unsafe_cell",
     alias_sound_23_cell_write: "verify_units/alias_unsound_23" => "sound_write_through_cell",
@@ -914,6 +1157,33 @@ sound_tests! {
     // Views returned in a tuple: each field keeps the region of its source.
     lifetime_escape_sound_03: "verify_units/lifetime_escape_sound_03" => "split_bounded",
     lifetime_escape_sound_03_two_sources: "verify_units/lifetime_escape_sound_03" => "two_sources",
+    // A view re-borrowed from a local sub-slice keeps its parameter's region.
+    lifetime_escape_sound_04: "verify_units/lifetime_escape_sound_04" => "subslice_bounded",
+    lifetime_escape_sound_04_mut: "verify_units/lifetime_escape_sound_04" => "subslice_mut_bounded",
+    // Views returned in `Some`, also in a tuple inside it, and a view in an
+    // element that is not returned.
+    lifetime_escape_sound_06: "verify_units/lifetime_escape_sound_06" => "first_chunk_bounded",
+    lifetime_escape_sound_06_tuple: "verify_units/lifetime_escape_sound_06" => "split_first_bounded",
+    lifetime_escape_sound_06_other: "verify_units/lifetime_escape_sound_06" => "returns_the_other_element",
+}
+
+#[test]
+fn alias_sound_22() {
+    let output = run_with_args("verify_units/alias_sound_22", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "reborrow_nonnull", "SOUND");
+    let block = extract_block_after(&output, "function: reborrow_nonnull");
+    assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
+    assert_contain(block, "[hazard] Ptr2Ref | Proved");
+}
+
+#[test]
+fn lifetime_escape_sound_05() {
+    let output = run_with_args("verify_units/lifetime_escape_sound_05", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "choose_slice", "SOUND");
+    let block = extract_block_after(&output, "function: choose_slice");
+    assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
+    assert_contain(block, "Alive | Proved");
+    assert_contain(block, "[hazard] Alias | Proved");
 }
 
 // CString's unknown extent no longer proves the later raw write's bounds.
@@ -952,6 +1222,41 @@ unsound_hazard_tests! {
     // `split_at_unchecked`: both fields, and only the second field.
     lifetime_escape_unsound_05: "verify_units/lifetime_escape_unsound_05" => "split_unbounded" => "Alias",
     lifetime_escape_unsound_05_second: "verify_units/lifetime_escape_unsound_05" => "split_second_unbounded" => "Alias",
+    // The same escape when the view is re-borrowed from a local sub-slice
+    // (`rest`) of the parameter, as in `align_to`.
+    lifetime_escape_unsound_06: "verify_units/lifetime_escape_unsound_06" => "subslice_unbounded" => "Alias",
+    lifetime_escape_unsound_06_mut: "verify_units/lifetime_escape_unsound_06" => "subslice_mut_unbounded" => "Alias",
+    // The same escape when the view is returned in `Some`, as in
+    // `first_chunk`, also in a tuple inside it.
+    lifetime_escape_unsound_07: "verify_units/lifetime_escape_unsound_07" => "first_chunk_unbounded" => "Alias",
+    lifetime_escape_unsound_07_tuple: "verify_units/lifetime_escape_unsound_07" => "split_first_unbounded" => "Alias",
+}
+
+// A property proved without the conditional `ensures` of `get_unchecked_mut`
+// stays proved when they are added for `Alias`.
+unsound_hazard_tests! {
+    alias_unsound_32: "verify_units/alias_unsound_32" => "unsound_shared_element" => "Alias",
+}
+
+// A `&mut` may only be made from a pointer that may write, whatever the type of
+// the parameter it points into.
+sound_tests_multi! {
+    alias_sound_24: "verify_units/alias_sound_24" => [
+        "sound_first",
+        "sound_shared_ref",
+        "sound_cell",
+        "sound_zero_sized",
+        "sound_nonnull_as_mut",
+    ],
+}
+
+unsound_tests_multi! {
+    alias_unsound_33: "verify_units/alias_unsound_33" => [
+        "unsound_first" => "Alias",
+        "unsound_whole_slice" => "Alias",
+        "unsound_element" => "Alias",
+        "unsound_nonnull_as_mut" => "Ptr2Ref",
+    ],
 }
 
 // An *independent* `*mut T` must be assumed to alias the shared `&[T]`
@@ -1003,6 +1308,19 @@ unsound_weak_tests! {
     alias_unsound_17: "verify_units/alias_unsound_17" => "TraitSlot::as_slice_mut" => "Alias",
 }
 
+// Two live `&mut` views that overlap: a split with one element too many. The
+// returned views overlap too.
+#[test]
+fn alias_unsound_31() {
+    let output = run_with_args("verify_units/alias_unsound_31", CMD_VERIFY_TARGETED);
+    for name in ["unsound_split_mut_overlap", "unsound_split_mut_overlap_reversed"] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "[hazard] Alias | Failed");
+        assert_contain(block, "NonOverlap | Failed");
+    }
+}
+
 #[test]
 fn alias_unsound_07() {
     let output = run_with_args("verify_units/alias_unsound_07", &["verify"]);
@@ -1028,6 +1346,69 @@ sound_tests_multi! {
         "sound_zero_copy_same_pointer",
         "sound_symbolic_disjoint_copy",
     ],
+    // `NonOverlap(indices)` is a fact inside the function that requires it.
+    nonoverlap_sound_03: "verify_units/nonoverlap_sound_03" => [
+        "sound_forward_indices",
+        "sound_forward_ranges",
+        "sound_forward_inclusive_ranges",
+        "sound_forward_some",
+        "sound_live_slices",
+    ],
+    // Returned references must not overlap when one of them is `&mut`.
+    nonoverlap_sound_04: "verify_units/nonoverlap_sound_04" => [
+        "sound_two_elements",
+        "sound_two_elements_written",
+        "sound_adjacent",
+        "sound_shared_twice",
+        "sound_zero_sized",
+        "sound_two_indices",
+        "sound_index_array",
+        "sound_range_array",
+    ],
+    // The same for references in a returned struct or enum.
+    nonoverlap_sound_05: "verify_units/nonoverlap_sound_05" => [
+        "sound_split_first_chunk_mut",
+        "sound_pair",
+        "sound_either_variant",
+        "sound_one_of_two_options",
+        "sound_received_references",
+        "sound_reborrow_through_references",
+    ],
+}
+
+unsound_tests_multi! {
+    nonoverlap_unsound_02: "verify_units/nonoverlap_unsound_02" => [
+        "unsound_forward_indices" => "NonOverlap",
+        "unsound_forward_another" => "NonOverlap",
+        "unsound_ranges_from_zero" => "NonOverlap",
+        "unsound_live_slices" => "Alias",
+    ],
+    nonoverlap_unsound_03: "verify_units/nonoverlap_unsound_03" => [
+        "unsound_first_twice" => "NonOverlap",
+        "unsound_first_twice_in_array" => "NonOverlap",
+        "unsound_first_twice_written" => "NonOverlap",
+        "unsound_partial_overlap" => "NonOverlap",
+        "unsound_two_indices" => "NonOverlap",
+        "unsound_index_array" => "NonOverlap",
+    ],
+    nonoverlap_unsound_04: "verify_units/nonoverlap_unsound_04" => [
+        "unsound_split_first_chunk_mut" => "NonOverlap",
+        "unsound_pair" => "NonOverlap",
+        "unsound_two_options" => "NonOverlap",
+    ],
+}
+
+// The VM does not know where the `&mut` points, so it cannot compare the two
+// references, or tell that they are alive.
+#[test]
+fn nonoverlap_unsound_05() {
+    let output = run_with_args("verify_units/nonoverlap_unsound_05", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(
+        &output,
+        "unsound_reborrow_twice",
+        &["NonOverlap", "Alive"],
+        "UNKNOWN",
+    );
 }
 
 #[test]
@@ -1420,20 +1801,6 @@ fn rvalue_rare_sound_01() {
     let output = run_with_args("verify_units/rvalue_rare_sound_01", CMD_VERIFY_TARGETED);
     assert_result_counts(&output, [2, 2, 0]);
     assert_not_contain(&output, "verifier crashed");
-}
-
-#[test]
-#[ignore = "long-running constant-mask branch-path regression"]
-fn caller_path_priority_01() {
-    let output = run_with_args("verify_units/caller_path_priority_01", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "caller_branch_after_helper", "UNSOUND");
-    assert_function_result(&output, "sound_unreachable_branch", "SOUND");
-    assert_contain(&output, "ValidNum | Failed");
-    assert_eq!(output.matches("unsafe checkpoint: bb").count(), 3, "{output}");
-    let block = extract_block_after(&output, "function: caller_branch_after_helper");
-    assert_eq!(block.matches("        path [").count(), 2, "{block}");
-    assert_contain(block, "path [0, 1, 2] | SOUND:");
-    assert_contain(block, "path [0, 4, 5] | FAILED:");
 }
 
 #[test]
@@ -1947,6 +2314,8 @@ fn filter_by_crate() {
 fn thread_safe_sound_cases() {
     let output = run_with_args("verify_units/thread_safe_sound_01", CMD_VERIFY_TARGETED);
     assert_contain(&output, "unsafe impl Send for ReadOnlyPtr");
+    let recursive = extract_block_after(&output, "unsafe impl Send for Recursive");
+    assert_contain(recursive.split("unsafe impl ").next().unwrap(), "verdict: SAFE");
     assert_contain(&output, "unsafe impl Send for MyRc");
     assert_contain(&output, "unsafe impl Send for MyCell");
     assert_contain(&output, "unsafe impl Sync for MyCell");

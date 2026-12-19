@@ -9,7 +9,7 @@ use rustc_middle::{
         BasicBlock, Body, Local, NonDivergingIntrinsic, Operand, ProjectionElem, Rvalue,
         StatementKind, TerminatorKind,
     },
-    ty::{EarlyBinder, InstanceKind, TyCtxt},
+    ty::{EarlyBinder, Instance, InstanceKind, TyCtxt, TypingEnv},
 };
 
 use crate::analysis::dataflow::pointer_copy;
@@ -39,8 +39,14 @@ pub(crate) trait WriteSemantics {
     fn skip_mir_write(&self, tcx: TyCtxt<'_>, callee: DefId) -> bool;
 }
 
-/// Memo keyed by `(callee, depth)` for uninstantiated MIR summaries.
-type WriteMemo = HashMap<(DefId, usize), Option<HashSet<usize>>>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WriteBody<'tcx> {
+    Generic(DefId),
+    Instantiated(Instance<'tcx>, TypingEnv<'tcx>),
+}
+
+/// The recursion depth determines how far a summary may follow nested calls.
+type WriteMemo<'tcx> = HashMap<(WriteBody<'tcx>, usize), Option<HashSet<usize>>>;
 
 /// Trace backward from an operand (inner call arg) through Copy/Move/Cast/
 /// Ref/RawPtr/tuple assignments to the outer callee's argument locals.
@@ -166,7 +172,7 @@ fn callsite_write_args_rec<'tcx>(
     caller: DefId,
     func: &Operand<'tcx>,
     depth: usize,
-    memo: &mut WriteMemo,
+    memo: &mut WriteMemo<'tcx>,
 ) -> Option<HashSet<usize>> {
     if depth > 4 {
         return None;
@@ -188,25 +194,34 @@ fn callsite_write_args_rec<'tcx>(
         return None;
     }
     let callee = instance.def_id();
+    let typing_env = crate::compat::typing_env_post_analysis(tcx, caller);
+    let key = (WriteBody::Instantiated(instance, typing_env), depth);
+    if let Some(summary) = memo.get(&key) {
+        return summary.clone();
+    }
     let mir = tcx.optimized_mir(callee);
-    let body = instance
+    let summary = instance
         .try_instantiate_mir_and_normalize_erasing_regions(
             tcx,
-            crate::compat::typing_env_post_analysis(tcx, caller),
+            typing_env,
             EarlyBinder::bind(tcx, mir.clone()),
         )
-        .ok()?;
-    helpers::catch_panic(|| write_args_for_body(semantics, tcx, callee, &body, depth, memo))
         .ok()
-        .flatten()
+        .and_then(|body| {
+            helpers::catch_panic(|| write_args_for_body(semantics, tcx, callee, &body, depth, memo))
+                .ok()
+                .flatten()
+        });
+    memo.insert(key, summary.clone());
+    summary
 }
 
-fn write_args_rec(
+fn write_args_rec<'tcx>(
     semantics: &impl WriteSemantics,
-    tcx: TyCtxt<'_>,
+    tcx: TyCtxt<'tcx>,
     callee: DefId,
     depth: usize,
-    memo: &mut WriteMemo,
+    memo: &mut WriteMemo<'tcx>,
 ) -> Option<HashSet<usize>> {
     if depth > 4 {
         return None;
@@ -217,7 +232,7 @@ fn write_args_rec(
     if semantics.skip_mir_write(tcx, callee) {
         return None;
     }
-    let key = (callee, depth);
+    let key = (WriteBody::Generic(callee), depth);
     if let Some(summary) = memo.get(&key) {
         return summary.clone();
     }
@@ -238,7 +253,7 @@ fn write_args_for_body<'tcx>(
     callee: DefId,
     body: &Body<'tcx>,
     depth: usize,
-    memo: &mut WriteMemo,
+    memo: &mut WriteMemo<'tcx>,
 ) -> Option<HashSet<usize>> {
     let mut graph = PathGraph::new(tcx, callee);
     graph.find_scc();
@@ -288,7 +303,7 @@ fn write_args_on_path<'tcx>(
     body: &Body<'tcx>,
     path: &[usize],
     depth: usize,
-    memo: &mut WriteMemo,
+    memo: &mut WriteMemo<'tcx>,
 ) -> HashSet<usize> {
     let mut writes = HashSet::new();
     for block in path {

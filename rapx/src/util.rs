@@ -2,6 +2,7 @@
 
 #[macro_use]
 pub mod log;
+pub mod dashboard;
 pub(crate) mod def_use;
 pub(crate) mod draw_dot;
 pub(crate) mod fn_info;

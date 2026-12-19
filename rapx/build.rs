@@ -1,5 +1,6 @@
 fn main() {
     let sysroot = get_sysroot();
+    emit_check_cfg("rapx_tool_attr_options");
     emit_check_cfg("rapx_intrinsic_enum");
     emit_check_cfg("rapx_error_output_in_output");
     emit_check_cfg("rapx_post_analysis_no_rigid_aliases");
@@ -8,6 +9,14 @@ fn main() {
     emit_check_cfg("rapx_mir_storage_alloc");
     emit_check_cfg("rapx_foreign_item_symbol_alias_option");
 
+    emit_cfg(
+        "rapx_tool_attr_options",
+        rustc_src_contains_path(
+            &sysroot,
+            "compiler/rustc_attr_ir/src/attr.rs",
+            "Tool { item:",
+        ),
+    );
     emit_cfg(
         "rapx_intrinsic_enum",
         rustc_src_contains_path(

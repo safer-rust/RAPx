@@ -22,7 +22,7 @@ impl ByteOrder {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Materialize the pointer, alignment, and remaining length of a slice iterator parameter or referent.
     pub(crate) fn init_slice_iter_param(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
@@ -62,11 +62,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             stride: size.clone(),
         });
         self.set_field_value(local, vec![0], start.clone());
-        let byte_len = Int::mul(self.z3_ctx, &[&len, &size]);
+        let byte_len = Int::mul(&[&len, &size]);
         self.push_path_constraint(byte_len.le(&self.isize_max()));
-        let end_addr = Int::add(self.z3_ctx, &[&start.z3_term, &byte_len]);
-        let end_addr = size._eq(&self.int(0)).ite(&len, &end_addr);
-        let end_offset = Int::add(self.z3_ctx, &[&offset, &byte_len]);
+        let end_addr = Int::add(&[&start.z3_term, &byte_len]);
+        let end_addr = size.eq(&self.int(0)).ite(&len, &end_addr);
+        let end_offset = Int::add(&[&offset, &byte_len]);
         self.set_field_value(
             local,
             vec![1],
@@ -91,7 +91,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Read `end_or_len` as a count for ZSTs, or as a pointer distance otherwise.
-    pub(crate) fn std_slice_iter_len(&self, local: Local) -> Option<Int<'z3>> {
+    pub(crate) fn std_slice_iter_len(&self, local: Local) -> Option<Int> {
         let ty = self.local_value(local)?.ty;
         let TyKind::Adt(adt, args) = ty.peel_refs().kind() else {
             return None;
@@ -109,14 +109,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let mut ptr = ptr.clone();
         ptr.ty = end.ty;
         let distance = self.pointer_element_distance(&ptr, end)?;
-        Some(size._eq(&self.int(0)).ite(&end.z3_term, &distance))
+        Some(size.eq(&self.int(0)).ite(&end.z3_term, &distance))
     }
 
     /// Byte range and order yielded by a slice iterator with known adapters.
     pub(crate) fn iter_byte_range(
         &self,
-        value: &VmValue<'z3, 'tcx>,
-    ) -> Option<(AllocId, Int<'z3>, Int<'z3>, ByteOrder)> {
+        value: &VmValue<'tcx>,
+    ) -> Option<(AllocId, Int, Int, ByteOrder)> {
         let local = self.find_local_by_address(&value.z3_term)?;
         let mut range = None;
         let local_ty = self.frame_body().local_decls[local].ty;

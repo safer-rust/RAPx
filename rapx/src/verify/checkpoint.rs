@@ -10,7 +10,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use crate::def_ids::intrinsic_api;
 use crate::util::{
-    mir_scan::{get_fn_safety, place_has_raw_deref},
+    mir_scan::{get_fn_safety, place_has_raw_deref, static_pointer},
     mir_utils::pointee_ty,
     name::get_cleaned_def_path_name,
 };
@@ -470,9 +470,8 @@ fn ptr_operand_for_deref_place<'tcx>(place: &Place<'tcx>) -> Option<Operand<'tcx
 
 /// Collect checkpoints for mutable static accesses in `def_id`.
 ///
-/// Mutable statics appear as `Constant` operands whose `check_static_ptr` points
-/// to a `static mut` item.  Both reads and writes are detected here; the
-/// conservative `Init` property will be checked regardless of direction.
+/// A constant pointer to the start of a mutable static identifies the whole
+/// object. Interior pointers are checked at the corresponding dereference.
 pub fn collect_static_mut_checkpoints<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -488,7 +487,7 @@ pub fn collect_static_mut_checkpoints<'tcx>(
             if let StatementKind::Assign(assign) = &stmt.kind {
                 let (_lhs, rhs) = &**assign;
                 if let Rvalue::Use(op @ Operand::Constant(c), ..) = rhs
-                    && let Some(static_id) = c.check_static_ptr(tcx)
+                    && let Some((static_id, 0)) = static_pointer(tcx, c)
                     && matches!(tcx.static_mutability(static_id), Some(m) if m.is_mut())
                 {
                     checkpoints.push(static_mut_checkpoint(
@@ -509,7 +508,7 @@ pub fn collect_static_mut_checkpoints<'tcx>(
         {
             for arg in args {
                 if let op @ Operand::Constant(c) = &arg.node
-                    && let Some(static_id) = c.check_static_ptr(tcx)
+                    && let Some((static_id, 0)) = static_pointer(tcx, c)
                     && matches!(tcx.static_mutability(static_id), Some(m) if m.is_mut())
                 {
                     checkpoints.push(static_mut_checkpoint(

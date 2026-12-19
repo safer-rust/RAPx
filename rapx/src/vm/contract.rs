@@ -23,8 +23,8 @@ use crate::{
         },
         type_invariants::get_type_invariants_from_json,
     },
-    def_ids::type_ids,
-    limit::MAX_FIELD_DEPTH,
+    def_ids::{lang_api, type_ids},
+    limit::{ARRAY_LENGTH_LIMIT, MAX_FIELD_DEPTH},
     util::mir_utils,
     vm::{
         ByteOrder,
@@ -38,9 +38,9 @@ use crate::{
 
 /// Bind a call argument for a callee contract: a plain local, an integer
 /// literal, or unknown.
-pub(crate) fn call_arg_binding<'z3, 'tcx>(
+pub(crate) fn call_arg_binding<'tcx>(
     operand: &rustc_middle::mir::Operand<'tcx>,
-    value: &VmValue<'z3, 'tcx>,
+    value: &VmValue<'tcx>,
 ) -> CallArgBinding {
     use rustc_middle::mir::Operand;
     match operand {
@@ -60,7 +60,7 @@ pub(crate) fn call_arg_binding<'z3, 'tcx>(
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn assert_contract_fact(&mut self, property: &Property<'tcx>) {
         if property.contract_kind() == ContractKind::Postcond {
             return;
@@ -159,14 +159,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let Some(count) = self.contract_elem_count(&value, ty, &count) else {
             return;
         };
-        let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym_read(ty)]);
-        let whole = Bool::and(
-            self.z3_ctx,
-            &[
-                &value.z3_term._eq(self.allocation_base(id)),
-                &bytes.ge(self.allocation_size(id)),
-            ],
-        );
+        let bytes = Int::mul(&[&count, &self.size_sym_read(ty)]);
+        let whole = Bool::and(&[
+            &value.z3_term.eq(self.allocation_base(id)),
+            &bytes.ge(self.allocation_size(id)),
+        ]);
         if self.path_implies(&whole) {
             self.content_mut(id).facts.init = true;
         }
@@ -250,7 +247,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     if self.apply_slice_offset(dest, &base, &index, index_local) {
                         if let (Some(previous), Some(expected)) = (previous, self.local_value(dest))
                         {
-                            self.push_path_constraint(previous.z3_term._eq(&expected.z3_term));
+                            self.push_path_constraint(previous.z3_term.eq(&expected.z3_term));
                         }
                         let indexed_in_bounds = self.has_matching_index_access_fact(&base, &index)
                             || self
@@ -327,6 +324,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.assert_allocated_fact(property);
                 }
             }
+            PropertyKind::NonOverlap => self.assert_non_overlap_indices(property),
             PropertyKind::Allocated => {
                 if property.for_each().is_none() {
                     self.assert_allocated_fact(property);
@@ -482,7 +480,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }) {
             self.push_path_constraint(n.ge(&self.int(1)));
             self.push_path_constraint(self.alloc(id).size.ge(&n));
-            let terminal = Int::sub(self.z3_ctx, &[&n, &self.int(1)]);
+            let terminal = Int::sub(&[&n, &self.int(1)]);
             self.byte_write(id, &terminal, &self.int(0));
         }
     }
@@ -493,7 +491,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// element type for downstream `Typed` checks).  Returns `true` when the
     /// pointer already carried an allocation, so a fresh external allocation
     /// should *not* be materialized (which would loosen bound checks).
-    fn mark_alloc_live_keep(&mut self, val: &VmValue<'z3, 'tcx>, elem_ty: Ty<'tcx>) -> bool {
+    fn mark_alloc_live_keep(&mut self, val: &VmValue<'tcx>, elem_ty: Ty<'tcx>) -> bool {
         let Some(alloc_id) = val.provenance_alloc_id() else {
             return false;
         };
@@ -510,10 +508,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn materialize_external_alloc(
         &mut self,
         elem_ty: Ty<'tcx>,
-        count_term: Option<Int<'z3>>,
+        count_term: Option<Int>,
         val_ty: Ty<'tcx>,
         huge: bool,
-    ) -> VmValue<'z3, 'tcx> {
+    ) -> VmValue<'tcx> {
         let elem_sz_raw = self.size_of_ty(elem_ty);
         let heap_align = self.align_sym(elem_ty);
         let heap_align_n = Self::non_trivial_align(heap_align.clone());
@@ -531,7 +529,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         } else {
             let elem_sz = self.int(elem_sz_raw);
             let count = count_term.unwrap_or_else(|| self.int(1));
-            let total = Int::mul(self.z3_ctx, &[&count, &elem_sz]);
+            let total = Int::mul(&[&count, &elem_sz]);
             self.allocate_with_kind(
                 total,
                 heap_align,
@@ -551,7 +549,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             facts: ValueFacts {
                 non_null: true,
                 read_only: false,
+                interior_mutability_scopes: Vec::new(),
                 dangling: false,
+                received: false,
                 init: true,
                 in_bounds: true,
                 index_bounds: None,
@@ -614,7 +614,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
         // Preserve only the range supplied by the contract. It does not
         // establish the size of the entire allocation.
-        let bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym(elem_ty)]);
+        let bytes = Int::mul(&[&count, &self.size_sym(elem_ty)]);
         // The range lies in one allocation, which is at most `isize::MAX` bytes.
         self.push_path_constraint(bytes.le(&self.isize_max()));
         let range = AllocBoundFact::Bytes {
@@ -738,7 +738,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Get the VmValue for a contract property's target, following field
     /// projections so that `Align(self.heap, T)` resolves to the `heap` field
     /// value rather than the whole `self` reference.
-    fn contract_target_value(&self, property: &Property<'tcx>) -> Option<VmValue<'z3, 'tcx>> {
+    fn contract_target_value(&self, property: &Property<'tcx>) -> Option<VmValue<'tcx>> {
         let place = property.target_place()?;
         self.bound_contract_place_value(place)
     }
@@ -746,12 +746,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// The number of elements in `count` objects of type `ty` at `value`. One
     /// `[E]` object has as many `E` elements as its length, as the checker's
     /// `access_bytes` counts it. `None` when that length is unknown.
-    fn contract_elem_count(
-        &self,
-        value: &VmValue<'z3, 'tcx>,
-        ty: Ty<'tcx>,
-        count: &Int<'z3>,
-    ) -> Option<Int<'z3>> {
+    fn contract_elem_count(&self, value: &VmValue<'tcx>, ty: Ty<'tcx>, count: &Int) -> Option<Int> {
         if !matches!(ty.kind(), TyKind::Slice(_)) {
             return Some(count.clone());
         }
@@ -759,7 +754,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         Some(if count.simplify().as_u64() == Some(1) {
             len
         } else {
-            Int::mul(self.z3_ctx, &[count, &len])
+            Int::mul(&[count, &len])
         })
     }
 
@@ -767,27 +762,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn has_partial_init_bound(
         &self,
         id: AllocId,
-        value: &VmValue<'z3, 'tcx>,
+        value: &VmValue<'tcx>,
         elem: Ty<'tcx>,
-        count: &Int<'z3>,
+        count: &Int,
     ) -> bool {
         // Without the length of a slice, the initialized part is unknown.
         let Some(count) = self.contract_elem_count(value, elem, count) else {
             return true;
         };
         let address = &value.z3_term;
-        let init_bytes = Int::mul(self.z3_ctx, &[&count, &self.size_sym_read(elem)]);
+        let init_bytes = Int::mul(&[&count, &self.size_sym_read(elem)]);
         self.alloc(id).bounds.iter().any(|bound| match bound {
             AllocBoundFact::Bytes {
                 address: base,
                 size,
-            } => base == address && !self.path_implies(&size._eq(&init_bytes)),
+            } => base == address && !self.path_implies(&size.eq(&init_bytes)),
             _ => false,
         })
     }
 
     /// Write a contract target value back to its (possibly field) location.
-    fn set_contract_target_value(&mut self, property: &Property<'tcx>, val: VmValue<'z3, 'tcx>) {
+    fn set_contract_target_value(&mut self, property: &Property<'tcx>, val: VmValue<'tcx>) {
         if let Some((local, path)) = self.contract_field_path(property) {
             if path.is_empty() {
                 self.set_local(local, val);
@@ -810,7 +805,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Resolve a contract count argument to a Z3 term by looking up
     /// the corresponding function parameter in the VM state.
-    fn resolve_contract_count(&self, arg: &PropertyArg<'tcx>) -> Option<Int<'z3>> {
+    fn resolve_contract_count(&self, arg: &PropertyArg<'tcx>) -> Option<Int> {
         match arg {
             PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
                 self.eval_contract_expr_simple(expr)
@@ -823,40 +818,40 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn eval_predicate_as_bool(
         &self,
         pred: &crate::contract::NumericPredicate<'tcx>,
-    ) -> Option<Bool<'z3>> {
+    ) -> Option<Bool> {
         let lhs = self.eval_contract_expr_simple(&pred.lhs)?;
         let rhs = self.eval_contract_expr_simple(&pred.rhs)?;
         Some(self.contract_relop_bool(pred.op, &lhs, &rhs))
     }
 
     /// Set non_null invariant on the target value.
-    fn set_non_null_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'z3, 'tcx>) {
+    fn set_non_null_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
         val.facts.non_null = true;
         self.set_contract_target_value(property, val);
     }
 
-    fn set_in_bounds_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'z3, 'tcx>) {
+    fn set_in_bounds_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
         val.facts.in_bounds = true;
         self.set_contract_target_value(property, val);
     }
 
+    /// `InBound(slice, indices)` over an array of indices (`[I; N]`): record
+    /// for each element what [`Self::assert_in_bound_single`] and
+    /// [`Self::assert_range_in_bound`] record for one index.
     fn assert_in_bound_for_each(&mut self, property: &Property<'tcx>, fe_base: &PlaceBase) {
         if matches!(fe_base, PlaceBase::Return) {
             return;
         }
         let fe_local = fe_base.to_local();
-        let fe_val = match self.local_value(fe_local).cloned() {
-            Some(v) => v,
-            None => return,
-        };
-        let fe_alloc_id = match fe_val.provenance_alloc_id() {
-            Some(id) => id,
-            None => return,
-        };
-        let byte_vals: Vec<(usize, Int<'z3>)> = self.alloc_byte_values(fe_alloc_id);
-        if byte_vals.is_empty() {
+        let TyKind::Array(elem_ty, len) = self.frame_body().local_decls[fe_local].ty.kind_ref()
+        else {
             return;
-        }
+        };
+        let elem_ty = *elem_ty;
+        // A symbolic length is modeled by the elements its parameter materializes.
+        let n = mir_utils::eval_array_len(self.tcx, len)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(ARRAY_LENGTH_LIMIT);
         let slice_local = match property.args().first().and_then(PropertyArg::expr) {
             Some(ContractExpr::IndexAccess { slice, .. }) => match slice.as_ref() {
                 ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => {
@@ -869,14 +864,52 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             }
             _ => None,
         };
-        let slice_val = slice_local.and_then(|loc| self.local_value(loc));
-        let Some(len) = slice_val.and_then(|val| self.len_from_value(val)) else {
+        let Some(slice) = slice_local
+            .and_then(|local| self.local_value(local))
+            .cloned()
+        else {
             return;
         };
-        for (_, term) in &byte_vals {
-            self.push_path_constraint(term.ge(&self.int(0)));
-            self.push_path_constraint(term.lt(&len));
+        let Some(slice_len) = self.len_from_value(&slice) else {
+            return;
+        };
+        for i in 0..n {
+            let path = [i];
+            let Some(element) = self.field_value(fe_local, &path).map(|v| v.z3_term.clone()) else {
+                continue;
+            };
+            let Some(start) = self.slice_index_start_at(elem_ty, &element, fe_local, &path) else {
+                continue;
+            };
+            if elem_ty.is_usize() {
+                self.push_path_constraint(start.lt(&slice_len));
+                continue;
+            }
+            let Some(range_len) =
+                self.slice_index_output_len_at(&slice, elem_ty, &element, fe_local, &path)
+            else {
+                continue;
+            };
+            self.push_path_constraint(range_len.ge(&self.int(0)));
+            self.push_path_constraint(Int::add(&[&start, &range_len]).le(&slice_len));
         }
+    }
+
+    /// `NonOverlap(indices)` over an array of indices: no two of them overlap.
+    fn assert_non_overlap_indices(&mut self, property: &Property<'tcx>) {
+        let [PropertyArg::Expr(ContractExpr::Place(place))] = property.args() else {
+            return;
+        };
+        if matches!(place.base, PlaceBase::Return) || !place.projections.is_empty() {
+            return;
+        }
+        let Some(overlaps) = self.index_pair_overlaps(place.base.to_local()) else {
+            return;
+        };
+        self.path_state
+            .constraints
+            .disjoint_indices
+            .extend(overlaps.iter().map(Bool::not));
     }
 
     /// Record the numeric `index < len` bound for a single-index
@@ -923,8 +956,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Record that a range index lies in its slice: its length is not
     /// negative and it ends at or before the slice's length. This is what the
-    /// checker requires of `InBound(slice, range)`, or less (an inclusive range
-    /// is only assumed to have `start <= end + 1`).
+    /// checker requires of `InBound(slice, range)`.
     fn assert_range_in_bound(&mut self, slice: &ContractExpr<'tcx>, index_local: Local) {
         let ContractExpr::Place(place) = slice else {
             return;
@@ -946,7 +978,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             return;
         };
         self.push_path_constraint(range_len.ge(&self.int(0)));
-        self.push_path_constraint(Int::add(self.z3_ctx, &[&start, &range_len]).le(&len));
+        self.push_path_constraint(Int::add(&[&start, &range_len]).le(&len));
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
@@ -1045,7 +1077,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         alloc_id: AllocId,
         view_ty: Ty<'tcx>,
         pred: &crate::contract::NumericPredicate<'tcx>,
-    ) -> Option<Bool<'z3>> {
+    ) -> Option<Bool> {
         let lhs = self.eval_pointee_expr(alloc_id, view_ty, &pred.lhs)?;
         let rhs = self.eval_pointee_expr(alloc_id, view_ty, &pred.rhs)?;
         Some(self.contract_relop_bool(pred.op, &lhs, &rhs))
@@ -1057,7 +1089,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         alloc_id: AllocId,
         view_ty: Ty<'tcx>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         match expr {
             ContractExpr::Const(v) => Some(self.int(*v as u64)),
             ContractExpr::SizeOf(ty) => Some(self.contract_size_of(*ty)),
@@ -1090,7 +1122,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         alloc_id: AllocId,
         view_ty: Ty<'tcx>,
         expr: &ContractExpr<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let ContractExpr::Place(cp) = expr else {
             return None;
         };
@@ -1103,7 +1135,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Set align invariant on the target value.
-    fn set_align_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'z3, 'tcx>) {
+    fn set_align_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
         if let Some(PropertyArg::Ty(ty)) = property.args().get(1) {
             let align = self.align_sym(*ty);
             let align_u64 = align.simplify().as_u64();
@@ -1118,7 +1150,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 // non-linear `% align_T` is not decidable, so `align_n` alone is
                 // used for that case.)
                 if align_u64.is_some() {
-                    self.push_path_constraint(val.z3_term.rem(&align)._eq(&self.int(0)));
+                    self.push_path_constraint(val.z3_term.rem(&align).eq(&self.int(0)));
                 }
             }
         }
@@ -1126,7 +1158,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Set init invariant on the target value and its allocation.
-    fn set_init_for_value(&mut self, property: &Property<'tcx>, val: VmValue<'z3, 'tcx>) {
+    fn set_init_for_value(&mut self, property: &Property<'tcx>, val: VmValue<'tcx>) {
         // `Init(p, MaybeUninit<T>, n)` reduces to `Typed(p, MaybeUninit<T>)`: the
         // content carries no validity invariant, so there is nothing to mark
         // initialized — the `Init ⇒ Typed` subsumption records the element type.
@@ -1183,7 +1215,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Set owning invariant on the target value.
-    fn set_owning_for_value(&mut self, val: VmValue<'z3, 'tcx>) {
+    fn set_owning_for_value(&mut self, val: VmValue<'tcx>) {
         if let Some(prov) = &val.provenance {
             self.alloc_mut(prov.alloc_id).owning = Some(val.z3_term.clone());
             let partial = self
@@ -1243,9 +1275,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// substitute because other owners may exist outside this path.
     fn strong_ref_count_field(
         &self,
-        pointer: &VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
         owner_ty: Ty<'tcx>,
-    ) -> Option<(AllocId, Ty<'tcx>, Vec<usize>, Int<'z3>)> {
+    ) -> Option<(AllocId, Ty<'tcx>, Vec<usize>, Int)> {
         let TyKind::Adt(owner, args) = owner_ty.peel_refs().kind() else {
             return None;
         };
@@ -1341,10 +1373,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Read the explicit count field from the pointer's backing allocation.
     pub(crate) fn strong_ref_count_at(
         &self,
-        pointer: &VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
         owner_ty: Ty<'tcx>,
         fields: &[String],
-    ) -> Option<Int<'z3>> {
+    ) -> Option<Int> {
         if let Some(owner) = owner_ty.peel_refs().ty_adt_def()
             && (type_ids::is_std_rc(owner.did()) || type_ids::is_std_arc(owner.did()))
         {
@@ -1419,11 +1451,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 
     /// Count materialized owner slots in the caller and its inlined frames.
-    pub(crate) fn rc_owner_count(
-        &self,
-        pointer: &VmValue<'z3, 'tcx>,
-        owner: DefId,
-    ) -> Option<Int<'z3>> {
+    pub(crate) fn rc_owner_count(&self, pointer: &VmValue<'tcx>, owner: DefId) -> Option<Int> {
         let root = self.root_alloc(pointer.provenance_alloc_id()?);
         let mut slots = FxHashSet::default();
         let frames = std::iter::once(&self.path_state.current_frame).chain(
@@ -1459,7 +1487,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Update the materialized header when a shared owner is dropped.
     pub(crate) fn decrement_strong_ref_count(
         &mut self,
-        pointer: &VmValue<'z3, 'tcx>,
+        pointer: &VmValue<'tcx>,
         owner_ty: Ty<'tcx>,
     ) {
         let Some((alloc_id, view_ty, path, count)) = self.strong_ref_count_field(pointer, owner_ty)
@@ -1477,7 +1505,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn bound_contract_place_value(
         &self,
         place: &ContractPlace,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    ) -> Option<VmValue<'tcx>> {
         let local = place.base.to_local();
         if place.projections.is_empty() {
             return self.local_value(local).cloned();
@@ -1486,7 +1514,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         for (position, projection) in place.projections.iter().enumerate() {
             match projection {
                 ContractProjection::Field { index } => fields.push(*index),
-                ContractProjection::Downcast { variant_index, .. } => {
+                ContractProjection::Downcast {
+                    variant_index,
+                    field_index,
+                    ..
+                } => {
                     if position + 1 != place.projections.len() {
                         let container = if fields.is_empty() {
                             self.local_value(local)
@@ -1498,14 +1530,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             container.ty,
                             VariantIdx::from_usize(*variant_index),
                         )?;
-                        if !self.path_implies(&discr._eq(&target)) {
+                        if !self.path_implies(&discr.eq(&target)) {
                             return None;
                         }
-                        fields.push(0);
+                        fields.push(*field_index);
                         continue;
                     }
                     let mut payload_path = fields.clone();
-                    payload_path.push(0);
+                    payload_path.push(*field_index);
                     return self.field_value(local, &payload_path).cloned().or_else(|| {
                         if fields.is_empty() {
                             self.local_value(local).cloned()
@@ -1526,9 +1558,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.field_value(local, &fields).cloned()
     }
 
-    fn eval_contract_fact_tree(&self, expr: &ContractExpr<'tcx>) -> Option<Int<'z3>> {
+    fn eval_contract_fact_tree(&self, expr: &ContractExpr<'tcx>) -> Option<Int> {
         match expr {
-            ContractExpr::Const(value) => Some(super::integer::u128_term(self.z3_ctx, *value)),
+            ContractExpr::Const(value) => Some(super::integer::u128_term(*value)),
             ContractExpr::Binary { op, lhs, rhs } => {
                 let left = self.eval_contract_fact_tree(lhs)?;
                 let right = self.eval_contract_fact_tree(rhs)?;
@@ -1542,11 +1574,11 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn eval_contract_expr_simple(&self, expr: &ContractExpr<'tcx>) -> Option<Int<'z3>> {
+    pub(crate) fn eval_contract_expr_simple(&self, expr: &ContractExpr<'tcx>) -> Option<Int> {
         self.eval_contract_fact_tree(expr)
     }
 
-    fn eval_contract_expr_simple_leaf(&self, expr: &ContractExpr<'tcx>) -> Option<Int<'z3>> {
+    fn eval_contract_expr_simple_leaf(&self, expr: &ContractExpr<'tcx>) -> Option<Int> {
         match expr {
             ContractExpr::StrongRefCount { ptr, field_path } => {
                 let ContractExpr::Place(place) = ptr.as_ref() else {
@@ -1627,10 +1659,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn eval_contract_expr_simple_value(
-        &self,
-        expr: &ContractExpr<'tcx>,
-    ) -> Option<VmValue<'z3, 'tcx>> {
+    fn eval_contract_expr_simple_value(&self, expr: &ContractExpr<'tcx>) -> Option<VmValue<'tcx>> {
         match expr {
             ContractExpr::Place(cp) => match cp.base {
                 PlaceBase::Local(_) => self.bound_contract_place_value(cp),
@@ -1640,35 +1669,27 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn is_local_adt_receiver(&self, value: &VmValue<'z3, 'tcx>) -> bool {
+    pub(crate) fn is_local_adt_receiver(&self, value: &VmValue<'tcx>) -> bool {
         let ty = mir_utils::pointee_ty(value.ty).unwrap_or(value.ty);
         matches!(ty.kind(), TyKind::Adt(adt, _) if adt.did().as_local().is_some())
     }
 
     /// A binary contract operator. Assumed facts and checked obligations both
     /// use it, so the same expression gives the same term on both sides.
-    pub(crate) fn contract_binary_term(
-        &self,
-        op: BinOp,
-        left: &Int<'z3>,
-        right: &Int<'z3>,
-    ) -> Option<Int<'z3>> {
+    pub(crate) fn contract_binary_term(&self, op: BinOp, left: &Int, right: &Int) -> Option<Int> {
         match op {
-            BinOp::Add => Some(Int::add(self.z3_ctx, &[left, right])),
-            BinOp::Sub => Some(Int::sub(self.z3_ctx, &[left, right])),
-            BinOp::Mul => Some(Int::mul(self.z3_ctx, &[left, right])),
+            BinOp::Add => Some(Int::add(&[left, right])),
+            BinOp::Sub => Some(Int::sub(&[left, right])),
+            BinOp::Mul => Some(Int::mul(&[left, right])),
             BinOp::Div | BinOp::Rem => {
-                if !self.path_implies(&right._eq(&self.int(0)).not()) {
+                if !self.path_implies(&right.eq(&self.int(0)).not()) {
                     return None;
                 }
                 let quotient = left.div(right);
                 if matches!(op, BinOp::Div) {
                     return Some(quotient);
                 }
-                Some(Int::sub(
-                    self.z3_ctx,
-                    &[left, &Int::mul(self.z3_ctx, &[&quotient, right])],
-                ))
+                Some(Int::sub(&[left, &Int::mul(&[&quotient, right])]))
             }
             BinOp::Min => Some(left.le(right).ite(left, right)),
             BinOp::Max => Some(left.ge(right).ite(left, right)),
@@ -1676,19 +1697,14 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    pub(crate) fn contract_unary_term(&self, op: UnaryOp, value: &Int<'z3>) -> Int<'z3> {
+    pub(crate) fn contract_unary_term(&self, op: UnaryOp, value: &Int) -> Int {
         match op {
-            UnaryOp::Not => value._eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
-            UnaryOp::Neg => Int::sub(self.z3_ctx, &[&self.int(0), value]),
+            UnaryOp::Not => value.eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
+            UnaryOp::Neg => Int::sub(&[&self.int(0), value]),
         }
     }
 
-    pub(crate) fn contract_relop_bool(
-        &self,
-        op: RelOp,
-        left: &Int<'z3>,
-        right: &Int<'z3>,
-    ) -> Bool<'z3> {
+    pub(crate) fn contract_relop_bool(&self, op: RelOp, left: &Int, right: &Int) -> Bool {
         match op {
             RelOp::Eq => boost_integer_eq(left, right),
             RelOp::Ne => boost_integer_eq(left, right).not(),
@@ -1720,6 +1736,46 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.assert_invariants_on_local(destination, invariants);
         self.assert_nested_bounded_init_invariants_for_value(destination, ty);
         self.assert_initialized_pointee_invariants(destination);
+    }
+
+    /// Establish the invariants of owned fields in a by-value input parameter.
+    pub(crate) fn assert_nested_input_invariants(&mut self, local: Local, ty: Ty<'tcx>) {
+        self.assert_owned_field_invariants(local, ty, &mut Vec::new());
+    }
+
+    fn assert_owned_field_invariants(
+        &mut self,
+        local: Local,
+        ty: Ty<'tcx>,
+        fields: &mut Vec<usize>,
+    ) {
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return;
+        };
+        if fields.len() >= MAX_FIELD_DEPTH
+            || !adt.is_struct()
+            || lang_api::is_maybe_dangling_wrapper(self.tcx, adt.did())
+        {
+            return;
+        }
+        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
+            let field_ty = mir_utils::field_ty(self.tcx, field, args);
+            if !matches!(field_ty.kind(), TyKind::Adt(inner, _) if inner.is_struct()) {
+                continue;
+            }
+            fields.push(index);
+            let invariants = get_type_invariants_from_json(
+                self.tcx,
+                field_ty,
+                PlaceBase::Local(local.as_usize()),
+            );
+            if invariants.is_empty() {
+                self.assert_owned_field_invariants(local, field_ty, fields);
+            } else {
+                self.assert_invariants_on_local_at(local, fields, invariants);
+            }
+            fields.pop();
+        }
     }
 
     /// Return unconditional invariants that relate an allocation to its initialized prefix.

@@ -60,10 +60,10 @@ impl ComparisonMethod {
         }
     }
 
-    fn compare<'z3>(self, left: &Int<'z3>, right: &Int<'z3>) -> Bool<'z3> {
+    fn compare(self, left: &Int, right: &Int) -> Bool {
         match self {
-            Self::Eq => left._eq(right),
-            Self::Ne => left._eq(right).not(),
+            Self::Eq => left.eq(right),
+            Self::Ne => left.eq(right).not(),
             Self::Lt => left.lt(right),
             Self::Le => left.le(right),
             Self::Gt => left.gt(right),
@@ -72,18 +72,18 @@ impl ComparisonMethod {
     }
 }
 
-pub(super) struct ComparisonPlan<'z3> {
+pub(super) struct ComparisonPlan {
     op: BinOp,
-    condition: Bool<'z3>,
+    condition: Bool,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(super) fn prepare_comparison(
         &self,
         callee: Option<DefId>,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         destination: Local,
-    ) -> Option<ComparisonPlan<'z3>> {
+    ) -> Option<ComparisonPlan> {
         let Some(method) = callee.and_then(|id| ComparisonMethod::from_callee(self.tcx, id)) else {
             return None;
         };
@@ -112,7 +112,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         })
     }
 
-    pub(super) fn apply_comparison(&mut self, plan: ComparisonPlan<'z3>, destination: Local) {
+    pub(super) fn apply_comparison(&mut self, plan: ComparisonPlan, destination: Local) {
         let ComparisonPlan { op, condition } = plan;
         let mut result = VmValue::new(
             condition.ite(&self.int(1), &self.int(0)),
@@ -132,9 +132,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     fn scalar_comparison(
         &self,
         method: ComparisonMethod,
-        left: &VmValue<'z3, 'tcx>,
-        right: &VmValue<'z3, 'tcx>,
-    ) -> Option<Bool<'z3>> {
+        left: &VmValue<'tcx>,
+        right: &VmValue<'tcx>,
+    ) -> Option<Bool> {
         let left_prov = left.provenance.as_ref()?;
         let right_prov = right.provenance.as_ref()?;
         if left_prov.offset.simplify().as_u64() != Some(0)
@@ -163,11 +163,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     /// Compare a tracked `[u8]` view with a fully materialized constant byte
     /// array. The result is `len == N && bytes[0..N] == constant`.
-    fn byte_slice_eq(
-        &self,
-        left: &VmValue<'z3, 'tcx>,
-        right: &VmValue<'z3, 'tcx>,
-    ) -> Option<Bool<'z3>> {
+    fn byte_slice_eq(&self, left: &VmValue<'tcx>, right: &VmValue<'tcx>) -> Option<Bool> {
         // A trait comparison may borrow a slice reference once more (`&&[u8]`).
         let left = self.borrowed_comparison_value(left);
         let right = self.borrowed_comparison_value(right);
@@ -175,10 +171,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .or_else(|| self.byte_slice_const_eq(right, left))
     }
 
-    fn borrowed_comparison_value<'a>(
-        &'a self,
-        value: &'a VmValue<'z3, 'tcx>,
-    ) -> &'a VmValue<'z3, 'tcx> {
+    fn borrowed_comparison_value<'a>(&'a self, value: &'a VmValue<'tcx>) -> &'a VmValue<'tcx> {
         if !matches!(value.ty.kind(), TyKind::Ref(..)) {
             return value;
         }
@@ -199,11 +192,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         self.load_value(id, stored_ty, &[]).unwrap_or(value)
     }
 
-    fn byte_slice_const_eq(
-        &self,
-        slice: &VmValue<'z3, 'tcx>,
-        constant: &VmValue<'z3, 'tcx>,
-    ) -> Option<Bool<'z3>> {
+    fn byte_slice_const_eq(&self, slice: &VmValue<'tcx>, constant: &VmValue<'tcx>) -> Option<Bool> {
         let slice_id = slice.provenance_alloc_id()?;
         let slice_alloc = self.alloc(slice_id);
         if slice_alloc.element_ty.as_ty() != Some(self.tcx.types.u8)
@@ -215,24 +204,18 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let bytes = self.constant_bytes(constant)?;
         let byte_len = bytes.len();
         let len = self.slice_len_of_alloc(slice_id)?;
-        let mut conditions = vec![len._eq(&self.int(byte_len as u64))];
+        let mut conditions = vec![len.eq(&self.int(byte_len as u64))];
         for (offset, byte) in bytes.iter().enumerate() {
             if !self.is_byte_init(slice_id, offset) {
                 return None;
             }
             let index = self.int(offset as u64);
-            conditions.push(
-                self.byte_read(slice_id, &index)
-                    ._eq(&self.int(*byte as u64)),
-            );
+            conditions.push(self.byte_read(slice_id, &index).eq(&self.int(*byte as u64)));
         }
-        Some(Bool::and(
-            self.z3_ctx,
-            &conditions.iter().collect::<Vec<_>>(),
-        ))
+        Some(Bool::and(&conditions.iter().collect::<Vec<_>>()))
     }
 
-    fn constant_bytes(&self, value: &VmValue<'z3, 'tcx>) -> Option<Vec<u8>> {
+    fn constant_bytes(&self, value: &VmValue<'tcx>) -> Option<Vec<u8>> {
         if let ValueSource::ConstBytes(bytes) = &value.source {
             return Some(bytes.clone());
         }
@@ -263,8 +246,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     let Rvalue::Use(Operand::Constant(constant), ..) = &assign.1 else {
                         continue;
                     };
-                    if Int::new_const(self.z3_ctx, format!("const_{:?}", constant.const_))
-                        == value.z3_term
+                    if Int::new_const(format!("const_{:?}", constant.const_)) == value.z3_term
                         && let Some(bytes) = mir_utils::const_operand_bytes(
                             self.tcx,
                             &Operand::Constant(constant.clone()),

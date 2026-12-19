@@ -14,36 +14,36 @@ use crate::util::mir_utils;
 use super::state::{AllocId, VmExecutor, VmValue};
 
 #[derive(Clone)]
-pub(crate) struct MethodSnapshot<'z3, 'tcx> {
+pub(crate) struct MethodSnapshot<'tcx> {
     method: DefId,
     caller: DefId,
     receiver_alloc: AllocId,
-    receiver_offset: Int<'z3>,
-    receiver_slice_len: Option<Int<'z3>>,
+    receiver_offset: Int,
+    receiver_slice_len: Option<Int>,
     owner: Local,
-    fields: FxHashMap<Vec<usize>, FieldSnapshot<'z3, 'tcx>>,
+    fields: FxHashMap<Vec<usize>, FieldSnapshot<'tcx>>,
 }
 
 #[derive(Clone)]
-struct FieldSnapshot<'z3, 'tcx> {
-    value: VmValue<'z3, 'tcx>,
-    slice_len: Option<Int<'z3>>,
+struct FieldSnapshot<'tcx> {
+    value: VmValue<'tcx>,
+    slice_len: Option<Int>,
 }
 
 /// A stable method result paired with the receiver state at the call site.
 #[derive(Clone)]
-pub(crate) struct CachedMethodResult<'z3, 'tcx> {
-    snapshot: MethodSnapshot<'z3, 'tcx>,
-    result: Int<'z3>,
+pub(crate) struct CachedMethodResult<'tcx> {
+    snapshot: MethodSnapshot<'tcx>,
+    result: Int,
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn begin_method_call(
         &self,
         method: DefId,
-        receiver: &VmValue<'z3, 'tcx>,
+        receiver: &VmValue<'tcx>,
         receiver_local: Option<Local>,
-    ) -> Option<MethodSnapshot<'z3, 'tcx>> {
+    ) -> Option<MethodSnapshot<'tcx>> {
         if !stable_local_query(self.tcx, method) {
             return None;
         }
@@ -86,8 +86,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
 
     pub(crate) fn finish_method_call(
         &mut self,
-        snapshot: Option<MethodSnapshot<'z3, 'tcx>>,
-        result: Option<&VmValue<'z3, 'tcx>>,
+        snapshot: Option<MethodSnapshot<'tcx>>,
+        result: Option<&VmValue<'tcx>>,
     ) {
         let (Some(snapshot), Some(result)) = (snapshot, result) else {
             return;
@@ -105,8 +105,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     pub(crate) fn cached_method_result(
         &self,
         method: DefId,
-        receiver: &VmValue<'z3, 'tcx>,
-    ) -> Option<Int<'z3>> {
+        receiver: &VmValue<'tcx>,
+    ) -> Option<Int> {
         let provenance = receiver.provenance.as_ref()?;
         self.path_state
             .method_result_cache
@@ -122,7 +122,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             })
     }
 
-    fn method_snapshot_matches(&self, snapshot: &MethodSnapshot<'z3, 'tcx>) -> bool {
+    fn method_snapshot_matches(&self, snapshot: &MethodSnapshot<'tcx>) -> bool {
         if snapshot.caller != self.path_state.current_frame.current_def_id {
             return false;
         }
@@ -147,7 +147,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             })
     }
 
-    fn snapshot_field(&self, value: &VmValue<'z3, 'tcx>) -> FieldSnapshot<'z3, 'tcx> {
+    fn snapshot_field(&self, value: &VmValue<'tcx>) -> FieldSnapshot<'tcx> {
         FieldSnapshot {
             value: value.clone(),
             slice_len: value
@@ -156,7 +156,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         }
     }
 
-    fn field_matches(&self, value: &VmValue<'z3, 'tcx>, old: &FieldSnapshot<'z3, 'tcx>) -> bool {
+    fn field_matches(&self, value: &VmValue<'tcx>, old: &FieldSnapshot<'tcx>) -> bool {
         value.z3_term == old.value.z3_term
             && value.ty == old.value.ty
             && value.provenance_alloc_id() == old.value.provenance_alloc_id()
@@ -168,7 +168,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 == old.slice_len
     }
 
-    fn method_owner_local(&self, receiver: &VmValue<'z3, 'tcx>) -> Option<Local> {
+    fn method_owner_local(&self, receiver: &VmValue<'tcx>) -> Option<Local> {
         let alloc = receiver.provenance_alloc_id()?;
         self.path_state
             .current_frame

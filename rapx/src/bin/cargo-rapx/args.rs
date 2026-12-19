@@ -31,7 +31,10 @@ impl Arguments {
             }
         }
 
-        let args: Vec<_> = env::args().collect();
+        let mut args: Vec<_> = env::args().collect();
+        if args.len() == 2 && args[1] == "rapx" {
+            args.push("--help".into());
+        }
         let path = env::current_exe().expect("Current executable path invalid.");
         rap_trace!("Current exe: {path:?}\tReceived args: {args:?}");
         let [mut args_group1, args_group2] = split_args_by_double_dash(&args);
@@ -60,7 +63,12 @@ fn split_args_by_double_dash(args: &[String]) -> [Vec<String>; 2] {
 
 static ARGS: LazyLock<Arguments> = LazyLock::new(Arguments::new);
 static CLI: LazyLock<CargoCli> = LazyLock::new(|| {
-    let mut args: Vec<_> = env::args().take_while(|arg| arg != "--").collect();
+    let mut args: Vec<_> = ARGS
+        .args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .cloned()
+        .collect();
     rapx::cli::normalize_deslopify_flags(&mut args);
     let cli = CargoCli::parse_from(args);
     cli
@@ -70,16 +78,17 @@ pub fn cargo_cli() -> &'static CargoCli {
     &CLI
 }
 
+pub fn dashboard_requested() -> bool {
+    let CargoCli::Rapx(args) = cargo_cli();
+    args.progress == rapx::cli::ProgressMode::Dashboard
+}
+
 /// `cargo rapx [rapx options] -- [cargo check options]`
 ///
 /// Options before the first `--` are arguments forwarding to rapx.
 /// Stuff all after the first `--` are arguments forwarding to cargo check.
 pub fn rap_and_cargo_args() -> [&'static [String]; 2] {
     [&ARGS.rap_args, &ARGS.cargo_args]
-}
-
-pub fn get_arg(pos: usize) -> Option<&'static str> {
-    ARGS.args.get(pos).map(|x| x.as_str())
 }
 
 pub fn skip2() -> &'static [String] {

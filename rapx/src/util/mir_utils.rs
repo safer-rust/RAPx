@@ -9,7 +9,7 @@ use crate::def_ids::{
     lang_api::{self, LangItem},
     type_ids,
 };
-use rustc_abi::Size;
+use rustc_abi::{FieldIdx, Size, VariantIdx};
 use rustc_hir::{
     ItemKind,
     def::DefKind,
@@ -129,7 +129,7 @@ pub(crate) fn rvalue_runtime_checks_value(rvalue: &Rvalue<'_>) -> Option<u64> {
     None
 }
 
-/// The concrete `core::ops::Range*` struct a `DefId` denotes.
+/// The range struct a `DefId` denotes.
 pub(crate) enum RangeKind {
     RangeTo,
     RangeFrom,
@@ -138,15 +138,22 @@ pub(crate) enum RangeKind {
     Other,
 }
 
-/// Classify a `DefId` as one of the `core::ops::Range*` structs.
+/// Classify a `DefId` as one of the `core::ops::Range*` structs, or as its
+/// `Copy` counterpart in `core::range`, which has the same field layout.
 pub(crate) fn range_kind(tcx: TyCtxt<'_>, def_id: DefId) -> RangeKind {
     if lang_api::matches(tcx, def_id, LangItem::RangeTo) {
         RangeKind::RangeTo
-    } else if lang_api::matches(tcx, def_id, LangItem::RangeFrom) {
+    } else if lang_api::matches(tcx, def_id, LangItem::RangeFrom)
+        || lang_api::matches(tcx, def_id, LangItem::RangeFromCopy)
+    {
         RangeKind::RangeFrom
-    } else if lang_api::matches(tcx, def_id, LangItem::RangeInclusiveStruct) {
+    } else if lang_api::matches(tcx, def_id, LangItem::RangeInclusiveStruct)
+        || lang_api::matches(tcx, def_id, LangItem::RangeInclusiveCopy)
+    {
         RangeKind::RangeInclusive
-    } else if lang_api::matches(tcx, def_id, LangItem::Range) {
+    } else if lang_api::matches(tcx, def_id, LangItem::Range)
+        || lang_api::matches(tcx, def_id, LangItem::RangeCopy)
+    {
         RangeKind::Range
     } else {
         RangeKind::Other
@@ -1193,6 +1200,26 @@ pub fn field_ty<'tcx>(
     args: impl std::borrow::Borrow<GenericArgsRef<'tcx>>,
 ) -> Ty<'tcx> {
     field.ty(tcx, *args.borrow()).skip_norm_wip()
+}
+
+/// The type of one part of a value: an element of a tuple or an array, or a
+/// field of a struct or of an enum variant. Only an enum uses `variant`.
+pub(crate) fn part_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    variant: VariantIdx,
+    field: FieldIdx,
+) -> Option<Ty<'tcx>> {
+    match ty.kind_ref() {
+        TyKind::Tuple(fields) => fields.get(field.as_usize()).copied(),
+        TyKind::Array(elem_ty, _) => Some(*elem_ty),
+        TyKind::Adt(adt, args) => Some(field_ty(
+            tcx,
+            adt.variants().get(variant)?.fields.get(field)?,
+            args,
+        )),
+        _ => None,
+    }
 }
 
 /// Resolve a field-index path against its root type, including `Some`/`Ok` wrappers.

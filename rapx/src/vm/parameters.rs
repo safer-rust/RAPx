@@ -12,11 +12,9 @@ use crate::def_ids::strips_to_maybe_uninit;
 use crate::limit::ARRAY_LENGTH_LIMIT;
 use crate::util::mir_utils;
 
-use super::state::{
-    Provenance, ValueFacts, ValueSource, VmExecutor, VmValue, shared_ref_is_read_only,
-};
+use super::state::{Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     /// Initialize MIR locals and their symbolic parameter constraints at function entry.
     pub(crate) fn init_parameters(&mut self) {
         let arg_count = self.frame_body().arg_count;
@@ -55,6 +53,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
                         self.materialize_struct(local);
                         self.init_slice_iter_param(local);
+                        if !has_json_type_invariants(self.tcx, ty) {
+                            self.assert_nested_input_invariants(local, ty);
+                        }
                         self.assert_value_invariants(local);
                     }
                     TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),
@@ -95,7 +96,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     | TyKind::Int(_)
                     | TyKind::Uint(_)
                     | TyKind::Float(_) => {
-                        let val = Int::fresh_const(self.z3_ctx, &format!("arg_{}", local_idx));
+                        let val = Int::fresh_const(&format!("arg_{}", local_idx));
                         self.set_local(
                             local,
                             VmValue {
@@ -108,7 +109,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         );
                     }
                     _ => {
-                        let term = Int::fresh_const(self.z3_ctx, &format!("param_{}", local_idx));
+                        let term = Int::fresh_const(&format!("param_{}", local_idx));
                         self.set_local(
                             local,
                             VmValue {
@@ -121,6 +122,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         );
                     }
                 }
+                self.mark_received(local);
                 // Constrain this parameter and its materialized scalar fields.
                 let mut values = Vec::new();
                 if let Some(value) = self.local_value(local) {
@@ -137,7 +139,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             } else {
                 let term = match ty.kind() {
                     TyKind::Ref(..) | TyKind::RawPtr(..) => self.local_address(local),
-                    _ => Int::fresh_const(self.z3_ctx, &format!("local_{}", local_idx)),
+                    _ => Int::fresh_const(&format!("local_{}", local_idx)),
                 };
                 self.set_local(
                     local,
@@ -160,9 +162,6 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let TyKind::Array(elem_ty, const_len) = ty.kind_ref() else {
             return;
         };
-        let local_idx = local.as_usize();
-        let elem_size = self.size_of_ty(*elem_ty);
-        let step = (elem_size.max(1)) as usize;
         let align = self.align_sym(*elem_ty);
         let size = self.size_sym(*elem_ty);
         let len_term = mir_utils::eval_array_len(self.tcx, const_len)
@@ -173,12 +172,15 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             .current_frame
             .local_alloc
             .insert(local, alloc_id);
-        let len_concrete = len_term.as_u64();
-        for i in 0..len_concrete.map_or(ARRAY_LENGTH_LIMIT, |len| len as usize) {
-            let off = i * step;
-            let elem_term =
-                Int::fresh_const(self.z3_ctx, &format!("array_{}_idx_{}", local_idx, i));
-            self.record_byte_value(alloc_id, off, elem_term);
+        let count = len_term
+            .as_u64()
+            .map_or(ARRAY_LENGTH_LIMIT, |len| len as usize);
+        let elements = self.materialize_array_elements(local, *elem_ty, count);
+        // Like a byte-array aggregate, a byte array also keeps its bytes.
+        if mir_utils::is_u8_array_or_slice(ty) {
+            for (offset, byte) in elements.into_iter().enumerate() {
+                self.record_byte_value(alloc_id, offset, byte);
+            }
         }
         self.set_local(
             local,
@@ -211,8 +213,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         let initialized = !strips_to_maybe_uninit(pointee_ty);
 
         // Reference validity is independent of whether its contents are initialized.
-        let facts = ValueFacts {
-            read_only: shared_ref_is_read_only(self.tcx, ty),
+        let mut facts = ValueFacts {
             non_null: true,
             init: initialized,
             in_bounds: true,
@@ -220,6 +221,16 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
         };
 
         let (alloc_id, base) = self.allocate_typed_referent(pointee_ty);
+        self.restrict_shared_writes(ty, &base, self.slice_len_of_alloc(alloc_id), &mut facts);
+        // MIR erases the borrow region. Keep the signature's region on the
+        // referent so casts and copies into raw pointer fields preserve it.
+        if let Some(arg) =
+            super::liveness::fn_arg_ty(self.tcx, self.current_def_id(), local_idx - 1)
+            && let TyKind::Ref(region, _, _) = arg.kind_ref()
+            && !matches!(region.kind(), rustc_middle::ty::RegionKind::ReErased)
+        {
+            self.alloc_mut(alloc_id).liveness = Some(*region);
+        }
         let slice_elem_size = match pointee_ty.kind_ref() {
             TyKind::Slice(elem) => Some(self.size_of_ty(*elem)),
             _ => None,
@@ -232,7 +243,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
             let step = elem_size.max(1) as usize;
             for i in 0..16 {
                 let offset = i * step;
-                let byte = Int::fresh_const(self.z3_ctx, &format!("slice_{local_idx}_idx_{i}"));
+                let byte = Int::fresh_const(&format!("slice_{local_idx}_idx_{i}"));
                 self.record_byte_value(alloc_id, offset, byte);
             }
         }

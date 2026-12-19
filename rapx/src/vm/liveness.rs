@@ -2,6 +2,8 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::util::mir_utils;
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_data_structures::{fx::FxHashSet, smallvec::SmallVec};
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_infer::infer::outlives::env::OutlivesEnvironment;
@@ -100,19 +102,16 @@ pub(crate) fn fn_return_region<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option
     fn_return_region_at(tcx, def_id, &[])
 }
 
-/// The reference region at tuple `path` inside `def_id`'s return type
-/// (`(&'a T, &'b U)` with path `[1]` → `Some('b)`).
+/// The region of the reference stored at `path` in `def_id`'s return value
+/// (`(&'a T, &'b U)` with the path to element 1 → `Some('b)`).
 pub(crate) fn fn_return_region_at<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
-    path: &[usize],
+    path: &[(VariantIdx, FieldIdx)],
 ) -> Option<Region<'tcx>> {
     let mut ty = liberate_fn_sig(tcx, def_id)?.output();
-    for &index in path {
-        let TyKind::Tuple(fields) = ty.kind_ref() else {
-            return None;
-        };
-        ty = *fields.get(index)?;
+    for &(variant, field) in path {
+        ty = mir_utils::part_ty(tcx, ty, variant, field)?;
     }
     match ty.kind_ref() {
         TyKind::Ref(region, _, _) => Some(*region),

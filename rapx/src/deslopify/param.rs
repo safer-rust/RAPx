@@ -4,6 +4,7 @@ use super::diagnostics::{redundant_reason, report_source_span};
 use crate::analysis::dataflow::access::Access;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::target_filter::TargetFilter;
+use crate::util::dashboard::Task;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_hir::def::DefKind;
@@ -431,6 +432,7 @@ pub(super) fn report(
         }) {
             continue;
         }
+        let _task = Task::start(tcx, def_id, "checking parameters");
         param_count += report_params(tcx, def_id, args);
     }
     param_count += report_trait_params(tcx, param_accesses, filter);

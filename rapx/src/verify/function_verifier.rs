@@ -3,9 +3,10 @@
 //! Extract paths, slice retained MIR, and check checkpoints, invariants, and postconditions.
 
 use crate::verify::replay::VmCache;
-use crate::vm::session::new_z3_context;
+use crate::vm::solver::with_solver_context;
 
 mod proof;
+mod range;
 
 use crate::compat::MirTerminatorExt as _;
 use std::rc::Rc;
@@ -26,9 +27,10 @@ use crate::util::{
 };
 
 use super::{
+    TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
-    path::PathExtractor,
+    path::PathInliner,
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
     slicer::BackwardSlicer,
     target::FunctionTarget,
@@ -56,6 +58,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Coverage limits reached while extracting this function's paths.
     pub(crate) fn limits(&self) -> VerificationLimits {
         VerificationLimits {
+            timed_out: false,
             path_limited: self.path_tree.is_truncated(),
             mono_limited: self.path_tree.is_trait_impl_limited(),
             array_length_limited: self.target.array_length_limited,
@@ -68,23 +71,25 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         target: &'target FunctionTarget<'tcx>,
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
+        budget: TargetTimeBudget,
     ) -> Self {
-        let mut extractor = PathExtractor::new_with_body(
+        let mut inliner = PathInliner::new_with_body(
             tcx,
             config,
             target.def_id,
             allow_repeat,
             target.body,
             target.callee_bodies.clone(),
+            Some(budget),
         );
-        Self::from_extractor(tcx, target, None, &mut extractor)
+        Self::from_inliner(tcx, target, None, &mut inliner)
     }
 
-    fn from_extractor(
+    fn from_inliner(
         tcx: TyCtxt<'tcx>,
         target: &'target FunctionTarget<'tcx>,
         checkpoint: Option<&Checkpoint<'tcx>>,
-        extractor: &mut PathExtractor<'tcx>,
+        inliner: &mut PathInliner<'tcx>,
     ) -> Self {
         let locations = checkpoint.map_or_else(
             || {
@@ -104,7 +109,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             })
             .map(|checkpoint| checkpoint.block.as_usize());
         let (path_tree, callee_bodies, entry_bodies) =
-            extractor.run_with_bodies(&locations, terminal_target);
+            inliner.run_with_bodies(&locations, terminal_target);
         Self {
             tcx,
             target,
@@ -125,29 +130,47 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         target: &'target FunctionTarget<'tcx>,
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
+        progress: &super::progress::VerifyProgress,
     ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits) {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
-        let mut extractor = None;
+        let mut inliner = None;
+        let checkpoint_count = target.all_checkpoints().count();
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
+            if cache.budget.expired() {
+                break;
+            }
             if target.properties_for_callsite(checkpoint).is_empty()
                 && !(checkpoint.kind == CheckpointKind::UnsafeCall && checkpoint.callee.is_none())
             {
                 continue;
             }
-            let extractor = extractor.get_or_insert_with(|| {
-                PathExtractor::new_with_body(
+            progress.set_phase(format!(
+                "checkpoint {}/{} (bb{}, repeat depth {allow_repeat})",
+                checkpoint_index + 1,
+                checkpoint_count,
+                checkpoint.block.as_usize(),
+            ));
+            let inliner = inliner.get_or_insert_with(|| {
+                PathInliner::new_with_body(
                     tcx,
                     Rc::clone(&config),
                     target.def_id,
                     allow_repeat,
                     target.body,
                     target.callee_bodies.clone(),
+                    Some(cache.budget),
                 )
             });
-            let verifier = Self::from_extractor(tcx, target, Some(checkpoint), extractor);
+            if cache.budget.expired() {
+                break;
+            }
+            let verifier = Self::from_inliner(tcx, target, Some(checkpoint), inliner);
             limits.merge(verifier.limits());
+            if cache.budget.expired() {
+                break;
+            }
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
         }
         (results, limits)
@@ -156,7 +179,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Append a checkpoint's property results or an unresolved-call UNKNOWN.
     fn verify_checkpoint(
         &self,
-        cache: &mut VmCache<'_, 'tcx>,
+        cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         checkpoint_index: usize,
         results: &mut Vec<PropertyCheckResult<'tcx>>,
@@ -190,7 +213,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Recheck all collected invariants at exits.
-    pub(crate) fn verify_invariants(&self) -> Vec<PropertyCheckResult<'tcx>> {
+    pub(crate) fn verify_invariants(
+        &self,
+        budget: TargetTimeBudget,
+    ) -> Vec<PropertyCheckResult<'tcx>> {
         let is_constructor = get_type(self.tcx, self.target.def_id) == FnKind::Constructor;
         let entry_facts: Vec<Property<'tcx>> = self
             .target
@@ -204,6 +230,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             &entry_facts,
             !is_constructor,
             "invariants",
+            budget,
         )
     }
 
@@ -214,6 +241,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     pub(crate) fn verify_postconditions(
         &self,
         clauses: &[EnsuresClause<'tcx>],
+        budget: TargetTimeBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut groups: Vec<(&[Property<'tcx>], Vec<Property<'tcx>>)> = Vec::new();
         for clause in clauses {
@@ -227,6 +255,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         }
         let mut results = Vec::new();
         for (when, ensures) in groups {
+            if budget.expired() {
+                break;
+            }
             let entry_facts: Vec<Property<'tcx>> = self
                 .target
                 .caller_requires
@@ -240,6 +271,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 &entry_facts,
                 false,
                 "postconditions",
+                budget,
             ));
         }
         results
@@ -252,133 +284,160 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         entry_facts: &[Property<'tcx>],
         check_unwind: bool,
         label: &str,
+        budget: TargetTimeBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut results = Vec::new();
-        let z3_ctx = new_z3_context();
-        let mut cache = VmCache::new(&z3_ctx, self.tcx, self.target.def_id, self.target.body);
-        for (checkpoint, tree) in self.build_exit_trees(check_unwind) {
-            let all_paths = tree.to_vecs();
-            let path_indices: FxHashMap<_, _> = all_paths
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(index, path)| (path, index))
-                .collect();
-            let mut goals_by_path = vec![None; all_paths.len()];
-            let mut properties_by_path = Vec::with_capacity(all_paths.len());
-            // Return-value properties apply only to normal returns. Other
-            // exits can still carry obligations on the receiver or arguments.
-            let is_return = is_return_block(self.tcx, self.target.def_id, checkpoint.block);
-            let eligible: Vec<_> = invariants
-                .iter()
-                .enumerate()
-                .filter_map(|(index, invariant)| {
-                    (is_return || !targets_return_value(invariant)).then_some(index)
-                })
-                .collect();
-            let stable: Vec<_> = invariants
-                .iter()
-                .map(|invariant| {
-                    label == "invariants"
-                        && entry_facts.contains(invariant)
-                        && is_preserved_slice_ref_invariant(self.tcx, self.target.def_id, invariant)
-                })
-                .collect();
-            let mut groups: IndexMap<Vec<usize>, FxHashSet<Vec<usize>>> = IndexMap::new();
-            for path in &all_paths {
-                let indices: Vec<_> = eligible
+        if budget.expired() {
+            return results;
+        }
+        with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            let mut cache = VmCache::new(self.tcx, self.target.def_id, self.target.body, budget);
+            for (checkpoint, tree) in self.build_exit_trees(check_unwind) {
+                if budget.expired() {
+                    break;
+                }
+                let all_paths = tree.to_vecs();
+                let path_indices: FxHashMap<_, _> = all_paths
                     .iter()
-                    .copied()
-                    .filter(|&index| {
-                        label != "invariants"
-                            || type_invariant_subject(&invariants[index]).is_none_or(|local| {
-                                type_invariant_subject_live(
-                                    self.tcx,
-                                    self.target.def_id,
-                                    &tree,
-                                    path,
-                                    local,
-                                )
-                            })
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, path)| (path, index))
+                    .collect();
+                let mut goals_by_path = vec![None; all_paths.len()];
+                let mut properties_by_path = Vec::with_capacity(all_paths.len());
+                // Return-value properties apply only to normal returns. Other
+                // exits can still carry obligations on the receiver or arguments.
+                let is_return = is_return_block(self.tcx, self.target.def_id, checkpoint.block);
+                let eligible: Vec<_> = invariants
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, invariant)| {
+                        (is_return || !targets_return_value(invariant)).then_some(index)
                     })
                     .collect();
-                if !indices.is_empty() {
-                    groups
-                        .entry(indices.clone())
-                        .or_default()
-                        .insert(path.clone());
-                }
-                properties_by_path.push(indices);
-            }
-            for (indices, paths) in groups {
-                let selected: Vec<_> = indices
+                let stable: Vec<_> = invariants
                     .iter()
-                    .copied()
-                    .filter(|&index| !stable[index])
+                    .map(|invariant| {
+                        label == "invariants"
+                            && entry_facts.contains(invariant)
+                            && is_preserved_slice_ref_invariant(
+                                self.tcx,
+                                self.target.def_id,
+                                invariant,
+                            )
+                    })
                     .collect();
-                if selected.is_empty() {
-                    continue;
+                let mut groups: IndexMap<Vec<usize>, FxHashSet<Vec<usize>>> = IndexMap::new();
+                for path in &all_paths {
+                    if budget.expired() {
+                        return results;
+                    }
+                    let indices: Vec<_> = eligible
+                        .iter()
+                        .copied()
+                        .filter(|&index| {
+                            label != "invariants"
+                                || type_invariant_subject(&invariants[index]).is_none_or(|local| {
+                                    type_invariant_subject_live(
+                                        self.tcx,
+                                        self.target.def_id,
+                                        &tree,
+                                        path,
+                                        local,
+                                    )
+                                })
+                        })
+                        .collect();
+                    if !indices.is_empty() {
+                        groups
+                            .entry(indices.clone())
+                            .or_default()
+                            .insert(path.clone());
+                    }
+                    properties_by_path.push(indices);
                 }
-                let check_tree = tree.filter_paths(|path| paths.contains(path));
-                let properties: Vec<_> = selected.iter().map(|&index| &invariants[index]).collect();
-                let goals = self.slicer.visit_exit_properties(
-                    &check_tree,
-                    checkpoint.block.as_usize(),
-                    self.target.def_id,
-                    checkpoint,
-                    &properties,
-                );
-                for (path, goal) in check_tree.to_vecs().into_iter().zip(goals) {
-                    goals_by_path[path_indices[&path]] = Some(goal);
-                }
-            }
-            for (path_index, path) in all_paths.iter().enumerate() {
-                let indices = &properties_by_path[path_index];
-                let selected: Vec<_> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&index| !stable[index])
-                    .collect();
-                let properties: Vec<_> = selected.iter().map(|&index| &invariants[index]).collect();
-                let checked = goals_by_path[path_index].take().map(|goal| {
-                    self.check_exit_goal(
-                        &mut cache,
-                        &tree,
+                for (indices, paths) in groups {
+                    if budget.expired() {
+                        return results;
+                    }
+                    let selected: Vec<_> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| !stable[index])
+                        .collect();
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    let check_tree = tree.filter_paths(|path| paths.contains(path));
+                    let properties: Vec<_> =
+                        selected.iter().map(|&index| &invariants[index]).collect();
+                    let goals = self.slicer.visit_exit_properties(
+                        &check_tree,
+                        checkpoint.block.as_usize(),
+                        self.target.def_id,
                         checkpoint,
                         &properties,
-                        entry_facts,
-                        goal,
-                    )
-                });
-                let path_desc = format!(
-                    "{:?}",
-                    super::path::caller_blocks(&tree, self.target.def_id, path.iter().copied())
-                );
-                let mut slot = 0;
-                for &property_index in indices {
-                    let result = if stable[property_index] {
-                        CheckResult::ProvedByRule
-                    } else {
-                        let result = checked
-                            .as_ref()
-                            .and_then(|results| results.get(slot))
-                            .cloned();
-                        slot += 1;
-                        let Some(result) = result else { continue };
-                        result
-                    };
-                    results.push(PropertyCheckResult {
-                        checkpoint,
-                        checkpoint_index: checkpoint.block.as_usize(),
-                        property: invariants[property_index].clone(),
-                        result,
-                        path_desc: path_desc.clone(),
-                        callee_name: format!("{label}(bb{})", checkpoint.block.as_usize()),
+                        budget,
+                    );
+                    if budget.expired() {
+                        return results;
+                    }
+                    for (path, goal) in check_tree.to_vecs().into_iter().zip(goals) {
+                        goals_by_path[path_indices[&path]] = Some(goal);
+                    }
+                }
+                for (path_index, path) in all_paths.iter().enumerate() {
+                    if budget.expired() {
+                        return results;
+                    }
+                    let indices = &properties_by_path[path_index];
+                    let selected: Vec<_> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| !stable[index])
+                        .collect();
+                    let properties: Vec<_> =
+                        selected.iter().map(|&index| &invariants[index]).collect();
+                    let checked = goals_by_path[path_index].take().map(|goal| {
+                        self.check_exit_goal(
+                            &mut cache,
+                            &tree,
+                            checkpoint,
+                            &properties,
+                            entry_facts,
+                            goal,
+                        )
                     });
+                    let path_desc = format!(
+                        "{:?}",
+                        super::path::caller_blocks(&tree, self.target.def_id, path.iter().copied())
+                    );
+                    let mut slot = 0;
+                    for &property_index in indices {
+                        let result = if stable[property_index] {
+                            CheckResult::ProvedByRule
+                        } else {
+                            let result = checked
+                                .as_ref()
+                                .and_then(|results| results.get(slot))
+                                .cloned();
+                            slot += 1;
+                            let Some(result) = result else { continue };
+                            result
+                        };
+                        results.push(PropertyCheckResult {
+                            checkpoint,
+                            checkpoint_index: checkpoint.block.as_usize(),
+                            property: invariants[property_index].clone(),
+                            result,
+                            path_desc: path_desc.clone(),
+                            callee_name: format!("{label}(bb{})", checkpoint.block.as_usize()),
+                        });
+                    }
                 }
             }
-        }
-        results
+            results
+        })
     }
 
     fn build_exit_trees(&self, check_unwind: bool) -> FxHashMap<CheckpointLocation, PathTree> {

@@ -17,12 +17,12 @@
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{Body, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind},
-    ty::{ClauseKind, GenericArgKind, ParamTy, Ty, TyCtxt, TyKind},
+    ty::{ClauseKind, ParamTy, Ty, TyCtxt, TyKind},
 };
 
 use crate::analysis::dataflow::pointer_flow::trace_source_arg;
@@ -350,58 +350,70 @@ fn has_atomic_ptr_updates<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     any_inherent_method(tcx, ty, |did| has_atomic_call(tcx, did))
 }
 
+/// Walk a type's fields and type arguments once, including recursive types.
+fn scan_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    impl_def_id: DefId,
+    is_sync: bool,
+    inspect: impl Fn(Ty<'tcx>) -> Option<Contains>,
+) -> Contains {
+    let mut seen = HashSet::new();
+    let mut pending = VecDeque::from([(ty, 0)]);
+    let mut result = Contains::No;
+    while let Some((ty, depth)) = pending.pop_front() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if let Some(found) = inspect(ty) {
+            result = result.join(found);
+            if result == Contains::Yes {
+                return result;
+            }
+            continue;
+        }
+        if depth >= tcx.recursion_limit().0 {
+            result = result.join(Contains::Maybe);
+            continue;
+        }
+        let next = depth + 1;
+        match ty.kind_ref() {
+            TyKind::Adt(adt, args) => {
+                pending.extend(
+                    adt.all_fields()
+                        .map(|field| (mir_utils::field_ty(tcx, field, args), next)),
+                );
+                pending.extend(args.types().map(|ty| (ty, next)));
+            }
+            TyKind::Pat(inner, _)
+            | TyKind::Ref(_, inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _) => pending.push_back((*inner, next)),
+            TyKind::Tuple(types) => pending.extend(types.iter().map(|ty| (ty, next))),
+            TyKind::Param(param)
+                if !param_bound_is_satisfied(tcx, impl_def_id, *param, is_sync) =>
+            {
+                result = result.join(Contains::Maybe);
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
 /// Structurally check whether `ty` (transitively) contains a raw pointer.
-/// A raw pointer may also appear as a pattern type (`pattern_type!(*const T
-/// is ..)`), so recurse into `TyKind::Pat`.
 fn find_raw_ptr<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     impl_def_id: DefId,
     is_sync: bool,
 ) -> Contains {
-    match ty.kind_ref() {
-        TyKind::RawPtr(..) => Contains::Yes,
-        TyKind::Pat(inner, _) => find_raw_ptr(tcx, *inner, impl_def_id, is_sync),
-        TyKind::Adt(adt_def, substs) => {
-            let mut result = Contains::No;
-            for field in adt_def.all_fields() {
-                let field_ty = mir_utils::field_ty(tcx, field, substs);
-                result = result.join(find_raw_ptr(tcx, field_ty, impl_def_id, is_sync));
-                if result == Contains::Yes {
-                    return Contains::Yes;
-                }
-            }
-            for subst in substs.iter() {
-                if let GenericArgKind::Type(subst_ty) = subst.kind() {
-                    result = result.join(find_raw_ptr(tcx, subst_ty, impl_def_id, is_sync));
-                    if result == Contains::Yes {
-                        return Contains::Yes;
-                    }
-                }
-            }
-            result
-        }
-        TyKind::Ref(_, inner, _) | TyKind::Slice(inner) | TyKind::Array(inner, _) => {
-            find_raw_ptr(tcx, *inner, impl_def_id, is_sync)
-        }
-        TyKind::Tuple(tys) => tys.iter().fold(Contains::No, |acc, t| {
-            acc.join(find_raw_ptr(tcx, t, impl_def_id, is_sync))
-        }),
-        TyKind::Param(param_ty) => {
-            if param_bound_is_satisfied(tcx, impl_def_id, *param_ty, is_sync) {
-                Contains::No
-            } else {
-                Contains::Maybe
-            }
-        }
-        _ => Contains::No,
-    }
+    scan_type(tcx, ty, impl_def_id, is_sync, |ty| {
+        matches!(ty.kind_ref(), TyKind::RawPtr(..)).then_some(Contains::Yes)
+    })
 }
 
-/// Structurally check whether `ty` (transitively) contains one of the negative
-/// types identified by `negative_defs`.  A synchronization primitive (`Mutex`/
-/// `RwLock`/`Atomic*`) guards its interior, so the scan stops there — a negative
-/// type nested inside one (e.g. `Mutex<UnsafeCell>`) is considered tamed.
+/// Structurally check for a named negative type outside synchronization primitives.
 fn type_structurally_contains<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
@@ -409,128 +421,27 @@ fn type_structurally_contains<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> Contains {
-    match ty.kind_ref() {
-        TyKind::Adt(adt_def, substs) => {
-            if negative_defs.contains(&adt_def.did()) {
-                return Contains::Yes;
-            }
-            if type_ids::is_std_sync_primitive(adt_def.did()) {
-                return Contains::No;
-            }
-            let mut result = Contains::No;
-            for field in adt_def.all_fields() {
-                let field_ty = mir_utils::field_ty(tcx, field, substs);
-                result = result.join(type_structurally_contains(
-                    tcx,
-                    field_ty,
-                    negative_defs,
-                    impl_def_id,
-                    is_sync,
-                ));
-                if result == Contains::Yes {
-                    return Contains::Yes;
-                }
-            }
-            for subst in substs.iter() {
-                if let GenericArgKind::Type(subst_ty) = subst.kind() {
-                    result = result.join(type_structurally_contains(
-                        tcx,
-                        subst_ty,
-                        negative_defs,
-                        impl_def_id,
-                        is_sync,
-                    ));
-                    if result == Contains::Yes {
-                        return Contains::Yes;
-                    }
-                }
-            }
-            result
-        }
-        TyKind::Ref(_, inner, _) | TyKind::Slice(inner) | TyKind::Array(inner, _) => {
-            type_structurally_contains(tcx, *inner, negative_defs, impl_def_id, is_sync)
-        }
-        TyKind::Tuple(tys) => tys.iter().fold(Contains::No, |acc, t| {
-            acc.join(type_structurally_contains(
-                tcx,
-                t,
-                negative_defs,
-                impl_def_id,
-                is_sync,
-            ))
-        }),
-        TyKind::Param(param_ty) => {
-            if param_bound_is_satisfied(tcx, impl_def_id, *param_ty, is_sync) {
-                Contains::No
-            } else {
-                Contains::Maybe
-            }
-        }
-        _ => Contains::No,
-    }
+    scan_type(tcx, ty, impl_def_id, is_sync, |ty| match ty.kind_ref() {
+        TyKind::Adt(adt, _) if negative_defs.contains(&adt.did()) => Some(Contains::Yes),
+        TyKind::Adt(adt, _) if type_ids::is_std_sync_primitive(adt.did()) => Some(Contains::No),
+        TyKind::Pat(..) => Some(Contains::No),
+        _ => None,
+    })
 }
 
-/// Find an interior-mutability / raw-pointer field that is not guarded by a
-/// synchronization primitive.  A raw pointer may also appear as a pattern type
-/// (`pattern_type!(*const T is ..)`), so recurse into `TyKind::Pat`.
+/// Find a raw pointer or interior-mutability field outside synchronization primitives.
 fn find_unsynchronized_mutation<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     impl_def_id: DefId,
     is_sync: bool,
 ) -> Contains {
-    match ty.kind_ref() {
-        TyKind::RawPtr(..) => Contains::Yes,
-        TyKind::Pat(inner, _) => find_unsynchronized_mutation(tcx, *inner, impl_def_id, is_sync),
-        TyKind::Adt(adt_def, substs) => {
-            let did = adt_def.did();
-            if type_ids::is_std_sync_primitive(did) {
-                return Contains::No;
-            }
-            if lang_api::matches(tcx, did, LangItem::UnsafeCell) {
-                return Contains::Yes;
-            }
-            let mut result = Contains::No;
-            for field in adt_def.all_fields() {
-                let field_ty = mir_utils::field_ty(tcx, field, substs);
-                result = result.join(find_unsynchronized_mutation(
-                    tcx,
-                    field_ty,
-                    impl_def_id,
-                    is_sync,
-                ));
-                if result == Contains::Yes {
-                    return Contains::Yes;
-                }
-            }
-            for subst in substs.iter() {
-                if let GenericArgKind::Type(subst_ty) = subst.kind() {
-                    result = result.join(find_unsynchronized_mutation(
-                        tcx,
-                        subst_ty,
-                        impl_def_id,
-                        is_sync,
-                    ));
-                    if result == Contains::Yes {
-                        return Contains::Yes;
-                    }
-                }
-            }
-            result
+    scan_type(tcx, ty, impl_def_id, is_sync, |ty| match ty.kind_ref() {
+        TyKind::RawPtr(..) => Some(Contains::Yes),
+        TyKind::Adt(adt, _) if type_ids::is_std_sync_primitive(adt.did()) => Some(Contains::No),
+        TyKind::Adt(adt, _) if lang_api::matches(tcx, adt.did(), LangItem::UnsafeCell) => {
+            Some(Contains::Yes)
         }
-        TyKind::Ref(_, inner, _) | TyKind::Slice(inner) | TyKind::Array(inner, _) => {
-            find_unsynchronized_mutation(tcx, *inner, impl_def_id, is_sync)
-        }
-        TyKind::Tuple(tys) => tys.iter().fold(Contains::No, |acc, t| {
-            acc.join(find_unsynchronized_mutation(tcx, t, impl_def_id, is_sync))
-        }),
-        TyKind::Param(param_ty) => {
-            if param_bound_is_satisfied(tcx, impl_def_id, *param_ty, is_sync) {
-                Contains::No
-            } else {
-                Contains::Maybe
-            }
-        }
-        _ => Contains::No,
-    }
+        _ => None,
+    })
 }

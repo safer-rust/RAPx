@@ -12,6 +12,7 @@ use crate::vm::{
     constructor_policy::ConstructorMirMode,
     outcome::ExecutionStatus,
     session::{CleanupPolicy, ExecutionPolicy, VmSession},
+    solver::with_solver_context,
     state::AllocId,
 };
 use rustc_hir::def_id::DefId;
@@ -21,113 +22,132 @@ use rustc_middle::{
 };
 use rustc_span::Span;
 use z3::ast::Ast;
-use z3::{Config, Context};
 
-struct LeakPath<'z3, 'tcx> {
-    vm: VmExecutor<'z3, 'tcx>,
+struct LeakPath<'tcx> {
+    vm: VmExecutor<'tcx>,
     raw_allocs: FxHashMap<AllocId, Span>,
     constant_format_args: FxHashSet<Local>,
 }
 
 /// Find owned allocations released into raw pointers on completed, supported paths.
-pub(super) fn detect(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> FxHashMap<DefId, Vec<Span>> {
+pub(super) fn detect(
+    tcx: TyCtxt<'_>,
+    filter: TargetFilter<'_>,
+    jobs: usize,
+) -> FxHashMap<DefId, Vec<Span>> {
+    let dashboard = crate::util::dashboard::Dashboard::start("check · rCanary", tcx);
     let functions = CheckTargetCollector::new(tcx, filter).rcanary_targets();
+    crate::util::dashboard::summary::record(&[("rCanary targets", functions.len())]);
+    if let Some(dashboard) = &dashboard {
+        dashboard.set_total(functions.len());
+    }
     if functions.is_empty() {
         return FxHashMap::default();
     }
-    let mut paths = PathAnalyzer::new(tcx, false);
-    let config = Config::new();
-    let context = Context::new(&config);
-    let mut leaked = FxHashMap::default();
-    for def_id in functions {
-        let Some(tree) = paths.analyze(def_id) else {
-            continue;
-        };
-        if tree.is_truncated() {
+    if jobs == 1 {
+        return with_solver_context(None, || {
+            functions
+                .into_iter()
+                .filter_map(|def_id| analyze_function(tcx, def_id).map(|spans| (def_id, spans)))
+                .collect()
+        });
+    }
+    crate::analysis::map_targets(jobs, functions, |def_id| {
+        with_solver_context(None, || {
+            analyze_function(tcx, def_id).map(|spans| (def_id, spans))
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn analyze_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Vec<Span>> {
+    let task = crate::util::dashboard::Task::start(tcx, def_id, "extracting paths");
+    let tree = PathAnalyzer::extract(tcx, def_id)?;
+    if tree.is_truncated() {
+        return None;
+    }
+    if let Some(task) = task.as_ref() {
+        task.set_phase("replaying paths");
+    }
+    let body = tcx.optimized_mir(def_id);
+    let mut spans = Vec::new();
+    for path in tree.to_vecs() {
+        let Some(&last) = path.last() else { continue };
+        if !matches!(
+            body.basic_blocks[BasicBlock::from_usize(last)]
+                .rapx_terminator()
+                .kind,
+            TerminatorKind::Return
+        ) {
             continue;
         }
-        let body = tcx.optimized_mir(def_id);
-        let mut spans = Vec::new();
-        for path in tree.to_vecs() {
-            let Some(&last) = path.last() else { continue };
-            if !matches!(
-                body.basic_blocks[BasicBlock::from_usize(last)]
-                    .rapx_terminator()
-                    .kind,
-                TerminatorKind::Return
-            ) {
-                continue;
-            }
-            // Constructor MIR distinguishes an empty Vec from a real heap buffer.
-            let vm = VmSession::new(
-                &context,
-                tcx,
-                def_id,
-                None,
-                ExecutionPolicy {
-                    constructors: ConstructorMirMode::Expand,
-                    memory_events: false,
-                },
-            )
-            .initial_state(&[]);
-            let mut states = vec![LeakPath {
-                vm,
-                raw_allocs: FxHashMap::default(),
-                constant_format_args: FxHashSet::default(),
-            }];
-            for (position, &bb_idx) in path.iter().enumerate() {
-                let block = BasicBlock::from_usize(bb_idx);
-                for stmt_index in 0..body.basic_blocks[block].statements.len() {
-                    states = execute(
-                        states,
-                        RelevantItem::Statement {
-                            def_id,
-                            block,
-                            global_block: None,
-                            stmt_index,
-                        },
-                        tcx,
-                    );
-                }
+        // Constructor MIR distinguishes an empty Vec from a real heap buffer.
+        let vm = VmSession::new(
+            tcx,
+            def_id,
+            None,
+            ExecutionPolicy {
+                constructors: ConstructorMirMode::Expand,
+                memory_events: false,
+            },
+        )
+        .initial_state(&[]);
+        let mut states = vec![LeakPath {
+            vm,
+            raw_allocs: FxHashMap::default(),
+            constant_format_args: FxHashSet::default(),
+        }];
+        for (position, &bb_idx) in path.iter().enumerate() {
+            let block = BasicBlock::from_usize(bb_idx);
+            for stmt_index in 0..body.basic_blocks[block].statements.len() {
                 states = execute(
                     states,
-                    RelevantItem::Terminator {
+                    RelevantItem::Statement {
                         def_id,
                         block,
                         global_block: None,
-                        switch_succ: path.get(position + 1).copied().map(BasicBlock::from_usize),
+                        stmt_index,
                     },
                     tcx,
                 );
             }
-            for state in states
-                .iter()
-                .filter(|state| state.vm.execution_status() == ExecutionStatus::Complete)
-            {
-                for (id, span) in &state.raw_allocs {
-                    let alloc = state.vm.alloc(*id);
-                    if !alloc.dead
-                        && !alloc.drop_may_free
-                        && !alloc.function_var_may_free
-                        && !spans.contains(span)
-                    {
-                        spans.push(*span);
-                    }
+            states = execute(
+                states,
+                RelevantItem::Terminator {
+                    def_id,
+                    block,
+                    global_block: None,
+                    switch_succ: path.get(position + 1).copied().map(BasicBlock::from_usize),
+                },
+                tcx,
+            );
+        }
+        for state in states
+            .iter()
+            .filter(|state| state.vm.execution_status() == ExecutionStatus::Complete)
+        {
+            for (id, span) in &state.raw_allocs {
+                let alloc = state.vm.alloc(*id);
+                if !alloc.dead
+                    && !alloc.drop_may_free
+                    && !alloc.function_var_may_free
+                    && !spans.contains(span)
+                {
+                    spans.push(*span);
                 }
             }
         }
-        if !spans.is_empty() {
-            leaked.insert(def_id, spans);
-        }
     }
-    leaked
+    (!spans.is_empty()).then_some(spans)
 }
 
-fn execute<'z3, 'tcx>(
-    states: Vec<LeakPath<'z3, 'tcx>>,
+fn execute<'tcx>(
+    states: Vec<LeakPath<'tcx>>,
     item: RelevantItem<'tcx>,
     tcx: TyCtxt<'tcx>,
-) -> Vec<LeakPath<'z3, 'tcx>> {
+) -> Vec<LeakPath<'tcx>> {
     let mut next = Vec::new();
     for LeakPath {
         vm,
@@ -250,8 +270,8 @@ fn execute<'z3, 'tcx>(
     next
 }
 
-fn call_may_escape<'z3, 'tcx>(
-    vm: &VmExecutor<'z3, 'tcx>,
+fn call_may_escape<'tcx>(
+    vm: &VmExecutor<'tcx>,
     term: &TerminatorKind<'tcx>,
     raw_allocs: &FxHashMap<AllocId, Span>,
     constant_format_args: &FxHashSet<Local>,
@@ -288,7 +308,7 @@ fn is_raw_pointer_discard<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     term: &TerminatorKind<'tcx>,
-    vm: &VmExecutor<'_, 'tcx>,
+    vm: &VmExecutor<'tcx>,
 ) -> bool {
     let TerminatorKind::Call { func, args, .. } = term else {
         return false;
@@ -314,7 +334,7 @@ fn is_std_owner_type(ty: Ty<'_>) -> bool {
         || type_ids::is_std_cstring(adt.did()) || type_ids::is_std_rc(adt.did()))
 }
 
-fn returned_allocation(vm: &VmExecutor<'_, '_>, destination: Local, id: AllocId) -> bool {
+fn returned_allocation(vm: &VmExecutor<'_>, destination: Local, id: AllocId) -> bool {
     if vm
         .local_value(destination)
         .and_then(|value| value.provenance_alloc_id())

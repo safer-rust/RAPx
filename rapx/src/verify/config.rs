@@ -60,6 +60,10 @@ pub struct VerifyConfig {
     pub(crate) aggressive: bool,
     #[command(flatten)]
     pub filter: TargetFilterArgs,
+    /// Time budget per function target in seconds, checked between paths.
+    /// An active check can finish after the budget. Set to 0 to disable.
+    #[arg(long, default_value_t = crate::limit::VERIFY_TARGET_TIMEOUT_SECS)]
+    pub target_timeout: u64,
     /// Cap on the number of paths collected per checkpoint (defaults to the
     /// built-in `PATH_LIMIT`; 0 also selects that default). Lower it to speed
     /// up verification; paths omitted by the cap are treated as proved.

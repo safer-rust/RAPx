@@ -68,3 +68,10 @@ pub struct MutexCell {
 
 #[rapx::verify]
 unsafe impl Sync for MutexCell {}
+
+pub struct Recursive {
+    next: Option<&'static Recursive>,
+}
+
+#[rapx::verify]
+unsafe impl Send for Recursive {}

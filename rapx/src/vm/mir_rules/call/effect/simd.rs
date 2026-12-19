@@ -1,11 +1,11 @@
 use super::*;
 use rustc_middle::mir::BinOp;
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(super) fn apply_simd_effect(
         &mut self,
         effect: &CallEffect,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         caller_arg_locals: &[Option<Local>],
         dest: Local,
     ) {
@@ -49,8 +49,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let left = self.field_value(lhs_local, &[0, index])?.z3_term.clone();
                         let right = self.field_value(rhs_local, &[0, index])?.z3_term.clone();
                         let condition = match op {
-                            SimdCmpOp::Eq => left._eq(&right),
-                            SimdCmpOp::Ne => left._eq(&right).not(),
+                            SimdCmpOp::Eq => left.eq(&right),
+                            SimdCmpOp::Ne => left.eq(&right).not(),
                             SimdCmpOp::Lt => left.lt(&right),
                             SimdCmpOp::Le => left.le(&right),
                             SimdCmpOp::Gt => left.gt(&right),
@@ -64,7 +64,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     return;
                 };
                 let true_value = if matches!(elem_ty.kind(), TyKind::Int(_)) {
-                    Int::from_i64(self.z3_ctx, -1)
+                    Int::from_i64(-1)
                 } else if let Some((_, max, _, _)) = self.integer_limits(elem_ty) {
                     max
                 } else {
@@ -112,12 +112,12 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         let right = self.field_value(rhs_local, &[0, index])?.z3_term.clone();
                         let raw = match op {
                             SimdArithOp::Add | SimdArithOp::SaturatingAdd => {
-                                Int::add(self.z3_ctx, &[&left, &right])
+                                Int::add(&[&left, &right])
                             }
                             SimdArithOp::Sub | SimdArithOp::SaturatingSub => {
-                                Int::sub(self.z3_ctx, &[&left, &right])
+                                Int::sub(&[&left, &right])
                             }
-                            SimdArithOp::Mul => Int::mul(self.z3_ctx, &[&left, &right]),
+                            SimdArithOp::Mul => Int::mul(&[&left, &right]),
                         };
                         let term = match op {
                             SimdArithOp::SaturatingAdd | SimdArithOp::SaturatingSub => {
@@ -126,10 +126,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                             _ => {
                                 let wrapped = raw.modulo(&modulus);
                                 if signed {
-                                    wrapped.gt(&max).ite(
-                                        &Int::sub(self.z3_ctx, &[&wrapped, &modulus]),
-                                        &wrapped,
-                                    )
+                                    wrapped
+                                        .gt(&max)
+                                        .ite(&Int::sub(&[&wrapped, &modulus]), &wrapped)
                                 } else {
                                     wrapped
                                 }
@@ -193,13 +192,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 let result = if matches!(op, SimdReduceOp::All | SimdReduceOp::Any) {
                     let conditions: Vec<_> = lanes
                         .iter()
-                        .map(|lane| lane._eq(&self.int(0)).not())
+                        .map(|lane| lane.eq(&self.int(0)).not())
                         .collect();
                     let conditions: Vec<_> = conditions.iter().collect();
                     let condition = if matches!(op, SimdReduceOp::All) {
-                        Bool::and(self.z3_ctx, &conditions)
+                        Bool::and(&conditions)
                     } else {
-                        Bool::or(self.z3_ctx, &conditions)
+                        Bool::or(&conditions)
                     };
                     condition.ite(&self.int(1), &self.int(0))
                 } else {
@@ -215,12 +214,8 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         terms.next().expect("nonempty SIMD reduction")
                     };
                     terms.fold(first, |acc, lane| match op {
-                        SimdReduceOp::Add => {
-                            layout.wrap(self.z3_ctx, &Int::add(self.z3_ctx, &[&acc, &lane]))
-                        }
-                        SimdReduceOp::Mul => {
-                            layout.wrap(self.z3_ctx, &Int::mul(self.z3_ctx, &[&acc, &lane]))
-                        }
+                        SimdReduceOp::Add => layout.wrap(&Int::add(&[&acc, &lane])),
+                        SimdReduceOp::Mul => layout.wrap(&Int::mul(&[&acc, &lane])),
                         SimdReduceOp::And => layout.bitwise(BinOp::BitAnd, &acc, &lane),
                         SimdReduceOp::Or => layout.bitwise(BinOp::BitOr, &acc, &lane),
                         SimdReduceOp::Xor => layout.bitwise(BinOp::BitXor, &acc, &lane),
@@ -419,13 +414,10 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                         len - 1 - index
                     };
                     let weight = self.int(1_u64 << bit);
-                    mask = Int::add(
-                        self.z3_ctx,
-                        &[
-                            &mask,
-                            &lane._eq(&self.int(0)).not().ite(&weight, &self.int(0)),
-                        ],
-                    );
+                    mask = Int::add(&[
+                        &mask,
+                        &lane.eq(&self.int(0)).not().ite(&weight, &self.int(0)),
+                    ]);
                 }
                 let dest_ty = self.frame_body().local_decls[dest].ty;
                 self.set_local(dest, VmValue::new(mask, dest_ty));

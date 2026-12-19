@@ -1,16 +1,17 @@
 use super::*;
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(super) fn apply_memory_effect(
         &mut self,
         effect: &CallEffect,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         dest: Local,
         func: &Operand<'tcx>,
     ) {
         match effect {
             CallEffect::LoadMemory { pointer_arg } => {
-                let value = args.get(*pointer_arg).and_then(|pointer| {
+                let pointer = args.get(*pointer_arg);
+                let value = pointer.and_then(|pointer| {
                     let ty = self.frame_body().local_decls[dest].ty;
                     self.read_field_allocation(pointer, ty)
                 });
@@ -19,6 +20,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.set_local(dest, value);
                 } else {
                     self.set_opaque_return(dest);
+                    if pointer.is_some_and(|pointer| self.is_received_pointee(pointer)) {
+                        self.mark_received(dest);
+                    }
                 }
             }
             CallEffect::StoreMemory {
@@ -32,6 +36,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 let mut value = value.clone();
                 value.facts.init = true;
+                self.track_write(pointer, &value);
                 if !self.write_through_pointer(pointer, Vec::new(), value) {
                     self.record_unsupported("volatile_store target");
                 }
@@ -49,7 +54,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                 };
                 self.forget_memory_values(prov.alloc_id);
                 let ty = self.frame_body().local_decls[dest].ty;
-                let old = Int::fresh_const(self.z3_ctx, "atomic_rmw_old");
+                let old = Int::fresh_const("atomic_rmw_old");
                 self.set_local(dest, VmValue::new(old, ty));
             }
             CallEffect::CopyMemory {
@@ -73,6 +78,13 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     self.record_unsupported_effect("SwapMemory arguments unavailable");
                     return;
                 };
+                for pointer in [left, right] {
+                    if let Some(provenance) = &pointer.provenance
+                        && let Some(ty) = mir_utils::pointee_ty(pointer.ty)
+                    {
+                        self.invalidate_dropped_values(provenance, ty, Some(1));
+                    }
+                }
                 if !self.swap_memory_values(left, right) {
                     self.record_unsupported_effect("SwapMemory target unsupported");
                 }
@@ -103,6 +115,9 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
                     );
                     return;
                 };
+                if let Some(provenance) = &pointer.provenance {
+                    self.invalidate_dropped_values(provenance, ty, concrete_count);
+                }
                 let local = self
                     .find_local_by_address(&pointer.z3_term)
                     .filter(|local| self.frame_body().local_decls[*local].ty == ty);
@@ -178,7 +193,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     /// Other atomic operations retain the conservative memory invalidation.
     fn apply_strong_count_atomic_update(
         &mut self,
-        args: &[VmValue<'z3, 'tcx>],
+        args: &[VmValue<'tcx>],
         pointer_arg: usize,
         dest: Local,
         func: &Operand<'tcx>,

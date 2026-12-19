@@ -1,8 +1,12 @@
 use crate::compat::MirTerminatorExt as _;
 use rustc_hir::{Safety, def_id::DefId};
 use rustc_middle::{
-    mir::{Body, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind},
-    ty::{TyCtxt, TyKind},
+    mir::{
+        Body, Const, ConstOperand, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+        TerminatorKind,
+        interpret::{GlobalAlloc, Scalar},
+    },
+    ty::{TyCtxt, TyKind, TypingEnv},
 };
 use std::collections::{HashMap, HashSet};
 
@@ -75,6 +79,32 @@ pub fn get_rawptr_deref(tcx: TyCtxt<'_>, def_id: DefId) -> HashSet<Local> {
         }
     }
     raw_ptrs
+}
+
+/// Resolve a constant pointer into a static and its byte offset.
+pub(crate) fn static_pointer<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> Option<(DefId, u64)> {
+    if !matches!(constant.ty().kind(), TyKind::RawPtr(..) | TyKind::Ref(..)) {
+        return None;
+    }
+    let scalar = match constant.const_ {
+        Const::Unevaluated(..) => constant
+            .const_
+            .eval(tcx, TypingEnv::fully_monomorphized(), constant.span)
+            .ok()?
+            .try_to_scalar()?,
+        _ => constant.const_.try_to_scalar()?,
+    };
+    let Scalar::Ptr(pointer, _) = scalar else {
+        return None;
+    };
+    let (provenance, offset) = pointer.into_raw_parts();
+    let GlobalAlloc::Static(def_id) = tcx.global_alloc(provenance.alloc_id()) else {
+        return None;
+    };
+    (!tcx.is_thread_local_static(def_id)).then_some((def_id, offset.bytes()))
 }
 
 /// Collects pairs of global static variables and their corresponding local variables

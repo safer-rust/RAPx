@@ -24,9 +24,9 @@ pub(crate) struct PropertyChecker;
 pub(crate) struct PropertyRule {
     pub name: &'static str,
     pub kind: PropertyKind,
-    pub apply: for<'z3, 'tcx> fn(
+    pub apply: for<'tcx> fn(
         &PropertyChecker,
-        &VmExecutor<'z3, 'tcx>,
+        &VmExecutor<'tcx>,
         &QueryContext<'tcx>,
         &Property<'tcx>,
     ) -> CheckResult,
@@ -188,12 +188,12 @@ impl PropertyChecker {
     /// establish path coverage separately before drawing a whole-function or
     /// transformation verdict. Abstract inline fallbacks retain the verifier's
     /// existing rule semantics; strict predicate queries use `prove_predicate`.
-    pub(crate) fn check<'z3, 'tcx>(
+    pub(crate) fn check<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        cache: &PropertyCache<'z3>,
+        cache: &PropertyCache,
     ) -> CheckResult {
         if vm_state.execution_status() == ExecutionStatus::Unsupported {
             return CheckResult::Unknown(crate::proof::query::unsupported_reason(
@@ -215,7 +215,7 @@ impl PropertyChecker {
         let reachable = if let Some(result) = cache.reachability.get() {
             result
         } else {
-            let reachability = z3::Solver::new(vm_state.z3_ctx);
+            let reachability = z3::Solver::new();
             vm_state.assert_path_constraints(&reachability);
             let result = crate::vm::solver::check(&reachability);
             if result != z3::SatResult::Unknown {
@@ -230,16 +230,19 @@ impl PropertyChecker {
         }
     }
 
-    fn check_inner<'z3, 'tcx>(
+    fn check_inner<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        cache: &PropertyCache<'z3>,
+        cache: &PropertyCache,
     ) -> CheckResult {
         // A variant payload is vacuous when another variant is proved; `iter()`
         // uses its existing no-allocation rule.
         if self.is_vacuous_projected_property(vm_state, query, property, cache) {
+            return CheckResult::ProvedByRule;
+        }
+        if self.is_invariant_of_received_reference(vm_state, property) {
             return CheckResult::ProvedByRule;
         }
         if let Property::Atom(atom) = property
@@ -340,12 +343,12 @@ impl PropertyChecker {
         }
     }
 
-    fn check_or<'z3, 'tcx>(
+    fn check_or<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        cache: &PropertyCache<'z3>,
+        cache: &PropertyCache,
     ) -> CheckResult {
         let results: Vec<_> = property
             .disjuncts()
@@ -368,12 +371,12 @@ impl PropertyChecker {
         ))
     }
 
-    fn check_and<'z3, 'tcx>(
+    fn check_and<'tcx>(
         &self,
-        vm_state: &VmExecutor<'z3, 'tcx>,
+        vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        cache: &PropertyCache<'z3>,
+        cache: &PropertyCache,
     ) -> CheckResult {
         // Any Failed conjunct dominates Unknown; all conjuncts must be proved.
         // An empty conjunction is vacuously proved.

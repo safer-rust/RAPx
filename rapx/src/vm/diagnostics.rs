@@ -6,6 +6,8 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
 
+pub(crate) const UNRESOLVED_POINTEE_DROP: &str = "in-place destructor target not resolved";
+
 /// Source location of the MIR item currently being replayed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ActiveMirLocation {
@@ -106,7 +108,7 @@ impl Diagnostics {
         ));
     }
 
-    pub(crate) fn only_copy_memory_target_unavailable_since(&self, before: &Self) -> bool {
+    pub(crate) fn only_unsupported_effect_since(&self, before: &Self, effect: &str) -> bool {
         self.unsupported_mir
             && !before.unsupported_mir
             && !self.unattributed_unsupported
@@ -114,13 +116,13 @@ impl Diagnostics {
             && self
                 .unsupported_effects
                 .difference(&before.unsupported_effects)
-                .all(|effect| effect.contains("CopyMemory target unavailable"))
+                .all(|entry| entry.ends_with(effect))
             && self.unsupported_details == before.unsupported_details
             && self.missing_mir == before.missing_mir
     }
 
-    pub(crate) fn recover_copy_memory_target(&mut self, before: &Self) {
-        if self.only_copy_memory_target_unavailable_since(before) {
+    pub(crate) fn recover_unsupported_effect(&mut self, before: &Self, effect: &str) {
+        if self.only_unsupported_effect_since(before, effect) {
             self.unsupported_effects = before.unsupported_effects.clone();
             self.unsupported_mir = before.unsupported_mir;
         }
@@ -169,15 +171,15 @@ impl Diagnostics {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn diagnostics(&self) -> &Diagnostics {
         &self.path_state.diagnostics
     }
 
-    pub(crate) fn recover_copy_memory_target(&mut self, before: &Diagnostics) {
+    pub(crate) fn recover_unsupported_effect(&mut self, before: &Diagnostics, effect: &str) {
         self.path_state
             .diagnostics
-            .recover_copy_memory_target(before);
+            .recover_unsupported_effect(before, effect);
     }
 
     pub(crate) fn recover_missing_mir(&mut self, before: &Diagnostics) {
@@ -185,7 +187,7 @@ impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
     }
 }
 
-impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn record_unsupported(&mut self, operation: &str) {
         let location = self.path_state.diagnostics.location_label(self.tcx);
         self.path_state

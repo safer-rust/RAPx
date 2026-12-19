@@ -6,6 +6,7 @@ use crate::audit::safety_doc::{
     collector::DocAuditVisitor, model::AuditReport, output::output_console,
 };
 use crate::target_filter::TargetFilterArgs;
+use crate::util::dashboard::{Dashboard, summary};
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
 
@@ -28,6 +29,10 @@ impl<'tcx> SafetyDocAudit<'tcx> {
             return;
         }
         let crate_name = self.tcx.crate_name(LOCAL_CRATE).as_str().to_string();
+        let progress = Dashboard::start("audit", self.tcx);
+        if let Some(progress) = &progress {
+            progress.set_phase("Reviewing safety documentation");
+        }
         let mut visitor = DocAuditVisitor::new(self.tcx, self.filter.module_filter.clone());
         self.tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
         let entries = visitor.into_entries();
@@ -43,6 +48,15 @@ impl<'tcx> SafetyDocAudit<'tcx> {
         };
 
         let summary = report.summarize();
-        output_console(&summary);
+        summary::record(&[
+            ("Unsafe APIs", summary.overall.total),
+            ("With Safety docs", summary.overall.has_safety),
+            ("Missing Safety docs", summary.overall.missing_safety()),
+        ]);
+        if summary.overall.total == 0 && std::env::var_os(summary::DIRECTORY_ENV).is_some() {
+            rap_info!("[rapx::audit] {} has no unsafe APIs.", summary.crate_name);
+        } else {
+            output_console(&summary);
+        }
     }
 }

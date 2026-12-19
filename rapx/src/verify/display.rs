@@ -436,11 +436,17 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
 pub(crate) fn emit_verify_summary<'tcx>(
     target_path: &str,
     all_results: &[PropertyCheckResult<'tcx>],
+    generic_failures: &[PropertyCheckResult<'tcx>],
     limits: VerificationLimits,
 ) {
     rap_info!("============================================================");
     rap_info!("[rapx::verify] function: {target_path}");
     rap_info!("============================================================");
+    if !generic_failures.is_empty() {
+        rap_warn!("  --- failures recorded before the generic attempt timed out ---");
+        rap_warn!("  These findings are unconfirmed for concrete instances.");
+        emit_results_counts_and_checkpoints(generic_failures);
+    }
     emit_results_and_verdict(all_results, limits);
     rap_info!("");
 }
@@ -451,7 +457,14 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
     limits: VerificationLimits,
 ) {
     let (failed, unknown) = emit_results_counts_and_checkpoints(all_results);
-    if failed == 0 && unknown == 0 {
+    if limits.timed_out {
+        crate::util::dashboard::summary::record(&[("Timed-out verdicts", 1)]);
+    }
+    if limits.timed_out && failed == 0 {
+        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
+        rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
+    } else if failed == 0 && unknown == 0 {
+        crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
         let mut labels = Vec::new();
         if limits.path_limited {
             labels.push("path limit");
@@ -468,8 +481,13 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
             rap_info!(green, "  result: SOUND (with {})", labels.join(", "));
         }
     } else if failed > 0 {
+        crate::util::dashboard::summary::record(&[("UNSOUND verdicts", 1)]);
         rap_warn!("  result: UNSOUND ({failed} failed, {unknown} unknown)");
+        if limits.timed_out {
+            rap_warn!("  verification incomplete: target timeout");
+        }
     } else {
+        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
         rap_warn!("  result: UNKNOWN ({unknown} unproved)");
     }
 

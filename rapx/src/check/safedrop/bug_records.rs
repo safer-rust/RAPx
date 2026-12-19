@@ -1,4 +1,4 @@
-use crate::compat::FxHashMap;
+use crate::compat::{FxHashMap, FxHashSet};
 use annotate_snippets::{Level, Renderer, Snippet};
 use rustc_span::{Span, symbol::Symbol};
 
@@ -36,16 +36,18 @@ pub struct TyBug {
     pub trigger_info: LocalSpot,
     pub span: Span,
     pub bug_type: BugType,
+    pub value_dropped: bool,
 }
 
 /*
- * For each bug in the HashMap, the key is local of the value.
+ * Findings are keyed by MIR local. Use-after-free findings also key by whether
+ * the value was dropped in place, so both causes can be reported for one local.
  */
 #[derive(Debug)]
 pub struct BugRecords {
     pub df_bugs: FxHashMap<usize, TyBug>,
     pub df_bugs_unwind: FxHashMap<usize, TyBug>,
-    pub uaf_bugs: FxHashMap<usize, TyBug>,
+    pub uaf_bugs: FxHashMap<(usize, bool), TyBug>,
     pub dp_bugs: FxHashMap<usize, TyBug>,
     pub dp_bugs_unwind: FxHashMap<usize, TyBug>,
 }
@@ -124,10 +126,10 @@ impl BugRecords {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_bug_reports<'tcx, F>(
+    fn emit_bug_reports<'tcx, K, F>(
         &self,
         body: &Body<'tcx>,
-        bugs: &FxHashMap<usize, TyBug>,
+        bugs: &FxHashMap<K, TyBug>,
         fn_name: Symbol,
         span: Span,
         log_msg: &str,
@@ -136,18 +138,23 @@ impl BugRecords {
     ) where
         F: Fn(&TyBug, &str, &str, &str, &str) -> String,
     {
-        if bugs.is_empty() {
+        let Some(first) = bugs.values().next() else {
             return;
-        }
+        };
 
         rap_warn!("{} in function {:?}", log_msg, fn_name);
 
         let code_source = span_to_source_code(span);
         let filename = span_to_filename(span);
         let renderer = Renderer::styled();
+        let mut emitted = 0;
+        let mut reported_drops = FxHashSet::default();
 
         for bug in bugs.values() {
-            if are_spans_in_same_file(span, bug.span) {
+            if are_spans_in_same_file(span, bug.span)
+                && (!bug.value_dropped
+                    || reported_drops.insert((bug.drop_spot.bb, bug.span.source_callsite())))
+            {
                 let format_local_info = |id: usize| -> String {
                     if id >= body.local_decls().len() {
                         return format!("UNKNWON(_{}) in {}", id, fn_name.as_str());
@@ -214,8 +221,15 @@ impl BugRecords {
                 let message = Level::Warning.title(title).snippet(snippet);
 
                 rap_warn!("{}", renderer.render(message));
+                emitted += 1;
             }
         }
+        let label = match first.bug_type {
+            BugType::UseAfterFree => "Use-after-free findings",
+            BugType::DoubleFree => "Double-free findings",
+            BugType::DanglingPointer => "Dangling pointer findings",
+        };
+        crate::util::dashboard::summary::record(&[(label, emitted)]);
     }
 }
 
@@ -238,6 +252,10 @@ fn df_uaf_detail(
         span_to_line_number(bug.span)
     );
     match bug.bug_type {
+        BugType::UseAfterFree if bug.value_dropped => format!(
+            "Use-after-drop: Location in file {}\n    | MIR detail: {} is dropped at {}; {} accesses the dropped value at {}.",
+            line, drop_local, drop_bb, trigger_local, trigger_bb
+        ),
         BugType::UseAfterFree => format!(
             "Use-after-free: Location in file {}\n    | MIR detail: Value {} and {} are alias.\n    | MIR detail: {} is dropped at {}; {} is used at {}.",
             line, drop_local, trigger_local, drop_local, drop_bb, trigger_local, trigger_bb
