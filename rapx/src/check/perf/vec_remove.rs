@@ -43,6 +43,7 @@ impl PerfCheck for VecRemoveCheck {
             let mut cache = VmCache::new(tcx, def_id, None);
             for (block, data, args) in candidates {
                 if super::proof::prove_all_prefixes(
+                    tcx,
                     def_id,
                     body,
                     block,

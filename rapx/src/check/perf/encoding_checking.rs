@@ -71,6 +71,7 @@ impl PerfCheck for EncodingCheck {
                     operation_name: tcx.def_path_str(callee),
                 };
                 if super::proof::prove_all_prefixes(
+                    tcx,
                     def_id,
                     body,
                     block,

@@ -1,6 +1,7 @@
 mod bounds_checking;
 mod encoding_checking;
 mod memory_cloning;
+mod path;
 mod proof;
 mod report;
 mod vec_remove;
