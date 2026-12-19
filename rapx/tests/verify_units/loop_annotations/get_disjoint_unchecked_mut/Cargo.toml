@@ -1,0 +1,6 @@
+[package]
+name = "loop_get_disjoint_unchecked_mut"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

@@ -1,0 +1,20 @@
+#![feature(register_tool, stmt_expr_attributes)]
+#![register_tool(rapx)]
+
+use std::mem::MaybeUninit;
+
+// Use an explicit count so the checkpoint asks about the entire buffer.
+#[rapx::requires(Init(_buf, u32, 4))]
+unsafe fn require_initialized(_buf: &[MaybeUninit<u32>; 4]) {}
+
+#[rapx::verify]
+pub fn full_buffer(buf: &mut [MaybeUninit<u32>; 4]) {
+    let mut i = 0;
+    #[rapx::loops::ensures(Init(buf, u32, 4))]
+    while i < 4 {
+        buf[i] = MaybeUninit::new(42);
+        i += 1;
+    }
+    unsafe { require_initialized(buf) };
+    let _ = unsafe { buf[3].assume_init_ref() };
+}

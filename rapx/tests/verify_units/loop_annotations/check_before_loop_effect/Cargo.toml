@@ -1,0 +1,6 @@
+[package]
+name = "loop_check_before_loop_effect"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

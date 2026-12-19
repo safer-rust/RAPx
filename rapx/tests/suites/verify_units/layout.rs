@@ -1,0 +1,30 @@
+// NoPadding (intrinsics::raw_eq) Cases
+sound_tests! {
+    raw_eq_sound_01: "verify_units/no_padding/raw_eq_sound_01" => "sound_raw_eq_no_padding",
+}
+
+unsound_tests! {
+    raw_eq_unsound_01: "verify_units/no_padding/raw_eq_unsound_01" => "unsound_raw_eq_padded" => "NoPadding",
+}
+
+// SplitTransmute
+sound_tests! {
+    split_transmute_sound_contract: "verify_units/split_transmute/split_transmute_sound" => "align_to_u8_sound",
+}
+
+#[test]
+fn split_transmute_layout_cases() {
+    let output = run_with_args("verify_units/split_transmute/split_transmute_unsound", CMD_VERIFY_TARGETED);
+    assert_result_counts(&output, [3, 2, 0]);
+    assert_contain(&output, "SplitTransmute | Failed");
+    // The three views it returns are otherwise valid at exit.
+    assert_unproved_exclusive(&output, "align_without_contract_generic", &["SplitTransmute"]);
+}
+
+unsound_tests_multi! {
+    split_transmute_unsound_nonzero: "verify_units/split_transmute/split_transmute_nonzero" => [
+        "align_to_nonzero_u16" => "SplitTransmute",
+        "align_to_nonzero_u32" => "SplitTransmute",
+        "align_to_nonzero_u8" => "SplitTransmute",
+    ],
+}

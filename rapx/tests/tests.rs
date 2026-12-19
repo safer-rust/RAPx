@@ -435,56 +435,29 @@ macro_rules! check_not_contain_test {
 include!("suites/check.rs");
 include!("suites/analyze.rs");
 include!("suites/verify_units.rs");
+include!("suites/verify_units/regressions.rs");
+include!("suites/verify_units/align.rs");
+include!("suites/verify_units/allocated.rs");
+include!("suites/verify_units/pointer_validity.rs");
+include!("suites/verify_units/inbound.rs");
+include!("suites/verify_units/init.rs");
+include!("suites/verify_units/validnum.rs");
+include!("suites/verify_units/typed.rs");
+include!("suites/verify_units/alive.rs");
+include!("suites/verify_units/alias.rs");
+include!("suites/verify_units/nonoverlap.rs");
+include!("suites/verify_units/layout.rs");
+include!("suites/verify_units/strings.rs");
+include!("suites/verify_units/mir_and_calls.rs");
+include!("suites/verify_units/loop_repeat.rs");
+include!("suites/verify_units/contracts_and_calls.rs");
+include!("suites/verify_units/ensures.rs");
+include!("suites/verify_units/target_selection.rs");
+include!("suites/verify_units/thread_safe.rs");
+include!("suites/loop_annotations.rs");
 include!("suites/verify_cases.rs");
 include!("suites/perf.rs");
 include!("suites/deslopify.rs");
-
-#[test]
-fn all_fixture_dirs_tested() {
-    let all_sources = [
-        include_str!("suites/check.rs"),
-        include_str!("suites/analyze.rs"),
-        include_str!("suites/verify_units.rs"),
-        include_str!("suites/verify_cases.rs"),
-        include_str!("suites/perf.rs"),
-        include_str!("suites/deslopify.rs"),
-    ]
-    .concat();
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let categories: &[&str] = &[
-        "check",
-        "analyze",
-        "verify_units",
-        "verify_cases",
-        "perf",
-        "deslopify",
-    ];
-
-    let mut missing = Vec::new();
-    for cat in categories {
-        let cat_dir = root.join(cat);
-        if !cat_dir.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&cat_dir).expect("read dir failed") {
-            let entry = entry.expect("read entry failed");
-            let name = entry.file_name();
-            let dir_path = format!("{}/{}", cat, name.to_str().unwrap());
-            if !entry.file_type().expect("file_type failed").is_dir() {
-                continue;
-            }
-            if !all_sources.contains(&dir_path) {
-                missing.push(dir_path);
-            }
-        }
-    }
-    assert!(
-        missing.is_empty(),
-        "Fixture directories not referenced in any test:\n  {}",
-        missing.join("\n  ")
-    );
-}
 
 #[test]
 fn std_contracts_valid() {

@@ -1,0 +1,6 @@
+[package]
+name = "loop_extend_caller_prefix"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

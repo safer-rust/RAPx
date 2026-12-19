@@ -1,0 +1,6 @@
+[package]
+name = "loop_multi_exit_condition_or_break"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

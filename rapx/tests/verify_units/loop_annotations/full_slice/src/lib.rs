@@ -1,0 +1,19 @@
+#![feature(register_tool, stmt_expr_attributes)]
+#![register_tool(rapx)]
+
+use std::mem::MaybeUninit;
+
+#[rapx::requires(Init(_buf, u32, _len))]
+unsafe fn require_initialized_slice(_buf: &[MaybeUninit<u32>], _len: usize) {}
+
+#[rapx::verify]
+pub fn full_slice(buf: &mut [MaybeUninit<u32>]) {
+    let len = buf.len();
+    let mut i = 0;
+    #[rapx::loops::ensures(i == len, Init(buf, u32, i))]
+    while i < len {
+        buf[i] = MaybeUninit::new(42);
+        i += 1;
+    }
+    unsafe { require_initialized_slice(buf, len) };
+}
