@@ -7,6 +7,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   VERIFY_PATH_LIMIT: "128"
+  Z3_VERSION: "5.5.0"
 
 jobs:
   latest:
@@ -14,14 +15,17 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - &install-z3
-      name: Install Z3
+      name: Install pinned Z3 release
       run: |
-        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-        brew install z3
-        z3_prefix="$(brew --prefix z3)"
+        cd "$RUNNER_TEMP"
+        z3_dist="z3-$Z3_VERSION-x64-glibc-2.43"
+        curl -fsSLO "https://github.com/Z3Prover/z3/releases/download/z3-$Z3_VERSION/$z3_dist.zip"
+        printf '%s  %s.zip\n' fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e "$z3_dist" | sha256sum --check
+        unzip -q "$z3_dist.zip"
+        z3_prefix="$PWD/$z3_dist"
         printf '%s\n' "$z3_prefix/bin" >> "$GITHUB_PATH"
         printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig%s\n' "$z3_prefix" "${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-        printf 'LD_LIBRARY_PATH=%s/lib%s\n' "$z3_prefix" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        printf 'LD_LIBRARY_PATH=%s/bin%s\n' "$z3_prefix" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
     - name: Setup toolchain
       run: |
         rustup toolchain install nightly --profile minimal
