@@ -23,9 +23,9 @@ use quote::ToTokens;
 use rustc_attr_ir::Attribute;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::Symbol;
+use rustc_span::{Span, Symbol};
 
-use super::{Property, ensures::EnsuresClause};
+use super::{Property, PropertyKind, ensures::EnsuresClause};
 
 /// The raw syntactic form of a property call `tag(arg0, arg1, ...)` parsed
 /// from an attribute — the *unevaluated* stage, before semantic resolution
@@ -280,30 +280,58 @@ pub(crate) fn is_rapx_named_attr(attr: &Attribute, name: &str) -> bool {
         || crate::compat::attribute_path_matches(attr, &[name])
 }
 
-/// Parse the matching `#[rapx::<attr_name>(...)]` attributes, reporting the
-/// ones that fail to parse. Yields each attribute's text with its property.
+#[derive(Clone, Debug)]
+pub(crate) struct ContractDiagnostic {
+    span: Option<Span>,
+    message: String,
+}
+
+impl ContractDiagnostic {
+    pub(crate) fn display(&self, tcx: TyCtxt<'_>) -> String {
+        match self.span {
+            Some(span) => format!(
+                "{}: {}",
+                tcx.sess.source_map().span_to_diagnostic_string(span),
+                self.message
+            ),
+            None => self.message.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CollectedProperties<'tcx> {
+    pub(crate) properties: Vec<Property<'tcx>>,
+    pub(crate) diagnostics: Vec<ContractDiagnostic>,
+}
+
+impl CollectedProperties<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.properties.is_empty() && self.diagnostics.is_empty()
+    }
+}
+
+/// Parse matching attributes and retain diagnostics for attributes that fail to parse.
 fn parse_named_attrs<'tcx>(
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
     attr_name: &str,
     parse_error_label: &str,
-) -> impl Iterator<Item = (String, AttrProperty)> {
+) -> impl Iterator<Item = Result<(Option<Span>, String, AttrProperty), ContractDiagnostic>> {
     attrs.into_iter().filter_map(move |attr| {
         if !is_rapx_named_attr(attr, attr_name) {
             return None;
         }
+        let span = crate::compat::tool_attribute_span(attr);
         let attr_str = crate::compat::attribute_to_string(attr);
-        match parse_rapx_attr(attr_str.as_str(), attr_name) {
-            Ok(property) => property.map(|property| (attr_str, property)),
-            Err(err) => {
-                rap_error!(
-                    "Failed to parse RAPx {} attr '{}': {}",
-                    parse_error_label,
-                    attr_str,
-                    err
-                );
-                None
-            }
-        }
+        let error = match parse_rapx_attr(attr_str.as_str(), attr_name) {
+            Ok(Some(property)) => return Some(Ok((span, attr_str, property))),
+            Ok(None) => "expected a property call".into(),
+            Err(err) => err.to_string(),
+        };
+        Some(Err(ContractDiagnostic {
+            span,
+            message: format!("Failed to parse RAPx {parse_error_label} attr '{attr_str}': {error}"),
+        }))
     })
 }
 
@@ -323,26 +351,45 @@ fn resolve_attr_property<'tcx>(
 
 /// Read matching attributes and resolve their arguments in `context_def_id`.
 /// `ensures` attributes are read by [`collect_ensures_from_attrs`].
-pub(crate) fn collect_properties_from_named_attrs<'tcx>(
+pub(crate) fn collect_properties_with_diagnostics<'tcx>(
     tcx: TyCtxt<'tcx>,
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
     context_def_id: DefId,
-    parse_error_label: &str,
     attr_name: &str,
-) -> Vec<Property<'tcx>> {
-    let mut results = Vec::new();
-    for (attr_str, property) in parse_named_attrs(attrs, attr_name, parse_error_label) {
+) -> CollectedProperties<'tcx> {
+    let mut collected = CollectedProperties::default();
+    for parsed in parse_named_attrs(attrs, attr_name, attr_name) {
+        let (span, attr_str, property) = match parsed {
+            Ok(parsed) => parsed,
+            Err(diagnostic) => {
+                collected.diagnostics.push(diagnostic);
+                continue;
+            }
+        };
         if property.when.is_some() {
-            rap_error!(
-                "`when` is only supported in RAPx ensures attrs, found in {} attr '{}'",
-                parse_error_label,
-                attr_str
-            );
+            collected.diagnostics.push(ContractDiagnostic {
+                span,
+                message: format!(
+                    "`when` is only supported in RAPx ensures attrs, found in {attr_name} attr '{attr_str}'"
+                ),
+            });
             continue;
         }
-        results.extend(resolve_attr_property(tcx, context_def_id, &property));
+        let properties = resolve_attr_property(tcx, context_def_id, &property);
+        if properties.is_empty()
+            || (property.tag != "Unknown"
+                && properties
+                    .iter()
+                    .any(|property| property.contains_kind(PropertyKind::Unknown)))
+        {
+            collected.diagnostics.push(ContractDiagnostic {
+                span,
+                message: format!("Could not bind RAPx {attr_name} attr '{attr_str}'"),
+            });
+        }
+        collected.properties.extend(properties);
     }
-    results
+    collected
 }
 
 /// Read `#[rapx::ensures(...)]` attributes, with or without `when = ...`, and
@@ -354,7 +401,14 @@ pub(crate) fn collect_ensures_from_attrs<'tcx>(
     parse_error_label: &str,
 ) -> Vec<EnsuresClause<'tcx>> {
     let mut results = Vec::new();
-    for (attr_str, property) in parse_named_attrs(attrs, "ensures", parse_error_label) {
+    for parsed in parse_named_attrs(attrs, "ensures", parse_error_label) {
+        let (_, attr_str, property) = match parsed {
+            Ok(parsed) => parsed,
+            Err(diagnostic) => {
+                rap_error!("{}", diagnostic.display(tcx));
+                continue;
+            }
+        };
         let when = match &property.when {
             None => Vec::new(),
             Some(when) => {

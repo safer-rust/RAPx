@@ -2,7 +2,10 @@
 
 use crate::contract::{
     Property, PropertyArg, PropertyKind,
-    attr::{collect_properties_from_named_attrs, is_rapx_named_attr, parse_rapx_attr},
+    attr::{
+        CollectedProperties, collect_properties_with_diagnostics, is_rapx_named_attr,
+        parse_rapx_attr,
+    },
     is_static_lifetime_ident,
 };
 use crate::util::fn_info::get_adt_def_id_by_adt_method;
@@ -32,7 +35,7 @@ pub(crate) fn function_has_rapx_struct_invariant(tcx: TyCtxt<'_>, def_id: DefId)
 pub(crate) fn get_call_requires_from_annotation<'tcx>(
     tcx: TyCtxt<'tcx>,
     callee: DefId,
-) -> Vec<Property<'tcx>> {
+) -> CollectedProperties<'tcx> {
     let source = tcx
         .opt_associated_item(callee)
         .and_then(|item| item.trait_item_def_id())
@@ -45,17 +48,14 @@ fn get_contract_from_annotation<'tcx>(
     tcx: TyCtxt<'tcx>,
     source: DefId,
     callee: DefId,
-) -> Vec<Property<'tcx>> {
+) -> CollectedProperties<'tcx> {
     // Prefer HIR-level attrs for local defs (tool attributes visible),
     // fall back to get_all_attrs for external defs.
-    if let Some(local_def_id) = source.as_local() {
-        let hir_id = tcx.local_def_id_to_hir_id(local_def_id);
-        let hir_attrs = tcx.hir_attrs(hir_id);
-        return collect_properties_from_named_attrs(tcx, hir_attrs, callee, "requires", "requires");
-    }
-
-    let attrs = crate::compat::get_all_attrs(tcx, source);
-    collect_properties_from_named_attrs(tcx, attrs, callee, "requires", "requires")
+    let attrs = match source.as_local() {
+        Some(local) => tcx.hir_attrs(tcx.local_def_id_to_hir_id(local)),
+        None => crate::compat::get_all_attrs(tcx, source),
+    };
+    collect_properties_with_diagnostics(tcx, attrs, callee, "requires")
 }
 
 /// Read a struct's invariants for the struct or one of its associated functions.
@@ -79,13 +79,16 @@ pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
         return Vec::new();
     }
 
-    let mut invariants = collect_properties_from_named_attrs(
+    let collected = collect_properties_with_diagnostics(
         tcx,
         crate::compat::get_all_attrs(tcx, struct_def_id),
         def_id,
         "invariant",
-        "invariant",
     );
+    for diagnostic in &collected.diagnostics {
+        rap_error!("{}", diagnostic.display(tcx));
+    }
+    let mut invariants = collected.properties;
     // A lifetime in a struct invariant names the struct's generics, even when
     // the parsing context is an associated function without that lifetime.
     for inv in &mut invariants {

@@ -44,11 +44,11 @@ use super::{
 pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     tcx: TyCtxt<'tcx>,
     target: &FunctionTarget<'tcx>,
+    annotation_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
     path_limit: usize,
     budget: TargetTimeBudget,
 ) -> (Vec<PropertyCheckResult<'tcx>>, LoopProofStatuses) {
-    let mut results = target
-        .loop_annotation_errors
+    let mut results = annotation_errors
         .iter()
         .map(|(span, kind, message)| PropertyCheckResult {
             checkpoint: CheckpointLocation {
@@ -80,7 +80,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     );
     results.extend(proofs);
     // Unbound source clauses may belong to any of this function's loops.
-    if !target.loop_annotation_errors.is_empty() {
+    if !annotation_errors.is_empty() {
         for status in statuses.values_mut() {
             status.invariant = false;
             status.ensures = false;

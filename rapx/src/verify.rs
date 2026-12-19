@@ -49,8 +49,8 @@ use self::{
 use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
-    ContractKind, annotation::get_call_requires_from_annotation,
-    compound::register_compound_properties, ensures::get_trait_method_ensures,
+    ContractKind, Property, PropertyKind, compound::register_compound_properties,
+    ensures::get_trait_method_ensures, loop_annotations::LoopAnnotationKind,
 };
 use crate::util::dashboard::{Dashboard, Task};
 use crate::util::mir_scan::get_fn_safety;
@@ -126,6 +126,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn verify_function_target(
         &self,
         target: &FunctionTarget<'tcx>,
+        loop_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
         budget: TargetTimeBudget,
         progress: &VerifyProgress,
     ) -> FunctionVerdicts<'tcx> {
@@ -136,7 +137,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             return verdict;
         }
         let (mut all_results, proofs) =
-            if target.loop_annotations.is_empty() && target.loop_annotation_errors.is_empty() {
+            if target.loop_annotations.is_empty() && loop_errors.is_empty() {
                 (Vec::new(), loop_contract::LoopProofStatuses::default())
             } else {
                 progress.set_phase("checking loop contracts");
@@ -144,6 +145,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     loop_contract::verify_loop_contracts(
                         self.tcx,
                         target,
+                        loop_errors,
                         self.config.path_limit(),
                         budget,
                     )
@@ -212,12 +214,14 @@ impl<'tcx> VerifyDriver<'tcx> {
         let mut entry = FunctionVerdicts::default();
         if !self.config.aggressive
             && get_fn_safety(self.tcx, def_id) == Safety::Unsafe
-            && get_call_requires_from_annotation(self.tcx, def_id).is_empty()
+            && collector.declared_requires(def_id).is_empty()
         {
             entry.missing_target_contract = true;
             Dashboard::skip(attempts.len());
             return entry;
         }
+        let loop_errors = collector.collected_loops(def_id).errors.clone();
+        let malformed_requires = !collector.declared_requires(def_id).diagnostics.is_empty();
         let mut tried_generic = false;
         let mut attempts = attempts.into_iter();
         while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {
@@ -230,9 +234,12 @@ impl<'tcx> VerifyDriver<'tcx> {
                 let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
                     progress.set_phase("preparing generic body");
                     let generic = collector.build_function_target(def_id, None);
-                    budget.run(|| self.verify_function_target(&generic, budget, progress))
+                    budget.run(|| {
+                        self.verify_function_target(&generic, &loop_errors, budget, progress)
+                    })
                 });
-                proved = !verdict.limits.timed_out
+                proved = !malformed_requires
+                    && !verdict.limits.timed_out
                     && !verdict.results.is_empty()
                     && verdict.results.iter().all(|r| {
                         r.property.contract_kind() == ContractKind::Option_ || r.result.is_proved()
@@ -251,7 +258,9 @@ impl<'tcx> VerifyDriver<'tcx> {
             }
             if !proved {
                 let mut verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
-                    budget.run(|| self.verify_function_target(&target, budget, progress))
+                    budget.run(|| {
+                        self.verify_function_target(&target, &loop_errors, budget, progress)
+                    })
                 });
                 match kind {
                     FunctionAttemptKind::Generic => {}
@@ -282,6 +291,22 @@ impl<'tcx> VerifyDriver<'tcx> {
                 Dashboard::skip(attempts.len());
                 break;
             }
+        }
+        // Source diagnostics belong to the function, even when several instances ran.
+        for diagnostic in &collector.declared_requires(def_id).diagnostics {
+            entry.results.push(PropertyCheckResult {
+                checkpoint: checkpoint::CheckpointLocation {
+                    caller: def_id,
+                    block: rustc_middle::mir::START_BLOCK,
+                },
+                checkpoint_index: 0,
+                callee_name: "function requires".into(),
+                path_desc: diagnostic.display(self.tcx),
+                property: Property::new_atom(PropertyKind::Unknown, Vec::new()),
+                result: CheckResult::Unknown(report::UnknownReason::MissingContract(
+                    "invalid function precondition".into(),
+                )),
+            });
         }
         entry
     }

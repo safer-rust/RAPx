@@ -49,7 +49,7 @@ use rustc_middle::{
 };
 use rustc_span::Span;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use super::{
     config::VerifyConfig,
@@ -70,6 +70,7 @@ use crate::contract::annotation::{
     bind_alive_regions, function_has_rapx_struct_invariant, get_call_requires_from_annotation,
     get_struct_invariants_from_annotation,
 };
+use crate::contract::attr::CollectedProperties;
 
 /// Preconditions associated with a function or unsafe callee.
 pub(crate) type FnContracts<'tcx> = Vec<Property<'tcx>>;
@@ -93,9 +94,6 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Bound source clauses, kept separate from entry assumptions and proof obligations.
     pub loop_annotations: LoopAnnotations<'tcx>,
 
-    /// Loop annotations that could not be bound to a proof target.
-    pub loop_annotation_errors: Vec<(Span, loop_annotations::LoopAnnotationKind, String)>,
-
     /// Unique direct generic callees instantiated in the root's parameter environment.
     pub callee_bodies: CalleeBodies<'tcx>,
 
@@ -107,7 +105,7 @@ pub(crate) struct FunctionTarget<'tcx> {
 
     /// Preconditions for each direct unsafe callee, keyed by its `DefId`.
     /// Sources include annotations, bundled JSON, and inherited call contracts.
-    pub callee_requires: HashMap<DefId, FnContracts<'tcx>>,
+    pub callee_requires: HashMap<DefId, Arc<CollectedProperties<'tcx>>>,
 
     /// Entry assumptions from this function's preconditions and invariants.
     pub caller_requires: FnContracts<'tcx>,
@@ -173,7 +171,7 @@ impl<'tcx> FunctionTarget<'tcx> {
             checkpoint
                 .callee
                 .and_then(|callee| self.callee_requires.get(&callee))
-                .map(Vec::as_slice)
+                .map(|contract| contract.properties.as_slice())
                 .unwrap_or(&[])
         }
     }
@@ -441,6 +439,20 @@ fn rebind_base<'tcx>(
     }
 }
 
+fn declared_requires_from_cache<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cache: &'a mut HashMap<DefId, CollectedProperties<'tcx>>,
+    def_id: DefId,
+) -> &'a CollectedProperties<'tcx> {
+    cache.entry(def_id).or_insert_with(|| {
+        let collected = get_call_requires_from_annotation(tcx, def_id);
+        for diagnostic in &collected.diagnostics {
+            rap_error!("{}", diagnostic.display(tcx));
+        }
+        collected
+    })
+}
+
 /// Collect preconditions inherited through an unsafe callee's call chain.
 ///
 /// For an unannotated wrapper, inspect its unsafe calls and rebind their
@@ -450,20 +462,21 @@ fn rebind_base<'tcx>(
 /// `visited` tracks the active recursion path and prevents cycles.
 fn resolve_chain_contracts<'tcx>(
     tcx: TyCtxt<'tcx>,
+    declared: &mut HashMap<DefId, CollectedProperties<'tcx>>,
     callee_def_id: DefId,
     visited: &mut HashSet<DefId>,
-) -> FnContracts<'tcx> {
+) -> CollectedProperties<'tcx> {
     if !visited.insert(callee_def_id) {
-        return Vec::new();
+        return CollectedProperties::default();
     }
 
     if !tcx.is_mir_available(callee_def_id) {
         visited.remove(&callee_def_id);
-        return Vec::new();
+        return CollectedProperties::default();
     }
 
     let body = tcx.optimized_mir(callee_def_id);
-    let mut contracts = Vec::new();
+    let mut contracts = CollectedProperties::default();
 
     for bb in body.basic_blocks.iter() {
         let terminator = &bb.rapx_terminator();
@@ -481,14 +494,14 @@ fn resolve_chain_contracts<'tcx>(
                 continue;
             }
 
-            let mut reqs = get_call_requires_from_annotation(tcx, sub_def_id);
+            let mut reqs = declared_requires_from_cache(tcx, declared, sub_def_id).clone();
 
             if reqs.is_empty() && is_std_crate_def_id(tcx, sub_def_id) {
-                reqs = crate::contract::json::query_json_contracts(tcx, sub_def_id);
+                reqs.properties = crate::contract::json::query_json_contracts(tcx, sub_def_id);
             }
 
             if reqs.is_empty() {
-                reqs = resolve_chain_contracts(tcx, sub_def_id, visited);
+                reqs = resolve_chain_contracts(tcx, declared, sub_def_id, visited);
             }
 
             // Rebind the leaf callee's argument references onto this
@@ -499,9 +512,11 @@ fn resolve_chain_contracts<'tcx>(
             // to the concrete type arguments passed at the call site.
             let arg_operands: Vec<_> = args.iter().map(|a| a.node.clone()).collect();
             let callee_args = callee_args.skip_binder();
-            reqs.retain_mut(|req| rebind_property_to_args(req, &arg_operands, &callee_args, body));
+            reqs.properties
+                .retain_mut(|req| rebind_property_to_args(req, &arg_operands, &callee_args, body));
 
-            contracts.extend(reqs);
+            contracts.properties.extend(reqs.properties);
+            contracts.diagnostics.extend(reqs.diagnostics);
         }
     }
 
@@ -682,8 +697,10 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     pub trait_targets: Vec<TraitEnsurance<'tcx>>,
     /// Loop bindings share MIR locals across all instances of a source function.
     pub(super) loop_annotation_cache: FxHashMap<DefId, CollectedLoops<'tcx>>,
+    /// Source annotations resolved in the callee's signature.
+    declared_requires: HashMap<DefId, CollectedProperties<'tcx>>,
     /// Cached contracts for each callee function so repeated callees are parsed once.
-    fn_contract_cache: HashMap<(DefId, bool), FnContracts<'tcx>>,
+    fn_contract_cache: HashMap<(DefId, bool), Arc<CollectedProperties<'tcx>>>,
 }
 
 impl<'tcx> VerifyTargetCollector<'tcx> {
@@ -697,6 +714,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
             loop_annotation_cache: FxHashMap::default(),
+            declared_requires: HashMap::new(),
             fn_contract_cache: HashMap::new(),
         }
     }
@@ -709,6 +727,16 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         collector
     }
 
+    pub(super) fn declared_requires(&mut self, def_id: DefId) -> &CollectedProperties<'tcx> {
+        declared_requires_from_cache(self.tcx, &mut self.declared_requires, def_id)
+    }
+
+    pub(super) fn collected_loops(&mut self, def_id: DefId) -> &CollectedLoops<'tcx> {
+        self.loop_annotation_cache
+            .entry(def_id)
+            .or_insert_with(|| loop_annotations::collect(self.tcx, def_id))
+    }
+
     /// Resolve and cache preconditions for a callee.
     ///
     /// Trait methods use declaration annotations; other callees use their own.
@@ -718,52 +746,57 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     ///
     /// Call-site obligations use `follow_chain = true`. A function's own entry
     /// assumptions use `false` so its internal calls cannot add assumptions.
-    fn get_fn_contracts(&mut self, callee_def_id: DefId, follow_chain: bool) -> FnContracts<'tcx> {
-        let is_std = is_std_crate_def_id(self.tcx, callee_def_id);
+    fn get_fn_contracts(
+        &mut self,
+        callee_def_id: DefId,
+        follow_chain: bool,
+    ) -> Arc<CollectedProperties<'tcx>> {
+        let tcx = self.tcx;
+        let declared = &mut self.declared_requires;
+        let is_std = is_std_crate_def_id(tcx, callee_def_id);
 
         self.fn_contract_cache
             .entry((callee_def_id, follow_chain))
             .or_insert_with(|| {
-                let mut requires = get_call_requires_from_annotation(self.tcx, callee_def_id);
+                let mut requires =
+                    declared_requires_from_cache(tcx, declared, callee_def_id).clone();
 
                 if requires.is_empty() && is_std {
-                    requires = crate::contract::json::query_json_contracts(self.tcx, callee_def_id);
+                    requires.properties =
+                        crate::contract::json::query_json_contracts(tcx, callee_def_id);
                 }
 
                 if requires.is_empty() && follow_chain {
                     let mut visited = HashSet::new();
-                    requires = resolve_chain_contracts(self.tcx, callee_def_id, &mut visited);
+                    requires = resolve_chain_contracts(tcx, declared, callee_def_id, &mut visited);
                     if requires.is_empty() {
                         // Safe callees, intrinsics, and verified bodies need no JSON contract.
                         let is_intrinsic =
-                            crate::def_ids::intrinsic_api::is_intrinsic(self.tcx, callee_def_id);
+                            crate::def_ids::intrinsic_api::is_intrinsic(tcx, callee_def_id);
                         let has_json_entry = is_std
                             && crate::contract::json::get_std_contracts_from_json(
-                                self.tcx,
+                                tcx,
                                 callee_def_id,
                             )
                             .is_some();
                         let is_verify_target = callee_def_id
                             .as_local()
-                            .is_some_and(|id| has_rapx_verify_attr(self.tcx, id));
-                        if self.tcx.fn_sig(callee_def_id).skip_binder().safety()
+                            .is_some_and(|id| has_rapx_verify_attr(tcx, id));
+                        if tcx.fn_sig(callee_def_id).skip_binder().safety()
                             == rustc_hir::Safety::Unsafe
                             && !is_intrinsic
                             && !has_json_entry
                             && !is_verify_target
                         {
-                            let path = crate::util::name::get_cleaned_def_path_name(
-                                self.tcx,
-                                callee_def_id,
-                            );
+                            let path =
+                                crate::util::name::get_cleaned_def_path_name(tcx, callee_def_id);
                             rap_warn!("no safety contracts found for callee \"{path}\"");
                         }
                     } else {
-                        let path =
-                            crate::util::name::get_cleaned_def_path_name(self.tcx, callee_def_id);
+                        let path = crate::util::name::get_cleaned_def_path_name(tcx, callee_def_id);
                         rap_debug!(
                             "resolved {} safety contract(s) for callee \"{path}\" via call chain",
-                            requires.len()
+                            requires.properties.len()
                         );
                     }
                 }
@@ -771,30 +804,41 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 if requires.is_empty() {
                     // An empty JSON contract or a verified body without obligations needs no requirements.
                     let has_json_entry = is_std
-                        && crate::contract::json::get_std_contracts_from_json(
-                            self.tcx,
-                            callee_def_id,
-                        )
-                        .is_some();
+                        && crate::contract::json::get_std_contracts_from_json(tcx, callee_def_id)
+                            .is_some();
                     let is_verify_target = callee_def_id
                         .as_local()
-                        .is_some_and(|id| has_rapx_verify_attr(self.tcx, id));
+                        .is_some_and(|id| has_rapx_verify_attr(tcx, id));
                     let verified_body_has_no_obligations = follow_chain
                         && is_verify_target
-                        && self.tcx.is_mir_available(callee_def_id)
-                        && !function_has_rapx_struct_invariant(self.tcx, callee_def_id)
-                        && collect_unsafe_callsites(self.tcx, callee_def_id).is_empty()
-                        && collect_raw_ptr_deref_checkpoints(self.tcx, callee_def_id).is_empty()
-                        && collect_static_mut_checkpoints(self.tcx, callee_def_id).is_empty();
+                        && tcx.is_mir_available(callee_def_id)
+                        && !function_has_rapx_struct_invariant(tcx, callee_def_id)
+                        && collect_unsafe_callsites(tcx, callee_def_id).is_empty()
+                        && collect_raw_ptr_deref_checkpoints(tcx, callee_def_id).is_empty()
+                        && collect_static_mut_checkpoints(tcx, callee_def_id).is_empty();
                     if !has_json_entry
                         && (!is_verify_target
                             || (follow_chain && !verified_body_has_no_obligations))
                     {
-                        requires.push(Property::new(self.tcx, callee_def_id, "Unknown", &[]));
+                        requires
+                            .properties
+                            .push(Property::new(tcx, callee_def_id, "Unknown", &[]));
                     }
                 }
 
-                requires
+                // A malformed clause is still an obligation at the call site.
+                if follow_chain
+                    && !requires.diagnostics.is_empty()
+                    && !requires.properties.iter().any(|property| {
+                        property.kind() == Some(PropertyKind::Unknown)
+                            && property.contract_kind() != ContractKind::Option_
+                    })
+                {
+                    requires
+                        .properties
+                        .push(Property::new_atom(PropertyKind::Unknown, Vec::new()));
+                }
+                Arc::new(requires)
             })
             .clone()
     }
@@ -936,13 +980,14 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             if checkpoint.requires.is_empty() {
                 checkpoint.requires = checkpoint
                     .callee
-                    .and_then(|callee| callee_requires.get(&callee).cloned())
+                    .and_then(|callee| callee_requires.get(&callee))
+                    .map(|contract| contract.properties.clone())
                     .unwrap_or_default();
             }
             checkpoint.requires.extend(write_checks);
         }
 
-        let mut caller_requires = self.get_fn_contracts(def_id, false);
+        let mut caller_requires = self.get_fn_contracts(def_id, false).properties.clone();
         // Bind entry lifetimes here; callee lifetimes bind at the call site.
         for contract in &mut caller_requires {
             bind_alive_regions(self.tcx, def_id, contract);
@@ -968,15 +1013,10 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             struct_invariants.clear();
         }
 
-        let loops = self
-            .loop_annotation_cache
-            .entry(def_id)
-            .or_insert_with(|| loop_annotations::collect(self.tcx, def_id));
         let mut target = FunctionTarget {
             def_id,
             body,
-            loop_annotations: loops.by_header.clone(),
-            loop_annotation_errors: loops.errors.clone(),
+            loop_annotations: self.collected_loops(def_id).by_header.clone(),
             callee_bodies,
             owner_struct_def_id,
             checkpoints,
@@ -1257,10 +1297,7 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             if !self.crate_name_matches(def_id) || !self.module_path_matches(def_id) {
                 return;
             }
-            let loops = self
-                .loop_annotation_cache
-                .entry(def_id)
-                .or_insert_with(|| loop_annotations::collect(self.tcx, def_id));
+            let loops = self.collected_loops(def_id);
             if loops.by_header.is_empty() && loops.errors.is_empty() {
                 return;
             }
@@ -1288,7 +1325,7 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
                 {
                     if first.invariants.is_empty()
                         && first.loop_annotations.is_empty()
-                        && first.loop_annotation_errors.is_empty()
+                        && self.collected_loops(def_id).errors.is_empty()
                     {
                         let root = crate::analysis::safety_flow::root::scan_mir(self.tcx, def_id);
                         if root.is_none() {
@@ -1540,7 +1577,8 @@ impl<'tcx> PrepareTargets<'tcx> {
                 output,
             );
 
-            if let Some(requires) = target.callee_requires.get(&unsafe_callee_def_id) {
+            if let Some(contract) = target.callee_requires.get(&unsafe_callee_def_id) {
+                let requires = &contract.properties;
                 if requires.is_empty() {
                     rap_info!("        safety contracts: <none>");
                 } else {

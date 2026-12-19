@@ -227,11 +227,38 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             return;
         }
         let path_results = self.check_checkpoint_properties(cache, checkpoint, properties);
+        let invalid_contract = checkpoint
+            .callee
+            .and_then(|callee| self.target.callee_requires.get(&callee))
+            .filter(|contract| !contract.diagnostics.is_empty())
+            .map(|contract| {
+                UnknownReason::MissingContract(
+                    contract
+                        .diagnostics
+                        .iter()
+                        .map(|diagnostic| diagnostic.display(self.tcx))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            });
         for (path_desc, property_index, result) in path_results {
+            let property = &properties[property_index];
+            let result = match (result, &invalid_contract) {
+                (CheckResult::Unknown(reason), Some(diagnostic))
+                    if property.kind() == Some(PropertyKind::Unknown) =>
+                {
+                    let reason = match reason {
+                        UnknownReason::MissingContract(_) => diagnostic.clone(),
+                        other => other.merge(diagnostic.clone()),
+                    };
+                    CheckResult::Unknown(reason)
+                }
+                (result, _) => result,
+            };
             results.push(PropertyCheckResult {
                 checkpoint: checkpoint.location(),
                 checkpoint_index,
-                property: properties[property_index].clone(),
+                property: property.clone(),
                 result,
                 path_desc,
                 callee_name: checkpoint.callee_name(self.tcx),

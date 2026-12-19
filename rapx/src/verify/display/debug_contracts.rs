@@ -315,10 +315,11 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
     fn has_printable_contracts(&self, target: &FunctionTarget<'tcx>) -> bool {
         let is_unsafe_fn = self.is_unsafe_fn(target.def_id);
         self.has_caller_contracts(target, is_unsafe_fn)
-            || target
-                .callee_requires
-                .values()
-                .any(|c| c.iter().any(|p| p.kind() != Some(PropertyKind::Unknown)))
+            || target.callee_requires.values().any(|c| {
+                c.properties
+                    .iter()
+                    .any(|p| p.kind() != Some(PropertyKind::Unknown))
+            })
     }
 
     fn print_contract_lines(&self, prefix: &str, branch: &str, call: &str, meaning: &str) {
@@ -344,10 +345,11 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         let has_caller = self.has_caller_contracts(target, is_unsafe_fn);
         let mut callee_ids: Vec<_> = target.callee_requires.keys().copied().collect();
         callee_ids.retain(|did| {
-            target
-                .callee_requires
-                .get(did)
-                .is_some_and(|c| c.iter().any(|p| p.kind() != Some(PropertyKind::Unknown)))
+            target.callee_requires.get(did).is_some_and(|c| {
+                c.properties
+                    .iter()
+                    .any(|p| p.kind() != Some(PropertyKind::Unknown))
+            })
         });
         callee_ids.sort_by_key(|did| self.tcx.def_path_str(*did));
         let has_callees = !callee_ids.is_empty();
@@ -403,6 +405,7 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
                 );
                 let props = dedup_compound_props(
                     contracts
+                        .properties
                         .iter()
                         .filter(|p| p.kind() != Some(PropertyKind::Unknown)),
                 );
