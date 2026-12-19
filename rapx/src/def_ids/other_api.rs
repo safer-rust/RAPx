@@ -64,51 +64,6 @@ pub(crate) fn is_vec_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
         })
 }
 
-/// The standard Vec implementation of Deref::deref.
-pub(crate) fn is_vec_deref(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    is_std_api(tcx, did)
-        && tcx
-            .opt_item_name(did)
-            .is_some_and(|name| name.as_str() == "deref")
-        && tcx.trait_impl_of_assoc(did).is_some_and(|impl_id| {
-            tcx.type_of(impl_id)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .ty_adt_def()
-                .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
-        })
-}
-
-/// Vec<u8> with the standard global allocator.
-pub(crate) fn is_global_byte_vec<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'tcx>) -> bool {
-    matches!(ty.kind(), TyKind::Adt(adt, args)
-        if type_ids::is_std_vec(adt.did()) && args.type_at(0) == tcx.types.u8
-            && args.type_at(1).ty_adt_def().is_some_and(|allocator|
-                is_std_api(tcx, allocator.did())
-                    && matches!(tcx.def_path_str(allocator.did()).as_str(),
-                        "alloc::alloc::Global" | "std::alloc::Global")))
-}
-
-/// The standard slice's inherent `len` method, excluding user-defined lookalikes.
-pub(crate) fn is_slice_len(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    if !is_std_api(tcx, did)
-        || !tcx
-            .opt_item_name(did)
-            .is_some_and(|name| name.as_str() == "len")
-    {
-        return false;
-    }
-    tcx.inherent_impl_of_assoc(did).is_some_and(|impl_id| {
-        matches!(
-            tcx.type_of(impl_id)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .kind(),
-            TyKind::Slice(_)
-        )
-    })
-}
-
 /// Identify the standard functions returning a pointer to an owned shared payload.
 pub(crate) fn is_shared_owner_into_raw(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.item_name(did).as_str() == "into_raw"

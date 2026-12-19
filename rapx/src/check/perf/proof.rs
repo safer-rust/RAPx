@@ -10,25 +10,14 @@ use crate::{
     vm::{RelevantItem, VmExecutor},
 };
 use rustc_hir::def_id::DefId;
-use rustc_middle::{
-    mir::{BasicBlock, Body},
-    ty::TyCtxt,
-};
+use rustc_middle::mir::{BasicBlock, Body};
 mod supported;
-use supported::{body_supported, prefix_supported};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::check::perf) enum PrefixKind {
-    ReadOnly,
-    ByteVec,
-}
+use supported::body_supported;
 
 pub(in crate::check::perf) fn prove_all_prefixes<'tcx>(
-    tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &Body<'tcx>,
     block: BasicBlock,
-    kind: PrefixKind,
     cache: &mut VmCache<'tcx>,
     mut check: impl FnMut(&VmExecutor<'tcx>, &PropertyCache) -> PredicateProof,
 ) -> bool {
@@ -36,14 +25,6 @@ pub(in crate::check::perf) fn prove_all_prefixes<'tcx>(
         return false;
     };
     if paths.is_empty() || !body_supported(body) {
-        return false;
-    }
-    // UTF-8 validation requires complete VM replay and a ValidString proof on each reachable state.
-    if kind != PrefixKind::ByteVec
-        && !paths
-            .iter()
-            .all(|path| prefix_supported(tcx, def_id, body, path, kind))
-    {
         return false;
     }
     let mut reachable = false;
