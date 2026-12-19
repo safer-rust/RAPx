@@ -37,8 +37,8 @@ use crate::{
 
 use super::{
     LoopProofStatus, LoopProofStatuses, LoopRegion, buffer_element, footprint_with_reads,
-    init_buffer, maybe_uninit_scalar, numeric_fact, scalar_access, scalar_value,
-    slice_metadata_read, stable_buffer_bindings,
+    init_buffer, maybe_uninit_scalar, numeric_fact, returns_slice_metadata, scalar_access,
+    scalar_value, slice_metadata_read, stable_buffer_bindings,
 };
 
 pub(in crate::verify) fn verify_loop_contracts<'tcx>(
@@ -614,7 +614,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     {
                         let initialized = tcx.opt_item_name(callee)?.as_str() == "new";
                         wrappers.insert(dest, initialized);
-                    } else if other_api::is_slice_len(tcx, callee) {
+                    } else if returns_slice_metadata(tcx, callee) {
                         let [arg] = &args[..] else { return None };
                         let local = arg.node.place()?.as_local()?;
                         let buffer = borrows.get(&local).copied().unwrap_or(local);

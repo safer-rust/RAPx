@@ -6,10 +6,12 @@ pub(super) use proof::verify_loop_contracts;
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
-        BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem, RawPtrKind,
-        Rvalue, Statement, StatementKind, TerminatorKind, UnOp, UnwindAction,
+        BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem,
+        RETURN_PLACE, RawPtrKind, Rvalue, START_BLOCK, Statement, StatementKind, TerminatorKind,
+        UnOp, UnwindAction,
         visit::{PlaceContext, Visitor},
     },
     ty::{Mutability, Ty, TyCtxt, TyKind},
@@ -838,12 +840,12 @@ fn scalar_access<'a, 'tcx>(
             } if stop_before.is_none()
                 && !entry_buffers.is_empty()
                 && !matches!(unwind, UnwindAction::Cleanup(_))
-                && func
-                    .const_fn_def()
-                    .is_some_and(|(id, _)| other_api::is_slice_len(tcx, id))
                 && matches!(&args[..], [arg] if arg.node.place()
                         .and_then(|place| place.as_local())
-                        .is_some_and(|local| entry_buffers.contains(&local) || access.borrows.contains(&local))) =>
+                        .is_some_and(|local| entry_buffers.contains(&local) || access.borrows.contains(&local)))
+                && func
+                    .const_fn_def()
+                    .is_some_and(|(id, _)| returns_slice_metadata(tcx, id)) =>
             {
                 access.writes.insert(destination.local);
                 continue;
@@ -918,6 +920,38 @@ fn slice_metadata_read<'tcx>(
         pointer,
         length,
     ))
+}
+
+/// Accept a call only when its entire MIR returns the metadata of its slice argument.
+fn returns_slice_metadata(tcx: TyCtxt<'_>, callee: DefId) -> bool {
+    if !tcx.is_mir_available(callee) {
+        return false;
+    }
+    let body = tcx.optimized_mir(callee);
+    if body.arg_count != 1 || body.return_ty() != tcx.types.usize || body.basic_blocks.len() != 1 {
+        return false;
+    }
+    let Some(arg) = body.args_iter().next() else {
+        return false;
+    };
+    let TyKind::Ref(_, ty, _) = body.local_decls[arg].ty.kind() else {
+        return false;
+    };
+    if !matches!(ty.kind(), TyKind::Slice(_)) {
+        return false;
+    }
+    let block = &body.basic_blocks[START_BLOCK];
+    let [statement] = block.statements.as_slice() else {
+        return false;
+    };
+    let StatementKind::Assign(assign) = &statement.kind else {
+        return false;
+    };
+    !block.is_cleanup
+        && matches!(block.rapx_terminator().kind, TerminatorKind::Return)
+        && assign.0.as_local() == Some(RETURN_PLACE)
+        && matches!(&assign.1, Rvalue::UnaryOp(UnOp::PtrMetadata, source)
+            if source.place().and_then(|place| place.as_local()) == Some(arg))
 }
 
 /// Calls traversed by a scalar prefix or skipped by an exit summary must have
