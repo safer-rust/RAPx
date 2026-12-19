@@ -1,7 +1,7 @@
 //! Prove redundancy of built-in MIR bounds assertions before executing them.
 //!
 //! The rewrite rule removes only the assertion: operand evaluation and the
-//! indexed operation stay unchanged. We require complete acyclic coverage and
+//! indexed operation stay unchanged. We require complete path coverage and
 //! complete VM replay, and never use the candidate's success as a premise.
 
 use annotate_snippets::Level;
@@ -55,6 +55,7 @@ impl PerfCheck for BoundsCheck {
                     continue;
                 };
                 let proved = super::proof::prove_all_prefixes(
+                    tcx,
                     def_id,
                     body,
                     block,

@@ -97,6 +97,12 @@ pub(crate) const ARRAY_LENGTH_LIMIT: usize = 10;
 /// only manifest after more iterations can be missed).
 pub(crate) const MAX_AUTO_REPEAT: usize = 8;
 
+/// Extra SCC repetitions for a single, non-branching loop in a perf query.
+pub(crate) const PERF_SIMPLE_LOOP_REPEAT: usize = 32;
+
+/// Cooperative enumeration timeout per perf candidate, in seconds.
+pub(crate) const PERF_PATH_TIMEOUT_SECS: u64 = 2;
+
 pub(crate) const MAX_EXACT_RANGE_REPEAT: usize = 32;
 
 /// Fallback loop-carried distance used when a sink is loop-sensitive but the
