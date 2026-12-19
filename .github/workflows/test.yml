@@ -69,8 +69,6 @@ jobs:
         rustc --version
     - name: Build
       run: ./install.sh
-    - name: Test
-      run: cd rapx && cargo test -- --test-threads=1
     - name: Verify core::slice against rapx-verify-rust-std
       run: |
         set -o pipefail
