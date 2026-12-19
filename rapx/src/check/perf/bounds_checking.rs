@@ -2,7 +2,7 @@
 //!
 //! The rewrite rule removes only the assertion: operand evaluation and the
 //! indexed operation stay unchanged. We require complete acyclic coverage and
-//! a supported prefix, and never use the candidate's success as a premise.
+//! complete VM replay, and never use the candidate's success as a premise.
 
 use annotate_snippets::Level;
 use rustc_hir::def_id::DefId;
@@ -55,11 +55,9 @@ impl PerfCheck for BoundsCheck {
                     continue;
                 };
                 let proved = super::proof::prove_all_prefixes(
-                    tcx,
                     def_id,
                     body,
                     block,
-                    super::proof::PrefixKind::ReadOnly,
                     &mut cache,
                     |state, checks| {
                         let index = state.value_of_operand(index).z3_term;

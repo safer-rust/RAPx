@@ -43,11 +43,9 @@ impl PerfCheck for VecRemoveCheck {
             let mut cache = VmCache::new(tcx, def_id, None);
             for (block, data, args) in candidates {
                 if super::proof::prove_all_prefixes(
-                    tcx,
                     def_id,
                     body,
                     block,
-                    super::proof::PrefixKind::ReadOnly,
                     &mut cache,
                     |state, checks| {
                         let index = state.value_of_operand(&args[1].node).z3_term;
