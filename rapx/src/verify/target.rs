@@ -83,6 +83,9 @@ pub(crate) type StructInvariants<'tcx> = Vec<Property<'tcx>>;
 /// The collector records unsafe calls, raw pointer dereferences, and static mut
 /// accesses as checkpoints. It attaches callee preconditions and the caller's
 /// entry assumptions, then passes the target to the path and verification stages.
+///
+/// # Agent Rules
+/// Do not add new fields without human approval.
 #[derive(Clone, Debug)]
 pub(crate) struct FunctionTarget<'tcx> {
     /// The function being verified.
@@ -91,20 +94,16 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Instantiated MIR shared by path extraction, slicing, and symbolic replay.
     pub body: Option<&'tcx rustc_middle::mir::Body<'tcx>>,
 
-    /// Bound source clauses, kept separate from entry assumptions and proof obligations.
-    pub loop_annotations: LoopAnnotations<'tcx>,
-
     /// Unique direct generic callees instantiated in the root's parameter environment.
     pub callee_bodies: CalleeBodies<'tcx>,
 
-    /// Owning struct for an associated method; `None` for a free function.
+    /// Owning struct, when the function is an associated method.
     pub owner_struct_def_id: Option<DefId>,
 
     /// Unsafe call checkpoints found in the function's MIR.
     pub checkpoints: Vec<Checkpoint<'tcx>>,
 
-    /// Preconditions for each direct unsafe callee, keyed by its `DefId`.
-    /// Sources include annotations, bundled JSON, and inherited call contracts.
+    /// Resolved preconditions and diagnostics for each direct unsafe callee.
     pub callee_requires: HashMap<DefId, Arc<CollectedProperties<'tcx>>>,
 
     /// Entry assumptions from this function's preconditions and invariants.
@@ -113,13 +112,13 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Declared struct invariants and built-in invariants for checked functions.
     pub invariants: Vec<Property<'tcx>>,
 
-    /// Checkpoints and obligations for raw pointer dereferences.
-    /// Obligations include `Allocated`, `InBound`, and `Align`, plus `Typed`
-    /// for reads and extra checks when creating a reference from a pointer.
+    /// Source loop contracts bound to MIR headers.
+    pub loop_annotations: LoopAnnotations<'tcx>,
+
+    /// Raw pointer dereference checkpoints and their safety obligations.
     pub raw_ptr_deref_checks: Vec<Checkpoint<'tcx>>,
 
-    /// Checkpoints and obligations for static mut accesses.
-    /// Each requires `Allocated`, `InBound`, `Align`, and `Init`.
+    /// Mutable static access checkpoints and their safety obligations.
     pub static_mut_checks: Vec<Checkpoint<'tcx>>,
 }
 
@@ -1016,13 +1015,13 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         let mut target = FunctionTarget {
             def_id,
             body,
-            loop_annotations: self.collected_loops(def_id).by_header.clone(),
             callee_bodies,
             owner_struct_def_id,
             checkpoints,
             callee_requires,
             caller_requires,
             invariants: struct_invariants,
+            loop_annotations: self.collected_loops(def_id).by_header.clone(),
             raw_ptr_deref_checks,
             static_mut_checks,
         };
