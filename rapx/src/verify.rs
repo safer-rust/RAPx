@@ -30,7 +30,7 @@ use crate::limit::TargetTimeBudget;
 use std::rc::Rc;
 
 use rustc_hir::{Safety, def_id::DefId};
-use rustc_middle::ty::{GenericParamDefKind, TyCtxt};
+use rustc_middle::ty::TyCtxt;
 
 use self::{
     config::{PostfixRepeat, VerifyConfig},
@@ -43,7 +43,7 @@ use self::{
     marker_trait::MarkerTraitVerifier,
     progress::VerifyProgress,
     report::{CheckResult, PropertyCheckResult, VerificationLimits},
-    target::{FunctionTarget, VerifyTargetCollector},
+    target::{FunctionAttempt, FunctionAttemptKind, FunctionTarget, VerifyTargetCollector},
     trait_ensurance::TraitEnsuranceKind,
 };
 use crate::analysis::Analysis;
@@ -190,13 +190,6 @@ impl<'tcx> VerifyDriver<'tcx> {
             && target.static_mut_checks.is_empty()
             && target.invariants.is_empty();
 
-        let type_limited = target.array_length_limited
-            && std::iter::successors(Some(target.def_id), |id| self.tcx.generics_of(*id).parent)
-                .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
-                .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
-        limits.mono_limited |=
-            target.body.is_some() && (!target.array_length_limited || type_limited);
-        limits.array_length_limited |= target.array_length_limited;
         FunctionVerdicts {
             results: all_results,
             generic_failures: Vec::new(),
@@ -211,7 +204,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn verify_function_group(
         &self,
         def_id: DefId,
-        targets: Vec<(usize, FunctionTarget<'tcx>)>,
+        attempts: Vec<(usize, FunctionAttempt<'tcx>)>,
         collector: &mut VerifyTargetCollector<'tcx>,
         target_count: usize,
     ) -> FunctionVerdicts<'tcx> {
@@ -222,17 +215,17 @@ impl<'tcx> VerifyDriver<'tcx> {
             && get_call_requires_from_annotation(self.tcx, def_id).is_empty()
         {
             entry.missing_target_contract = true;
-            Dashboard::skip(targets.len());
+            Dashboard::skip(attempts.len());
             return entry;
         }
         let mut tried_generic = false;
-        let mut targets = targets.into_iter();
-        while let Some((progress, target)) = targets.next() {
+        let mut attempts = attempts.into_iter();
+        while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {
             let budget = TargetTimeBudget::new(self.config.target_timeout);
             let task = Task::start(self.tcx, def_id, "preparing");
             rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
             let mut proved = false;
-            if !tried_generic && target.body.is_some() && !target.array_length_limited {
+            if !tried_generic && matches!(kind, FunctionAttemptKind::Monomorphized) {
                 tried_generic = true;
                 let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
                     progress.set_phase("preparing generic body");
@@ -257,9 +250,17 @@ impl<'tcx> VerifyDriver<'tcx> {
                 }
             }
             if !proved {
-                let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
+                let mut verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
                     budget.run(|| self.verify_function_target(&target, budget, progress))
                 });
+                match kind {
+                    FunctionAttemptKind::Generic => {}
+                    FunctionAttemptKind::Monomorphized => verdict.limits.mono_limited = true,
+                    FunctionAttemptKind::ArrayLength { type_limited } => {
+                        verdict.limits.array_length_limited = true;
+                        verdict.limits.mono_limited |= type_limited;
+                    }
+                }
                 if verdict.limits.timed_out {
                     if let Some(task) = &task {
                         task.mark_timeout();
@@ -278,7 +279,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 budget.elapsed().as_secs_f64()
             );
             if proved {
-                Dashboard::skip(targets.len());
+                Dashboard::skip(attempts.len());
                 break;
             }
         }
@@ -315,8 +316,8 @@ impl<'tcx> VerifyDriver<'tcx> {
             return;
         }
 
-        let function_targets = std::mem::take(&mut collector.function_targets);
-        let target_count = function_targets.len();
+        let function_attempts = std::mem::take(&mut collector.function_attempts);
+        let target_count = function_attempts.len();
         crate::util::dashboard::summary::record(&[
             ("SOUND verdicts", 0),
             ("UNSOUND verdicts", 0),
@@ -328,11 +329,11 @@ impl<'tcx> VerifyDriver<'tcx> {
         }
         rap_info!("[rapx::verify] Collected {target_count} function targets");
         let mut groups = indexmap::IndexMap::<DefId, Vec<_>>::new();
-        for (index, target) in function_targets.into_iter().enumerate() {
+        for (index, attempt) in function_attempts.into_iter().enumerate() {
             groups
-                .entry(target.def_id)
+                .entry(attempt.target.def_id)
                 .or_default()
-                .push((index + 1, target));
+                .push((index + 1, attempt));
         }
         let tcx = self.tcx;
         let config = self.config.as_ref();

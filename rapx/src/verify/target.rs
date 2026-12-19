@@ -96,9 +96,6 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Loop annotations that could not be bound to a proof target.
     pub loop_annotation_errors: Vec<(Span, loop_annotations::LoopAnnotationKind, String)>,
 
-    /// This instance checks one length in a bounded array const generic sweep.
-    pub array_length_limited: bool,
-
     /// Unique direct generic callees instantiated in the root's parameter environment.
     pub callee_bodies: CalleeBodies<'tcx>,
 
@@ -126,6 +123,28 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Checkpoints and obligations for static mut accesses.
     /// Each requires `Allocated`, `InBound`, `Align`, and `Init`.
     pub static_mut_checks: Vec<Checkpoint<'tcx>>,
+}
+
+/// How a function body was selected for a verification attempt.
+#[derive(Clone, Copy)]
+pub(super) enum FunctionAttemptKind {
+    Generic,
+    Monomorphized,
+    ArrayLength { type_limited: bool },
+}
+
+pub(super) struct FunctionAttempt<'tcx> {
+    pub(super) target: FunctionTarget<'tcx>,
+    pub(super) kind: FunctionAttemptKind,
+}
+
+impl<'tcx> FunctionAttempt<'tcx> {
+    fn generic(target: FunctionTarget<'tcx>) -> Self {
+        Self {
+            target,
+            kind: FunctionAttemptKind::Generic,
+        }
+    }
 }
 
 impl<'tcx> FunctionTarget<'tcx> {
@@ -654,8 +673,8 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     config: Rc<VerifyConfig>,
     crate_filter_matched: bool,
     module_filter_matched: bool,
-    /// All function targets to verify collected from the current crate.
-    pub function_targets: Vec<FunctionTarget<'tcx>>,
+    /// Function attempts collected from the current crate.
+    pub(super) function_attempts: Vec<FunctionAttempt<'tcx>>,
     /// All struct targets to verify collected from the current crate.
     pub struct_targets: HashMap<DefId, StructTarget<'tcx>>,
     /// All trait impls to verify (marker traits and unsafe traits), one entry
@@ -674,7 +693,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             config,
             crate_filter_matched: false,
             module_filter_matched: false,
-            function_targets: Vec::new(),
+            function_attempts: Vec::new(),
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
             loop_annotation_cache: FxHashMap::default(),
@@ -958,7 +977,6 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             body,
             loop_annotations: loops.by_header.clone(),
             loop_annotation_errors: loops.errors.clone(),
-            array_length_limited: false,
             callee_bodies,
             owner_struct_def_id,
             checkpoints,
@@ -981,7 +999,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     }
 
     /// Check small concrete array lengths, or monomorphize unmodeled trait calls.
-    fn build_function_targets(&mut self, def_id: DefId) -> Vec<FunctionTarget<'tcx>> {
+    fn build_function_attempts(&mut self, def_id: DefId) -> Vec<FunctionAttempt<'tcx>> {
         if self.tcx.is_mir_available(def_id) {
             let params: Vec<_> =
                 std::iter::successors(Some(def_id), |id| self.tcx.generics_of(*id).parent)
@@ -1038,21 +1056,29 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             for annotation in target.loop_annotations.values_mut().flatten() {
                                 annotation.bind_length(param.index, length);
                             }
-                            target.array_length_limited = true;
-                            targets.push(target);
+                            targets.push(FunctionAttempt {
+                                target,
+                                kind: FunctionAttemptKind::ArrayLength {
+                                    type_limited: has_type_params,
+                                },
+                            });
                         } else {
                             needs_generic = true;
                         }
                     }
                 }
                 if needs_generic {
-                    targets.push(self.build_function_target(def_id, None));
+                    targets.push(FunctionAttempt::generic(
+                        self.build_function_target(def_id, None),
+                    ));
                 }
                 return targets;
             }
         }
         if !crate::util::mir_utils::has_unmodeled_generic_call(self.tcx, def_id) {
-            return vec![self.build_function_target(def_id, None)];
+            return vec![FunctionAttempt::generic(
+                self.build_function_target(def_id, None),
+            )];
         }
         let instances = crate::util::mir_utils::enumerate_mono_instances(
             self.tcx,
@@ -1064,22 +1090,25 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         for inst in instances {
             let target = self.build_function_target(def_id, Some(inst));
             if target.body.is_some() {
-                targets.push(target);
+                targets.push(FunctionAttempt {
+                    target,
+                    kind: FunctionAttemptKind::Monomorphized,
+                });
             } else {
                 needs_generic = true;
             }
         }
         if needs_generic {
-            targets.push(self.build_function_target(def_id, None));
+            targets.push(FunctionAttempt::generic(
+                self.build_function_target(def_id, None),
+            ));
         }
         targets
     }
 
     /// Adds a function target and updates its owning struct target when applicable.
-    fn push_function_target(&mut self, function_target: FunctionTarget<'tcx>) {
-        self.function_targets.push(function_target.clone());
-
-        if let Some(struct_def_id) = function_target.owner_struct_def_id {
+    fn push_function_attempt(&mut self, attempt: FunctionAttempt<'tcx>) {
+        if let Some(struct_def_id) = attempt.target.owner_struct_def_id {
             self.struct_targets
                 .entry(struct_def_id)
                 .or_insert_with(|| StructTarget {
@@ -1088,8 +1117,9 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                     function_targets: Vec::new(),
                 })
                 .function_targets
-                .push(function_target);
+                .push(attempt.target.clone());
         }
+        self.function_attempts.push(attempt);
     }
 
     fn crate_name_matches(&self, def_id: DefId) -> bool {
@@ -1246,12 +1276,12 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
         }
         self.module_filter_matched = true;
 
-        let function_targets = self.build_function_targets(def_id);
+        let function_attempts = self.build_function_attempts(def_id);
 
         match self.config.mode {
             VerifyMode::Targeted => {}
             VerifyMode::Scan => {
-                if let Some(first) = function_targets.first()
+                if let Some(first) = function_attempts.first().map(|attempt| &attempt.target)
                     && first.checkpoints.is_empty()
                     && first.raw_ptr_deref_checks.is_empty()
                     && first.static_mut_checks.is_empty()
@@ -1269,8 +1299,8 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             }
         }
 
-        for function_target in function_targets {
-            self.push_function_target(function_target);
+        for attempt in function_attempts {
+            self.push_function_attempt(attempt);
         }
     }
 }
@@ -1289,8 +1319,9 @@ impl<'tcx> Analysis for PrepareTargets<'tcx> {
         let collector = VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config));
 
         let free_targets: Vec<_> = collector
-            .function_targets
+            .function_attempts
             .iter()
+            .map(|attempt| &attempt.target)
             .filter(|target| target.owner_struct_def_id.is_none())
             .collect();
         for target in &free_targets {
@@ -1360,9 +1391,9 @@ impl<'tcx> Analysis for PrepareTargets<'tcx> {
 
         let total_free = free_targets.len();
         let total_method = collector
-            .function_targets
+            .function_attempts
             .iter()
-            .filter(|target| target.owner_struct_def_id.is_some())
+            .filter(|attempt| attempt.target.owner_struct_def_id.is_some())
             .count();
         let total_struct = collector.struct_targets.len();
         let total_trait = collector.trait_targets.len();

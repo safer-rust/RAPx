@@ -17,7 +17,7 @@ use crate::{
     compat::FxHashMap,
     util::name::short_fn_name,
     verify::{
-        target::{FunctionTarget, VerifyTargetCollector},
+        target::{FunctionAttempt, FunctionTarget, VerifyTargetCollector},
         trait_ensurance::{MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind},
     },
 };
@@ -27,7 +27,7 @@ pub(in crate::verify) fn print_contracts_debug<'tcx>(
     filter: TargetFilter<'_>,
     collector: &VerifyTargetCollector<'tcx>,
 ) {
-    ContractDebugPrinter { tcx }.print(&collector.function_targets, &collector.trait_targets);
+    ContractDebugPrinter { tcx }.print(&collector.function_attempts, &collector.trait_targets);
     print_loop_annotations(tcx, filter, collector);
 }
 
@@ -38,7 +38,8 @@ fn print_loop_annotations<'tcx>(
     collector: &VerifyTargetCollector<'tcx>,
 ) {
     let mut by_function = FxHashMap::default();
-    for target in &collector.function_targets {
+    for attempt in &collector.function_attempts {
+        let target = &attempt.target;
         by_function
             .entry(target.def_id)
             .or_insert_with(Vec::new)
@@ -169,7 +170,7 @@ struct ContractDebugPrinter<'tcx> {
 }
 
 impl<'tcx> ContractDebugPrinter<'tcx> {
-    fn print(&self, targets: &[FunctionTarget<'tcx>], trait_targets: &[TraitEnsurance<'tcx>]) {
+    fn print(&self, attempts: &[FunctionAttempt<'tcx>], trait_targets: &[TraitEnsurance<'tcx>]) {
         rap_info!("{:=<1$}", "", 76);
         rap_info!("[rapx::debug-contracts] Expanded Contract Assertions");
         rap_info!("{:=<1$}", "", 76);
@@ -178,7 +179,8 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         let mut struct_groups: FxHashMap<DefId, Vec<&FunctionTarget<'tcx>>> = FxHashMap::default();
         let mut free_targets: Vec<&FunctionTarget<'tcx>> = Vec::new();
 
-        for target in targets {
+        for attempt in attempts {
+            let target = &attempt.target;
             if let Some(sid) = target.owner_struct_def_id {
                 struct_groups.entry(sid).or_default().push(target);
             } else {

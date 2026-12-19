@@ -59,12 +59,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Coverage limits reached while extracting this function's paths.
     pub(crate) fn limits(&self) -> VerificationLimits {
         VerificationLimits {
-            timed_out: false,
             path_limited: self.path_tree.is_truncated(),
             loop_bounded: self.path_tree.is_loop_bounded(),
             mono_limited: self.path_tree.is_trait_impl_limited(),
-            array_length_limited: self.target.array_length_limited,
             assumed_loop_contract: self.slicer.assumes_loop_contract(),
+            ..VerificationLimits::default()
         }
     }
 
