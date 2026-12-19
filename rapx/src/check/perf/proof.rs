@@ -167,7 +167,9 @@ fn check_prefixes<'tcx>(
 fn can_prune_on_switch(body: &Body<'_>, path: &[BasicBlock], plan: Option<&LoopPlan<'_>>) -> bool {
     let mut has_switch = false;
     for edge in path.windows(2) {
-        if plan.is_some_and(|plan| plan.exit_step(edge[0], edge[1]).is_some()) {
+        if plan.is_some_and(|plan| {
+            plan.forwards(edge[0].as_usize()) || plan.exit_step(edge[0], edge[1]).is_some()
+        }) {
             continue;
         }
         match body.basic_blocks[edge[0]].rapx_terminator().kind {
@@ -196,6 +198,9 @@ fn prefix_items<'tcx>(
             && let Some(step) = plan.and_then(|plan| plan.exit_step(block, next))
         {
             items.push(RelevantItem::LoopContract(step.clone()));
+            continue;
+        }
+        if plan.is_some_and(|plan| plan.forwards(block.as_usize())) {
             continue;
         }
         for stmt_index in 0..body.basic_blocks[block].statements.len() {

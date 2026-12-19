@@ -11,7 +11,7 @@ unsafe fn require_initialized(_buf: &[MaybeUninit<u32>; 4]) {}
 #[rapx::requires(Init(buf, u32, 4))]
 pub fn overwritten_tail(buf: &mut [MaybeUninit<u32>; 4]) {
     let mut i = 3;
-    #[rapx::loops::ensures(Init(buf, u32, 3))]
+    #[rapx::loops::exits(Init(buf, u32, 3))]
     while i < 4 {
         buf[i] = MaybeUninit::uninit();
         i += 1;

@@ -2,7 +2,7 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Body, Local},
+    mir::{BasicBlock, Body, Local, Location},
     ty::Ty,
 };
 
@@ -26,6 +26,14 @@ pub(crate) struct LoopContractStep<'tcx> {
     /// Mutable buffer parameters whose backing contents the loop may change.
     pub(crate) buffers: Vec<Local>,
     pub(crate) facts: Vec<Property<'tcx>>,
+    pub(crate) result: Option<LoopResult>,
+}
+
+/// Pure scalar or Option construction replayed in the summarized exit state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LoopResult {
+    pub(crate) statements: Vec<Location>,
+    pub(crate) inputs: Vec<Local>,
 }
 
 /// One relevant item kept from the backward slice.

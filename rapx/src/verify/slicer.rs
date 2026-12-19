@@ -368,6 +368,13 @@ impl<'tcx> BackwardSlicer<'tcx> {
                     for &local in &step.buffers {
                         relevant.insert_local(local);
                     }
+                    if let Some(result) = &step.result {
+                        for &local in &result.inputs {
+                            if !step.havoc.contains(&local) {
+                                relevant.insert_local(local);
+                            }
+                        }
+                    }
                     for fact in &step.facts {
                         let inputs = RelevantPlaces::from_property(fact);
                         for local in inputs.locals {
@@ -377,6 +384,11 @@ impl<'tcx> BackwardSlicer<'tcx> {
                         }
                     }
                     items.push(RelevantItem::LoopContract(step.clone()));
+                    child_path.insert(0, node.block);
+                    results.push((child_path, items, relevant, frames));
+                    continue;
+                }
+                if def_id == caller && visitor.loop_plan.forwards(node.block) {
                     child_path.insert(0, node.block);
                     results.push((child_path, items, relevant, frames));
                     continue;

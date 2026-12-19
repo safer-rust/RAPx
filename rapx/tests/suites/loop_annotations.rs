@@ -43,16 +43,15 @@ fn loop_annotations_by_header() {
         "2",
     ];
     let output = run_loop_case("count_up_and_down", &args);
-    // The first loop has three attributes and four properties. The second has two of each.
+    // The first loop has two attributes and three properties. The second has two of each.
     let heads: Vec<_> = output
         .split("loop annotations in ")
         .filter(|s| s.starts_with("count_up_and_down at "))
         .collect();
     assert_eq!(heads.len(), 2, "{output}");
-    assert_contain(heads[0], "rapx::loops::requires: i == 0");
     assert_contain(heads[0], "rapx::loops::invariant: 0 <= i, i <= limit");
     assert_contain(heads[0], "rapx::loops::ensures: i == limit");
-    assert_eq!(heads[0].matches("operands:").count(), 4, "{output}");
+    assert_eq!(heads[0].matches("operands:").count(), 3, "{output}");
     assert_contain(heads[1], "rapx::loops::invariant: i >= 0");
     assert_contain(heads[1], "rapx::loops::ensures: i == 0");
     assert_eq!(heads[1].matches("operands:").count(), 2, "{output}");
@@ -62,12 +61,12 @@ fn loop_annotations_by_header() {
         (
             "invalid_operand",
             include_str!("../verify_units/loop_annotations/invalid_operand/src/lib.rs"),
-            "invariant(i + 1 <= 4)",
+            "entry(i + 1 <= 4)",
         ),
         (
             "misplaced_annotation",
             include_str!("../verify_units/loop_annotations/misplaced_annotation/src/lib.rs"),
-            "ensures(i == 0)",
+            "exits(i == 0)",
         ),
     ] {
         let output = run_loop_case(case, &args);

@@ -6,7 +6,7 @@ unsafe fn require_zero(_value: usize) {}
 
 #[rapx::verify]
 pub fn condition_or_break(mut value: usize, stop: bool) {
-    #[rapx::loops::ensures(value == 0)]
+    #[rapx::loops::exits(value == 0)]
     while value > 0 {
         if stop && value == 1 {
             value -= 1;

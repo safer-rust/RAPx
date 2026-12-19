@@ -108,7 +108,7 @@ impl<'tcx> PathInliner<'tcx> {
     }
 
     pub(crate) fn run(&mut self) -> PathTree {
-        self.extract_paths(&[], None, None, 0)
+        self.extract_paths(&[], None, None, &LoopPlan::default())
     }
 
     pub(crate) fn run_with_bodies(
@@ -139,12 +139,7 @@ impl<'tcx> PathInliner<'tcx> {
                 || (None, LoopPlan::default()),
                 |(graph, plan)| (Some(graph), plan),
             );
-        let tree = self.extract_paths(
-            checkpoints,
-            terminal_target,
-            graph.as_ref(),
-            plan.entry_block(),
-        );
+        let tree = self.extract_paths(checkpoints, terminal_target, graph.as_ref(), &plan);
         if let Some(target) = terminal_target
             && !plan.exits.is_empty()
         {
@@ -174,7 +169,7 @@ impl<'tcx> PathInliner<'tcx> {
         checkpoints: &[CheckpointLocation],
         terminal_target: Option<usize>,
         abstract_graph: Option<&PathGraph<'tcx>>,
-        start: usize,
+        plan: &LoopPlan<'tcx>,
     ) -> PathTree {
         let coverage_targets = checkpoints
             .iter()
@@ -185,7 +180,7 @@ impl<'tcx> PathInliner<'tcx> {
             .with_time_budget(self.budget)
             .with_coverage_targets(coverage_targets)
             .with_terminal_target(terminal_target)
-            .enumerate_paths_from(start, self.allow_repeat);
+            .enumerate_paths_from(plan.entry_block(), self.allow_repeat);
         if self.budget.is_some_and(TargetTimeBudget::expired) {
             let mut tree = PathTree::new();
             tree.mark_truncated();
@@ -198,7 +193,7 @@ impl<'tcx> PathInliner<'tcx> {
             &mut self.callee_paths,
             self.budget,
         )
-        .compose(&caller_paths);
+        .compose(&caller_paths, plan);
         if !self.budget.is_some_and(TargetTimeBudget::expired) {
             self.call_index.attach_metadata(&mut tree);
         }
@@ -235,7 +230,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         }
     }
 
-    fn compose(mut self, caller_paths: &PathTree) -> PathTree {
+    fn compose(mut self, caller_paths: &PathTree, plan: &LoopPlan<'_>) -> PathTree {
         if self.call_index.entries.is_empty() {
             return caller_paths.clone();
         }
@@ -256,7 +251,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         let mut ordered = ordered.into_iter();
         while result.len() < self.limit && !self.budget.is_some_and(TargetTimeBudget::expired) {
             let Some(path) = ordered.next() else { break };
-            let mut paths = VecDeque::from(self.expand(&path));
+            let mut paths = VecDeque::from(self.expand(&path, plan));
             if let Some(first) = paths.pop_front() {
                 result.insert(&first);
             }
@@ -293,7 +288,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         result
     }
 
-    fn expand(&mut self, path: &[usize]) -> Vec<Vec<usize>> {
+    fn expand(&mut self, path: &[usize], plan: &LoopPlan<'_>) -> Vec<Vec<usize>> {
         let mut paths = vec![Vec::new()];
         for (position, &block) in path.iter().enumerate() {
             if self.budget.is_some_and(TargetTimeBudget::expired) {
@@ -301,6 +296,13 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             }
             for prefix in &mut paths {
                 prefix.push(block);
+            }
+            if plan.forwards(block)
+                || path
+                    .get(position + 1)
+                    .is_some_and(|&next| plan.exits.contains_key(&(block, next)))
+            {
+                continue;
             }
             let Some(entries) = self.call_index.entries.get(&block).cloned() else {
                 continue;
@@ -371,7 +373,10 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             ) {
                 continue;
             }
-            result.extend(self.expand(&path.iter().map(|block| entry + block).collect::<Vec<_>>()));
+            result.extend(self.expand(
+                &path.iter().map(|block| entry + block).collect::<Vec<_>>(),
+                &LoopPlan::default(),
+            ));
             if result.len() > self.limit {
                 result.truncate(self.limit);
                 self.truncated = true;

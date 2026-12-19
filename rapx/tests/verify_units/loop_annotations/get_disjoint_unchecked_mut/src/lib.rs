@@ -19,7 +19,7 @@ pub unsafe fn get_disjoint_unchecked_mut<const N: usize>(
     let dst = result.as_mut_ptr().cast::<&mut u32>();
 
     // At the loop head, i is the next output slot. It reaches N on exhaustion.
-    #[rapx::loops::invariant(i <= N)]
+    #[rapx::loops::entry(i <= N)]
     for i in 0..N {
         // SAFETY: i indexes both arrays. The caller guarantees distinct, valid indices.
         unsafe {

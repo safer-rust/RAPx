@@ -169,6 +169,19 @@ impl<'tcx> VmExecutor<'tcx> {
         match item {
             RelevantItem::LoopContract(step) => {
                 self.apply_loop_contract(step);
+                if let Some(result) = &step.result {
+                    for location in &result.statements {
+                        self.execute_item(
+                            &RelevantItem::Statement {
+                                def_id: step.target.def_id,
+                                block: location.block,
+                                global_block: None,
+                                stmt_index: location.statement_index,
+                            },
+                            cleanup,
+                        );
+                    }
+                }
                 true
             }
             RelevantItem::LoopBufferWrite {

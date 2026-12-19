@@ -1,5 +1,6 @@
 //! Summaries for natural loops with an explicit write footprint.
 
+mod exits;
 mod proof;
 pub(crate) use proof::prove_loop_contracts;
 pub(super) use proof::verify_loop_contracts;
@@ -30,6 +31,7 @@ use crate::{
     verify::checkpoint::Checkpoint,
     vm::{LoopContractStep, LoopProofTarget, RelevantItem},
 };
+use exits::ExitContracts;
 
 #[derive(Default)]
 pub(crate) struct LoopProofStatus {
@@ -38,6 +40,8 @@ pub(crate) struct LoopProofStatus {
     pub(super) refuted: bool,
     /// Write footprint validated by the independent memory proof.
     proved_writes: Option<(Vec<Local>, Vec<Local>)>,
+    /// The exit edges and result replay validated by the independent proof.
+    proved_exits: Option<ExitContracts>,
 }
 
 pub(crate) type LoopProofStatuses = FxHashMap<BasicBlock, LoopProofStatus>;
@@ -46,6 +50,7 @@ pub(crate) type LoopProofStatuses = FxHashMap<BasicBlock, LoopProofStatus>;
 pub(crate) struct LoopPlan<'tcx> {
     pub(super) entry: Option<LoopContractStep<'tcx>>,
     pub(super) exits: FxHashMap<(usize, usize), LoopContractStep<'tcx>>,
+    forwarders: FxHashSet<usize>,
 }
 
 impl<'tcx> LoopPlan<'tcx> {
@@ -100,6 +105,7 @@ impl<'tcx> LoopPlan<'tcx> {
                     !buffers.is_empty(),
                     &buffers,
                     &FxHashSet::default(),
+                    &FxHashSet::default(),
                 ) else {
                     continue;
                 };
@@ -134,6 +140,7 @@ impl<'tcx> LoopPlan<'tcx> {
                         .collect(),
                     buffers,
                     facts,
+                    result: None,
                 };
                 abstract_graph.abstract_paths = true;
                 abstract_graph.refresh_scc();
@@ -176,20 +183,56 @@ impl<'tcx> LoopPlan<'tcx> {
             if (proved_only && !proved) || status.is_some_and(|proof| proof.refuted) {
                 continue;
             }
+            if exits::per_exit(clauses) {
+                if !proved {
+                    continue;
+                }
+                let Some((contracts, (havoc, buffers))) = status.and_then(|proof| {
+                    proof
+                        .proved_exits
+                        .as_ref()
+                        .zip(proof.proved_writes.as_ref())
+                }) else {
+                    continue;
+                };
+                if contracts.blocks.contains(&checkpoint) {
+                    continue;
+                }
+                let abstract_graph = abstract_graph.get_or_insert_with(|| graph.clone());
+                let mut successors = FxHashSet::default();
+                for (&(proxy, destination), exit) in &contracts.exits {
+                    if successors.insert(proxy) {
+                        abstract_graph.cfg_block_mut(proxy).next.clear();
+                    }
+                    abstract_graph.cfg_block_mut(proxy).next.insert(destination);
+                    plan.exits.insert(
+                        (proxy, destination),
+                        LoopContractStep {
+                            target: LoopProofTarget {
+                                def_id: graph.def_id(),
+                                header,
+                            },
+                            kind: LoopAnnotationKind::Ensures,
+                            proved: true,
+                            havoc: havoc.clone(),
+                            buffers: buffers.clone(),
+                            facts: exit.facts(clauses).cloned().collect(),
+                            result: exit.result.clone(),
+                        },
+                    );
+                }
+                // The header-to-proxy edges select only the exit identity.
+                plan.forwarders.insert(header.as_usize());
+                abstract_graph.cfg_block_mut(header.as_usize()).next = successors;
+                continue;
+            }
             let Some(region) = LoopRegion::new(graph, header) else {
                 continue;
             };
-            let Some(source) = clauses.first() else {
-                continue;
-            };
-            if region.blocks.contains(&checkpoint)
-                || clauses
-                    .iter()
-                    .any(|clause| clause.name == LoopAnnotationKind::Requires)
-            {
+            if region.blocks.contains(&checkpoint) {
                 continue;
             }
-            let Some(loop_span) = source.loop_span else {
+            let Some(loop_span) = clauses.first().and_then(|source| source.loop_span) else {
                 continue;
             };
             let Some((blocks, exits)) = region.normal_exits(graph, loop_span) else {
@@ -220,6 +263,7 @@ impl<'tcx> LoopPlan<'tcx> {
                 havoc,
                 buffers,
                 facts,
+                result: None,
             };
             for &exit in &exits {
                 plan.exits.insert((header.as_usize(), exit), step.clone());
@@ -262,6 +306,10 @@ impl<'tcx> LoopPlan<'tcx> {
         to: BasicBlock,
     ) -> Option<&LoopContractStep<'tcx>> {
         self.exits.get(&(from.as_usize(), to.as_usize()))
+    }
+
+    pub(crate) fn forwards(&self, block: usize) -> bool {
+        self.forwarders.contains(&block)
     }
 }
 
@@ -465,11 +513,21 @@ fn block_is_outside_loop(
     span: Span,
     result: Local,
 ) -> Option<bool> {
+    block_outside_except(data, span, |statement| {
+        writes_loop_result(statement, result, span)
+    })
+}
+
+fn block_outside_except(
+    data: &rustc_middle::mir::BasicBlockData<'_>,
+    span: Span,
+    is_result: impl Fn(&Statement<'_>) -> bool,
+) -> Option<bool> {
     let effects = data.statements.iter().filter_map(|statement| {
         (!matches!(
             statement.kind,
             StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop
-        ) && !writes_loop_result(statement, result, span))
+        ) && !is_result(statement))
         .then_some(statement.source_info.span)
     });
     let terminator = data.rapx_terminator();
@@ -581,7 +639,14 @@ fn footprint<'tcx>(
     blocks: &FxHashSet<usize>,
     memory: bool,
 ) -> Option<(Vec<Local>, Vec<Local>)> {
-    footprint_with_reads(tcx, body, blocks, memory, &FxHashSet::default())
+    footprint_with_reads(
+        tcx,
+        body,
+        blocks,
+        memory,
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+    )
 }
 
 fn footprint_with_reads<'tcx>(
@@ -590,8 +655,18 @@ fn footprint_with_reads<'tcx>(
     blocks: &FxHashSet<usize>,
     memory: bool,
     reads: &FxHashSet<Location>,
+    ignored: &FxHashSet<Location>,
 ) -> Option<(Vec<Local>, Vec<Local>)> {
-    let access = scalar_access(tcx, body, blocks.iter().copied(), None, memory, &[], reads)?;
+    let access = scalar_access(
+        tcx,
+        body,
+        blocks.iter().copied(),
+        None,
+        memory,
+        &[],
+        reads,
+        ignored,
+    )?;
     let writes = access.writes;
     let scratch: FxHashSet<_> = writes
         .iter()
@@ -694,6 +769,7 @@ fn checkpoint_operands<'tcx>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scalar_access<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
@@ -702,6 +778,7 @@ fn scalar_access<'a, 'tcx>(
     memory: bool,
     entry_buffers: &[Local],
     modeled_reads: &FxHashSet<Location>,
+    ignored: &FxHashSet<Location>,
 ) -> Option<ScalarAccess<'a, 'tcx>> {
     let mut access = ScalarAccess {
         body,
@@ -743,6 +820,12 @@ fn scalar_access<'a, 'tcx>(
             .enumerate()
             .peekable();
         while let Some((index, statement)) = statements.next() {
+            if ignored.contains(&Location {
+                block,
+                statement_index: index,
+            }) {
+                continue;
+            }
             if memory
                 && let Some((_, next)) = statements.peek()
                 && let Some((_, pointer, length)) = slice_metadata_read(body, statement, next)
@@ -817,6 +900,12 @@ fn scalar_access<'a, 'tcx>(
             continue;
         }
         let terminator = data.rapx_terminator();
+        if ignored.contains(&Location {
+            block,
+            statement_index: data.statements.len(),
+        }) {
+            continue;
+        }
         if modeled_reads.contains(&Location {
             block,
             statement_index: data.statements.len(),

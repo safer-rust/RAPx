@@ -3,7 +3,7 @@
 
 pub fn false_on_entry() -> usize {
     let mut i = 0;
-    #[rapx::loops::invariant(i >= 1)]
+    #[rapx::loops::entry(i >= 1)]
     while i < 3 {
         i += 1;
     }

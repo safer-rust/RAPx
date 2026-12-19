@@ -10,7 +10,7 @@ unsafe fn return_checked_value(_value: usize, _limit: usize) -> usize {
 pub fn check_before_loop_effect(rounds: usize, skip: bool, observed: &mut usize) {
     let mut i = 0;
     let mut value = 0;
-    #[rapx::loops::invariant(value == i)]
+    #[rapx::loops::entry(value == i)]
     while i < rounds {
         i += 1;
         value += 1;

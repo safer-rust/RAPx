@@ -8,7 +8,7 @@ unsafe fn require_zero(_value: usize) {}
 pub fn break_to_outer(mut rounds: usize, stop: bool) {
     let mut value = 1;
     'outer: while rounds > 0 {
-        #[rapx::loops::ensures(value == 0)]
+        #[rapx::loops::exits(value == 0)]
         while value > 0 {
             if stop {
                 break 'outer;

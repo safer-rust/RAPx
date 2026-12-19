@@ -10,8 +10,8 @@ unsafe fn require_first(_buf: &[MaybeUninit<u32>; 4]) {}
 pub fn overwrite_prefix(buf: &mut [MaybeUninit<u32>; 4]) {
     buf[0] = MaybeUninit::new(42);
     let mut i = 0;
-    #[rapx::loops::invariant(i <= 2, Init(buf, u32, 1))]
-    #[rapx::loops::ensures(Init(buf, u32, 1))]
+    #[rapx::loops::entry(i <= 2, Init(buf, u32, 1))]
+    #[rapx::loops::exits(Init(buf, u32, 1))]
     while i < 2 {
         buf[0] = MaybeUninit::uninit();
         i += 1;

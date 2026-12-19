@@ -15,7 +15,7 @@ unsafe fn skipped_count(processed: usize, accepted: usize) -> usize {
 pub fn first_batch_skips(limit: usize, skip_prefix: usize) -> usize {
     let mut read = 0usize;
     let mut kept = 0usize;
-    #[rapx::loops::invariant(kept <= read)]
+    #[rapx::loops::entry(kept <= read)]
     while read < limit {
         read += 1;
         if read <= skip_prefix {

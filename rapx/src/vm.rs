@@ -33,7 +33,7 @@ mod value;
 pub(crate) use contract::call_arg_binding;
 pub(crate) use integer::u128_term;
 pub(crate) use iterator::ByteOrder;
-pub(crate) use relevant_item::{LoopContractStep, LoopProofTarget, RelevantItem};
+pub(crate) use relevant_item::{LoopContractStep, LoopProofTarget, LoopResult, RelevantItem};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};

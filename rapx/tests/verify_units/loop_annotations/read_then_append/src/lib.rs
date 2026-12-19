@@ -10,8 +10,8 @@ unsafe fn require_array(_buf: &[MaybeUninit<u32>; 4]) {}
 pub fn read_then_append(buf: &mut [MaybeUninit<u32>; 4]) {
     buf[0] = MaybeUninit::new(42);
     let mut i = 1;
-    #[rapx::loops::invariant(1 <= i, i <= 4, Init(buf, u32, i))]
-    #[rapx::loops::ensures(Init(buf, u32, 4))]
+    #[rapx::loops::entry(1 <= i, i <= 4, Init(buf, u32, i))]
+    #[rapx::loops::exits(Init(buf, u32, 4))]
     while i < 4 {
         let previous = *unsafe { buf[i - 1].assume_init_ref() };
         buf[i] = MaybeUninit::new(previous);

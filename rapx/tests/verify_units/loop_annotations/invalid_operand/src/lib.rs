@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 
 pub fn invalid_operand(mut i: i32) {
-    #[rapx::loops::invariant(i + 1 <= 4)]
+    #[rapx::loops::entry(i + 1 <= 4)]
     while i < 4 {
         i += 1;
     }

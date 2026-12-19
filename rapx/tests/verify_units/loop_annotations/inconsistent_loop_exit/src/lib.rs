@@ -8,7 +8,7 @@ unsafe fn require_zero(_value: usize) {}
 #[rapx::verify]
 pub fn inconsistent_loop_exit(rounds: usize) {
     let mut i = 0;
-    #[rapx::loops::ensures(i > i)]
+    #[rapx::loops::exits(i > i)]
     while i < rounds {
         i += 1;
     }

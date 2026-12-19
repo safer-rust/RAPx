@@ -1,10 +1,9 @@
 //! Source annotations on Rust `while`, `loop` and `for` expressions.
 //!
-//! `rapx::loops::requires` describes the first entry, `rapx::loops::invariant`
-//! the loop head on entry and on each backedge, and `rapx::loops::ensures`
-//! normal exits including `break`. Examples:
-//! `#[rapx::loops::invariant(i <= limit, ValidNum(value == i))]`
-//! `#[rapx::loops::ensures(Init(buf, u32, N))]`
+//! `rapx::loops::entry` holds at the loop head on first entry and on every
+//! backedge. `rapx::loops::exits` gives the default postconditions. With the
+//! `exits()` marker, `rapx::loops::exit` on a break replaces that default
+//! for its exit. The older spellings `invariant` and `ensures` are aliases.
 //! Numeric operands are names or unsuffixed integer literals.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
@@ -30,17 +29,21 @@ pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum LoopAnnotationKind {
-    Requires,
+    RemovedRequires,
     Invariant,
     Ensures,
+    EnsuresExits,
+    EnsuresExit,
 }
 
 impl std::fmt::Display for LoopAnnotationKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Requires => "requires",
+            Self::RemovedRequires => "requires",
             Self::Invariant => "invariant",
             Self::Ensures => "ensures",
+            Self::EnsuresExits => "exits",
+            Self::EnsuresExit => "exit",
         })
     }
 }
@@ -51,8 +54,9 @@ impl std::fmt::Display for LoopAnnotationKind {
 pub(crate) struct LoopAnnotation<'tcx> {
     pub span: Span,
     pub name: LoopAnnotationKind,
-    /// Source extent of a plain `loop` or `while`, including its break arms.
+    /// Source extent used to identify the loop's normal exits.
     pub loop_span: Option<Span>,
+    pub break_span: Option<Span>,
     pub properties: Vec<Property<'tcx>>,
 }
 
@@ -128,12 +132,33 @@ fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>
         return None;
     }
     let name = match clause.ident.to_string().as_str() {
-        "requires" => LoopAnnotationKind::Requires,
-        "invariant" => LoopAnnotationKind::Invariant,
-        "ensures" => LoopAnnotationKind::Ensures,
+        "requires" => {
+            return Some((
+                LoopAnnotationKind::RemovedRequires,
+                Err(syn::Error::new_spanned(
+                    attr,
+                    "loop requires was removed; entry applies at every visit to the loop head",
+                )),
+            ));
+        }
+        "invariant" | "entry" => LoopAnnotationKind::Invariant,
+        "ensures" | "exits" => LoopAnnotationKind::Ensures,
+        "exit" => LoopAnnotationKind::EnsuresExit,
         _ => return None,
     };
-    Some((name, parse_predicates(&attr)))
+    if clause.ident == "exits"
+        && matches!(&attr.meta, Meta::List(list)
+            if matches!(list.delimiter, MacroDelimiter::Paren(_)) && list.tokens.is_empty())
+    {
+        return Some((LoopAnnotationKind::EnsuresExits, Ok(Vec::new())));
+    }
+    let terms = parse_predicates(&attr);
+    if name == LoopAnnotationKind::Ensures
+        && matches!(terms.as_deref(), Ok([Expr::Path(path)]) if path.qself.is_none() && path.path.is_ident("exits"))
+    {
+        return Some((LoopAnnotationKind::EnsuresExits, Ok(Vec::new())));
+    }
+    Some((name, terms))
 }
 
 fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<Expr>> {

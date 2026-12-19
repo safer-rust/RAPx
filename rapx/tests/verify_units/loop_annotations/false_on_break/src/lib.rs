@@ -3,8 +3,8 @@
 
 pub fn false_on_break(stop: bool) -> usize {
     let mut i = 0;
-    #[rapx::loops::invariant(i <= 3)]
-    #[rapx::loops::ensures(i == 3)]
+    #[rapx::loops::entry(i <= 3)]
+    #[rapx::loops::exits(i == 3)]
     while i < 3 {
         if stop {
             break;

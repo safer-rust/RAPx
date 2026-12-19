@@ -17,7 +17,7 @@ unsafe fn lookup(slot: usize) -> u8 {
 pub fn class_after_word(n: usize) -> u8 {
     let mut seen = 0usize;
     let mut slot = 0usize;
-    #[rapx::loops::invariant(slot < 32)]
+    #[rapx::loops::entry(slot < 32)]
     while seen < n {
         slot = if slot == 31 { 0 } else { slot + 1 };
         seen += 1;
