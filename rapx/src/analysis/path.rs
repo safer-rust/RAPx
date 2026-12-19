@@ -47,9 +47,7 @@ pub fn format_path_annotated(path: &[usize], graph: &PathGraph<'_>) -> String {
 /// prefixes — if two paths `[0,1,2,5]` and `[0,1,2,6]` are both inserted,
 /// blocks 0→1→2 are stored once and branch at block 2.
 ///
-/// Each node is a [`PathNode`]; a node with `is_path_end == true` marks the
-/// end of a complete path that exists in the tree.  The `len` field tracks
-/// the number of complete paths stored.
+/// Each [`PathNode`] with `is_path_end == true` marks the end of a stored path.
 ///
 /// # Invariants
 /// - All paths inserted into a given tree start with the same root block
@@ -58,6 +56,7 @@ pub fn format_path_annotated(path: &[usize], graph: &PathGraph<'_>) -> String {
 ///   retain structural CFG paths and check feasibility in the symbolic VM.
 #[derive(Debug, Clone)]
 pub struct PathTree {
+    /// First node shared by all stored paths, if any.
     root: Option<PathNode>,
     /// Maps global block IDs in inlined paths to (function, local MIR block index).
     inline_block_mapping: Vec<(DefId, usize)>,
@@ -65,12 +64,13 @@ pub struct PathTree {
     call_bindings: FxHashMap<usize, CallBinding>,
     /// Parent entry block of each callee entry block.
     call_parents: FxHashMap<usize, usize>,
-    /// Caller blocks whose callee paths were composed into the tree.
+    /// Call-site blocks indexed for inlining.
     expanded_call_blocks: FxHashSet<usize>,
-    /// Set when enumeration stopped at a path or depth limit, so the tree
-    /// holds only some of the paths.
+    /// Whether a path, depth, or time limit cut path generation short.
     truncated: bool,
+    /// Whether the loop repeat bound prevented further expansion.
     loop_bounded: bool,
+    /// Whether trait dispatch was limited to the enumerated implementations.
     trait_impl_limited: bool,
 }
 
