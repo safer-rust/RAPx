@@ -12,7 +12,7 @@
 //!        (sinks)                 (repeat plan)             (paths + checks)
 //! ```
 //!
-//! The normal verifier is path-bounded: `PathExtractor` receives a numeric
+//! The normal verifier is path-bounded: `PathInliner` receives a numeric
 //! `allow_repeat` and enumerates only that many extra SCC postfix repetitions.
 //! In auto mode, this module chooses that number from MIR structure instead of
 //! from an already-failed tag-specific retry loop.

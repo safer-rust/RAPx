@@ -42,9 +42,11 @@ pub(crate) type CalleeBodies<'tcx> = FxHashMap<DefId, &'tcx Body<'tcx>>;
 /// Entry-local paths and truncation flags for one fixed body and repeat limit.
 type CalleePathCache = FxHashMap<usize, (Rc<Vec<Vec<usize>>>, bool)>;
 
+/// Builds verification paths by expanding selected calls into callee paths.
+///
 /// Reuses a function's CFG, SCCs, and call index across checkpoint searches.
 /// Each search keeps its own coverage targets, terminal block, and path budget.
-pub(crate) struct PathExtractor<'tcx> {
+pub(crate) struct PathInliner<'tcx> {
     config: Rc<VerifyConfig>,
     def_id: DefId,
     allow_repeat: usize,
@@ -56,7 +58,7 @@ pub(crate) struct PathExtractor<'tcx> {
     callee_paths: CalleePathCache,
 }
 
-impl<'tcx> PathExtractor<'tcx> {
+impl<'tcx> PathInliner<'tcx> {
     pub(crate) fn new_with_body(
         tcx: TyCtxt<'tcx>,
         config: Rc<VerifyConfig>,
@@ -318,7 +320,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
 /// represented as an ordered sequence of MIR basic blocks.
 ///
 /// Built by the [`BackwardSlicer`](super::slicer::BackwardSlicer) from the
-/// [`PathTree`] produced by [`PathExtractor`].
+/// [`PathTree`] produced by [`PathInliner`].
 ///
 /// The VM checks whether each composed path is reachable.
 #[derive(Clone, Debug)]

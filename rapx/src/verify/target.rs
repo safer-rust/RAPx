@@ -53,7 +53,7 @@ use std::rc::Rc;
 
 use super::{
     config::VerifyConfig,
-    path::{CalleeBodies, PathExtractor},
+    path::{CalleeBodies, PathInliner},
     trait_ensurance::{
         MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind, build_marker_trait_obligations,
         marker_trait_kind,
@@ -1536,7 +1536,7 @@ impl<'tcx> PrepareTargets<'tcx> {
             return path_map;
         }
 
-        let tree = PathExtractor::new_with_body(
+        let tree = PathInliner::new_with_body(
             self.tcx,
             Rc::clone(&self.config),
             target.def_id,

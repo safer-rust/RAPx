@@ -30,7 +30,7 @@ use super::{
     TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
-    path::PathExtractor,
+    path::PathInliner,
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
     slicer::BackwardSlicer,
     target::FunctionTarget,
@@ -73,7 +73,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         config: Rc<VerifyConfig>,
         budget: TargetTimeBudget,
     ) -> Self {
-        let mut extractor = PathExtractor::new_with_body(
+        let mut inliner = PathInliner::new_with_body(
             tcx,
             config,
             target.def_id,
@@ -82,14 +82,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             target.callee_bodies.clone(),
             Some(budget),
         );
-        Self::from_extractor(tcx, target, None, &mut extractor)
+        Self::from_inliner(tcx, target, None, &mut inliner)
     }
 
-    fn from_extractor(
+    fn from_inliner(
         tcx: TyCtxt<'tcx>,
         target: &'target FunctionTarget<'tcx>,
         checkpoint: Option<&Checkpoint<'tcx>>,
-        extractor: &mut PathExtractor<'tcx>,
+        inliner: &mut PathInliner<'tcx>,
     ) -> Self {
         let locations = checkpoint.map_or_else(
             || {
@@ -109,7 +109,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             })
             .map(|checkpoint| checkpoint.block.as_usize());
         let (path_tree, callee_bodies, entry_bodies) =
-            extractor.run_with_bodies(&locations, terminal_target);
+            inliner.run_with_bodies(&locations, terminal_target);
         Self {
             tcx,
             target,
@@ -135,7 +135,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits) {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
-        let mut extractor = None;
+        let mut inliner = None;
         let checkpoint_count = target.all_checkpoints().count();
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
             if cache.budget.expired() {
@@ -152,8 +152,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 checkpoint_count,
                 checkpoint.block.as_usize(),
             ));
-            let extractor = extractor.get_or_insert_with(|| {
-                PathExtractor::new_with_body(
+            let inliner = inliner.get_or_insert_with(|| {
+                PathInliner::new_with_body(
                     tcx,
                     Rc::clone(&config),
                     target.def_id,
@@ -166,7 +166,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             if cache.budget.expired() {
                 break;
             }
-            let verifier = Self::from_extractor(tcx, target, Some(checkpoint), extractor);
+            let verifier = Self::from_inliner(tcx, target, Some(checkpoint), inliner);
             limits.merge(verifier.limits());
             if cache.budget.expired() {
                 break;
