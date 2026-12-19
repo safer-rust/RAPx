@@ -273,7 +273,7 @@ impl<'tcx> Visitor<'tcx> for UnsafeApis<'tcx> {
         if !expr.span.from_expansion()
             && let Some((api, replacement)) = self.suggestion(expr)
         {
-            super::report_source_span(
+            super::diagnostics::report_source_span(
                 self.tcx,
                 &format!(
                     "[deslopify] {} can replace {api} with a safe API",
