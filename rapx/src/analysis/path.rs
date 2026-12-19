@@ -59,9 +59,8 @@ pub fn format_path_annotated(path: &[usize], graph: &PathGraph<'_>) -> String {
 #[derive(Debug, Clone)]
 pub struct PathTree {
     root: Option<PathNode>,
-    len: usize,
-    /// Per-block function ownership for composed verification paths.
-    block_fn: Vec<(DefId, usize)>,
+    /// Maps global block IDs in inlined paths to (function, local MIR block index).
+    inlined_block: Vec<(DefId, usize)>,
     /// Argument and return bindings for callee entry blocks.
     call_bindings: FxHashMap<usize, CallBinding>,
     /// Parent entry block of each callee entry block.
@@ -106,8 +105,7 @@ impl PathTree {
     pub fn new() -> Self {
         PathTree {
             root: None,
-            len: 0,
-            block_fn: Vec::new(),
+            inlined_block: Vec::new(),
             call_bindings: FxHashMap::default(),
             call_parents: FxHashMap::default(),
             expanded_call_blocks: FxHashSet::default(),
@@ -115,10 +113,6 @@ impl PathTree {
             loop_bounded: false,
             trait_impl_limited: false,
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
     }
 
     pub fn is_truncated(&self) -> bool {
@@ -146,12 +140,12 @@ impl PathTree {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.root.is_none()
     }
 
     pub fn filter_paths(&self, keep: impl Fn(&[usize]) -> bool) -> Self {
         let mut filtered = Self::new();
-        filtered.block_fn = self.block_fn.clone();
+        filtered.inlined_block = self.inlined_block.clone();
         filtered.call_bindings = self.call_bindings.clone();
         filtered.call_parents = self.call_parents.clone();
         filtered.expanded_call_blocks = self.expanded_call_blocks.clone();
@@ -178,7 +172,7 @@ impl PathTree {
         parents: FxHashMap<usize, usize>,
         expanded_calls: FxHashSet<usize>,
     ) {
-        self.block_fn = map;
+        self.inlined_block = map;
         self.call_bindings = bindings;
         self.call_parents = parents;
         self.expanded_call_blocks = expanded_calls;
@@ -187,12 +181,12 @@ impl PathTree {
     /// Resolve `block` to `(def_id, local_index)`, or `None` for single-function
     /// trees (where `block` is already a local index of the single function).
     pub fn block_fn_of(&self, block: usize) -> Option<(DefId, usize)> {
-        self.block_fn.get(block).copied()
+        self.inlined_block.get(block).copied()
     }
 
     /// All `(def_id, local_index)` entries, indexed by global block number.
     pub fn block_fns(&self) -> &[(DefId, usize)] {
-        &self.block_fn
+        &self.inlined_block
     }
 
     /// Argument and return binding for a callee entry block.
@@ -220,19 +214,13 @@ impl PathTree {
         match &mut self.root {
             None => {
                 self.root = Some(PathNode::from_path(path));
-                self.len = 1;
                 true
             }
             Some(root) => {
                 if root.block != path[0] {
                     return false;
                 }
-                if Self::insert_into(root, &path[1..]) {
-                    self.len += 1;
-                    true
-                } else {
-                    false
-                }
+                Self::insert_into(root, &path[1..])
             }
         }
     }
@@ -314,7 +302,7 @@ impl PathTree {
     /// still resolves inlined-callee blocks.
     pub fn subtree_to(&self, target_block: usize) -> PathTree {
         let mut sub = PathTree::new();
-        sub.block_fn = self.block_fn.clone();
+        sub.inlined_block = self.inlined_block.clone();
         sub.call_bindings = self.call_bindings.clone();
         sub.call_parents = self.call_parents.clone();
         sub.expanded_call_blocks = self.expanded_call_blocks.clone();

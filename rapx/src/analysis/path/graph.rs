@@ -1808,6 +1808,7 @@ impl ConstraintHash {
 pub struct PathEnumerator<'g, 'tcx> {
     graph: &'g PathGraph<'tcx>,
     path_limit: usize,
+    path_count: usize,
     time_budget: Option<TargetTimeBudget>,
     scc_paths: FxHashMap<(usize, usize), (Rc<Vec<SccPath>>, bool)>,
     loop_bounded: bool,
@@ -1824,6 +1825,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         PathEnumerator {
             graph,
             path_limit: crate::limit::PATH_LIMIT,
+            path_count: 0,
             time_budget: None,
             scc_paths: FxHashMap::default(),
             loop_bounded: false,
@@ -1869,15 +1871,16 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         }
         let limit = self.path_limit;
         if self.coverage_targets.is_empty() {
-            tree.len() >= limit
+            self.path_count >= limit
         } else {
             self.covered_prefixes.len() >= limit.saturating_mul(self.coverage_targets.len())
-                || tree.len() >= limit.saturating_mul(128)
+                || self.path_count >= limit.saturating_mul(128)
         }
     }
 
     fn record_path(&mut self, tree: &mut PathTree, path: &[usize]) {
         if tree.insert(path) {
+            self.path_count += 1;
             for (index, block) in path.iter().enumerate() {
                 if self.coverage_targets.contains(block) {
                     self.covered_prefixes.insert(path[..=index].to_vec());
@@ -1905,6 +1908,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
 
     pub(crate) fn enumerate_paths_from(&mut self, start: usize, postfix_repeat: usize) -> PathTree {
         let mut tree = PathTree::new();
+        self.path_count = 0;
         self.loop_bounded = false;
 
         if start >= self.graph.cfg.blocks.len() {

@@ -245,28 +245,33 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             }
         }
         let mut result = PathTree::new();
+        let mut path_count = 0;
         let mut pending = Vec::new();
         // The first round takes one composed path from each caller path.
         // Expand only the caller paths this round actually reaches.
         let mut ordered = ordered.into_iter();
-        while result.len() < self.limit && !self.budget.is_some_and(TargetTimeBudget::expired) {
+        while path_count < self.limit && !self.budget.is_some_and(TargetTimeBudget::expired) {
             let Some(path) = ordered.next() else { break };
             let mut paths = VecDeque::from(self.expand(&path, plan));
-            if let Some(first) = paths.pop_front() {
-                result.insert(&first);
+            if let Some(first) = paths.pop_front()
+                && result.insert(&first)
+            {
+                path_count += 1;
             }
             if !paths.is_empty() {
                 pending.push(paths);
             }
         }
-        while result.len() < self.limit && !self.budget.is_some_and(TargetTimeBudget::expired) {
+        while path_count < self.limit && !self.budget.is_some_and(TargetTimeBudget::expired) {
             let mut progress = false;
             for paths in &mut pending {
                 if let Some(path) = paths.pop_front() {
-                    result.insert(&path);
+                    if result.insert(&path) {
+                        path_count += 1;
+                    }
                     progress = true;
                 }
-                if result.len() >= self.limit {
+                if path_count >= self.limit {
                     break;
                 }
             }
