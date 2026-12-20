@@ -1,0 +1,344 @@
+//! Induction over a private Range<usize> iterator and its constant bounds.
+
+use itertools::Itertools;
+use rustc_middle::{
+    mir::{
+        AggregateKind, BasicBlock, Body, BorrowKind, Const, Local, Location, Operand,
+        ProjectionElem, Rvalue, StatementKind, TerminatorKind,
+        visit::{PlaceContext, Visitor},
+    },
+    ty::{ConstKind, TyKind},
+};
+use z3::ast::{Bool, Int};
+
+use crate::{
+    analysis::path::graph::PathGraph,
+    compat::{FxHashSet, MirTerminatorExt as _},
+    contract::{ContractExpr, Property, PropertyArg, PropertyKind},
+    def_ids::lang_api::{self, LangItem},
+    proof::{
+        cache::PropertyCache,
+        query::{PredicateProof, prove_predicate},
+        replay::ProofGoal,
+    },
+    verify::report::CheckResult,
+    vm::{LoopProofTarget, VmExecutor, state::VmValue},
+};
+
+use super::{LoopProofStatus, LoopRegion, LoopVerifier};
+
+impl<'tcx> LoopVerifier<'_, 'tcx> {
+    pub(super) fn prove_range_invariant(
+        &mut self,
+        target: &LoopProofTarget,
+        invariants: &[Property<'tcx>],
+    ) -> Option<LoopProofStatus> {
+        let ty = self.graph.tcx().types.usize;
+        let RangeIterator {
+            local: iterator,
+            start,
+            end,
+        } = RangeIterator::recognize(self.graph, target.header)?;
+
+        let mut predicates = Vec::new();
+        let mut reads_start = false;
+        for property in invariants {
+            let [PropertyArg::Predicates(preds)] = property.args() else {
+                return None;
+            };
+            if property.kind() != Some(PropertyKind::ValidNum) {
+                return None;
+            }
+            for predicate in preds {
+                for expr in [&predicate.lhs, &predicate.rhs] {
+                    match expr {
+                        ContractExpr::Const(_) | ContractExpr::ConstParam { .. } => {}
+                        ContractExpr::Place(place)
+                            if place.base.to_local() == iterator
+                                && place.plain_field_path().as_deref() == Some(&[0]) =>
+                        {
+                            reads_start = true;
+                        }
+                        _ => return None,
+                    }
+                }
+                predicates.push(predicate);
+            }
+        }
+        if !reads_start {
+            return None;
+        }
+
+        let goal = self.cache.states_for(ProofGoal {
+            items: Vec::new(),
+            entry_facts: Vec::new(),
+        });
+        let (initial, _) = goal.iter().exactly_one().ok()?;
+        let mut state = initial.clone();
+        let start = const_bound(&state, start)?;
+        let end = const_bound(&state, end)?;
+        for term in [&start, &end] {
+            state.constrain_integer_input(term, ty);
+        }
+        let set_start = |state: &mut VmExecutor<'tcx>, term| {
+            let mut value = VmValue::new(term, ty);
+            value.facts.init = true;
+            state.write_local_path(iterator, vec![0], value);
+        };
+        let holds = |state: &VmExecutor<'tcx>| {
+            let conditions = predicates
+                .iter()
+                .map(|pred| state.eval_predicate_as_bool(pred))
+                .collect::<Option<Vec<_>>>()?;
+            let proof = prove_predicate(state, &Bool::and(&conditions), &PropertyCache::default());
+            Some(matches!(proof, PredicateProof::Checked(result) if result.is_proved()))
+        };
+
+        set_start(&mut state, start);
+        if !holds(&state)? {
+            return None;
+        }
+        let index = state.fresh_integer_input("range_start", ty);
+        set_start(&mut state, index.clone());
+        for pred in &predicates {
+            let condition = state.eval_predicate_as_bool(pred)?;
+            state.push_path_constraint(condition);
+        }
+        // On Some, next increments start and cannot overflow because start < end.
+        // On None, next leaves start unchanged.
+        let next = index.lt(&end).ite(&(&index + Int::from_u64(1)), &index);
+        set_start(&mut state, next);
+        if !holds(&state)? || self.cache.budget.expired() {
+            return None;
+        }
+
+        for property in invariants {
+            for (phase, description) in [
+                ("first entry", "range initialization"),
+                ("backedge", "range iterator step"),
+            ] {
+                self.record(
+                    target,
+                    phase,
+                    description.into(),
+                    property,
+                    CheckResult::ProvedByRule,
+                );
+            }
+        }
+        Some(LoopProofStatus {
+            invariant: true,
+            ..LoopProofStatus::default()
+        })
+    }
+}
+
+/// The range bounds and the only local that Iterator::next mutates.
+struct RangeIterator<'a, 'tcx> {
+    local: Local,
+    start: &'a Operand<'tcx>,
+    end: &'a Operand<'tcx>,
+}
+
+impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
+    fn recognize(graph: &'a PathGraph<'tcx>, header: BasicBlock) -> Option<Self> {
+        let body = graph.cfg.body();
+        let tcx = graph.tcx();
+        let data = &body.basic_blocks[header];
+        let TerminatorKind::Call {
+            func,
+            args,
+            target: Some(_),
+            ..
+        } = &data.rapx_terminator().kind
+        else {
+            return None;
+        };
+        let [receiver] = &args[..] else { return None };
+        if !lang_api::matches(tcx, func.const_fn_def()?.0, LangItem::IteratorNext) {
+            return None;
+        }
+
+        // Trace the receiver back through rustc's reborrows to the iterator.
+        let mut private = PrivateIterator::default();
+        private.locations.insert(Location {
+            block: header,
+            statement_index: data.statements.len(),
+        });
+        let mut iterator = receiver.node.place()?.as_local()?;
+        let mut reborrow = false;
+        let mut before = data.statements.len();
+        loop {
+            if !private.locals.insert(iterator) {
+                return None;
+            }
+            let (loc, value) = assignment(body, iterator)?;
+            if loc.block != header || loc.statement_index >= before {
+                return None;
+            }
+            let Rvalue::Ref(_, BorrowKind::Mut { .. }, source) = value else {
+                return None;
+            };
+            private.locations.insert(loc);
+            before = loc.statement_index;
+            iterator = source.local;
+            match &source.projection[..] {
+                [] => break,
+                [ProjectionElem::Deref] if !reborrow => reborrow = true,
+                _ => return None,
+            }
+        }
+        let TyKind::Adt(adt, args) = body.local_decls[iterator].ty.kind() else {
+            return None;
+        };
+        let ty = tcx.types.usize;
+        if !lang_api::matches(tcx, adt.did(), LangItem::Range) || args.type_at(0) != ty {
+            return None;
+        }
+
+        // Follow the iterator's definition through IntoIterator and its input.
+        let (init, value) = assignment(body, iterator)?;
+        let Rvalue::Use(source, ..) = value else {
+            return None;
+        };
+        let converted = source.place()?.as_local()?;
+        let (conversion, destination, input) = body
+            .basic_blocks
+            .iter_enumerated()
+            .filter_map(|(block, data)| {
+                let TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(destination_block),
+                    ..
+                } = &data.rapx_terminator().kind
+                else {
+                    return None;
+                };
+                let [input] = &args[..] else { return None };
+                (destination.as_local() == Some(converted)
+                    && lang_api::matches(tcx, func.const_fn_def()?.0, LangItem::IntoIterIntoIter))
+                .then_some((
+                    Location {
+                        block,
+                        statement_index: data.statements.len(),
+                    },
+                    *destination_block,
+                    input.node.place()?.as_local()?,
+                ))
+            })
+            .exactly_one()
+            .ok()?;
+        let (source, value) = assignment(body, input)?;
+        let Rvalue::Aggregate(kind, operands) = value else {
+            return None;
+        };
+        if !matches!(&**kind, AggregateKind::Adt(id, ..) if *id == adt.did()) {
+            return None;
+        }
+        let (start, end) = operands.iter().collect_tuple()?;
+        let dominators = body.basic_blocks.dominators();
+        let region = LoopRegion::new(graph, header)?;
+        if [source, conversion, init]
+            .iter()
+            .any(|loc| loc.block == header || region.blocks.contains(&loc.block.as_usize()))
+            || !dominators.is_reachable(header)
+            || !dominators.dominates(source.block, conversion.block)
+            || !dominators.dominates(destination, init.block)
+            || !dominators.dominates(conversion.block, init.block)
+            || !dominators.dominates(init.block, header)
+        {
+            return None;
+        }
+
+        for local in [iterator, converted, input] {
+            if !private.locals.insert(local) || local.as_usize() <= body.arg_count {
+                return None;
+            }
+        }
+        private.locations.extend([source, conversion, init]);
+        // The body can execute arbitrary operations, but no other MIR operation
+        // may observe or change the iterator or any of its temporary aliases.
+        private.visit_body(body);
+        if private.escapes {
+            return None;
+        }
+
+        Some(Self {
+            local: iterator,
+            start,
+            end,
+        })
+    }
+}
+
+fn assignment<'a, 'tcx>(
+    body: &'a Body<'tcx>,
+    local: Local,
+) -> Option<(Location, &'a Rvalue<'tcx>)> {
+    body.basic_blocks
+        .iter_enumerated()
+        .flat_map(|(block, data)| {
+            data.statements
+                .iter()
+                .enumerate()
+                .filter_map(move |(statement_index, statement)| {
+                    let StatementKind::Assign(assign) = &statement.kind else {
+                        return None;
+                    };
+                    (assign.0.as_local() == Some(local)).then_some((
+                        Location {
+                            block,
+                            statement_index,
+                        },
+                        &assign.1,
+                    ))
+                })
+        })
+        .exactly_one()
+        .ok()
+}
+
+fn const_bound<'tcx>(state: &VmExecutor<'tcx>, operand: &Operand<'tcx>) -> Option<Int> {
+    let Operand::Constant(constant) = operand else {
+        return None;
+    };
+    if let Const::Ty(_, value) = constant.const_
+        && let ConstKind::Param(param) = value.kind()
+    {
+        return state.eval_contract_expr_simple(&ContractExpr::ConstParam {
+            index: param.index,
+            name: param.name.to_string(),
+        });
+    }
+    Some(state.value_of_operand(operand).z3_term)
+}
+
+#[derive(Default)]
+struct PrivateIterator {
+    locals: FxHashSet<Local>,
+    locations: FxHashSet<Location>,
+    escapes: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for PrivateIterator {
+    fn visit_local(&mut self, local: Local, _: PlaceContext, location: Location) {
+        self.escapes |= self.locals.contains(&local) && !self.locations.contains(&location);
+    }
+
+    fn visit_statement(
+        &mut self,
+        statement: &rustc_middle::mir::Statement<'tcx>,
+        location: Location,
+    ) {
+        if !matches!(
+            statement.kind,
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_)
+        ) {
+            self.super_statement(statement, location);
+        }
+    }
+
+    fn visit_var_debug_info(&mut self, _: &rustc_middle::mir::VarDebugInfo<'tcx>) {}
+}

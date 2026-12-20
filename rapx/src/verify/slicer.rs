@@ -29,7 +29,7 @@ use crate::limit::TargetTimeBudget;
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation};
 use crate::verify::{
-    loop_contract::LoopPlan,
+    loops::contract::LoopPlan,
     path::{CalleeBodies, EntryBodies},
 };
 

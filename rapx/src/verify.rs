@@ -12,8 +12,7 @@ mod conditional_ensures;
 pub(crate) mod config;
 mod display;
 mod function_verifier;
-pub(crate) mod loop_contract;
-mod loop_handling;
+pub(crate) mod loops;
 mod marker_trait;
 mod path;
 mod progress;
@@ -39,7 +38,10 @@ use self::{
         print_contracts_debug,
     },
     function_verifier::FunctionVerifier,
-    loop_handling::LoopSensitivityAnalyzer,
+    loops::{
+        LoopSensitivityAnalyzer,
+        contract::{LoopProofStatuses, verify_loop_contracts},
+    },
     marker_trait::MarkerTraitVerifier,
     progress::VerifyProgress,
     report::{CheckResult, PropertyCheckResult, VerificationLimits},
@@ -92,7 +94,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         max_repeat: usize,
         budget: TargetTimeBudget,
         progress: &VerifyProgress,
-        proofs: loop_contract::LoopProofStatuses,
+        proofs: LoopProofStatuses,
         all_results: &mut Vec<PropertyCheckResult<'tcx>>,
         limits: &mut VerificationLimits,
     ) {
@@ -138,11 +140,11 @@ impl<'tcx> VerifyDriver<'tcx> {
         }
         let (mut all_results, proofs) =
             if target.loop_annotations.is_empty() && loop_errors.is_empty() {
-                (Vec::new(), loop_contract::LoopProofStatuses::default())
+                (Vec::new(), LoopProofStatuses::default())
             } else {
                 progress.set_phase("checking loop contracts");
                 with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-                    loop_contract::verify_loop_contracts(
+                    verify_loop_contracts(
                         self.tcx,
                         target,
                         loop_errors,

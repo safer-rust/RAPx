@@ -9,7 +9,7 @@ unsafe fn require_initialized(_buf: &[MaybeUninit<u32>; 4]) {}
 #[rapx::verify]
 #[rapx::requires(Init(buf, u32, 4))]
 pub fn break_overwrites_tail(buf: &mut [MaybeUninit<u32>; 4], stop: bool, mut rounds: usize) {
-    #[rapx::loops::exits(Init(buf, u32, 3))]
+    #[rapx::loops::ensures(Init(buf, u32, 3))]
     while rounds > 0 {
         if stop {
             buf[3] = MaybeUninit::uninit();

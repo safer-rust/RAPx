@@ -3,7 +3,7 @@
 
 pub fn false_on_continue(stop: bool) -> usize {
     let mut i = 0;
-    #[rapx::loops::entry(i <= 3)]
+    #[rapx::loops::invariant(i <= 3)]
     while i < 3 {
         if stop {
             i += 2;

@@ -10,7 +10,7 @@ unsafe fn require_initialized_slice(_buf: &[MaybeUninit<u32>], _len: usize) {}
 pub fn full_slice(buf: &mut [MaybeUninit<u32>]) {
     let len = buf.len();
     let mut i = 0;
-    #[rapx::loops::exits(i == len, Init(buf, u32, i))]
+    #[rapx::loops::ensures(i == len, Init(buf, u32, i))]
     while i < len {
         buf[i] = MaybeUninit::new(42);
         i += 1;

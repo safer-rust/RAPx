@@ -3,7 +3,7 @@
 use crate::analysis::path::graph::{PathEnumerator, PathGraph};
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::limit::{self, TargetTimeBudget};
-use crate::verify::loop_contract::LoopPlan;
+use crate::verify::loops::contract::LoopPlan;
 use rustc_middle::mir::{BasicBlock, Body, START_BLOCK};
 
 pub(super) struct TargetPrefix {

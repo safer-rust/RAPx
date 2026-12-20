@@ -20,8 +20,8 @@ fn foo1(input: &[u8]) {
 
 pub fn proved_loop_exit(skip: bool, data: &[u8; 1]) -> u8 {
     let mut i = if skip { 80 } else { 0 };
-    #[rapx::loops::entry(i <= 80)]
-    #[rapx::loops::exits(i == 80)]
+    #[rapx::loops::invariant(i <= 80)]
+    #[rapx::loops::ensures(i == 80)]
     while i < 80 {
         i += 1;
     }
@@ -38,8 +38,8 @@ pub fn unannotated_loop_exit(skip: bool, data: &[u8; 1]) -> u8 {
 
 #[rapx::requires(ValidNum(i <= 80))]
 pub fn exit_requires_caller_contract(mut i: usize, data: &[u8; 1]) -> u8 {
-    #[rapx::loops::entry(i <= 80)]
-    #[rapx::loops::exits(i == 80)]
+    #[rapx::loops::invariant(i <= 80)]
+    #[rapx::loops::ensures(i == 80)]
     while i < 80 {
         i += 1;
     }
@@ -48,8 +48,8 @@ pub fn exit_requires_caller_contract(mut i: usize, data: &[u8; 1]) -> u8 {
 
 pub fn loop_exit_with_cutoff(skip_first: bool, skip_second: bool, data: &[u8; 1]) -> u8 {
     let mut i = if skip_first { 80 } else { 0 };
-    #[rapx::loops::entry(i <= 80)]
-    #[rapx::loops::exits(i == 80)]
+    #[rapx::loops::invariant(i <= 80)]
+    #[rapx::loops::ensures(i == 80)]
     while i < 80 {
         i += 1;
     }

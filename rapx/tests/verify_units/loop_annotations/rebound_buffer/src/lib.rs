@@ -18,7 +18,7 @@ pub fn rebound_buffer<'a>(
         buf = alternate;
     }
     let mut i = 0;
-    #[rapx::loops::entry(Init(buf, u32, 3))]
+    #[rapx::loops::invariant(Init(buf, u32, 3))]
     while i < rounds {
         unsafe { require_initialized(buf) };
         i += 1;

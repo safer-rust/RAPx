@@ -30,7 +30,7 @@ use super::{
     TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::VerifyConfig,
-    loop_contract::LoopProofStatuses,
+    loops::contract::LoopProofStatuses,
     path::PathInliner,
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
     slicer::BackwardSlicer,
@@ -199,7 +199,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
         }
-        limits.assumed_loop_contract |= cache.used_range_invariant;
+        limits.assumed_loop_contract |= cache.assumed_range_invariant;
         (results, limits)
     }
 

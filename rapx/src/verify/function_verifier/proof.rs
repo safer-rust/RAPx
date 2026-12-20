@@ -215,9 +215,15 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     && let Some(checks) =
                         self.check_range_goal(cache, checkpoint, &goal, header, &bound)
                 {
-                    cache.used_range_invariant = true;
-                    let label =
-                        format!("{description} (symbolic index, assumed invariant at {header:?})");
+                    let proved = cache
+                        .loop_proofs
+                        .get(&header)
+                        .is_some_and(|proof| proof.invariant);
+                    cache.assumed_range_invariant |= !proved;
+                    let evidence = if proved { "proved" } else { "assumed" };
+                    let label = format!(
+                        "{description} (symbolic index, {evidence} invariant at {header:?})"
+                    );
                     for ((index, _), result) in selected.iter().zip(checks) {
                         path_results[*index] = Some((result, label.clone()));
                     }

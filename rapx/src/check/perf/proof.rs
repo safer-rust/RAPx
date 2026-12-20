@@ -11,7 +11,7 @@ use crate::{
         query::PredicateProof,
         replay::{ProofGoal, VmCache},
     },
-    verify::loop_contract::{LoopPlan, LoopProofStatuses, prove_loop_contracts},
+    verify::loops::contract::{LoopPlan, LoopProofStatuses, prove_loop_contracts},
     vm::{RelevantItem, VmExecutor, outcome::ExecutionStatus},
 };
 use rustc_hir::def_id::DefId;

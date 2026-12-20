@@ -1,6 +1,8 @@
 //! Independent induction over supported loops. A proof uses the body and its
 //! incoming edges, yielding facts the checkpoint pass can use.
 
+mod range;
+
 use rustc_middle::{
     mir::{
         BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem, Rvalue,
@@ -175,6 +177,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             def_id: self.graph.def_id(),
             header,
         };
+        if exits.is_empty()
+            && !separate
+            && let Some(status) = self.prove_range_invariant(&induction, &invariants)
+        {
+            return status;
+        }
         if separate
             && exit_contracts.as_ref().is_none_or(|contracts| {
                 contracts

@@ -7,7 +7,7 @@ unsafe fn require_zero(_value: usize) {}
 #[rapx::verify]
 pub fn two_breaks(stop: bool) {
     let mut value = 2;
-    #[rapx::loops::exits(value == 0)]
+    #[rapx::loops::ensures(value == 0)]
     loop {
         if stop {
             value = 0;

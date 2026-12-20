@@ -7,7 +7,7 @@ unsafe fn require_zero(_value: usize) {}
 #[rapx::verify]
 pub fn checkpoint_before_break(stop: bool, mut rounds: usize) -> usize {
     let mut value = 0;
-    #[rapx::loops::exits(value == 0)]
+    #[rapx::loops::ensures(value == 0)]
     while rounds > 0 {
         if stop {
             value = 1;

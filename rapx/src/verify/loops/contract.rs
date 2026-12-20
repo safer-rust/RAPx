@@ -3,7 +3,7 @@
 mod exits;
 mod proof;
 pub(crate) use proof::prove_loop_contracts;
-pub(super) use proof::verify_loop_contracts;
+pub(in crate::verify) use proof::verify_loop_contracts;
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -35,9 +35,9 @@ use exits::ExitContracts;
 
 #[derive(Default)]
 pub(crate) struct LoopProofStatus {
-    invariant: bool,
+    pub(in crate::verify) invariant: bool,
     ensures: bool,
-    pub(super) refuted: bool,
+    pub(in crate::verify) refuted: bool,
     /// Write footprint validated by the independent memory proof.
     proved_writes: Option<(Vec<Local>, Vec<Local>)>,
     /// The exit edges and result replay validated by the independent proof.
@@ -48,13 +48,13 @@ pub(crate) type LoopProofStatuses = FxHashMap<BasicBlock, LoopProofStatus>;
 
 #[derive(Default)]
 pub(crate) struct LoopPlan<'tcx> {
-    pub(super) entry: Option<LoopContractStep<'tcx>>,
-    pub(super) exits: FxHashMap<(usize, usize), LoopContractStep<'tcx>>,
+    pub(in crate::verify) entry: Option<LoopContractStep<'tcx>>,
+    pub(in crate::verify) exits: FxHashMap<(usize, usize), LoopContractStep<'tcx>>,
     forwarders: FxHashSet<usize>,
 }
 
 impl<'tcx> LoopPlan<'tcx> {
-    pub(super) fn prepare(
+    pub(in crate::verify) fn prepare(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,
@@ -277,18 +277,18 @@ impl<'tcx> LoopPlan<'tcx> {
         Some((abstract_graph, plan))
     }
 
-    pub(super) fn entry_block(&self) -> usize {
+    pub(in crate::verify) fn entry_block(&self) -> usize {
         self.entry
             .as_ref()
             .map_or(0, |entry| entry.target.header.as_usize())
     }
 
-    pub(super) fn assumed(&self) -> bool {
+    pub(in crate::verify) fn assumed(&self) -> bool {
         self.entry.as_ref().is_some_and(|step| !step.proved)
             || self.exits.values().any(|step| !step.proved)
     }
 
-    pub(super) fn entry_item(&self) -> Option<RelevantItem<'tcx>> {
+    pub(in crate::verify) fn entry_item(&self) -> Option<RelevantItem<'tcx>> {
         self.entry.clone().map(RelevantItem::LoopContract)
     }
 

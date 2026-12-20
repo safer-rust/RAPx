@@ -38,7 +38,7 @@ use crate::contract::loop_annotations::LoopAnnotations;
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
-    loop_contract::{LoopPlan, LoopProofStatuses},
+    loops::contract::{LoopPlan, LoopProofStatuses},
 };
 
 /// Instantiated MIR bodies for direct generic callees.

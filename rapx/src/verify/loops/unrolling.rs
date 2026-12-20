@@ -47,9 +47,9 @@ use rustc_middle::{
     ty::{TyCtxt, TyKind},
 };
 
-use super::{slicer::bind_callsite_roots, target::FunctionTarget};
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::Checkpoint;
+use crate::verify::{slicer::bind_callsite_roots, target::FunctionTarget};
 
 use crate::limit::{
     DEFAULT_LOOP_CARRIED_BACKEDGES, DEFAULT_NUMERIC_WITNESS_ITERATION, MAX_AUTO_REPEAT,

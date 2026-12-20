@@ -61,12 +61,12 @@ fn loop_annotations_by_header() {
         (
             "invalid_operand",
             include_str!("../verify_units/loop_annotations/invalid_operand/src/lib.rs"),
-            "entry(i + 1 <= 4)",
+            "invariant(i + 1 <= 4)",
         ),
         (
             "misplaced_annotation",
             include_str!("../verify_units/loop_annotations/misplaced_annotation/src/lib.rs"),
-            "exits(i == 0)",
+            "ensures(i == 0)",
         ),
     ] {
         let output = run_loop_case(case, &args);
@@ -312,7 +312,7 @@ fn loop_invariant_symbolic_range() {
     assert_function_result(
         &output,
         "get_disjoint_unchecked_mut",
-        "LIKELY SOUND (with loop bound, array length limit, assumed loop contract)",
+        "LIKELY SOUND (with loop bound, array length limit)",
     );
     let checkpoint = |name: &str| {
         output
@@ -321,15 +321,15 @@ fn loop_invariant_symbolic_range() {
             .find(|block| block.lines().next().is_some_and(|line| line.contains(name)))
             .unwrap_or_else(|| panic!("missing {name}\n{output}"))
     };
-    let assumed = "symbolic index, assumed invariant";
+    let proved = "symbolic index, proved invariant";
     for name in ["::get_unchecked (", "::add ("] {
         let block = checkpoint(name);
-        assert_contain(block, assumed);
+        assert_contain(block, proved);
         assert_contain(block, "InBound | Proved");
     }
     // A numeric bound alone cannot establish initialization on loop exit.
     let exit = checkpoint("::assume_init (");
-    assert_not_contain(exit, assumed);
+    assert_not_contain(exit, proved);
     assert_contain(exit, "Init | Proved");
 }
 
