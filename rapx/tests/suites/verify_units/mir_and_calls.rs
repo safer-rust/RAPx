@@ -49,7 +49,7 @@ fn closure_calls_01() {
         assert_function_result(&output, function, "SOUND");
     }
     for function in ["array_map_generic", "array_simple_generic"] {
-        assert_function_result(&output, function, "LIKELY SOUND (with array length limit)");
+        assert_function_result(&output, function, "SOUND (with array length limit)");
     }
     assert_function_result(&output, "array_map_generic_bad", "UNSOUND");
     assert_function_result(&output, "array_map_generic_first_bad", "UNSOUND");
@@ -67,14 +67,14 @@ fn closure_calls_01() {
 fn array_length_limit_zero() {
     let output = run_with_args("verify_units/calls/closure_calls_01", &["verify", "--mode", "targeted", "--array-length-limit", "0"]);
     for function in ["array_map_generic_bad", "array_map_generic_first_bad", "array_simple_generic_bad"] {
-        assert_function_result(&output, function, "LIKELY SOUND (with array length limit)");
+        assert_function_result(&output, function, "SOUND (with array length limit)");
     }
 }
 
 #[test]
 fn array_length_limit_two() {
     let output = run_with_args("verify_units/calls/closure_calls_01", &["verify", "--mode", "targeted", "--array-length-limit", "2"]);
-    assert_function_result(&output, "array_map_generic", "LIKELY SOUND (with array length limit)");
+    assert_function_result(&output, "array_map_generic", "SOUND (with array length limit)");
     assert_function_result(&output, "array_map_generic_bad", "UNSOUND");
     assert_function_result(&output, "array_map_generic_first_bad", "UNSOUND");
 }

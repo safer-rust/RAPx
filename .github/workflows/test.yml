@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-26.04
     continue-on-error: true
     env:
-      RUSTUP_TOOLCHAIN: nightly-2026-11-21
+      RUSTUP_TOOLCHAIN: nightly-2026-11-23
     steps:
     - uses: actions/checkout@v4
     - *install-z3

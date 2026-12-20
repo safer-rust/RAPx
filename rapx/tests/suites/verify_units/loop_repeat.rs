@@ -2,13 +2,13 @@
 #[test]
 fn align_repeat_threshold_repeat0() {
     let output = run_with_args("verify_units/loop_repeat/align_repeat_threshold", CMD_VERIFY_REPEAT_0);
-    assert_function_result(&output, "repeat2_reveals_delayed_unaligned", "LIKELY SOUND (with loop bound)");
+    assert_function_result(&output, "repeat2_reveals_delayed_unaligned", "SOUND (with loop bound)");
 }
 
 #[test]
 fn align_repeat_threshold_repeat1() {
     let output = run_with_args("verify_units/loop_repeat/align_repeat_threshold", CMD_VERIFY_REPEAT_1);
-    assert_function_result(&output, "repeat2_reveals_delayed_unaligned", "LIKELY SOUND (with loop bound)");
+    assert_function_result(&output, "repeat2_reveals_delayed_unaligned", "SOUND (with loop bound)");
 }
 
 #[test]
@@ -33,7 +33,7 @@ fn loop_repeat_threshold_repeat1_all() {
         "repeat1_sound_repeat2_unsound_validnum_counter",
         "repeat1_sound_repeat2_unsound_validnum_parity_oscillation",
     ] {
-        assert_function_result(&output, func, "LIKELY SOUND (with loop bound)");
+        assert_function_result(&output, func, "SOUND (with loop bound)");
     }
 }
 

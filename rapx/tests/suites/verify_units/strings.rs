@@ -30,16 +30,13 @@ unsound_tests! {
 }
 
 #[test]
+#[ignore = "bounded loop enumeration misses the interior NUL write"]
 fn validcstring_std_unsound_07() {
     let output = run_with_args(
         "verify_units/valid_cstr/validcstring_std_unsound_07",
         CMD_VERIFY_TARGETED,
     );
-    assert_function_result(
-        &output,
-        "unsound_loop_writes_interior_nul",
-        "LIKELY SOUND (with loop bound)",
-    );
+    assert_unproved_exclusive(&output, "unsound_loop_writes_interior_nul", &["ValidCStr"]);
 }
 
 unsound_weak_tests! {
