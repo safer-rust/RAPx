@@ -98,13 +98,8 @@ pub(super) fn exec_call<'tcx>(
         .iter()
         .map(|a| a.node.place().map(|p| p.local))
         .collect();
-    let mut callee = resolve::resolve_callee_def_id(state.tcx, caller_def_id, func);
-    // Instantiated inline MIR may contain the target's generic parameters.
-    if state.path_state.current_frame.instantiated_body.is_some()
-        && callee.is_some_and(|id| state.tcx.trait_of_assoc(id).is_some())
-    {
-        callee = resolve::resolve_callee_def_id(state.tcx, state.target_def_id, func).or(callee);
-    }
+    let typing_owner = state.path_state.current_frame.typing_owner();
+    let callee = resolve::resolve_callee_def_id(state.tcx, typing_owner, func);
     if let Some((source, owner)) =
         callee.and_then(|id| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
         && let Some(value) = arg_values.get(source)
@@ -310,8 +305,12 @@ impl<'tcx> VmExecutor<'tcx> {
                 .opt_associated_item(id)
                 .and_then(|item| item.trait_container(self.tcx))
                 .is_some()
-        }) && !resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
-            .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)))
+        }) && !resolve::resolve_callee_instance(
+            self.tcx,
+            self.path_state.current_frame.typing_owner(),
+            func,
+        )
+        .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)))
         {
             return CallModel::Unknown;
         }
@@ -340,7 +339,7 @@ impl<'tcx> VmExecutor<'tcx> {
             arg_locals,
             callee,
             destination,
-            caller_def_id,
+            ..
         } = *site;
         match model {
             CallModel::Comparison(plan) => {
@@ -439,9 +438,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 RuleFlow::Continue
             }
             CallModel::Inline(callee) => {
-                let instance = resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
-                    .or_else(|| self.path_state.current_frame.instantiated_body
-                        .and_then(|_| resolve::resolve_callee_instance(self.tcx, self.target_def_id, func)))
+                let typing_owner = self.path_state.current_frame.typing_owner();
+                let instance = resolve::resolve_callee_instance(self.tcx, typing_owner, func)
                     .or_else(|| {
                         let Operand::Constant(constant) = func else {
                             return None;
@@ -470,7 +468,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     });
                 if self.exec_inline_call(
                     callee,
-                    instance,
+                    instance.map(|instance| (instance, typing_owner)),
                     args,
                     arg_values,
                     arg_locals,
@@ -534,7 +532,6 @@ impl<'tcx> VmExecutor<'tcx> {
     /// resolves to, resolved like `callee` itself.
     fn callee_generic_args(
         &self,
-        caller_def_id: DefId,
         func: &Operand<'tcx>,
         callee: DefId,
     ) -> Option<GenericArgsRef<'tcx>> {
@@ -543,18 +540,13 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return Some(args);
         }
-        resolve::resolve_callee_instance(self.tcx, caller_def_id, func)
-            .filter(|instance| instance.def_id() == callee)
-            .or_else(|| {
-                self.path_state
-                    .current_frame
-                    .instantiated_body
-                    .and_then(|_| {
-                        resolve::resolve_callee_instance(self.tcx, self.target_def_id, func)
-                            .filter(|instance| instance.def_id() == callee)
-                    })
-            })
-            .map(|instance| instance.args)
+        resolve::resolve_callee_instance(
+            self.tcx,
+            self.path_state.current_frame.typing_owner(),
+            func,
+        )
+        .filter(|instance| instance.def_id() == callee)
+        .map(|instance| instance.args)
     }
 
     fn finish_call_state(
@@ -579,7 +571,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .zip(site.arg_values)
                 .map(|(arg, value)| crate::vm::call_arg_binding(&arg.node, value))
                 .collect();
-            let generic_args = self.callee_generic_args(site.caller_def_id, site.func, callee);
+            let generic_args = self.callee_generic_args(site.func, callee);
             self.assert_call_postconditions(callee, generic_args, &contract_args, destination);
             if self
                 .local_value(destination)

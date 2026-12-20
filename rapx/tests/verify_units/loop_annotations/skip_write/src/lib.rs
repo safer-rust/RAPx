@@ -10,7 +10,6 @@ unsafe fn require_array(_buf: &[MaybeUninit<u32>; 4]) {}
 pub fn skip_write(buf: &mut [MaybeUninit<u32>; 4], skip: bool) {
     let mut i = 0;
     #[rapx::loops::invariant(i <= 4, Init(buf, u32, i))]
-    #[rapx::loops::ensures(Init(buf, u32, 4))]
     while i < 4 {
         if !skip {
             buf[i] = MaybeUninit::new(42);

@@ -676,7 +676,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         .expect("inlined callee entry has no call binding");
                     out.push(RelevantItem::CalleeEntry {
                         callee,
-                        body: self.slicer.body_for_entry(entry, callee),
+                        body: self.slicer.body_for_entry(entry),
                         args: binding.args.clone(),
                     });
                     active.push((entry, binding.dest_local));

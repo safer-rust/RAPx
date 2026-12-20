@@ -12,7 +12,10 @@ use rustc_middle::{
 use z3::ast::{Bool, Int};
 use z3::{Params, SatResult, Solver};
 
-use super::state::{AllocId, MemoryContent, VmExecutor, VmValue};
+use super::{
+    InstantiatedBody,
+    state::{AllocId, MemoryContent, VmExecutor, VmValue},
+};
 use crate::compat::{FxHashMap, FxHashSet, Spanned};
 use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
 use crate::util::{mir_utils, resolve};
@@ -259,7 +262,7 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(super) fn exec_inline_call(
         &mut self,
         callee_def_id: DefId,
-        instance: Option<Instance<'tcx>>,
+        instance: Option<(Instance<'tcx>, DefId)>,
         call_args: &[Spanned<Operand<'tcx>>],
         arg_values: &[VmValue<'tcx>],
         caller_arg_locals: &[Option<Local>],
@@ -274,22 +277,38 @@ impl<'tcx> VmExecutor<'tcx> {
             self.set_local(dest, VmValue::new(truncated_term, dest_ty));
             return true;
         }
-        let instantiated_body = if let Some(instance) = instance {
-            let caller_def_id = self.path_state.current_frame.current_def_id;
-            if resolve::has_unresolved_const_args(self.tcx, caller_def_id, instance.args) {
+        let instantiated_body = if let Some((instance, typing_owner)) = instance {
+            let caller = self.path_state.current_frame.current_def_id;
+            // Beyond the immediate caller, symbolic consts are supported for array replay.
+            if resolve::has_unresolved_const_args(self.tcx, typing_owner, instance.args)
+                || (typing_owner != caller
+                    && resolve::has_unresolved_const_args(self.tcx, caller, instance.args)
+                    && !instance
+                        .args
+                        .types()
+                        .any(mir_utils::has_symbolic_array_length)
+                    && !self
+                        .frame_body()
+                        .local_decls
+                        .iter()
+                        .any(|decl| mir_utils::has_symbolic_array_length(decl.ty)))
+            {
                 self.record_missing_mir(callee_def_id);
                 return true;
             }
             let body = self.tcx.optimized_mir(callee_def_id).clone();
             let Ok(body) = instance.try_instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
-                crate::compat::typing_env_post_analysis(self.tcx, caller_def_id),
+                crate::compat::typing_env_post_analysis(self.tcx, typing_owner),
                 EarlyBinder::bind(self.tcx, body),
             ) else {
                 self.record_missing_mir(callee_def_id);
                 return true;
             };
-            Some(&*self.tcx.arena.alloc(body))
+            Some(InstantiatedBody {
+                body: self.tcx.arena.alloc(body),
+                typing_owner,
+            })
         } else {
             None
         };
@@ -318,7 +337,8 @@ impl<'tcx> VmExecutor<'tcx> {
             .map_or((arg_values, caller_arg_locals), |(values, locals)| {
                 (values.as_slice(), locals.as_slice())
             });
-        let body = instantiated_body.unwrap_or_else(|| self.tcx.optimized_mir(callee_def_id));
+        let body = instantiated_body
+            .map_or_else(|| self.tcx.optimized_mir(callee_def_id), |body| body.body);
         if arg_values.len() != body.arg_count {
             self.record_unsupported_effect("inline argument count differs from callee MIR");
             let dest_ty = self.frame_body().local_decls[dest].ty;
@@ -331,7 +351,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let before_inline = self.clone();
         self.path_state.inline.inline_depth += 1;
         self.path_state.inline.symbolic_generic_const_inline |=
-            instance.as_ref().is_some_and(|instance| {
+            instance.is_some_and(|(instance, _)| {
                 instance.args.types().any(mir_utils::ty_has_type_param)
                     && mir_utils::has_generic_const_call_argument(self.tcx, callee_def_id)
             });

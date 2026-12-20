@@ -10,7 +10,7 @@ unsafe fn require_initialized(_buf: &[MaybeUninit<u32>; 4]) {}
 #[rapx::verify]
 pub fn full_buffer(buf: &mut [MaybeUninit<u32>; 4]) {
     let mut i = 0;
-    #[rapx::loops::ensures(Init(buf, u32, 4))]
+    #[rapx::loops::invariant(i <= 4, Init(buf, u32, i))]
     while i < 4 {
         buf[i] = MaybeUninit::new(42);
         i += 1;

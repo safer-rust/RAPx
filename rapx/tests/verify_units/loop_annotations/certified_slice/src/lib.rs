@@ -11,7 +11,6 @@ pub fn certified_slice(buf: &mut [MaybeUninit<u32>]) {
     let len = buf.len();
     let mut i = 0;
     #[rapx::loops::invariant(i <= len, Init(buf, u32, i))]
-    #[rapx::loops::ensures(Init(buf, u32, len))]
     while i < len {
         buf[i] = MaybeUninit::new(42);
         i += 1;

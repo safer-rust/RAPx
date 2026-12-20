@@ -5,9 +5,9 @@ use std::mem::MaybeUninit;
 
 #[rapx::verify]
 pub fn initialize<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    // On loop exit, all N slots must contain initialized u32 values.
-    #[rapx::loops::ensures(Init(buf, u32, N))]
-    for slot in buf.iter_mut() {
+    // Each iteration initializes one slot.
+    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    for (_i, slot) in buf.iter_mut().enumerate() {
         slot.write(42);
     }
 }

@@ -1,5 +1,7 @@
 //! Induction over a private Range<usize> iterator and its constant bounds.
 
+mod array;
+
 use itertools::Itertools;
 use rustc_middle::{
     mir::{
@@ -34,15 +36,19 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         invariants: &[Property<'tcx>],
     ) -> Option<LoopProofStatus> {
         let ty = self.graph.tcx().types.usize;
-        let RangeIterator {
-            local: iterator,
-            start,
-            end,
-        } = RangeIterator::recognize(self.graph, target.header)?;
+        let range = RangeIterator::recognize(self.graph, target.header)?;
+        let iterator = range.local;
 
         let mut predicates = Vec::new();
         let mut reads_start = false;
+        let mut init = None;
         for property in invariants {
+            if property.kind() == Some(PropertyKind::Init) {
+                if init.replace(property).is_some() {
+                    return None;
+                }
+                continue;
+            }
             let [PropertyArg::Predicates(preds)] = property.args() else {
                 return None;
             };
@@ -75,8 +81,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         });
         let (initial, _) = goal.iter().exactly_one().ok()?;
         let mut state = initial.clone();
-        let start = const_bound(&state, start)?;
-        let end = const_bound(&state, end)?;
+        let start = const_bound(&state, range.start)?;
+        let end = const_bound(&state, range.end)?;
         for term in [&start, &end] {
             state.constrain_integer_input(term, ty);
         }
@@ -94,6 +100,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             Some(matches!(proof, PredicateProof::Checked(result) if result.is_proved()))
         };
 
+        let array_exit = match init {
+            None => None,
+            Some(init) => Some(array::prove(
+                self.graph,
+                target.header,
+                iterator,
+                &state,
+                &start,
+                &end,
+                init,
+                self.path_limit,
+                self.cache.budget,
+            )?),
+        };
         set_start(&mut state, start);
         if !holds(&state)? {
             return None;
@@ -126,8 +146,19 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 );
             }
         }
+        let initialized_array_at = array_exit.map(|(block, property)| {
+            self.record(
+                target,
+                "normal exit",
+                "initialized array prefix".into(),
+                &property,
+                CheckResult::ProvedByRule,
+            );
+            block
+        });
         Some(LoopProofStatus {
             invariant: true,
+            initialized_array_at,
             ..LoopProofStatus::default()
         })
     }
@@ -319,12 +350,16 @@ fn const_bound<'tcx>(state: &VmExecutor<'tcx>, operand: &Operand<'tcx>) -> Optio
 struct PrivateIterator {
     locals: FxHashSet<Local>,
     locations: FxHashSet<Location>,
+    read_only: FxHashSet<Local>,
     escapes: bool,
 }
 
 impl<'tcx> Visitor<'tcx> for PrivateIterator {
-    fn visit_local(&mut self, local: Local, _: PlaceContext, location: Location) {
-        self.escapes |= self.locals.contains(&local) && !self.locations.contains(&location);
+    fn visit_local(&mut self, local: Local, context: PlaceContext, location: Location) {
+        self.escapes |= !self.locations.contains(&location)
+            && (self.locals.contains(&local)
+                || (self.read_only.contains(&local)
+                    && (context.is_mutating_use() || context.may_observe_address())));
     }
 
     fn visit_statement(

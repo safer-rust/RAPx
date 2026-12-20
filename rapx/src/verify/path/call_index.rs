@@ -11,6 +11,7 @@ use crate::util::{
     resolve,
 };
 use crate::verify::config::VerifyConfig;
+use crate::vm::InstantiatedBody;
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use rustc_attr_ir::InlineAttr;
 use rustc_hir::def_id::DefId;
@@ -20,14 +21,14 @@ use rustc_middle::{
 };
 use std::rc::Rc;
 
-pub(crate) type EntryBodies<'tcx> = FxHashMap<usize, &'tcx Body<'tcx>>;
+pub(crate) type EntryBodies<'tcx> = FxHashMap<usize, InstantiatedBody<'tcx>>;
 
 /// Maps callsites to callee block identities and argument bindings.
 pub(crate) struct CallSiteIndex<'tcx> {
     tcx: TyCtxt<'tcx>,
     config: Rc<VerifyConfig>,
     blocks: Vec<(DefId, usize)>,
-    bodies: FxHashMap<usize, Body<'tcx>>,
+    bodies: FxHashMap<usize, (Body<'tcx>, DefId)>,
     instances: FxHashMap<usize, Instance<'tcx>>,
     callee_bodies: CalleeBodies<'tcx>,
     bindings: FxHashMap<usize, CallBinding>,
@@ -50,7 +51,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
         let blocks = (0..block_count).map(|index| (root, index)).collect();
         let mut bodies = FxHashMap::default();
         if let Some(body) = body {
-            bodies.insert(0, body);
+            bodies.insert(0, (body, root));
         }
         Self {
             tcx,
@@ -84,7 +85,15 @@ impl<'tcx> CallSiteIndex<'tcx> {
         let (def_id, local) = self.blocks[block];
         self.bodies
             .get(&(block - local))
+            .map(|(body, _)| body)
             .unwrap_or_else(|| self.tcx.optimized_mir(def_id))
+    }
+
+    fn typing_owner(&self, block: usize) -> DefId {
+        let (def_id, local) = self.blocks[block];
+        self.bodies
+            .get(&(block - local))
+            .map_or(def_id, |(_, owner)| *owner)
     }
 
     pub(crate) fn has_body_override(&self, entry: usize) -> bool {
@@ -98,7 +107,8 @@ impl<'tcx> CallSiteIndex<'tcx> {
         for (&entry, &instance) in &self.instances {
             let callee = self.blocks[entry].0;
             if let Some(previous) = chosen.insert(callee, (instance, entry))
-                && previous.0 != instance
+                && (previous.0 != instance
+                    || self.typing_owner(previous.1) != self.typing_owner(entry))
             {
                 conflicting.insert(callee);
             }
@@ -111,7 +121,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
         }
         for (callee, (_, entry)) in chosen {
             if !conflicting.contains(&callee)
-                && let Some(body) = self.bodies.get(&entry)
+                && let Some((body, _)) = self.bodies.get(&entry)
             {
                 bodies.insert(callee, &*self.tcx.arena.alloc(body.clone()));
             }
@@ -126,9 +136,15 @@ impl<'tcx> CallSiteIndex<'tcx> {
         self.bodies
             .iter()
             .filter(|(entry, _)| **entry != 0)
-            .map(|(&entry, body)| {
+            .map(|(&entry, (body, typing_owner))| {
                 let body: &'tcx Body<'tcx> = &*self.tcx.arena.alloc(body.clone());
-                (entry, body)
+                (
+                    entry,
+                    InstantiatedBody {
+                        body,
+                        typing_owner: *typing_owner,
+                    },
+                )
             })
             .collect()
     }
@@ -191,13 +207,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     continue;
                 };
                 let actual_caller = self.blocks[block].0;
-                // Bodies instantiated under the root retain its unresolved
-                // generic arguments (not the callee's parameter indices).
-                let caller = if self.callee_bodies.contains_key(&actual_caller) {
-                    self.blocks[0].0
-                } else {
-                    actual_caller
-                };
+                let caller = self.typing_owner(block);
                 let cross_crate = base_callee.as_local().is_none();
                 let is_trait_method = self
                     .tcx
@@ -209,7 +219,10 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     Some(base_callee),
                 ) || has_slice_offset_ensures(self.tcx, base_callee);
                 let resolve_to_impl = !cross_crate || !is_trait_method || !effect_modeled;
-                if caller.as_local().is_none() && !(is_trait_method && resolve_to_impl) {
+                let local_caller = actual_caller.as_local().is_some()
+                    || self.callee_bodies.contains_key(&actual_caller)
+                        && self.blocks[0].0.as_local().is_some();
+                if !local_caller && !(is_trait_method && resolve_to_impl) {
                     continue;
                 }
                 let callee = if resolve_to_impl {
@@ -459,12 +472,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
             args,
             dest_local: destination.local.as_usize(),
         };
-        let actual_parent = self.blocks[call_block].0;
-        let parent = if self.callee_bodies.contains_key(&actual_parent) {
-            self.blocks[0].0
-        } else {
-            actual_parent
-        };
+        let parent = self.typing_owner(call_block);
         let instantiated = instance
             .filter(|instance| !resolve::has_unresolved_const_args(self.tcx, parent, instance.args))
             .and_then(|instance| {
@@ -480,11 +488,15 @@ impl<'tcx> CallSiteIndex<'tcx> {
             });
         let instantiated_body = instantiated
             .as_ref()
-            .map(|(_, body)| body.clone())
-            .or_else(|| self.callee_bodies.get(&callee).map(|body| (**body).clone()));
+            .map(|(_, body)| (body.clone(), parent))
+            .or_else(|| {
+                self.callee_bodies
+                    .get(&callee)
+                    .map(|body| ((**body).clone(), self.blocks[0].0))
+            });
         let block_count = instantiated_body
             .as_ref()
-            .map(|body| body.basic_blocks.len())
+            .map(|(body, _)| body.basic_blocks.len())
             .unwrap_or_else(|| self.tcx.optimized_mir(callee).basic_blocks.len());
         let entry = self.blocks.len();
         if let Some((instance, _)) = instantiated {

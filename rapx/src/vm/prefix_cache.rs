@@ -30,8 +30,8 @@ pub(crate) enum PrefixItemKey<'tcx> {
     Statement(DefId, BasicBlock, usize),
     /// Function, MIR block, and selected successor.
     Terminator(DefId, BasicBlock, Option<BasicBlock>),
-    /// Inlined callee, selected body, and argument bindings.
-    CalleeEntry(DefId, Option<usize>, Vec<CallArg>),
+    /// Inlined callee, selected body and its typing owner, and argument bindings.
+    CalleeEntry(DefId, Option<(usize, DefId)>, Vec<CallArg>),
     /// Caller local receiving an inlined return value.
     CalleeExit(usize),
 }
@@ -152,7 +152,7 @@ pub(crate) fn item_keys<'tcx>(items: &[RelevantItem<'tcx>]) -> Vec<PrefixItemKey
             } => PrefixItemKey::Terminator(*def_id, *block, *switch_succ),
             RelevantItem::CalleeEntry { callee, body, args } => PrefixItemKey::CalleeEntry(
                 *callee,
-                body.map(|body| body as *const _ as usize),
+                body.map(|body| (body.body as *const _ as usize, body.typing_owner)),
                 args.clone(),
             ),
             RelevantItem::CalleeExit { dest } => PrefixItemKey::CalleeExit(*dest),

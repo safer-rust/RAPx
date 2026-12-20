@@ -1,6 +1,8 @@
 //! Resolve clauses at the MIR loop head without changing path enumeration or VM facts.
 
 use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations};
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
 use crate::contract::{
     ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind, resolve,
@@ -39,8 +41,6 @@ pub(crate) struct LoopIndex {
 struct LoopHead<'hir> {
     header: BasicBlock,
     scope: SourceScope,
-    loop_id: HirId,
-    source_span: Span,
     pattern: Option<&'hir Pat<'hir>>,
     loop_span: Option<Span>,
     index: Option<LoopIndex>,
@@ -54,7 +54,6 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
     };
     let owner = tcx.local_def_id_to_hir_id(local).owner;
     let mut loops = FxHashMap::default();
-    let mut breaks = FxHashMap::<HirId, Vec<_>>::default();
     for &(local_id, attrs) in tcx.hir_attr_map(owner).map.iter() {
         let id = HirId { owner, local_id };
         let expr = match tcx.hir_node(id) {
@@ -82,22 +81,6 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                 continue;
             };
             match clause {
-                Ok(terms) if name == LoopAnnotationKind::EnsuresExit => {
-                    if let ExprKind::Break(destination, value) = expr.kind
-                        && let Ok(target) = destination.target_id
-                    {
-                        breaks.entry(target).or_default().push((
-                            span,
-                            expr.span,
-                            value.map_or(expr.span, |value| value.span),
-                            terms,
-                        ));
-                    } else {
-                        result
-                            .errors
-                            .push((span, name, "expected a break expression".into()));
-                    }
-                }
                 Ok(terms) => loops
                     .entry(expr.hir_id)
                     .or_insert_with(|| (expr, Vec::new()))
@@ -144,16 +127,8 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
         };
         let body = tcx.optimized_mir(def_id);
         clauses.sort_by_key(|(span, ..)| span.lo());
-        let per_exit = clauses
-            .iter()
-            .any(|(_, kind, _)| *kind == LoopAnnotationKind::EnsuresExits);
-        let loop_span = if per_exit {
-            Some(head.source_span)
-        } else {
-            head.loop_span
-        };
         for (span, name, terms) in clauses {
-            match bind(tcx, def_id, body, &head, &terms, None) {
+            match bind(tcx, def_id, body, &head, &terms) {
                 Ok(properties) => {
                     result
                         .by_header
@@ -162,59 +137,16 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .push(LoopAnnotation {
                             span,
                             name,
-                            loop_span,
-                            break_span: None,
+                            loop_span: head.loop_span,
                             properties,
                         })
                 }
                 Err(err) => result.errors.push((span, name, err)),
             }
         }
-        if per_exit && let Some(mut exits) = breaks.remove(&head.loop_id) {
-            exits.sort_by_key(|(span, ..)| span.lo());
-            for (span, break_span, value_span, terms) in exits {
-                let name = LoopAnnotationKind::EnsuresExit;
-                let scope = body
-                    .basic_blocks
-                    .iter()
-                    .find_map(|block| {
-                        block
-                            .statements
-                            .iter()
-                            .map(|stmt| stmt.source_info)
-                            .chain([block.rapx_terminator().source_info])
-                            .find(|info| break_span.contains(info.span.source_callsite()))
-                            .map(|info| info.scope)
-                    })
-                    .unwrap_or(head.scope);
-                match bind(tcx, def_id, body, &head, &terms, Some(scope)) {
-                    Ok(properties) => {
-                        result
-                            .by_header
-                            .entry(header)
-                            .or_default()
-                            .push(LoopAnnotation {
-                                span,
-                                name,
-                                loop_span,
-                                break_span: Some(value_span),
-                                properties,
-                            })
-                    }
-                    Err(err) => result.errors.push((span, name, err)),
-                }
-            }
-        }
         if let Some(index) = head.index {
             result.indices.insert(header, index);
         }
-    }
-    for (span, ..) in breaks.into_values().flatten() {
-        result.errors.push((
-            span,
-            LoopAnnotationKind::EnsuresExit,
-            "the target loop needs exits()".into(),
-        ));
     }
     result.errors.sort_by_key(|(span, ..)| span.lo());
     result
@@ -241,7 +173,7 @@ fn resolve_head<'hir>(
                 && let ExprKind::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind
                 && let PatKind::Struct(_, [field], _) = some.pat.kind =>
         {
-            Some((arm.pat.span, field.pat, arm.body.hir_id))
+            Some((arm.pat.span, field.pat))
         }
         _ => return Err("expected a source while, loop or for expression".into()),
     };
@@ -250,13 +182,11 @@ fn resolve_head<'hir>(
     }
     let body = tcx.optimized_mir(def_id);
     let (header, scope) = loop_header(body, expr.span).ok_or("no unique MIR loop header")?;
-    let index = for_loop.and_then(|(span, pattern, _)| loop_index(tcx, body, span, scope, pattern));
+    let index = for_loop.and_then(|(span, pattern)| loop_index(tcx, body, span, scope, pattern));
     Ok(LoopHead {
         header,
         scope,
-        loop_id: for_loop.map_or(expr.hir_id, |(_, _, id)| id),
-        source_span: expr.span,
-        pattern: for_loop.map(|(_, pat, _)| pat),
+        pattern: for_loop.map(|(_, pat)| pat),
         loop_span: for_loop.is_none().then_some(expr.span),
         index,
     })
@@ -268,13 +198,10 @@ fn bind<'tcx>(
     body: &Body<'tcx>,
     head: &LoopHead<'_>,
     terms: &[Expr],
-    exit_scope: Option<SourceScope>,
 ) -> Result<Vec<Property<'tcx>>, String> {
     let local = |name: &str| {
         // A body-only item must not silently resolve to a shadowed outer local.
-        if exit_scope.is_none()
-            && let Some(pat) = head.pattern
-        {
+        if let Some(pat) = head.pattern {
             let mut bound = false;
             pat.each_binding(|_, _, _, ident| bound |= ident.name.as_str() == name);
             if bound {
@@ -283,7 +210,7 @@ fn bind<'tcx>(
                 ));
             }
         }
-        visible_local(body, exit_scope.unwrap_or(head.scope), name)
+        visible_local(body, head.scope, name)
     };
     let integer = |term: &Expr| -> Result<ContractExpr<'tcx>, String> {
         let term = super::unparen(term);
@@ -291,8 +218,7 @@ fn bind<'tcx>(
             return super::integer_literal(term);
         }
         let name = identifier(term)?;
-        if exit_scope.is_none()
-            && let Some(index) = &head.index
+        if let Some(index) = &head.index
             && index.name.as_str() == name
         {
             return Ok(ContractExpr::Place(ContractPlace::local(
@@ -347,20 +273,31 @@ fn bind<'tcx>(
                     let name = identifier(target)?;
                     let id = local(&name)?
                         .ok_or_else(|| format!("cannot resolve Init target `{name}`"))?;
-                    if !matches!(
-                        body.local_decls[id].ty.kind(),
-                        TyKind::Ref(..) | TyKind::RawPtr(..)
-                    ) {
+                    let array_element = super::local_init_array(body.local_decls[id].ty)
+                        .map(|(element, _)| element);
+                    if array_element.is_none()
+                        && !matches!(
+                            body.local_decls[id].ty.kind(),
+                            TyKind::Ref(..) | TyKind::RawPtr(..)
+                        )
+                    {
                         return Err(format!("expected a reference or pointer for `{name}`"));
                     }
                     let ty = super::unparen(ty);
-                    if identifier(ty).is_err()
-                        || resolve::parse_const_param(tcx, def_id, ty).is_some()
-                    {
-                        return Err("expected an element type in Init".into());
-                    }
-                    let ty = resolve::parse_type(tcx, def_id, ty, "Init")
-                        .ok_or("unknown Init element type")?;
+                    let ty = if let Some(element) = array_element {
+                        if !matches_array_element(tcx, def_id, ty, element) {
+                            return Err("Init element type does not match the local array".into());
+                        }
+                        element
+                    } else {
+                        if identifier(ty).is_err()
+                            || resolve::parse_const_param(tcx, def_id, ty).is_some()
+                        {
+                            return Err("expected an element type in Init".into());
+                        }
+                        resolve::parse_type(tcx, def_id, ty, "Init")
+                            .ok_or("unknown Init element type")?
+                    };
                     let count = integer(count)?;
                     if matches!(count, ContractExpr::Unary { .. }) {
                         return Err("Init count must be nonnegative".into());
@@ -379,6 +316,43 @@ fn bind<'tcx>(
             }
         })
         .collect()
+}
+
+fn matches_array_element<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    expr: &Expr,
+    expected: rustc_middle::ty::Ty<'tcx>,
+) -> bool {
+    let expr = super::unparen(expr);
+    match (expr, expected.kind_ref()) {
+        (Expr::Reference(reference), TyKind::Ref(_, inner, mutability)) => {
+            reference.mutability.is_some() == mutability.is_mut()
+                && matches_array_element(tcx, def_id, &reference.expr, *inner)
+        }
+        (Expr::Path(path), TyKind::Alias(_, alias)) => {
+            let rustc_middle::ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                return false;
+            };
+            let Some(item) = tcx.opt_associated_item(def_id) else {
+                return false;
+            };
+            let [parent, member] = path.path.segments.iter().collect::<Vec<_>>()[..] else {
+                return false;
+            };
+            path.qself.is_none()
+                && path.path.leading_colon.is_none()
+                && parent.arguments.is_empty()
+                && member.arguments.is_empty()
+                && member.ident == item.name().as_str()
+                && matches!(alias.args.type_at(0).kind(), TyKind::Param(param)
+                    if parent.ident == param.name.as_str())
+        }
+        _ => {
+            identifier(expr).is_ok()
+                && resolve::parse_type(tcx, def_id, expr, "Init") == Some(expected)
+        }
+    }
 }
 
 fn identifier(expr: &Expr) -> Result<String, String> {

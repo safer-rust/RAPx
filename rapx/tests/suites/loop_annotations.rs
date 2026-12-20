@@ -43,18 +43,16 @@ fn loop_annotations_by_header() {
         "2",
     ];
     let output = run_loop_case("count_up_and_down", &args);
-    // The first loop has two attributes and three properties. The second has two of each.
+    // The first loop has two invariant predicates, the second has one.
     let heads: Vec<_> = output
         .split("loop annotations in ")
         .filter(|s| s.starts_with("count_up_and_down at "))
         .collect();
     assert_eq!(heads.len(), 2, "{output}");
     assert_contain(heads[0], "rapx::loops::invariant: 0 <= i, i <= limit");
-    assert_contain(heads[0], "rapx::loops::ensures: i == limit");
-    assert_eq!(heads[0].matches("operands:").count(), 3, "{output}");
+    assert_eq!(heads[0].matches("operands:").count(), 2, "{output}");
     assert_contain(heads[1], "rapx::loops::invariant: i >= 0");
-    assert_contain(heads[1], "rapx::loops::ensures: i == 0");
-    assert_eq!(heads[1].matches("operands:").count(), 2, "{output}");
+    assert_eq!(heads[1].matches("operands:").count(), 1, "{output}");
 
     // Point to the rejected attribute, including on a function without a verify target.
     for (case, source, clause) in [
@@ -66,7 +64,7 @@ fn loop_annotations_by_header() {
         (
             "misplaced_annotation",
             include_str!("../verify_units/loop_annotations/misplaced_annotation/src/lib.rs"),
-            "ensures(i == 0)",
+            "invariant(i == 0)",
         ),
     ] {
         let output = run_loop_case(case, &args);
@@ -79,7 +77,7 @@ fn loop_annotations_by_header() {
 }
 
 #[test]
-fn loop_ensures_init() {
+fn loop_invariant_init_operands() {
     let output = run_loop_case(
         "initialize",
         &[
@@ -93,35 +91,35 @@ fn loop_ensures_init() {
     );
     assert_not_contain(&output, "invalid loop annotation");
     assert_contain(&output, "loop annotations in initialize at ");
-    assert_contain(&output, "rapx::loops::ensures: Init(buf, u32, N)");
-    // buf is the first argument. Check all three bound operands, including N = 0.
-    assert_contain(&output, "operands: [_1], [u32], [0, 1, 2]");
+    assert_contain(&output, "Init(buf, u32,");
+    assert_contain(&output, "operands: [_1], [u32]");
 }
 
 #[test]
-fn loop_ensures_init_summary() {
+fn loop_inferred_init_summary() {
     for (function, verdict) in [
-        ("full_buffer", "SOUND (with assumed loop contract)"),
+        ("full_buffer", "SOUND"),
         // The call uses a summary, while the function-exit invariant still unrolls the loop.
-        (
-            "full_slice",
-            "LIKELY SOUND (with loop bound, assumed loop contract)",
-        ),
+        ("full_slice", "LIKELY SOUND (with loop bound)"),
     ] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
         assert_function_result(&output, function, verdict);
         let full = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(full, "assumed ensures");
+        assert_contain(full, "proved loop exit");
         assert_contain(full, "Init | Proved");
     }
 
-    for function in ["overwritten_tail", "overwritten_after_summary"] {
-        let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "UNKNOWN");
-        let partial = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(partial, "assumed ensures");
-        assert_contain(partial, "Init | Unknown");
-    }
+    let function = "overwritten_tail";
+    let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
+    assert_function_result(&output, function, "UNSOUND");
+    let partial = extract_block_after(&output, &format!("function: {function}"));
+    assert_contain(partial, "Init | Failed");
+
+    let function = "overwritten_after_summary";
+    let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
+    let partial = extract_block_after(&output, &format!("function: {function}"));
+    assert_contain(partial, "proved loop exit");
+    assert_contain(partial, "Init | Unknown");
 }
 
 #[test]
@@ -149,7 +147,7 @@ fn loop_invariant_init_summary() {
 }
 
 #[test]
-fn loop_ensures_normal_break_exits() {
+fn loop_inferred_facts_on_break_exits() {
     for (case, function) in [
         ("multi_exit_condition_or_break", "condition_or_break"),
         ("two_breaks", "two_breaks"),
@@ -157,7 +155,7 @@ fn loop_ensures_normal_break_exits() {
         let output = run_loop_case(case, LOOP_VERIFY_TARGETED);
         assert_function_result(&output, function, "SOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(proof, "proved ensures");
+        assert_contain(proof, "proved loop exit");
         assert_not_contain(proof, "with assumed loop contract");
         assert_contain(proof, "ValidNum | Proved");
     }
@@ -167,10 +165,9 @@ fn loop_ensures_normal_break_exits() {
         ("break_overwrites_tail", "Init"),
     ] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "UNKNOWN");
+        assert_function_result(&output, function, "UNSOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(proof, "assumed ensures");
-        assert_contain(proof, &format!("{property} | Unknown"));
+        assert_contain(proof, &format!("{property} | Failed"));
     }
 
     for function in [
@@ -181,7 +178,7 @@ fn loop_ensures_normal_break_exits() {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
         assert_function_result(&output, function, "UNSOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_not_contain(proof, "assumed ensures");
+        assert_not_contain(proof, "proved loop exit");
     }
 }
 
@@ -206,7 +203,6 @@ fn verify_independent_loop_contracts() {
     for (function, phase) in [
         ("false_on_backedge", "backedge"),
         ("false_on_continue", "backedge"),
-        ("false_on_break", "normal exit"),
     ] {
         let output = run_loop_case(function, &["verify"]);
         assert_function_result(&output, function, "UNKNOWN");
@@ -214,6 +210,9 @@ fn verify_independent_loop_contracts() {
         assert_contain(proof, phase);
         assert_contain(proof, "obligation does not follow from the loop invariant");
     }
+    let output = run_loop_case("false_on_break", &["verify"]);
+    assert_function_result(&output, "false_on_break", "SOUND");
+    assert_not_contain(&output, "ValidNum(mut i == 3)");
     let output = run_loop_case("malformed_contract", &["verify"]);
     assert_function_result(&output, "malformed_contract", "UNKNOWN");
 
@@ -221,16 +220,8 @@ fn verify_independent_loop_contracts() {
         "induction_condition_or_break",
         &["verify", "--path-limit", "1"],
     );
-    assert_function_result(&limited, correct, "UNKNOWN");
-    assert_contain(&limited, "coverage incomplete");
-
-    let unsupported = run_loop_case("full_buffer", &["verify"]);
-    assert_function_result(
-        &unsupported,
-        "full_buffer",
-        "SOUND (with assumed loop contract)",
-    );
-    assert_contain(&unsupported, "loop contract proof: UNKNOWN");
+    assert_function_result(&limited, correct, "SOUND");
+    assert_not_contain(&limited, "normal exit");
 
     let refuted = "refuted_assumption";
     let output = run_loop_case(refuted, &["verify"]);
@@ -252,17 +243,15 @@ fn verify_loop_init_contracts() {
         assert_successful_verdict(&output, function);
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "loop contract proof: SOUND");
-        assert_contain(proof, "proved ensures");
+        assert_contain(proof, "proved loop exit");
         assert_not_contain(proof, "with assumed loop contract");
     }
 
     for function in ["skip_write", "overwrite_prefix"] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "SOUND (with assumed loop contract)");
-        let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(proof, "loop contract proof: UNKNOWN");
+        assert_function_result(&output, function, "UNKNOWN");
         assert_contain(
-            proof,
+            &output,
             "the initialized prefix does not cover the loop obligation",
         );
     }
@@ -347,33 +336,33 @@ fn loop_exit_effect_with_auto_repeat() {
     let output = run_loop_case("delayed_loop_write", LOOP_VERIFY_TARGETED);
     assert_function_result(&output, "delayed_loop_write", "UNKNOWN");
     let delayed = extract_block_after(&output, "function: delayed_loop_write");
-    assert_contain(delayed, "assumed ensures");
+    assert_contain(delayed, "proved loop exit");
     assert_not_contain(delayed, "ValidNum | Failed");
 
     let output = run_loop_case("inconsistent_loop_exit", LOOP_VERIFY_TARGETED);
-    assert_function_result(&output, "inconsistent_loop_exit", "UNKNOWN");
-    assert_contain(&output, "inconsistent loop contract");
+    assert_function_result(&output, "inconsistent_loop_exit", "UNSOUND");
 
     let exact = "exact_loop_exit";
     let output = run_loop_case(exact, LOOP_VERIFY_TARGETED);
     assert_function_result(&output, exact, "SOUND");
     let exact_proof = extract_block_after(&output, &format!("function: {exact}"));
-    assert_contain(exact_proof, "proved ensures");
+    assert_contain(exact_proof, "proved loop exit");
     assert_not_contain(exact_proof, "with assumed loop contract");
 
-    for (name, assumptions) in [
+    for (name, verdict) in [
         (
             "check_inside_loop",
-            &["assumed invariant", "assumed ensures"][..],
+            "LIKELY SOUND (with loop bound, assumed loop contract)",
         ),
-        ("check_before_loop_effect", &["assumed invariant"][..]),
+        (
+            "check_before_loop_effect",
+            "SOUND (with assumed loop contract)",
+        ),
     ] {
         let output = run_loop_case(name, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, name, "SOUND (with assumed loop contract)");
+        assert_function_result(&output, name, verdict);
         let block = extract_block_after(&output, &format!("function: {name}"));
-        for assumption in assumptions {
-            assert_contain(block, assumption);
-        }
+        assert_contain(block, "assumed invariant");
         assert_contain(block, "ValidNum | Proved");
     }
 

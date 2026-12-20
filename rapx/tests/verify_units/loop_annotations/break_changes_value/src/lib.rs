@@ -7,7 +7,6 @@ unsafe fn require_zero(_value: usize) {}
 #[rapx::verify]
 pub fn break_changes_value(mut rounds: usize, stop: bool) {
     let mut value = 0;
-    #[rapx::loops::ensures(value <= 1)]
     while rounds > 0 {
         if stop {
             value = 1;

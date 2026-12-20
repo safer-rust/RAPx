@@ -19,7 +19,6 @@ unsafe fn bit_mask(bit: u32) -> u32 {
 pub fn first_valid_mask(mut frame: u32, end: u32) -> u32 {
     let mut bit = 32;
     #[rapx::loops::invariant(bit <= 32)]
-    #[rapx::loops::ensures(bit < 32)]
     while bit == 32 {
         if frame >= end {
             bit = 0;

@@ -230,7 +230,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .map(|saved| &saved.frame)
                 .chain(std::iter::once(&self.path_state.current_frame))
                 .filter_map(|frame| {
-                    frame.instantiated_body.or_else(|| {
+                    frame.instantiated_body.map(|body| body.body).or_else(|| {
                         self.tcx
                             .is_mir_available(frame.current_def_id)
                             .then(|| self.tcx.optimized_mir(frame.current_def_id))

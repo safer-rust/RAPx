@@ -38,8 +38,7 @@ use crate::{
 };
 
 use super::{
-    LoopProofStatus, LoopProofStatuses, LoopRegion, buffer_element,
-    exits::{ExitContracts, per_exit},
+    LoopProofStatus, LoopProofStatuses, LoopRegion, buffer_element, exit_candidates,
     footprint_with_reads, init_buffer, maybe_uninit_scalar, numeric_fact, returns_slice_metadata,
     scalar_access, scalar_value, slice_metadata_read, stable_buffer_bindings,
 };
@@ -86,9 +85,9 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     if !annotation_errors.is_empty() {
         for status in statuses.values_mut() {
             status.invariant = false;
-            status.ensures = false;
+            status.exit_facts.clear();
+            status.initialized_array_at = None;
             status.proved_writes = None;
-            status.proved_exits = None;
         }
     }
     (results, statuses)
@@ -122,7 +121,6 @@ pub(crate) fn prove_loop_contracts<'tcx>(
             .cloned()
             .collect(),
         results: Vec::new(),
-        range_control: FxHashSet::default(),
     };
     let mut loops: Vec<_> = annotations.iter().collect();
     loops.sort_by_key(|(header, _)| **header);
@@ -142,7 +140,6 @@ struct LoopVerifier<'a, 'tcx> {
     entry_facts: Vec<Property<'tcx>>,
     entry_init: Vec<Property<'tcx>>,
     results: Vec<PropertyCheckResult<'tcx>>,
-    range_control: FxHashSet<Location>,
 }
 
 type IndexedReads<'tcx> = FxHashMap<Location, Option<RelevantItem<'tcx>>>;
@@ -156,62 +153,23 @@ struct LoopProofPath<'tcx> {
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     fn verify(&mut self, header: BasicBlock, clauses: &[LoopAnnotation<'tcx>]) -> LoopProofStatus {
-        let invariants: Vec<_> = facts(clauses, LoopAnnotationKind::Invariant)
+        let invariants: Vec<_> = clauses
+            .iter()
+            .flat_map(|clause| &clause.properties)
             .cloned()
             .collect();
-        let exits: Vec<_> = facts(clauses, LoopAnnotationKind::Ensures).collect();
-        let separate = per_exit(clauses);
-        let mut exit_contracts = if separate {
-            LoopRegion::new(self.graph, header).and_then(|region| {
-                ExitContracts::new(self.graph, &region, clauses.first()?.loop_span?, clauses)
-            })
-        } else {
-            None
-        };
-        self.range_control.clear();
-        if let Some(contracts) = &mut exit_contracts {
-            self.range_control = std::mem::take(&mut contracts.omitted);
-        }
         let entry: Vec<_> = invariants.iter().collect();
         let induction = LoopProofTarget {
             def_id: self.graph.def_id(),
             header,
         };
-        if exits.is_empty()
-            && !separate
-            && let Some(status) = self.prove_range_invariant(&induction, &invariants)
-        {
+        if let Some(status) = self.prove_range_invariant(&induction, &invariants) {
             return status;
-        }
-        if separate
-            && exit_contracts.as_ref().is_none_or(|contracts| {
-                contracts
-                    .exits
-                    .values()
-                    .any(|exit| exit.facts(clauses).next().is_none())
-            })
-        {
-            self.record(
-                &induction,
-                "normal exit",
-                "exit contracts".into(),
-                &Property::new(self.graph.tcx(), self.graph.def_id(), "Unknown", &[]),
-                unknown("could not map every normal exit to a break contract or default ensures"),
-            );
-            return LoopProofStatus::default();
         }
 
         let body = self.graph.cfg.body();
         let mut buffers: Vec<_> = entry
             .iter()
-            .chain(&exits)
-            .copied()
-            .chain(exit_contracts.iter().flat_map(|contracts| {
-                contracts
-                    .exits
-                    .values()
-                    .flat_map(|exit| exit.facts(clauses))
-            }))
             .filter_map(|fact| init_buffer(fact, body))
             .collect();
         buffers.sort();
@@ -250,22 +208,28 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let refuted = entry_results
             .iter()
             .any(|result| result.result == CheckResult::Failed);
-        if refuted || (invariants.is_empty() && exits.is_empty() && !separate) {
+        if refuted || invariants.is_empty() {
             return LoopProofStatus {
                 refuted,
                 ..LoopProofStatus::default()
             };
         }
-        let mut iteration = self
-            .iteration_paths(header, clauses, !exits.is_empty(), exit_contracts.as_ref())
-            .map(|paths| self.plan_paths(paths, &buffers));
+        let candidates = exit_candidates(invariants.iter(), body);
+        let normal = (!candidates.is_empty())
+            .then(|| {
+                let region = LoopRegion::new(self.graph, header)?;
+                region.normal_exits(self.graph, clauses.first()?.loop_span?)
+            })
+            .flatten();
+        // Early exits can have effects that prevent a summary without preventing
+        // the ordinary backedge proof.
+        let mut iteration = None;
         let mut proved_writes = None;
-        let havoc = if buffers.is_empty() {
-            body.local_decls
-                .iter_enumerated()
-                .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
-                .collect()
-        } else if let Some(paths) = &iteration {
+        for exits in normal.as_ref().into_iter().map(Some).chain([None]) {
+            let Some(paths) = self.iteration_paths(header, &invariants, exits) else {
+                continue;
+            };
+            let paths = self.plan_paths(paths, &buffers);
             let traversed = paths
                 .iter()
                 .flat_map(|path| path.blocks[..path.blocks.len() - 1].iter().copied())
@@ -276,28 +240,32 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     reads.extend(path.reads.as_ref()?.keys().copied());
                     Some(reads)
                 });
-            match reads.and_then(|reads| {
+            let footprint = reads.and_then(|reads| {
                 footprint_with_reads(
                     self.graph.tcx(),
                     body,
                     &traversed,
-                    true,
+                    !buffers.is_empty(),
                     &reads,
-                    &self.range_control,
+                    &FxHashSet::default(),
                 )
-            }) {
-                Some((locals, writes)) if writes.iter().all(|local| buffers.contains(local)) => {
-                    proved_writes = Some((locals.clone(), writes));
-                    locals
-                }
-                _ => {
-                    iteration = None;
-                    Vec::new()
-                }
+                .filter(|(_, writes)| writes.iter().all(|local| buffers.contains(local)))
+            });
+            if buffers.is_empty() || footprint.is_some() {
+                iteration = Some(paths);
+                proved_writes = footprint;
+                break;
             }
-        } else {
-            Vec::new()
-        };
+        }
+        let havoc = proved_writes
+            .as_ref()
+            .map(|(locals, _)| locals.clone())
+            .unwrap_or_else(|| {
+                body.local_decls
+                    .iter_enumerated()
+                    .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
+                    .collect()
+            });
         let head = LoopContractStep {
             target: induction.clone(),
             kind: LoopAnnotationKind::Invariant,
@@ -305,7 +273,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             havoc,
             buffers: buffers.clone(),
             facts: invariants.clone(),
-            result: None,
         };
         // Preserve lengths and other stable scalars from each real entry.
         // The loop step still replaces written scalars and buffer contents.
@@ -337,84 +304,39 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             && backedge_results
                 .iter()
                 .all(|result| result.result.is_proved());
-        let first_exit = self.results.len();
-        if let Some(contracts) = &exit_contracts {
-            let covered = phases
-                .as_ref()
-                .zip(prefixes)
-                .filter(|((_, paths), prefixes)| {
-                    paths.len().saturating_mul(prefixes.len()) <= self.path_limit
-                })
-                .and_then(|((_, paths), prefixes)| {
-                    let exits = paths
-                        .iter()
-                        .map(|path| Some((path, contracts.for_path(&path.blocks)?)))
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((exits, prefixes))
-                });
-            if let Some((paths, prefixes)) = covered {
-                for (path, exit) in paths {
-                    self.check_paths(
-                        &induction,
-                        "normal exit",
-                        Some(std::slice::from_ref(path)),
-                        &exit.facts(clauses).collect::<Vec<_>>(),
-                        Some(&head),
-                        &buffers,
-                        Some(prefixes),
-                    );
-                }
-            } else {
-                self.record(
+        let mut exit_facts = Vec::new();
+        if invariant
+            && proved_writes.is_some()
+            && let Some((_, exit_paths)) = phases.as_ref()
+            && !exit_paths.is_empty()
+        {
+            for (index, candidate) in candidates.iter().enumerate() {
+                let first = self.results.len();
+                self.check_paths(
                     &induction,
                     "normal exit",
-                    "coverage incomplete".into(),
-                    &Property::new(self.graph.tcx(), self.graph.def_id(), "Unknown", &[]),
-                    unknown("loop proof cannot distinguish every normal exit"),
+                    Some(exit_paths),
+                    &[candidate],
+                    Some(&head),
+                    &buffers,
+                    prefixes,
                 );
+                let checked = &self.results[first..];
+                if !checked.is_empty() && checked.iter().all(|result| result.result.is_proved()) {
+                    exit_facts.push(index);
+                } else {
+                    // A failed candidate is not a source-level obligation.
+                    self.results.truncate(first);
+                }
             }
-        } else if !exits.is_empty() {
-            self.check_paths(
-                &induction,
-                "normal exit",
-                phases.as_ref().map(|(_, exits)| exits.as_slice()),
-                &exits,
-                Some(&head),
-                &buffers,
-                prefixes,
-            );
         }
-        let exit_results = &self.results[first_exit..];
-        let ensures = invariant
-            && !exit_results.is_empty()
-            && exit_results.iter().all(|result| result.result.is_proved());
         let complete = !self.cache.budget.expired();
-        let proved_writes = if separate && buffers.is_empty() && ensures && complete {
-            footprint_with_reads(
-                self.graph.tcx(),
-                body,
-                &exit_contracts.as_ref().unwrap().blocks,
-                false,
-                &FxHashSet::default(),
-                &self.range_control,
-            )
-        } else {
-            proved_writes
-        };
         LoopProofStatus {
             invariant: invariant && complete,
-            ensures: ensures && complete,
+            exit_facts: if complete { exit_facts } else { Vec::new() },
+            initialized_array_at: None,
             refuted: false,
-            proved_exits: if ensures && complete {
-                exit_contracts
-            } else {
-                None
-            },
-            proved_writes: if ensures && complete {
-                proved_writes
-            } else {
-                None
-            },
+            proved_writes,
         }
     }
 
@@ -435,33 +357,23 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     fn iteration_paths(
         &self,
         header: BasicBlock,
-        clauses: &[LoopAnnotation<'tcx>],
-        check_exits: bool,
-        exit_contracts: Option<&ExitContracts>,
+        invariants: &[Property<'tcx>],
+        normal: Option<&(FxHashSet<usize>, FxHashSet<usize>)>,
     ) -> Option<Vec<Vec<usize>>> {
         let body = self.graph.cfg.body();
-        if !facts(clauses, LoopAnnotationKind::Invariant)
+        if !invariants
+            .iter()
             .all(|fact| numeric_fact(fact) || init_buffer(fact, body).is_some())
         {
             return None;
         }
-        let region = LoopRegion::new(self.graph, header)?;
-        // Preserving an invariant concerns edges that revisit the header.
-        // A tail-position loop may have no temporary result slot for exit
-        // extraction, even though every backedge is known.
-        let (mut blocks, exits) = if let Some(contracts) = exit_contracts {
-            (
-                contracts.blocks.clone(),
-                contracts
-                    .exits
-                    .keys()
-                    .map(|&(_, destination)| destination)
-                    .collect(),
-            )
-        } else if check_exits {
-            region.normal_exits(self.graph, clauses.first()?.loop_span?)?
+        let (mut blocks, exits) = if let Some(normal) = normal {
+            normal.clone()
         } else {
-            (region.blocks, FxHashSet::default())
+            (
+                LoopRegion::new(self.graph, header)?.blocks,
+                FxHashSet::default(),
+            )
         };
         blocks.extend(&exits);
         enumerate(
@@ -554,7 +466,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             havoc: Vec::new(),
                             buffers: Vec::new(),
                             facts,
-                            result: None,
                         }),
                     );
                 }
@@ -606,7 +517,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             memory,
             buffers,
             &modeled_reads,
-            &self.range_control,
+            &FxHashSet::default(),
         )?;
         if !access.buffer_writes_within(buffers) {
             return None;
@@ -627,9 +538,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     block,
                     statement_index: stmt_index,
                 };
-                if self.range_control.contains(&location) {
-                    continue;
-                }
                 if let Some(operation) = indexed_reads.get(&location) {
                     items.extend(operation.iter().cloned());
                     continue;
@@ -707,9 +615,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 block,
                 statement_index: data.statements.len(),
             };
-            if self.range_control.contains(&terminator_location) {
-                continue;
-            }
             if let Some(operation) = indexed_reads.get(&terminator_location) {
                 items.extend(operation.iter().cloned());
                 continue;
@@ -950,16 +855,6 @@ impl<'tcx> Visitor<'tcx> for WrapperUse<'_, 'tcx> {
     fn visit_place(&mut self, place: &Place<'tcx>, _: PlaceContext, _: Location) {
         self.found |= maybe_uninit_scalar(self.body.local_decls[place.local].ty).is_some();
     }
-}
-
-fn facts<'a, 'tcx>(
-    clauses: &'a [LoopAnnotation<'tcx>],
-    kind: LoopAnnotationKind,
-) -> impl Iterator<Item = &'a Property<'tcx>> {
-    clauses
-        .iter()
-        .filter(move |clause| clause.name == kind)
-        .flat_map(|clause| &clause.properties)
 }
 
 fn unknown(reason: &str) -> CheckResult {

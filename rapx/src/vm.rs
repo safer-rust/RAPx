@@ -31,9 +31,10 @@ pub(crate) mod solver;
 pub(crate) mod state;
 mod value;
 pub(crate) use contract::call_arg_binding;
+pub(crate) use frame::InstantiatedBody;
 pub(crate) use integer::u128_term;
 pub(crate) use iterator::ByteOrder;
-pub(crate) use relevant_item::{LoopContractStep, LoopProofTarget, LoopResult, RelevantItem};
+pub(crate) use relevant_item::{LoopContractStep, LoopProofTarget, RelevantItem};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};
@@ -135,7 +136,10 @@ impl<'tcx> VmExecutor<'tcx> {
             path_state: VmState {
                 current_frame: FrameState {
                     current_def_id: target_def_id,
-                    instantiated_body: instantiated_target_body,
+                    instantiated_body: instantiated_target_body.map(|body| InstantiatedBody {
+                        body,
+                        typing_owner: target_def_id,
+                    }),
                     local_alloc: FxHashMap::default(),
                 },
                 caller_frames: Vec::default(),

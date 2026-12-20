@@ -9,7 +9,6 @@ pub fn check_inside_loop(rounds: usize, start_at_end: bool) {
     let mut i = if start_at_end { rounds } else { 0 };
     let mut value = i;
     #[rapx::loops::invariant(value == i)]
-    #[rapx::loops::ensures(i == rounds)]
     while i < rounds {
         i += 1;
         value += 1;

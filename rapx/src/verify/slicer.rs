@@ -106,11 +106,8 @@ impl<'tcx> BackwardSlicer<'tcx> {
     }
 
     /// Return the selected MIR body for an inlined call entry, if available.
-    pub(crate) fn body_for_entry(&self, entry: usize, callee: DefId) -> Option<&'tcx Body<'tcx>> {
-        self.entry_bodies
-            .get(&entry)
-            .copied()
-            .or_else(|| self.callee_bodies.get(&callee).copied())
+    pub(crate) fn body_for_entry(&self, entry: usize) -> Option<crate::vm::InstantiatedBody<'tcx>> {
+        self.entry_bodies.get(&entry).copied()
     }
 
     /// Visit the path tree once for the union of checkpoint requirements.
@@ -200,7 +197,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
             let body = self
                 .entry_bodies
                 .get(&entry)
-                .copied()
+                .map(|entry| entry.body)
                 .unwrap_or_else(|| self.body_for(def_id));
             let key = (def_id, body as *const Body<'tcx> as usize);
             let flow = self
@@ -368,13 +365,6 @@ impl<'tcx> BackwardSlicer<'tcx> {
                     for &local in &step.buffers {
                         relevant.insert_local(local);
                     }
-                    if let Some(result) = &step.result {
-                        for &local in &result.inputs {
-                            if !step.havoc.contains(&local) {
-                                relevant.insert_local(local);
-                            }
-                        }
-                    }
                     for fact in &step.facts {
                         let inputs = RelevantPlaces::from_property(fact);
                         for local in inputs.locals {
@@ -384,11 +374,6 @@ impl<'tcx> BackwardSlicer<'tcx> {
                         }
                     }
                     items.push(RelevantItem::LoopContract(step.clone()));
-                    child_path.insert(0, node.block);
-                    results.push((child_path, items, relevant, frames));
-                    continue;
-                }
-                if def_id == caller && visitor.loop_plan.forwards(node.block) {
                     child_path.insert(0, node.block);
                     results.push((child_path, items, relevant, frames));
                     continue;

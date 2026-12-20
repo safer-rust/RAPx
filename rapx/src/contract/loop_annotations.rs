@@ -1,9 +1,7 @@
 //! Source annotations on Rust `while`, `loop` and `for` expressions.
 //!
-//! `rapx::loops::entry` holds at the loop head on first entry and on every
-//! backedge. `rapx::loops::exits` gives the default postconditions. With the
-//! `exits()` marker, `rapx::loops::exit` on a break replaces that default
-//! for its exit. The older spellings `invariant` and `ensures` are aliases.
+//! `rapx::loops::invariant` holds at the loop head on first entry and on every
+//! backedge. The verifier can derive facts for a normal loop exit.
 //! Numeric operands are names or unsuffixed integer literals.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
@@ -12,8 +10,28 @@
 //! initialized prefixes at an arbitrary iteration or on a summarized exit.
 //! No clause is a function precondition.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
+
 mod bind;
 pub(crate) use bind::{CollectedLoops, LoopIndex, collect};
+
+pub(crate) fn local_init_array(
+    ty: rustc_middle::ty::Ty<'_>,
+) -> Option<(rustc_middle::ty::Ty<'_>, rustc_middle::ty::Const<'_>)> {
+    use rustc_middle::ty::TyKind;
+
+    let TyKind::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    if !crate::def_ids::type_ids::is_maybe_uninit_type(def.did()) {
+        return None;
+    }
+    let TyKind::Array(element, length) = args.type_at(0).kind_ref() else {
+        return None;
+    };
+    Some((*element, *length))
+}
 
 use super::{ContractExpr, Property, PropertyArg};
 use crate::compat::FxHashMap;
@@ -31,9 +49,8 @@ pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation
 pub(crate) enum LoopAnnotationKind {
     RemovedRequires,
     Invariant,
-    Ensures,
-    EnsuresExits,
-    EnsuresExit,
+    Exit,
+    Unsupported,
 }
 
 impl std::fmt::Display for LoopAnnotationKind {
@@ -41,9 +58,8 @@ impl std::fmt::Display for LoopAnnotationKind {
         f.write_str(match self {
             Self::RemovedRequires => "requires",
             Self::Invariant => "invariant",
-            Self::Ensures => "ensures",
-            Self::EnsuresExits => "exits",
-            Self::EnsuresExit => "exit",
+            Self::Exit => "loop exit",
+            Self::Unsupported => "unsupported loop annotation",
         })
     }
 }
@@ -56,7 +72,6 @@ pub(crate) struct LoopAnnotation<'tcx> {
     pub name: LoopAnnotationKind,
     /// Source extent used to identify the loop's normal exits.
     pub loop_span: Option<Span>,
-    pub break_span: Option<Span>,
     pub properties: Vec<Property<'tcx>>,
 }
 
@@ -137,28 +152,22 @@ fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>
                 LoopAnnotationKind::RemovedRequires,
                 Err(syn::Error::new_spanned(
                     attr,
-                    "loop requires was removed; entry applies at every visit to the loop head",
+                    "loop requires was removed; invariant applies at every visit to the loop head",
                 )),
             ));
         }
-        "invariant" | "entry" => LoopAnnotationKind::Invariant,
-        "ensures" | "exits" => LoopAnnotationKind::Ensures,
-        "exit" => LoopAnnotationKind::EnsuresExit,
-        _ => return None,
+        "invariant" => LoopAnnotationKind::Invariant,
+        _ => {
+            return Some((
+                LoopAnnotationKind::Unsupported,
+                Err(syn::Error::new_spanned(
+                    attr,
+                    "expected rapx::loops::invariant",
+                )),
+            ));
+        }
     };
-    if clause.ident == "exits"
-        && matches!(&attr.meta, Meta::List(list)
-            if matches!(list.delimiter, MacroDelimiter::Paren(_)) && list.tokens.is_empty())
-    {
-        return Some((LoopAnnotationKind::EnsuresExits, Ok(Vec::new())));
-    }
-    let terms = parse_predicates(&attr);
-    if name == LoopAnnotationKind::Ensures
-        && matches!(terms.as_deref(), Ok([Expr::Path(path)]) if path.qself.is_none() && path.path.is_ident("exits"))
-    {
-        return Some((LoopAnnotationKind::EnsuresExits, Ok(Vec::new())));
-    }
-    Some((name, terms))
+    Some((name, parse_predicates(&attr)))
 }
 
 fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<Expr>> {

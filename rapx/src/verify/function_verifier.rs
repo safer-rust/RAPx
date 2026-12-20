@@ -226,7 +226,22 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             });
             return;
         }
-        let path_results = self.check_checkpoint_properties(cache, checkpoint, properties);
+        let array_init_proved = checkpoint.kind == CheckpointKind::UnsafeCall
+            && checkpoint.caller == self.target.def_id
+            && matches!(properties, [property] if property.kind() == Some(PropertyKind::Init))
+            && cache
+                .loop_proofs
+                .values()
+                .any(|proof| proof.initialized_array_at == Some(checkpoint.block));
+        let path_results = if array_init_proved {
+            vec![(
+                "proved loop initialization".into(),
+                0,
+                CheckResult::ProvedByRule,
+            )]
+        } else {
+            self.check_checkpoint_properties(cache, checkpoint, properties)
+        };
         let invalid_contract = checkpoint
             .callee
             .and_then(|callee| self.target.callee_requires.get(&callee))

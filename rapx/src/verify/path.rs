@@ -305,10 +305,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             for prefix in &mut paths {
                 prefix.push(block);
             }
-            if plan.forwards(block)
-                || path
-                    .get(position + 1)
-                    .is_some_and(|&next| plan.exits.contains_key(&(block, next)))
+            if path
+                .get(position + 1)
+                .is_some_and(|&next| plan.exits.contains_key(&(block, next)))
             {
                 continue;
             }

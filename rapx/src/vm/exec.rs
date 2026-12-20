@@ -169,19 +169,6 @@ impl<'tcx> VmExecutor<'tcx> {
         match item {
             RelevantItem::LoopContract(step) => {
                 self.apply_loop_contract(step);
-                if let Some(result) = &step.result {
-                    for location in &result.statements {
-                        self.execute_item(
-                            &RelevantItem::Statement {
-                                def_id: step.target.def_id,
-                                block: location.block,
-                                global_block: None,
-                                stmt_index: location.statement_index,
-                            },
-                            cleanup,
-                        );
-                    }
-                }
                 true
             }
             RelevantItem::LoopBufferWrite {
@@ -283,11 +270,11 @@ impl<'tcx> VmExecutor<'tcx> {
     fn handle_callee_entry(
         &mut self,
         callee: DefId,
-        body: Option<&'tcx rustc_middle::mir::Body<'tcx>>,
+        body: Option<super::InstantiatedBody<'tcx>>,
         args: &[CallArg],
     ) {
         let param_count = body
-            .map(|body| body.arg_count)
+            .map(|body| body.body.arg_count)
             .unwrap_or_else(|| self.tcx.optimized_mir(callee).arg_count);
         let param_sources: Vec<Option<Local>> = (1..=param_count)
             .map(|param| match args.get(param - 1) {
@@ -344,7 +331,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let saved_referents =
             std::mem::replace(&mut self.path_state.inline.arg_referents, arg_referents);
         let saved_writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
-        let callee_body = body.unwrap_or_else(|| self.tcx.optimized_mir(callee));
+        let callee_body = body.map_or_else(|| self.tcx.optimized_mir(callee), |body| body.body);
         let mut generic_layouts = Vec::new();
         for (index, source) in param_sources.iter().enumerate() {
             if let Some(source) = source {

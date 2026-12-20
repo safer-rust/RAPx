@@ -6,7 +6,6 @@ unsafe fn require_zero(_value: usize) {}
 
 #[rapx::verify]
 pub fn return_before_loop_exit(early: bool, mut value: usize) {
-    #[rapx::loops::ensures(value == 0)]
     while value > 0 {
         if early {
             unsafe { require_zero(value) };

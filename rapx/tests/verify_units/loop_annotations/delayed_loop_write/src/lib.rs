@@ -11,7 +11,6 @@ pub fn delayed_loop_write(rounds: usize) -> usize {
     let mut value = 0;
     // Both annotations hold, and 13 rounds change `value` to 1 before the call.
     #[rapx::loops::invariant(i <= rounds)]
-    #[rapx::loops::ensures(i == rounds, value <= 1)]
     while i < rounds {
         if i == 12 {
             value = 1;

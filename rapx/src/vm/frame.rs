@@ -58,6 +58,13 @@ pub(crate) struct InlineCtx<'tcx> {
     pub pending_states: Vec<Box<VmExecutor<'tcx>>>,
 }
 
+/// Instantiated MIR and the function whose generic parameters remain in it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InstantiatedBody<'tcx> {
+    pub(crate) body: &'tcx Body<'tcx>,
+    pub(crate) typing_owner: DefId,
+}
+
 /// The frame-scoped subset of [`VmExecutor`]: the name → allocation binding keyed
 /// by MIR `Local`, which the callee reuses, so it must be swapped out for the
 /// duration of an inlined callee and swapped back afterwards.
@@ -69,9 +76,16 @@ pub(crate) struct FrameState<'tcx> {
     /// Function executed by this frame.
     pub(crate) current_def_id: DefId,
     /// Optimized MIR with this frame's selected generic arguments substituted, if available.
-    pub(crate) instantiated_body: Option<&'tcx Body<'tcx>>,
+    pub(crate) instantiated_body: Option<InstantiatedBody<'tcx>>,
     /// Stack allocation backing each MIR local and its field values.
     pub(crate) local_alloc: FxHashMap<Local, AllocId>,
+}
+
+impl FrameState<'_> {
+    pub(crate) fn typing_owner(&self) -> DefId {
+        self.instantiated_body
+            .map_or(self.current_def_id, |body| body.typing_owner)
+    }
 }
 
 /// Caller state parked during a path-replay call.
@@ -117,7 +131,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if def_id == self.path_state.current_frame.current_def_id
             && let Some(body) = self.path_state.current_frame.instantiated_body
         {
-            body
+            body.body
         } else if def_id == self.target_def_id
             && let Some(body) = &self.instantiated_target_body
         {
@@ -140,7 +154,7 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn enter_frame(
         &mut self,
         callee: DefId,
-        body: Option<&'tcx Body<'tcx>>,
+        body: Option<InstantiatedBody<'tcx>>,
     ) -> FrameState<'tcx> {
         std::mem::replace(
             &mut self.path_state.current_frame,
@@ -258,6 +272,7 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn frame_local_ty(&self, frame: &FrameState<'tcx>, local: Local) -> Ty<'tcx> {
         let body = frame
             .instantiated_body
+            .map(|body| body.body)
             .or_else(|| {
                 (frame.current_def_id == self.target_def_id)
                     .then_some(self.instantiated_target_body)
