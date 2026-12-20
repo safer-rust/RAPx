@@ -106,11 +106,6 @@ pub(crate) fn switch_targets_unreachable<'tcx>(
                 TerminatorKind::Goto { target: next, .. } => {
                     cur = *next;
                 }
-                // A bare `return` with no statements is a drop-flag skip (dead
-                // on the normal path); a `return` preceded by real statements
-                // computes a different value, so it is a semantic branch and
-                // must not be ignored.
-                TerminatorKind::Return => return bb.statements.is_empty(),
                 _ => return false,
             }
         }

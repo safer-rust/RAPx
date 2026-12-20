@@ -56,6 +56,11 @@ sound_tests_multi! {
         "sound_first_of_short_slice",
         "sound_first_of_short_half",
     ],
+    // The normal result of an inlined call is kept.
+    inbound_sound_18: "verify_units/inbound/inbound_sound_18" => [
+        "sound_subslice_of_range",
+        "sound_element_at_range_start",
+    ],
 }
 
 unsound_tests! {
@@ -128,6 +133,9 @@ unsound_tests_multi! {
     inbound_unsound_20: "verify_units/inbound/inbound_unsound_20" => [
         "unsound_first_of_short_slice" => "InBound",
         "unsound_first_of_short_half" => "InBound",
+    ],
+    inbound_unsound_21: "verify_units/inbound/inbound_unsound_21" => [
+        "unsound_element_at_range_end" => "InBound",
     ],
 }
 
