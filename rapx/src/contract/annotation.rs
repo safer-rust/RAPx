@@ -1,5 +1,6 @@
 //! Contract annotations on functions and structs.
 
+use crate::compat::GenericArgsRef;
 use crate::contract::{
     Property, PropertyArg, PropertyKind,
     attr::{
@@ -8,10 +9,12 @@ use crate::contract::{
     },
     is_static_lifetime_ident,
 };
-use crate::util::fn_info::get_adt_def_id_by_adt_method;
+use crate::util::fn_info::{get_adt_def_id_by_adt_method, self_adt_args};
 use crate::util::mir_utils::has_rapx_attr;
 use rustc_hir::{ItemKind, def::DefKind, def_id::DefId};
-use rustc_middle::ty::{self, EarlyParamRegion, GenericParamDefKind, Region, Ty, TyCtxt};
+use rustc_middle::ty::{
+    self, EarlyParamRegion, GenericParamDefKind, Region, RegionKind, Ty, TyCtxt,
+};
 use rustc_span::Symbol;
 
 /// Check whether a local struct declares a RAPx invariant without parsing it.
@@ -90,9 +93,14 @@ pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
     }
     let mut invariants = collected.properties;
     // A lifetime in a struct invariant names the struct's generics, even when
-    // the parsing context is an associated function without that lifetime.
+    // the parsing context is an associated function without that lifetime. The
+    // function knows it as the lifetime that its impl gives to the struct.
+    let self_args = self_adt_args(tcx, def_id);
     for inv in &mut invariants {
         bind_alive_regions(tcx, struct_def_id, inv);
+        if let Some(args) = self_args {
+            instantiate_alive_regions(inv, args);
+        }
     }
     invariants
 }
@@ -105,23 +113,48 @@ pub(crate) fn bind_alive_regions<'tcx>(
     def_id: DefId,
     property: &mut Property<'tcx>,
 ) {
+    map_alive_regions(property, &|arg| match arg {
+        PropertyArg::Ident(name) => resolve_region_name(tcx, def_id, name),
+        _ => None,
+    });
+}
+
+/// Replace the lifetime parameters of a struct in its invariant by the ones of
+/// a struct type with `args`, such as `'a` by `'x` for `Iter<'x>`.
+pub(crate) fn instantiate_alive_regions<'tcx>(
+    property: &mut Property<'tcx>,
+    args: GenericArgsRef<'tcx>,
+) {
+    map_alive_regions(property, &|arg| match arg {
+        PropertyArg::Region(region) => match region.kind() {
+            RegionKind::ReEarlyParam(param) => args.get(param.index as usize)?.as_region(),
+            _ => None,
+        },
+        _ => None,
+    });
+}
+
+/// Replace the region argument of each `Alive` for which `map` returns one.
+fn map_alive_regions<'tcx>(
+    property: &mut Property<'tcx>,
+    map: &dyn Fn(&PropertyArg<'tcx>) -> Option<Region<'tcx>>,
+) {
     match property {
         Property::Atom(atom) => {
             if atom.kind == PropertyKind::Alive
-                && let Some(PropertyArg::Ident(name)) = atom.args.get(1).cloned()
-                && let Some(region) = resolve_region_name(tcx, def_id, &name)
+                && let Some(region) = atom.args.get(1).and_then(map)
             {
                 atom.args[1] = PropertyArg::Region(region);
             }
         }
         Property::And(and) => {
             for conjunct in &mut and.conjuncts {
-                bind_alive_regions(tcx, def_id, conjunct);
+                map_alive_regions(conjunct, map);
             }
         }
         Property::Or(or) => {
             for disjunct in &mut or.disjuncts {
-                bind_alive_regions(tcx, def_id, disjunct);
+                map_alive_regions(disjunct, map);
             }
         }
     }

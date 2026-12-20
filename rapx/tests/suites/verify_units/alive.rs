@@ -92,6 +92,9 @@ sound_tests_multi! {
         "sound_received_slices",
         "sound_ends",
     ],
+    // A struct invariant names the lifetime of the struct, which an impl can
+    // call differently.
+    alive_sound_09: "verify_units/alive/alive_sound_09" => ["Cursor::<'x>::sound_get"],
 }
 
 unsound_tests_multi! {
@@ -110,6 +113,9 @@ unsound_tests_multi! {
         "unsound_err_of_local" => "Alive",
         "unsound_view_of_local" => "Alive",
         "unsound_ends_of_local" => "Alive",
+    ],
+    alive_unsound_12: "verify_units/alive/alive_unsound_12" => [
+        "Cursor::<'x>::unsound_get_static" => "Alive",
     ],
 }
 
