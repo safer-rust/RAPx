@@ -12,6 +12,7 @@ use crate::util::{
 };
 use crate::verify::config::VerifyConfig;
 use crate::vm::InstantiatedBody;
+use crate::vm::array_map::ArrayMapSummary;
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use rustc_attr_ir::InlineAttr;
 use rustc_hir::def_id::DefId;
@@ -197,6 +198,8 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 };
                 let TerminatorKind::Call {
                     func,
+                    args,
+                    destination,
                     target: Some(_),
                     ..
                 } = &terminator.kind
@@ -206,6 +209,20 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 let Some(base_callee) = mir_utils::dep_callee_def_id(func) else {
                     continue;
                 };
+                // Keep calls covered by the VM's array-map summary on the caller path.
+                if let Some(dest) = destination.as_local()
+                    && ArrayMapSummary::new(
+                        self.tcx,
+                        base_callee,
+                        self.typing_owner(block),
+                        self.body(block),
+                        args,
+                        dest,
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
                 let actual_caller = self.blocks[block].0;
                 let caller = self.typing_owner(block);
                 let cross_crate = base_callee.as_local().is_none();

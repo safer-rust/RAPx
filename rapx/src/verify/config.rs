@@ -74,7 +74,8 @@ pub struct VerifyConfig {
     #[arg(long)]
     pub trait_impl_limit: Option<usize>,
     /// Check array const generic lengths from zero through this bound.
-    /// Defaults to `ARRAY_LENGTH_LIMIT` when omitted.
+    /// When omitted, try a symbolic length where supported and fall back to
+    /// checking lengths up to `ARRAY_LENGTH_LIMIT`.
     #[arg(long)]
     pub array_length_limit: Option<usize>,
     /// Print all contract resolutions for every verification target: each

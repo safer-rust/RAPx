@@ -227,28 +227,53 @@ impl<'tcx> VerifyDriver<'tcx> {
         let mut tried_generic = false;
         let mut attempts = attempts.into_iter();
         while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {
-            let budget = TargetTimeBudget::new(self.config.target_timeout);
+            let mut budget = TargetTimeBudget::new(self.config.target_timeout);
             let task = Task::start(self.tcx, def_id, "preparing");
             rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
             let mut proved = false;
-            if !tried_generic && matches!(kind, FunctionAttemptKind::Monomorphized) {
+            let symbolic_length = self.config.array_length_limit.is_none()
+                && matches!(
+                    kind,
+                    FunctionAttemptKind::ArrayLength {
+                        type_limited: false
+                    }
+                );
+            if !tried_generic
+                && (symbolic_length || matches!(kind, FunctionAttemptKind::Monomorphized))
+            {
                 tried_generic = true;
                 let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
-                    progress.set_phase("preparing generic body");
-                    let generic = collector.build_function_target(def_id, None);
+                    progress.set_phase(if symbolic_length {
+                        "checking symbolic array length"
+                    } else {
+                        "preparing generic body"
+                    });
+                    let instance = symbolic_length.then(|| {
+                        rustc_middle::ty::Instance::new_raw(
+                            def_id,
+                            rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, def_id),
+                        )
+                    });
+                    let generic = collector.build_function_target(def_id, instance);
+                    if symbolic_length && generic.body.is_none() {
+                        return FunctionVerdicts::default();
+                    }
                     budget.run(|| {
                         self.verify_function_target(&generic, &loop_errors, budget, progress)
                     })
                 });
                 proved = !malformed_requires
                     && !verdict.limits.timed_out
+                    && (!symbolic_length
+                        || (!verdict.limits.has_coverage_limit()
+                            && !verdict.limits.assumed_loop_contract))
                     && !verdict.results.is_empty()
                     && verdict.results.iter().all(|r| {
                         r.property.contract_kind() == ContractKind::Option_ || r.result.is_proved()
                     });
                 if proved {
                     entry = verdict;
-                } else if verdict.limits.timed_out {
+                } else if verdict.limits.timed_out && !symbolic_length {
                     // Abstract calls can affect feasibility. Keep their failures separate.
                     entry
                         .generic_failures
@@ -256,6 +281,9 @@ impl<'tcx> VerifyDriver<'tcx> {
                             result.property.contract_kind() != ContractKind::Option_
                                 && result.result == CheckResult::Failed
                         }));
+                }
+                if symbolic_length && !proved {
+                    budget = TargetTimeBudget::new(self.config.target_timeout);
                 }
             }
             if !proved {

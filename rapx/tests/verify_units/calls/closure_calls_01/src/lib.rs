@@ -123,6 +123,23 @@ pub fn array_map_generic_first_bad<const N: usize>() {
     }
 }
 
+// Two const parameters keep this test on the symbolic verification path.
+#[rapx::verify]
+pub fn array_map_generic_stateful_bad<const N: usize, const CHECK: bool>() {
+    if !CHECK {
+        return;
+    }
+    let mut next = 0_u32;
+    let values = [(); N].map(|_| {
+        let old = next;
+        next ^= 1;
+        old
+    });
+    if let Some(value) = values.first() {
+        unsafe { require_positive(*value) };
+    }
+}
+
 #[rapx::verify]
 pub fn array_simple_generic<const N: usize>() {
     let values = [1_u32; N];

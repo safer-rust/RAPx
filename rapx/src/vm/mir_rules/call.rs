@@ -19,6 +19,7 @@ use crate::util::{
     fn_info::{self, FnKind},
     mir_utils, resolve,
 };
+use crate::vm::array_map::ArrayMapSummary;
 use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mir_mode};
 use crate::vm::diagnostics::UNRESOLVED_POINTEE_DROP;
 use rustc_hir::{def::DefKind, def_id::DefId};
@@ -100,6 +101,23 @@ pub(super) fn exec_call<'tcx>(
         .collect();
     let typing_owner = state.path_state.current_frame.typing_owner();
     let callee = resolve::resolve_callee_def_id(state.tcx, typing_owner, func);
+    if state.path_state.memory_events.is_none()
+        && let Some(callee) = callee
+        && let Some(summary) = ArrayMapSummary::new(
+            state.tcx,
+            callee,
+            typing_owner,
+            state.frame_body(),
+            args,
+            destination,
+        )
+    {
+        if summary.apply(state, destination).is_none() {
+            state.record_unsupported_effect("could not replay array map callback");
+            state.set_opaque_return(destination);
+        }
+        return RuleFlow::Continue;
+    }
     if let Some((source, owner)) =
         callee.and_then(|id| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
         && let Some(value) = arg_values.get(source)

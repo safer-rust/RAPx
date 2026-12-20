@@ -44,15 +44,16 @@ fn unsupported_mir_01() {
 #[test]
 fn closure_calls_01() {
     let output = run_with_args("verify_units/calls/closure_calls_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [10, 7, 0]);
+    assert_result_counts(&output, [10, 8, 0]);
     for function in ["direct_closure", "direct_once_closure", "array_map_closure", "generic_bool_callback", "generic_callback_checked", "generic_readonly_callback", "generic_numeric_checked", "generic_field_callback_keeps_other"] {
         assert_function_result(&output, function, "SOUND");
     }
     for function in ["array_map_generic", "array_simple_generic"] {
-        assert_function_result(&output, function, "LIKELY SOUND (with array length limit)");
+        assert_function_result(&output, function, "SOUND");
     }
     assert_function_result(&output, "array_map_generic_bad", "UNSOUND");
     assert_function_result(&output, "array_map_generic_first_bad", "UNSOUND");
+    assert_function_result(&output, "array_map_generic_stateful_bad", "UNSOUND");
     assert_function_result(&output, "array_simple_generic_bad", "UNSOUND");
     assert_function_result(&output, "generic_field_callback", "UNSOUND");
     assert_function_result(&output, "generic_callback", "UNSOUND");

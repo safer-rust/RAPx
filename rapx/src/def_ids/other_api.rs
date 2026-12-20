@@ -15,6 +15,23 @@ use crate::def_ids::lang_api;
 
 use super::{diagnostic_api, is_std_api, type_ids};
 
+/// The inherent array method `[T; N]::map`.
+pub(crate) fn is_array_map(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.crate_name(id.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|name| name.as_str() == "map")
+        && tcx.inherent_impl_of_assoc(id).is_some_and(|impl_id| {
+            matches!(
+                tcx.type_of(impl_id)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    .kind(),
+                TyKind::Array(..)
+            )
+        })
+}
+
 /// Standard constructors that build a MaybeUninit value without accessing external storage.
 pub(crate) fn is_maybe_uninit_constructor(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.opt_item_name(id)
