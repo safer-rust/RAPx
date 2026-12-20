@@ -15,7 +15,7 @@ use crate::{
     contract::{
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind, RelOp, UnaryOp,
-        annotation::get_struct_invariants_from_annotation,
+        annotation::{get_struct_invariants_from_annotation, instantiate_alive_regions},
         ensures::get_call_ensures,
         place::{
             CallArgBinding, bind_call_property, index_access_locals, instantiate_call_property,
@@ -29,6 +29,7 @@ use crate::{
     vm::{
         ByteOrder,
         integer::boost_integer_eq,
+        liveness::fn_arg_ty,
         state::{
             AllocBoundFact, AllocId, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
             ValueSource, VmExecutor, VmValue,
@@ -509,7 +510,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.alloc_mut(id).dead = false;
         let region = self.contract_target_local(property).and_then(|local| {
             let ty = if local.as_usize() > 0 && local.as_usize() <= self.frame_body().arg_count {
-                super::liveness::fn_arg_ty(
+                fn_arg_ty(
                     self.tcx,
                     self.path_state.current_frame.current_def_id,
                     local.as_usize() - 1,
@@ -1892,6 +1893,17 @@ impl<'tcx> VmExecutor<'tcx> {
         self.assert_nested_bounded_init_invariants(local, ty, &mut Vec::new());
     }
 
+    /// The type of `local`, with the lifetimes of the signature if it is a
+    /// parameter. MIR erases them.
+    fn signature_ty(&self, local: Local) -> Ty<'tcx> {
+        let index = local.as_usize();
+        (1..=self.frame_body().arg_count)
+            .contains(&index)
+            .then(|| fn_arg_ty(self.tcx, self.current_def_id(), index - 1))
+            .flatten()
+            .unwrap_or(self.frame_body().local_decls[local].ty)
+    }
+
     /// Establish allocation ranges before applying initialization guarantees.
     pub(crate) fn assert_invariants_on_local(
         &mut self,
@@ -1908,7 +1920,18 @@ impl<'tcx> VmExecutor<'tcx> {
         mut invariants: Vec<Property<'tcx>>,
     ) {
         invariants.sort_by_key(|invariant| invariant.kind() == Some(PropertyKind::Init));
+        let ty = self.signature_ty(destination);
+        let struct_args =
+            mir_utils::projected_field_ty(self.tcx, ty, fields).and_then(|ty| {
+                match ty.peel_refs().kind_ref() {
+                    TyKind::Adt(_, args) => Some(*args),
+                    _ => None,
+                }
+            });
         for mut invariant in invariants {
+            if let Some(args) = struct_args {
+                instantiate_alive_regions(&mut invariant, args);
+            }
             rebind_property_place_at(&mut invariant, destination, fields);
             self.assert_contract_fact(&invariant);
         }

@@ -1,8 +1,8 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::util::mir_utils;
+use crate::{compat::GenericArgsRef, util::mir_utils};
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
-use rustc_middle::ty::{self, AssocKind, Mutability, TyCtxt, TyKind};
+use rustc_middle::ty::{self, AssocKind, Mutability, Ty, TyCtxt, TyKind};
 use rustc_public::{CrateDef, rustc_internal};
 use rustc_span::Symbol;
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
@@ -120,11 +120,25 @@ pub fn wrapped_self_variant(tcx: TyCtxt<'_>, def_id: DefId) -> Option<(usize, Sy
     matched.filter(|_| matches.next().is_none())
 }
 
-/// The `AdtDef` that `def_id`'s impl block is implemented for, if any.
-fn self_adt_def(tcx: TyCtxt<'_>, def_id: DefId) -> Option<ty::AdtDef<'_>> {
+/// The type that `def_id`'s impl block is for, if any.
+fn impl_self_ty(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Ty<'_>> {
     let assoc_item = tcx.opt_associated_item(def_id)?;
     let impl_id = assoc_item.impl_container(tcx)?;
-    tcx.type_of(impl_id).skip_binder().ty_adt_def()
+    Some(tcx.type_of(impl_id).skip_binder())
+}
+
+/// The `AdtDef` that `def_id`'s impl block is implemented for, if any.
+fn self_adt_def(tcx: TyCtxt<'_>, def_id: DefId) -> Option<ty::AdtDef<'_>> {
+    impl_self_ty(tcx, def_id)?.ty_adt_def()
+}
+
+/// The arguments that `def_id`'s impl block gives to its ADT, such as `['x]`
+/// for `impl<'x> Iter<'x>`.
+pub(crate) fn self_adt_args(tcx: TyCtxt<'_>, def_id: DefId) -> Option<GenericArgsRef<'_>> {
+    match impl_self_ty(tcx, def_id)?.kind_ref() {
+        TyKind::Adt(_, args) => Some(*args),
+        _ => None,
+    }
 }
 
 // result: adt_def_id, is_literal

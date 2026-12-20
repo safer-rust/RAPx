@@ -3,7 +3,7 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::Local,
-    ty::{Region, Ty},
+    ty::{Region, RegionKind, Ty},
 };
 use z3::ast::{Array, Ast, Int};
 
@@ -533,6 +533,20 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
         false
+    }
+
+    /// The region that the memory of `id` is live for, if the signature tells. A
+    /// view lives as long as the allocation it was split from.
+    pub(crate) fn source_region(&self, id: AllocId) -> Option<Region<'tcx>> {
+        let mut current = id;
+        for _ in 0..self.path_state.mem_units.len() {
+            let alloc = self.alloc(current);
+            if let Some(region) = alloc.liveness {
+                return (!matches!(region.kind(), RegionKind::ReErased)).then_some(region);
+            }
+            current = alloc.parent.as_ref()?.alloc_id;
+        }
+        None
     }
 
     /// A view is dead when its own storage or any backing allocation is dead.

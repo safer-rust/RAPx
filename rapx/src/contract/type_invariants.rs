@@ -253,11 +253,9 @@ fn collect_type_invariants<'tcx>(
     let (type_path, elem_ty) = type_path_key(tcx, ty);
     let mut results = Vec::new();
     // A returned reference has the `&T` invariants, whatever its pointee
-    // type. A reference parameter is kept live by the caller, and a slice
-    // reference has the fuller `[T]` entry instead.
+    // type. A reference parameter is kept live by the caller.
     if root == PlaceBase::Return
-        && let TyKind::Ref(_, pointee, _) = ty.kind_ref()
-        && !matches!(pointee.kind_ref(), TyKind::Slice(_))
+        && ty.is_ref()
         && let Some(entries) = db.get("&T")
     {
         for entry in entries {
