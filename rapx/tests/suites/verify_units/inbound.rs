@@ -51,6 +51,11 @@ sound_tests_multi! {
         "sound_first_of_subslice",
         "sound_checked_subslice",
     ],
+    // A slice can be empty although its pointer is not null.
+    inbound_sound_17: "verify_units/inbound/inbound_sound_17" => [
+        "sound_first_of_short_slice",
+        "sound_first_of_short_half",
+    ],
 }
 
 unsound_tests! {
@@ -119,6 +124,10 @@ unsound_tests_multi! {
     ],
     inbound_unsound_19: "verify_units/inbound/inbound_unsound_19" => [
         "unsound_first_of_subslice" => "InBound",
+    ],
+    inbound_unsound_20: "verify_units/inbound/inbound_unsound_20" => [
+        "unsound_first_of_short_slice" => "InBound",
+        "unsound_first_of_short_half" => "InBound",
     ],
 }
 

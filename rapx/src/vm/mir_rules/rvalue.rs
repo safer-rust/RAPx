@@ -545,19 +545,9 @@ pub(crate) fn eval_unary_op<'tcx>(
         state.record_unsupported("unary operation operand type");
         Int::fresh_const("unary")
     };
-    let mut facts = val.facts;
-    if matches!(op, UnOp::PtrMetadata) {
-        // A slice length is metadata, not a pointer carrying write permissions.
-        facts.read_only = false;
-        facts.interior_mutability_scopes.clear();
-    }
-    VmValue {
-        z3_term: term,
-        ty: result_ty,
-        provenance: val.provenance,
-        facts,
-        source: ValueSource::None,
-    }
+    // The provenance and the facts of the operand do not hold for the result: a
+    // slice length can be zero although the pointer is not null.
+    VmValue::new(term, result_ty)
 }
 
 /// Whether a value of type `ty` is known to hold no pointer.
