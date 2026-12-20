@@ -56,6 +56,13 @@ sound_tests_multi! {
         "sound_first_of_short_slice",
         "sound_first_of_short_half",
     ],
+    // The normal result of an inlined call is kept.
+    inbound_sound_18: "verify_units/inbound/inbound_sound_18" => [
+        "sound_subslice_of_range",
+        "sound_element_at_range_start",
+    ],
+    // A reference read from an array points to its own memory, not to the array.
+    inbound_sound_19: "verify_units/inbound/inbound_sound_19" => ["sound_index_into_row"],
 }
 
 unsound_tests! {
@@ -129,6 +136,18 @@ unsound_tests_multi! {
         "unsound_first_of_short_slice" => "InBound",
         "unsound_first_of_short_half" => "InBound",
     ],
+    inbound_unsound_21: "verify_units/inbound/inbound_unsound_21" => [
+        "unsound_element_at_range_end" => "InBound",
+    ],
+}
+
+// The row is not known, so the index is not proved to be in it.
+#[test]
+fn inbound_unsound_22() {
+    let output = run_with_args("verify_units/inbound/inbound_unsound_22", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "unsound_index_into_row", "UNKNOWN");
+    let block = extract_block_after(&output, "function: unsound_index_into_row");
+    assert_property_failed(block, "InBound", "unsound_index_into_row");
 }
 
 // The InBound check at `&*` of a slice pointer must cover the slice length,

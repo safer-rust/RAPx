@@ -2592,6 +2592,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if !matches!(
             element_ty.kind_ref(),
             TyKind::RawPtr(..)
+                | TyKind::Ref(..)
                 | TyKind::Int(..)
                 | TyKind::Uint(..)
                 | TyKind::Bool
@@ -3433,7 +3434,7 @@ impl<'tcx> VmExecutor<'tcx> {
             })
             .count();
         let indexed_value = last_is_index
-            && (matches!(place_ty.kind_ref(), TyKind::RawPtr(..))
+            && (matches!(place_ty.kind_ref(), TyKind::RawPtr(..) | TyKind::Ref(..))
                 || index_count > 1
                 || indexed_target_modified);
         if last_is_index && let Some((alloc_id, index)) = self.indexed_element_target(place) {
