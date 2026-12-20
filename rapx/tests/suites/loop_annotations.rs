@@ -59,7 +59,7 @@ fn loop_annotations_by_header() {
         (
             "invalid_operand",
             include_str!("../verify_units/loop_annotations/invalid_operand/src/lib.rs"),
-            "invariant(i + 1 <= 4)",
+            "invariant(i * 2 <= 4)",
         ),
         (
             "misplaced_annotation",
@@ -446,19 +446,13 @@ fn loop_exit_effect_with_auto_repeat() {
     assert_contain(unproved, "could not prove the loop exit condition");
 
     for (name, verdict) in [
-        (
-            "check_inside_loop",
-            "LIKELY SOUND (with loop bound, assumed loop contract)",
-        ),
-        (
-            "check_before_loop_effect",
-            "SOUND (with assumed loop contract)",
-        ),
+        ("check_inside_loop", "LIKELY SOUND (with loop bound)"),
+        ("check_before_loop_effect", "SOUND"),
     ] {
         let output = run_loop_case(name, LOOP_VERIFY_TARGETED);
         assert_function_result(&output, name, verdict);
         let block = extract_block_after(&output, &format!("function: {name}"));
-        assert_contain(block, "assumed invariant");
+        assert_contain(block, "proved invariant");
         assert_contain(block, "ValidNum | Proved");
     }
 

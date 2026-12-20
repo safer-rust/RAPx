@@ -7,6 +7,7 @@ pub(crate) mod closure;
 pub mod debug;
 pub mod default;
 pub mod graph;
+pub(crate) mod mir_effects;
 pub(crate) mod pointer_copy;
 pub(crate) mod pointer_flow;
 pub(crate) mod pointer_offset;

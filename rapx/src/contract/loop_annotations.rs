@@ -4,7 +4,7 @@
 //! backedge. The verifier can derive facts for a normal loop exit.
 //! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
 //! `rapx::loops::exit` replaces that obligation at an annotated break.
-//! Numeric operands are names or unsuffixed integer literals.
+//! Numeric comparisons also allow sums of names and unsuffixed integer literals.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
@@ -84,22 +84,29 @@ pub(crate) struct LoopAnnotation<'tcx> {
 impl LoopAnnotation<'_> {
     /// Substitute the selected array length without touching other const parameters.
     pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
-        let bind = |expr: &mut ContractExpr<'_>| {
-            if matches!(expr, ContractExpr::ConstParam { index: i, .. } if *i == index) {
-                *expr = ContractExpr::Const(length as u128);
+        fn bind(expr: &mut ContractExpr<'_>, index: u32, length: usize) {
+            match expr {
+                ContractExpr::ConstParam { index: param, .. } if *param == index => {
+                    *expr = ContractExpr::Const(length as u128);
+                }
+                ContractExpr::Binary { lhs, rhs, .. } => {
+                    bind(lhs, index, length);
+                    bind(rhs, index, length);
+                }
+                _ => {}
             }
-        };
+        }
         for property in &mut self.properties {
             let Property::Atom(atom) = property else {
                 continue;
             };
             for arg in &mut atom.args {
                 match arg {
-                    PropertyArg::Expr(expr) => bind(expr),
+                    PropertyArg::Expr(expr) => bind(expr, index, length),
                     PropertyArg::Predicates(predicates) => {
                         for predicate in predicates {
-                            bind(&mut predicate.lhs);
-                            bind(&mut predicate.rhs);
+                            bind(&mut predicate.lhs, index, length);
+                            bind(&mut predicate.rhs, index, length);
                         }
                     }
                     _ => {}

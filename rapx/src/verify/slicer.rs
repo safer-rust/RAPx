@@ -29,7 +29,7 @@ use crate::limit::TargetTimeBudget;
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation};
 use crate::verify::{
-    loops::contract::LoopPlan,
+    loops::contract::{LoopPlan, replay_scalar_checkpoint, scalar_value},
     path::{CalleeBodies, EntryBodies},
 };
 
@@ -91,6 +91,10 @@ impl<'tcx> BackwardSlicer<'tcx> {
 
     pub(super) fn assumes_loop_contract(&self) -> bool {
         self.loop_plan.assumed()
+    }
+
+    pub(super) fn uses_preserved_loop_entry(&self) -> bool {
+        self.loop_plan.preserves_entry()
     }
 
     fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {
@@ -228,6 +232,36 @@ impl<'tcx> BackwardSlicer<'tcx> {
             items.reverse();
             if let Some(entry) = self.loop_plan.entry_item() {
                 items.insert(0, entry);
+            }
+            if self.loop_plan.projects_continuation() {
+                let Some(step) = self.loop_plan.entry.as_ref() else {
+                    return Vec::new();
+                };
+                let Some(marker) = items.iter().position(|item| matches!(item, RelevantItem::LoopContract(candidate) if candidate == step)) else { return Vec::new() };
+                let header = step.target.header.as_usize();
+                let Some(position) = block_path.iter().position(|&block| block == header) else {
+                    return Vec::new();
+                };
+                let body = self.body_for(caller);
+                let suffix: Vec<_> = block_path[position..]
+                    .iter()
+                    .copied()
+                    .filter(|&block| block < body.basic_blocks.len())
+                    .collect();
+                let Some(projected) = bind_checkpoint.and_then(|checkpoint| {
+                    replay_scalar_checkpoint(
+                        self.tcx,
+                        caller,
+                        body,
+                        &suffix,
+                        None,
+                        Some(checkpoint.stmt_index),
+                    )
+                }) else {
+                    return Vec::new();
+                };
+                items.truncate(marker + 1);
+                items.extend(projected);
             }
             results.push(SlicedPath {
                 path: Path {
@@ -495,6 +529,29 @@ impl<'tcx> BackwardSlicer<'tcx> {
                             frame_entry: node.block - local_index,
                             inlined_call: tree.is_inlined_call_edge(node.block, child.block),
                         });
+                    }
+                    if let Some(step) = visitor.loop_plan.header_step(node.block) {
+                        relevant.locals.retain(|local| !step.havoc.contains(local));
+                        relevant.places.retain(|place| {
+                            !place
+                                .local()
+                                .is_some_and(|local| step.havoc.contains(&local))
+                        });
+                        for fact in &step.facts {
+                            for local in RelevantPlaces::from_property(fact).locals {
+                                if !step.havoc.contains(&local) {
+                                    relevant.insert_local(local);
+                                }
+                            }
+                        }
+                        if visitor.loop_plan.projects_continuation() {
+                            for (local, decl) in body.local_decls.iter_enumerated() {
+                                if scalar_value(decl.ty) && !step.havoc.contains(&local) {
+                                    relevant.insert_local(local);
+                                }
+                            }
+                        }
+                        items.push(RelevantItem::LoopContract(step.clone()));
                     }
                 }
                 // Leaving an inlined callee entry: remap the callee's parameter

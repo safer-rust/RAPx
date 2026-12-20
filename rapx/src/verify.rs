@@ -37,7 +37,7 @@ use self::{
         emit_results_and_verdict, emit_verify_summary, fmt_ensures_clause, fmt_fn_path_with_bounds,
         print_contracts_debug,
     },
-    function_verifier::FunctionVerifier,
+    function_verifier::{FunctionVerifier, preserved_exit_invariants},
     loops::{
         LoopSensitivityAnalyzer,
         contract::{LoopProofStatuses, verify_loop_contracts},
@@ -174,29 +174,44 @@ impl<'tcx> VerifyDriver<'tcx> {
         // Recheck collected invariants at function exits after checkpoint verification.
         if !limits.timed_out && !target.invariants.is_empty() {
             progress.set_phase("checking exit invariants");
-            let verifier = FunctionVerifier::new(
-                self.tcx,
-                target,
-                max_repeat,
-                Rc::clone(&self.config),
-                budget,
-            );
-            let invariants = verifier.verify_invariants(budget);
             if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
-                && !budget.expired()
-                && invariants
-                    .iter()
-                    .any(|result| FunctionVerifier::needs_exchange_fallback(&result.result))
+                && !limits.has_coverage_limit()
+                && !limits.assumed_loop_contract
+                && !target.loop_annotations.is_empty()
+                && all_results.iter().all(|result| result.result.is_proved())
+                && let Some(proved) = preserved_exit_invariants(self.tcx, target, &all_results)
             {
-                let mut bounded = (*self.config).clone();
-                bounded.postfix_repeat = PostfixRepeat::Fixed(max_repeat);
-                let fallback =
-                    FunctionVerifier::new(self.tcx, target, max_repeat, Rc::new(bounded), budget);
-                limits.merge(fallback.limits());
-                all_results.extend(fallback.verify_invariants(budget));
+                all_results.extend(proved);
             } else {
-                limits.merge(verifier.limits());
-                all_results.extend(invariants);
+                let verifier = FunctionVerifier::new(
+                    self.tcx,
+                    target,
+                    max_repeat,
+                    Rc::clone(&self.config),
+                    budget,
+                );
+                let invariants = verifier.verify_invariants(budget);
+                if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
+                    && !budget.expired()
+                    && invariants
+                        .iter()
+                        .any(|result| FunctionVerifier::needs_exchange_fallback(&result.result))
+                {
+                    let mut bounded = (*self.config).clone();
+                    bounded.postfix_repeat = PostfixRepeat::Fixed(max_repeat);
+                    let fallback = FunctionVerifier::new(
+                        self.tcx,
+                        target,
+                        max_repeat,
+                        Rc::new(bounded),
+                        budget,
+                    );
+                    limits.merge(fallback.limits());
+                    all_results.extend(fallback.verify_invariants(budget));
+                } else {
+                    limits.merge(verifier.limits());
+                    all_results.extend(invariants);
+                }
             }
             limits.timed_out = budget.expired();
         }

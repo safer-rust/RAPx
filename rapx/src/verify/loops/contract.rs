@@ -1,18 +1,18 @@
 //! Summaries for natural loops with an explicit write footprint.
 
 mod proof;
+mod slice_bounds;
 mod valued_exits;
 pub(crate) use proof::prove_loop_contracts;
+pub(in crate::verify) use proof::scalar::replay as replay_scalar_checkpoint;
 pub(in crate::verify) use proof::verify_loop_contracts;
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
-        BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem,
-        RETURN_PLACE, RawPtrKind, Rvalue, START_BLOCK, Statement, StatementKind, TerminatorKind,
-        UnOp, UnwindAction,
+        BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem, RawPtrKind,
+        Rvalue, Statement, StatementKind, TerminatorKind, UnOp, UnwindAction,
         visit::{PlaceContext, Visitor},
     },
     ty::{Mutability, Ty, TyCtxt, TyKind},
@@ -21,6 +21,7 @@ use rustc_middle::{
 use rustc_span::Span;
 
 use crate::{
+    analysis::dataflow::mir_effects::returns_slice_metadata,
     analysis::path::graph::PathGraph,
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
     contract::{
@@ -64,10 +65,21 @@ struct BreakAlternative {
 
 pub(crate) type LoopProofStatuses = FxHashMap<BasicBlock, LoopProofStatus>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::verify) enum LoopCheckpoint {
+    Scalar,
+    SliceBounds,
+    Numeric,
+}
+
 #[derive(Default)]
 pub(crate) struct LoopPlan<'tcx> {
     pub(in crate::verify) entry: Option<LoopContractStep<'tcx>>,
     pub(in crate::verify) exits: FxHashMap<(usize, usize), LoopContractStep<'tcx>>,
+    /// Apply the arbitrary-iteration step after replaying the actual loop entry.
+    preserve_entry: bool,
+    /// Replay only local scalar dependencies after the arbitrary loop visit.
+    project_continuation: bool,
 }
 
 impl<'tcx> LoopPlan<'tcx> {
@@ -76,14 +88,14 @@ impl<'tcx> LoopPlan<'tcx> {
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,
         checkpoint: usize,
-        loop_checkpoint: Option<&Checkpoint<'tcx>>,
+        loop_checkpoint: Option<(&Checkpoint<'tcx>, LoopCheckpoint)>,
     ) -> Option<(PathGraph<'tcx>, Self)> {
         if annotations.is_empty() {
             return None;
         }
         // Start at an arbitrary header visit and replay just the part of this
         // iteration that can reach the operation, stopping before it executes.
-        if let Some(operation) = loop_checkpoint {
+        if let Some((operation, kind)) = loop_checkpoint {
             let body = graph.cfg.body();
             let mut loops: Vec<_> = annotations.iter().collect();
             loops.sort_by_key(|(header, _)| header.as_usize());
@@ -95,7 +107,10 @@ impl<'tcx> LoopPlan<'tcx> {
                 let Some(region) = LoopRegion::new(graph, header) else {
                     continue;
                 };
-                if !region.blocks.contains(&checkpoint) {
+                let outside = !region.blocks.contains(&checkpoint);
+                let project_continuation = outside && kind == LoopCheckpoint::Numeric;
+                let preserve_entry = project_continuation || kind == LoopCheckpoint::SliceBounds;
+                if outside && !preserve_entry {
                     continue;
                 }
                 let Some(facts) = supported_facts(body, clauses) else {
@@ -110,38 +125,64 @@ impl<'tcx> LoopPlan<'tcx> {
                 if !stable_buffer_bindings(body, &buffers) {
                     continue;
                 }
-                let Some(prefix) = region.iteration_prefix(graph, checkpoint) else {
+                let Some(prefix) = region.iteration_prefix(graph, checkpoint, outside) else {
                     continue;
                 };
-                let Some(access) = scalar_access(
-                    graph.tcx(),
-                    body,
-                    prefix.keys().copied(),
-                    Some((operation.block, operation.stmt_index)),
-                    !buffers.is_empty(),
-                    &buffers,
-                    &FxHashSet::default(),
-                    &FxHashSet::default(),
-                ) else {
-                    continue;
-                };
-                if !access.buffers.is_empty()
-                    || !checkpoint_operands(
+                let proved = status.is_some_and(|proof| proof.invariant);
+                let havoc = if preserve_entry {
+                    let dominators = body.basic_blocks.dominators();
+                    if !proved
+                        || !buffers.is_empty()
+                        || checkpoint == region.header
+                        || outside
+                            && !prefix.keys().all(|&block| {
+                                dominators.dominates(header, BasicBlock::from_usize(block))
+                            })
+                    {
+                        continue;
+                    }
+                    let Some(writes) = (if project_continuation {
+                        slice_bounds::loop_scalar_writes(graph, &region)
+                    } else {
+                        slice_bounds::checkpoint_writes(graph, &region, &prefix, operation)
+                    }) else {
+                        continue;
+                    };
+                    writes
+                } else {
+                    let Some(access) = scalar_access(
                         graph.tcx(),
                         body,
-                        &operation.args,
+                        prefix.keys().copied(),
+                        Some((operation.block, operation.stmt_index)),
+                        !buffers.is_empty(),
                         &buffers,
-                        &access.borrows,
-                    )
-                {
-                    continue;
-                }
+                        &FxHashSet::default(),
+                        &FxHashSet::default(),
+                    ) else {
+                        continue;
+                    };
+                    if !access.buffers.is_empty()
+                        || !checkpoint_operands(
+                            graph.tcx(),
+                            body,
+                            &operation.args,
+                            &buffers,
+                            &access.borrows,
+                        )
+                    {
+                        continue;
+                    }
+                    // Without an incoming replay, start with fresh scalars.
+                    body.local_decls
+                        .iter_enumerated()
+                        .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
+                        .collect()
+                };
                 let mut abstract_graph = graph.clone();
                 for (block, successors) in prefix {
                     abstract_graph.cfg_block_mut(block).next = successors;
                 }
-                // Prefixes may assign even locals not written by the loop.
-                // Start with a fresh value for every scalar local.
                 let entry = LoopContractStep {
                     target: LoopProofTarget {
                         def_id: graph.def_id(),
@@ -149,12 +190,8 @@ impl<'tcx> LoopPlan<'tcx> {
                     },
                     frame_entry: 0,
                     kind: LoopAnnotationKind::Invariant,
-                    proved: status.is_some_and(|proof| proof.invariant),
-                    havoc: body
-                        .local_decls
-                        .iter_enumerated()
-                        .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
-                        .collect(),
+                    proved,
+                    havoc,
                     buffers,
                     facts,
                     exchange: None,
@@ -165,6 +202,8 @@ impl<'tcx> LoopPlan<'tcx> {
                     abstract_graph,
                     Self {
                         entry: Some(entry),
+                        preserve_entry,
+                        project_continuation,
                         ..Self::default()
                     },
                 ));
@@ -322,6 +361,9 @@ impl<'tcx> LoopPlan<'tcx> {
     }
 
     pub(in crate::verify) fn entry_block(&self) -> usize {
+        if self.preserve_entry {
+            return 0;
+        }
         self.entry
             .as_ref()
             .map_or(0, |entry| entry.target.header.as_usize())
@@ -333,7 +375,24 @@ impl<'tcx> LoopPlan<'tcx> {
     }
 
     pub(in crate::verify) fn entry_item(&self) -> Option<RelevantItem<'tcx>> {
-        self.entry.clone().map(RelevantItem::LoopContract)
+        self.entry
+            .clone()
+            .filter(|_| !self.preserve_entry)
+            .map(RelevantItem::LoopContract)
+    }
+
+    pub(in crate::verify) fn header_step(&self, block: usize) -> Option<&LoopContractStep<'tcx>> {
+        self.entry
+            .as_ref()
+            .filter(|step| self.preserve_entry && step.target.header.as_usize() == block)
+    }
+
+    pub(in crate::verify) fn preserves_entry(&self) -> bool {
+        self.preserve_entry
+    }
+
+    pub(in crate::verify) fn projects_continuation(&self) -> bool {
+        self.project_continuation
     }
 
     pub(crate) fn exit_edges(&self) -> impl Iterator<Item = (BasicBlock, BasicBlock)> + '_ {
@@ -434,14 +493,15 @@ impl LoopRegion {
         &self,
         graph: &PathGraph<'_>,
         checkpoint: usize,
+        outside: bool,
     ) -> Option<FxHashMap<usize, FxHashSet<usize>>> {
         let mut predecessors: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-        for &block in &self.blocks {
-            if block == checkpoint {
+        for block in 0..graph.cfg.blocks.len() {
+            if block == checkpoint || !outside && !self.blocks.contains(&block) {
                 continue;
             }
             for &next in &graph.cfg_block(block).next {
-                if next != self.header && self.blocks.contains(&next) {
+                if next != self.header && (outside || self.blocks.contains(&next)) {
                     predecessors.entry(next).or_default().push(block);
                 }
             }
@@ -735,11 +795,16 @@ fn scalar_expr(expr: &ContractExpr<'_>) -> bool {
         ContractExpr::Place(place) => place.local_base().is_some() && place.projections.is_empty(),
         ContractExpr::Const(_) => true,
         ContractExpr::Unary { expr, .. } => scalar_expr(expr),
+        ContractExpr::Binary {
+            op: crate::contract::BinOp::Add,
+            lhs,
+            rhs,
+        } => scalar_expr(lhs) && scalar_expr(rhs),
         _ => false,
     }
 }
 
-fn scalar_value(ty: Ty<'_>) -> bool {
+pub(in crate::verify) fn scalar_value(ty: Ty<'_>) -> bool {
     ty.is_integral()
         || ty.is_bool()
         || matches!(ty.kind(), TyKind::Tuple(fields) if fields.iter().all(scalar_value))
@@ -1107,38 +1172,6 @@ fn slice_metadata_read<'tcx>(
         pointer,
         length,
     ))
-}
-
-/// Accept a call only when its entire MIR returns the metadata of its slice argument.
-fn returns_slice_metadata(tcx: TyCtxt<'_>, callee: DefId) -> bool {
-    if !tcx.is_mir_available(callee) {
-        return false;
-    }
-    let body = tcx.optimized_mir(callee);
-    if body.arg_count != 1 || body.return_ty() != tcx.types.usize || body.basic_blocks.len() != 1 {
-        return false;
-    }
-    let Some(arg) = body.args_iter().next() else {
-        return false;
-    };
-    let TyKind::Ref(_, ty, _) = body.local_decls[arg].ty.kind() else {
-        return false;
-    };
-    if !matches!(ty.kind(), TyKind::Slice(_)) {
-        return false;
-    }
-    let block = &body.basic_blocks[START_BLOCK];
-    let [statement] = block.statements.as_slice() else {
-        return false;
-    };
-    let StatementKind::Assign(assign) = &statement.kind else {
-        return false;
-    };
-    !block.is_cleanup
-        && matches!(block.rapx_terminator().kind, TerminatorKind::Return)
-        && assign.0.as_local() == Some(RETURN_PLACE)
-        && matches!(&assign.1, Rvalue::UnaryOp(UnOp::PtrMetadata, source)
-            if source.place().and_then(|place| place.as_local()) == Some(arg))
 }
 
 /// Calls traversed by a scalar prefix or skipped by an exit summary must have

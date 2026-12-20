@@ -2,6 +2,7 @@
 //! incoming edges, yielding facts the checkpoint pass can use.
 
 mod range;
+pub(in crate::verify) mod scalar;
 
 use rustc_middle::{
     mir::{
@@ -278,8 +279,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let empty_prefix = [LoopProofPath::default()];
         // Initiation uses the actual incoming paths and no loop hypothesis.
         let first = self.results.len();
-        if !entry.is_empty() {
-            self.check_paths(
+        let projected_entry = !entry.is_empty()
+            && self.check_paths(
                 &induction,
                 "first entry",
                 incoming.as_deref(),
@@ -287,8 +288,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 None,
                 &buffers,
                 Some(&empty_prefix),
+                true,
             );
-        }
 
         let entry_results = &self.results[first..];
         let entry_proved = (entry.is_empty() || !entry_results.is_empty())
@@ -383,8 +384,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 .partition(|path| path.blocks.last() == Some(&header.as_usize()))
         });
         let first_backedge = self.results.len();
-        if !invariants.is_empty() {
-            self.check_paths(
+        let projected_backedge = !invariants.is_empty()
+            && self.check_paths(
                 &induction,
                 "backedge",
                 phases.as_ref().map(|(backedges, _)| backedges.as_slice()),
@@ -392,8 +393,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 Some(&head),
                 &buffers,
                 prefixes,
+                true,
             );
-        }
         let backedge_results = &self.results[first_backedge..];
         let invariant = entry_proved
             && (invariants.is_empty() || !backedge_results.is_empty())
@@ -402,7 +403,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 .all(|result| result.result.is_proved());
         let mut exit_facts = Vec::new();
         let mut break_exits = None;
+        // A scalar projection establishes invariants but does not track the
+        // changes to memory that an exit summary would have to reproduce.
         if invariant
+            && !projected_entry
+            && !projected_backedge
             && proved_writes.is_some()
             && let Some((_, exit_paths)) = phases.as_ref()
             && !exit_paths.is_empty()
@@ -427,6 +432,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     Some(&head),
                     &buffers,
                     prefixes,
+                    false,
                 );
                 let checked = &self.results[first..];
                 if !checked.is_empty() && checked.iter().all(|result| result.result.is_proved()) {
@@ -536,6 +542,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     Some(head),
                     &head.buffers,
                     prefixes,
+                    false,
                 );
                 let checks = &self.results[first..];
                 if numeric_fact(goal)
@@ -622,7 +629,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         head: Option<&LoopContractStep<'tcx>>,
         buffers: &[Local],
         prefixes: Option<&[LoopProofPath<'tcx>]>,
-    ) {
+        allow_scalar_projection: bool,
+    ) -> bool {
         let paths = paths.zip(prefixes).filter(|(paths, prefixes)| {
             paths.len().saturating_mul(prefixes.len()) <= self.path_limit
         });
@@ -636,17 +644,31 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     unknown("loop proof needs complete acyclic path coverage for this phase"),
                 );
             }
-            return;
+            return false;
         };
+        let project_scalars = allow_scalar_projection
+            && buffers.is_empty()
+            && obligations.iter().all(|fact| numeric_fact(fact));
+        let mut projected = false;
         for (prefix, path) in prefixes
             .iter()
             .flat_map(|prefix| paths.iter().map(move |path| (prefix, path)))
         {
             if self.cache.budget.expired() {
-                return;
+                return projected;
             }
-            let items = self.items(prefix, None, buffers).and_then(|mut before| {
-                before.extend(self.items(path, head, buffers)?);
+            let mut projected_path = false;
+            let mut replay = |path: &LoopProofPath<'tcx>, head: Option<&LoopContractStep<'tcx>>| {
+                self.items(path, head, buffers).or_else(|| {
+                    let items = project_scalars
+                        .then(|| scalar::items(self.graph, &path.blocks, head))
+                        .flatten()?;
+                    projected_path = true;
+                    Some(items)
+                })
+            };
+            let items = replay(prefix, None).and_then(|mut before| {
+                before.extend(replay(path, head)?);
                 Some(before)
             });
             let description = if prefix.blocks.is_empty() {
@@ -666,6 +688,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 }
                 continue;
             };
+            projected |= projected_path;
             let starts_at_entry = head.is_none() || !prefix.blocks.is_empty();
             let entry_facts = if starts_at_entry {
                 let body = self.graph.cfg.body();
@@ -700,14 +723,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let budget = self.cache.budget;
             let goal = self.cache.states_for(ProofGoal { items, entry_facts });
             if budget.expired() {
-                return;
+                return projected;
             }
             let results: Vec<_> = obligations
                 .iter()
                 .map(|&property| {
                     goal.iter()
                         .map(|(state, cache)| {
-                            check_contract_state(state, cache, property, head.is_some())
+                            check_contract_state(
+                                state,
+                                cache,
+                                property,
+                                head.is_some(),
+                                projected_path,
+                            )
                         })
                         .fold(CheckResult::ProvedByRule, CheckResult::and)
                 })
@@ -716,6 +745,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 self.record(target, phase, description.clone(), property, result);
             }
         }
+        projected
     }
 
     fn items(
@@ -1031,6 +1061,7 @@ fn check_contract_state<'tcx>(
     cache: &PropertyCache,
     property: &Property<'tcx>,
     induction: bool,
+    projected: bool,
 ) -> CheckResult {
     let is_init = property.kind() == Some(PropertyKind::Init);
     let condition = if is_init {
@@ -1060,6 +1091,9 @@ fn check_contract_state<'tcx>(
         }
         PredicateProof::Checked(CheckResult::Failed) if induction => {
             unknown("obligation does not follow from the loop invariant")
+        }
+        PredicateProof::Checked(CheckResult::Failed) if projected => {
+            unknown("obligation does not follow from the scalar projection")
         }
         PredicateProof::Checked(result) => result,
     }

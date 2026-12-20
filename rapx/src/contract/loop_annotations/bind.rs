@@ -5,7 +5,8 @@ use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations};
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
 use crate::contract::{
-    ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind, resolve,
+    BinOp, ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind,
+    resolve,
 };
 use crate::def_ids::{
     diagnostic_api,
@@ -344,7 +345,11 @@ fn bind<'tcx>(
             return Err("expected an integer comparison".to_owned());
         };
         let op = resolve::comparison_op(&cmp.op).ok_or("expected a comparison operator")?;
-        let predicate = NumericPredicate::new(integer(&cmp.left)?, op, integer(&cmp.right)?);
+        let predicate = NumericPredicate::new(
+            bind_comparison_operand(&cmp.left, &integer)?,
+            op,
+            bind_comparison_operand(&cmp.right, &integer)?,
+        );
         Ok(Property::from_numeric_predicates(vec![predicate]))
     };
     terms
@@ -445,6 +450,23 @@ fn bind<'tcx>(
             }
         })
         .collect()
+}
+
+fn bind_comparison_operand<'tcx>(
+    expr: &Expr,
+    bind_integer: &impl Fn(&Expr) -> Result<ContractExpr<'tcx>, String>,
+) -> Result<ContractExpr<'tcx>, String> {
+    let expr = super::unparen(expr);
+    if let Expr::Binary(binary) = expr
+        && matches!(binary.op, syn::BinOp::Add(_))
+    {
+        return Ok(ContractExpr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(bind_comparison_operand(&binary.left, bind_integer)?),
+            rhs: Box::new(bind_comparison_operand(&binary.right, bind_integer)?),
+        });
+    }
+    bind_integer(expr)
 }
 
 fn matches_array_element<'tcx>(

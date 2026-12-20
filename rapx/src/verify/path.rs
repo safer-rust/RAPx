@@ -119,7 +119,7 @@ impl<'tcx> PathInliner<'tcx> {
         terminal_target: Option<usize>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,
-        loop_checkpoint: Option<&Checkpoint<'tcx>>,
+        loop_checkpoint: Option<(&Checkpoint<'tcx>, super::loops::contract::LoopCheckpoint)>,
     ) -> (
         PathTree,
         CalleeBodies<'tcx>,

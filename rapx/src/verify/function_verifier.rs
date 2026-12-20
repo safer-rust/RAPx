@@ -7,6 +7,8 @@ use crate::vm::solver::with_solver_context;
 
 mod proof;
 mod range;
+mod shared_slice;
+pub(super) use shared_slice::preserved_exit_invariants;
 
 use crate::compat::MirTerminatorExt as _;
 use std::rc::Rc;
@@ -30,7 +32,7 @@ use super::{
     TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
-    loops::contract::LoopProofStatuses,
+    loops::contract::{LoopCheckpoint, LoopProofStatuses},
     path::PathInliner,
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
     slicer::BackwardSlicer,
@@ -117,15 +119,34 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     .any(|property| property.contains_kind(PropertyKind::Alias))
             })
             .map(|checkpoint| checkpoint.block.as_usize());
-        let loop_checkpoint = checkpoint.filter(|checkpoint| {
+        let loop_checkpoint = checkpoint.and_then(|checkpoint| {
             let properties = target.properties_for_callsite(checkpoint);
-            !properties.is_empty()
-                && properties.iter().all(|property| {
-                    matches!(
-                        property.kind(),
-                        Some(PropertyKind::ValidNum | PropertyKind::Init)
-                    )
-                })
+            let slice_bound = matches!(properties, [property] if property.kind() == Some(PropertyKind::InBound)
+                && matches!(property.args(), [PropertyArg::Expr(ContractExpr::IndexAccess { slice, index })]
+                    if [slice.as_ref(), index.as_ref()].iter().enumerate().all(|(position, expr)| {
+                        matches!(expr, ContractExpr::Place(place) if place.projections.is_empty()
+                            && place.base.to_local().as_usize() == position + 1)
+                    })));
+            if slice_bound {
+                return Some((checkpoint, LoopCheckpoint::SliceBounds));
+            }
+            if matches!(properties, [property] if property.kind() == Some(PropertyKind::ValidNum)
+                && matches!(property.args(), [PropertyArg::Predicates(predicates)] if predicates.iter().all(|predicate| {
+                    [&predicate.lhs, &predicate.rhs].iter().all(|expr| match expr {
+                        ContractExpr::Const(_) => true,
+                        ContractExpr::Place(place) => place.projections.is_empty() && place.base.to_local().as_usize() == 1,
+                        _ => false,
+                    })
+                })))
+                && checkpoint.kind == CheckpointKind::UnsafeCall
+                && matches!(checkpoint.args.as_slice(), [arg] if arg.ty(&target.body.unwrap_or_else(|| tcx.optimized_mir(target.def_id)).local_decls, tcx).is_bool()
+                    && arg.place().is_none_or(|place| place.as_local().is_some()))
+            {
+                return Some((checkpoint, LoopCheckpoint::Numeric));
+            }
+            (!properties.is_empty() && properties.iter().all(|property| {
+                matches!(property.kind(), Some(PropertyKind::ValidNum | PropertyKind::Init))
+            })).then_some((checkpoint, LoopCheckpoint::Scalar))
         });
         let (path_tree, callee_bodies, entry_bodies, loop_plan) = inliner.run_with_bodies(
             &locations,
@@ -199,11 +220,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
             let first = results.len();
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
+            let incomplete_loop_proof = verifier.slicer.uses_preserved_loop_entry()
+                && (results.len() == first
+                    || results[first..]
+                        .iter()
+                        .any(|result| !result.result.is_proved()));
             if matches!(config.postfix_repeat, PostfixRepeat::Auto)
                 && !cache.budget.expired()
-                && results[first..]
-                    .iter()
-                    .any(|result| Self::needs_exchange_fallback(&result.result))
+                && (incomplete_loop_proof
+                    || results[first..]
+                        .iter()
+                        .any(|result| Self::needs_exchange_fallback(&result.result)))
             {
                 let mut bounded = (*config).clone();
                 bounded.postfix_repeat = PostfixRepeat::Fixed(allow_repeat);

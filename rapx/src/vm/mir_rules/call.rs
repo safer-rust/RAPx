@@ -423,7 +423,13 @@ impl<'tcx> VmExecutor<'tcx> {
                             self.record_dropped_value(provenance, ty, local);
                         }
                     }
-                    self.record_unsupported_effect(UNRESOLVED_POINTEE_DROP);
+                    // Scalar drop glue cannot run a destructor. Address and
+                    // initialization requirements are checked at the callsite.
+                    if !mir_utils::pointee_ty(pointer.ty)
+                        .is_some_and(|ty| ty.is_integral() || ty.is_bool() || ty.is_unit())
+                    {
+                        self.record_unsupported_effect(UNRESOLVED_POINTEE_DROP);
+                    }
                 }
                 RuleFlow::Continue
             }
