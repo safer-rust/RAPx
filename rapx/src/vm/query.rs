@@ -85,14 +85,18 @@ impl<'tcx> VmExecutor<'tcx> {
                         variant.fields.iter().nth(*field_index)?,
                         adt_args,
                     );
-                    let payload = self
-                        .field_value(local, &payload_path)
-                        // A reference from a generic callee can name its
-                        // pointee by the callee's types.
-                        .filter(|field| {
-                            field.ty == payload_ty || field.ty.is_ref() && payload_ty.is_ref()
+                    let payload = enum_value
+                        .nonzero_payload(*variant_index, *field_index)
+                        .or_else(|| {
+                            self.field_value(local, &payload_path)
+                                // A reference from a generic callee can name its
+                                // pointee by the callee's types.
+                                .filter(|field| {
+                                    field.ty == payload_ty
+                                        || field.ty.is_ref() && payload_ty.is_ref()
+                                })
+                                .cloned()
                         })
-                        .cloned()
                         .or_else(|| {
                             self.transparent_enum_payload_value(enum_value, *variant_index)
                         })?;

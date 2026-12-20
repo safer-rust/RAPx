@@ -2,7 +2,7 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Local},
+    mir::{BasicBlock, Local, Location},
     ty::Ty,
 };
 
@@ -19,20 +19,51 @@ pub(crate) struct LoopProofTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LoopRangeExchange {
+    pub(crate) left: Local,
+    pub(crate) right: Local,
+    pub(crate) count: Local,
+}
+
+/// MIR that reconstructs an exit's scalar or Option result.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LoopResult {
+    pub(crate) statements: Vec<Location>,
+    pub(crate) inputs: Vec<Local>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ValuedLoopExit<'tcx> {
+    pub(crate) facts: Vec<Property<'tcx>>,
+    pub(crate) result: LoopResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LoopContractStep<'tcx> {
     pub(crate) target: LoopProofTarget,
+    /// Entry block of the call frame in the composed path.
+    pub(crate) frame_entry: usize,
     pub(crate) kind: LoopAnnotationKind,
     pub(crate) proved: bool,
     pub(crate) havoc: Vec<Local>,
     /// Mutable buffer parameters whose backing contents the loop may change.
     pub(crate) buffers: Vec<Local>,
     pub(crate) facts: Vec<Property<'tcx>>,
+    pub(crate) exchange: Option<LoopRangeExchange>,
+    pub(crate) valued_exits: Vec<ValuedLoopExit<'tcx>>,
 }
 
 /// One relevant item kept from the backward slice.
 #[derive(Clone, Debug)]
 pub(crate) enum RelevantItem<'tcx> {
     LoopContract(LoopContractStep<'tcx>),
+    /// Check the full MIR block while a partial exchange is pending.
+    ExchangeGuard {
+        def_id: DefId,
+        block: BasicBlock,
+        frame_entry: usize,
+        inlined_call: bool,
+    },
     /// A checked indexed store in an independent loop proof.
     LoopBufferWrite {
         buffer: Local,

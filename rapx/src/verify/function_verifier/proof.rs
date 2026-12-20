@@ -280,13 +280,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     }
                 }
                 for (index, result) in checked {
-                    let result = if abstract_path && result == CheckResult::Failed {
-                        CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![
-                            "loop contract does not imply the checkpoint requirement".into(),
-                        ]))
-                    } else {
-                        result
-                    };
+                    let result = Self::loop_summary_result(result, abstract_path);
                     path_results[index] = Some((result, description.clone()));
                 }
                 results.push(path_results);
@@ -636,7 +630,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 } => Some(
                     global_block.expect("sliced MIR item has no global block") - block.as_usize(),
                 ),
-                RelevantItem::LoopContract(_) => Some(0),
+                RelevantItem::LoopContract(step) => Some(step.frame_entry),
+                RelevantItem::ExchangeGuard { frame_entry, .. } => Some(*frame_entry),
                 _ => None,
             };
             if let Some(mut entry) = entry {
@@ -885,6 +880,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             is_mut_ref: false,
         };
         let goal = self.prepare_goal(tree, goal, entry_facts);
+        let abstract_path = goal
+            .items
+            .iter()
+            .any(|item| matches!(item, RelevantItem::LoopContract(_)));
         let tcx = self.tcx;
         let check = |cached: &CachedGoal<'tcx>| -> Vec<CheckResult> {
             if budget.expired() {
@@ -892,7 +891,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
             properties
                 .iter()
-                .map_while(|property| Self::check_cached_states(cached, &query, property, budget))
+                .map_while(|property| {
+                    Self::check_cached_states(cached, &query, property, budget)
+                        .map(|result| Self::loop_summary_result(result, abstract_path))
+                })
                 .collect()
         };
         let results = check(cache.states_for(goal.clone()));
@@ -906,6 +908,16 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         }
         let rechecked = check(cache.conditional_states_for(goal));
         if budget.expired() { results } else { rechecked }
+    }
+
+    fn loop_summary_result(result: CheckResult, abstract_path: bool) -> CheckResult {
+        if abstract_path && result == CheckResult::Failed {
+            CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![
+                "loop contract does not imply the checkpoint requirement".into(),
+            ]))
+        } else {
+            result
+        }
     }
 
     /// Add inline frame boundaries and entry facts to a sliced path.

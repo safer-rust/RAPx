@@ -604,6 +604,27 @@ pub(crate) fn eval_cast<'tcx>(
         src_val
     };
     let src_ty = src_val.ty;
+    if matches!(kind, CastKind::Transmute)
+        && src_ty.is_integral()
+        && let TyKind::Adt(option, args) = cast_ty.kind()
+        && state
+            .tcx
+            .is_diagnostic_item(rustc_span::sym::Option, option.did())
+        && let TyKind::Adt(nonzero, inner) = args.type_at(0).kind()
+        && state
+            .tcx
+            .is_diagnostic_item(rustc_span::sym::NonZero, nonzero.did())
+        && inner.type_at(0) == src_ty
+    {
+        // The standard Option<NonZero<T>> niche encodes None as zero and
+        // stores the original integer unchanged on the Some branch.
+        let zero = state.int(0);
+        let discriminant = src_val.z3_term.eq(&zero).ite(&zero, &state.int(1));
+        let mut value = VmValue::new(src_val.z3_term, cast_ty);
+        value.facts.init = src_val.facts.init;
+        value.source = ValueSource::NonZeroOption(discriminant);
+        return value;
+    }
     // A const/mut cast with the same MIR pointee preserves the caller's
     // instantiated pointee when replaying an uninstantiated callee body.
     let cast_ty = if matches!(kind, CastKind::PtrToPtr)
@@ -1069,7 +1090,7 @@ pub(crate) fn eval_discriminant<'tcx>(
         state.push_path_constraint(term.le(&two));
     }
     let mut value = VmValue::new(term, dest_ty);
-    if place_val.is_some_and(|value| matches!(value.source, ValueSource::KnownDiscriminant(_))) {
+    if place_val.is_some_and(|value| value.discriminant().is_some()) {
         value.source = ValueSource::KnownDiscriminant(value.z3_term.clone());
     }
     value

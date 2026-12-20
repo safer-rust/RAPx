@@ -332,6 +332,99 @@ fn loop_exit_effect_with_deeper_repeat() {
 }
 
 #[test]
+fn callee_loop_exit_is_summarized() {
+    let output = run_loop_case("exact_loop_exit", LOOP_VERIFY_TARGETED);
+    for function in ["callee_loop_exit", "callee_loop_initializes_buffer"] {
+        assert_function_result(&output, function, "SOUND");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "proved loop exit");
+        assert_not_contain(proof, "loop bound");
+    }
+}
+
+#[test]
+fn loop_invariant_runtime_range_bound() {
+    let output = run_loop_case("exact_loop_exit", LOOP_VERIFY_TARGETED);
+    assert_function_result(&output, "range_runtime_bound", "SOUND");
+    assert_function_result(&output, "nonzero_preserves_chunk_count", "SOUND");
+    let stable = extract_block_after(&output, "function: range_runtime_bound");
+    assert_contain(stable, "range initialization");
+    assert_contain(stable, "range iterator step");
+
+    let changed = extract_block_after(&output, "function: range_bound_changes");
+    assert_contain(changed, "loop contracts");
+    assert_not_contain(changed, "range iterator step");
+}
+
+#[test]
+fn loop_proves_requested_chunk_exchange_from_mir() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    let exchanged = extract_block_after(&output, "function: exchanged_chunks");
+    assert_contain(exchanged, "Swapped | Proved");
+    let overwritten = extract_block_after(&output, "function: overwritten_chunks");
+    assert_contain(
+        overwritten,
+        "MIR does not exchange the corresponding chunks",
+    );
+    assert_not_contain(overwritten, "Swapped | Proved");
+    let overlap = extract_block_after(&output, "function: potentially_overlapping_chunks");
+    assert_contain(overlap, "Swapped needs disjoint chunk ranges");
+    assert_not_contain(overlap, "Swapped | Proved");
+    let caller = extract_block_after(&output, "function: caller_exchanges_bytes");
+    assert_function_result(&output, "caller_exchanges_bytes", "SOUND");
+    assert_contain(caller, "proved loop exit");
+    assert_not_contain(caller, "with loop bound");
+    assert_function_result(&output, "caller_exchanges_prefix_and_last", "SOUND");
+    let in_parts = extract_block_after(&output, "function: caller_exchanges_prefix_and_last");
+    assert_contain(in_parts, "proved loop exit");
+    assert_not_contain(in_parts, "with loop bound");
+    let overwrite = extract_block_after(&output, "function: caller_overwrites_between_exchanges");
+    assert_contain(overwrite, "with loop bound");
+    assert_not_contain(overwrite, "proved loop exit");
+}
+
+#[test]
+fn loop_checks_marked_break_exits_separately() {
+    let output = run_loop_case("exact_loop_exit", LOOP_VERIFY_TARGETED);
+    let correct = extract_block_after(&output, "function: distinct_loop_exits");
+    assert_contain(correct, "break exit) ValidNum(mut i == 0)");
+    assert_contain(correct, "break exit) ValidNum(mut i == 1)");
+    assert_contain(correct, "default exit) ValidNum(mut i == rounds)");
+    assert_contain(correct, "loop contract proof: SOUND");
+    let incorrect = extract_block_after(&output, "function: incorrect_break_exit");
+    assert_contain(incorrect, "break exit) ValidNum(mut i == 1)");
+    assert_not_contain(incorrect, "loop contract proof: SOUND");
+    assert_function_result(&output, "use_distinct_loop_exits", "SOUND");
+    let after = extract_block_after(&output, "function: use_distinct_loop_exits");
+    assert_contain(after, "proved loop exit");
+    let iterator = extract_block_after(&output, "function: iterator_break_or_exhaustion");
+    assert_function_result(&output, "iterator_break_or_exhaustion", "SOUND");
+    assert_contain(iterator, "break exit) ValidNum(mut value == 1)");
+    assert_contain(iterator, "default exit) ValidNum(mut value == 0)");
+    assert_function_result(&output, "break_returns_option", "SOUND");
+    let option = extract_block_after(&output, "function: break_returns_option");
+    for callee in ["require_before", "require_equal"] {
+        let checkpoint = option
+            .split("unsafe checkpoint:")
+            .find(|block| {
+                block
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains(callee))
+            })
+            .unwrap_or_else(|| panic!("missing {callee}\n{option}"));
+        assert_contain(checkpoint, "proved loop exit");
+    }
+    assert_not_contain(option, "with loop bound");
+    assert_function_result(&output, "break_returns_scalar", "SOUND");
+    let scalar = extract_block_after(&output, "function: break_returns_scalar");
+    assert_contain(scalar, "proved loop exit");
+}
+
+#[test]
 fn loop_exit_effect_with_auto_repeat() {
     let output = run_loop_case("delayed_loop_write", LOOP_VERIFY_TARGETED);
     assert_function_result(&output, "delayed_loop_write", "UNKNOWN");
@@ -348,6 +441,9 @@ fn loop_exit_effect_with_auto_repeat() {
     let exact_proof = extract_block_after(&output, &format!("function: {exact}"));
     assert_contain(exact_proof, "proved loop exit");
     assert_not_contain(exact_proof, "with assumed loop contract");
+    assert_contain(exact_proof, "normal exit) ValidNum(mut i >= rounds)");
+    let unproved = extract_block_after(&output, "function: unproved_loop_exit");
+    assert_contain(unproved, "could not prove the loop exit condition");
 
     for (name, verdict) in [
         (

@@ -43,6 +43,8 @@ struct LoopHead<'hir> {
     scope: SourceScope,
     pattern: Option<&'hir Pat<'hir>>,
     loop_span: Option<Span>,
+    source_span: Span,
+    loop_id: HirId,
     index: Option<LoopIndex>,
 }
 
@@ -54,6 +56,7 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
     };
     let owner = tcx.local_def_id_to_hir_id(local).owner;
     let mut loops = FxHashMap::default();
+    let mut breaks = FxHashMap::<_, Vec<_>>::default();
     for &(local_id, attrs) in tcx.hir_attr_map(owner).map.iter() {
         let id = HirId { owner, local_id };
         let expr = match tcx.hir_node(id) {
@@ -81,6 +84,41 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                 continue;
             };
             match clause {
+                Ok(terms) if name == LoopAnnotationKind::BreakExit => {
+                    if let ExprKind::Break(destination, value) = expr.kind
+                        && let Ok(target) = destination.target_id
+                    {
+                        breaks.entry(target).or_default().push((
+                            span,
+                            expr.span,
+                            value.map_or(expr.span, |value| value.span),
+                            terms,
+                        ));
+                        if let Node::Expr(target) = tcx.hir_node(target) {
+                            // A for loop's Break targets its desugared inner loop.
+                            let source = std::iter::once(target.hir_id)
+                                .chain(tcx.hir_parent_iter(target.hir_id).map(|(id, _)| id))
+                                .find_map(|id| {
+                                    let Node::Expr(expr) = tcx.hir_node(id) else {
+                                        return None;
+                                    };
+                                    resolve_head(tcx, def_id, expr)
+                                        .ok()
+                                        .filter(|head| head.loop_id == target.hir_id)
+                                        .map(|_| expr)
+                                });
+                            if let Some(source) = source {
+                                loops
+                                    .entry(source.hir_id)
+                                    .or_insert_with(|| (source, Vec::new()));
+                            }
+                        }
+                    } else {
+                        result
+                            .errors
+                            .push((span, name, "expected a break expression".into()));
+                    }
+                }
                 Ok(terms) => loops
                     .entry(expr.hir_id)
                     .or_insert_with(|| (expr, Vec::new()))
@@ -126,9 +164,15 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
             }
         };
         let body = tcx.optimized_mir(def_id);
+        let exits = breaks.remove(&head.loop_id).unwrap_or_default();
+        let loop_span = if exits.is_empty() {
+            head.loop_span
+        } else {
+            Some(head.source_span)
+        };
         clauses.sort_by_key(|(span, ..)| span.lo());
         for (span, name, terms) in clauses {
-            match bind(tcx, def_id, body, &head, &terms) {
+            match bind(tcx, def_id, body, &head, head.scope, name, &terms) {
                 Ok(properties) => {
                     result
                         .by_header
@@ -137,7 +181,40 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .push(LoopAnnotation {
                             span,
                             name,
-                            loop_span: head.loop_span,
+                            loop_span,
+                            break_span: None,
+                            properties,
+                        })
+                }
+                Err(err) => result.errors.push((span, name, err)),
+            }
+        }
+        for (span, break_expr, value_span, terms) in exits {
+            let name = LoopAnnotationKind::BreakExit;
+            let scope = body
+                .basic_blocks
+                .iter()
+                .find_map(|block| {
+                    block
+                        .statements
+                        .iter()
+                        .map(|stmt| stmt.source_info)
+                        .chain([block.rapx_terminator().source_info])
+                        .find(|info| break_expr.contains(info.span.source_callsite()))
+                        .map(|info| info.scope)
+                })
+                .unwrap_or(head.scope);
+            match bind(tcx, def_id, body, &head, scope, name, &terms) {
+                Ok(properties) => {
+                    result
+                        .by_header
+                        .entry(header)
+                        .or_default()
+                        .push(LoopAnnotation {
+                            span,
+                            name,
+                            loop_span,
+                            break_span: Some(value_span),
                             properties,
                         })
                 }
@@ -147,6 +224,13 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
         if let Some(index) = head.index {
             result.indices.insert(header, index);
         }
+    }
+    for (span, ..) in breaks.into_values().flatten() {
+        result.errors.push((
+            span,
+            LoopAnnotationKind::BreakExit,
+            "cannot resolve the break's target loop".into(),
+        ));
     }
     result.errors.sort_by_key(|(span, ..)| span.lo());
     result
@@ -173,7 +257,7 @@ fn resolve_head<'hir>(
                 && let ExprKind::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind
                 && let PatKind::Struct(_, [field], _) = some.pat.kind =>
         {
-            Some((arm.pat.span, field.pat))
+            Some((arm.pat.span, field.pat, arm.body.hir_id))
         }
         _ => return Err("expected a source while, loop or for expression".into()),
     };
@@ -182,12 +266,14 @@ fn resolve_head<'hir>(
     }
     let body = tcx.optimized_mir(def_id);
     let (header, scope) = loop_header(body, expr.span).ok_or("no unique MIR loop header")?;
-    let index = for_loop.and_then(|(span, pattern)| loop_index(tcx, body, span, scope, pattern));
+    let index = for_loop.and_then(|(span, pattern, _)| loop_index(tcx, body, span, scope, pattern));
     Ok(LoopHead {
         header,
         scope,
-        pattern: for_loop.map(|(_, pat)| pat),
+        pattern: for_loop.map(|(_, pat, _)| pat),
         loop_span: for_loop.is_none().then_some(expr.span),
+        source_span: expr.span,
+        loop_id: for_loop.map_or(expr.hir_id, |(_, _, id)| id),
         index,
     })
 }
@@ -197,11 +283,15 @@ fn bind<'tcx>(
     def_id: DefId,
     body: &Body<'tcx>,
     head: &LoopHead<'_>,
+    scope: SourceScope,
+    kind: LoopAnnotationKind,
     terms: &[Expr],
 ) -> Result<Vec<Property<'tcx>>, String> {
     let local = |name: &str| {
         // A body-only item must not silently resolve to a shadowed outer local.
-        if let Some(pat) = head.pattern {
+        if kind != LoopAnnotationKind::BreakExit
+            && let Some(pat) = head.pattern
+        {
             let mut bound = false;
             pat.each_binding(|_, _, _, ident| bound |= ident.name.as_str() == name);
             if bound {
@@ -210,7 +300,7 @@ fn bind<'tcx>(
                 ));
             }
         }
-        visible_local(body, head.scope, name)
+        visible_local(body, scope, name)
     };
     let integer = |term: &Expr| -> Result<ContractExpr<'tcx>, String> {
         let term = super::unparen(term);
@@ -218,7 +308,8 @@ fn bind<'tcx>(
             return super::integer_literal(term);
         }
         let name = identifier(term)?;
-        if let Some(index) = &head.index
+        if kind != LoopAnnotationKind::BreakExit
+            && let Some(index) = &head.index
             && index.name.as_str() == name
         {
             return Ok(ContractExpr::Place(ContractPlace::local(
@@ -264,6 +355,44 @@ fn bind<'tcx>(
             };
             match identifier(&call.func)?.as_str() {
                 "ValidNum" if call.args.len() == 1 => comparison(&call.args[0]),
+                "Swapped" if kind == LoopAnnotationKind::Exit => {
+                    let (left, right, count) = call
+                        .args
+                        .iter()
+                        .collect_tuple()
+                        .ok_or("expected Swapped(left, right, count)")?;
+                    let pointer = |expr| {
+                        let name = identifier(expr)?;
+                        let local = local(&name)?
+                            .ok_or_else(|| format!("cannot resolve Swapped pointer `{name}`"))?;
+                        if !matches!(
+                            body.local_decls[local].ty.kind(),
+                            TyKind::RawPtr(_, rustc_middle::ty::Mutability::Mut)
+                        ) {
+                            return Err(format!("expected a mutable raw pointer for `{name}`"));
+                        }
+                        Ok(local)
+                    };
+                    let left = pointer(left)?;
+                    let right = pointer(right)?;
+                    if left == right || body.local_decls[left].ty != body.local_decls[right].ty {
+                        return Err("Swapped needs two pointers of the same type".into());
+                    }
+                    let place = |local: Local| {
+                        PropertyArg::Expr(ContractExpr::Place(ContractPlace::local(
+                            local.as_usize(),
+                            vec![],
+                        )))
+                    };
+                    Ok(Property::new_atom(
+                        PropertyKind::Swapped,
+                        vec![
+                            place(left),
+                            place(right),
+                            PropertyArg::Expr(integer(count)?),
+                        ],
+                    ))
+                }
                 "Init" => {
                     let (target, ty, count) = call
                         .args

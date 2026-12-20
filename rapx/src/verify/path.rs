@@ -21,7 +21,7 @@ use crate::compat::MirTerminatorExt as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Body, TerminatorKind},
-    ty::TyCtxt,
+    ty::{GenericArgKind, TyCtxt, TypeVisitableExt},
 };
 
 use self::call_index::CallSiteIndex;
@@ -34,23 +34,25 @@ use crate::limit::TargetTimeBudget;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::contract::loop_annotations::LoopAnnotations;
+use crate::contract::loop_annotations::{self, LoopAnnotations};
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
-    loops::contract::{LoopPlan, LoopProofStatuses},
+    loops::contract::{LoopPlan, LoopProofStatuses, prove_loop_contracts},
 };
+use crate::vm::solver::with_solver_context;
 
 /// Instantiated MIR bodies for direct generic callees.
 pub(crate) type CalleeBodies<'tcx> = FxHashMap<DefId, &'tcx Body<'tcx>>;
 
 /// Entry-local paths and truncation flags for one fixed body and repeat limit.
-type CalleePathCache = FxHashMap<usize, CalleePaths>;
+type CalleePathCache<'tcx> = FxHashMap<(usize, bool), CalleePaths<'tcx>>;
 
-struct CalleePaths {
+struct CalleePaths<'tcx> {
     paths: Rc<Vec<Vec<usize>>>,
     truncated: bool,
     loop_bounded: bool,
+    loop_plan: LoopPlan<'tcx>,
 }
 
 /// Builds verification paths by expanding selected calls into callee paths.
@@ -66,7 +68,7 @@ pub(crate) struct PathInliner<'tcx> {
     call_index: CallSiteIndex<'tcx>,
     callee_bodies: CalleeBodies<'tcx>,
     entry_bodies: EntryBodies<'tcx>,
-    callee_paths: CalleePathCache,
+    callee_paths: CalleePathCache<'tcx>,
 }
 
 impl<'tcx> PathInliner<'tcx> {
@@ -108,7 +110,7 @@ impl<'tcx> PathInliner<'tcx> {
     }
 
     pub(crate) fn run(&mut self) -> PathTree {
-        self.extract_paths(&[], None, None, &LoopPlan::default())
+        self.extract_paths(&[], None, None, &LoopPlan::default(), false)
     }
 
     pub(crate) fn run_with_bodies(
@@ -139,7 +141,19 @@ impl<'tcx> PathInliner<'tcx> {
                 || (None, LoopPlan::default()),
                 |(graph, plan)| (Some(graph), plan),
             );
-        let tree = self.extract_paths(checkpoints, terminal_target, graph.as_ref(), &plan);
+        let summarize_callees = matches!(self.config.postfix_repeat, PostfixRepeat::Auto);
+        let tree = self.extract_paths(
+            checkpoints,
+            terminal_target,
+            graph.as_ref(),
+            &plan,
+            summarize_callees,
+        );
+        if summarize_callees {
+            for callee in self.callee_paths.values() {
+                plan.exits.extend(callee.loop_plan.exits.clone());
+            }
+        }
         if let Some(target) = terminal_target
             && !plan.exits.is_empty()
         {
@@ -170,6 +184,7 @@ impl<'tcx> PathInliner<'tcx> {
         terminal_target: Option<usize>,
         abstract_graph: Option<&PathGraph<'tcx>>,
         plan: &LoopPlan<'tcx>,
+        summarize_callees: bool,
     ) -> PathTree {
         let coverage_targets = checkpoints
             .iter()
@@ -195,6 +210,7 @@ impl<'tcx> PathInliner<'tcx> {
             self.config.path_limit(),
             &mut self.callee_paths,
             self.budget,
+            summarize_callees,
         )
         .compose(&caller_paths, plan);
         if !self.budget.is_some_and(TargetTimeBudget::expired) {
@@ -208,10 +224,11 @@ struct PathComposer<'g, 'tcx> {
     call_index: &'g CallSiteIndex<'tcx>,
     allow_repeat: usize,
     limit: usize,
-    cache: &'g mut CalleePathCache,
+    cache: &'g mut CalleePathCache<'tcx>,
     truncated: bool,
     loop_bounded: bool,
     budget: Option<TargetTimeBudget>,
+    summarize_callees: bool,
 }
 
 impl<'g, 'tcx> PathComposer<'g, 'tcx> {
@@ -219,8 +236,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         call_index: &'g CallSiteIndex<'tcx>,
         allow_repeat: usize,
         path_limit: usize,
-        cache: &'g mut CalleePathCache,
+        cache: &'g mut CalleePathCache<'tcx>,
         budget: Option<TargetTimeBudget>,
+        summarize_callees: bool,
     ) -> Self {
         Self {
             call_index,
@@ -230,6 +248,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             truncated: false,
             loop_bounded: false,
             budget,
+            summarize_callees,
         }
     }
 
@@ -344,7 +363,8 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
     }
 
     fn callee_paths(&mut self, entry: usize) -> Rc<Vec<Vec<usize>>> {
-        if let Some(cached) = self.cache.get(&entry) {
+        let key = (entry, self.summarize_callees);
+        if let Some(cached) = self.cache.get(&key) {
             self.truncated |= cached.truncated;
             self.loop_bounded |= cached.loop_bounded;
             return Rc::clone(&cached.paths);
@@ -353,17 +373,38 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         let previous_truncated = std::mem::take(&mut self.truncated);
         let previous_loop_bound = std::mem::take(&mut self.loop_bounded);
         let callee = self.call_index.blocks()[entry].0;
-        let body = self.call_index.body(entry);
+        let index = self.call_index;
+        let body = index.body(entry);
         let mut local_graph = if self.call_index.has_body_override(entry) {
             PathGraph::new_with_body(self.call_index.tcx(), callee, body)
         } else {
             PathGraph::new(self.call_index.tcx(), callee)
         };
         local_graph.find_scc();
-        let local_paths = PathEnumerator::new(&local_graph, false)
-            .with_path_limit(self.limit)
-            .with_time_budget(self.budget)
-            .enumerate_paths_repeat(self.allow_repeat);
+        let (abstract_graph, mut loop_plan) = if self.summarize_callees {
+            self.prove_callee_exits(entry, &local_graph)
+        } else {
+            None
+        }
+        .map_or_else(
+            || (None, LoopPlan::default()),
+            |(graph, plan)| (Some(graph), plan),
+        );
+        loop_plan.exits = loop_plan
+            .exits
+            .into_iter()
+            .map(|((from, to), mut step)| {
+                step.frame_entry = entry;
+                ((entry + from, entry + to), step)
+            })
+            .collect();
+        let local_paths = PathEnumerator::new(
+            abstract_graph.as_ref().unwrap_or(&local_graph),
+            abstract_graph.is_some(),
+        )
+        .with_path_limit(self.limit)
+        .with_time_budget(self.budget)
+        .enumerate_paths_repeat(self.allow_repeat);
         self.truncated |= local_paths.is_truncated();
         self.loop_bounded |= local_paths.is_loop_bounded();
         let mut result = Vec::new();
@@ -382,7 +423,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             }
             result.extend(self.expand(
                 &path.iter().map(|block| entry + block).collect::<Vec<_>>(),
-                &LoopPlan::default(),
+                &loop_plan,
             ));
             if result.len() > self.limit {
                 result.truncate(self.limit);
@@ -392,16 +433,52 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         }
         let result = Rc::new(result);
         self.cache.insert(
-            entry,
+            key,
             CalleePaths {
                 paths: Rc::clone(&result),
                 truncated: self.truncated,
                 loop_bounded: self.loop_bounded,
+                loop_plan,
             },
         );
         self.truncated |= previous_truncated;
         self.loop_bounded |= previous_loop_bound;
         result
+    }
+
+    fn prove_callee_exits(
+        &self,
+        entry: usize,
+        graph: &PathGraph<'tcx>,
+    ) -> Option<(PathGraph<'tcx>, LoopPlan<'tcx>)> {
+        let budget = self.budget.filter(|budget| !budget.expired())?;
+        let tcx = graph.tcx();
+        let mut annotations = loop_annotations::collect(tcx, graph.def_id());
+        if !annotations.errors.is_empty() || annotations.by_header.is_empty() {
+            return None;
+        }
+        let body = if self.call_index.has_body_override(entry) {
+            let instance = self.call_index.instance_at(entry)?;
+            if instance.args.has_param() {
+                return None;
+            }
+            for (index, arg) in instance.args.iter().enumerate() {
+                if let GenericArgKind::Const(value) = arg.kind() {
+                    let length = usize::try_from(value.try_to_target_usize(tcx)?).ok()?;
+                    for clause in annotations.by_header.values_mut().flatten() {
+                        clause.bind_length(index as u32, length);
+                    }
+                }
+            }
+            Some(&*tcx.arena.alloc(graph.cfg.body().clone()))
+        } else {
+            None
+        };
+        // These summaries must hold independently of the caller's assumptions.
+        let (_, proofs) = with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            prove_loop_contracts(graph, body, &annotations.by_header, &[], self.limit, budget)
+        });
+        LoopPlan::prepare_exits(graph, &annotations.by_header, &proofs, None)
     }
 }
 

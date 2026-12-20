@@ -3334,9 +3334,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 let mut payload_path = fields;
                 payload_path.push(0);
                 if let Some(payload) = enum_value.and_then(|value| {
-                    self.field_value(place.local, &payload_path)
-                        .filter(|field| field.ty == place_ty)
-                        .cloned()
+                    value
+                        .nonzero_payload(variant.as_usize(), field.as_usize())
+                        .or_else(|| {
+                            self.field_value(place.local, &payload_path)
+                                .filter(|field| field.ty == place_ty)
+                                .cloned()
+                        })
                         .or_else(|| self.transparent_enum_payload_value(value, variant.as_usize()))
                 }) && payload.ty == place_ty
                 {

@@ -355,29 +355,6 @@ impl<'tcx> BackwardSlicer<'tcx> {
             for (mut child_path, child_items, child_relevant, mut frames) in child_results {
                 let mut relevant = child_relevant;
                 let mut items = child_items;
-                if let Some(step) = visitor.loop_plan.exits.get(&(node.block, child.block)) {
-                    relevant.locals.retain(|local| !step.havoc.contains(local));
-                    relevant.places.retain(|place| {
-                        !place
-                            .local()
-                            .is_some_and(|local| step.havoc.contains(&local))
-                    });
-                    for &local in &step.buffers {
-                        relevant.insert_local(local);
-                    }
-                    for fact in &step.facts {
-                        let inputs = RelevantPlaces::from_property(fact);
-                        for local in inputs.locals {
-                            if !step.havoc.contains(&local) {
-                                relevant.insert_local(local);
-                            }
-                        }
-                    }
-                    items.push(RelevantItem::LoopContract(step.clone()));
-                    child_path.insert(0, node.block);
-                    results.push((child_path, items, relevant, frames));
-                    continue;
-                }
                 // Entering an inlined callee in backward order: map its return
                 // and mutable parameters to callee locals, then park caller
                 // relevance until the callee entry is reached.
@@ -402,8 +379,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
                             )
                         });
                         if may_write
-                            || matches!(arg, CallArg::Local(arg_local)
-                            if relevant.locals.contains(&Local::from_usize(*arg_local)))
+                            || arg.root_local().is_some_and(|arg_local| {
+                                relevant.locals.contains(&Local::from_usize(arg_local))
+                            })
                         {
                             callee_relevant.insert_local(param);
                         }
@@ -418,56 +396,106 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 // the callee's statements are already sliced via the path, so
                 // treating the call as atomic would double-count it.
                 let node_items_start = items.len();
-                if !tree.is_inlined_call_edge(node.block, child.block) {
-                    // The successor this path takes out of `node` (only used for
-                    // `SwitchInt`, whose branch is resolved here rather than by
-                    // the forward VM). `child.block` is a global index; map back
-                    // to the local MIR block.
-                    let successor = Some(BasicBlock::from(
-                        tree.block_fn_of(child.block)
-                            .map_or(child.block, |(_, local)| local),
-                    ));
-                    visitor.visit_terminator(
-                        def_id,
-                        block,
-                        &block_data.rapx_terminator(),
-                        flow,
-                        body,
-                        &mut relevant,
-                        &mut items,
-                        successor,
-                    );
-                }
-                let block_items_start = items.len();
-                for (si, stmt) in block_data.statements.iter().enumerate().rev() {
-                    visitor.visit_statement(
-                        def_id,
-                        block,
-                        si,
-                        stmt,
-                        body,
-                        flow,
-                        &mut relevant,
-                        &mut items,
-                    );
-                }
-                let dist_to_target = child_path.iter().position(|&b| b == target_block);
-                if !block_data.statements.is_empty() && dist_to_target.is_some_and(|d| d <= 2) {
-                    Self::re_visit_newly_added(
-                        visitor,
-                        def_id,
-                        block,
-                        block_data,
-                        block_data.statements.len(),
-                        body,
-                        flow,
-                        &mut relevant,
-                        &mut items,
-                        block_items_start,
-                    );
-                }
-                for item in &mut items[node_items_start..] {
-                    item.set_global_block(node.block);
+                if let Some(step) = visitor.loop_plan.exits.get(&(node.block, child.block)) {
+                    relevant.locals.retain(|local| !step.havoc.contains(local));
+                    relevant.places.retain(|place| {
+                        !place
+                            .local()
+                            .is_some_and(|local| step.havoc.contains(&local))
+                    });
+                    for &local in &step.buffers {
+                        relevant.insert_local(local);
+                    }
+                    if let Some(exchange) = &step.exchange {
+                        for local in [exchange.left, exchange.right, exchange.count] {
+                            relevant.insert_local(local);
+                        }
+                    }
+                    for exit in &step.valued_exits {
+                        for &local in &exit.result.inputs {
+                            if !step.havoc.contains(&local) {
+                                relevant.insert_local(local);
+                            }
+                        }
+                    }
+                    for fact in step
+                        .facts
+                        .iter()
+                        .chain(step.valued_exits.iter().flat_map(|exit| &exit.facts))
+                    {
+                        let inputs = RelevantPlaces::from_property(fact);
+                        for local in inputs.locals {
+                            if !step.havoc.contains(&local) {
+                                relevant.insert_local(local);
+                            }
+                        }
+                    }
+                    items.push(RelevantItem::LoopContract(step.clone()));
+                } else {
+                    if !tree.is_inlined_call_edge(node.block, child.block) {
+                        // The successor this path takes out of `node` (only used for
+                        // `SwitchInt`, whose branch is resolved here rather than by
+                        // the forward VM). `child.block` is a global index; map back
+                        // to the local MIR block.
+                        let successor = Some(BasicBlock::from(
+                            tree.block_fn_of(child.block)
+                                .map_or(child.block, |(_, local)| local),
+                        ));
+                        visitor.visit_terminator(
+                            def_id,
+                            block,
+                            &block_data.rapx_terminator(),
+                            flow,
+                            body,
+                            &mut relevant,
+                            &mut items,
+                            successor,
+                        );
+                    }
+                    let block_items_start = items.len();
+                    for (si, stmt) in block_data.statements.iter().enumerate().rev() {
+                        visitor.visit_statement(
+                            def_id,
+                            block,
+                            si,
+                            stmt,
+                            body,
+                            flow,
+                            &mut relevant,
+                            &mut items,
+                        );
+                    }
+                    let dist_to_target = child_path.iter().position(|&b| b == target_block);
+                    if !block_data.statements.is_empty() && dist_to_target.is_some_and(|d| d <= 2) {
+                        Self::re_visit_newly_added(
+                            visitor,
+                            def_id,
+                            block,
+                            block_data,
+                            block_data.statements.len(),
+                            body,
+                            flow,
+                            &mut relevant,
+                            &mut items,
+                            block_items_start,
+                        );
+                    }
+                    for item in &mut items[node_items_start..] {
+                        item.set_global_block(node.block);
+                    }
+                    if visitor
+                        .loop_plan
+                        .exits
+                        .values()
+                        .any(|step| step.exchange.is_some())
+                    {
+                        items.push(RelevantItem::ExchangeGuard {
+                            def_id,
+                            block,
+                            frame_entry: node.block - local_index,
+                            inlined_call: tree.is_inlined_call_edge(node.block, child.block),
+                        });
+                    }
                 }
                 // Leaving an inlined callee entry: remap the callee's parameter
                 // locals back to the caller's argument locals so the caller's
@@ -481,9 +509,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
                     let mut caller_relevant = parked;
                     for (i, arg) in frame_args.iter().enumerate() {
                         if relevant.locals.contains(&Local::from_usize(i + 1))
-                            && let CallArg::Local(arg_local) = arg
+                            && let Some(arg_local) = arg.root_local()
                         {
-                            caller_relevant.insert_local(Local::from_usize(*arg_local));
+                            caller_relevant.insert_local(Local::from_usize(arg_local));
                         }
                     }
                     relevant = caller_relevant;

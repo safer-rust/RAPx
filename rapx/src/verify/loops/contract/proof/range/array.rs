@@ -311,7 +311,7 @@ fn trace_copies(
 
 type Args<'a, 'tcx> = &'a [crate::compat::Spanned<Operand<'tcx>>];
 
-fn call<'a, 'tcx>(
+pub(super) fn call<'a, 'tcx>(
     body: &'a Body<'tcx>,
     block: BasicBlock,
 ) -> Option<(DefId, Args<'a, 'tcx>, Local, BasicBlock)> {
@@ -379,7 +379,7 @@ fn is_pointer_to<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, element: Ty<'tcx>) -> bo
         if tcx.erase_and_anonymize_regions(*inner) == tcx.erase_and_anonymize_regions(element))
 }
 
-fn raw_method(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
+pub(super) fn raw_method(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
     tcx.crate_name(id.krate) == sym::core
         && tcx.item_name(id).as_str() == name
         && tcx.inherent_impl_of_assoc(id).is_some_and(|owner| {

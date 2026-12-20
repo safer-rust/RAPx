@@ -142,9 +142,22 @@ impl<'tcx> VmValue<'tcx> {
     /// Symbolic enum discriminant, if known.
     pub(crate) fn discriminant(&self) -> Option<&Int> {
         match &self.source {
-            ValueSource::KnownDiscriminant(d) => Some(d),
+            ValueSource::KnownDiscriminant(d) | ValueSource::NonZeroOption(d) => Some(d),
             _ => None,
         }
+    }
+
+    /// Read the payload of a scalar represented as `Option<NonZero<T>>`.
+    pub(crate) fn nonzero_payload(&self, variant: usize, field: usize) -> Option<Self> {
+        if variant != 1 || field != 0 || !matches!(self.source, ValueSource::NonZeroOption(_)) {
+            return None;
+        }
+        let rustc_middle::ty::TyKind::Adt(_, args) = self.ty.kind() else {
+            return None;
+        };
+        let mut payload = Self::new(self.z3_term.clone(), args.type_at(0));
+        payload.facts.init = self.facts.init;
+        Some(payload)
     }
 
     /// Direct boolean condition of a comparison result, if any.
@@ -186,6 +199,8 @@ pub(crate) enum ValueSource {
     FieldBorrow { base: Local, fields: Vec<usize> },
     /// A known enum discriminant.
     KnownDiscriminant(Int),
+    /// A zero-niche Option with its original scalar value still in `z3_term`.
+    NonZeroOption(Int),
     /// Variant whose payload fields are being written before `SetDiscriminant`.
     PendingEnumVariant(Int),
     /// A comparison result (`Eq`/`Ne`/`Le`/`Lt`/`Ge`/`Gt`): the operands and

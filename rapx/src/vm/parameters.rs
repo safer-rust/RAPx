@@ -221,6 +221,32 @@ impl<'tcx> VmExecutor<'tcx> {
         };
 
         let (alloc_id, base) = self.allocate_typed_referent(pointee_ty);
+        if *mutability == Mutability::Mut && matches!(pointee_ty.kind_ref(), TyKind::Slice(_)) {
+            let size = self.alloc(alloc_id).size.clone();
+            let end = &base + &size;
+            let zero = self.int(0);
+            for previous in 1..local_idx {
+                let Some(other) = self.local_value(Local::from_usize(previous)) else {
+                    continue;
+                };
+                if !matches!(other.ty.kind_ref(), TyKind::Ref(_, ty, Mutability::Mut)
+                    if matches!(ty.kind_ref(), TyKind::Slice(_)))
+                {
+                    continue;
+                }
+                let Some(other_id) = other.provenance_alloc_id() else {
+                    continue;
+                };
+                let other_alloc = self.alloc(other_id);
+                let other_end = &other_alloc.base + &other_alloc.size;
+                self.push_path_constraint(z3::ast::Bool::or(&[
+                    size.eq(&zero),
+                    other_alloc.size.eq(&zero),
+                    end.le(&other_alloc.base),
+                    other_end.le(&base),
+                ]));
+            }
+        }
         self.restrict_shared_writes(ty, &base, self.slice_len_of_alloc(alloc_id), &mut facts);
         // MIR erases the borrow region. Keep the signature's region on the
         // referent so casts and copies into raw pointer fields preserve it.

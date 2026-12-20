@@ -2,6 +2,8 @@
 //!
 //! `rapx::loops::invariant` holds at the loop head on first entry and on every
 //! backedge. The verifier can derive facts for a normal loop exit.
+//! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
+//! `rapx::loops::exit` replaces that obligation at an annotated break.
 //! Numeric operands are names or unsuffixed integer literals.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
@@ -50,6 +52,7 @@ pub(crate) enum LoopAnnotationKind {
     RemovedRequires,
     Invariant,
     Exit,
+    BreakExit,
     Unsupported,
 }
 
@@ -59,6 +62,7 @@ impl std::fmt::Display for LoopAnnotationKind {
             Self::RemovedRequires => "requires",
             Self::Invariant => "invariant",
             Self::Exit => "loop exit",
+            Self::BreakExit => "exit",
             Self::Unsupported => "unsupported loop annotation",
         })
     }
@@ -72,6 +76,8 @@ pub(crate) struct LoopAnnotation<'tcx> {
     pub name: LoopAnnotationKind,
     /// Source extent used to identify the loop's normal exits.
     pub loop_span: Option<Span>,
+    /// Source span of the break that completes this loop.
+    pub break_span: Option<Span>,
     pub properties: Vec<Property<'tcx>>,
 }
 
@@ -157,20 +163,25 @@ fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>
             ));
         }
         "invariant" => LoopAnnotationKind::Invariant,
+        "ensures" => LoopAnnotationKind::Exit,
+        "exit" => LoopAnnotationKind::BreakExit,
         _ => {
             return Some((
                 LoopAnnotationKind::Unsupported,
                 Err(syn::Error::new_spanned(
                     attr,
-                    "expected rapx::loops::invariant",
+                    "expected rapx::loops::invariant, rapx::loops::ensures or rapx::loops::exit",
                 )),
             ));
         }
     };
-    Some((name, parse_predicates(&attr)))
+    Some((
+        name,
+        parse_predicates(&attr, name == LoopAnnotationKind::BreakExit),
+    ))
 }
 
-fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<Expr>> {
+fn parse_predicates(attr: &Attribute, allow_empty: bool) -> syn::Result<Vec<Expr>> {
     if !matches!(&attr.meta, Meta::List(list) if matches!(list.delimiter, MacroDelimiter::Paren(_)))
     {
         return Err(syn::Error::new_spanned(
@@ -179,7 +190,7 @@ fn parse_predicates(attr: &Attribute) -> syn::Result<Vec<Expr>> {
         ));
     }
     let terms = attr.parse_args_with(Punctuated::<Expr, Token![,]>::parse_terminated)?;
-    if terms.is_empty() {
+    if terms.is_empty() && !allow_empty {
         return Err(syn::Error::new_spanned(
             attr,
             "expected at least one loop predicate",

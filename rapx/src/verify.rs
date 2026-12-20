@@ -181,8 +181,23 @@ impl<'tcx> VerifyDriver<'tcx> {
                 Rc::clone(&self.config),
                 budget,
             );
-            limits.merge(verifier.limits());
-            all_results.extend(verifier.verify_invariants(budget));
+            let invariants = verifier.verify_invariants(budget);
+            if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
+                && !budget.expired()
+                && invariants
+                    .iter()
+                    .any(|result| FunctionVerifier::needs_exchange_fallback(&result.result))
+            {
+                let mut bounded = (*self.config).clone();
+                bounded.postfix_repeat = PostfixRepeat::Fixed(max_repeat);
+                let fallback =
+                    FunctionVerifier::new(self.tcx, target, max_repeat, Rc::new(bounded), budget);
+                limits.merge(fallback.limits());
+                all_results.extend(fallback.verify_invariants(budget));
+            } else {
+                limits.merge(verifier.limits());
+                all_results.extend(invariants);
+            }
             limits.timed_out = budget.expired();
         }
 

@@ -29,7 +29,7 @@ use crate::util::{
 use super::{
     TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
-    config::VerifyConfig,
+    config::{PostfixRepeat, VerifyConfig},
     loops::contract::LoopProofStatuses,
     path::PathInliner,
     report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
@@ -193,14 +193,58 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
             let verifier =
                 Self::from_inliner(tcx, target, Some(checkpoint), inliner, &cache.loop_proofs);
-            limits.merge(verifier.limits());
             if cache.budget.expired() {
+                limits.merge(verifier.limits());
                 break;
             }
+            let first = results.len();
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
+            if matches!(config.postfix_repeat, PostfixRepeat::Auto)
+                && !cache.budget.expired()
+                && results[first..]
+                    .iter()
+                    .any(|result| Self::needs_exchange_fallback(&result.result))
+            {
+                let mut bounded = (*config).clone();
+                bounded.postfix_repeat = PostfixRepeat::Fixed(allow_repeat);
+                let mut fallback = PathInliner::new_with_body(
+                    tcx,
+                    Rc::new(bounded),
+                    target.def_id,
+                    allow_repeat,
+                    target.body,
+                    target.callee_bodies.clone(),
+                    Some(cache.budget),
+                );
+                let fallback = Self::from_inliner(
+                    tcx,
+                    target,
+                    Some(checkpoint),
+                    &mut fallback,
+                    &cache.loop_proofs,
+                );
+                results.truncate(first);
+                fallback.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
+                limits.merge(fallback.limits());
+            } else {
+                limits.merge(verifier.limits());
+            }
         }
         limits.assumed_loop_contract |= cache.assumed_range_invariant;
         (results, limits)
+    }
+
+    pub(super) fn needs_exchange_fallback(result: &CheckResult) -> bool {
+        fn unsupported(reason: &UnknownReason) -> bool {
+            match reason {
+                UnknownReason::UnsupportedEffect(messages) => {
+                    messages.iter().any(|message| message.contains("Swapped "))
+                }
+                UnknownReason::Multiple(reasons) => reasons.iter().any(unsupported),
+                _ => false,
+            }
+        }
+        matches!(result, CheckResult::Unknown(reason) if unsupported(reason))
     }
 
     /// Append a checkpoint's property results or an unresolved-call UNKNOWN.

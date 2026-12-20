@@ -264,6 +264,8 @@ pub(crate) enum PropertyKind {
     ValidString,
     ValidCStr,
     Init,
+    /// Byte chunks exchanged relative to loop entry.
+    Swapped,
     Unwrap,
     Typed,
     Owning,

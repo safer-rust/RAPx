@@ -1,6 +1,7 @@
 //! Summaries for natural loops with an explicit write footprint.
 
 mod proof;
+mod valued_exits;
 pub(crate) use proof::prove_loop_contracts;
 pub(in crate::verify) use proof::verify_loop_contracts;
 
@@ -28,7 +29,10 @@ use crate::{
     },
     def_ids::{other_api, type_ids},
     verify::checkpoint::Checkpoint,
-    vm::{LoopContractStep, LoopProofTarget, RelevantItem},
+    vm::{
+        LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, RelevantItem,
+        ValuedLoopExit,
+    },
 };
 
 #[derive(Default)]
@@ -41,6 +45,21 @@ pub(crate) struct LoopProofStatus {
     pub(in crate::verify) initialized_array_at: Option<BasicBlock>,
     /// Write footprint validated by the independent memory proof.
     proved_writes: Option<(Vec<Local>, Vec<Local>)>,
+    /// A range exchange whose storage premises must be checked in the caller's replay.
+    exchange: Option<(BasicBlock, LoopRangeExchange)>,
+    break_exits: Option<BreakExits>,
+}
+
+struct BreakExits {
+    alternatives: Vec<BreakAlternative>,
+    /// Internal blocks and continuation when the loop returns a value.
+    valued: Option<(FxHashSet<usize>, usize)>,
+}
+
+struct BreakAlternative {
+    /// Proved facts, by annotation and predicate index.
+    facts: Vec<(usize, usize)>,
+    result: Option<LoopResult>,
 }
 
 pub(crate) type LoopProofStatuses = FxHashMap<BasicBlock, LoopProofStatus>;
@@ -128,6 +147,7 @@ impl<'tcx> LoopPlan<'tcx> {
                         def_id: graph.def_id(),
                         header,
                     },
+                    frame_entry: 0,
                     kind: LoopAnnotationKind::Invariant,
                     proved: status.is_some_and(|proof| proof.invariant),
                     havoc: body
@@ -137,6 +157,8 @@ impl<'tcx> LoopPlan<'tcx> {
                         .collect(),
                     buffers,
                     facts,
+                    exchange: None,
+                    valued_exits: Vec::new(),
                 };
                 abstract_graph.refresh_scc();
                 return Some((
@@ -149,7 +171,7 @@ impl<'tcx> LoopPlan<'tcx> {
             }
         }
 
-        Self::prepare_exits(graph, annotations, proofs, checkpoint)
+        Self::prepare_exits(graph, annotations, proofs, Some(checkpoint))
     }
 
     /// Replace proved loops that finish before the candidate with their exit summaries.
@@ -159,60 +181,132 @@ impl<'tcx> LoopPlan<'tcx> {
         proofs: &LoopProofStatuses,
         checkpoint: BasicBlock,
     ) -> Option<(PathGraph<'tcx>, Self)> {
-        Self::prepare_exits(graph, annotations, proofs, checkpoint.as_usize())
+        Self::prepare_exits(graph, annotations, proofs, Some(checkpoint.as_usize()))
     }
 
-    fn prepare_exits(
+    pub(in crate::verify) fn prepare_exits(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,
-        checkpoint: usize,
+        checkpoint: Option<usize>,
     ) -> Option<(PathGraph<'tcx>, Self)> {
         let body = graph.cfg.body();
         let mut plan = Self::default();
         let mut abstract_graph = None;
         for (&header, clauses) in annotations {
-            let Some(proof) = proofs
-                .get(&header)
-                .filter(|proof| !proof.exit_facts.is_empty())
-            else {
+            let Some(proof) = proofs.get(&header) else {
                 continue;
             };
+            if checkpoint.is_none()
+                && let Some((exit, exchange)) = &proof.exchange
+            {
+                let step = LoopContractStep {
+                    target: LoopProofTarget {
+                        def_id: graph.def_id(),
+                        header,
+                    },
+                    frame_entry: 0,
+                    kind: LoopAnnotationKind::Exit,
+                    proved: true,
+                    havoc: Vec::new(),
+                    buffers: Vec::new(),
+                    facts: Vec::new(),
+                    exchange: Some(exchange.clone()),
+                    valued_exits: Vec::new(),
+                };
+                plan.exits
+                    .insert((header.as_usize(), exit.as_usize()), step);
+                abstract_graph
+                    .get_or_insert_with(|| graph.clone())
+                    .cfg_block_mut(header.as_usize())
+                    .next = [exit.as_usize()].into_iter().collect();
+                continue;
+            }
+            let break_facts = proof
+                .break_exits
+                .as_ref()
+                .filter(|_| proof.invariant)
+                .filter(|exits| !exits.alternatives.is_empty());
+            let break_fact = break_facts
+                .filter(|exits| exits.valued.is_none())
+                .and_then(|exits| {
+                    if exits.alternatives.iter().any(|exit| exit.facts.is_empty()) {
+                        return None;
+                    }
+                    let alternatives = exits
+                        .alternatives
+                        .iter()
+                        .map(|exit| {
+                            Property::conjunction(
+                                exit.facts
+                                    .iter()
+                                    .map(|&(clause, goal)| clauses[clause].properties[goal].clone())
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    Some(Property::new_or(alternatives))
+                });
+            let valued = break_facts.and_then(|exits| exits.valued.as_ref());
+            if proof.exit_facts.is_empty() && break_fact.is_none() && valued.is_none() {
+                continue;
+            }
             let Some((havoc, buffers)) = proof.proved_writes.clone() else {
                 continue;
             };
             let Some(region) = LoopRegion::new(graph, header) else {
                 continue;
             };
-            if region.blocks.contains(&checkpoint) {
+            if checkpoint.is_some_and(|checkpoint| region.blocks.contains(&checkpoint)) {
                 continue;
             }
             let Some(loop_span) = clauses.first().and_then(|source| source.loop_span) else {
                 continue;
             };
-            let Some((blocks, exits)) = region.normal_exits(graph, loop_span) else {
+            let normal = match valued {
+                Some((blocks, exit)) => Some((blocks.clone(), [*exit].into_iter().collect())),
+                None => region.normal_exits(graph, loop_span),
+            };
+            let Some((blocks, exits)) = normal else {
                 continue;
             };
-            if blocks.contains(&checkpoint) {
+            if checkpoint.is_some_and(|checkpoint| blocks.contains(&checkpoint)) {
                 continue;
             }
-            let invariants = clauses.iter().flat_map(|clause| &clause.properties);
-            let candidates = exit_candidates(invariants, body);
+            let candidates = exit_candidates(clauses, body);
             let facts = proof
                 .exit_facts
                 .iter()
                 .map(|&index| candidates[index].clone())
+                .chain(break_fact)
+                .collect();
+            let valued_exits = break_facts
+                .into_iter()
+                .flat_map(|exits| &exits.alternatives)
+                .filter_map(|exit| {
+                    Some(ValuedLoopExit {
+                        facts: exit
+                            .facts
+                            .iter()
+                            .map(|&(clause, goal)| clauses[clause].properties[goal].clone())
+                            .collect(),
+                        result: exit.result.clone()?,
+                    })
+                })
                 .collect();
             let step = LoopContractStep {
                 target: LoopProofTarget {
                     def_id: graph.def_id(),
                     header,
                 },
+                frame_entry: 0,
                 kind: LoopAnnotationKind::Exit,
                 proved: true,
                 havoc,
                 buffers,
                 facts,
+                exchange: None,
+                valued_exits,
             };
             for &exit in &exits {
                 plan.exits.insert((header.as_usize(), exit), step.clone());
@@ -300,6 +394,9 @@ impl LoopRegion {
             let data = &body.basic_blocks[BasicBlock::from(block)];
             if data.is_cleanup {
                 return None;
+            }
+            if matches!(data.rapx_terminator().kind, TerminatorKind::Unreachable) {
+                continue;
             }
             let completed = completed
                 || data
@@ -501,6 +598,7 @@ fn supported_facts<'tcx>(
 ) -> Option<Vec<Property<'tcx>>> {
     let facts: Vec<_> = clauses
         .iter()
+        .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
         .flat_map(|clause| clause.properties.iter().cloned())
         .collect();
     (!facts.is_empty()
@@ -512,11 +610,14 @@ fn supported_facts<'tcx>(
 
 /// Generate possible exit facts from invariant predicates. The exit replay
 /// checks every candidate before it can be used outside the loop.
-fn exit_candidates<'a, 'tcx: 'a>(
-    invariants: impl Iterator<Item = &'a Property<'tcx>>,
+fn exit_candidates<'tcx>(
+    clauses: &[LoopAnnotation<'tcx>],
     body: &Body<'tcx>,
 ) -> Vec<Property<'tcx>> {
-    let invariants: Vec<_> = invariants
+    let invariants: Vec<_> = clauses
+        .iter()
+        .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+        .flat_map(|clause| &clause.properties)
         .filter(|fact| numeric_fact(fact) || init_buffer(fact, body).is_some())
         .collect();
     let mut candidates = Vec::new();
@@ -526,6 +627,11 @@ fn exit_candidates<'a, 'tcx: 'a>(
             candidates.push(fact);
         }
     };
+    for goal in exit_goals(clauses) {
+        if numeric_fact(goal) || init_buffer(goal, body).is_some() {
+            add(goal.clone());
+        }
+    }
     for &fact in &invariants {
         let [PropertyArg::Predicates(predicates)] = fact.args() else {
             add(fact.clone());
@@ -565,6 +671,15 @@ fn exit_candidates<'a, 'tcx: 'a>(
         }
     }
     candidates
+}
+
+fn exit_goals<'a, 'tcx>(
+    clauses: &'a [LoopAnnotation<'tcx>],
+) -> impl Iterator<Item = &'a Property<'tcx>> {
+    clauses
+        .iter()
+        .filter(|clause| clause.name == LoopAnnotationKind::Exit)
+        .flat_map(|clause| &clause.properties)
 }
 
 fn numeric_fact(fact: &Property<'_>) -> bool {

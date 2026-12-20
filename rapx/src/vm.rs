@@ -24,6 +24,7 @@ mod pointer;
 pub(crate) mod prefix_cache;
 mod query;
 pub(crate) mod query_context;
+mod range_exchange;
 mod received;
 mod relevant_item;
 pub(crate) mod session;
@@ -35,7 +36,10 @@ pub(crate) use contract::call_arg_binding;
 pub(crate) use frame::InstantiatedBody;
 pub(crate) use integer::u128_term;
 pub(crate) use iterator::ByteOrder;
-pub(crate) use relevant_item::{LoopContractStep, LoopProofTarget, RelevantItem};
+pub(crate) use range_exchange::is_byte_exchange_body;
+pub(crate) use relevant_item::{
+    LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, RelevantItem, ValuedLoopExit,
+};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::Body, ty::TyCtxt};

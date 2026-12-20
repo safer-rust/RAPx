@@ -83,9 +83,21 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     fn apply_loop_contract(&mut self, step: &super::LoopContractStep<'tcx>) {
-        use crate::contract::PropertyArg;
-
         self.path_state.diagnostics.active_mir = None;
+        if self.current_def_id() != step.target.def_id {
+            self.record_unsupported_effect("loop summary replayed in the wrong function");
+            return;
+        }
+        if let Some(exchange) = &step.exchange {
+            if let Err(reason) = self.apply_range_exchange(exchange) {
+                self.record_unsupported_effect(reason);
+            }
+            return;
+        }
+        if self.path_state.inline.pending_exchange.is_some() {
+            self.record_unsupported_effect("Swapped continuation crosses another loop summary");
+            return;
+        }
         for &local in &step.havoc {
             let ty = self.frame_body().local_decls[local].ty;
             self.havoc_loop_value(local, &[], ty);
@@ -110,17 +122,12 @@ impl<'tcx> VmExecutor<'tcx> {
             if property.kind() == Some(crate::contract::PropertyKind::Init) {
                 continue;
             }
-            let [PropertyArg::Predicates(predicates)] = property.args() else {
-                unreachable!("loop planner only selects numeric predicates");
+            let Some(condition) = self.loop_numeric_condition(property) else {
+                self.record_unsupported_effect("could not evaluate loop contract");
+                return;
             };
-            for predicate in predicates {
-                let Some(condition) = self.eval_predicate_as_bool(predicate) else {
-                    self.record_unsupported_effect("could not evaluate loop contract");
-                    return;
-                };
-                solver.assert(&condition);
-                conditions.push(condition);
-            }
+            solver.assert(&condition);
+            conditions.push(condition);
         }
         // Reject contradictory annotations without treating the path as dead.
         // Include the typed domains of the havoc values and the entry facts.
@@ -150,6 +157,81 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    fn loop_numeric_condition(
+        &self,
+        property: &crate::contract::Property<'tcx>,
+    ) -> Option<z3::ast::Bool> {
+        use crate::contract::{Property, PropertyArg};
+        use z3::ast::Bool;
+        match property {
+            Property::Or(or) => or
+                .disjuncts
+                .iter()
+                .map(|fact| self.loop_numeric_condition(fact))
+                .collect::<Option<Vec<_>>>()
+                .map(|facts| Bool::or(&facts)),
+            Property::And(and) => and
+                .conjuncts
+                .iter()
+                .map(|fact| self.loop_numeric_condition(fact))
+                .collect::<Option<Vec<_>>>()
+                .map(|facts| Bool::and(&facts)),
+            Property::Atom(atom) => {
+                let [PropertyArg::Predicates(predicates)] = &atom.args[..] else {
+                    return None;
+                };
+                predicates
+                    .iter()
+                    .map(|predicate| self.eval_predicate_as_bool(predicate))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|facts| Bool::and(&facts))
+            }
+        }
+    }
+
+    fn replay_valued_loop_exits(&mut self, step: &super::LoopContractStep<'tcx>) {
+        if step.valued_exits.is_empty() || !self.execution_status().can_continue() {
+            return;
+        }
+        let mut branches = Vec::new();
+        for exit in &step.valued_exits {
+            let mut branch = self.clone();
+            let conditions = exit
+                .facts
+                .iter()
+                .map(|fact| branch.loop_numeric_condition(fact))
+                .collect::<Option<Vec<_>>>();
+            if let Some(conditions) = conditions {
+                for condition in conditions {
+                    branch.push_path_constraint(condition);
+                }
+                let solver = z3::Solver::new();
+                branch.assert_path_constraints(&solver);
+                if super::solver::check(&solver) == z3::SatResult::Unsat {
+                    continue;
+                }
+                for location in &exit.result.statements {
+                    let statement = &branch.frame_body().basic_blocks[location.block].statements
+                        [location.statement_index];
+                    super::mir_rules::exec_statement(&mut branch, statement);
+                }
+            } else {
+                branch
+                    .record_unsupported_effect("could not evaluate the valued loop exit condition");
+            }
+            branches.push(branch);
+        }
+        if let Some(first) = branches.pop() {
+            *self = first;
+            self.path_state
+                .inline
+                .pending_states
+                .extend(branches.into_iter().map(Box::new));
+        } else {
+            self.record_unsupported_effect("no feasible valued loop exit in the summary");
+        }
+    }
+
     fn havoc_loop_value(&mut self, local: Local, path: &[usize], ty: Ty<'tcx>) {
         let term = self.fresh_integer_input("loop_value", ty);
         if ty.is_bool() {
@@ -166,9 +248,37 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     fn execute_item(&mut self, item: &RelevantItem<'tcx>, cleanup: CleanupPolicy) -> bool {
+        let depth = self.path_state.caller_frames.len();
+        if self.path_state.inline.exchange_leaf_depth == Some(depth) {
+            if matches!(item, RelevantItem::CalleeExit { .. }) {
+                self.path_state.inline.exchange_leaf_depth = None;
+            } else {
+                return true;
+            }
+        }
         match item {
             RelevantItem::LoopContract(step) => {
                 self.apply_loop_contract(step);
+                self.replay_valued_loop_exits(step);
+                true
+            }
+            RelevantItem::ExchangeGuard {
+                def_id,
+                block,
+                inlined_call,
+                ..
+            } => {
+                if self.path_state.inline.pending_exchange.is_some()
+                    && !self.preserves_pending_exchange(
+                        self.body_for(*def_id),
+                        *block,
+                        *inlined_call,
+                    )
+                {
+                    self.record_unsupported_effect(
+                        "Swapped continuation may access memory outside a proved exchange",
+                    );
+                }
                 true
             }
             RelevantItem::LoopBufferWrite {
@@ -254,10 +364,17 @@ impl<'tcx> VmExecutor<'tcx> {
             RelevantItem::CalleeEntry { callee, body, args } => {
                 self.path_state.diagnostics.active_mir = None;
                 self.handle_callee_entry(*callee, *body, args);
+                if let Err(reason) = self.replay_exchange_leaf() {
+                    self.record_unsupported_effect(reason);
+                }
                 true
             }
             RelevantItem::CalleeExit { dest } => {
                 self.path_state.diagnostics.active_mir = None;
+                if let Err(reason) = self.finish_pending_exchange(depth) {
+                    self.record_unsupported_effect(reason);
+                    return true;
+                }
                 self.handle_callee_exit(*dest);
                 true
             }
@@ -282,9 +399,23 @@ impl<'tcx> VmExecutor<'tcx> {
                 _ => None,
             })
             .collect();
+        let projected: Vec<_> = args
+            .iter()
+            .take(param_count)
+            .map(|arg| match arg {
+                CallArg::Field { local, fields } => {
+                    self.field_value(Local::from_usize(*local), fields).cloned()
+                }
+                _ => None,
+            })
+            .collect();
         let arg_referents: Vec<Option<Local>> = param_sources
             .iter()
-            .map(|arg| {
+            .enumerate()
+            .map(|(index, arg)| {
+                if let Some(value) = projected.get(index).and_then(Option::as_ref) {
+                    return self.find_local_by_address(&value.z3_term);
+                }
                 let arg_local = (*arg)?;
                 self.local_value(arg_local).and_then(|value| {
                     // A field reborrow writes through its base local on return.
@@ -364,6 +495,18 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut arg_fields: Vec<(usize, Vec<usize>, VmValue<'tcx>)> = Vec::new();
         let mut bound_fields: FxHashSet<(usize, Vec<usize>)> = FxHashSet::default();
         for (i, caller_local) in param_sources.iter().enumerate() {
+            if let Some(CallArg::Field { local, fields }) = args.get(i) {
+                let local = Local::from_usize(*local);
+                for field in self.field_paths(local) {
+                    if let Some(suffix) = field.strip_prefix(fields.as_slice())
+                        && !suffix.is_empty()
+                        && let Some(value) = self.field_value(local, &field)
+                    {
+                        arg_fields.push((i + 1, suffix.to_vec(), value.clone()));
+                    }
+                }
+                continue;
+            }
             let Some(caller_local) = caller_local else {
                 continue;
             };
@@ -452,6 +595,13 @@ impl<'tcx> VmExecutor<'tcx> {
             let ty = self.frame_body().local_decls[local].ty;
             let (term, source) = match arg {
                 CallArg::Local(_) => continue,
+                CallArg::Field { .. } => {
+                    if let Some(value) = &projected[index] {
+                        self.set_local(local, value.clone());
+                        continue;
+                    }
+                    (Int::fresh_const("opaque_call_arg"), ValueSource::None)
+                }
                 CallArg::Literal(value) => {
                     let width = self.size_of_ty(ty).saturating_mul(8);
                     let term = if matches!(ty.kind(), rustc_middle::ty::TyKind::Int(_))

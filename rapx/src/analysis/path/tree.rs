@@ -14,10 +14,20 @@ pub struct CallBinding {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CallArg {
     Local(usize),
+    Field { local: usize, fields: Vec<usize> },
     Literal(u128),
     Symbol(String),
     FieldOffset,
     Opaque,
+}
+
+impl CallArg {
+    pub(crate) fn root_local(&self) -> Option<usize> {
+        match self {
+            Self::Local(local) | Self::Field { local, .. } => Some(*local),
+            _ => None,
+        }
+    }
 }
 
 /// A prefix tree (trie) shared by single-function and inlined verification paths.

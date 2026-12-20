@@ -1,6 +1,10 @@
-//! Induction over a private Range<usize> iterator and its constant bounds.
+//! Induction over a private Range<usize> iterator and its stable bounds.
 
 mod array;
+mod bounds;
+mod exchange;
+
+pub(super) use exchange::{exchange_has_entry_fact, recognize_exchange};
 
 use itertools::Itertools;
 use rustc_middle::{
@@ -28,6 +32,7 @@ use crate::{
 };
 
 use super::{LoopProofStatus, LoopRegion, LoopVerifier};
+use bounds::runtime_bound_locals;
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     pub(super) fn prove_range_invariant(
@@ -65,6 +70,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         {
                             reads_start = true;
                         }
+                        ContractExpr::Place(place)
+                            if place.projections.is_empty()
+                                && range.end_locals.contains(&place.base.to_local()) => {}
                         _ => return None,
                     }
                 }
@@ -82,7 +90,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let (initial, _) = goal.iter().exactly_one().ok()?;
         let mut state = initial.clone();
         let start = const_bound(&state, range.start)?;
-        let end = const_bound(&state, range.end)?;
+        let end = if range.end_locals.is_empty() {
+            const_bound(&state, range.end)?
+        } else {
+            let end = state.fresh_integer_input("range_end", ty);
+            for &local in &range.end_locals {
+                let mut value = VmValue::new(end.clone(), ty);
+                value.facts.init = true;
+                state.set_local(local, value);
+            }
+            end
+        };
         for term in [&start, &end] {
             state.constrain_integer_input(term, ty);
         }
@@ -169,6 +187,8 @@ struct RangeIterator<'a, 'tcx> {
     local: Local,
     start: &'a Operand<'tcx>,
     end: &'a Operand<'tcx>,
+    end_locals: Vec<Local>,
+    private: PrivateIterator,
 }
 
 impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
@@ -295,13 +315,65 @@ impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
         if private.escapes {
             return None;
         }
+        let end_locals = if matches!(end, Operand::Constant(_)) {
+            Vec::new()
+        } else {
+            runtime_bound_locals(body, ty, end, source, header)?
+        };
 
         Some(Self {
             local: iterator,
             start,
             end,
+            end_locals,
+            private,
         })
     }
+}
+
+/// A private range with an unused item may take either dispatch edge in the
+/// induction proof. Its control temporaries never affect a user-visible value.
+pub(super) fn unused_range_control(
+    graph: &PathGraph<'_>,
+    header: BasicBlock,
+) -> Option<FxHashSet<Location>> {
+    let mut private = RangeIterator::recognize(graph, header)?.private;
+    let body = graph.cfg.body();
+    let (_, _, item, dispatch) = array::call(body, header)?;
+    let data = &body.basic_blocks[dispatch];
+    let TerminatorKind::SwitchInt { discr, .. } = &data.rapx_terminator().kind else {
+        return None;
+    };
+    let discr = discr.place()?.as_local()?;
+    let (write, Rvalue::Discriminant(option)) = assignment(body, discr)? else {
+        return None;
+    };
+    if write.block != dispatch || option.as_local() != Some(item) {
+        return None;
+    }
+    private.locals.extend([item, discr]);
+    private.locations.insert(write);
+    private.locations.insert(Location {
+        block: dispatch,
+        statement_index: data.statements.len(),
+    });
+    private.visit_body(body);
+    if private.escapes {
+        return None;
+    }
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        for (statement_index, statement) in data.statements.iter().enumerate() {
+            if matches!(statement.kind, StatementKind::StorageLive(local) | StatementKind::StorageDead(local)
+                if private.locals.contains(&local))
+            {
+                private.locations.insert(Location {
+                    block,
+                    statement_index,
+                });
+            }
+        }
+    }
+    Some(private.locations)
 }
 
 fn assignment<'a, 'tcx>(

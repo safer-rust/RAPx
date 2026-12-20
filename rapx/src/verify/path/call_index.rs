@@ -101,6 +101,10 @@ impl<'tcx> CallSiteIndex<'tcx> {
         self.bodies.contains_key(&entry)
     }
 
+    pub(super) fn instance_at(&self, entry: usize) -> Option<Instance<'tcx>> {
+        self.instances.get(&entry).copied()
+    }
+
     pub(crate) fn unambiguous_bodies(&self) -> CalleeBodies<'tcx> {
         let mut bodies = self.callee_bodies.clone();
         let mut chosen = FxHashMap::default();
@@ -466,6 +470,23 @@ impl<'tcx> CallSiteIndex<'tcx> {
             .iter()
             .map(|arg| {
                 if let Some(place) = arg.node.place() {
+                    if !place.projection.is_empty()
+                        && let Some(fields) = place
+                            .projection
+                            .iter()
+                            .map(|projection| match projection {
+                                rustc_middle::mir::ProjectionElem::Field(field, _) => {
+                                    Some(field.as_usize())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        return CallArg::Field {
+                            local: place.local.as_usize(),
+                            fields,
+                        };
+                    }
                     return CallArg::Local(place.local.as_usize());
                 }
                 let Operand::Constant(constant) = &arg.node else {

@@ -22,6 +22,7 @@ pub(crate) enum PrefixItemKey<'tcx> {
     /// SafeDrop states with memory-event recording enabled.
     MemoryEvents,
     LoopContract(LoopContractStep<'tcx>),
+    ExchangeGuard(DefId, BasicBlock, usize, bool),
     LoopBufferWrite(Local, Local, Ty<'tcx>, bool),
     LoopBufferLen(Local, Local),
     LoopBufferRead(Local, Local, Ty<'tcx>),
@@ -123,6 +124,12 @@ pub(crate) fn item_keys<'tcx>(items: &[RelevantItem<'tcx>]) -> Vec<PrefixItemKey
         .iter()
         .map(|item| match item {
             RelevantItem::LoopContract(step) => PrefixItemKey::LoopContract(step.clone()),
+            RelevantItem::ExchangeGuard {
+                def_id,
+                block,
+                frame_entry,
+                inlined_call,
+            } => PrefixItemKey::ExchangeGuard(*def_id, *block, *frame_entry, *inlined_call),
             RelevantItem::LoopBufferWrite {
                 buffer,
                 index,

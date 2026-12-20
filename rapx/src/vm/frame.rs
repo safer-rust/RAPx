@@ -44,6 +44,10 @@ use crate::def_ids::type_ids;
 ///    write is replayed, giving `x.field == 1`.
 #[derive(Default, Clone)]
 pub(crate) struct InlineCtx<'tcx> {
+    /// Unobserved prefix exchanged by the current inlined caller.
+    pub(super) pending_exchange: Option<super::range_exchange::PendingExchange<'tcx>>,
+    /// Depth of a structurally proved exchange leaf already replayed as one effect.
+    pub(super) exchange_leaf_depth: Option<usize>,
     /// Recursive inlining depth, bounded by `MAX_INLINE_DEPTH`.
     pub inline_depth: usize,
     /// The inlined callee has a generic-dependent constant call operand and an unresolved type argument.
