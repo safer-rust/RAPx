@@ -3,9 +3,8 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
-        BasicBlock, BinOp, Body, BorrowKind, CastKind, Local, Location, Operand, Place, Rvalue,
-        StatementKind, TerminatorKind,
-        visit::{NonMutatingUseContext, PlaceContext, Visitor},
+        BasicBlock, BinOp, Body, BorrowKind, CastKind, Operand, Rvalue, StatementKind,
+        TerminatorKind,
     },
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
@@ -19,6 +18,7 @@ use crate::{
     },
     verify::{
         checkpoint::CheckpointLocation,
+        loops::contract::binding_is_live,
         report::{CheckResult, PropertyCheckResult},
         target::FunctionTarget,
     },
@@ -213,52 +213,19 @@ fn proved_call_premise<'tcx>(
     })
 }
 
-fn argument(expr: &ContractExpr<'_>, index: usize) -> bool {
+pub(super) fn is_argument(expr: &ContractExpr<'_>, index: usize) -> bool {
     matches!(expr, ContractExpr::Place(place) if place.projections.is_empty() && place.base.to_local().as_usize() == index + 1)
 }
 
 fn assertion_premise(property: &Property<'_>) -> bool {
     property.kind() == Some(PropertyKind::ValidNum)
         && matches!(property.args(), [PropertyArg::Predicates(predicates)] if predicates.iter().any(|pred| {
-            pred.op == RelOp::Ne && argument(&pred.lhs, 0) && matches!(pred.rhs, ContractExpr::Const(0))
+            pred.op == RelOp::Ne && is_argument(&pred.lhs, 0) && matches!(pred.rhs, ContractExpr::Const(0))
         }))
 }
 
-fn slice_index_premise(property: &Property<'_>) -> bool {
+pub(super) fn slice_index_premise(property: &Property<'_>) -> bool {
     property.kind() == Some(PropertyKind::InBound)
         && matches!(property.args(), [PropertyArg::Expr(ContractExpr::IndexAccess { slice, index })]
-            if argument(slice, 0) && argument(index, 1))
-}
-
-fn binding_is_live(body: &Body<'_>, local: Local) -> bool {
-    struct BindingUse {
-        local: Local,
-        invalidated: bool,
-    }
-    impl<'tcx> Visitor<'tcx> for BindingUse {
-        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
-            self.invalidated |= place.as_local() == Some(self.local)
-                && (context.is_mutating_use()
-                    || context.may_observe_address()
-                    || matches!(
-                        context,
-                        PlaceContext::NonMutatingUse(NonMutatingUseContext::Move)
-                    ));
-        }
-        fn visit_statement(
-            &mut self,
-            statement: &rustc_middle::mir::Statement<'tcx>,
-            location: Location,
-        ) {
-            self.invalidated |=
-                matches!(statement.kind, StatementKind::StorageDead(local) if local == self.local);
-            self.super_statement(statement, location);
-        }
-    }
-    let mut uses = BindingUse {
-        local,
-        invalidated: false,
-    };
-    uses.visit_body(body);
-    !uses.invalidated
+            if is_argument(slice, 0) && is_argument(index, 1))
 }

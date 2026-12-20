@@ -6,10 +6,9 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, BorrowKind, Location, Operand, ProjectionElem, Rvalue, StatementKind,
-    TerminatorKind, visit::Visitor,
+    BasicBlock, Body, Location, Operand, Rvalue, StatementKind, TerminatorKind, visit::Visitor,
 };
-use rustc_middle::ty::{Mutability, TyCtxt, TyKind};
+use rustc_middle::ty::TyCtxt;
 
 use crate::{
     analysis::{
@@ -21,7 +20,9 @@ use crate::{
     vm::{LoopContractStep, RelevantItem},
 };
 
-use super::super::{returns_slice_metadata, scalar_place, scalar_value, stable_buffer_bindings};
+use super::super::{
+    returns_slice_metadata, scalar_place, scalar_value, slice_bounds::stable_shared_slice_argument,
+};
 
 pub(super) fn items<'tcx>(
     graph: &PathGraph<'tcx>,
@@ -129,45 +130,18 @@ pub(in crate::verify) fn replay<'tcx>(
                     }
                     continue;
                 }
-                if checkpoint.is_some()
-                    && func
-                        .const_fn_def()
-                        .is_some_and(|(callee, _)| returns_slice_metadata(tcx, callee))
+                if func
+                    .const_fn_def()
+                    .is_some_and(|(callee, _)| returns_slice_metadata(tcx, callee))
                     && let [arg] = &args[..]
-                    && let Some(local) = arg.node.place().and_then(|place| place.as_local())
+                    && let Some(buffer) =
+                        stable_shared_slice_argument(body, &data.statements, &arg.node)
                 {
-                    let source =
-                        data.statements
-                            .iter()
-                            .rev()
-                            .find_map(|statement| match &statement.kind {
-                                StatementKind::Assign(assign)
-                                    if assign.0.as_local() == Some(local) =>
-                                {
-                                    Some(&assign.1)
-                                }
-                                _ => None,
-                            });
-                    let buffer = match source {
-                        None => Some(local),
-                        Some(Rvalue::Ref(_, BorrowKind::Shared, place))
-                            if matches!(place.projection.as_ref(), [ProjectionElem::Deref]) =>
-                        {
-                            Some(place.local)
-                        }
-                        _ => None,
-                    };
-                    if let Some(buffer) = buffer
-                        && (1..=body.arg_count).contains(&buffer.as_usize())
-                        && matches!(body.local_decls[buffer].ty.kind(), TyKind::Ref(_, ty, Mutability::Not) if matches!(ty.kind(), TyKind::Slice(_)))
-                        && stable_buffer_bindings(body, &[buffer])
-                    {
-                        items.push(RelevantItem::LoopBufferLen {
-                            buffer,
-                            dest: destination.as_local()?,
-                        });
-                        continue;
-                    }
+                    items.push(RelevantItem::LoopBufferLen {
+                        buffer,
+                        dest: destination.as_local()?,
+                    });
+                    continue;
                 }
                 let scalar_call = args.iter().all(|arg| private_operand(body, &arg.node))
                     && (matches!(

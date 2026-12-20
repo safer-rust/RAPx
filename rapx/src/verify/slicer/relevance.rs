@@ -8,6 +8,7 @@ use rustc_middle::{mir::Operand, ty::TyCtxt};
 use crate::util::def_use::{PlaceBaseKey, PlaceKey, RelevantPlaces, operand_uses};
 use crate::util::mir_utils::callee_param_index_for_local;
 use crate::verify::checkpoint::Checkpoint;
+use crate::vm::LoopContractStep;
 
 use crate::contract::{
     ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase, Property,
@@ -42,6 +43,42 @@ impl RelevantPlaces {
         let mut set = Self::new();
         set.collect_property(property);
         set
+    }
+
+    pub(super) fn apply_loop_step(&mut self, step: &LoopContractStep<'_>) {
+        self.locals.retain(|local| !step.havoc.contains(local));
+        self.places.retain(|place| {
+            !place
+                .local()
+                .is_some_and(|local| step.havoc.contains(&local))
+        });
+        for &local in &step.buffers {
+            self.insert_local(local);
+        }
+        if let Some(exchange) = &step.exchange {
+            for local in [exchange.left, exchange.right, exchange.count] {
+                self.insert_local(local);
+            }
+        }
+        for exit in &step.valued_exits {
+            for &local in &exit.result.inputs {
+                if !step.havoc.contains(&local) {
+                    self.insert_local(local);
+                }
+            }
+        }
+        for fact in step
+            .facts
+            .iter()
+            .chain(step.valued_exits.iter().flat_map(|exit| &exit.facts))
+        {
+            let inputs = Self::from_property(fact);
+            for local in inputs.locals {
+                if !step.havoc.contains(&local) {
+                    self.insert_local(local);
+                }
+            }
+        }
     }
 
     /// Insert a contract place as a relevance root.

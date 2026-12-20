@@ -18,7 +18,7 @@ use rustc_hir::{
 };
 use rustc_middle::{
     mir::{BasicBlock, Body, Local, SourceScope, TerminatorKind, VarDebugInfoContents},
-    ty::{TyCtxt, TyKind},
+    ty::{Mutability, TyCtxt, TyKind},
 };
 use rustc_span::{DesugaringKind, Span, Symbol};
 use syn::Expr;
@@ -345,10 +345,30 @@ fn bind<'tcx>(
             return Err("expected an integer comparison".to_owned());
         };
         let op = resolve::comparison_op(&cmp.op).ok_or("expected a comparison operator")?;
+        let operand = |expr: &Expr| {
+            if let Expr::MethodCall(call) = expr
+                && call.method == "len"
+                && call.args.is_empty()
+                && call.turbofish.is_none()
+                && let Some(id) = local(&identifier(&call.receiver)?)?
+                && let ty = body.local_decls[id].ty
+                && matches!(ty.kind(), TyKind::Ref(_, ty, Mutability::Not)
+                    if matches!(ty.kind(), TyKind::Slice(_)))
+            {
+                let method = resolve::resolve_inherent_method(tcx, ty, "len")
+                    .ok_or("cannot resolve the slice length method at the loop head")?;
+                let place = ContractPlace::local(id.as_usize(), vec![]);
+                return Ok(ContractExpr::Len(
+                    Box::new(ContractExpr::Place(place)),
+                    Some(method),
+                ));
+            }
+            integer(expr)
+        };
         let predicate = NumericPredicate::new(
-            bind_comparison_operand(&cmp.left, &integer)?,
+            bind_comparison_operand(&cmp.left, &operand)?,
             op,
-            bind_comparison_operand(&cmp.right, &integer)?,
+            bind_comparison_operand(&cmp.right, &operand)?,
         );
         Ok(Property::from_numeric_predicates(vec![predicate]))
     };

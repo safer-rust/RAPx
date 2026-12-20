@@ -70,7 +70,14 @@ pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
     let scalar = |ty: Ty<'_>| ty.is_bool() || ty.is_integral() || ty.is_unit();
     scalar(body.return_ty())
         && body.args_iter().all(|arg| scalar(body.local_decls[arg].ty))
-        && inspect_instance(tcx, env, instance, true, true, &mut FxHashSet::default())
+        && inspect_body(
+            tcx,
+            env,
+            &body,
+            true,
+            true,
+            &mut [instance].into_iter().collect(),
+        )
 }
 
 fn inspect_call<'tcx>(
@@ -143,97 +150,113 @@ fn inspect_instance<'tcx>(
     } else {
         instantiated_body(tcx, env, instance)
     };
-    let proved = body.is_some_and(|body| {
-        if private {
-            let mut external = ExternalConstant(false);
-            external.visit_body(&body);
-            if external.0 {
-                return false;
-            }
+    let proved = body
+        .as_ref()
+        .is_some_and(|body| inspect_body(tcx, env, body, private, may_unwind, stack));
+    stack.remove(&instance);
+    proved
+}
+
+fn inspect_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    private: bool,
+    may_unwind: bool,
+    stack: &mut FxHashSet<Instance<'tcx>>,
+) -> bool {
+    if private {
+        let mut external = ExternalConstant(false);
+        external.visit_body(body);
+        if external.0 {
+            return false;
         }
-        let exits = blocks_reaching_exit(&body, may_unwind);
-        exits.into_iter().all(|block| {
-            let data = &body.basic_blocks[block];
-            data.statements
-                .iter()
-                .all(|statement| match &statement.kind {
-                    StatementKind::Assign(assign) => {
-                        !assign
-                            .0
-                            .projection
-                            .iter()
-                            .any(|projection| matches!(projection, ProjectionElem::Deref))
-                            && match &assign.1 {
-                                Rvalue::Ref(_, BorrowKind::Mut { .. }, place) => {
-                                    private
-                                        || !place.projection.iter().any(|projection| {
-                                            matches!(projection, ProjectionElem::Deref)
-                                        })
-                                }
-                                Rvalue::Use(..)
-                                | Rvalue::CopyForDeref(..)
-                                | Rvalue::Ref(..)
-                                | Rvalue::RawPtr(..)
-                                | Rvalue::Aggregate(..)
-                                | Rvalue::Discriminant(..)
-                                | Rvalue::UnaryOp(..)
-                                | Rvalue::BinaryOp(..)
-                                | Rvalue::Repeat(..)
-                                | Rvalue::Cast(
-                                    CastKind::IntToInt
-                                    | CastKind::PtrToPtr
-                                    | CastKind::PointerCoercion(..),
-                                    ..,
-                                ) => true,
-                                Rvalue::Cast(CastKind::Transmute, _, ty) => {
-                                    !private || ty.is_integral() || ty.is_bool()
-                                }
-                                _ => false,
+    }
+    let exits = blocks_reaching_exit(body, may_unwind);
+    exits.into_iter().all(|block| {
+        let data = &body.basic_blocks[block];
+        data.statements
+            .iter()
+            .all(|statement| match &statement.kind {
+                StatementKind::Assign(assign) => {
+                    !assign
+                        .0
+                        .projection
+                        .iter()
+                        .any(|projection| matches!(projection, ProjectionElem::Deref))
+                        && match &assign.1 {
+                            Rvalue::Ref(_, BorrowKind::Mut { .. }, place) => {
+                                private
+                                    || !place.projection.iter().any(|projection| {
+                                        matches!(projection, ProjectionElem::Deref)
+                                    })
                             }
-                    }
-                    StatementKind::Intrinsic(intrinsic) => {
-                        matches!(**intrinsic, NonDivergingIntrinsic::Assume(_))
-                    }
-                    StatementKind::StorageLive(_)
-                    | StatementKind::StorageDead(_)
-                    | StatementKind::Nop => true,
-                    #[cfg(rapx_mir_storage_alloc)]
-                    StatementKind::StorageAlloc(_) => true,
-                    _ => false,
-                })
-                && match &data.rapx_terminator().kind {
-                    TerminatorKind::Goto { .. }
-                    | TerminatorKind::SwitchInt { .. }
-                    | TerminatorKind::Return
-                    | TerminatorKind::Unreachable
-                    | TerminatorKind::UnwindResume
-                    | TerminatorKind::UnwindTerminate(_)
-                    | TerminatorKind::Assert { .. } => true,
-                    TerminatorKind::Call {
-                        func,
-                        args,
-                        destination,
-                        unwind,
-                        ..
-                    } => {
-                        destination.as_local().is_some()
-                            && inspect_call(
-                                tcx,
-                                env,
-                                func,
-                                args,
-                                private,
-                                call_may_unwind(*unwind, may_unwind),
-                                stack,
-                            )
-                    }
-                    TerminatorKind::Drop { place, unwind, .. } => {
-                        let ty = place.ty(&body.local_decls, tcx).ty;
-                        if !ty.needs_drop(tcx, env) {
-                            private || place.as_local().is_some()
-                        } else {
-                            let drop = tcx.lang_items().get(lang_api::LangItem::DropGlue).and_then(
-                                |callee| {
+                            Rvalue::Use(..)
+                            | Rvalue::CopyForDeref(..)
+                            | Rvalue::Ref(..)
+                            | Rvalue::RawPtr(..)
+                            | Rvalue::Aggregate(..)
+                            | Rvalue::Discriminant(..)
+                            | Rvalue::UnaryOp(..)
+                            | Rvalue::BinaryOp(..)
+                            | Rvalue::Repeat(..)
+                            | Rvalue::Cast(
+                                CastKind::IntToInt
+                                | CastKind::PtrToPtr
+                                | CastKind::PointerCoercion(..),
+                                ..,
+                            ) => true,
+                            Rvalue::Cast(CastKind::Transmute, _, ty) => {
+                                !private || ty.is_integral() || ty.is_bool()
+                            }
+                            _ => false,
+                        }
+                }
+                StatementKind::Intrinsic(intrinsic) => {
+                    matches!(**intrinsic, NonDivergingIntrinsic::Assume(_))
+                }
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => true,
+                #[cfg(rapx_mir_storage_alloc)]
+                StatementKind::StorageAlloc(_) => true,
+                _ => false,
+            })
+            && match &data.rapx_terminator().kind {
+                TerminatorKind::Goto { .. }
+                | TerminatorKind::SwitchInt { .. }
+                | TerminatorKind::Return
+                | TerminatorKind::Unreachable
+                | TerminatorKind::UnwindResume
+                | TerminatorKind::UnwindTerminate(_)
+                | TerminatorKind::Assert { .. } => true,
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    unwind,
+                    ..
+                } => {
+                    destination.as_local().is_some()
+                        && inspect_call(
+                            tcx,
+                            env,
+                            func,
+                            args,
+                            private,
+                            call_may_unwind(*unwind, may_unwind),
+                            stack,
+                        )
+                }
+                TerminatorKind::Drop { place, unwind, .. } => {
+                    let ty = place.ty(&body.local_decls, tcx).ty;
+                    if !ty.needs_drop(tcx, env) {
+                        private || place.as_local().is_some()
+                    } else {
+                        let drop =
+                            tcx.lang_items()
+                                .get(lang_api::LangItem::DropGlue)
+                                .and_then(|callee| {
                                     Instance::try_resolve(
                                         tcx,
                                         env,
@@ -242,27 +265,23 @@ fn inspect_instance<'tcx>(
                                     )
                                     .ok()
                                     .flatten()
-                                },
-                            );
-                            private
-                                && drop.is_some_and(|drop| {
-                                    inspect_instance(
-                                        tcx,
-                                        env,
-                                        drop,
-                                        true,
-                                        call_may_unwind(*unwind, may_unwind),
-                                        stack,
-                                    )
-                                })
-                        }
+                                });
+                        private
+                            && drop.is_some_and(|drop| {
+                                inspect_instance(
+                                    tcx,
+                                    env,
+                                    drop,
+                                    true,
+                                    call_may_unwind(*unwind, may_unwind),
+                                    stack,
+                                )
+                            })
                     }
-                    _ => false,
                 }
-        })
-    });
-    stack.remove(&instance);
-    proved
+                _ => false,
+            }
+    })
 }
 
 fn call_may_unwind(action: UnwindAction, may_unwind: bool) -> bool {
@@ -273,13 +292,10 @@ fn call_may_unwind(action: UnwindAction, may_unwind: bool) -> bool {
 /// Only returning or unwinding executions can affect the caller's exit state.
 /// A diverging call with an aborting unwind action contributes neither exit.
 fn blocks_reaching_exit(body: &Body<'_>, may_unwind: bool) -> FxHashSet<BasicBlock> {
-    let mut predecessors = vec![Vec::new(); body.basic_blocks.len()];
+    let predecessors = body.basic_blocks.predecessors();
     let mut pending = Vec::new();
     for (block, data) in body.basic_blocks.iter_enumerated() {
         let term = data.rapx_terminator();
-        for next in term.successors() {
-            predecessors[next.as_usize()].push(block);
-        }
         if matches!(
             term.kind,
             TerminatorKind::Return
@@ -296,7 +312,7 @@ fn blocks_reaching_exit(body: &Body<'_>, may_unwind: bool) -> FxHashSet<BasicBlo
     let mut exits = FxHashSet::default();
     while let Some(block) = pending.pop() {
         if exits.insert(block) {
-            pending.extend(predecessors[block.as_usize()].iter().copied());
+            pending.extend(predecessors[block].iter().copied());
         }
     }
     exits

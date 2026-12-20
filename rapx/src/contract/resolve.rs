@@ -12,7 +12,9 @@ use crate::util::{
 };
 use quote::ToTokens;
 use rustc_hir::{def::DefKind, def_id::DefId};
-use rustc_middle::ty::{GenericParamDefKind, IntTy, Ty, TyCtxt, TyKind, UintTy};
+use rustc_middle::ty::{
+    GenericParamDefKind, IntTy, Ty, TyCtxt, TyKind, UintTy, fast_reject::SimplifiedType,
+};
 use syn::{Expr, Lit};
 
 use super::place;
@@ -154,13 +156,28 @@ fn resolve_method(tcx: TyCtxt<'_>, def_id: DefId, receiver: &Expr, name: &str) -
     } else {
         place::parse_expr_into_local_and_ty(tcx, def_id, receiver)?.2
     };
-    let TyKind::Adt(adt, _) = receiver_ty.peel_refs().kind() else {
-        return None;
+    resolve_inherent_method(tcx, receiver_ty, name)
+}
+
+pub(super) fn resolve_inherent_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    receiver_ty: Ty<'tcx>,
+    name: &str,
+) -> Option<DefId> {
+    let receiver_ty = receiver_ty.peel_refs();
+    let impls = match receiver_ty.kind() {
+        TyKind::Adt(adt, _) => tcx.inherent_impls(adt.did()),
+        TyKind::Slice(_) => tcx.incoherent_impls(SimplifiedType::Slice),
+        _ => return None,
     };
-    let mut methods = tcx
-        .inherent_impls(adt.did())
+    let mut methods = impls
         .iter()
-        .filter(|impl_id| tcx.type_of(**impl_id).skip_binder() == receiver_ty.peel_refs())
+        .filter(|impl_id| {
+            let self_ty = tcx.type_of(**impl_id).skip_binder();
+            self_ty == receiver_ty
+                || matches!((self_ty.kind(), receiver_ty.kind()), (TyKind::Slice(elem), TyKind::Slice(_))
+                    if matches!(elem.kind(), TyKind::Param(_)))
+        })
         .flat_map(|impl_id| {
             tcx.associated_items(*impl_id)
                 .in_definition_order()

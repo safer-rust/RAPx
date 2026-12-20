@@ -2,8 +2,8 @@
 
 use rustc_middle::{
     mir::{
-        BasicBlock, BorrowKind, Local, Location, Place, ProjectionElem, Rvalue, StatementKind,
-        TerminatorKind,
+        BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem, Rvalue,
+        Statement, StatementKind, TerminatorKind,
         visit::{PlaceContext, Visitor},
     },
     ty::{Mutability, TyKind},
@@ -34,32 +34,11 @@ pub(super) fn checkpoint_writes<'tcx>(
         return None;
     };
     let endpoint = &body.basic_blocks[operation.block];
-    let slice = slice.place()?.as_local()?;
     let statements = endpoint.statements.get(..operation.stmt_index)?;
-    let source = statements
-        .iter()
-        .rev()
-        .find_map(|statement| match &statement.kind {
-            StatementKind::Assign(assign) if assign.0.as_local() == Some(slice) => Some(&assign.1),
-            _ => None,
-        });
-    let argument = match source {
-        None => slice,
-        Some(Rvalue::Ref(_, BorrowKind::Shared, place))
-            if matches!(place.projection.as_ref(), [ProjectionElem::Deref]) =>
-        {
-            place.local
-        }
-        Some(Rvalue::Use(operand, ..)) => operand.place()?.as_local()?,
-        _ => return None,
-    };
     if operation.kind != CheckpointKind::UnsafeCall
-        || !(1..=body.arg_count).contains(&argument.as_usize())
-        || !matches!(body.local_decls[argument].ty.kind(), TyKind::Ref(_, ty, Mutability::Not) if matches!(ty.kind(), TyKind::Slice(_)))
+        || stable_shared_slice_argument(body, statements, slice).is_none()
         || index.ty(&body.local_decls, graph.tcx()) != graph.tcx().types.usize
         || !private_operand(body, index)
-        || !stable_buffer_bindings(body, &[argument])
-        || !scalar_storage_is_private(body)
     {
         return None;
     }
@@ -106,6 +85,38 @@ pub(super) fn checkpoint_writes<'tcx>(
     }
 
     loop_scalar_writes(graph, region)
+}
+
+pub(super) fn stable_shared_slice_argument<'tcx>(
+    body: &Body<'tcx>,
+    statements: &[Statement<'tcx>],
+    operand: &Operand<'tcx>,
+) -> Option<Local> {
+    let local = operand.place()?.as_local()?;
+    let source = statements
+        .iter()
+        .rev()
+        .find_map(|statement| match &statement.kind {
+            StatementKind::Assign(assign) if assign.0.as_local() == Some(local) => Some(&assign.1),
+            _ => None,
+        });
+    let argument = match source {
+        None => local,
+        Some(Rvalue::Ref(_, BorrowKind::Shared, place))
+            if matches!(place.projection.as_ref(), [ProjectionElem::Deref]) =>
+        {
+            place.local
+        }
+        Some(Rvalue::Use(operand, ..)) => operand.place()?.as_local()?,
+        _ => return None,
+    };
+    is_stable_shared_slice_argument(body, argument).then_some(argument)
+}
+
+pub(super) fn is_stable_shared_slice_argument(body: &Body<'_>, local: Local) -> bool {
+    (1..=body.arg_count).contains(&local.as_usize())
+        && matches!(body.local_decls[local].ty.kind(), TyKind::Ref(_, ty, Mutability::Not) if matches!(ty.kind(), TyKind::Slice(_)))
+        && stable_buffer_bindings(body, &[local])
 }
 
 pub(super) fn loop_scalar_writes(graph: &PathGraph<'_>, region: &LoopRegion) -> Option<Vec<Local>> {

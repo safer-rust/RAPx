@@ -121,20 +121,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             .map(|checkpoint| checkpoint.block.as_usize());
         let loop_checkpoint = checkpoint.and_then(|checkpoint| {
             let properties = target.properties_for_callsite(checkpoint);
-            let slice_bound = matches!(properties, [property] if property.kind() == Some(PropertyKind::InBound)
-                && matches!(property.args(), [PropertyArg::Expr(ContractExpr::IndexAccess { slice, index })]
-                    if [slice.as_ref(), index.as_ref()].iter().enumerate().all(|(position, expr)| {
-                        matches!(expr, ContractExpr::Place(place) if place.projections.is_empty()
-                            && place.base.to_local().as_usize() == position + 1)
-                    })));
-            if slice_bound {
+            if matches!(properties, [property] if shared_slice::slice_index_premise(property)) {
                 return Some((checkpoint, LoopCheckpoint::SliceBounds));
             }
             if matches!(properties, [property] if property.kind() == Some(PropertyKind::ValidNum)
                 && matches!(property.args(), [PropertyArg::Predicates(predicates)] if predicates.iter().all(|predicate| {
                     [&predicate.lhs, &predicate.rhs].iter().all(|expr| match expr {
                         ContractExpr::Const(_) => true,
-                        ContractExpr::Place(place) => place.projections.is_empty() && place.base.to_local().as_usize() == 1,
+                        ContractExpr::Place(_) => shared_slice::is_argument(expr, 0),
                         _ => false,
                     })
                 })))

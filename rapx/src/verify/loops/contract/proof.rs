@@ -114,7 +114,9 @@ pub(crate) fn prove_loop_contracts<'tcx>(
         path_limit,
         entry_facts: entry_facts
             .iter()
-            .filter(|fact| fact.contract_kind() == ContractKind::Precond && numeric_fact(fact))
+            .filter(|fact| {
+                fact.contract_kind() == ContractKind::Precond && numeric_fact(graph, fact)
+            })
             .cloned()
             .collect(),
         entry_init: entry_facts
@@ -134,7 +136,7 @@ pub(crate) fn prove_loop_contracts<'tcx>(
         if budget.expired() {
             break;
         }
-        let candidates = exit_candidates(clauses, graph.cfg.body());
+        let candidates = exit_candidates(clauses, graph);
         let mut status = verifier.verify(header, clauses, &candidates);
         let target = LoopProofTarget {
             def_id: graph.def_id(),
@@ -545,7 +547,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     false,
                 );
                 let checks = &self.results[first..];
-                if numeric_fact(goal)
+                if numeric_fact(self.graph, goal)
                     && !checks.is_empty()
                     && checks.iter().all(|check| check.result.is_proved())
                 {
@@ -591,7 +593,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let body = self.graph.cfg.body();
         if !invariants
             .iter()
-            .all(|fact| numeric_fact(fact) || init_buffer(fact, body).is_some())
+            .all(|fact| numeric_fact(self.graph, fact) || init_buffer(fact, body).is_some())
         {
             return None;
         }
@@ -648,7 +650,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         };
         let project_scalars = allow_scalar_projection
             && buffers.is_empty()
-            && obligations.iter().all(|fact| numeric_fact(fact));
+            && obligations
+                .iter()
+                .all(|fact| numeric_fact(self.graph, fact));
         let mut projected = false;
         for (prefix, path) in prefixes
             .iter()
@@ -731,6 +735,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     goal.iter()
                         .map(|(state, cache)| {
                             check_contract_state(
+                                self.graph,
                                 state,
                                 cache,
                                 property,
@@ -1057,6 +1062,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 }
 
 fn check_contract_state<'tcx>(
+    graph: &PathGraph<'tcx>,
     state: &VmExecutor<'tcx>,
     cache: &PropertyCache,
     property: &Property<'tcx>,
@@ -1067,7 +1073,7 @@ fn check_contract_state<'tcx>(
     let condition = if is_init {
         state.loop_init_predicate(property)
     } else if let [PropertyArg::Predicates(predicates)] = property.args()
-        && numeric_fact(property)
+        && numeric_fact(graph, property)
     {
         predicates
             .iter()

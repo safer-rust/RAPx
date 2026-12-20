@@ -13,7 +13,7 @@ use rustc_middle::{
     mir::{
         BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem, RawPtrKind,
         Rvalue, Statement, StatementKind, TerminatorKind, UnOp, UnwindAction,
-        visit::{PlaceContext, Visitor},
+        visit::{NonMutatingUseContext, PlaceContext, Visitor},
     },
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
@@ -113,7 +113,7 @@ impl<'tcx> LoopPlan<'tcx> {
                 if outside && !preserve_entry {
                     continue;
                 }
-                let Some(facts) = supported_facts(body, clauses) else {
+                let Some(facts) = supported_facts(graph, clauses) else {
                     continue;
                 };
                 let mut buffers: Vec<_> = facts
@@ -229,7 +229,6 @@ impl<'tcx> LoopPlan<'tcx> {
         proofs: &LoopProofStatuses,
         checkpoint: Option<usize>,
     ) -> Option<(PathGraph<'tcx>, Self)> {
-        let body = graph.cfg.body();
         let mut plan = Self::default();
         let mut abstract_graph = None;
         for (&header, clauses) in annotations {
@@ -312,7 +311,7 @@ impl<'tcx> LoopPlan<'tcx> {
             if checkpoint.is_some_and(|checkpoint| blocks.contains(&checkpoint)) {
                 continue;
             }
-            let candidates = exit_candidates(clauses, body);
+            let candidates = exit_candidates(clauses, graph);
             let facts = proof
                 .exit_facts
                 .iter()
@@ -653,7 +652,7 @@ fn block_outside_except(
 }
 
 fn supported_facts<'tcx>(
-    body: &Body<'tcx>,
+    graph: &PathGraph<'tcx>,
     clauses: &[LoopAnnotation<'tcx>],
 ) -> Option<Vec<Property<'tcx>>> {
     let facts: Vec<_> = clauses
@@ -664,7 +663,7 @@ fn supported_facts<'tcx>(
     (!facts.is_empty()
         && facts
             .iter()
-            .all(|fact| numeric_fact(fact) || init_buffer(fact, body).is_some()))
+            .all(|fact| numeric_fact(graph, fact) || init_buffer(fact, graph.cfg.body()).is_some()))
     .then_some(facts)
 }
 
@@ -672,13 +671,13 @@ fn supported_facts<'tcx>(
 /// checks every candidate before it can be used outside the loop.
 fn exit_candidates<'tcx>(
     clauses: &[LoopAnnotation<'tcx>],
-    body: &Body<'tcx>,
+    graph: &PathGraph<'tcx>,
 ) -> Vec<Property<'tcx>> {
     let invariants: Vec<_> = clauses
         .iter()
         .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
         .flat_map(|clause| &clause.properties)
-        .filter(|fact| numeric_fact(fact) || init_buffer(fact, body).is_some())
+        .filter(|fact| numeric_fact(graph, fact) || init_buffer(fact, graph.cfg.body()).is_some())
         .collect();
     let mut candidates = Vec::new();
     let mut seen = FxHashSet::default();
@@ -688,7 +687,7 @@ fn exit_candidates<'tcx>(
         }
     };
     for goal in exit_goals(clauses) {
-        if numeric_fact(goal) || init_buffer(goal, body).is_some() {
+        if numeric_fact(graph, goal) || init_buffer(goal, graph.cfg.body()).is_some() {
             add(goal.clone());
         }
     }
@@ -719,7 +718,7 @@ fn exit_candidates<'tcx>(
             ));
             for &buffer in &invariants {
                 if let [target, ty, PropertyArg::Expr(count)] = buffer.args()
-                    && init_buffer(buffer, body).is_some()
+                    && init_buffer(buffer, graph.cfg.body()).is_some()
                     && count == index
                 {
                     add(Property::new_atom(
@@ -742,10 +741,10 @@ fn exit_goals<'a, 'tcx>(
         .flat_map(|clause| &clause.properties)
 }
 
-fn numeric_fact(fact: &Property<'_>) -> bool {
+fn numeric_fact<'tcx>(graph: &PathGraph<'tcx>, fact: &Property<'tcx>) -> bool {
     matches!(fact.args(), [PropertyArg::Predicates(preds)]
         if fact.kind() == Some(PropertyKind::ValidNum)
-            && preds.iter().all(|pred| scalar_expr(&pred.lhs) && scalar_expr(&pred.rhs)))
+            && preds.iter().all(|pred| scalar_expr(&pred.lhs, Some(graph)) && scalar_expr(&pred.rhs, Some(graph))))
 }
 
 fn init_buffer<'tcx>(fact: &Property<'tcx>, body: &Body<'tcx>) -> Option<Local> {
@@ -760,7 +759,7 @@ fn init_buffer<'tcx>(fact: &Property<'tcx>, body: &Body<'tcx>) -> Option<Local> 
     let local = Local::from_usize(place.local_base()?);
     (fact.kind() == Some(PropertyKind::Init)
         && place.projections.is_empty()
-        && scalar_expr(count)
+        && scalar_expr(count, None)
         && buffer_element(body, local) == Some(*elem))
     .then_some(local)
 }
@@ -790,16 +789,29 @@ fn buffer_element<'tcx>(body: &Body<'tcx>, local: Local) -> Option<Ty<'tcx>> {
     maybe_uninit_scalar(*elem)
 }
 
-fn scalar_expr(expr: &ContractExpr<'_>) -> bool {
+fn scalar_expr<'tcx>(expr: &ContractExpr<'tcx>, graph: Option<&PathGraph<'tcx>>) -> bool {
     match expr {
         ContractExpr::Place(place) => place.local_base().is_some() && place.projections.is_empty(),
         ContractExpr::Const(_) => true,
-        ContractExpr::Unary { expr, .. } => scalar_expr(expr),
+        ContractExpr::Unary { expr, .. } => scalar_expr(expr, graph),
+        ContractExpr::Len(slice, method) => graph.is_some_and(|graph| {
+            let ContractExpr::Place(place) = slice.as_ref() else {
+                return false;
+            };
+            place.projections.is_empty()
+                && place.local_base().is_some_and(|local| {
+                    slice_bounds::is_stable_shared_slice_argument(
+                        graph.cfg.body(),
+                        Local::from_usize(local),
+                    )
+                })
+                && method.is_some_and(|method| returns_slice_metadata(graph.tcx(), method))
+        }),
         ContractExpr::Binary {
             op: crate::contract::BinOp::Add,
             lhs,
             rhs,
-        } => scalar_expr(lhs) && scalar_expr(rhs),
+        } => scalar_expr(lhs, graph) && scalar_expr(rhs, graph),
         _ => false,
     }
 }
@@ -886,31 +898,54 @@ impl<'tcx> Visitor<'tcx> for LocalUse<'_> {
 /// At an arbitrary iteration we can reuse the pointer values of these
 /// parameters only if no MIR operation can change their bindings.
 fn stable_buffer_bindings(body: &Body<'_>, buffers: &[Local]) -> bool {
-    struct BindingWrite<'a> {
-        buffers: &'a [Local],
-        found: bool,
+    unchanged_bindings(body, buffers, false)
+}
+
+/// Exit proofs also require the original binding to remain live.
+pub(in crate::verify) fn binding_is_live(body: &Body<'_>, local: Local) -> bool {
+    unchanged_bindings(body, &[local], true)
+}
+
+fn unchanged_bindings(body: &Body<'_>, locals: &[Local], require_live: bool) -> bool {
+    struct BindingUse<'a> {
+        locals: &'a [Local],
+        require_live: bool,
+        invalidated: bool,
     }
 
-    impl<'tcx> Visitor<'tcx> for BindingWrite<'_> {
+    impl<'tcx> Visitor<'tcx> for BindingUse<'_> {
         fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
-            self.found |= place
+            self.invalidated |= place
                 .as_local()
-                .is_some_and(|local| self.buffers.contains(&local))
-                && (context.is_mutating_use() || context.may_observe_address());
+                .is_some_and(|local| self.locals.contains(&local))
+                && (context.is_mutating_use()
+                    || context.may_observe_address()
+                    || self.require_live
+                        && matches!(
+                            context,
+                            PlaceContext::NonMutatingUse(NonMutatingUseContext::Move)
+                        ));
+        }
+
+        fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
+            self.invalidated |= self.require_live
+                && matches!(statement.kind, StatementKind::StorageDead(local) if self.locals.contains(&local));
+            self.super_statement(statement, location);
         }
     }
 
-    if buffers.is_empty() {
+    if locals.is_empty() {
         return true;
     }
-    let mut visitor = BindingWrite {
-        buffers,
-        found: false,
+    let mut uses = BindingUse {
+        locals,
+        require_live,
+        invalidated: false,
     };
     for (block, data) in body.basic_blocks.iter_enumerated() {
-        visitor.visit_basic_block_data(block, data);
+        uses.visit_basic_block_data(block, data);
     }
-    !visitor.found
+    !uses.invalidated
 }
 
 fn checkpoint_operands<'tcx>(

@@ -431,39 +431,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 // treating the call as atomic would double-count it.
                 let node_items_start = items.len();
                 if let Some(step) = visitor.loop_plan.exits.get(&(node.block, child.block)) {
-                    relevant.locals.retain(|local| !step.havoc.contains(local));
-                    relevant.places.retain(|place| {
-                        !place
-                            .local()
-                            .is_some_and(|local| step.havoc.contains(&local))
-                    });
-                    for &local in &step.buffers {
-                        relevant.insert_local(local);
-                    }
-                    if let Some(exchange) = &step.exchange {
-                        for local in [exchange.left, exchange.right, exchange.count] {
-                            relevant.insert_local(local);
-                        }
-                    }
-                    for exit in &step.valued_exits {
-                        for &local in &exit.result.inputs {
-                            if !step.havoc.contains(&local) {
-                                relevant.insert_local(local);
-                            }
-                        }
-                    }
-                    for fact in step
-                        .facts
-                        .iter()
-                        .chain(step.valued_exits.iter().flat_map(|exit| &exit.facts))
-                    {
-                        let inputs = RelevantPlaces::from_property(fact);
-                        for local in inputs.locals {
-                            if !step.havoc.contains(&local) {
-                                relevant.insert_local(local);
-                            }
-                        }
-                    }
+                    relevant.apply_loop_step(step);
                     items.push(RelevantItem::LoopContract(step.clone()));
                 } else {
                     if !tree.is_inlined_call_edge(node.block, child.block) {
@@ -531,19 +499,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
                         });
                     }
                     if let Some(step) = visitor.loop_plan.header_step(node.block) {
-                        relevant.locals.retain(|local| !step.havoc.contains(local));
-                        relevant.places.retain(|place| {
-                            !place
-                                .local()
-                                .is_some_and(|local| step.havoc.contains(&local))
-                        });
-                        for fact in &step.facts {
-                            for local in RelevantPlaces::from_property(fact).locals {
-                                if !step.havoc.contains(&local) {
-                                    relevant.insert_local(local);
-                                }
-                            }
-                        }
+                        relevant.apply_loop_step(step);
                         if visitor.loop_plan.projects_continuation() {
                             for (local, decl) in body.local_decls.iter_enumerated() {
                                 if scalar_value(decl.ty) && !step.havoc.contains(&local) {
