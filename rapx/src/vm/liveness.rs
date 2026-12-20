@@ -109,7 +109,7 @@ pub(crate) fn fn_return_region_at<'tcx>(
     def_id: DefId,
     path: &[(VariantIdx, FieldIdx)],
 ) -> Option<Region<'tcx>> {
-    let mut ty = liberate_fn_sig(tcx, def_id)?.output();
+    let mut ty = fn_return_ty(tcx, def_id)?;
     for &(variant, field) in path {
         ty = mir_utils::part_ty(tcx, ty, variant, field)?;
     }
@@ -122,4 +122,9 @@ pub(crate) fn fn_return_region_at<'tcx>(
 /// The type of `def_id`'s argument at `index`.
 pub(crate) fn fn_arg_ty<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, index: usize) -> Option<Ty<'tcx>> {
     liberate_fn_sig(tcx, def_id)?.inputs().get(index).copied()
+}
+
+/// The return type of `def_id`.
+pub(crate) fn fn_return_ty<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<Ty<'tcx>> {
+    Some(liberate_fn_sig(tcx, def_id)?.output())
 }

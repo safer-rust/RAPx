@@ -10,17 +10,20 @@ use crate::analysis::dataflow::call_write;
 use crate::compat::TyKindRef as _;
 use crate::contract::{
     ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, is_static_lifetime_ident,
-    type_invariants::has_owner_ptr_invariant,
+    place::projected_ty, type_invariants::has_owner_ptr_invariant,
 };
 use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
+use crate::vm::liveness::{
+    fn_arg_ty, fn_return_region, fn_return_ty, region_outlives, region_outlives_implied,
+};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, AllocKind, OffsetKind, ValueSource, VmExecutor, VmValue};
 use rustc_hash::FxHashSet;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
-    ty::TyKind,
+    ty::{Region, TyKind},
 };
 use z3::{
     DeclKind, SatResult, Solver,
@@ -1119,10 +1122,17 @@ impl PropertyChecker {
             // A callee's unbound lifetime does not require a temporary
             // reborrow of a typed object to live for the caller's return.
             PropertyArg::Ident(_) if root.is_raw_storage() => {
-                crate::vm::liveness::fn_return_region(vm_state.tcx, query.caller)
+                fn_return_region(vm_state.tcx, query.caller)
             }
             _ => None,
         });
+
+        let outlives = |source: Region<'tcx>, required: Region<'tcx>| {
+            region_outlives(vm_state.tcx, query.caller, source, required)
+                || fn_arg_ty(vm_state.tcx, query.caller, 0).is_some_and(|self_ty| {
+                    region_outlives_implied(vm_state.tcx, source, self_ty, required)
+                })
+        };
 
         if is_raw_ptr {
             if matches!(root.kind, AllocKind::Allocator { .. }) && !root.dead {
@@ -1158,22 +1168,7 @@ impl PropertyChecker {
                 && let Some(src_region) = &root.liveness
             {
                 if let Some(r) = check_region {
-                    let outlives = crate::vm::liveness::region_outlives(
-                        vm_state.tcx,
-                        query.caller,
-                        *src_region,
-                        r,
-                    );
-                    let implied = crate::vm::liveness::fn_arg_ty(vm_state.tcx, query.caller, 0)
-                        .is_some_and(|self_ty| {
-                            crate::vm::liveness::region_outlives_implied(
-                                vm_state.tcx,
-                                *src_region,
-                                self_ty,
-                                r,
-                            )
-                        });
-                    if !outlives && !implied {
+                    if !outlives(*src_region, r) {
                         return CheckResult::Failed;
                     }
                 }
@@ -1215,6 +1210,33 @@ impl PropertyChecker {
             return CheckResult::Failed;
         }
 
+        // A returned reference is used after the function returns, so its memory
+        // must be live for the region that the signature gives it.
+        if let Some(required) = returned_region(vm_state, query, property)
+            && let Some(source) = vm_state.source_region(id)
+            && !outlives(source, required)
+        {
+            return CheckResult::Failed;
+        }
         CheckResult::ProvedByRule
+    }
+}
+
+/// The region that the signature gives to the returned reference `property` is
+/// about, such as `'a` for element 0 of a returned `(&'a T, &'b U)`.
+fn returned_region<'tcx>(
+    vm_state: &VmExecutor<'tcx>,
+    query: &QueryContext<'tcx>,
+    property: &Property<'tcx>,
+) -> Option<Region<'tcx>> {
+    let place = property.target_place()?;
+    if place.base != PlaceBase::Return {
+        return None;
+    }
+    let tcx = vm_state.tcx;
+    let output = fn_return_ty(tcx, query.caller)?;
+    match projected_ty(tcx, output, &place.projections)?.kind_ref() {
+        TyKind::Ref(region, _, _) => Some(*region),
+        _ => None,
     }
 }
