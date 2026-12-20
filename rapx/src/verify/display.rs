@@ -512,7 +512,7 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
         }
         if limits.has_coverage_limit() {
             crate::util::dashboard::summary::record(&[("LIKELY SOUND verdicts", 1)]);
-            rap_warn!("  result: SOUND (with {})", labels.join(", "));
+            rap_warn!("  result: LIKELY SOUND (with {})", labels.join(", "));
         } else {
             crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
             if labels.is_empty() {
