@@ -133,48 +133,42 @@ fn std_challenge_01() {
     );
 }
 
+fn assert_no_unsound(output: &str) {
+    // The summary always includes the UNSOUND count, even when it is zero.
+    let (details, summary) = output
+        .split_once(VERIFY_SUMMARY)
+        .expect("missing verification summary");
+    assert_not_contain(details, "UNSOUND");
+    assert_contain(summary, "UNSOUND: 0,");
+}
+
 #[test]
 fn std_challenge_17() {
     let output = run_with_args("verify_cases/std_challenges/std-challenge-17", CMD_VERIFY_TARGETED);
     assert_not_contain(&output, "contract predicate not supported by grammar");
     assert_function_result(&output, "<[T] as SliceExt<T>>::get_unchecked_ext", "SOUND");
     assert_function_result(&output, "<[T] as SliceExt<T>>::get_unchecked_mut_ext", "SOUND");
-    if output.contains("UNSOUND") {
-        eprintln!("=== STD-CHALLENGE-17 OUTPUT ===\n{output}");
-    }
-    assert!(
-        !output.contains("UNSOUND"),
-        "unexpected UNSOUND in std-challenge-17"
-    );
+    assert_no_unsound(&output);
 }
 
 #[test]
 #[ignore = "long-running verifier challenge"]
 fn std_challenge_18() {
     let output = run_with_args("verify_cases/std_challenges/std-challenge-18", CMD_VERIFY_TARGETED);
-    assert!(
-        !output.contains("UNSOUND"),
-        "unexpected UNSOUND in std-challenge-18"
-    );
+    assert_no_unsound(&output);
 }
 
 #[test]
 #[ignore = "long-running verifier challenge"]
 fn std_challenge_02() {
     let output = run_with_args("verify_cases/std_challenges/std-challenge-02", CMD_VERIFY_TARGETED);
-    assert!(
-        !output.contains("UNSOUND"),
-        "unexpected UNSOUND in std-challenge-02"
-    );
+    assert_no_unsound(&output);
 }
 
 #[test]
 fn std_challenge_03() {
     let output = run_with_args("verify_cases/std_challenges/std-challenge-03", CMD_VERIFY_TARGETED);
-    assert!(
-        !output.contains("UNSOUND"),
-        "unexpected UNSOUND in std-challenge-03"
-    );
+    assert_no_unsound(&output);
 }
 
 // ================ Std Challenge 04 (BTree node) ================

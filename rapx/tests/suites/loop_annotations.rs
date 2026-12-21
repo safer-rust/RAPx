@@ -14,6 +14,10 @@ fn loop_reference_array_return() {
         "reference_array_return",
         &["verify", "--mode", "targeted", "--", "--release"],
     );
+    assert_contain(
+        &output,
+        "Targets: 5, SOUND: 3, LIKELY SOUND: 0, UNSOUND: 2, UNKNOWN: 0",
+    );
     assert_function_result(&output, "shared_references", "SOUND");
     let proof = extract_block_after(&output, "function: shared_references");
     assert_contain(proof, "symbolic reference array");
@@ -162,6 +166,11 @@ fn loop_invariant_init_summary() {
     let proof = extract_block_after(&output, &format!("function: {overwrite}"));
     assert_contain(proof, "assumed invariant");
     assert_contain(proof, "Init | Unknown");
+    assert_contain(
+        &output,
+        "read_after_previous_overwrite (proof: UNKNOWN, assumed: yes)",
+    );
+    assert_contain(&output, "Init(buf, u32, 3): Unknown");
 
     let output = run_loop_case("rebound_buffer", LOOP_VERIFY_TARGETED);
     let rebound = extract_block_after(&output, "function: rebound_buffer");
@@ -219,6 +228,7 @@ fn verify_independent_loop_contracts() {
     let bad_entry = "false_on_entry";
     let output = run_loop_case(bad_entry, &["verify"]);
     assert_function_result(&output, bad_entry, "UNSOUND");
+    assert_contain(&output, "false_on_entry (proof: UNSOUND, assumed: no)");
     let proof = extract_block_after(&output, &format!("function: {bad_entry}"));
     assert_contain(proof, "first entry");
     assert_contain(proof, "ValidNum | Failed");
@@ -238,6 +248,7 @@ fn verify_independent_loop_contracts() {
     assert_not_contain(&output, "ValidNum(mut i == 3)");
     let output = run_loop_case("malformed_contract", &["verify"]);
     assert_function_result(&output, "malformed_contract", "UNKNOWN");
+    assert_contain(&output, "malformed_contract (proof: UNKNOWN, assumed: no)");
 
     let limited = run_loop_case(
         "induction_condition_or_break",
@@ -303,6 +314,7 @@ fn loop_invariant_disjoint_indices() {
     );
     assert_not_contain(&output, "invalid loop annotation");
     assert_contain(&output, "loop annotations in get_disjoint_unchecked_mut");
+    assert_not_contain(&output, VERIFY_SUMMARY);
     assert_contain(&output, "(header bb");
     assert_eq!(output.matches("operands:").count(), 1, "{output}");
 
@@ -326,6 +338,18 @@ fn loop_invariant_symbolic_range() {
         "get_disjoint_unchecked_mut",
         "LIKELY SOUND (with loop bound, array length limit)",
     );
+    // All concrete lengths contribute a single verdict. The invariant is proved.
+    let (_, summary) = output.split_once(VERIFY_SUMMARY).unwrap();
+    assert_contain(
+        summary,
+        "Targets: 1, SOUND: 0, LIKELY SOUND: 1, UNSOUND: 0, UNKNOWN: 0",
+    );
+    assert_contain(
+        summary,
+        "get_disjoint_unchecked_mut (loop bound, array length limit)",
+    );
+    assert_contain(summary, "Assumed or unproved loop contracts: none");
+    assert_not_contain(summary, "result: ");
     let checkpoint = |name: &str| {
         output
             .split("unsafe checkpoint:")

@@ -257,6 +257,8 @@ fn assert_unproved_exclusive_with_result(
     assert_contain(block, &format!("result: {result_pat}"));
 }
 
+const VERIFY_SUMMARY: &str = "[rapx::verify] Summary for ";
+
 fn extract_block_after<'a>(text: &'a str, marker: &str) -> &'a str {
     let Some(pos) = text.match_indices(marker).find_map(|(pos, _)| {
         let after = &text[pos + marker.len()..];
@@ -269,6 +271,9 @@ fn extract_block_after<'a>(text: &'a str, marker: &str) -> &'a str {
         return "";
     };
     let rest = &text[pos + marker.len()..];
+    let rest = rest
+        .split_once(VERIFY_SUMMARY)
+        .map_or(rest, |(block, _)| block);
     match rest.find("function: ") {
         Some(end) => &rest[..end],
         None => rest,
