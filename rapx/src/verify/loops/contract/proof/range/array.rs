@@ -11,7 +11,7 @@ use crate::{
     analysis::dataflow::mir_effects::call_reborrows_without_writing,
     analysis::path::graph::ExactRange,
     contract::loop_annotations::local_init_array,
-    def_ids::type_ids,
+    def_ids::{intrinsic_api, type_ids},
     limit::{SCC_MAX_DEPTH, SCC_MAX_PATH_LEN},
 };
 
@@ -26,6 +26,9 @@ pub(super) struct ArrayInitProof<'tcx> {
     pub(super) property: Property<'tcx>,
     pub(super) summary: Option<LocalArrayExit>,
     pub(super) exact_range: Option<ExactRange>,
+    pub(super) write: BasicBlock,
+    pub(super) paths: Vec<Vec<usize>>,
+    pub(super) private_locations: FxHashSet<Location>,
 }
 
 pub(super) fn prove<'tcx>(
@@ -252,7 +255,13 @@ pub(super) fn prove<'tcx>(
                         // The audited iterator and pointer trace touch only their
                         // private storage. Every other call needs a MIR effect proof.
                         if !uses.locations.contains(&terminator(body, block))
-                            && !call_reborrows_without_writing(tcx, graph.def_id(), func, args)
+                            && !call_reborrows_without_writing(
+                                tcx,
+                                graph.def_id(),
+                                func,
+                                args,
+                                false,
+                            )
                         {
                             return None;
                         }
@@ -292,6 +301,9 @@ pub(super) fn prove<'tcx>(
         property: exit,
         summary,
         exact_range,
+        write,
+        paths,
+        private_locations: uses.locations,
     })
 }
 
@@ -306,23 +318,41 @@ fn trace_write<'tcx>(
     element: Ty<'tcx>,
     construct: BasicBlock,
 ) -> Option<()> {
-    let (add, add_args) = defining_call(body, access)?;
-    let [base, index] = add_args else { return None };
-    if !raw_method(tcx, call(body, add)?.0, "add")
-        || !returns_before(body, add, terminator(body, write))
-    {
-        return None;
-    }
+    use rustc_middle::mir::{BinOp, CastKind};
+    let write_at = terminator(body, write);
+    let (base, index, offset_at) =
+        if let Some((loc, Rvalue::BinaryOp(BinOp::Offset, operands))) = assignment(body, access) {
+            if !dominates(body, loc, write_at)
+                || operands.0.ty(body, tcx) != body.local_decls[access].ty
+            {
+                return None;
+            }
+            (&operands.0, &operands.1, loc)
+        } else {
+            let (add, args) = defining_call(body, access)?;
+            let [base, index] = args else { return None };
+            if !address_operation(tcx, call(body, add)?.0, AddressOperation::Offset, 4)
+                || !returns_before(body, add, write_at)
+            {
+                return None;
+            }
+            (&base.node, &index.node, terminator(body, add))
+        };
     uses.locals.insert(access);
-    uses.locations.insert(terminator(body, add));
+    uses.locations.insert(offset_at);
 
-    let mut index = index.node.place()?.as_local()?;
-    let mut use_at = terminator(body, add);
+    let mut index = index.place()?.as_local()?;
+    let mut use_at = offset_at;
     loop {
-        let (loc, Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..)) =
-            assignment(body, index)?
-        else {
-            return None;
+        let (loc, value) = assignment(body, index)?;
+        let source = match value {
+            Rvalue::Use(operand, ..) => operand.place()?,
+            Rvalue::Cast(CastKind::IntToInt, operand, ty)
+                if operand.ty(body, tcx).is_usize() && *ty == tcx.types.isize =>
+            {
+                operand.place()?
+            }
+            _ => return None,
         };
         if !dominates(body, loc, use_at) || !uses.read_only.insert(index) {
             return None;
@@ -341,54 +371,252 @@ fn trace_write<'tcx>(
         }
     }
 
-    let (base, use_at) = trace_copies(
-        body,
-        uses,
-        base.node.place()?.as_local()?,
-        terminator(body, add),
-    )?;
-    let (cast, cast_args) = defining_call(body, base)?;
-    let [pointer] = cast_args else { return None };
-    if !raw_method(tcx, call(body, cast)?.0, "cast")
-        || !is_pointer_to(tcx, body.local_decls[base].ty, element)
-        || !returns_before(body, cast, use_at)
-    {
+    let (base, use_at) = trace_copies(body, uses, base.place()?.as_local()?, offset_at)?;
+    if !is_pointer_to(tcx, body.local_decls[base].ty, element) {
         return None;
     }
-    uses.locals.insert(base);
-    uses.locations.insert(terminator(body, cast));
-    let (pointer, use_at) = trace_copies(
-        body,
-        uses,
-        pointer.node.place()?.as_local()?,
-        terminator(body, cast),
-    )?;
+    let cast = match assignment(body, base) {
+        Some((loc, Rvalue::Cast(CastKind::PtrToPtr, source, _)))
+            if source.ty(body, tcx).is_raw_ptr() && dominates(body, loc, use_at) =>
+        {
+            Some((source, loc))
+        }
+        _ => defining_call(body, base).and_then(|(block, args)| {
+            let [source] = args else { return None };
+            (address_operation(tcx, call(body, block)?.0, AddressOperation::Cast, 4)
+                && returns_before(body, block, use_at))
+            .then_some((&source.node, terminator(body, block)))
+        }),
+    };
+    let (pointer, use_at) = if let Some((source, loc)) = cast {
+        uses.locals.insert(base);
+        uses.locations.insert(loc);
+        trace_copies(body, uses, source.place()?.as_local()?, loc)?
+    } else {
+        (base, use_at)
+    };
+
+    if let Some((loc, Rvalue::RawPtr(rustc_middle::mir::RawPtrKind::Mut, source))) =
+        assignment(body, pointer)
+        && source.as_local() == Some(array)
+        && returns_before(body, construct, loc)
+        && dominates(body, loc, use_at)
+    {
+        uses.locals.insert(pointer);
+        uses.locations.insert(loc);
+        return Some(());
+    }
 
     let (as_mut_ptr, args) = defining_call(body, pointer)?;
     let [borrow] = args else { return None };
-    if !maybe_uninit_method(tcx, call(body, as_mut_ptr)?.0, "as_mut_ptr")
+    if !address_operation(tcx, call(body, as_mut_ptr)?.0, AddressOperation::Storage, 4)
         || !returns_before(body, as_mut_ptr, use_at)
     {
         return None;
     }
     uses.locals.insert(pointer);
     uses.locations.insert(terminator(body, as_mut_ptr));
-    let borrow = borrow.node.place()?.as_local()?;
-    let (loc, Rvalue::Ref(_, BorrowKind::Mut { .. }, source)) = assignment(body, borrow)? else {
-        return None;
-    };
-    if source.as_local() != Some(array)
-        || !returns_before(body, construct, loc)
-        || !dominates(body, loc, terminator(body, as_mut_ptr))
-    {
-        return None;
+    let mut borrow = borrow.node.place()?.as_local()?;
+    let mut use_at = terminator(body, as_mut_ptr);
+    loop {
+        let (loc, Rvalue::Ref(_, BorrowKind::Mut { .. }, source)) = assignment(body, borrow)?
+        else {
+            return None;
+        };
+        if !dominates(body, loc, use_at) || !uses.locals.insert(borrow) {
+            return None;
+        }
+        uses.locations.insert(loc);
+        if source.as_local() == Some(array) {
+            return returns_before(body, construct, loc).then_some(());
+        }
+        if !matches!(&source.projection[..], [ProjectionElem::Deref]) {
+            return None;
+        }
+        borrow = source.local;
+        use_at = loc;
     }
-    uses.locals.insert(borrow);
-    uses.locations.insert(loc);
-    Some(())
 }
 
-fn trace_copies(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressOperation {
+    Offset,
+    Cast,
+    Storage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressValue {
+    Base,
+    Count,
+    Offset,
+}
+
+/// Prove that a straight-line helper implements an address operation. Calls
+/// must themselves implement a known address operation, with matching stride.
+fn address_operation(tcx: TyCtxt<'_>, callee: DefId, op: AddressOperation, depth: usize) -> bool {
+    if op == AddressOperation::Offset
+        && intrinsic_api::intrinsic_name(tcx, Some(callee))
+            .is_some_and(|name| name.as_str() == "offset")
+    {
+        return true;
+    }
+    if depth == 0
+        || !tcx.is_mir_available(callee)
+        || tcx
+            .opt_associated_item(callee)
+            .is_some_and(|item| item.trait_container(tcx).is_some())
+    {
+        return false;
+    }
+    let body = tcx.optimized_mir(callee);
+    let Some(base) = body.args_iter().next() else {
+        return false;
+    };
+    let base_ty = body.local_decls[base].ty;
+    let count = Local::from_usize(2);
+    let signature_matches = match op {
+        AddressOperation::Offset => {
+            body.arg_count == 2
+                && base_ty.is_raw_ptr()
+                && base_ty == body.return_ty()
+                && body.local_decls[count].ty.is_usize()
+        }
+        AddressOperation::Cast => body.arg_count == 1 && base_ty.is_raw_ptr(),
+        AddressOperation::Storage => {
+            body.arg_count == 1 && matches!(base_ty.kind_ref(), TyKind::Ref(_, _, Mutability::Mut))
+        }
+    };
+    if !signature_matches || !body.return_ty().is_raw_ptr() {
+        return false;
+    }
+    use crate::compat::FxHashMap;
+    use rustc_middle::mir::{BinOp, CastKind, RETURN_PLACE, START_BLOCK};
+    let mut values = FxHashMap::default();
+    values.insert(base, AddressValue::Base);
+    if op == AddressOperation::Offset {
+        values.insert(count, AddressValue::Count);
+    }
+    let operand = |values: &FxHashMap<Local, AddressValue>, op: &Operand<'_>| {
+        values.get(&op.place()?.as_local()?).copied()
+    };
+    let mut block = START_BLOCK;
+    let mut seen = FxHashSet::default();
+    while seen.insert(block) {
+        let data = &body.basic_blocks[block];
+        for statement in &data.statements {
+            match &statement.kind {
+                StatementKind::Assign(assign) => {
+                    let Some(dest) = assign.0.as_local() else {
+                        return false;
+                    };
+                    let value = match &assign.1 {
+                        Rvalue::Use(source, ..) => operand(&values, source),
+                        Rvalue::Cast(CastKind::PtrToPtr, source, ty)
+                            if source.ty(body, tcx).is_raw_ptr() && ty.is_raw_ptr() =>
+                        {
+                            operand(&values, source)
+                        }
+                        Rvalue::Cast(CastKind::IntToInt, source, ty)
+                            if source.ty(body, tcx).is_usize()
+                                && *ty == tcx.types.isize
+                                && operand(&values, source) == Some(AddressValue::Count) =>
+                        {
+                            Some(AddressValue::Count)
+                        }
+                        Rvalue::RawPtr(rustc_middle::mir::RawPtrKind::Mut, place)
+                            if op == AddressOperation::Storage
+                                && matches!(&place.projection[..], [ProjectionElem::Deref])
+                                && values.get(&place.local) == Some(&AddressValue::Base)
+                                && body.local_decls[place.local].ty.is_ref() =>
+                        {
+                            Some(AddressValue::Base)
+                        }
+                        Rvalue::BinaryOp(BinOp::Offset, operands)
+                            if op == AddressOperation::Offset
+                                && operands.0.ty(body, tcx) == base_ty
+                                && operand(&values, &operands.0) == Some(AddressValue::Base)
+                                && operand(&values, &operands.1) == Some(AddressValue::Count) =>
+                        {
+                            Some(AddressValue::Offset)
+                        }
+                        _ => None,
+                    };
+                    let Some(value) = value else { return false };
+                    values.insert(dest, value);
+                }
+                StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                    values.remove(local);
+                }
+                StatementKind::Nop => {}
+                #[cfg(rapx_mir_storage_alloc)]
+                StatementKind::StorageAlloc(local) => {
+                    values.remove(local);
+                }
+                _ => return false,
+            }
+        }
+        match &data.rapx_terminator().kind {
+            TerminatorKind::Return => {
+                let expected = if op == AddressOperation::Offset {
+                    AddressValue::Offset
+                } else {
+                    AddressValue::Base
+                };
+                return values.get(&RETURN_PLACE) == Some(&expected);
+            }
+            TerminatorKind::Goto { target, .. } => block = *target,
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(next),
+                unwind,
+                ..
+            } if !matches!(unwind, rustc_middle::mir::UnwindAction::Cleanup(_)) => {
+                let (Some((callee, _)), Some(dest)) = (func.const_fn_def(), destination.as_local())
+                else {
+                    return false;
+                };
+                let result = match &args[..] {
+                    [source, count]
+                        if op == AddressOperation::Offset
+                            && source.node.ty(body, tcx) == base_ty
+                            && count.node.ty(body, tcx).is_usize()
+                            && operand(&values, &source.node) == Some(AddressValue::Base)
+                            && operand(&values, &count.node) == Some(AddressValue::Count)
+                            && address_operation(
+                                tcx,
+                                callee,
+                                AddressOperation::Offset,
+                                depth - 1,
+                            ) =>
+                    {
+                        Some(AddressValue::Offset)
+                    }
+                    [source] => {
+                        let nested = if source.node.ty(body, tcx).is_ref() {
+                            AddressOperation::Storage
+                        } else {
+                            AddressOperation::Cast
+                        };
+                        address_operation(tcx, callee, nested, depth - 1)
+                            .then(|| operand(&values, &source.node))
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                let Some(result) = result else { return false };
+                values.insert(dest, result);
+                block = *next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(super) fn trace_copies(
     body: &Body<'_>,
     uses: &mut PrivateIterator,
     mut local: Local,
@@ -431,7 +659,7 @@ pub(super) fn call<'a, 'tcx>(
     ))
 }
 
-fn defining_call<'a, 'tcx>(
+pub(super) fn defining_call<'a, 'tcx>(
     body: &'a Body<'tcx>,
     local: Local,
 ) -> Option<(BasicBlock, Args<'a, 'tcx>)> {
@@ -445,14 +673,14 @@ fn defining_call<'a, 'tcx>(
         .ok()
 }
 
-fn terminator(body: &Body<'_>, block: BasicBlock) -> Location {
+pub(super) fn terminator(body: &Body<'_>, block: BasicBlock) -> Location {
     Location {
         block,
         statement_index: body.basic_blocks[block].statements.len(),
     }
 }
 
-fn dominates(body: &Body<'_>, before: Location, after: Location) -> bool {
+pub(super) fn dominates(body: &Body<'_>, before: Location, after: Location) -> bool {
     if before.block == after.block {
         before.statement_index < after.statement_index
     } else {
@@ -462,7 +690,7 @@ fn dominates(body: &Body<'_>, before: Location, after: Location) -> bool {
     }
 }
 
-fn returns_before(body: &Body<'_>, block: BasicBlock, after: Location) -> bool {
+pub(super) fn returns_before(body: &Body<'_>, block: BasicBlock, after: Location) -> bool {
     call(body, block).is_some_and(|(_, _, _, normal)| {
         dominates(body, terminator(body, block), after)
             && body

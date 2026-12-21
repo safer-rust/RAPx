@@ -23,6 +23,15 @@ pub unsafe fn unsound_forward_another(indices: [usize; 2], other: usize) {
     unsafe { disjoint([indices[0], other]) }
 }
 
+#[rapx::verify]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn unsound_duplicate_symbolic_index<const N: usize>(mut indices: [usize; N]) {
+    if N >= 2 {
+        indices[1] = indices[0];
+        unsafe { disjoint(indices) };
+    }
+}
+
 /// UNSOUND: `..a` and `..b` both start at 0.
 #[rapx::verify]
 pub fn unsound_ranges_from_zero(a: usize, b: usize) {

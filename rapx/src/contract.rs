@@ -552,11 +552,30 @@ impl<'tcx> Property<'tcx> {
         let [PropertyArg::ForEach(ContractExpr::IndexAccess { slice, index })] = self.args() else {
             return None;
         };
+        if self.kind() != Some(PropertyKind::InBound) {
+            return None;
+        }
         Some(Self::new_atom(
             PropertyKind::IndicesInBound,
             vec![
                 PropertyArg::Expr(index.as_ref().clone()),
                 PropertyArg::Expr(ContractExpr::Len(slice.clone(), None)),
+            ],
+        ))
+    }
+
+    pub(crate) fn index_array_non_overlap(&self) -> Option<Self> {
+        let [PropertyArg::Expr(array @ ContractExpr::Place(_))] = self.args() else {
+            return None;
+        };
+        if self.kind() != Some(PropertyKind::NonOverlap) {
+            return None;
+        }
+        Some(Self::new_atom(
+            PropertyKind::NonOverlapPrefix,
+            vec![
+                PropertyArg::Expr(array.clone()),
+                PropertyArg::Expr(ContractExpr::Len(Box::new(array.clone()), None)),
             ],
         ))
     }

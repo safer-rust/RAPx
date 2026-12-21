@@ -17,6 +17,23 @@ pub unsafe fn sound_forward_indices(indices: [usize; 3]) {
     unsafe { disjoint(indices) }
 }
 
+#[rapx::verify]
+#[rapx::requires(InBound(values, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn sound_forward_symbolic_indices<const N: usize>(
+    values: &[u32],
+    indices: [usize; N],
+    slot: usize,
+) -> u32 {
+    unsafe { disjoint(indices) };
+    if slot < N {
+        let index = unsafe { *indices.get_unchecked(slot) };
+        unsafe { *values.get_unchecked(index) }
+    } else {
+        0
+    }
+}
+
 /// SOUND: the same for ranges.
 #[rapx::verify]
 #[rapx::requires(NonOverlap(indices))]

@@ -16,6 +16,7 @@ pub(crate) mod loops;
 mod marker_trait;
 mod path;
 mod progress;
+mod reference_return;
 mod replay;
 mod report;
 mod slicer;
@@ -51,7 +52,8 @@ use self::{
 use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
-    ContractKind, Property, PropertyKind, compound::register_compound_properties,
+    ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
+    PropertyArg, PropertyKind, compound::register_compound_properties,
     ensures::get_trait_method_ensures, loop_annotations::LoopAnnotationKind,
 };
 use crate::util::dashboard::{Dashboard, Task};
@@ -71,6 +73,7 @@ struct FunctionVerdicts<'tcx> {
     generic_failures: Vec<PropertyCheckResult<'tcx>>,
     has_obligations: bool,
     missing_target_contract: bool,
+    certified_array_return: bool,
     limits: VerificationLimits,
 }
 
@@ -181,10 +184,39 @@ impl<'tcx> VerifyDriver<'tcx> {
         } else {
             proofs
         };
+        let array_exit = if exits == ExitVerification::DeferredToConcreteLengths
+            && !limits.timed_out
+            && !limits.has_coverage_limit()
+            && !limits.assumed_loop_contract
+            && all_results.iter().all(|result| result.result.is_proved())
+        {
+            if let Some(proof) = proofs
+                .values()
+                .find_map(|proof| proof.reference_array_return)
+            {
+                self.certified_reference_array_exit(target, proof, Vec::new())
+            } else {
+                reference_return::forward_reference_array(
+                    self.tcx,
+                    target,
+                    self.config.path_limit(),
+                    budget,
+                )
+                .and_then(|(proof, variant)| {
+                    self.certified_reference_array_exit(target, proof, vec![variant])
+                })
+            }
+        } else {
+            None
+        };
+        let certified_array_return = array_exit.is_some();
+        limits.timed_out |= budget.expired();
 
         // Recheck collected invariants at function exits after checkpoint verification.
         let complete_coverage_only = exits == ExitVerification::CompleteCoverageOnly;
-        if exits != ExitVerification::DeferredToConcreteLengths
+        if let Some(results) = array_exit {
+            all_results.extend(results);
+        } else if exits != ExitVerification::DeferredToConcreteLengths
             && !limits.timed_out
             && !target.invariants.is_empty()
             && !(complete_coverage_only && limits.has_coverage_limit())
@@ -253,8 +285,57 @@ impl<'tcx> VerifyDriver<'tcx> {
             generic_failures: Vec::new(),
             has_obligations: !no_obligations,
             missing_target_contract: false,
+            certified_array_return,
             limits,
         }
+    }
+
+    fn certified_reference_array_exit(
+        &self,
+        target: &FunctionTarget<'tcx>,
+        proof: loops::contract::ReferenceArrayReturn,
+        projections: Vec<ContractProjection>,
+    ) -> Option<Vec<PropertyCheckResult<'tcx>>> {
+        let source = PlaceBase::Local(proof.source.as_usize());
+        let ty = target.body?.local_decls[proof.source].ty;
+        let preserved =
+            crate::contract::type_invariants::get_type_invariants_from_json(self.tcx, ty, source);
+        if !target.invariants.iter().all(|property| {
+            preserved.contains(property) && target.caller_requires.contains(property)
+        }) {
+            return None;
+        }
+        let returned = ContractExpr::Place(ContractPlace {
+            base: PlaceBase::Return,
+            projections,
+        });
+        let mut properties = target.invariants.clone();
+        properties.push(Property::new_atom(
+            PropertyKind::Alive,
+            vec![PropertyArg::ForEach(returned.clone())],
+        ));
+        if proof.exclusive {
+            properties.push(Property::new_atom(
+                PropertyKind::NonOverlap,
+                vec![PropertyArg::Expr(returned)],
+            ));
+        }
+        Some(
+            properties
+                .into_iter()
+                .map(|property| PropertyCheckResult {
+                    checkpoint: checkpoint::CheckpointLocation {
+                        caller: target.def_id,
+                        block: proof.block,
+                    },
+                    checkpoint_index: proof.block.as_usize(),
+                    callee_name: format!("invariants({:?})", proof.block),
+                    path_desc: "symbolic reference array".into(),
+                    property,
+                    result: CheckResult::ProvedByRule,
+                })
+                .collect(),
+        )
     }
 }
 
@@ -321,7 +402,9 @@ impl<'tcx> VerifyDriver<'tcx> {
                     entry.results.extend(verdict.results);
                     entry.has_obligations |= verdict.has_obligations;
                     entry.limits.merge(verdict.limits);
-                    if exits == ExitVerification::CompleteCoverageOnly {
+                    if exits == ExitVerification::CompleteCoverageOnly
+                        || verdict.certified_array_return
+                    {
                         for _ in attempts.by_ref().take(fallbacks) {}
                         Dashboard::skip(fallbacks);
                     }
@@ -516,6 +599,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 has_obligations,
                 missing_target_contract,
                 limits,
+                ..
             } = function_verdicts.remove(&def_id).unwrap();
             let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
 

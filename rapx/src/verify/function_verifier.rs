@@ -16,7 +16,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Local, Operand, Rvalue, StatementKind, TerminatorKind},
+    mir::{BasicBlock, Local, Location, Operand, Rvalue, StatementKind, TerminatorKind},
     ty::{TyCtxt, TyKind},
 };
 
@@ -115,6 +115,18 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             })
             .map(|checkpoint| checkpoint.block.as_usize());
         let loop_checkpoint = checkpoint.and_then(|checkpoint| {
+            if checkpoint.kind == CheckpointKind::RawPtrDeref
+                && checkpoint.is_mut_ref
+                && proofs.values().any(|proof| {
+                    proof.reference_array_return.and_then(|result| result.borrow)
+                        == Some(Location {
+                            block: checkpoint.block,
+                            statement_index: checkpoint.stmt_index,
+                        })
+                })
+            {
+                return Some((checkpoint, LoopCheckpoint::ReferenceArrayBorrow));
+            }
             let properties = target.properties_for_callsite(checkpoint);
             if matches!(properties, [property] if shared_slice::slice_index_premise(property)) {
                 return Some((checkpoint, LoopCheckpoint::SliceBounds));

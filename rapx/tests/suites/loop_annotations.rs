@@ -9,6 +9,29 @@ fn run_loop_case(case: &str, args: &[&str]) -> String {
 }
 
 #[test]
+fn loop_reference_array_return() {
+    let output = run_loop_case(
+        "reference_array_return",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    assert_function_result(&output, "shared_references", "SOUND");
+    let proof = extract_block_after(&output, "function: shared_references");
+    assert_contain(proof, "symbolic reference array");
+    assert_contain(proof, "Alive | Proved");
+    assert_function_result(&output, "escaping_references", "UNSOUND");
+    assert_function_result(&output, "duplicate_references", "UNSOUND");
+    assert_function_result(&output, "unique_references", "SOUND");
+    let unique = extract_block_after(&output, "function: unique_references");
+    assert_contain(unique, "symbolic reference array");
+    assert_contain(unique, "Alias | Proved");
+    assert_contain(unique, "NonOverlap | Proved");
+    assert_function_result(&output, "wrapped_unique_references", "SOUND");
+    let wrapped = extract_block_after(&output, "function: wrapped_unique_references");
+    assert_contain(wrapped, "symbolic reference array");
+    assert_contain(wrapped, "NonOverlap | Proved");
+}
+
+#[test]
 fn annotated_loop_operations() {
     for case in [
         "clear_backwards",

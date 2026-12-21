@@ -104,6 +104,11 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if let Some(iterator) = step.range_start {
             self.havoc_loop_value(iterator, &[0], self.tcx.types.usize);
+            // The arbitrary iteration uses index bounds for its memory effects.
+            let constraints = &mut self.path_state.constraints;
+            constraints
+                .assertions
+                .extend(constraints.symbolic_index_bounds.iter().cloned());
         }
 
         for &local in &step.buffers {
@@ -276,7 +281,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    fn havoc_loop_value(&mut self, local: Local, path: &[usize], ty: Ty<'tcx>) {
+    pub(crate) fn havoc_loop_value(&mut self, local: Local, path: &[usize], ty: Ty<'tcx>) {
         let term = self.fresh_integer_input("loop_value", ty);
         if ty.is_bool() {
             self.push_path_constraint(term.ge(0) & term.le(1));

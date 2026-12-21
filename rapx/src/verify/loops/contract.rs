@@ -4,8 +4,8 @@ mod proof;
 mod slice_bounds;
 mod valued_exits;
 pub(in crate::verify) use proof::scalar::replay as replay_scalar_checkpoint;
-pub(in crate::verify) use proof::verify_loop_contracts;
 pub(crate) use proof::{LoopProofMode, prove_loop_contracts};
+pub(in crate::verify) use proof::{preserves_source_storage, verify_loop_contracts};
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -44,6 +44,8 @@ pub(crate) struct LoopProofStatus {
     cursor_exits: Option<CursorExits>,
     local_array_exit: Option<LocalArrayExit>,
     exact_range: Option<ExactRange>,
+    /// The whole return value is a proved array of reborrows of one input slice.
+    pub(in crate::verify) reference_array_return: Option<ReferenceArrayReturn>,
     pub(in crate::verify) refuted: bool,
     /// A standard assume_init call whose local array is initialized on every path to it.
     pub(in crate::verify) initialized_array_at: Option<BasicBlock>,
@@ -52,6 +54,14 @@ pub(crate) struct LoopProofStatus {
     /// A range exchange whose storage premises must be checked in the caller's replay.
     exchange: Option<(BasicBlock, LoopRangeExchange)>,
     break_exits: Option<BreakExits>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::verify) struct ReferenceArrayReturn {
+    pub(in crate::verify) source: Local,
+    pub(in crate::verify) block: BasicBlock,
+    pub(in crate::verify) exclusive: bool,
+    pub(in crate::verify) borrow: Option<Location>,
 }
 
 struct CursorExits {
@@ -94,6 +104,7 @@ pub(in crate::verify) enum LoopCheckpoint {
     Scalar,
     SliceBounds,
     Numeric,
+    ReferenceArrayBorrow,
 }
 
 #[derive(Default)]
@@ -119,12 +130,23 @@ impl<'tcx> LoopPlan<'tcx> {
             return None;
         }
         for (&header, clauses) in annotations {
-            let Some(summary) = proofs
-                .get(&header)
-                .and_then(|proof| proof.local_array_exit.as_ref())
-            else {
+            let Some(proof) = proofs.get(&header) else {
                 continue;
             };
+            let Some(summary) = proof.local_array_exit.as_ref() else {
+                continue;
+            };
+            if let Some((operation, LoopCheckpoint::ReferenceArrayBorrow)) = loop_checkpoint
+                && proof
+                    .reference_array_return
+                    .and_then(|result| result.borrow)
+                    != Some(Location {
+                        block: operation.block,
+                        statement_index: operation.stmt_index,
+                    })
+            {
+                continue;
+            }
             let Some(region) = LoopRegion::new(graph, header) else {
                 continue;
             };
@@ -177,6 +199,12 @@ impl<'tcx> LoopPlan<'tcx> {
                     ..Self::default()
                 },
             ));
+        }
+        if matches!(
+            loop_checkpoint,
+            Some((_, LoopCheckpoint::ReferenceArrayBorrow))
+        ) {
+            return None;
         }
         // Start at an arbitrary header visit and replay just the part of this
         // iteration that can reach the operation, stopping before it executes.

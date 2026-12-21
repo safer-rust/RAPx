@@ -3,8 +3,10 @@
 mod array;
 mod bounds;
 mod exchange;
+mod references;
 
 pub(super) use exchange::{exchange_has_entry_fact, recognize_exchange};
+pub(in crate::verify) use references::preserves_source_storage;
 
 use itertools::Itertools;
 use rustc_middle::{
@@ -166,8 +168,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 );
             }
         }
-        let (initialized_array_at, local_array_exit, exact_range) =
-            array_exit.map_or((None, None, None), |proof| {
+        let (initialized_array_at, local_array_exit, exact_range, reference_array_return) =
+            array_exit.map_or((None, None, None, None), |proof| {
+                let reference_array_return = self.prove_reference_array_return(target, &proof);
                 self.record(
                     target,
                     "normal exit",
@@ -175,13 +178,19 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     &proof.property,
                     CheckResult::ProvedByRule,
                 );
-                (Some(proof.checkpoint), proof.summary, proof.exact_range)
+                (
+                    Some(proof.checkpoint),
+                    proof.summary,
+                    proof.exact_range,
+                    reference_array_return,
+                )
             });
         Some(LoopProofStatus {
             invariant: true,
             initialized_array_at,
             local_array_exit,
             exact_range,
+            reference_array_return,
             ..LoopProofStatus::default()
         })
     }

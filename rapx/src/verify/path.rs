@@ -132,7 +132,16 @@ impl<'tcx> PathInliner<'tcx> {
         EntryBodies<'tcx>,
         LoopPlan<'tcx>,
     ) {
+        let borrow_target = loop_checkpoint
+            .filter(|(_, kind)| {
+                matches!(
+                    kind,
+                    super::loops::contract::LoopCheckpoint::ReferenceArrayBorrow
+                )
+            })
+            .map(|(checkpoint, _)| checkpoint.block.as_usize());
         let (graph, mut plan) = terminal_target
+            .or(borrow_target)
             .filter(|_| matches!(self.config.postfix_repeat, PostfixRepeat::Auto))
             .and_then(|target| {
                 LoopPlan::prepare(
@@ -147,6 +156,7 @@ impl<'tcx> PathInliner<'tcx> {
                 || (None, LoopPlan::default()),
                 |(graph, plan)| (Some(graph), plan),
             );
+        let terminal_target = terminal_target.or(borrow_target.filter(|_| graph.is_some()));
         let summarize_callees = matches!(self.config.postfix_repeat, PostfixRepeat::Auto);
         if summarize_callees {
             plan.exact_ranges.extend(exact_ranges(proofs));

@@ -3,6 +3,7 @@
 
 mod cursors;
 mod range;
+pub(in crate::verify) use range::preserves_source_storage;
 mod reachable;
 pub(in crate::verify) mod scalar;
 
@@ -95,6 +96,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
             status.initialized_array_at = None;
             status.local_array_exit = None;
             status.exact_range = None;
+            status.reference_array_return = None;
             status.proved_writes = None;
             status.exchange = None;
             status.break_exits = None;
@@ -125,6 +127,7 @@ pub(crate) fn prove_loop_contracts<'tcx>(
         graph,
         cache: VmCache::new(graph.tcx(), graph.def_id(), body, budget),
         path_limit,
+        function_requires: entry_facts,
         entry_facts: entry_facts
             .iter()
             .filter(|fact| {
@@ -243,6 +246,7 @@ struct LoopVerifier<'a, 'tcx> {
     graph: &'a PathGraph<'tcx>,
     cache: VmCache<'tcx>,
     path_limit: usize,
+    function_requires: &'a [Property<'tcx>],
     entry_facts: Vec<Property<'tcx>>,
     entry_init: Vec<Property<'tcx>>,
     ignored_control: FxHashSet<Location>,
@@ -520,6 +524,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             cursor_exits: None,
             local_array_exit: None,
             exact_range: None,
+            reference_array_return: None,
             initialized_array_at: None,
             refuted: false,
             proved_writes,

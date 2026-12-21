@@ -119,6 +119,11 @@ impl PropertyChecker {
         };
         let solver = Solver::new();
         state.assert_path_constraints(&solver);
+        if property.kind() == Some(PropertyKind::NonOverlapPrefix) {
+            state.assert_symbolic_index_disjointness(&solver);
+        } else {
+            state.assert_symbolic_index_bounds(&solver);
+        }
         crate::proof::query::check_negated(&solver, &condition.not())
     }
 
@@ -135,6 +140,7 @@ impl PropertyChecker {
         if property.for_each().is_some() {
             return CheckResult::ProvedByRule;
         }
+        vm_state.assert_symbolic_index_bounds(&solver);
 
         if let Some(ContractExpr::IndexAccess { .. }) =
             property.args().first().and_then(PropertyArg::expr)
@@ -748,14 +754,9 @@ impl PropertyChecker {
             if vm_state.path_implies(&vm_state.const_len_term(len).lt(&vm_state.int(2))) {
                 return CheckResult::ProvedByRule;
             }
-            let array = ContractExpr::Place(place.clone());
-            let disjoint = Property::new_atom(
-                PropertyKind::NonOverlapPrefix,
-                vec![
-                    PropertyArg::Expr(array.clone()),
-                    PropertyArg::Expr(ContractExpr::Len(Box::new(array), None)),
-                ],
-            );
+            let Some(disjoint) = property.index_array_non_overlap() else {
+                return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+            };
             // The symbolic array model can establish disjointness. A model
             // with overlap still needs a concrete replay to confirm it.
             return match self.check_index_contract(vm_state, query, &disjoint) {

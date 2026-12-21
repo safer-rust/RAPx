@@ -23,6 +23,10 @@ pub(crate) struct Constraints<'tcx> {
     /// Only overlap queries read them, see [`VmExecutor::assert_overlap_query`].
     /// Among the path conditions, a case split per pair would slow every query.
     pub(crate) disjoint_indices: Vec<Bool>,
+    /// Quantified facts for checked disjointness of symbolic index arrays.
+    pub(crate) symbolic_disjoint_indices: Vec<Bool>,
+    /// Quantified bounds for the elements of symbolic index arrays.
+    pub(crate) symbolic_index_bounds: Vec<Bool>,
     /// Path-scoped term provenance caches used to keep expressions compact.
     pub(crate) term_caches: TermCaches<'tcx>,
 }
@@ -76,6 +80,18 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn assert_overlap_query(&self, solver: &Solver) {
         self.assert_all(solver);
         for fact in &self.path_state.constraints.disjoint_indices {
+            solver.assert(fact);
+        }
+    }
+
+    pub(crate) fn assert_symbolic_index_disjointness(&self, solver: &Solver) {
+        for fact in &self.path_state.constraints.symbolic_disjoint_indices {
+            solver.assert(fact);
+        }
+    }
+
+    pub(crate) fn assert_symbolic_index_bounds(&self, solver: &Solver) {
+        for fact in &self.path_state.constraints.symbolic_index_bounds {
             solver.assert(fact);
         }
     }

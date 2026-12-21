@@ -601,6 +601,16 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
+    pub(crate) fn index_array_element(&self, local: Local, index: &Int) -> Option<Int> {
+        let array =
+            self.contract_index_array(&ContractPlace::local(local.as_usize(), vec![]), None)?;
+        if !array.index_ty.is_usize() {
+            return None;
+        }
+        self.contract_index_range(&array, index)
+            .map(|(start, _)| start)
+    }
+
     fn contract_index_range(
         &self,
         array: &IndexArray<'tcx>,

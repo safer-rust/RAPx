@@ -927,15 +927,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         goal: SlicedPath<'tcx>,
         entry_facts: &[Property<'tcx>],
     ) -> ProofGoal<'tcx> {
-        let mut facts = entry_facts.to_vec();
-        if goal.items.iter().any(
-            |item| matches!(item, RelevantItem::LoopContract(step) if step.range_start.is_some()),
-        ) {
-            facts.extend(entry_facts.iter().filter_map(Property::index_array_bound));
-        }
         ProofGoal {
             items: self.inject_inline_boundaries(goal.items, tree),
-            entry_facts: facts,
+            entry_facts: entry_facts.to_vec(),
         }
     }
 }

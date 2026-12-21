@@ -1,11 +1,13 @@
 //! Conservative effect inspection over concrete MIR and compiler primitives.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
-        BasicBlock, Body, BorrowKind, CastKind, ConstOperand, Location, NonDivergingIntrinsic,
-        Operand, ProjectionElem, RETURN_PLACE, RawPtrKind, Rvalue, START_BLOCK, StatementKind,
-        TerminatorKind, UnOp, UnwindAction, visit::Visitor,
+        BasicBlock, Body, BorrowKind, CastKind, ConstOperand, Local, Location,
+        NonDivergingIntrinsic, Operand, Place, ProjectionElem, RETURN_PLACE, RawPtrKind, Rvalue,
+        START_BLOCK, StatementKind, TerminatorKind, UnOp, UnwindAction, visit::Visitor,
     },
     ty::{EarlyBinder, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypingEnv},
 };
@@ -47,6 +49,9 @@ fn instantiated_body<'tcx>(
 enum StoragePolicy {
     Preserve,
     Reborrow,
+    ReborrowPreserve,
+    LocalReborrow,
+    RawAddress,
     Private,
 }
 
@@ -65,6 +70,7 @@ pub(crate) fn call_preserves_storage<'tcx>(
         &[],
         StoragePolicy::Preserve,
         true,
+        &[],
         &mut FxHashSet::default(),
     ) || scalar_call_uses_only_local_storage(tcx, caller, func)
 }
@@ -83,27 +89,58 @@ pub(crate) fn call_preserves_storage_on_return<'tcx>(
         &[],
         StoragePolicy::Preserve,
         false,
+        &[],
         &mut FxHashSet::default(),
     ) || scalar_call_uses_only_local_storage(tcx, caller, func)
 }
 
-/// A normal-returning call may derive mutable references without writing
-/// through them. This checks storage effects, not borrow validity.
+/// A call may derive mutable references without writing through them.
 pub(crate) fn call_reborrows_without_writing<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     func: &Operand<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
+    may_unwind: bool,
 ) -> bool {
     inspect_call(
         tcx,
         typing_env_post_analysis(tcx, caller),
         func,
         args,
-        StoragePolicy::Reborrow,
-        false,
+        if may_unwind {
+            StoragePolicy::ReborrowPreserve
+        } else {
+            StoragePolicy::Reborrow
+        },
+        may_unwind,
+        &[],
         &mut FxHashSet::default(),
     ) || scalar_call_uses_only_local_storage(tcx, caller, func)
+}
+
+/// Check that a call uses only storage reachable from its arguments or locals.
+/// With a raw address argument, allow address arithmetic and metadata reads only.
+pub(crate) fn call_uses_only_argument_storage<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    raw_address: bool,
+) -> bool {
+    inspect_call(
+        tcx,
+        typing_env_post_analysis(tcx, caller),
+        func,
+        args,
+        if raw_address {
+            StoragePolicy::RawAddress
+        } else {
+            StoragePolicy::LocalReborrow
+        },
+        true,
+        &[],
+        &mut FxHashSet::default(),
+    )
 }
 
 pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
@@ -127,6 +164,7 @@ pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
             &body,
             StoragePolicy::Private,
             true,
+            &[],
             &mut [instance].into_iter().collect(),
         )
 }
@@ -138,6 +176,7 @@ fn inspect_call<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     policy: StoragePolicy,
     may_unwind: bool,
+    private_args: &[Local],
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
     let Some((callee, _)) = func.const_fn_def() else {
@@ -159,11 +198,11 @@ fn inspect_call<'tcx>(
             | "select_unpredictable" => true,
             "caller_location" => policy != StoragePolicy::Private,
             "offset" | "arith_offset" | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
-                policy == StoragePolicy::Reborrow
+                policy != StoragePolicy::Preserve && policy != StoragePolicy::Private
             }
             // Runtime verification follows the runtime callback of the intrinsic.
             "const_eval_select" => args.get(2).is_some_and(|runtime| {
-                inspect_call(tcx, env, &runtime.node, &[], policy, may_unwind, stack)
+                inspect_call(tcx, env, &runtime.node, &[], policy, may_unwind, &[], stack)
             }),
             _ => false,
         };
@@ -171,7 +210,7 @@ fn inspect_call<'tcx>(
     let Some(instance) = resolve(tcx, env, func) else {
         return false;
     };
-    inspect_instance(tcx, env, instance, policy, may_unwind, stack)
+    inspect_instance(tcx, env, instance, policy, may_unwind, private_args, stack)
 }
 
 fn inspect_instance<'tcx>(
@@ -180,6 +219,7 @@ fn inspect_instance<'tcx>(
     instance: Instance<'tcx>,
     policy: StoragePolicy,
     may_unwind: bool,
+    private_args: &[Local],
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
     if policy == StoragePolicy::Private
@@ -208,7 +248,7 @@ fn inspect_instance<'tcx>(
     };
     let proved = body
         .as_ref()
-        .is_some_and(|body| inspect_body(tcx, env, body, policy, may_unwind, stack));
+        .is_some_and(|body| inspect_body(tcx, env, body, policy, may_unwind, private_args, stack));
     stack.remove(&instance);
     proved
 }
@@ -219,8 +259,19 @@ fn inspect_body<'tcx>(
     body: &Body<'tcx>,
     policy: StoragePolicy,
     may_unwind: bool,
+    private_args: &[Local],
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
+    let local_storage = matches!(
+        policy,
+        StoragePolicy::LocalReborrow | StoragePolicy::RawAddress
+    );
+    if local_storage && has_external_storage_constants(body) {
+        return false;
+    }
+    if policy == StoragePolicy::ReborrowPreserve && moves_from_indirect_place(body) {
+        return false;
+    }
     if policy == StoragePolicy::Private {
         let mut external = ExternalConstant(false);
         external.visit_body(body);
@@ -228,18 +279,32 @@ fn inspect_body<'tcx>(
             return false;
         }
     }
-    let exits = blocks_reaching_exit(body, may_unwind);
+    let exits = if local_storage {
+        runtime_reachable_blocks(tcx, body)
+    } else {
+        blocks_reaching_exit(body, may_unwind)
+    };
     exits.into_iter().all(|block| {
         let data = &body.basic_blocks[block];
+        if policy == StoragePolicy::RawAddress && has_indirect_access(data, block) {
+            return false;
+        }
         data.statements
             .iter()
             .all(|statement| match &statement.kind {
                 StatementKind::Assign(assign) => {
-                    !assign
+                    (!assign
                         .0
                         .projection
                         .iter()
                         .any(|projection| matches!(projection, ProjectionElem::Deref))
+                        || (policy == StoragePolicy::ReborrowPreserve
+                            && private_place(
+                                body,
+                                &assign.0,
+                                private_args,
+                                &mut FxHashSet::default(),
+                            )))
                         && match &assign.1 {
                             Rvalue::Ref(_, BorrowKind::Mut { .. }, place) => {
                                 policy != StoragePolicy::Preserve
@@ -263,7 +328,9 @@ fn inspect_body<'tcx>(
                                 ..,
                             ) => true,
                             Rvalue::Cast(CastKind::Transmute, _, ty) => {
-                                policy != StoragePolicy::Private || ty.is_integral() || ty.is_bool()
+                                (!local_storage && policy != StoragePolicy::Private)
+                                    || ty.is_integral()
+                                    || ty.is_bool()
                             }
                             _ => false,
                         }
@@ -293,6 +360,25 @@ fn inspect_body<'tcx>(
                     unwind,
                     ..
                 } => {
+                    let private = if policy == StoragePolicy::ReborrowPreserve {
+                        args.iter()
+                            .enumerate()
+                            .filter_map(|(index, arg)| {
+                                let local = arg.node.place()?.as_local()?;
+                                let ty = body.local_decls[local].ty;
+                                ((ty.is_ref() || ty.is_raw_ptr())
+                                    && private_pointer(
+                                        body,
+                                        local,
+                                        private_args,
+                                        &mut FxHashSet::default(),
+                                    ))
+                                .then_some(Local::from_usize(index + 1))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     destination.as_local().is_some()
                         && inspect_call(
                             tcx,
@@ -301,6 +387,7 @@ fn inspect_body<'tcx>(
                             args,
                             policy,
                             call_may_unwind(*unwind, may_unwind),
+                            &private,
                             stack,
                         )
                 }
@@ -330,6 +417,7 @@ fn inspect_body<'tcx>(
                                     drop,
                                     StoragePolicy::Private,
                                     call_may_unwind(*unwind, may_unwind),
+                                    &[],
                                     stack,
                                 )
                             })
@@ -338,6 +426,185 @@ fn inspect_body<'tcx>(
                 _ => false,
             }
     })
+}
+
+/// Respect the compiler's runtime-check flags without dropping an executed panic path.
+fn runtime_reachable_blocks(tcx: TyCtxt<'_>, body: &Body<'_>) -> FxHashSet<BasicBlock> {
+    let mut pending = vec![START_BLOCK];
+    let mut reachable = FxHashSet::default();
+    while let Some(block) = pending.pop() {
+        if !reachable.insert(block) {
+            continue;
+        }
+        let data = &body.basic_blocks[block];
+        let term = data.rapx_terminator();
+        if let TerminatorKind::SwitchInt { discr, targets } = &term.kind {
+            let checks = match discr {
+                Operand::RuntimeChecks(checks) => Some(*checks),
+                Operand::Move(place) | Operand::Copy(place) if place.as_local().is_some() => {
+                    data.statements.last().and_then(|statement| {
+                        let StatementKind::Assign(assign) = &statement.kind else {
+                            return None;
+                        };
+                        if let Rvalue::Use(Operand::RuntimeChecks(checks), ..) = &assign.1
+                            && assign.0 == *place
+                        {
+                            Some(*checks)
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some(checks) = checks {
+                pending.push(targets.target_for_value(u128::from(checks.value(tcx.sess))));
+                continue;
+            }
+        }
+        pending.extend(term.successors());
+    }
+    reachable
+}
+
+/// An indirect place may name a local slot through a single private pointer.
+/// A pointer loaded from that slot carries no such guarantee.
+fn private_place(
+    body: &Body<'_>,
+    place: &Place<'_>,
+    private_args: &[Local],
+    visited: &mut FxHashSet<Local>,
+) -> bool {
+    match place.projection.split_first() {
+        Some((ProjectionElem::Deref, rest)) => {
+            !rest
+                .iter()
+                .any(|projection| matches!(projection, ProjectionElem::Deref))
+                && private_pointer(body, place.local, private_args, visited)
+        }
+        _ => !place
+            .projection
+            .iter()
+            .any(|projection| matches!(projection, ProjectionElem::Deref)),
+    }
+}
+
+fn private_pointer(
+    body: &Body<'_>,
+    local: Local,
+    private_args: &[Local],
+    visited: &mut FxHashSet<Local>,
+) -> bool {
+    if !visited.insert(local)
+        || (local.as_usize() <= body.arg_count && !private_args.contains(&local))
+    {
+        return false;
+    }
+    let mut definition = None;
+    for data in body.basic_blocks.iter() {
+        for statement in &data.statements {
+            let StatementKind::Assign(assign) = &statement.kind else {
+                continue;
+            };
+            if let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = &assign.1
+                && place.local == local
+                && !matches!(place.projection.first(), Some(ProjectionElem::Deref))
+            {
+                // A call with access to the pointer slot could replace its value.
+                return false;
+            }
+            if assign.0.local == local
+                && !matches!(assign.0.projection.first(), Some(ProjectionElem::Deref))
+                && (assign.0.as_local().is_none() || definition.replace(&assign.1).is_some())
+            {
+                return false;
+            }
+        }
+        if matches!(&data.rapx_terminator().kind, TerminatorKind::Call { destination, .. } if destination.local == local)
+        {
+            return false;
+        }
+    }
+    match definition {
+        Some(Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place)) => {
+            private_place(body, place, private_args, visited)
+        }
+        Some(Rvalue::Use(Operand::Copy(place) | Operand::Move(place), ..)) => place
+            .as_local()
+            .is_some_and(|source| private_pointer(body, source, private_args, visited)),
+        None => private_args.contains(&local),
+        _ => false,
+    }
+}
+
+fn has_indirect_access(data: &rustc_middle::mir::BasicBlockData<'_>, block: BasicBlock) -> bool {
+    use rustc_middle::mir::visit::PlaceContext;
+
+    struct IndirectAccess(bool);
+    impl<'tcx> Visitor<'tcx> for IndirectAccess {
+        fn visit_place(&mut self, place: &Place<'tcx>, _: PlaceContext, _: Location) {
+            self.0 |= place
+                .projection
+                .iter()
+                .any(|p| matches!(p, ProjectionElem::Deref));
+        }
+
+        fn visit_rvalue(&mut self, value: &Rvalue<'tcx>, location: Location) {
+            if let Rvalue::RawPtr(_, place) = value {
+                // Taking the address may follow the input pointer, but must
+                // not load a second pointer through it.
+                self.0 |= place
+                    .projection
+                    .iter()
+                    .skip(1)
+                    .any(|p| matches!(p, ProjectionElem::Deref));
+            } else {
+                self.super_rvalue(value, location);
+            }
+        }
+    }
+    let mut access = IndirectAccess(false);
+    access.visit_basic_block_data(block, data);
+    access.0
+}
+
+pub(crate) fn has_external_storage_constants(body: &Body<'_>) -> bool {
+    struct ExternalStorage(bool);
+    impl<'tcx> Visitor<'tcx> for ExternalStorage {
+        fn visit_const_operand(&mut self, operand: &ConstOperand<'tcx>, _: Location) {
+            let ty = operand.const_.ty();
+            self.0 |= !(ty.is_integral()
+                || ty.is_bool()
+                || ty.is_unit()
+                || matches!(ty.kind(), TyKind::FnDef(..))
+                || matches!(ty.kind_ref(), TyKind::Ref(_, referent, rustc_middle::ty::Mutability::Not) if referent.is_str()));
+        }
+    }
+    let mut check = ExternalStorage(false);
+    check.visit_body(body);
+    check.0
+}
+
+pub(crate) fn moves_from_indirect_place(body: &Body<'_>) -> bool {
+    use rustc_middle::mir::visit::{NonMutatingUseContext, PlaceContext};
+
+    struct IndirectMove(bool);
+
+    impl<'tcx> Visitor<'tcx> for IndirectMove {
+        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
+            self.0 |= matches!(
+                context,
+                PlaceContext::NonMutatingUse(NonMutatingUseContext::Move)
+            ) && place
+                .projection
+                .iter()
+                .any(|projection| matches!(projection, ProjectionElem::Deref));
+        }
+    }
+
+    let mut visitor = IndirectMove(false);
+    visitor.visit_body(body);
+    visitor.0
 }
 
 fn call_may_unwind(action: UnwindAction, may_unwind: bool) -> bool {

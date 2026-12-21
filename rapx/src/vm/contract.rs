@@ -908,15 +908,31 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         }
         let fe_local = fe_base.to_local();
-        let TyKind::Array(elem_ty, len) = self.frame_body().local_decls[fe_local].ty.kind_ref()
-        else {
+        let ty = self.frame_body().local_decls[fe_local].ty;
+        let array_ty = match ty.kind_ref() {
+            TyKind::Ref(_, referent, _) => *referent,
+            _ => ty,
+        };
+        let TyKind::Array(elem_ty, len) = array_ty.kind_ref() else {
             return;
         };
+        let count = mir_utils::eval_array_len(self.tcx, len).and_then(|n| usize::try_from(n).ok());
+        if count.is_none()
+            && let Some(bound) = property.index_array_bound()
+            && let Some(condition) = self.index_contract_condition(&bound, None)
+        {
+            self.path_state
+                .constraints
+                .symbolic_index_bounds
+                .push(condition);
+            return;
+        }
+        if !matches!(ty.kind(), TyKind::Array(..)) {
+            return;
+        }
         let elem_ty = *elem_ty;
-        // A symbolic length is modeled by the elements its parameter materializes.
-        let n = mir_utils::eval_array_len(self.tcx, len)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(ARRAY_LENGTH_LIMIT);
+        // Use the materialized prefix when the symbolic array has no snapshot.
+        let n = count.unwrap_or(ARRAY_LENGTH_LIMIT);
         let slice_local = match property.args().first().and_then(PropertyArg::expr) {
             Some(ContractExpr::IndexAccess { slice, .. }) => match slice.as_ref() {
                 ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => {
@@ -968,7 +984,20 @@ impl<'tcx> VmExecutor<'tcx> {
         if matches!(place.base, PlaceBase::Return) || !place.projections.is_empty() {
             return;
         }
-        let Some(overlaps) = self.index_pair_overlaps(place.base.to_local()) else {
+        let local = place.base.to_local();
+        let Some(overlaps) = self.index_pair_overlaps(local) else {
+            // A symbolic usize array can establish the same fact over its input snapshot.
+            if let TyKind::Array(element, len) = self.frame_body().local_decls[local].ty.kind_ref()
+                && element.is_usize()
+                && mir_utils::eval_array_len(self.tcx, len).is_none()
+                && let Some(disjoint) = property.index_array_non_overlap()
+                && let Some(condition) = self.index_contract_condition(&disjoint, None)
+            {
+                self.path_state
+                    .constraints
+                    .symbolic_disjoint_indices
+                    .push(condition);
+            }
             return;
         };
         self.path_state
