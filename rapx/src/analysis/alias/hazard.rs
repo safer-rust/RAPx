@@ -2,6 +2,7 @@
 
 use crate::analysis::dataflow::call_summary::VerifierCallSemantics;
 use crate::analysis::dataflow::call_summary::pointer_semantics;
+use crate::analysis::dataflow::mir_effects::call_uses_only_argument_storage;
 use crate::analysis::dataflow::pointer_flow::{self, trace_source_arg};
 use crate::analysis::dataflow::{call_read, call_write, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
@@ -19,6 +20,7 @@ use rustc_middle::{
     mir::{
         AggregateKind, BasicBlock, Body, Local, LocalDecls, Operand, Place, ProjectionElem, Rvalue,
         StatementKind, TerminatorKind,
+        visit::{MutatingUseContext, PlaceContext, Visitor},
     },
     ty::{self, AssocKind, TyCtxt, TyKind},
 };
@@ -922,7 +924,14 @@ fn method_writes_self_field(
         }
 
         let terminator = &block.rapx_terminator();
-        if terminator_writes_origin(tcx, &terminator.kind, &origin, &tree) {
+        if terminator_writes_origin(
+            tcx,
+            method,
+            &terminator.kind,
+            std::slice::from_ref(&origin),
+            &tree,
+            &HashSet::new(),
+        ) {
             return true;
         }
     }
@@ -1127,6 +1136,10 @@ fn local_hazard_violation_with(
     origins.retain(|origin| !origin.local().is_some_and(|l| hazard_locals.contains(&l)));
     let vec_owners = find_as_ptr_receivers(tcx, caller, &origins, &tree, true);
     let reachable = blocks_reachable_after_call(tcx, caller, call_block);
+    let view_pointers = destination
+        .filter(|_| kind == HazardKind::UniqueView && !reachable.contains(&call_block))
+        .map(|view| view_derived_locals(tcx, caller, body, view))
+        .unwrap_or_default();
 
     for (block_index, block) in reverse_postorder_blocks(body) {
         if !reachable.contains(&block_index) {
@@ -1197,10 +1210,14 @@ fn local_hazard_violation_with(
 
         if !hazard_locals.is_empty() {
             let terminator = &block.rapx_terminator();
-            if origins
-                .iter()
-                .any(|origin| terminator_writes_origin(tcx, &terminator.kind, origin, &tree))
-                && hazard_used_after_block(tcx, caller, block_index, &hazard_locals)
+            if terminator_writes_origin(
+                tcx,
+                caller,
+                &terminator.kind,
+                &origins,
+                &tree,
+                &view_pointers,
+            ) && hazard_used_after_block(tcx, caller, block_index, &hazard_locals)
             {
                 return Some(format!(
                     "raw write call through original pointer after {:?} view creation",
@@ -1577,24 +1594,149 @@ fn rvalue_reads_any_origin(
 
 fn terminator_writes_origin<'tcx>(
     tcx: TyCtxt<'tcx>,
+    caller: DefId,
     terminator: &TerminatorKind<'tcx>,
-    origin: &PlaceKey,
+    origins: &[PlaceKey],
     tree: &crate::analysis::alias::tree::AliasTree,
+    view_pointers: &HashSet<Local>,
 ) -> bool {
     let TerminatorKind::Call { func, args, .. } = terminator else {
         return false;
     };
-    let callee = mir_utils::dep_callee_def_id(func);
-    if !crate::def_ids::is_ptr_write(tcx, callee) {
+    let body = tcx.optimized_mir(caller);
+    let writes_origin = |index: usize| {
+        args.get(index)
+            .and_then(|arg| operand_mir_place(&arg.node))
+            .is_some_and(|place| {
+                place.ty(body, tcx).ty.is_raw_ptr()
+                    && !(place.projection.is_empty() && view_pointers.contains(&place.local))
+                    && origins
+                        .iter()
+                        .any(|origin| resolve_mir_place_tree(tree, place).overlaps(origin))
+            })
+    };
+    if !(0..args.len()).any(writes_origin) {
         return false;
     }
-    let Some(arg0) = args.first() else {
-        return false;
-    };
-    let Some(place) = operand_mir_place(&arg0.node) else {
-        return false;
-    };
-    resolve_mir_place_tree(tree, place).overlaps(origin)
+    let callee = mir_utils::dep_callee_def_id(func);
+    let may_write = crate::def_ids::is_ptr_write(tcx, callee)
+        || callee
+            .and_then(|id| pointer_copy::direct_copy_flow(tcx, id))
+            .is_some()
+        || call_write::callsite_write_args(&VerifierCallSemantics::Dependencies, tcx, caller, func)
+            .is_some_and(|written| written.into_iter().any(writes_origin));
+    may_write
+        && call_write::nonempty_call_write_args(tcx, caller, body, func, args)
+            .into_iter()
+            .any(writes_origin)
+}
+
+/// Track addresses derived from this view through stable MIR locals.
+fn view_derived_locals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    body: &Body<'tcx>,
+    view: Local,
+) -> HashSet<Local> {
+    struct BindingUses(Vec<u8>);
+
+    impl<'tcx> Visitor<'tcx> for BindingUses {
+        fn visit_place(
+            &mut self,
+            place: &Place<'tcx>,
+            context: PlaceContext,
+            _: rustc_middle::mir::Location,
+        ) {
+            if place.projection.first() == Some(&ProjectionElem::Deref) {
+                return;
+            }
+            let definitions = &mut self.0[place.local.as_usize()];
+            if place.as_local().is_some()
+                && matches!(
+                    context,
+                    PlaceContext::MutatingUse(MutatingUseContext::Store | MutatingUseContext::Call)
+                )
+            {
+                *definitions = definitions.saturating_add(1);
+            } else if context.may_observe_address() || context.is_mutating_use() {
+                *definitions = u8::MAX;
+            }
+        }
+    }
+
+    let mut uses = BindingUses(vec![0; body.local_decls.len()]);
+    uses.visit_body(body);
+    let stable = |local: Local| uses.0[local.as_usize()] == 1;
+    if !stable(view) {
+        return HashSet::new();
+    }
+
+    let mut derived: HashSet<_> = [view].into_iter().collect();
+    loop {
+        let before = derived.len();
+        for data in body.basic_blocks.iter() {
+            for statement in &data.statements {
+                let StatementKind::Assign(assign) = &statement.kind else {
+                    continue;
+                };
+                let Some(dest) = assign.0.as_local().filter(|&local| stable(local)) else {
+                    continue;
+                };
+                let source = match &assign.1 {
+                    Rvalue::Use(operand, ..)
+                    | Rvalue::Cast(rustc_middle::mir::CastKind::PtrToPtr, operand, _) => {
+                        operand_mir_place(operand).and_then(|place| place.as_local())
+                    }
+                    Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place)
+                        if matches!(&place.projection[..], [ProjectionElem::Deref, rest @ ..]
+                            if !rest.contains(&ProjectionElem::Deref)) =>
+                    {
+                        Some(place.local)
+                    }
+                    Rvalue::BinaryOp(rustc_middle::mir::BinOp::Offset, operands) => {
+                        operand_mir_place(&operands.0).and_then(|place| place.as_local())
+                    }
+                    _ => None,
+                };
+                if source.is_some_and(|source| derived.contains(&source)) {
+                    derived.insert(dest);
+                }
+            }
+            if let TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } = &data.rapx_terminator().kind
+                && let Some(dest) = destination
+                    .as_local()
+                    .filter(|&local| stable(local) && !derived.contains(&local))
+                && args.iter().any(|arg| {
+                    arg.node
+                        .place()
+                        .and_then(|place| place.as_local())
+                        .is_some_and(|arg| derived.contains(&arg))
+                })
+                && let Some(callee) = mir_utils::dep_callee_def_id(func)
+                && let Some(index) = pointer_result_source_arg(tcx, callee)
+                && let Some(source) = args
+                    .get(index)
+                    .and_then(|arg| operand_mir_place(&arg.node))
+                    .and_then(|place| place.as_local())
+                && derived.contains(&source)
+                && args.iter().enumerate().all(|(arg_index, arg)| {
+                    let ty = arg.node.ty(body, tcx);
+                    arg_index == index || ty.is_integral() || ty.is_bool()
+                })
+                && call_uses_only_argument_storage(tcx, caller, func, args, true)
+            {
+                derived.insert(dest);
+            }
+        }
+        if derived.len() == before {
+            return derived;
+        }
+    }
 }
 
 fn terminator_uses_origin<'tcx>(

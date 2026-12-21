@@ -22,3 +22,56 @@ pub unsafe fn unsound_shared_slice_then_raw_write(ptr: *mut u32, len: usize) -> 
         0
     }
 }
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, u32, 4))]
+#[rapx::requires(Init(ptr, u32, 4))]
+pub unsafe fn unsound_mut_slice_then_write_method(ptr: *mut u32) {
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, 4) };
+    unsafe { ptr.write(9) };
+    slice[0] = 1;
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, u32, 4))]
+#[rapx::requires(Init(ptr, u32, 4))]
+pub unsafe fn sound_write_through_slice_pointer(ptr: *mut u32) {
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, 4) };
+    unsafe { slice.as_mut_ptr().write(9) };
+    slice[0] = 1;
+}
+
+#[inline(never)]
+#[rapx::requires(ValidPtr(ptr, u32, 1))]
+unsafe fn write_if(ptr: *mut u32, enabled: bool) {
+    if enabled {
+        unsafe { ptr.write(9) };
+    }
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, u32, 4))]
+#[rapx::requires(Init(ptr, u32, 4))]
+pub unsafe fn sound_disabled_write(ptr: *mut u32) -> u32 {
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, 4) };
+    unsafe { write_if(ptr, false) };
+    slice[0]
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, u32, 4))]
+#[rapx::requires(Init(ptr, u32, 4))]
+pub unsafe fn unsound_enabled_write(ptr: *mut u32) -> u32 {
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, 4) };
+    unsafe { write_if(ptr, true) };
+    slice[0]
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, u32, 4))]
+#[rapx::requires(Init(ptr, u32, 4))]
+pub unsafe fn sound_copy_zero_elements(ptr: *mut u32) -> u32 {
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, 4) };
+    unsafe { std::ptr::copy(ptr, ptr, 0) };
+    slice[0]
+}

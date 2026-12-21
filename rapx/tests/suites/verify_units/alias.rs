@@ -189,9 +189,26 @@ unsound_weak_tests! {
 // hazard (and, for `as_bytes_mut_ptr_len_missing_alias`, the length/validity
 // parts fail too).
 unsound_weak_tests! {
-    alias_unsound_01: "verify_units/alias/alias_unsound_01" => "unsound_shared_slice_then_raw_write" => "Alias",
     alias_unsound_02: "verify_units/alias/alias_unsound_02" => "unsound_mut_slice_then_raw_read" => "Alias",
     alias_unsound_20: "verify_units/alias/alias_unsound_20" => "as_bytes_mut_ptr_len_missing_alias" => "Alias",
+}
+
+#[test]
+fn alias_unsound_01() {
+    let output = run_with_args("verify_units/alias/alias_unsound_01", CMD_VERIFY_TARGETED);
+    assert_unproved(&output, "unsound_shared_slice_then_raw_write", "Alias");
+    for function in ["unsound_mut_slice_then_write_method", "unsound_enabled_write"] {
+        assert_function_result(&output, function, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(block, "[hazard] Alias | Failed");
+    }
+    for function in [
+        "sound_write_through_slice_pointer",
+        "sound_disabled_write",
+        "sound_copy_zero_elements",
+    ] {
+        assert_function_result(&output, function, "SOUND");
+    }
 }
 
 // The raw-pointer deref has a `Ptr2Ref` obligation; its memory-shape parts

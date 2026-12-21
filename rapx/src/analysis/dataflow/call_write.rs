@@ -1,7 +1,13 @@
 //! Trace writes through call arguments in MIR, including wrapper calls.
 
+mod confirmed;
+pub(crate) use confirmed::nonempty_call_write_args;
+
 use crate::compat::MirTerminatorExt as _;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -13,8 +19,11 @@ use rustc_middle::{
 };
 
 use crate::analysis::dataflow::pointer_copy;
-use crate::analysis::path::graph::{PathEnumerator, PathGraph};
-use crate::compat::Spanned;
+use crate::analysis::path::{
+    PathTree,
+    graph::{PathEnumerator, PathGraph},
+};
+use crate::compat::{Spanned, typing_env_post_analysis};
 use crate::def_ids::diagnostic_api;
 use crate::util::mir_utils as helpers;
 use crate::util::resolve;
@@ -45,6 +54,64 @@ enum WriteBody<'tcx> {
     Instantiated(Instance<'tcx>, TypingEnv<'tcx>),
 }
 
+impl<'tcx> WriteBody<'tcx> {
+    fn resolve(
+        tcx: TyCtxt<'tcx>,
+        caller: DefId,
+        func: &Operand<'tcx>,
+        allow_generic_fallback: bool,
+    ) -> Option<Self> {
+        let base = helpers::dep_callee_def_id(func)?;
+        let can_use_generic = allow_generic_fallback
+            && tcx
+                .opt_associated_item(base)
+                .and_then(|item| item.trait_container(tcx))
+                .is_none();
+        if can_use_generic && !tcx.generics_of(base).requires_monomorphization(tcx) {
+            return Some(Self::Generic(base));
+        }
+        let Some(instance) = resolve::resolve_callee_instance(tcx, caller, func) else {
+            return can_use_generic.then_some(Self::Generic(base));
+        };
+        if !matches!(instance.def, InstanceKind::Item(_)) {
+            return None;
+        }
+        if !allow_generic_fallback && instance.args.is_empty() {
+            return Some(Self::Generic(instance.def_id()));
+        }
+        Some(Self::Instantiated(
+            instance,
+            typing_env_post_analysis(tcx, caller),
+        ))
+    }
+
+    fn def_id(self) -> DefId {
+        match self {
+            Self::Generic(id) => id,
+            Self::Instantiated(instance, _) => instance.def_id(),
+        }
+    }
+
+    fn mir(self, tcx: TyCtxt<'tcx>) -> Option<Cow<'tcx, Body<'tcx>>> {
+        let callee = self.def_id();
+        if !tcx.is_mir_available(callee) {
+            return None;
+        }
+        let body = tcx.optimized_mir(callee);
+        match self {
+            Self::Generic(_) => Some(Cow::Borrowed(body)),
+            Self::Instantiated(instance, env) => instance
+                .try_instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    env,
+                    EarlyBinder::bind(tcx, body.clone()),
+                )
+                .ok()
+                .map(Cow::Owned),
+        }
+    }
+}
+
 /// The recursion depth determines how far a summary may follow nested calls.
 type WriteMemo<'tcx> = HashMap<(WriteBody<'tcx>, usize), Option<HashSet<usize>>>;
 
@@ -60,12 +127,9 @@ fn trace_to_callee_args<'tcx>(
     body: &Body<'tcx>,
     operand: &Operand<'tcx>,
 ) -> HashSet<usize> {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => {
-            trace_local_to_callee_args(semantics, tcx, caller, body, place.local)
-        }
-        _ => HashSet::new(),
-    }
+    operand.place().map_or_else(HashSet::new, |place| {
+        trace_local_to_callee_args(semantics, tcx, caller, body, place.local)
+    })
 }
 
 fn trace_local_to_callee_args<'tcx>(
@@ -84,6 +148,11 @@ fn trace_local_to_callee_args<'tcx>(
             outer_args.insert(cidx - 1);
             continue;
         }
+        let mut enqueue = |source| {
+            if seen.insert(source) {
+                queue.push_back(source);
+            }
+        };
         for bb in body.basic_blocks.iter() {
             for stmt in &bb.statements {
                 let StatementKind::Assign(assign) = &stmt.kind else {
@@ -93,27 +162,20 @@ fn trace_local_to_callee_args<'tcx>(
                 if dest != current {
                     continue;
                 }
-                let sources: Vec<_> = match &assign.1 {
+                match &assign.1 {
                     Rvalue::Use(Operand::Copy(place), ..)
                     | Rvalue::Use(Operand::Move(place), ..)
                     | Rvalue::Cast(_, Operand::Copy(place), _)
                     | Rvalue::Cast(_, Operand::Move(place), _)
                     | Rvalue::Ref(_, _, place)
                     | Rvalue::RawPtr(_, place)
-                    | Rvalue::CopyForDeref(place) => vec![place.local],
-                    Rvalue::Aggregate(_, operands) => operands
-                        .iter()
-                        .filter_map(|operand| match operand {
-                            Operand::Copy(place) | Operand::Move(place) => Some(place.local),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                for source in sources {
-                    if seen.insert(source) {
-                        queue.push_back(source);
+                    | Rvalue::CopyForDeref(place) => enqueue(place.local),
+                    Rvalue::Aggregate(_, operands) => {
+                        for place in operands.iter().filter_map(Operand::place) {
+                            enqueue(place.local);
+                        }
                     }
+                    _ => {}
                 }
             }
             let terminator = &bb.rapx_terminator();
@@ -138,16 +200,8 @@ fn trace_local_to_callee_args<'tcx>(
             if !semantics.traces_base_pointer(tcx, caller, func) {
                 continue;
             }
-            let Some(source) = args.first().and_then(|arg| match &arg.node {
-                Operand::Copy(place) | Operand::Move(place) => Some(place.local),
-                Operand::Constant(_) => None,
-                Operand::RuntimeChecks(_) => None,
-            }) else {
-                continue;
-            };
-            if !seen.contains(&source) {
-                seen.insert(source);
-                queue.push_back(source);
+            if let Some(source) = args.first().and_then(|arg| arg.node.place()) {
+                enqueue(source.local);
             }
         }
     }
@@ -177,69 +231,18 @@ fn callsite_write_args_rec<'tcx>(
     if depth > 4 {
         return None;
     }
-    let base = helpers::dep_callee_def_id(func)?;
-    let is_trait_method = tcx
-        .opt_associated_item(base)
-        .and_then(|item| item.trait_container(tcx))
-        .is_some();
-    if !is_trait_method && !tcx.generics_of(base).requires_monomorphization(tcx) {
-        return write_args_rec(semantics, tcx, base, depth, memo);
-    }
-    let Some(instance) = resolve::resolve_callee_instance(tcx, caller, func) else {
-        return (!is_trait_method)
-            .then(|| write_args_rec(semantics, tcx, base, depth, memo))
-            .flatten();
-    };
-    if !matches!(instance.def, InstanceKind::Item(_)) || !tcx.is_mir_available(instance.def_id()) {
+    let callee = WriteBody::resolve(tcx, caller, func, true)?;
+    if matches!(callee, WriteBody::Generic(id) if semantics.skip_mir_write(tcx, id)) {
         return None;
     }
-    let callee = instance.def_id();
-    let typing_env = crate::compat::typing_env_post_analysis(tcx, caller);
-    let key = (WriteBody::Instantiated(instance, typing_env), depth);
-    if let Some(summary) = memo.get(&key) {
-        return summary.clone();
-    }
-    let mir = tcx.optimized_mir(callee);
-    let summary = instance
-        .try_instantiate_mir_and_normalize_erasing_regions(
-            tcx,
-            typing_env,
-            EarlyBinder::bind(tcx, mir.clone()),
-        )
-        .ok()
-        .and_then(|body| {
-            helpers::catch_panic(|| write_args_for_body(semantics, tcx, callee, &body, depth, memo))
-                .ok()
-                .flatten()
-        });
-    memo.insert(key, summary.clone());
-    summary
-}
-
-fn write_args_rec<'tcx>(
-    semantics: &impl WriteSemantics,
-    tcx: TyCtxt<'tcx>,
-    callee: DefId,
-    depth: usize,
-    memo: &mut WriteMemo<'tcx>,
-) -> Option<HashSet<usize>> {
-    if depth > 4 {
-        return None;
-    }
-    if !tcx.is_mir_available(callee) {
-        return None;
-    }
-    if semantics.skip_mir_write(tcx, callee) {
-        return None;
-    }
-    let key = (WriteBody::Generic(callee), depth);
+    let key = (callee, depth);
     if let Some(summary) = memo.get(&key) {
         return summary.clone();
     }
 
     let summary = helpers::catch_panic(|| {
-        let body = tcx.optimized_mir(callee);
-        write_args_for_body(semantics, tcx, callee, body, depth, memo)
+        let body = callee.mir(tcx)?;
+        write_args_for_body(semantics, tcx, callee.def_id(), &body, depth, memo)
     })
     .ok()
     .flatten();
@@ -255,31 +258,23 @@ fn write_args_for_body<'tcx>(
     depth: usize,
     memo: &mut WriteMemo<'tcx>,
 ) -> Option<HashSet<usize>> {
-    let mut graph = PathGraph::new(tcx, callee);
+    let paths = enumerate_write_paths(PathGraph::new(tcx, callee))?;
+
+    let mut writes = HashSet::new();
+    for path in paths.iter().filter(|path| path_ends_in_return(body, path)) {
+        writes.extend(write_args_on_path(
+            semantics, tcx, callee, body, &path, depth, memo,
+        ));
+    }
+    Some(writes)
+}
+
+fn enumerate_write_paths(mut graph: PathGraph<'_>) -> Option<PathTree> {
     graph.find_scc();
-    let mut enumerator = PathEnumerator::new(&graph, false)
-        .with_path_limit(crate::limit::DATAFLOW_CALL_WRITE_PATH_LIMIT);
-    let paths = enumerator.enumerate_paths_repeat(0);
-    if paths.is_truncated() {
-        return None;
-    }
-
-    let mut write: Option<HashSet<usize>> = None;
-    for path in paths.iter() {
-        if !path_ends_in_return(body, &path) {
-            continue;
-        }
-        let writes = write_args_on_path(semantics, tcx, callee, body, &path, depth, memo);
-        write = Some(match write {
-            Some(mut current) => {
-                current.extend(writes);
-                current
-            }
-            None => writes,
-        });
-    }
-
-    Some(write.unwrap_or_default())
+    let paths = PathEnumerator::new(&graph, false)
+        .with_path_limit(crate::limit::DATAFLOW_CALL_WRITE_PATH_LIMIT)
+        .enumerate_paths();
+    (!paths.is_truncated()).then_some(paths)
 }
 
 fn path_ends_in_return(body: &Body<'_>, path: &[usize]) -> bool {
