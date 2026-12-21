@@ -18,7 +18,7 @@ use crate::vm::constructor_policy::{ConstructorMirMode, effective_constructor_mi
 use rustc_attr_ir::InlineAttr;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Body, Operand, Terminator, TerminatorKind},
+    mir::{BasicBlock, Body, Operand, RETURN_PLACE, Terminator, TerminatorKind},
     ty::{EarlyBinder, Instance, InstanceKind, TyCtxt, TyKind},
 };
 use std::rc::Rc;
@@ -206,25 +206,27 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 let Some(terminator) = self.terminator(block) else {
                     continue;
                 };
-                let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    target,
-                    ..
-                } = &terminator.kind
-                else {
-                    continue;
+                let (func, args, destination) = match &terminator.kind {
+                    TerminatorKind::Call {
+                        func,
+                        args,
+                        destination,
+                        ..
+                    } => (func, args, destination.as_local()),
+                    TerminatorKind::TailCall { func, args, .. } => (func, args, None),
+                    _ => continue,
                 };
                 let Some(base_callee) = mir_utils::dep_callee_def_id(func) else {
                     continue;
                 };
                 // A diverging local call can still contain an Alias read witness.
-                if target.is_none() && base_callee.as_local().is_none() {
+                if matches!(&terminator.kind, TerminatorKind::Call { target: None, .. })
+                    && base_callee.as_local().is_none()
+                {
                     continue;
                 }
                 // Keep calls covered by the VM's array-map summary on the caller path.
-                if let Some(dest) = destination.as_local()
+                if let Some(dest) = destination
                     && ArrayMapSummary::new(
                         self.tcx,
                         base_callee,
@@ -474,11 +476,12 @@ impl<'tcx> CallSiteIndex<'tcx> {
         let Some(terminator) = self.terminator(call_block) else {
             return;
         };
-        let TerminatorKind::Call {
-            args, destination, ..
-        } = &terminator.kind
-        else {
-            return;
+        let (args, destination) = match &terminator.kind {
+            TerminatorKind::Call {
+                args, destination, ..
+            } => (args, destination.local),
+            TerminatorKind::TailCall { args, .. } => (args, RETURN_PLACE),
+            _ => return,
         };
         let args = args
             .iter()
@@ -522,7 +525,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
         let binding = CallBinding {
             call_block,
             args,
-            dest_local: destination.local.as_usize(),
+            dest_local: destination.as_usize(),
         };
         let parent = self.typing_owner(call_block);
         let instantiated = instance

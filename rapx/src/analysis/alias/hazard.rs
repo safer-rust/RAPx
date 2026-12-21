@@ -1522,7 +1522,7 @@ fn slice_terminator_use<'tcx>(
     };
     let origin = match terminator {
         TerminatorKind::Drop { place, .. } => drop_use(place, place.ty(body, tcx).ty),
-        TerminatorKind::Call { func, args, .. } => {
+        TerminatorKind::Call { func, args, .. } | TerminatorKind::TailCall { func, args, .. } => {
             let callee = mir_utils::dep_callee_def_id(func);
             if let Some(callee) = callee
                 && let Some(place) = args.first().and_then(|arg| operand_mir_place(&arg.node))

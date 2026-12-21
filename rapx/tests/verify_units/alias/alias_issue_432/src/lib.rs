@@ -1,4 +1,5 @@
-#![feature(register_tool)]
+#![feature(register_tool, explicit_tail_calls)]
+#![allow(incomplete_features)]
 #![register_tool(rapx)]
 
 // Both functions should fail the Alias check at from_raw_parts_mut.
@@ -590,6 +591,29 @@ pub unsafe fn write_before_call_with_no_return_path(p: *mut u32) -> u32 {
     let view = unsafe { std::slice::from_raw_parts(p, 4) };
     unsafe { *p = 9 };
     read_before_panic_without_return_path(&view)
+}
+
+#[inline(never)]
+fn read_view(_: *mut u32, view: &[u32]) -> u32 {
+    view[0]
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(p, u32, 4))]
+#[rapx::requires(Init(p, u32, 4))]
+pub fn write_before_tail_read(p: *mut u32, _: &[u32]) -> u32 {
+    let view = unsafe { std::slice::from_raw_parts(p, 4) };
+    unsafe { *p = 9 };
+    become read_view(p, view)
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(p, u32, 4))]
+#[rapx::requires(Init(p, u32, 4))]
+pub fn write_before_normal_read(p: *mut u32) -> u32 {
+    let view = unsafe { std::slice::from_raw_parts(p, 4) };
+    unsafe { *p = 9 };
+    read_view(p, view)
 }
 
 #[inline(never)]

@@ -206,6 +206,8 @@ fn alias_issue_432() {
         "write_before_call_that_reads",
         "write_before_call_that_reads_and_panics",
         "write_before_call_with_no_return_path",
+        "write_before_normal_read",
+        "write_before_tail_read",
         "write_before_reading_aggregate_view",
         "write_before_reading_local_binding",
         "write_before_reading_dynamic_slot",
