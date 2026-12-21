@@ -127,7 +127,13 @@ pub(crate) struct FunctionTarget<'tcx> {
 pub(super) enum FunctionAttemptKind {
     Generic,
     Monomorphized,
-    ArrayLength { type_limited: bool },
+    SymbolicArrayLength {
+        type_limited: bool,
+        fallbacks: usize,
+    },
+    ArrayLength {
+        type_limited: bool,
+    },
 }
 
 pub(super) struct FunctionAttempt<'tcx> {
@@ -1081,6 +1087,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 };
                 let mut needs_generic = type_instances.is_empty();
                 for type_instance in type_instances {
+                    let mut concrete = Vec::new();
                     for length in 0..=self.config.array_length_limit() {
                         let args = GenericArgs::for_item(self.tcx, def_id, |candidate, _| {
                             if candidate.def_id == param.def_id {
@@ -1095,7 +1102,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             for annotation in target.loop_annotations.values_mut().flatten() {
                                 annotation.bind_length(param.index, length);
                             }
-                            targets.push(FunctionAttempt {
+                            concrete.push(FunctionAttempt {
                                 target,
                                 kind: FunctionAttemptKind::ArrayLength {
                                     type_limited: has_type_params,
@@ -1105,6 +1112,19 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             needs_generic = true;
                         }
                     }
+                    if self.config.array_length_limit.is_none() {
+                        let symbolic = self.build_function_target(def_id, Some(type_instance));
+                        if symbolic.body.is_some() {
+                            targets.push(FunctionAttempt {
+                                target: symbolic,
+                                kind: FunctionAttemptKind::SymbolicArrayLength {
+                                    type_limited: has_type_params,
+                                    fallbacks: concrete.len(),
+                                },
+                            });
+                        }
+                    }
+                    targets.extend(concrete);
                 }
                 if needs_generic {
                     targets.push(FunctionAttempt::generic(

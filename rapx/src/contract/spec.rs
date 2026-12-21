@@ -250,6 +250,13 @@ static SPECS: &[PropertySpec] = &[
         "{0} points to a live allocation of size: size_of({1}) * {2}",
     ),
     ps(
+        "IndicesInBound",
+        PropertyKind::IndicesInBound,
+        &[&[Target, Expr]],
+        ContractKind::Precond,
+        "Each index in {0} is valid for a slice of length {1}",
+    ),
+    ps(
         "InBound",
         PropertyKind::InBound,
         &[

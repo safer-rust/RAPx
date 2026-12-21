@@ -74,6 +74,34 @@ pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     results
 }
 
+/// A symbolic array cannot enumerate the element and aliasing checks of a return value.
+pub(crate) fn has_unmodeled_return_array_invariants<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    has_unmodeled_array_invariants(tcx, ty, false)
+}
+
+fn has_unmodeled_array_invariants<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    references_only: bool,
+) -> bool {
+    let root = PlaceBase::Return;
+    if let TyKind::Array(element, len) = ty.kind_ref() {
+        let len = len.try_to_target_usize(tcx);
+        return len != Some(0)
+            && (has_unmodeled_array_invariants(tcx, *element, references_only)
+                || (len.is_none()
+                    && (!collect_type_invariants(tcx, *element, root, references_only)
+                        .is_empty()
+                        || !held_references(tcx, *element, root).is_empty())));
+    }
+    invariant_parts(tcx, ty, root, references_only).is_some_and(|parts| {
+        let references_only = references_only || ty.is_adt();
+        parts
+            .into_iter()
+            .any(|(_, field)| has_unmodeled_array_invariants(tcx, field, references_only))
+    })
+}
+
 /// A reference that a value holds, with its place in the value.
 pub(crate) type HeldReference<'tcx> = (ContractPlace, Ty<'tcx>);
 

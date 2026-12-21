@@ -11,7 +11,7 @@ use crate::{
         query::PredicateProof,
         replay::{ProofGoal, VmCache},
     },
-    verify::loops::contract::{LoopPlan, LoopProofStatuses, prove_loop_contracts},
+    verify::loops::contract::{LoopPlan, LoopProofMode, LoopProofStatuses, prove_loop_contracts},
     vm::{RelevantItem, VmExecutor, outcome::ExecutionStatus},
 };
 use rustc_hir::def_id::DefId;
@@ -75,6 +75,7 @@ impl<'tcx> PerfProof<'tcx> {
                 &[],
                 limit::PATH_LIMIT,
                 TargetTimeBudget::new(limit::PERF_PATH_TIMEOUT_SECS),
+                LoopProofMode::Induction,
             );
             (loops.by_header, proofs)
         });

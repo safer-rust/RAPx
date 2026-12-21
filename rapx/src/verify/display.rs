@@ -197,6 +197,11 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
         .collect();
     let tag = format!("{}{kind:?}", contract_kind_prefix(property.contract_kind()));
     let call = match kind {
+        PropertyKind::IndicesInBound | PropertyKind::NonOverlapPrefix => format!(
+            "{}{}",
+            contract_kind_prefix(property.contract_kind()),
+            property.display_for_report(tcx, struct_def_id, fn_def_id)
+        ),
         PropertyKind::SplitTransmute => {
             let wrapped: Vec<_> = args.iter().map(|a| format!("[{a}]")).collect();
             format!("{tag}({})", wrapped.join(", "))
@@ -640,6 +645,7 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
                 }
             } else {
                 match kind {
+                    Some(PropertyKind::NonOverlapPrefix) => "NonOverlap".to_string(),
                     Some(k) => format!("{k:?}"),
                     None => "Or".to_string(),
                 }

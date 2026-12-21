@@ -2,6 +2,7 @@ use super::CalleeBodies;
 use crate::analysis::path::{CallArg, CallBinding, PathTree};
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::contract::ensures::has_slice_offset_ensures;
+use crate::contract::loop_annotations;
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::limit::{HINTED_CALLEE_BLOCK_LIMIT, LOCAL_CALLEE_BLOCK_LIMIT};
 use crate::util::{
@@ -34,7 +35,7 @@ pub(crate) struct CallSiteIndex<'tcx> {
     callee_bodies: CalleeBodies<'tcx>,
     bindings: FxHashMap<usize, CallBinding>,
     pub(crate) entries: FxHashMap<usize, Vec<usize>>,
-    trait_impl_limited: bool,
+    limited_trait_calls: FxHashSet<usize>,
 }
 
 impl<'tcx> CallSiteIndex<'tcx> {
@@ -63,15 +64,20 @@ impl<'tcx> CallSiteIndex<'tcx> {
             callee_bodies,
             bindings: FxHashMap::default(),
             entries: FxHashMap::default(),
-            trait_impl_limited: false,
+            limited_trait_calls: FxHashSet::default(),
         }
     }
 
     pub(crate) fn attach_metadata(&self, tree: &mut PathTree) {
-        if self.trait_impl_limited {
-            tree.mark_trait_impl_limited();
-        }
         tree.set_block_metadata(self.blocks.clone(), self.bindings.clone());
+    }
+
+    pub(super) fn has_limited_trait_calls(&self) -> bool {
+        !self.limited_trait_calls.is_empty()
+    }
+
+    pub(super) fn limited_trait_call(&self, block: usize) -> bool {
+        self.limited_trait_calls.contains(&block)
     }
 
     pub(crate) fn blocks(&self) -> &[(DefId, usize)] {
@@ -304,7 +310,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                                 // Enumerated impls are bounded even when all currently known
                                 // candidates fit: downstream crates may add more implementations.
                                 if !candidates.is_empty() {
-                                    self.trait_impl_limited = true;
+                                    self.limited_trait_calls.insert(block);
                                 }
                                 for candidate in
                                     candidates.into_iter().take(self.config.trait_impl_limit())
@@ -372,10 +378,14 @@ impl<'tcx> CallSiteIndex<'tcx> {
                                         && returns_adt
                                         && matches!(ty.kind(), TyKind::Adt(..)))
                             })
-                            && instance
-                                .args
-                                .consts()
-                                .all(|c| !matches!(c.kind(), rustc_middle::ty::ConstKind::Param(_)))
+                            // Symbolic const MIR is used for loop contract replay.
+                            // Other callees keep their original MIR and call effects.
+                            && (instance.args.consts().all(|value| {
+                                !matches!(value.kind(), rustc_middle::ty::ConstKind::Param(_))
+                            }) || {
+                                let annotations = loop_annotations::collect(self.tcx, callee);
+                                annotations.errors.is_empty() && !annotations.by_header.is_empty()
+                            })
                     });
                 if generic_const_call && instance.is_none() && returns_adt {
                     continue;

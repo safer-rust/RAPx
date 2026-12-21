@@ -1096,30 +1096,37 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(provenance) = &pointer.provenance else {
             return Vec::new();
         };
-        let size = self.size_of_ty(element_ty);
-        let Some(index) = provenance
-            .offset
-            .simplify()
-            .as_u64()
-            .filter(|offset| size != 0 && offset % size == 0)
-            .and_then(|offset| usize::try_from(offset / size).ok())
-        else {
-            return Vec::new();
-        };
-        let content = self.content(provenance.alloc_id);
+        let (alloc, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        let content = self.content(alloc);
         if content.indexed_elements_modified {
             return Vec::new();
         }
-        let Some(view_ty) = self.array_view_ty(provenance.alloc_id, element_ty, index as u64)
-        else {
+        let size = self.size_of_ty(element_ty);
+        if let Some(index) = offset
+            .as_u64()
+            .filter(|offset| size != 0 && offset % size == 0)
+            && let Some(view_ty) = self.array_view_ty(alloc, element_ty, index / size)
+            && let Ok(index) = usize::try_from(index / size)
+        {
+            return content
+                .values
+                .iter()
+                .filter_map(|((ty, path), value)| {
+                    (*ty == view_ty && path.first() == Some(&index) && path.len() > 1)
+                        .then(|| (path[1..].to_vec(), value.clone()))
+                })
+                .collect();
+        }
+        let TyKind::Adt(def, _) = element_ty.kind_ref() else {
             return Vec::new();
         };
-        content
-            .values
-            .iter()
-            .filter_map(|((ty, path), value)| {
-                (*ty == view_ty && path.first() == Some(&index) && path.len() > 1)
-                    .then(|| (path[1..].to_vec(), value.clone()))
+        if !def.is_struct() {
+            return Vec::new();
+        }
+        (0..def.non_enum_variant().fields.len())
+            .filter_map(|field| {
+                self.shared_input_field(alloc, &offset, element_ty, field)
+                    .map(|value| (vec![field], value))
             })
             .collect()
     }
@@ -2824,41 +2831,108 @@ impl<'tcx> VmExecutor<'tcx> {
         None
     }
 
+    /// Read a scalar field from an immutable slice element's original storage.
+    pub(super) fn shared_input_field(
+        &self,
+        alloc_id: AllocId,
+        offset: &Int,
+        element: Ty<'tcx>,
+        field: usize,
+    ) -> Option<VmValue<'tcx>> {
+        let TyKind::Adt(def, args) = element.kind_ref() else {
+            return None;
+        };
+        if !def.is_struct()
+            || self.alloc(self.root_alloc(alloc_id)).element_ty.as_ty() != Some(element)
+        {
+            return None;
+        }
+        let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), element)?;
+        let ty = mir_utils::field_ty(
+            self.tcx,
+            def.non_enum_variant().fields.iter().nth(field)?,
+            args,
+        );
+        if !ty.is_integral() {
+            return None;
+        }
+        let offset = offset + self.int(layout.fields.offset(field).bytes());
+        self.shared_input_scalar(alloc_id, &offset, ty)
+    }
+
     /// Give repeated reads of an immutable slice input the same symbolic scalar.
-    fn shared_input_scalar(
+    pub(super) fn shared_input_scalar(
         &self,
         alloc_id: AllocId,
         offset: &Int,
         ty: Ty<'tcx>,
     ) -> Option<VmValue<'tcx>> {
-        if !matches!(
-            ty.kind_ref(),
-            TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
-        ) || !matches!(self.alloc(alloc_id).kind, AllocKind::Slice { .. })
+        if self.alloc(alloc_id).dead {
+            return None;
+        }
+        let (alloc_id, offset) = self.storage_location(alloc_id, offset);
+        let offset = &offset;
+        if self.alloc(alloc_id).dead
+            || !matches!(
+                ty.kind_ref(),
+                TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
+            )
+            || !matches!(self.alloc(alloc_id).kind, AllocKind::Slice { .. })
             || self.content(alloc_id).indexed_elements_modified
-            || !self.content(alloc_id).values.is_empty()
         {
             return None;
         }
+        let content = self.content(alloc_id);
+        let snapshot = content.values.iter().find_map(|((view, path), value)| {
+            match (&value.source, view.kind_ref()) {
+                (ValueSource::IndexArrayInput(original), TyKind::Array(element, _))
+                    if path.is_empty() && *element == ty && ty.is_usize() =>
+                {
+                    Some(*original)
+                }
+                _ => None,
+            }
+        });
         let body = self.frame_body();
-        let shared_input = (1..=body.arg_count).any(|index| {
-            let local = Local::from_usize(index);
+        let shared_input = body.args_iter().any(|local| {
             matches!(
                 body.local_decls[local].ty.kind_ref(),
                 TyKind::Ref(_, _, Mutability::Not)
             ) && self.local_value(local).is_some_and(|value| {
-                value.facts.read_only && value.provenance_alloc_id() == Some(alloc_id)
+                value.facts.read_only
+                    && value
+                        .provenance_alloc_id()
+                        .is_some_and(|id| self.root_alloc(id) == alloc_id)
             })
         });
-        if !shared_input {
+        if snapshot.is_none() && (!content.values.is_empty() || !shared_input) {
+            return None;
+        }
+        if snapshot.is_some()
+            && (!content.byte_written.is_empty()
+                || self.alloc(alloc_id).element_ty.as_ty() != Some(ty))
+        {
             return None;
         }
         let size = self.size_of_ty(ty);
-        let term = if matches!(ty.kind_ref(), TyKind::Uint(UintTy::U8))
+        let mut term = if matches!(ty.kind_ref(), TyKind::Uint(UintTy::U8))
             && let Some(byte) = offset.simplify().as_u64()
             && self.is_byte_init(alloc_id, byte as usize)
         {
             self.byte_read(alloc_id, offset)
+        } else if ty.is_usize() {
+            // Keep symbolic index reads in integer arithmetic. Clamping an
+            // unconstrained term preserves the full machine-value domain.
+            let sort = Sort::int();
+            let read = FuncDecl::new(
+                format!("shared_slice_{}_{}", snapshot.unwrap_or(alloc_id).0, ty),
+                &[&sort],
+                &sort,
+            );
+            let value = read.apply(&[offset]).as_int()?;
+            self.integer_layout(ty)?
+                .in_range(&value)
+                .ite(&value, &self.int(0))
         } else {
             let bits = u32::try_from(size.checked_mul(8)?).ok()?;
             if bits == 0 || bits > 128 {
@@ -2875,6 +2949,25 @@ impl<'tcx> VmExecutor<'tcx> {
                 .as_bv()?
                 .to_int(matches!(ty.kind_ref(), TyKind::Int(_)))
         };
+        if snapshot.is_some() {
+            let mut array_view = None;
+            for ((array, path), value) in &content.values {
+                if !matches!(array.kind_ref(), TyKind::Array(element, _) if *element == ty)
+                    || array_view.is_some_and(|view| view != *array)
+                {
+                    return None;
+                }
+                array_view = Some(*array);
+                match &path[..] {
+                    [] => {}
+                    [index] if value.ty == ty && *index != ARRAY_INDEX_MAX => {
+                        let pos = u64::try_from(*index).ok()?.checked_mul(size)?;
+                        term = offset.eq(self.int(pos)).ite(&value.z3_term, &term);
+                    }
+                    _ => return None,
+                }
+            }
+        }
         let mut value = VmValue::new(term, ty);
         value.facts.init = true;
         Some(value)
@@ -3724,6 +3817,21 @@ impl<'tcx> VmExecutor<'tcx> {
                     && let Some(len) = self.len_from_value(base_val)
                 {
                     return Some(VmValue::new(len, place_ty));
+                }
+                if let [ProjectionElem::Deref, ProjectionElem::Field(field, _)] =
+                    &place.projection[..]
+                    && let Some(pointer) = self.local_value(place.local)
+                    && let Some(element) = mir_utils::pointee_ty(pointer.ty)
+                    && let Some(provenance) = &pointer.provenance
+                    && let Some(value) = self.shared_input_field(
+                        provenance.alloc_id,
+                        &provenance.offset,
+                        element,
+                        field.as_usize(),
+                    )
+                    && value.ty == place_ty
+                {
+                    return Some(value);
                 }
                 if matches!(place_ty.kind_ref(), TyKind::Ref(..) | TyKind::RawPtr(..)) {
                     return Some(self.unknown_value_for_place(place));

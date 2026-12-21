@@ -102,6 +102,9 @@ impl<'tcx> VmExecutor<'tcx> {
             let ty = self.frame_body().local_decls[local].ty;
             self.havoc_loop_value(local, &[], ty);
         }
+        if let Some(iterator) = step.range_start {
+            self.havoc_loop_value(iterator, &[0], self.tcx.types.usize);
+        }
 
         for &local in &step.buffers {
             let Some(id) = self
@@ -112,6 +115,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 return;
             };
             self.forget_loop_buffer(id);
+        }
+
+        if let Some(local) = step.initialized_array {
+            if !self.apply_local_array_initialization(local) {
+                self.record_unsupported_effect("could not replay local array initialization");
+            }
+            return;
         }
 
         let solver = z3::Solver::new();
@@ -157,12 +167,46 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    fn loop_numeric_condition(
+    fn apply_local_array_initialization(&mut self, local: Local) -> bool {
+        let wrapper = self.frame_body().local_decls[local].ty;
+        let Some((element, length)) = crate::contract::loop_annotations::local_init_array(wrapper)
+        else {
+            return false;
+        };
+        let Some(alloc) = self.local_alloc_id(local) else {
+            return false;
+        };
+        if self.alloc(alloc).dead || self.local_value(local).is_none() {
+            return false;
+        }
+        let length = self.const_len_term(&length);
+        self.forget_loop_buffer(alloc);
+        let term = self.fresh_integer_input("initialized_array", wrapper);
+        let mut value = VmValue::new(term, wrapper);
+        value.facts.init = true;
+        self.set_local(local, value);
+        let content = self.content_mut(alloc);
+        content.facts.init = true;
+        content.facts.inner_uninit = false;
+        content.copied_prefix = Some((element, length));
+        true
+    }
+
+    pub(crate) fn loop_numeric_condition(
         &self,
         property: &crate::contract::Property<'tcx>,
     ) -> Option<z3::ast::Bool> {
         use crate::contract::{Property, PropertyArg};
         use z3::ast::Bool;
+        if matches!(
+            property.kind(),
+            Some(
+                crate::contract::PropertyKind::IndicesInBound
+                    | crate::contract::PropertyKind::NonOverlapPrefix
+            )
+        ) {
+            return self.index_contract_condition(property, None);
+        }
         match property {
             Property::Or(or) => or
                 .disjuncts

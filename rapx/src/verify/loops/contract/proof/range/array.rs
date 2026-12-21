@@ -7,12 +7,26 @@ use rustc_middle::ty::{Mutability, Ty, TyCtxt};
 use rustc_span::sym;
 use z3::ast::Ast as _;
 
-use crate::{contract::loop_annotations::local_init_array, def_ids::type_ids};
+use crate::{
+    analysis::dataflow::mir_effects::call_reborrows_without_writing,
+    analysis::path::graph::ExactRange,
+    contract::loop_annotations::local_init_array,
+    def_ids::type_ids,
+    limit::{SCC_MAX_DEPTH, SCC_MAX_PATH_LEN},
+};
 
 use super::{
-    super::{TargetTimeBudget, enumerate},
+    super::super::LocalArrayExit,
+    super::{TargetTimeBudget, cursors::checked_exit_havoc, enumerate},
     *,
 };
+
+pub(super) struct ArrayInitProof<'tcx> {
+    pub(super) checkpoint: BasicBlock,
+    pub(super) property: Property<'tcx>,
+    pub(super) summary: Option<LocalArrayExit>,
+    pub(super) exact_range: Option<ExactRange>,
+}
 
 pub(super) fn prove<'tcx>(
     graph: &PathGraph<'tcx>,
@@ -24,7 +38,8 @@ pub(super) fn prove<'tcx>(
     init: &Property<'tcx>,
     limit: usize,
     budget: TargetTimeBudget,
-) -> Option<(BasicBlock, Property<'tcx>)> {
+    export_exit: bool,
+) -> Option<ArrayInitProof<'tcx>> {
     let [
         PropertyArg::Expr(ContractExpr::Place(array)),
         PropertyArg::Ty(element),
@@ -171,7 +186,7 @@ pub(super) fn prove<'tcx>(
         return None;
     }
 
-    // Only the linked, dominated by-value consumption may use the array afterwards.
+    // Only the linked, dominated by-value argument may use the array afterwards.
     let (checkpoint, moved, arg) = body
         .basic_blocks
         .indices()
@@ -179,7 +194,9 @@ pub(super) fn prove<'tcx>(
             let (id, args, _, _) = call(body, block)?;
             let [arg] = args else { return None };
             let arg = arg.node.place()?.as_local()?;
-            let (loc, Rvalue::Use(Operand::Move(source), ..)) = assignment(body, arg)? else {
+            let (loc, Rvalue::Use(Operand::Move(source) | Operand::Copy(source), ..)) =
+                assignment(body, arg)?
+            else {
                 return None;
             };
             (maybe_uninit_method(tcx, id, "assume_init")
@@ -194,7 +211,88 @@ pub(super) fn prove<'tcx>(
     uses.locals.insert(arg);
     uses.locations.extend([moved, terminator(body, checkpoint)]);
     uses.visit_body(body);
-    (!uses.escapes).then_some((checkpoint, exit))
+    if uses.escapes {
+        return None;
+    }
+    // Concrete replay retains the array's exact element values and provenance.
+    let summary = (export_exit && matches!(capacity.kind(), ConstKind::Param(_)))
+        .then(|| {
+            let mut writes = FxHashSet::default();
+            writes.insert(iterator);
+            for &block in &region.blocks {
+                let block = BasicBlock::from_usize(block);
+                let data = &body.basic_blocks[block];
+                for statement in &data.statements {
+                    match &statement.kind {
+                        StatementKind::Assign(assign) => {
+                            writes.insert(assign.0.as_local()?);
+                        }
+                        StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                            writes.insert(*local);
+                        }
+                        StatementKind::Nop => {}
+                        #[cfg(rapx_mir_storage_alloc)]
+                        StatementKind::StorageAlloc(local) => {
+                            writes.insert(*local);
+                        }
+                        _ => return None,
+                    }
+                }
+                match &data.rapx_terminator().kind {
+                    TerminatorKind::Goto { .. }
+                    | TerminatorKind::SwitchInt { .. }
+                    | TerminatorKind::Assert { .. } => {}
+                    TerminatorKind::Call {
+                        func,
+                        args,
+                        destination,
+                        target: Some(_),
+                        ..
+                    } => {
+                        // The audited iterator and pointer trace touch only their
+                        // private storage. Every other call needs a MIR effect proof.
+                        if !uses.locations.contains(&terminator(body, block))
+                            && !call_reborrows_without_writing(tcx, graph.def_id(), func, args)
+                        {
+                            return None;
+                        }
+                        writes.insert(destination.as_local()?);
+                    }
+                    _ => return None,
+                }
+            }
+            if writes.contains(&array) {
+                return None;
+            }
+            let havoc = checked_exit_havoc(body, &region.blocks, writes)?;
+            Some(LocalArrayExit {
+                block: none,
+                array,
+                iterator,
+                havoc,
+            })
+        })
+        .flatten();
+    let iteration_blocks = paths.iter().map(Vec::len).max()?.checked_add(1)?;
+    let exact_range = capacity
+        .try_to_target_usize(tcx)
+        .and_then(|length| usize::try_from(length).ok())
+        .filter(|&iterations| {
+            let budget = SCC_MAX_DEPTH.min(SCC_MAX_PATH_LEN - 1);
+            iterations <= (budget - 1) / iteration_blocks
+        })
+        .map(|iterations| ExactRange {
+            dispatch: dispatch.as_usize(),
+            some: some.as_usize(),
+            none: none.as_usize(),
+            iterations,
+        });
+    Some(ArrayInitProof {
+        checkpoint,
+        property: exit,
+        summary,
+        exact_range,
+    })
 }
 
 fn trace_write<'tcx>(

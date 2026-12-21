@@ -84,14 +84,29 @@ pub(crate) struct LoopAnnotation<'tcx> {
 impl LoopAnnotation<'_> {
     /// Substitute the selected array length without touching other const parameters.
     pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
-        fn bind(expr: &mut ContractExpr<'_>, index: u32, length: usize) {
+        self.rewrite_lengths(&mut |param| (param == index).then_some(length));
+    }
+
+    pub(crate) fn uses_length(&self, index: u32) -> bool {
+        let mut used = false;
+        self.clone().rewrite_lengths(&mut |param| {
+            used |= index == param;
+            None
+        });
+        used
+    }
+
+    fn rewrite_lengths(&mut self, resolve: &mut impl FnMut(u32) -> Option<usize>) {
+        fn bind(expr: &mut ContractExpr<'_>, resolve: &mut impl FnMut(u32) -> Option<usize>) {
             match expr {
-                ContractExpr::ConstParam { index: param, .. } if *param == index => {
-                    *expr = ContractExpr::Const(length as u128);
+                ContractExpr::ConstParam { index, .. } => {
+                    if let Some(length) = resolve(*index) {
+                        *expr = ContractExpr::Const(length as u128);
+                    }
                 }
                 ContractExpr::Binary { lhs, rhs, .. } => {
-                    bind(lhs, index, length);
-                    bind(rhs, index, length);
+                    bind(lhs, resolve);
+                    bind(rhs, resolve);
                 }
                 _ => {}
             }
@@ -102,11 +117,11 @@ impl LoopAnnotation<'_> {
             };
             for arg in &mut atom.args {
                 match arg {
-                    PropertyArg::Expr(expr) => bind(expr, index, length),
+                    PropertyArg::Expr(expr) => bind(expr, resolve),
                     PropertyArg::Predicates(predicates) => {
                         for predicate in predicates {
-                            bind(&mut predicate.lhs, index, length);
-                            bind(&mut predicate.rhs, index, length);
+                            bind(&mut predicate.lhs, resolve);
+                            bind(&mut predicate.rhs, resolve);
                         }
                     }
                     _ => {}

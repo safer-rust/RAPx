@@ -66,6 +66,15 @@ pub struct SccPath {
     pub exit_successors: Vec<usize>,
 }
 
+/// The Some/None dispatch of a private range with a proved concrete trip count.
+#[derive(Clone, Copy)]
+pub(crate) struct ExactRange {
+    pub(crate) dispatch: usize,
+    pub(crate) some: usize,
+    pub(crate) none: usize,
+    pub(crate) iterations: usize,
+}
+
 /// Per-block facts collected during construction for path reachability
 /// analysis: which locals are assigned, and the origin of each local's value.
 #[derive(Clone, Debug, Default)]
@@ -1779,6 +1788,7 @@ pub struct PathEnumerator<'g, 'tcx> {
     path_count: usize,
     time_budget: Option<TargetTimeBudget>,
     scc_paths: FxHashMap<(usize, usize), (Rc<Vec<SccPath>>, bool)>,
+    exact_ranges: FxHashMap<usize, ExactRange>,
     loop_bounded: bool,
     visited_sccs: FxHashSet<(usize, ConstraintHash)>,
     coverage_targets: FxHashSet<usize>,
@@ -1797,6 +1807,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             path_count: 0,
             time_budget: None,
             scc_paths: FxHashMap::default(),
+            exact_ranges: FxHashMap::default(),
             loop_bounded: false,
             visited_sccs: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
@@ -1820,6 +1831,14 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
 
     pub(crate) fn with_time_budget(mut self, time_budget: Option<TargetTimeBudget>) -> Self {
         self.time_budget = time_budget;
+        self
+    }
+
+    pub(crate) fn with_exact_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = (usize, ExactRange)>,
+    ) -> Self {
+        self.exact_ranges.extend(ranges);
         self
     }
 
@@ -1979,20 +1998,22 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         seen_paths: &mut FxHashSet<Vec<usize>>,
         depth: usize,
     ) {
-        if depth > SCC_MAX_DEPTH || self.time_budget.is_some_and(TargetTimeBudget::expired) {
-            return;
-        }
-        if out.len() >= SCC_MAX_SEEN_PATHS {
-            return;
-        }
-        if path.len() > SCC_MAX_PATH_LEN {
+        let exact = self.exact_ranges.get(&scc.enter).copied();
+        if depth > SCC_MAX_DEPTH
+            || self.time_budget.is_some_and(TargetTimeBudget::expired)
+            || out.len() >= SCC_MAX_SEEN_PATHS
+            || path.len() > SCC_MAX_PATH_LEN
+        {
+            // The ordinary depth and path ceilings still apply to exact ranges.
+            self.loop_bounded |= exact.is_some();
             return;
         }
         if cur != scc.enter && !scc.nodes.contains(&cur) {
             return;
         }
 
-        if cur == scc.enter
+        if exact.is_none()
+            && cur == scc.enter
             && path.len() > 1
             && !check_postfix_segment(path, scc.enter, segment_counts, postfix_repeat)
         {
@@ -2076,6 +2097,9 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             if self.time_budget.is_some_and(TargetTimeBudget::expired) {
                 break;
             }
+            if !self.exact_range_edge(path, scc.enter, cur, next) {
+                continue;
+            }
             if next != scc.enter && !scc.nodes.contains(&next) {
                 self.record_unique_path(path, scc, out, seen_paths);
                 continue;
@@ -2098,6 +2122,22 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 depth + 1,
             );
             path.pop();
+        }
+    }
+
+    fn exact_range_edge(&self, path: &[usize], header: usize, from: usize, to: usize) -> bool {
+        let Some(range) = self
+            .exact_ranges
+            .get(&header)
+            .filter(|range| range.dispatch == from)
+        else {
+            return true;
+        };
+        let visits = path.iter().filter(|&&block| block == header).count();
+        to == if visits <= range.iterations {
+            range.some
+        } else {
+            range.none
         }
     }
 
@@ -2249,6 +2289,14 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             return;
         }
         let exit_successors = self.compute_exit_successors(path, scc);
+        if exit_successors.is_empty()
+            && self
+                .exact_ranges
+                .get(&scc.enter)
+                .is_some_and(|range| path.last() == Some(&range.dispatch))
+        {
+            return;
+        }
         out.push(SccPath {
             blocks: path.to_vec(),
             exit_successors,
@@ -2263,6 +2311,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             .iter()
             .filter(|e| e.exit == last)
             .map(|e| e.to)
+            .filter(|&next| self.exact_range_edge(path, scc.enter, last, next))
             .filter(|&n| {
                 !scc.child_sccs
                     .contains(&self.graph.cfg.block(n).scc.enter())

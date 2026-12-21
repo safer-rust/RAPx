@@ -1,10 +1,14 @@
 //! Slice iterator lengths and byte ranges with known item order.
 
-use rustc_middle::{mir::Local, ty::TyKind};
+use rustc_hir::def_id::DefId;
+use rustc_middle::{
+    mir::Local,
+    ty::{Ty, TyCtxt, TyKind},
+};
 use z3::ast::{Ast, Int};
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
-use crate::def_ids::type_ids;
+use crate::def_ids::{diagnostic_api, type_ids};
 use crate::util::mir_utils;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,5 +184,162 @@ impl<'tcx> VmExecutor<'tcx> {
             range = Some((prov.alloc_id, start.offset.clone(), len, order));
         }
         range
+    }
+}
+
+/// A fixed slice backing a cursor induction. Endpoints are byte offsets into
+/// the allocation of the immutable array parameter.
+pub(crate) struct SliceCursor {
+    pub(crate) local: Local,
+    stride: u64,
+    count: Option<usize>,
+    fields: Vec<usize>,
+}
+
+impl SliceCursor {
+    pub(crate) fn new<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        caller: DefId,
+        local: Local,
+        ty: Ty<'tcx>,
+    ) -> Option<Self> {
+        let TyKind::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        let (iter, count, fields) = if diagnostic_api::is_enumerate(tcx, def.did()) {
+            let fields = &def.non_enum_variant().fields;
+            let (index, field) = fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name.as_str() == "iter")?;
+            let count = fields
+                .iter()
+                .position(|field| field.name.as_str() == "count")?;
+            (
+                mir_utils::field_ty(tcx, field, args),
+                Some(count),
+                vec![index],
+            )
+        } else {
+            (ty, None, Vec::new())
+        };
+        let TyKind::Adt(def, args) = iter.kind() else {
+            return None;
+        };
+        if !type_ids::is_std_iter_or_itermut(def.did()) {
+            return None;
+        }
+        let elem = args.types().next()?;
+        let stride = mir_utils::layout_of_ty(tcx, caller, elem)?.size.bytes();
+        (stride != 0).then_some(Self {
+            local,
+            stride,
+            count,
+            fields,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CursorStorage {
+    alloc: AllocId,
+    start: Int,
+    end: Int,
+}
+
+impl<'tcx> VmExecutor<'tcx> {
+    /// Lift the initialized cursor to an arbitrary aligned position in the same slice.
+    pub(crate) fn generalize_slice_cursor(
+        &mut self,
+        cursor: &SliceCursor,
+    ) -> Option<CursorStorage> {
+        let (alloc, start, end, ptr) = self.slice_cursor_span(cursor)?;
+        let mut ptr = ptr.clone();
+        let stride = self.int(cursor.stride);
+        if !self.path_implies(&ptr.provenance.as_ref()?.offset.rem(&stride).eq(0)) {
+            return None;
+        }
+        if cursor.count.is_some_and(|count| {
+            !self
+                .field_value(cursor.local, &[count])
+                .is_some_and(|value| self.path_implies(&value.z3_term.eq(0)))
+        }) || !self.path_implies(
+            &(start.ge(0)
+                & start.le(&end)
+                & end.le(self.allocation_size(alloc))
+                & start.rem(&stride).eq(0)
+                & end.rem(&stride).eq(0)),
+        ) {
+            return None;
+        }
+        let index = self.fresh_integer_input("iterator_index", self.tcx.types.usize);
+        let displacement = &index * &stride;
+        self.push_path_constraint((&start + &displacement).le(&end));
+        ptr.z3_term += &displacement;
+        ptr.facts.in_bounds = false;
+        let provenance = ptr.provenance.as_mut()?;
+        let actual_index = &index + provenance.offset.div(&stride);
+        provenance.offset += displacement;
+        provenance.offset_kind = Some(OffsetKind::Element {
+            index: actual_index,
+            stride,
+        });
+        let mut path = cursor.fields.clone();
+        path.push(0);
+        self.set_field_value(cursor.local, path, ptr);
+        if let Some(count) = cursor.count {
+            self.set_field_value(
+                cursor.local,
+                vec![count],
+                VmValue::new(index, self.tcx.types.usize),
+            );
+        }
+        Some(CursorStorage { alloc, start, end })
+    }
+
+    pub(crate) fn preserves_slice_cursor(
+        &self,
+        cursor: &SliceCursor,
+        storage: &CursorStorage,
+    ) -> bool {
+        let Some((alloc, current, end, _)) = self.slice_cursor_span(cursor) else {
+            return false;
+        };
+        let stride = self.int(cursor.stride);
+        let displacement = &current - &storage.start;
+        let position = if let Some(count) = cursor.count {
+            let Some(value) = self.field_value(cursor.local, &[count]) else {
+                return false;
+            };
+            displacement.eq(&value.z3_term * &stride) & value.z3_term.ge(0)
+        } else {
+            displacement.rem(&stride).eq(0)
+        };
+        alloc == storage.alloc
+            && self.path_implies(
+                &(end.eq(&storage.end) & current.ge(&storage.start) & current.le(end) & position),
+            )
+    }
+
+    fn slice_cursor_span(
+        &self,
+        cursor: &SliceCursor,
+    ) -> Option<(AllocId, Int, Int, &VmValue<'tcx>)> {
+        let mut path = cursor.fields.clone();
+        path.push(0);
+        let start = self.field_value(cursor.local, &path)?;
+        *path.last_mut()? = 1;
+        let end = self.field_value(cursor.local, &path)?;
+        let start_prov = start.provenance.as_ref()?;
+        let end_prov = end.provenance.as_ref()?;
+        let (alloc, start_offset) = self.storage_location(start_prov.alloc_id, &start_prov.offset);
+        let (end_alloc, end_offset) = self.storage_location(end_prov.alloc_id, &end_prov.offset);
+        let storage = self.alloc(alloc);
+        (alloc == end_alloc && !storage.dead && !storage.has_unbounded_size()).then_some((
+            alloc,
+            start_offset,
+            end_offset,
+            start,
+        ))
     }
 }

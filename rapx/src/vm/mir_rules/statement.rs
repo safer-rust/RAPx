@@ -548,11 +548,13 @@ pub(crate) fn exec_assign<'tcx>(
             let written = state.content(src).byte_written.clone();
             let indexed = state.content(src).indexed_elements.clone();
             let indexed_modified = state.content(src).indexed_elements_modified;
+            let prefix = state.content(src).copied_prefix.clone();
             let dest_content = state.content_mut(dest);
             dest_content.byte_array = bytes;
             dest_content.byte_written = written;
             dest_content.indexed_elements = indexed;
             dest_content.indexed_elements_modified = indexed_modified;
+            dest_content.copied_prefix = prefix;
         }
         if !uninit_source
             && !inner_uninit_source

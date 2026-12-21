@@ -27,6 +27,7 @@ impl<'tcx> Property<'tcx> {
             PropertyKind::Size => Self::build_size(tcx, def_id, exprs),
             PropertyKind::Allocated => Self::build_allocated(tcx, def_id, exprs),
             PropertyKind::InBound => Self::build_inbound(tcx, def_id, exprs),
+            PropertyKind::IndicesInBound => Self::build_indices_in_bound(tcx, def_id, exprs),
             PropertyKind::Init
             | PropertyKind::Typed
             | PropertyKind::NonVolatile
@@ -213,6 +214,27 @@ impl<'tcx> Property<'tcx> {
         }
     }
 
+    fn build_indices_in_bound(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
+        let [indices, length] = exprs else {
+            rap_error!("expected IndicesInBound(indices, len)");
+            return Self::new_simple(PropertyKind::Unknown);
+        };
+        let Some((indices, prefix)) = index_array_prefix(indices) else {
+            rap_error!("expected an index array or a half-open prefix");
+            return Self::new_simple(PropertyKind::Unknown);
+        };
+        let mut args = vec![
+            super::resolve::parse_target_arg(tcx, def_id, indices),
+            PropertyArg::Expr(super::resolve::expr_to_pest(tcx, def_id, length)),
+        ];
+        if let Some(prefix) = prefix {
+            args.push(PropertyArg::Expr(super::resolve::expr_to_pest(
+                tcx, def_id, prefix,
+            )));
+        }
+        Self::new_atom(PropertyKind::IndicesInBound, args)
+    }
+
     fn build_inbound(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
         match exprs {
             [target_expr, ty_expr, len_expr] => {
@@ -319,6 +341,32 @@ impl<'tcx> Property<'tcx> {
     }
 
     fn build_nonoverlap(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
+        if let [indices, tail @ ..] = exprs
+            && let Some((array, Some(prefix))) = index_array_prefix(indices)
+        {
+            let target = super::resolve::parse_target_arg(tcx, def_id, array);
+            let mut args = vec![
+                target.clone(),
+                PropertyArg::Expr(super::resolve::expr_to_pest(tcx, def_id, prefix)),
+            ];
+            match tail {
+                [] => {}
+                [Expr::Index(element)]
+                    if super::resolve::parse_target_arg(tcx, def_id, &element.expr) == target =>
+                {
+                    args.push(PropertyArg::Expr(super::resolve::expr_to_pest(
+                        tcx,
+                        def_id,
+                        &element.index,
+                    )));
+                }
+                _ => {
+                    rap_error!("expected an element of the same index array");
+                    return Self::new_simple(PropertyKind::Unknown);
+                }
+            }
+            return Self::new_atom(PropertyKind::NonOverlapPrefix, args);
+        }
         match exprs {
             [indices] => {
                 let target = super::resolve::parse_target_arg(tcx, def_id, indices);
@@ -580,5 +628,20 @@ impl<'tcx> Property<'tcx> {
         };
         let name = path.path.get_ident()?.to_string();
         Some((name, call.args.iter().cloned().collect()))
+    }
+}
+
+pub(super) fn index_array_prefix(indices: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    match indices {
+        Expr::Index(index)
+            if let Expr::Range(range) = index.index.as_ref()
+                && range.start.is_none()
+                && matches!(range.limits, syn::RangeLimits::HalfOpen(_))
+                && let Some(end) = &range.end =>
+        {
+            Some((index.expr.as_ref(), Some(end.as_ref())))
+        }
+        Expr::Path(_) => Some((indices, None)),
+        _ => None,
     }
 }

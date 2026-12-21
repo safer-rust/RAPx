@@ -74,6 +74,13 @@ struct FunctionVerdicts<'tcx> {
     limits: VerificationLimits,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitVerification {
+    Full,
+    CompleteCoverageOnly,
+    DeferredToConcreteLengths,
+}
+
 impl<'tcx> VerifyDriver<'tcx> {
     /// Create a verification pass with the selected options.
     pub(crate) fn new(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
@@ -97,7 +104,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         proofs: LoopProofStatuses,
         all_results: &mut Vec<PropertyCheckResult<'tcx>>,
         limits: &mut VerificationLimits,
-    ) {
+    ) -> LoopProofStatuses {
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
             let mut cache = VmCache::new(self.tcx, target.def_id, target.body, budget);
             cache.loop_proofs = proofs;
@@ -120,6 +127,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     break;
                 }
             }
+            cache.loop_proofs
         })
     }
 
@@ -131,6 +139,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         loop_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
         budget: TargetTimeBudget,
         progress: &VerifyProgress,
+        exits: ExitVerification,
     ) -> FunctionVerdicts<'tcx> {
         // The generic attempt shares this target's budget.
         if budget.expired() {
@@ -159,7 +168,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             ..VerificationLimits::default()
         };
         let max_repeat = self.max_repeat_for_target(target);
-        if !limits.timed_out {
+        let proofs = if !limits.timed_out {
             self.run_repeat_rounds(
                 target,
                 max_repeat,
@@ -168,11 +177,18 @@ impl<'tcx> VerifyDriver<'tcx> {
                 proofs,
                 &mut all_results,
                 &mut limits,
-            );
-        }
+            )
+        } else {
+            proofs
+        };
 
         // Recheck collected invariants at function exits after checkpoint verification.
-        if !limits.timed_out && !target.invariants.is_empty() {
+        let complete_coverage_only = exits == ExitVerification::CompleteCoverageOnly;
+        if exits != ExitVerification::DeferredToConcreteLengths
+            && !limits.timed_out
+            && !target.invariants.is_empty()
+            && !(complete_coverage_only && limits.has_coverage_limit())
+        {
             progress.set_phase("checking exit invariants");
             if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
                 && !limits.has_coverage_limit()
@@ -189,28 +205,36 @@ impl<'tcx> VerifyDriver<'tcx> {
                     max_repeat,
                     Rc::clone(&self.config),
                     budget,
+                    &proofs,
                 );
-                let invariants = verifier.verify_invariants(budget);
-                if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
-                    && !budget.expired()
-                    && invariants
-                        .iter()
-                        .any(|result| FunctionVerifier::needs_exchange_fallback(&result.result))
-                {
-                    let mut bounded = (*self.config).clone();
-                    bounded.postfix_repeat = PostfixRepeat::Fixed(max_repeat);
-                    let fallback = FunctionVerifier::new(
-                        self.tcx,
-                        target,
-                        max_repeat,
-                        Rc::new(bounded),
-                        budget,
-                    );
-                    limits.merge(fallback.limits());
-                    all_results.extend(fallback.verify_invariants(budget));
+                let exit_limits = verifier.limits();
+                if complete_coverage_only && exit_limits.has_coverage_limit() {
+                    // The concrete replay checks exits when symbolic coverage is incomplete.
+                    limits.merge(exit_limits);
                 } else {
-                    limits.merge(verifier.limits());
-                    all_results.extend(invariants);
+                    let invariants = verifier.verify_invariants(budget);
+                    if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
+                        && !budget.expired()
+                        && invariants
+                            .iter()
+                            .any(|result| FunctionVerifier::needs_exchange_fallback(&result.result))
+                    {
+                        let mut bounded = (*self.config).clone();
+                        bounded.postfix_repeat = PostfixRepeat::Fixed(max_repeat);
+                        let fallback = FunctionVerifier::new(
+                            self.tcx,
+                            target,
+                            max_repeat,
+                            Rc::new(bounded),
+                            budget,
+                            &proofs,
+                        );
+                        limits.merge(fallback.limits());
+                        all_results.extend(fallback.verify_invariants(budget));
+                    } else {
+                        limits.merge(verifier.limits());
+                        all_results.extend(invariants);
+                    }
                 }
             }
             limits.timed_out = budget.expired();
@@ -257,53 +281,84 @@ impl<'tcx> VerifyDriver<'tcx> {
         let mut tried_generic = false;
         let mut attempts = attempts.into_iter();
         while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {
-            let mut budget = TargetTimeBudget::new(self.config.target_timeout);
+            let budget = TargetTimeBudget::new(self.config.target_timeout);
             let task = Task::start(self.tcx, def_id, "preparing");
             rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
-            let mut proved = false;
-            let symbolic_length = self.config.array_length_limit.is_none()
-                && matches!(
-                    kind,
-                    FunctionAttemptKind::ArrayLength {
-                        type_limited: false
-                    }
-                );
-            if !tried_generic
-                && (symbolic_length || matches!(kind, FunctionAttemptKind::Monomorphized))
+            if let FunctionAttemptKind::SymbolicArrayLength {
+                type_limited,
+                fallbacks,
+            } = kind
             {
+                let exits = if fallbacks != 0
+                    && target.has_checkable_checkpoint()
+                    && target.body.is_some_and(|body| {
+                        crate::contract::type_invariants::has_unmodeled_return_array_invariants(
+                            self.tcx,
+                            body.local_decls[rustc_middle::mir::RETURN_PLACE].ty,
+                        )
+                    }) {
+                    ExitVerification::DeferredToConcreteLengths
+                } else {
+                    ExitVerification::CompleteCoverageOnly
+                };
+                let mut verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
+                    progress.set_phase("checking symbolic array length");
+                    budget.run(|| {
+                        self.verify_function_target(&target, &loop_errors, budget, progress, exits)
+                    })
+                });
+                let proved = !malformed_requires
+                    && !verdict.limits.timed_out
+                    && !verdict.limits.has_coverage_limit()
+                    && !verdict.limits.assumed_loop_contract
+                    && !verdict.results.is_empty()
+                    && verdict.results.iter().all(|result| {
+                        result.property.contract_kind() == ContractKind::Option_
+                            || result.result.is_proved()
+                    });
+                if proved {
+                    verdict.limits.mono_limited |= type_limited;
+                    entry.results.extend(verdict.results);
+                    entry.has_obligations |= verdict.has_obligations;
+                    entry.limits.merge(verdict.limits);
+                    if exits == ExitVerification::CompleteCoverageOnly {
+                        for _ in attempts.by_ref().take(fallbacks) {}
+                        Dashboard::skip(fallbacks);
+                    }
+                }
+                rap_info!(
+                    "[rapx::verify] [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
+                    budget.elapsed().as_secs_f64()
+                );
+                continue;
+            }
+
+            let mut proved = false;
+            if !tried_generic && matches!(kind, FunctionAttemptKind::Monomorphized) {
                 tried_generic = true;
                 let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
-                    progress.set_phase(if symbolic_length {
-                        "checking symbolic array length"
-                    } else {
-                        "preparing generic body"
-                    });
-                    let instance = symbolic_length.then(|| {
-                        rustc_middle::ty::Instance::new_raw(
-                            def_id,
-                            rustc_middle::ty::GenericArgs::identity_for_item(self.tcx, def_id),
-                        )
-                    });
-                    let generic = collector.build_function_target(def_id, instance);
-                    if symbolic_length && generic.body.is_none() {
-                        return FunctionVerdicts::default();
-                    }
+                    progress.set_phase("preparing generic body");
+                    let generic = collector.build_function_target(def_id, None);
                     budget.run(|| {
-                        self.verify_function_target(&generic, &loop_errors, budget, progress)
+                        self.verify_function_target(
+                            &generic,
+                            &loop_errors,
+                            budget,
+                            progress,
+                            ExitVerification::Full,
+                        )
                     })
                 });
                 proved = !malformed_requires
                     && !verdict.limits.timed_out
-                    && (!symbolic_length
-                        || (!verdict.limits.has_coverage_limit()
-                            && !verdict.limits.assumed_loop_contract))
                     && !verdict.results.is_empty()
-                    && verdict.results.iter().all(|r| {
-                        r.property.contract_kind() == ContractKind::Option_ || r.result.is_proved()
+                    && verdict.results.iter().all(|result| {
+                        result.property.contract_kind() == ContractKind::Option_
+                            || result.result.is_proved()
                     });
                 if proved {
                     entry = verdict;
-                } else if verdict.limits.timed_out && !symbolic_length {
+                } else if verdict.limits.timed_out {
                     // Abstract calls can affect feasibility. Keep their failures separate.
                     entry
                         .generic_failures
@@ -312,18 +367,22 @@ impl<'tcx> VerifyDriver<'tcx> {
                                 && result.result == CheckResult::Failed
                         }));
                 }
-                if symbolic_length && !proved {
-                    budget = TargetTimeBudget::new(self.config.target_timeout);
-                }
             }
             if !proved {
                 let mut verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
                     budget.run(|| {
-                        self.verify_function_target(&target, &loop_errors, budget, progress)
+                        self.verify_function_target(
+                            &target,
+                            &loop_errors,
+                            budget,
+                            progress,
+                            ExitVerification::Full,
+                        )
                     })
                 });
                 match kind {
-                    FunctionAttemptKind::Generic => {}
+                    FunctionAttemptKind::Generic
+                    | FunctionAttemptKind::SymbolicArrayLength { .. } => {}
                     FunctionAttemptKind::Monomorphized => verdict.limits.mono_limited = true,
                     FunctionAttemptKind::ArrayLength { type_limited } => {
                         verdict.limits.array_length_limited = true;
@@ -557,6 +616,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                             repeat,
                             Rc::clone(&self.config),
                             budget,
+                            &LoopProofStatuses::default(),
                         );
                         limits.merge(verifier.limits());
                         results.extend(

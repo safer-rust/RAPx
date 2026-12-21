@@ -76,6 +76,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
         budget: TargetTimeBudget,
+        proofs: &LoopProofStatuses,
     ) -> Self {
         let mut inliner = PathInliner::new_with_body(
             tcx,
@@ -86,13 +87,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             target.callee_bodies.clone(),
             Some(budget),
         );
-        Self::from_inliner(
-            tcx,
-            target,
-            None,
-            &mut inliner,
-            &LoopProofStatuses::default(),
-        )
+        Self::from_inliner(tcx, target, None, &mut inliner, proofs)
     }
 
     fn from_inliner(

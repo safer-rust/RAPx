@@ -3,9 +3,9 @@
 mod proof;
 mod slice_bounds;
 mod valued_exits;
-pub(crate) use proof::prove_loop_contracts;
 pub(in crate::verify) use proof::scalar::replay as replay_scalar_checkpoint;
 pub(in crate::verify) use proof::verify_loop_contracts;
+pub(crate) use proof::{LoopProofMode, prove_loop_contracts};
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -22,7 +22,7 @@ use rustc_span::Span;
 
 use crate::{
     analysis::dataflow::mir_effects::returns_slice_metadata,
-    analysis::path::graph::PathGraph,
+    analysis::path::graph::{ExactRange, PathGraph},
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
     contract::{
         ContractExpr, NumericPredicate, Property, PropertyArg, PropertyKind, RelOp,
@@ -41,6 +41,9 @@ pub(crate) struct LoopProofStatus {
     pub(in crate::verify) invariant: bool,
     /// Indices of candidate facts proved on every normal exit.
     exit_facts: Vec<usize>,
+    cursor_exits: Option<CursorExits>,
+    local_array_exit: Option<LocalArrayExit>,
+    exact_range: Option<ExactRange>,
     pub(in crate::verify) refuted: bool,
     /// A standard assume_init call whose local array is initialized on every path to it.
     pub(in crate::verify) initialized_array_at: Option<BasicBlock>,
@@ -49,6 +52,19 @@ pub(crate) struct LoopProofStatus {
     /// A range exchange whose storage premises must be checked in the caller's replay.
     exchange: Option<(BasicBlock, LoopRangeExchange)>,
     break_exits: Option<BreakExits>,
+}
+
+struct CursorExits {
+    havoc: Vec<Local>,
+    /// Indices of whole-array facts proved on every edge reaching each exit block.
+    facts: FxHashMap<usize, Vec<usize>>,
+}
+
+struct LocalArrayExit {
+    block: BasicBlock,
+    array: Local,
+    iterator: Local,
+    havoc: Vec<Local>,
 }
 
 struct BreakExits {
@@ -65,6 +81,14 @@ struct BreakAlternative {
 
 pub(crate) type LoopProofStatuses = FxHashMap<BasicBlock, LoopProofStatus>;
 
+pub(in crate::verify) fn exact_ranges(
+    proofs: &LoopProofStatuses,
+) -> impl Iterator<Item = (usize, ExactRange)> + '_ {
+    proofs
+        .iter()
+        .filter_map(|(header, proof)| proof.exact_range.map(|range| (header.as_usize(), range)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::verify) enum LoopCheckpoint {
     Scalar,
@@ -76,6 +100,7 @@ pub(in crate::verify) enum LoopCheckpoint {
 pub(crate) struct LoopPlan<'tcx> {
     pub(in crate::verify) entry: Option<LoopContractStep<'tcx>>,
     pub(in crate::verify) exits: FxHashMap<(usize, usize), LoopContractStep<'tcx>>,
+    pub(in crate::verify) exact_ranges: FxHashMap<usize, ExactRange>,
     /// Apply the arbitrary-iteration step after replaying the actual loop entry.
     preserve_entry: bool,
     /// Replay only local scalar dependencies after the arbitrary loop visit.
@@ -92,6 +117,66 @@ impl<'tcx> LoopPlan<'tcx> {
     ) -> Option<(PathGraph<'tcx>, Self)> {
         if annotations.is_empty() {
             return None;
+        }
+        for (&header, clauses) in annotations {
+            let Some(summary) = proofs
+                .get(&header)
+                .and_then(|proof| proof.local_array_exit.as_ref())
+            else {
+                continue;
+            };
+            let Some(region) = LoopRegion::new(graph, header) else {
+                continue;
+            };
+            if checkpoint == region.header || !region.blocks.contains(&checkpoint) {
+                continue;
+            }
+            let Some(prefix) = region.iteration_prefix(graph, checkpoint, false) else {
+                continue;
+            };
+            // The private array is only written inside the loop. Its prefix
+            // contents are irrelevant to checks within the current iteration.
+            let facts = clauses
+                .iter()
+                .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+                .flat_map(|clause| &clause.properties)
+                .filter(|fact| fact.kind() == Some(PropertyKind::ValidNum))
+                .cloned()
+                .collect();
+            let mut abstract_graph = graph.clone();
+            for (block, successors) in prefix {
+                abstract_graph.cfg_block_mut(block).next = successors;
+            }
+            abstract_graph.refresh_scc();
+            let entry = LoopContractStep {
+                target: LoopProofTarget {
+                    def_id: graph.def_id(),
+                    header,
+                },
+                frame_entry: 0,
+                kind: LoopAnnotationKind::Invariant,
+                proved: true,
+                havoc: summary
+                    .havoc
+                    .iter()
+                    .copied()
+                    .filter(|&local| local != summary.iterator)
+                    .collect(),
+                buffers: Vec::new(),
+                facts,
+                initialized_array: None,
+                range_start: Some(summary.iterator),
+                exchange: None,
+                valued_exits: Vec::new(),
+            };
+            return Some((
+                abstract_graph,
+                Self {
+                    entry: Some(entry),
+                    preserve_entry: true,
+                    ..Self::default()
+                },
+            ));
         }
         // Start at an arbitrary header visit and replay just the part of this
         // iteration that can reach the operation, stopping before it executes.
@@ -194,6 +279,8 @@ impl<'tcx> LoopPlan<'tcx> {
                     havoc,
                     buffers,
                     facts,
+                    initialized_array: None,
+                    range_start: None,
                     exchange: None,
                     valued_exits: Vec::new(),
                 };
@@ -235,6 +322,65 @@ impl<'tcx> LoopPlan<'tcx> {
             let Some(proof) = proofs.get(&header) else {
                 continue;
             };
+            if (checkpoint.is_none()
+                || checkpoint == proof.initialized_array_at.map(BasicBlock::as_usize))
+                && let Some(summary) = &proof.local_array_exit
+            {
+                let exit = summary.block.as_usize();
+                let step = LoopContractStep {
+                    target: LoopProofTarget {
+                        def_id: graph.def_id(),
+                        header,
+                    },
+                    frame_entry: 0,
+                    kind: LoopAnnotationKind::Exit,
+                    proved: true,
+                    havoc: summary.havoc.clone(),
+                    buffers: Vec::new(),
+                    facts: Vec::new(),
+                    initialized_array: Some(summary.array),
+                    range_start: None,
+                    exchange: None,
+                    valued_exits: Vec::new(),
+                };
+                plan.exits.insert((header.as_usize(), exit), step);
+                abstract_graph
+                    .get_or_insert_with(|| graph.clone())
+                    .cfg_block_mut(header.as_usize())
+                    .next = [exit].into_iter().collect();
+                continue;
+            }
+            if checkpoint.is_none()
+                && let Some(summary) = &proof.cursor_exits
+            {
+                let candidates = cursor_exit_candidates(clauses);
+                let graph = abstract_graph.get_or_insert_with(|| graph.clone());
+                graph.cfg_block_mut(header.as_usize()).next =
+                    summary.facts.keys().copied().collect();
+                for (&exit, indices) in &summary.facts {
+                    let step = LoopContractStep {
+                        target: LoopProofTarget {
+                            def_id: graph.def_id(),
+                            header,
+                        },
+                        frame_entry: 0,
+                        kind: LoopAnnotationKind::Exit,
+                        proved: true,
+                        havoc: summary.havoc.clone(),
+                        buffers: Vec::new(),
+                        facts: indices
+                            .iter()
+                            .map(|&index| candidates[index].clone())
+                            .collect(),
+                        initialized_array: None,
+                        range_start: None,
+                        exchange: None,
+                        valued_exits: Vec::new(),
+                    };
+                    plan.exits.insert((header.as_usize(), exit), step);
+                }
+                continue;
+            }
             if checkpoint.is_none()
                 && let Some((exit, exchange)) = &proof.exchange
             {
@@ -249,6 +395,8 @@ impl<'tcx> LoopPlan<'tcx> {
                     havoc: Vec::new(),
                     buffers: Vec::new(),
                     facts: Vec::new(),
+                    initialized_array: None,
+                    range_start: None,
                     exchange: Some(exchange.clone()),
                     valued_exits: Vec::new(),
                 };
@@ -343,6 +491,8 @@ impl<'tcx> LoopPlan<'tcx> {
                 havoc,
                 buffers,
                 facts,
+                initialized_array: None,
+                range_start: None,
                 exchange: None,
                 valued_exits,
             };
@@ -651,6 +801,13 @@ fn block_outside_except(
     (!(inside && outside)).then_some(outside)
 }
 
+fn index_fact(fact: &Property<'_>) -> bool {
+    matches!(
+        fact.kind(),
+        Some(PropertyKind::IndicesInBound | PropertyKind::NonOverlapPrefix)
+    )
+}
+
 fn supported_facts<'tcx>(
     graph: &PathGraph<'tcx>,
     clauses: &[LoopAnnotation<'tcx>],
@@ -677,7 +834,11 @@ fn exit_candidates<'tcx>(
         .iter()
         .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
         .flat_map(|clause| &clause.properties)
-        .filter(|fact| numeric_fact(graph, fact) || init_buffer(fact, graph.cfg.body()).is_some())
+        .filter(|fact| {
+            numeric_fact(graph, fact)
+                || index_fact(fact)
+                || init_buffer(fact, graph.cfg.body()).is_some()
+        })
         .collect();
     let mut candidates = Vec::new();
     let mut seen = FxHashSet::default();
@@ -687,11 +848,22 @@ fn exit_candidates<'tcx>(
         }
     };
     for goal in exit_goals(clauses) {
-        if numeric_fact(graph, goal) || init_buffer(goal, graph.cfg.body()).is_some() {
+        if numeric_fact(graph, goal)
+            || index_fact(goal)
+            || init_buffer(goal, graph.cfg.body()).is_some()
+        {
             add(goal.clone());
         }
     }
     for &fact in &invariants {
+        if fact.kind() == Some(PropertyKind::IndicesInBound)
+            && let [array, length, _] = fact.args()
+        {
+            add(Property::new_atom(
+                PropertyKind::IndicesInBound,
+                vec![array.clone(), length.clone()],
+            ));
+        }
         let [PropertyArg::Predicates(predicates)] = fact.args() else {
             add(fact.clone());
             continue;
@@ -730,6 +902,29 @@ fn exit_candidates<'tcx>(
         }
     }
     candidates
+}
+
+/// Only whole-array facts can survive a summary that discards the cursor.
+fn cursor_exit_candidates<'tcx>(clauses: &[LoopAnnotation<'tcx>]) -> Vec<Property<'tcx>> {
+    clauses
+        .iter()
+        .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+        .flat_map(|clause| &clause.properties)
+        .filter_map(|fact| match (fact.kind()?, fact.args()) {
+            (PropertyKind::IndicesInBound, [array, length, _]) => Some(Property::new_atom(
+                PropertyKind::IndicesInBound,
+                vec![array.clone(), length.clone()],
+            )),
+            (PropertyKind::NonOverlapPrefix, [array, _]) => Some(Property::new_atom(
+                PropertyKind::NonOverlapPrefix,
+                vec![
+                    array.clone(),
+                    PropertyArg::Expr(ContractExpr::Len(Box::new(array.expr()?.clone()), None)),
+                ],
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 fn exit_goals<'a, 'tcx>(

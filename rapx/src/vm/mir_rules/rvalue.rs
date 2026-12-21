@@ -680,7 +680,14 @@ pub(crate) fn eval_cast<'tcx>(
             || matches!(target_ty.kind_ref(), TyKind::Adt(adt_def, _) if adt_def.is_struct()))
         && let Some(alloc_id) = src_val.provenance_alloc_id()
     {
-        state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0);
+        let root = state.alloc(state.root_alloc(alloc_id));
+        // A cast back to the slice's element type keeps its indexed storage.
+        // Creating a separate aggregate view would alias its fields to element zero.
+        if !matches!(root.kind, AllocKind::Slice { .. })
+            || root.element_ty.as_ty() != Some(*target_ty)
+        {
+            state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0);
+        }
     }
     // Array-to-slice coercion preserves the array length, including for ZSTs.
     let unsized_array_len = if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _))

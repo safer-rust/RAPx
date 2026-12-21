@@ -11,6 +11,7 @@ use crate::contract::{
 use crate::def_ids::{
     diagnostic_api,
     lang_api::{self, LangItem},
+    type_ids,
 };
 use itertools::Itertools;
 use rustc_hir::{
@@ -47,6 +48,7 @@ struct LoopHead<'hir> {
     source_span: Span,
     loop_id: HirId,
     index: Option<LoopIndex>,
+    iterator: Option<Local>,
 }
 
 /// Resolve one source loop once, regardless of its number of attributes or instances.
@@ -267,7 +269,8 @@ fn resolve_head<'hir>(
     }
     let body = tcx.optimized_mir(def_id);
     let (header, scope) = loop_header(body, expr.span).ok_or("no unique MIR loop header")?;
-    let index = for_loop.and_then(|(span, pattern, _)| loop_index(tcx, body, span, scope, pattern));
+    let iterator = for_loop.and_then(|(span, _, _)| loop_iterator(body, span, scope));
+    let index = for_loop.and_then(|(_, pattern, _)| loop_index(tcx, body, iterator?, pattern));
     Ok(LoopHead {
         header,
         scope,
@@ -276,6 +279,7 @@ fn resolve_head<'hir>(
         source_span: expr.span,
         loop_id: for_loop.map_or(expr.hir_id, |(_, _, id)| id),
         index,
+        iterator,
     })
 }
 
@@ -340,6 +344,40 @@ fn bind<'tcx>(
         }
         Err(format!("cannot resolve integer `{name}` at the loop head"))
     };
+    let prefix_integer = |term: &Expr| {
+        if let Expr::Call(call) = super::unparen(term)
+            && identifier(&call.func).is_ok_and(|name| name == "remaining")
+            && call.args.is_empty()
+        {
+            let Some(iterator) = head.iterator.filter(|&iterator| {
+                kind != LoopAnnotationKind::BreakExit
+                    && matches!(body.local_decls[iterator].ty.kind(), TyKind::Adt(adt, _)
+                        if type_ids::is_std_iter_or_itermut(adt.did()))
+            }) else {
+                return Err("remaining() needs a standard slice iterator at the loop head".into());
+            };
+            let place = ContractPlace::local(iterator.as_usize(), vec![]);
+            return Ok(ContractExpr::Len(
+                Box::new(ContractExpr::Place(place)),
+                None,
+            ));
+        }
+        integer(term)
+    };
+    let index_array = |array: &Expr| {
+        let name = identifier(array)?;
+        let id = local(&name)?.ok_or_else(|| format!("cannot resolve index array `{name}`"))?;
+        if !matches!(
+            body.local_decls[id].ty.peel_refs().kind(),
+            TyKind::Array(..)
+        ) {
+            return Err(format!("expected an index array for `{name}`"));
+        }
+        Ok(ContractExpr::Place(ContractPlace::local(
+            id.as_usize(),
+            vec![],
+        )))
+    };
     let comparison = |term: &Expr| {
         let Expr::Binary(cmp) = super::unparen(term) else {
             return Err("expected an integer comparison".to_owned());
@@ -380,6 +418,44 @@ fn bind<'tcx>(
             };
             match identifier(&call.func)?.as_str() {
                 "ValidNum" if call.args.len() == 1 => comparison(&call.args[0]),
+                "IndicesInBound" => {
+                    let [array, length] = call.args.iter().collect::<Vec<_>>()[..] else {
+                        return Err("expected IndicesInBound(indices, len)".into());
+                    };
+                    let (array, prefix) = super::super::builder::index_array_prefix(array)
+                        .ok_or("expected an index array or a half-open prefix")?;
+                    let mut args = vec![
+                        PropertyArg::Expr(index_array(array)?),
+                        PropertyArg::Expr(integer(length)?),
+                    ];
+                    if let Some(prefix) = prefix {
+                        args.push(PropertyArg::Expr(integer(prefix)?));
+                    }
+                    Ok(Property::new_atom(PropertyKind::IndicesInBound, args))
+                }
+                "NonOverlap" => {
+                    let args = call.args.iter().collect::<Vec<_>>();
+                    let [first, tail @ ..] = args.as_slice() else {
+                        return Err("expected NonOverlap(indices[..count])".into());
+                    };
+                    let (array, Some(prefix)) = super::super::builder::index_array_prefix(first)
+                        .ok_or("expected an index array prefix in NonOverlap")?
+                    else {
+                        return Err("expected an index array prefix in NonOverlap".into());
+                    };
+                    let target = index_array(array)?;
+                    let count = bind_comparison_operand(prefix, &prefix_integer)?;
+                    let mut args =
+                        vec![PropertyArg::Expr(target.clone()), PropertyArg::Expr(count)];
+                    match tail {
+                        [] => {}
+                        [Expr::Index(element)] if index_array(&element.expr)? == target => {
+                            args.push(PropertyArg::Expr(integer(&element.index)?));
+                        }
+                        _ => return Err("expected an element of the same index array".into()),
+                    }
+                    Ok(Property::new_atom(PropertyKind::NonOverlapPrefix, args))
+                }
                 "Swapped" if kind == LoopAnnotationKind::Exit => {
                     let (left, right, count) = call
                         .args
@@ -478,10 +554,14 @@ fn bind_comparison_operand<'tcx>(
 ) -> Result<ContractExpr<'tcx>, String> {
     let expr = super::unparen(expr);
     if let Expr::Binary(binary) = expr
-        && matches!(binary.op, syn::BinOp::Add(_))
+        && let Some(op) = match binary.op {
+            syn::BinOp::Add(_) => Some(BinOp::Add),
+            syn::BinOp::Sub(_) => Some(BinOp::Sub),
+            _ => None,
+        }
     {
         return Ok(ContractExpr::Binary {
-            op: BinOp::Add,
+            op,
             lhs: Box::new(bind_comparison_operand(&binary.left, bind_integer)?),
             rhs: Box::new(bind_comparison_operand(&binary.right, bind_integer)?),
         });
@@ -561,15 +641,8 @@ fn loop_header(body: &Body<'_>, span: Span) -> Option<(BasicBlock, SourceScope)>
 
 /// Use declaration spans rather than the generated name "iter", which is shared
 /// by every desugared for-loop, including nested ones.
-fn loop_index<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    iterator_span: Span,
-    scope: SourceScope,
-    pattern: &Pat<'_>,
-) -> Option<LoopIndex> {
-    let iterator = body
-        .var_debug_info
+fn loop_iterator(body: &Body<'_>, iterator_span: Span, scope: SourceScope) -> Option<Local> {
+    body.var_debug_info
         .iter()
         .filter(|info| info.source_info.scope == scope && info.source_info.span == iterator_span)
         .filter_map(|info| match info.value {
@@ -577,7 +650,15 @@ fn loop_index<'tcx>(
             _ => None,
         })
         .exactly_one()
-        .ok()?;
+        .ok()
+}
+
+fn loop_index<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    iterator: Local,
+    pattern: &Pat<'_>,
+) -> Option<LoopIndex> {
     let TyKind::Adt(adt, args) = body.local_decls[iterator].ty.kind() else {
         return None;
     };

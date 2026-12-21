@@ -43,6 +43,13 @@ fn instantiated_body<'tcx>(
         .ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoragePolicy {
+    Preserve,
+    Reborrow,
+    Private,
+}
+
 /// Inspect the blocks that can reach a normal or unwind exit. Unsafe calls
 /// still require their own checkpoint proofs.
 pub(crate) fn call_preserves_storage<'tcx>(
@@ -51,8 +58,52 @@ pub(crate) fn call_preserves_storage<'tcx>(
     func: &Operand<'tcx>,
 ) -> bool {
     let env = typing_env_post_analysis(tcx, caller);
-    inspect_call(tcx, env, func, &[], false, true, &mut FxHashSet::default())
-        || scalar_call_uses_only_local_storage(tcx, caller, func)
+    inspect_call(
+        tcx,
+        env,
+        func,
+        &[],
+        StoragePolicy::Preserve,
+        true,
+        &mut FxHashSet::default(),
+    ) || scalar_call_uses_only_local_storage(tcx, caller, func)
+}
+
+/// Inspect only effects that can reach the call's normal continuation.
+pub(crate) fn call_preserves_storage_on_return<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    func: &Operand<'tcx>,
+) -> bool {
+    let env = typing_env_post_analysis(tcx, caller);
+    inspect_call(
+        tcx,
+        env,
+        func,
+        &[],
+        StoragePolicy::Preserve,
+        false,
+        &mut FxHashSet::default(),
+    ) || scalar_call_uses_only_local_storage(tcx, caller, func)
+}
+
+/// A normal-returning call may derive mutable references without writing
+/// through them. This checks storage effects, not borrow validity.
+pub(crate) fn call_reborrows_without_writing<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> bool {
+    inspect_call(
+        tcx,
+        typing_env_post_analysis(tcx, caller),
+        func,
+        args,
+        StoragePolicy::Reborrow,
+        false,
+        &mut FxHashSet::default(),
+    ) || scalar_call_uses_only_local_storage(tcx, caller, func)
 }
 
 pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
@@ -74,7 +125,7 @@ pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
             tcx,
             env,
             &body,
-            true,
+            StoragePolicy::Private,
             true,
             &mut [instance].into_iter().collect(),
         )
@@ -85,7 +136,7 @@ fn inspect_call<'tcx>(
     env: TypingEnv<'tcx>,
     func: &Operand<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
-    private: bool,
+    policy: StoragePolicy,
     may_unwind: bool,
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
@@ -106,10 +157,13 @@ fn inspect_call<'tcx>(
             | "abort_immediate"
             | "assert_inhabited"
             | "select_unpredictable" => true,
-            "caller_location" => !private,
+            "caller_location" => policy != StoragePolicy::Private,
+            "offset" | "arith_offset" | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
+                policy == StoragePolicy::Reborrow
+            }
             // Runtime verification follows the runtime callback of the intrinsic.
             "const_eval_select" => args.get(2).is_some_and(|runtime| {
-                inspect_call(tcx, env, &runtime.node, &[], private, may_unwind, stack)
+                inspect_call(tcx, env, &runtime.node, &[], policy, may_unwind, stack)
             }),
             _ => false,
         };
@@ -117,18 +171,18 @@ fn inspect_call<'tcx>(
     let Some(instance) = resolve(tcx, env, func) else {
         return false;
     };
-    inspect_instance(tcx, env, instance, private, may_unwind, stack)
+    inspect_instance(tcx, env, instance, policy, may_unwind, stack)
 }
 
 fn inspect_instance<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
     instance: Instance<'tcx>,
-    private: bool,
+    policy: StoragePolicy,
     may_unwind: bool,
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
-    if private
+    if policy == StoragePolicy::Private
         && matches!(
             instance.def,
             InstanceKind::Shim(ShimKind::DropGlue(_, None))
@@ -139,7 +193,9 @@ fn inspect_instance<'tcx>(
     if stack.len() == MAX_CALL_DEPTH || !stack.insert(instance) {
         return false;
     }
-    let body = if private && matches!(instance.def, InstanceKind::Shim(ShimKind::DropGlue(..))) {
+    let body = if policy == StoragePolicy::Private
+        && matches!(instance.def, InstanceKind::Shim(ShimKind::DropGlue(..)))
+    {
         instance
             .try_instantiate_mir_and_normalize_erasing_regions(
                 tcx,
@@ -152,7 +208,7 @@ fn inspect_instance<'tcx>(
     };
     let proved = body
         .as_ref()
-        .is_some_and(|body| inspect_body(tcx, env, body, private, may_unwind, stack));
+        .is_some_and(|body| inspect_body(tcx, env, body, policy, may_unwind, stack));
     stack.remove(&instance);
     proved
 }
@@ -161,11 +217,11 @@ fn inspect_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
     body: &Body<'tcx>,
-    private: bool,
+    policy: StoragePolicy,
     may_unwind: bool,
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
-    if private {
+    if policy == StoragePolicy::Private {
         let mut external = ExternalConstant(false);
         external.visit_body(body);
         if external.0 {
@@ -186,7 +242,7 @@ fn inspect_body<'tcx>(
                         .any(|projection| matches!(projection, ProjectionElem::Deref))
                         && match &assign.1 {
                             Rvalue::Ref(_, BorrowKind::Mut { .. }, place) => {
-                                private
+                                policy != StoragePolicy::Preserve
                                     || !place.projection.iter().any(|projection| {
                                         matches!(projection, ProjectionElem::Deref)
                                     })
@@ -207,7 +263,7 @@ fn inspect_body<'tcx>(
                                 ..,
                             ) => true,
                             Rvalue::Cast(CastKind::Transmute, _, ty) => {
-                                !private || ty.is_integral() || ty.is_bool()
+                                policy != StoragePolicy::Private || ty.is_integral() || ty.is_bool()
                             }
                             _ => false,
                         }
@@ -243,7 +299,7 @@ fn inspect_body<'tcx>(
                             env,
                             func,
                             args,
-                            private,
+                            policy,
                             call_may_unwind(*unwind, may_unwind),
                             stack,
                         )
@@ -251,7 +307,7 @@ fn inspect_body<'tcx>(
                 TerminatorKind::Drop { place, unwind, .. } => {
                     let ty = place.ty(&body.local_decls, tcx).ty;
                     if !ty.needs_drop(tcx, env) {
-                        private || place.as_local().is_some()
+                        policy == StoragePolicy::Private || place.as_local().is_some()
                     } else {
                         let drop =
                             tcx.lang_items()
@@ -266,13 +322,13 @@ fn inspect_body<'tcx>(
                                     .ok()
                                     .flatten()
                                 });
-                        private
+                        policy == StoragePolicy::Private
                             && drop.is_some_and(|drop| {
                                 inspect_instance(
                                     tcx,
                                     env,
                                     drop,
-                                    true,
+                                    StoragePolicy::Private,
                                     call_may_unwind(*unwind, may_unwind),
                                     stack,
                                 )

@@ -39,6 +39,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         &mut self,
         target: &LoopProofTarget,
         invariants: &[Property<'tcx>],
+        export_exit: bool,
     ) -> Option<LoopProofStatus> {
         let ty = self.graph.tcx().types.usize;
         let range = RangeIterator::recognize(self.graph, target.header)?;
@@ -130,6 +131,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 init,
                 self.path_limit,
                 self.cache.budget,
+                export_exit,
             )?),
         };
         set_start(&mut state, start);
@@ -164,19 +166,22 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 );
             }
         }
-        let initialized_array_at = array_exit.map(|(block, property)| {
-            self.record(
-                target,
-                "normal exit",
-                "initialized array prefix".into(),
-                &property,
-                CheckResult::ProvedByRule,
-            );
-            block
-        });
+        let (initialized_array_at, local_array_exit, exact_range) =
+            array_exit.map_or((None, None, None), |proof| {
+                self.record(
+                    target,
+                    "normal exit",
+                    "initialized array prefix".into(),
+                    &proof.property,
+                    CheckResult::ProvedByRule,
+                );
+                (Some(proof.checkpoint), proof.summary, proof.exact_range)
+            });
         Some(LoopProofStatus {
             invariant: true,
             initialized_array_at,
+            local_array_exit,
+            exact_range,
             ..LoopProofStatus::default()
         })
     }

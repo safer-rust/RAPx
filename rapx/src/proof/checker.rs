@@ -60,6 +60,16 @@ pub(crate) const PROPERTY_RULES: &[PropertyRule] = &[
         apply: PropertyChecker::check_in_bound,
     },
     PropertyRule {
+        name: "indices_in_bound",
+        kind: PropertyKind::IndicesInBound,
+        apply: PropertyChecker::check_index_contract,
+    },
+    PropertyRule {
+        name: "non_overlap_prefix",
+        kind: PropertyKind::NonOverlapPrefix,
+        apply: PropertyChecker::check_index_contract,
+    },
+    PropertyRule {
         name: "slice_offset",
         kind: PropertyKind::SliceOffset,
         apply: PropertyChecker::check_slice_offset,

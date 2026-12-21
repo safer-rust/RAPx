@@ -258,8 +258,10 @@ pub(crate) enum PropertyKind {
     NonNull,
     Allocated,
     InBound,
+    IndicesInBound,
     SliceOffset,
     NonOverlap,
+    NonOverlapPrefix,
     ValidNum,
     ValidString,
     ValidCStr,
@@ -544,6 +546,19 @@ impl<'tcx> Property<'tcx> {
                 }
             }
         }
+    }
+
+    pub(crate) fn index_array_bound(&self) -> Option<Self> {
+        let [PropertyArg::ForEach(ContractExpr::IndexAccess { slice, index })] = self.args() else {
+            return None;
+        };
+        Some(Self::new_atom(
+            PropertyKind::IndicesInBound,
+            vec![
+                PropertyArg::Expr(index.as_ref().clone()),
+                PropertyArg::Expr(ContractExpr::Len(slice.clone(), None)),
+            ],
+        ))
     }
 
     pub(crate) fn for_each(&self) -> Option<&PlaceBase> {

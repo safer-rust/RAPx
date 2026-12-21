@@ -252,6 +252,34 @@ impl<'tcx> Property<'tcx> {
             }
         };
 
+        if self.kind() == Some(PropertyKind::NonOverlapPrefix)
+            && let [array, prefix, tail @ ..] = self.args()
+        {
+            let display =
+                |arg: &PropertyArg<'tcx>| arg.display_for_report(tcx, struct_def_id, fn_def_id);
+            let (array, prefix) = (display(array), display(prefix));
+            return match tail {
+                [other] => format!(
+                    "NonOverlap({array}[..{prefix}], {array}[{}])",
+                    display(other)
+                ),
+                _ => format!("NonOverlap({array}[..{prefix}])"),
+            };
+        }
+
+        if self.kind() == Some(PropertyKind::IndicesInBound)
+            && let [array, length, prefix] = self.args()
+        {
+            let display =
+                |arg: &PropertyArg<'tcx>| arg.display_for_report(tcx, struct_def_id, fn_def_id);
+            return format!(
+                "{kind_str}({}[..{}], {})",
+                display(array),
+                display(prefix),
+                display(length)
+            );
+        }
+
         if matches!(self.kind(), Some(PropertyKind::InBound))
             && let Some(ContractExpr::IndexAccess { slice, index }) =
                 self.args().first().and_then(PropertyArg::expr)

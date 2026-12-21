@@ -172,9 +172,17 @@ impl<'tcx> VmExecutor<'tcx> {
             .current_frame
             .local_alloc
             .insert(local, alloc_id);
-        let count = len_term
-            .as_u64()
-            .map_or(ARRAY_LENGTH_LIMIT, |len| len as usize);
+        // Symbolic index arrays use one snapshot for the whole input.
+        let count = len_term.as_u64().map_or_else(
+            || {
+                if elem_ty.is_usize() {
+                    0
+                } else {
+                    ARRAY_LENGTH_LIMIT
+                }
+            },
+            |len| len as usize,
+        );
         let elements = self.materialize_array_elements(local, *elem_ty, count);
         // Like a byte-array aggregate, a byte array also keeps its bytes.
         if mir_utils::is_u8_array_or_slice(ty) {
@@ -196,7 +204,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     init: true,
                     ..Default::default()
                 },
-                source: ValueSource::None,
+                source: if elem_ty.is_usize() {
+                    ValueSource::IndexArrayInput(alloc_id)
+                } else {
+                    ValueSource::None
+                },
             },
         );
     }

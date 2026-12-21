@@ -49,6 +49,10 @@ pub(crate) struct LoopContractStep<'tcx> {
     /// Mutable buffer parameters whose backing contents the loop may change.
     pub(crate) buffers: Vec<Local>,
     pub(crate) facts: Vec<Property<'tcx>>,
+    /// A private local array proved fully initialized on this exit.
+    pub(crate) initialized_array: Option<Local>,
+    /// The private range iterator whose start is fresh at an arbitrary visit.
+    pub(crate) range_start: Option<Local>,
     pub(crate) exchange: Option<LoopRangeExchange>,
     pub(crate) valued_exits: Vec<ValuedLoopExit<'tcx>>,
 }

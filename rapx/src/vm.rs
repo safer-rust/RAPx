@@ -35,7 +35,7 @@ mod value;
 pub(crate) use contract::call_arg_binding;
 pub(crate) use frame::InstantiatedBody;
 pub(crate) use integer::u128_term;
-pub(crate) use iterator::ByteOrder;
+pub(crate) use iterator::{ByteOrder, CursorStorage, SliceCursor};
 pub(crate) use range_exchange::is_byte_exchange_body;
 pub(crate) use relevant_item::{
     LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, RelevantItem, ValuedLoopExit,

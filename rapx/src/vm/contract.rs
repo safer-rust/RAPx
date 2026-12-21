@@ -174,7 +174,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Materialize an assumed typed prefix on its backing buffer. Validate
     /// the range against the reference's length and the backing allocation.
-    pub(super) fn assume_loop_initialized_prefix(&mut self, property: &Property<'tcx>) -> bool {
+    pub(crate) fn assume_loop_initialized_prefix(&mut self, property: &Property<'tcx>) -> bool {
         let Some((value, ty, count)) = self.init_postcondition_range(property) else {
             return false;
         };
@@ -382,6 +382,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 // `in_bounds` flag (which only covers `count == 1`).
                 if property.try_type_arg_at(1).is_some() && property.for_each().is_none() {
                     self.assert_allocated_fact(property);
+                }
+            }
+            PropertyKind::IndicesInBound | PropertyKind::NonOverlapPrefix => {
+                if let Some(condition) = self.index_contract_condition(property, None) {
+                    self.push_path_constraint(condition);
                 }
             }
             PropertyKind::NonOverlap => self.assert_non_overlap_indices(property),
@@ -1688,11 +1693,11 @@ impl<'tcx> VmExecutor<'tcx> {
                         return Some(result);
                     }
                 }
-                if self.is_local_adt_receiver(&val) {
-                    return None;
-                }
                 if let Some(term) = local.and_then(|local| self.std_slice_iter_len(local)) {
                     return Some(term);
+                }
+                if self.is_local_adt_receiver(&val) {
+                    return None;
                 }
                 self.len_from_value(&val)
             }

@@ -52,6 +52,12 @@ impl RelevantPlaces {
                 .local()
                 .is_some_and(|local| step.havoc.contains(&local))
         });
+        if let Some(local) = step.initialized_array {
+            self.insert_local(local);
+        }
+        if let Some(iterator) = step.range_start {
+            self.insert_local(iterator);
+        }
         for &local in &step.buffers {
             self.insert_local(local);
         }

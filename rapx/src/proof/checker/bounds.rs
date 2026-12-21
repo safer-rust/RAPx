@@ -7,7 +7,9 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::type_invariants::{HeldReference, held_references, must_not_overlap};
-use crate::contract::{BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, RelOp};
+use crate::contract::{
+    BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,
+};
 use crate::def_ids::type_ids;
 use crate::proof::alias::references_overlap;
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -106,6 +108,20 @@ impl PropertyChecker {
         }
     }
 
+    pub(super) fn check_index_contract<'tcx>(
+        &self,
+        state: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> CheckResult {
+        let Some(condition) = state.index_contract_condition(property, Some(query)) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let solver = Solver::new();
+        state.assert_path_constraints(&solver);
+        crate::proof::query::check_negated(&solver, &condition.not())
+    }
+
     pub(super) fn check_in_bound<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -113,6 +129,9 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         let solver = Solver::new();
+        if let Some(bound) = property.index_array_bound() {
+            return self.check_index_contract(vm_state, query, &bound);
+        }
         if property.for_each().is_some() {
             return CheckResult::ProvedByRule;
         }
@@ -726,9 +745,23 @@ impl PropertyChecker {
             && mir_utils::eval_array_len(vm_state.tcx, len).is_none()
         {
             // Fewer than two elements do not overlap.
-            vm_state
-                .path_implies(&vm_state.const_len_term(len).lt(&vm_state.int(2)))
-                .then(Vec::new)
+            if vm_state.path_implies(&vm_state.const_len_term(len).lt(&vm_state.int(2))) {
+                return CheckResult::ProvedByRule;
+            }
+            let array = ContractExpr::Place(place.clone());
+            let disjoint = Property::new_atom(
+                PropertyKind::NonOverlapPrefix,
+                vec![
+                    PropertyArg::Expr(array.clone()),
+                    PropertyArg::Expr(ContractExpr::Len(Box::new(array), None)),
+                ],
+            );
+            // The symbolic array model can establish disjointness. A model
+            // with overlap still needs a concrete replay to confirm it.
+            return match self.check_index_contract(vm_state, query, &disjoint) {
+                CheckResult::Failed => CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+                result => result,
+            };
         } else {
             vm_state.index_pair_overlaps(local)
         };
