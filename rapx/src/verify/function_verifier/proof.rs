@@ -10,7 +10,12 @@ use rustc_middle::{
     ty::TyCtxt,
 };
 
-use crate::analysis::path::PathTree;
+use crate::analysis::alias::hazard::{self, SliceUse, SliceWriteOverlap};
+use crate::analysis::dataflow::{call_read, mir_effects};
+use crate::analysis::path::{
+    PathTree,
+    graph::{PathEnumerator, PathGraph},
+};
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
 use crate::def_ids;
 use crate::proof::{
@@ -204,6 +209,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     continue;
                 }
                 let header = self.range_header(checkpoint, &goal.path);
+                let prefix = goal.path.blocks.clone();
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
                 if let Some(header) = header
                     && !cache
@@ -245,6 +251,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     cache,
                     checkpoint,
                     &goal,
+                    &prefix,
                     deref_position,
                     &selected,
                     &bound,
@@ -268,6 +275,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         cache,
                         checkpoint,
                         &goal,
+                        &prefix,
                         deref_position,
                         &unproved,
                         &unproved_bound,
@@ -299,6 +307,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         goal: &ProofGoal<'tcx>,
+        prefix: &[usize],
         deref_position: Option<usize>,
         selected: &[(usize, &&Property<'tcx>)],
         bound: &[Property<'tcx>],
@@ -309,6 +318,20 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         if budget.expired() {
             return Vec::new();
         }
+        let slice_alias = if selected
+            .iter()
+            .any(|(_, property)| property.kind() == Some(PropertyKind::Alias))
+        {
+            self.check_slice_continuations(
+                cache,
+                checkpoint,
+                prefix,
+                &goal.entry_facts,
+                conditional,
+            )
+        } else {
+            CheckResult::ProvedByRule
+        };
         let query = checkpoint.query_context(self.tcx);
         let split = deref_position.unwrap_or(goal.items.len());
         let pre_goal = ProofGoal {
@@ -363,10 +386,285 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     Some(states) if post_deref => states,
                     _ => cached,
                 };
-                Self::check_cached_states(states, &query, bound_property, budget)
-                    .map(|result| (*index, result))
+                let result = Self::check_cached_states(states, &query, bound_property, budget)?;
+                let result = if property.kind() == Some(PropertyKind::Alias) {
+                    result.and(slice_alias.clone())
+                } else {
+                    result
+                };
+                Some((*index, result))
             })
             .collect()
+    }
+
+    /// Validate slice write candidates on continuations of the current proof prefix.
+    fn check_slice_continuations(
+        &self,
+        cache: &mut VmCache<'tcx>,
+        checkpoint: &Checkpoint<'tcx>,
+        prefix: &[usize],
+        entry_facts: &[Property<'tcx>],
+        conditional: bool,
+    ) -> CheckResult {
+        let budget = cache.budget;
+        let caller = checkpoint.caller;
+        let body = self.tcx.optimized_mir(caller);
+        let Some(destination) = checkpoint.destination.filter(|_| {
+            checkpoint.kind == CheckpointKind::UnsafeCall
+                && checkpoint.stmt_index == body.basic_blocks[checkpoint.block].statements.len()
+                && hazard::is_raw_slice_call(self.tcx, body, checkpoint.block)
+        }) else {
+            return CheckResult::ProvedByRule;
+        };
+        let Some(&site) = prefix.last() else {
+            return CheckResult::ProvedByRule;
+        };
+        let tree = &self.path_tree;
+        let frame = site - checkpoint.block.as_usize();
+        let unknown = || {
+            CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![
+                "could not confirm a possible write while the slice is live".into(),
+            ]))
+        };
+        let frame_block = |&id: &usize| {
+            let (def_id, block) = tree.block_fn_of(id).unwrap_or((caller, id));
+            (def_id == caller && id - block == frame).then(|| BasicBlock::from_usize(block))
+        };
+        let Some(call_index) = prefix.iter().filter_map(frame_block).count().checked_sub(1) else {
+            return unknown();
+        };
+        let mut replayed = crate::compat::FxHashSet::default();
+        let mut checked_calls = crate::compat::FxHashSet::default();
+        let mut result = CheckResult::ProvedByRule;
+        for path in tree.iter().filter(|path| path.starts_with(prefix)) {
+            if budget.expired() {
+                return unknown();
+            }
+            let caller_path: Vec<_> = path
+                .iter()
+                .enumerate()
+                .filter_map(|(position, id)| Some((position, frame_block(id)?)))
+                .collect();
+            if caller_path
+                .iter()
+                .any(|&(_, block)| body.basic_blocks.get(block).is_none())
+            {
+                result = unknown();
+                continue;
+            }
+            let mut uses = Vec::new();
+            for (site, overlap) in hazard::slice_write_candidates(
+                self.tcx,
+                caller,
+                body,
+                &caller_path,
+                call_index,
+                destination,
+            ) {
+                match site {
+                    SliceUse::Local(position, statement) => {
+                        uses.push((path[..=position].to_vec(), statement, overlap));
+                    }
+                    SliceUse::Call {
+                        position,
+                        callee,
+                        view_args,
+                    } => {
+                        let caller_prefix = &path[..=position];
+                        if !checked_calls.insert((
+                            caller_prefix.to_vec(),
+                            overlap,
+                            view_args.clone(),
+                        )) {
+                            continue;
+                        }
+                        let (reads, covered) =
+                            self.slice_read_prefixes(caller_prefix, callee, &view_args, budget);
+                        uses.extend(reads.into_iter().map(|(path, stmt)| (path, stmt, overlap)));
+                        if !covered {
+                            let block = frame_block(&path[position]).unwrap();
+                            uses.push((
+                                caller_prefix.to_vec(),
+                                body.basic_blocks[block].statements.len(),
+                                SliceWriteOverlap::Unresolved,
+                            ));
+                        }
+                    }
+                }
+            }
+            for (path, use_statement, overlap) in uses {
+                if !replayed.insert((path.clone(), use_statement, overlap)) {
+                    continue;
+                }
+                let end = path.len() - 1;
+                let mut items = Vec::new();
+                for index in 0..=end {
+                    let global = path[index];
+                    let (def_id, local) = tree.block_fn_of(global).unwrap_or((caller, global));
+                    let block = BasicBlock::from_usize(local);
+                    let body = self
+                        .slicer
+                        .body_for_entry(global - local)
+                        .map(|entry| entry.body)
+                        .unwrap_or_else(|| self.slicer.body_for(def_id));
+                    let statements = if index == end {
+                        use_statement
+                    } else {
+                        body.basic_blocks[block].statements.len()
+                    };
+                    items.extend((0..statements).map(|stmt_index| RelevantItem::Statement {
+                        def_id,
+                        block,
+                        global_block: Some(global),
+                        stmt_index,
+                    }));
+                    if index < end && !tree.is_inlined_call_edge(global, path[index + 1]) {
+                        let next = path[index + 1];
+                        let (next_fn, next_block) =
+                            tree.block_fn_of(next).unwrap_or((caller, next));
+                        let switch_succ = (next_fn == def_id
+                            && next - next_block == global - local)
+                            .then(|| BasicBlock::from_usize(next_block));
+                        items.push(RelevantItem::Terminator {
+                            def_id,
+                            block,
+                            global_block: Some(global),
+                            switch_succ,
+                        });
+                    }
+                }
+                let goal = ProofGoal {
+                    items: self.inject_inline_boundaries(items, tree),
+                    entry_facts: entry_facts.to_vec(),
+                };
+                let cached = if conditional {
+                    cache.conditional_states_for(goal)
+                } else {
+                    cache.states_for(goal)
+                };
+                if budget.expired() {
+                    return unknown();
+                }
+                for (state, _) in cached.iter() {
+                    let solver = z3::Solver::new();
+                    state.assert_query_constraints(&solver);
+                    let confirmed = match overlap {
+                        SliceWriteOverlap::Confirmed => true,
+                        SliceWriteOverlap::Unresolved => false,
+                        SliceWriteOverlap::NonEmptySlice => state
+                            .local_value(destination)
+                            .and_then(|view| view.slice_metadata_len())
+                            .is_some_and(|len| {
+                                solver.assert(len.gt(0));
+                                true
+                            }),
+                    };
+                    match crate::vm::solver::check_inline(&solver) {
+                        z3::SatResult::Unsat => {}
+                        z3::SatResult::Sat
+                            if state.execution_status()
+                                == crate::vm::outcome::ExecutionStatus::Complete =>
+                        {
+                            if confirmed {
+                                return CheckResult::Failed;
+                            }
+                            result = CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+                        }
+                        z3::SatResult::Unknown => {
+                            result = CheckResult::Unknown(UnknownReason::from_solver(&solver));
+                        }
+                        z3::SatResult::Sat => {
+                            let diagnostics = state.diagnostics();
+                            let mut effects: Vec<_> =
+                                diagnostics.unsupported_effects().iter().cloned().collect();
+                            effects.extend(diagnostics.unsupported_details().iter().cloned());
+                            effects.sort();
+                            effects.dedup();
+                            result = if effects.is_empty() {
+                                CheckResult::Unknown(UnknownReason::IncompleteInline)
+                            } else {
+                                CheckResult::Unknown(UnknownReason::UnsupportedEffect(effects))
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Enumerate callee prefixes independently of whether the call returns.
+    fn slice_read_prefixes(
+        &self,
+        caller_prefix: &[usize],
+        callee: DefId,
+        view_args: &[usize],
+        budget: crate::limit::TargetTimeBudget,
+    ) -> (Vec<(Vec<usize>, usize)>, bool) {
+        let tree = &self.path_tree;
+        let call = *caller_prefix.last().unwrap();
+        let Some(entry) = tree
+            .block_fns()
+            .iter()
+            .enumerate()
+            .find_map(|(entry, &owner)| {
+                (owner == (callee, 0) && tree.is_inlined_call_edge(call, entry)).then_some(entry)
+            })
+        else {
+            return (Vec::new(), false);
+        };
+        let body = self
+            .slicer
+            .body_for_entry(entry)
+            .map(|body| body.body)
+            .unwrap_or_else(|| self.slicer.body_for(callee));
+        let bindings = mir_utils::LocalBindings::collect(body);
+        let reads_view = |statement: &rustc_middle::mir::Statement<'tcx>| {
+            call_read::slice_element_read_arg(self.tcx, body, statement, &bindings)
+                .is_some_and(|arg| view_args.contains(&arg))
+        };
+        let read_blocks: crate::compat::FxHashMap<_, _> = body
+            .basic_blocks
+            .iter_enumerated()
+            .filter_map(|(block, data)| {
+                data.statements
+                    .iter()
+                    .position(reads_view)
+                    .map(|stmt| (block.as_usize(), stmt))
+            })
+            .collect();
+        let covered = mir_effects::referent_access_is_covered(self.tcx, callee, body, &|stmt| {
+            reads_view(stmt) || call_read::shared_ref_copy(self.tcx, body, stmt).is_some()
+        });
+        if read_blocks.is_empty() {
+            return (Vec::new(), covered);
+        }
+
+        let mut graph = PathGraph::new_with_body(self.tcx, callee, body);
+        graph.find_scc();
+        let paths = PathEnumerator::new(&graph, true)
+            .with_time_budget(Some(budget))
+            .with_coverage_targets(read_blocks.keys().copied())
+            .enumerate_paths();
+        let mut seen = crate::compat::FxHashSet::default();
+        let mut reads = Vec::new();
+        let mut unique = crate::compat::FxHashSet::default();
+        for path in paths.iter() {
+            for (index, block) in path.iter().enumerate() {
+                let Some(&statement) = read_blocks.get(block) else {
+                    continue;
+                };
+                seen.insert(*block);
+                if unique.insert(path[..=index].to_vec()) {
+                    let mut prefix = caller_prefix.to_vec();
+                    prefix.extend(path[..=index].iter().map(|block| entry + block));
+                    reads.push((prefix, statement));
+                }
+            }
+        }
+        let complete =
+            !paths.is_truncated() && !paths.is_loop_bounded() && seen.len() == read_blocks.len();
+        (reads, covered && complete)
     }
 
     /// Use the abstract index only when it proves every numeric obligation.

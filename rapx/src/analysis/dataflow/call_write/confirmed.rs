@@ -1,6 +1,9 @@
 //! Write effects supported by the concrete call arguments and every surviving return path.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -15,11 +18,14 @@ use rustc_middle::{
 
 use crate::{
     compat::{MirTerminatorExt as _, Spanned, typing_env_post_analysis},
-    def_ids::diagnostic_api,
+    def_ids::{self, diagnostic_api},
     util::mir_utils,
 };
 
 use super::{PathGraph, WriteBody, enumerate_write_paths, path_ends_in_return, pointer_copy};
+
+/// The guaranteed byte count written from the address of each argument.
+type WriteSizes = HashMap<usize, i128>;
 
 #[derive(Clone, Copy)]
 enum Value {
@@ -35,19 +41,16 @@ impl Value {
             _ => None,
         }
     }
-
-    fn is_positive(self) -> bool {
-        matches!(self, Self::Scalar(1..))
-    }
 }
 
-pub(crate) fn nonempty_call_write_args<'tcx>(
+pub(crate) fn nonempty_call_writes<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     body: &Body<'tcx>,
     func: &Operand<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
-) -> HashSet<usize> {
+    known_count: impl Fn(&Operand<'tcx>) -> Option<u128>,
+) -> WriteSizes {
     let env = typing_env_post_analysis(tcx, caller);
     let values: Vec<_> = args
         .iter()
@@ -55,6 +58,8 @@ pub(crate) fn nonempty_call_write_args<'tcx>(
         .map(|(index, arg)| {
             if arg.node.ty(body, tcx).is_raw_ptr() {
                 Value::Address(index)
+            } else if let Some(value) = known_count(&arg.node) {
+                Value::Scalar(value)
             } else {
                 operand_value(tcx, env, &[], &arg.node)
             }
@@ -71,46 +76,45 @@ fn call_writes<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     values: &[Value],
     depth: usize,
-) -> HashSet<usize> {
+) -> WriteSizes {
     let Some(callee) = mir_utils::dep_callee_def_id(func) else {
-        return HashSet::new();
+        return WriteSizes::new();
     };
     let env = typing_env_post_analysis(tcx, caller);
-    let positive_count = values.get(2).copied().is_some_and(Value::is_positive);
+    let count = values.get(2).and_then(|value| value.scalar());
     let result = if let Some(flow) = pointer_copy::direct_copy_flow(tcx, callee) {
-        positive_count.then_some(flow.destination_arg)
+        count.map(|count| (flow.destination_arg, count))
+    } else if def_ids::is_ptr_write_bytes(tcx, callee) {
+        count.map(|count| (0, count))
     } else if diagnostic_api::is_ptr_write(tcx, callee) {
-        let byte_count = tcx
-            .get_diagnostic_name(callee)
-            .is_some_and(|name| name.as_str() == "ptr_write_bytes");
-        (!byte_count || positive_count).then_some(0)
+        Some((0, 1))
     } else {
         if depth == 0
             || !values
                 .iter()
                 .any(|value| matches!(value, Value::Address(_)))
         {
-            return HashSet::new();
+            return WriteSizes::new();
         }
         let Some(callee) = WriteBody::resolve(tcx, caller, func, false) else {
-            return HashSet::new();
+            return WriteSizes::new();
         };
         let body = match callee.mir(tcx) {
             Some(Cow::Borrowed(body)) => body,
             Some(Cow::Owned(body)) => tcx.arena.alloc(body),
-            None => return HashSet::new(),
+            None => return WriteSizes::new(),
         };
         return body_writes(tcx, callee.def_id(), body, values, depth - 1);
     };
 
-    let Some(index) = result else {
-        return HashSet::new();
+    let Some((index, count)) = result else {
+        return WriteSizes::new();
     };
     let TyKind::RawPtr(element, _) = args[index].node.ty(body, tcx).kind_ref() else {
-        return HashSet::new();
+        return WriteSizes::new();
     };
-    let mut writes = HashSet::new();
-    record_write(tcx, env, *element, values[index], &mut writes);
+    let mut writes = WriteSizes::new();
+    record_write(tcx, env, *element, count, values[index], &mut writes);
     writes
 }
 
@@ -118,16 +122,25 @@ fn record_write<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
+    count: u128,
     address: Value,
-    writes: &mut HashSet<usize>,
+    writes: &mut WriteSizes,
 ) {
     if let Value::Address(index) = address
-        && tcx
-            .layout_of(env.as_query_input(ty))
-            .is_ok_and(|layout| layout.size.bytes() > 0)
+        && let Ok(layout) = tcx.layout_of(env.as_query_input(ty))
+        && let Ok(count) = i128::try_from(count)
+        && let Some(size) = i128::from(layout.size.bytes()).checked_mul(count)
+        && size > 0
     {
-        writes.insert(index);
+        record_size(writes, index, size);
     }
+}
+
+fn record_size(writes: &mut WriteSizes, index: usize, size: i128) {
+    writes
+        .entry(index)
+        .and_modify(|old| *old = (*old).max(size))
+        .or_insert(size);
 }
 
 fn body_writes<'tcx>(
@@ -136,25 +149,31 @@ fn body_writes<'tcx>(
     body: &'tcx Body<'tcx>,
     args: &[Value],
     depth: usize,
-) -> HashSet<usize> {
+) -> WriteSizes {
     let Some(paths) = enumerate_write_paths(PathGraph::new_with_body(tcx, callee, body)) else {
-        return HashSet::new();
+        return WriteSizes::new();
     };
     if paths.is_loop_bounded() {
-        return HashSet::new();
+        return WriteSizes::new();
     }
 
-    let mut writes = None::<HashSet<usize>>;
+    let mut writes = None::<WriteSizes>;
     for path in paths.iter().filter(|path| path_ends_in_return(body, path)) {
         let Some(path_writes) = path_writes(tcx, callee, body, &path, args, depth) else {
             continue;
         };
         if let Some(writes) = &mut writes {
-            writes.retain(|arg| path_writes.contains(arg));
+            writes.retain(|arg, size| {
+                let Some(other) = path_writes.get(arg) else {
+                    return false;
+                };
+                *size = (*size).min(*other);
+                true
+            });
         } else {
             writes = Some(path_writes);
         }
-        if writes.as_ref().is_some_and(HashSet::is_empty) {
+        if writes.as_ref().is_some_and(HashMap::is_empty) {
             break;
         }
     }
@@ -168,7 +187,7 @@ fn path_writes<'tcx>(
     path: &[usize],
     args: &[Value],
     depth: usize,
-) -> Option<HashSet<usize>> {
+) -> Option<WriteSizes> {
     let env = typing_env_post_analysis(tcx, callee);
     let mut locals = vec![Value::Unknown; body.local_decls.len()];
     for (local, value) in body.args_iter().zip(args) {
@@ -176,7 +195,7 @@ fn path_writes<'tcx>(
     }
     // A slot whose address has been passed out may change without an MIR assignment.
     let mut exposed = HashSet::new();
-    let mut writes = HashSet::new();
+    let mut writes = WriteSizes::new();
     for (index, &block) in path.iter().enumerate() {
         let data = &body.basic_blocks[BasicBlock::from_usize(block)];
         for stmt in &data.statements {
@@ -190,6 +209,7 @@ fn path_writes<'tcx>(
                                 tcx,
                                 env,
                                 dest.ty(body, tcx).ty,
+                                1,
                                 locals[slot],
                                 &mut writes,
                             );
@@ -222,13 +242,14 @@ fn path_writes<'tcx>(
                 }
                 StatementKind::Intrinsic(intrinsic) => {
                     if let NonDivergingIntrinsic::CopyNonOverlapping(copy) = &**intrinsic
-                        && operand_value(tcx, env, &locals, &copy.count).is_positive()
+                        && let Some(count) = operand_value(tcx, env, &locals, &copy.count).scalar()
                         && let TyKind::RawPtr(element, _) = copy.dst.ty(body, tcx).kind_ref()
                     {
                         record_write(
                             tcx,
                             env,
                             *element,
+                            count,
                             operand_value(tcx, env, &locals, &copy.dst),
                             &mut writes,
                         );
@@ -283,7 +304,9 @@ fn path_writes<'tcx>(
             .iter()
             .map(|arg| operand_value(tcx, env, &locals, &arg.node))
             .collect();
-        writes.extend(call_writes(tcx, callee, body, func, args, &values, depth));
+        for (argument, size) in call_writes(tcx, callee, body, func, args, &values, depth) {
+            record_size(&mut writes, argument, size);
+        }
         if let Some(dest) = destination {
             locals[dest.as_usize()] = Value::Unknown;
         }

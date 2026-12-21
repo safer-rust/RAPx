@@ -144,6 +144,15 @@ impl<'tcx> VmExecutor<'tcx> {
                     || !matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
                     || byte_value > u8::MAX as u64
                 {
+                    if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                        && byte_value <= u8::MAX as u64
+                        && let Some(bytes) =
+                            concrete_count.and_then(|count| count.checked_mul(self.size_of_ty(ty)))
+                        && bytes <= crate::limit::MAX_EXACT_RANGE_REPEAT as u64
+                        && self.fill_external_bytes(pointer, bytes, byte_value)
+                    {
+                        return;
+                    }
                     let allocation = pointer.provenance.as_ref().map(|provenance| {
                         format!(
                             "kind={:?}, element={:?}, size={:?}",

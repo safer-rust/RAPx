@@ -1,7 +1,7 @@
 //! Trace writes through call arguments in MIR, including wrapper calls.
 
 mod confirmed;
-pub(crate) use confirmed::nonempty_call_write_args;
+pub(crate) use confirmed::nonempty_call_writes;
 
 use crate::compat::MirTerminatorExt as _;
 use std::{

@@ -60,6 +60,13 @@ pub(crate) fn is_ptr_write(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
     callee.is_some_and(|did| diagnostic_api::is_ptr_write(tcx, did))
 }
 
+pub(crate) fn is_ptr_write_bytes(tcx: TyCtxt<'_>, callee: DefId) -> bool {
+    tcx.get_diagnostic_name(callee)
+        .is_some_and(|name| name.as_str() == "ptr_write_bytes")
+        || intrinsic_api::intrinsic_name(tcx, Some(callee))
+            .is_some_and(|name| name.as_str() == "write_bytes")
+}
+
 /// Whether stripping references, raw pointers, slices, and arrays from `ty`
 /// reaches the standard `MaybeUninit<T>` type.
 pub(crate) fn strips_to_maybe_uninit(ty: Ty<'_>) -> bool {

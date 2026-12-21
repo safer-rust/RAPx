@@ -15,6 +15,18 @@ use crate::def_ids::lang_api;
 
 use super::{diagnostic_api, is_std_api, type_ids};
 
+pub(crate) fn raw_pointer_method_name(tcx: TyCtxt<'_>, id: DefId) -> Option<rustc_span::Symbol> {
+    if tcx.crate_name(id.krate).as_str() != "core"
+        || !tcx
+            .type_of(tcx.inherent_impl_of_assoc(id)?)
+            .skip_binder()
+            .is_raw_ptr()
+    {
+        return None;
+    }
+    tcx.opt_item_name(id)
+}
+
 /// The inherent array method `[T; N]::map`.
 pub(crate) fn is_array_map(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.crate_name(id.krate).as_str() == "core"

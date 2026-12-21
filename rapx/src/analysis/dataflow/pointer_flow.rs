@@ -31,6 +31,43 @@ pub(crate) fn return_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize>
     trace_source_arg(tcx, body, result, &mut HashSet::new(), 5)
 }
 
+/// Identify an unchanged raw-pointer argument returned by copies or pointer
+/// casts. Sharing a provenance root alone does not establish the same address.
+pub(crate) fn returned_raw_pointer_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> {
+    if !tcx.is_mir_available(callee) {
+        return None;
+    }
+    let body = tcx.optimized_mir(callee);
+    let mut local = rustc_middle::mir::RETURN_PLACE;
+    if !body.local_decls[local].ty.is_raw_ptr() {
+        return None;
+    }
+    let bindings = mir_utils::LocalBindings::collect(body);
+    for _ in 0..body.local_decls.len() {
+        if !bindings.is_stable(local, &[]) || !body.local_decls[local].ty.is_raw_ptr() {
+            return None;
+        }
+        let index = local.as_usize();
+        if index > 0 && index <= body.arg_count {
+            return Some(index - 1);
+        }
+        let value = body.basic_blocks.iter().find_map(|block| {
+            block.statements.iter().find_map(|stmt| {
+                let StatementKind::Assign(assign) = &stmt.kind else {
+                    return None;
+                };
+                (assign.0.as_local() == Some(local)).then_some(&assign.1)
+            })
+        })?;
+        let operand = match value {
+            Rvalue::Use(operand, ..) | Rvalue::Cast(CastKind::PtrToPtr, operand, _) => operand,
+            _ => return None,
+        };
+        local = operand.place()?.as_local()?;
+    }
+    None
+}
+
 /// Trace a returned reference to the argument from which it was derived.
 pub(crate) fn return_reference_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> {
     if !tcx.is_mir_available(callee) {

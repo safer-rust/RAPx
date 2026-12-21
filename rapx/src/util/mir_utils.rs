@@ -19,8 +19,9 @@ use rustc_middle::ty::AliasConstKind;
 use rustc_middle::{
     mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range},
     mir::{
-        BasicBlock, Body, ConstValue, Local, Operand, Place, Rvalue, StatementKind, SwitchTargets,
-        TerminatorKind, UnwindAction,
+        BasicBlock, Body, ConstValue, Local, Location, Operand, Place, Rvalue, StatementKind,
+        SwitchTargets, TerminatorKind, UnwindAction,
+        visit::{MutatingUseContext, PlaceContext, Visitor},
     },
     ty::{
         ConstKind, FieldDef, GenericArgKind, GenericArgs, GenericParamDefKind, Instance,
@@ -548,6 +549,96 @@ pub fn rvalue_source_place<'a, 'tcx>(
 }
 
 // ── PlaceKey / operand utilities ─────────────────────────────────
+
+pub(crate) struct LocalBindings {
+    definitions: Vec<u8>,
+    modified_fields: FxHashMap<Local, Vec<Vec<FieldIdx>>>,
+}
+
+impl LocalBindings {
+    /// Find locals and field paths whose values come from a single binding.
+    pub(crate) fn collect(body: &Body<'_>) -> Self {
+        let mut uses = Self::new(body);
+        uses.visit_body(body);
+        uses
+    }
+
+    pub(crate) fn collect_on_path(body: &Body<'_>, path: &[BasicBlock]) -> Self {
+        let mut uses = Self::new(body);
+        for &block in path {
+            uses.visit_basic_block_data(block, &body.basic_blocks[block]);
+        }
+        uses
+    }
+
+    fn new(body: &Body<'_>) -> Self {
+        let mut uses = Self {
+            definitions: vec![0; body.local_decls.len()],
+            modified_fields: FxHashMap::default(),
+        };
+        for arg in body.args_iter() {
+            uses.definitions[arg.as_usize()] = 1;
+        }
+        uses
+    }
+
+    pub(crate) fn is_stable(&self, local: Local, fields: &[FieldIdx]) -> bool {
+        self.definitions[local.as_usize()] == 1
+            && !self.modified_fields.get(&local).is_some_and(|writes| {
+                writes
+                    .iter()
+                    .any(|write| fields.starts_with(write) || write.starts_with(fields))
+            })
+    }
+
+    /// Check that the listed assignments account for all writes to a local.
+    pub(crate) fn has_only_whole_assignments(&self, local: Local, count: u8) -> bool {
+        count < u8::MAX
+            && self.definitions[local.as_usize()] == count
+            && !self.modified_fields.contains_key(&local)
+    }
+}
+
+impl<'tcx> Visitor<'tcx> for LocalBindings {
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
+        // Accessing a pointee does not modify the pointer binding.
+        if place.is_indirect() {
+            return;
+        }
+        let definitions = &mut self.definitions[place.local.as_usize()];
+        if place.as_local().is_some()
+            && matches!(
+                context,
+                PlaceContext::MutatingUse(MutatingUseContext::Store | MutatingUseContext::Call)
+            )
+        {
+            *definitions = definitions.saturating_add(1);
+        } else if context.may_observe_address() || context.is_mutating_use() {
+            if !place.projection.is_empty()
+                && let Some(fields) = direct_fields(place.as_ref())
+            {
+                self.modified_fields
+                    .entry(place.local)
+                    .or_default()
+                    .push(fields);
+            } else {
+                *definitions = u8::MAX;
+            }
+        }
+    }
+}
+
+/// Return the full field path when the place selects fields without dereferencing.
+pub(crate) fn direct_fields(place: rustc_middle::mir::PlaceRef<'_>) -> Option<Vec<FieldIdx>> {
+    place
+        .projection
+        .iter()
+        .map(|projection| match projection {
+            rustc_middle::mir::ProjectionElem::Field(field, _) => Some(*field),
+            _ => None,
+        })
+        .collect()
+}
 
 /// Extract a PlaceKey from a MIR operand.
 pub fn operand_place(operand: &Operand<'_>) -> Option<PlaceKey> {

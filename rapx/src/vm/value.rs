@@ -139,6 +139,14 @@ impl<'tcx> VmValue<'tcx> {
         self.provenance.as_ref().map(|p| p.alloc_id)
     }
 
+    /// Length stored on this slice value.
+    pub(crate) fn slice_metadata_len(&self) -> Option<&Int> {
+        match &self.source {
+            ValueSource::SliceLen(len) => Some(len),
+            _ => None,
+        }
+    }
+
     /// Symbolic enum discriminant, if known.
     pub(crate) fn discriminant(&self) -> Option<&Int> {
         match &self.source {

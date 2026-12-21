@@ -97,7 +97,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         self.loop_plan.preserves_entry()
     }
 
-    fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {
+    pub(super) fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {
         if def_id == self.caller_def_id
             && let Some(body) = self.instance_body
         {

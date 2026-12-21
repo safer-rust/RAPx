@@ -2127,6 +2127,31 @@ impl<'tcx> VmExecutor<'tcx> {
         true
     }
 
+    /// Fill a concrete range of bytes through a pointer into external storage.
+    pub(super) fn fill_external_bytes(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        bytes: u64,
+        byte: u64,
+    ) -> bool {
+        let Some(provenance) = &pointer.provenance else {
+            return false;
+        };
+        let (root, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        if !matches!(
+            self.alloc(root).kind,
+            super::state::AllocKind::External { .. }
+        ) {
+            return false;
+        }
+        self.forget_memory_values(root);
+        let value = self.int(byte);
+        for index in 0..bytes {
+            self.byte_write(root, &(&offset + self.int(index)), &value);
+        }
+        true
+    }
+
     /// Write `byte[i] = v`.
     pub(crate) fn byte_write(&mut self, alloc_id: AllocId, i: &Int, v: &Int) {
         let (alloc_id, offset) = self.storage_location(alloc_id, i);

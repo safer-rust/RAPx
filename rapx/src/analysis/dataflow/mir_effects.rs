@@ -7,14 +7,14 @@ use rustc_middle::{
     mir::{
         BasicBlock, Body, BorrowKind, CastKind, ConstOperand, Local, Location,
         NonDivergingIntrinsic, Operand, Place, ProjectionElem, RETURN_PLACE, RawPtrKind, Rvalue,
-        START_BLOCK, StatementKind, TerminatorKind, UnOp, UnwindAction, visit::Visitor,
+        START_BLOCK, Statement, StatementKind, TerminatorKind, UnOp, UnwindAction, visit::Visitor,
     },
     ty::{EarlyBinder, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypingEnv},
 };
 
 use crate::{
     compat::{FxHashSet, MirTerminatorExt as _, Spanned, typing_env_post_analysis},
-    def_ids::{intrinsic_api, lang_api},
+    def_ids::{intrinsic_api, lang_api, other_api},
 };
 
 const MAX_CALL_DEPTH: usize = 12;
@@ -52,6 +52,7 @@ enum StoragePolicy {
     ReborrowPreserve,
     LocalReborrow,
     RawAddress,
+    ReferentAccess,
     Private,
 }
 
@@ -143,6 +144,44 @@ pub(crate) fn call_uses_only_argument_storage<'tcx>(
     )
 }
 
+/// Prove that a call only forwards addresses or metadata and leaves referents untouched.
+pub(crate) fn call_avoids_referent_access<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> bool {
+    inspect_call(
+        tcx,
+        typing_env_post_analysis(tcx, caller),
+        func,
+        args,
+        StoragePolicy::ReferentAccess,
+        true,
+        &[],
+        &mut FxHashSet::default(),
+    )
+}
+
+/// Prove that every referent access in this body is among the inspected statements.
+pub(crate) fn referent_access_is_covered<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    body: &Body<'tcx>,
+    covered: &dyn Fn(&Statement<'tcx>) -> bool,
+) -> bool {
+    inspect_body(
+        tcx,
+        typing_env_post_analysis(tcx, callee),
+        body,
+        StoragePolicy::ReferentAccess,
+        true,
+        &[],
+        &mut FxHashSet::default(),
+        Some(covered),
+    )
+}
+
 pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
@@ -166,6 +205,7 @@ pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
             true,
             &[],
             &mut [instance].into_iter().collect(),
+            None,
         )
 }
 
@@ -187,6 +227,12 @@ fn inspect_call<'tcx>(
     {
         return true;
     }
+    if policy == StoragePolicy::ReferentAccess
+        && args.len() == 1
+        && other_api::is_box_new(tcx, callee)
+    {
+        return true;
+    }
     if let Some(intrinsic) = intrinsic_api::intrinsic_name(tcx, Some(callee)) {
         return match intrinsic.as_str() {
             "assume"
@@ -197,6 +243,7 @@ fn inspect_call<'tcx>(
             | "assert_inhabited"
             | "select_unpredictable" => true,
             "caller_location" => policy != StoragePolicy::Private,
+            "black_box" => policy == StoragePolicy::ReferentAccess,
             "offset" | "arith_offset" | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
                 policy != StoragePolicy::Preserve && policy != StoragePolicy::Private
             }
@@ -246,9 +293,18 @@ fn inspect_instance<'tcx>(
     } else {
         instantiated_body(tcx, env, instance)
     };
-    let proved = body
-        .as_ref()
-        .is_some_and(|body| inspect_body(tcx, env, body, policy, may_unwind, private_args, stack));
+    let proved = body.as_ref().is_some_and(|body| {
+        inspect_body(
+            tcx,
+            env,
+            body,
+            policy,
+            may_unwind,
+            private_args,
+            stack,
+            None,
+        )
+    });
     stack.remove(&instance);
     proved
 }
@@ -261,10 +317,11 @@ fn inspect_body<'tcx>(
     may_unwind: bool,
     private_args: &[Local],
     stack: &mut FxHashSet<Instance<'tcx>>,
+    covered: Option<&dyn Fn(&Statement<'tcx>) -> bool>,
 ) -> bool {
     let local_storage = matches!(
         policy,
-        StoragePolicy::LocalReborrow | StoragePolicy::RawAddress
+        StoragePolicy::LocalReborrow | StoragePolicy::RawAddress | StoragePolicy::ReferentAccess
     );
     if local_storage && has_external_storage_constants(body) {
         return false;
@@ -286,7 +343,15 @@ fn inspect_body<'tcx>(
     };
     exits.into_iter().all(|block| {
         let data = &body.basic_blocks[block];
-        if policy == StoragePolicy::RawAddress && has_indirect_access(data, block) {
+        if matches!(
+            policy,
+            StoragePolicy::RawAddress | StoragePolicy::ReferentAccess
+        ) && has_indirect_access(
+            data,
+            block,
+            policy == StoragePolicy::ReferentAccess,
+            covered,
+        ) {
             return false;
         }
         data.statements
@@ -329,6 +394,7 @@ fn inspect_body<'tcx>(
                             ) => true,
                             Rvalue::Cast(CastKind::Transmute, _, ty) => {
                                 (!local_storage && policy != StoragePolicy::Private)
+                                    || policy == StoragePolicy::ReferentAccess
                                     || ty.is_integral()
                                     || ty.is_bool()
                             }
@@ -537,23 +603,32 @@ fn private_pointer(
     }
 }
 
-fn has_indirect_access(data: &rustc_middle::mir::BasicBlockData<'_>, block: BasicBlock) -> bool {
+fn has_indirect_access<'tcx>(
+    data: &rustc_middle::mir::BasicBlockData<'tcx>,
+    block: BasicBlock,
+    address_only_reborrows: bool,
+    covered: Option<&dyn Fn(&Statement<'tcx>) -> bool>,
+) -> bool {
     use rustc_middle::mir::visit::PlaceContext;
 
-    struct IndirectAccess(bool);
+    struct IndirectAccess {
+        accesses: bool,
+        address_only_reborrows: bool,
+    }
     impl<'tcx> Visitor<'tcx> for IndirectAccess {
         fn visit_place(&mut self, place: &Place<'tcx>, _: PlaceContext, _: Location) {
-            self.0 |= place
+            self.accesses |= place
                 .projection
                 .iter()
                 .any(|p| matches!(p, ProjectionElem::Deref));
         }
 
         fn visit_rvalue(&mut self, value: &Rvalue<'tcx>, location: Location) {
-            if let Rvalue::RawPtr(_, place) = value {
-                // Taking the address may follow the input pointer, but must
-                // not load a second pointer through it.
-                self.0 |= place
+            if let Rvalue::RawPtr(_, place) | Rvalue::Ref(_, _, place) = value
+                && (self.address_only_reborrows || matches!(value, Rvalue::RawPtr(..)))
+            {
+                // Taking an address through the input pointer need not load its referent.
+                self.accesses |= place
                     .projection
                     .iter()
                     .skip(1)
@@ -563,9 +638,29 @@ fn has_indirect_access(data: &rustc_middle::mir::BasicBlockData<'_>, block: Basi
             }
         }
     }
-    let mut access = IndirectAccess(false);
-    access.visit_basic_block_data(block, data);
-    access.0
+    let mut access = IndirectAccess {
+        accesses: false,
+        address_only_reborrows,
+    };
+    for (statement_index, statement) in data.statements.iter().enumerate() {
+        if !covered.is_some_and(|covered| covered(statement)) {
+            access.visit_statement(
+                statement,
+                Location {
+                    block,
+                    statement_index,
+                },
+            );
+        }
+    }
+    access.visit_terminator(
+        data.rapx_terminator(),
+        Location {
+            block,
+            statement_index: data.statements.len(),
+        },
+    );
+    access.accesses
 }
 
 pub(crate) fn has_external_storage_constants(body: &Body<'_>) -> bool {

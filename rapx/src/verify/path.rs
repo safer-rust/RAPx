@@ -300,7 +300,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         let mut ordered = ordered.into_iter();
         while path_count < self.limit && !self.budget.is_some_and(TargetTimeBudget::expired) {
             let Some(path) = ordered.next() else { break };
-            let mut paths = VecDeque::from(self.expand(&path, plan));
+            let mut paths = VecDeque::from(self.expand(&path, plan, true));
             if let Some(first) = paths.pop_front()
                 && result.insert(&first)
             {
@@ -344,7 +344,12 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         result
     }
 
-    fn expand(&mut self, path: &[usize], plan: &LoopPlan<'_>) -> Vec<Vec<usize>> {
+    fn expand(
+        &mut self,
+        path: &[usize],
+        plan: &LoopPlan<'_>,
+        keep_call_prefix: bool,
+    ) -> Vec<Vec<usize>> {
         let mut paths = vec![Vec::new()];
         for (position, &block) in path.iter().enumerate() {
             if self.budget.is_some_and(TargetTimeBudget::expired) {
@@ -386,6 +391,10 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                         next_paths.push(full);
                     }
                 }
+            }
+            // The caller reached the call even if no callee path returns.
+            if keep_call_prefix && next_paths.is_empty() {
+                break;
             }
             paths = next_paths;
             if paths.is_empty() {
@@ -462,6 +471,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             result.extend(self.expand(
                 &path.iter().map(|block| entry + block).collect::<Vec<_>>(),
                 &loop_plan,
+                false,
             ));
             if result.len() > self.limit {
                 result.truncate(self.limit);

@@ -827,14 +827,15 @@ impl<'tcx> VmExecutor<'tcx> {
                 .kind(),
             TyKind::Slice(..)
         );
+        let pointer_value = matches!(value.ty.kind(), TyKind::RawPtr(..) | TyKind::Ref(..));
         if let Some((alloc_id, index)) = self.indexed_element_target(place)
             && (slice_root
                 || index_count > 1
-                || matches!(value.ty.kind(), TyKind::RawPtr(..))
+                || pointer_value
                 || self.content(alloc_id).indexed_elements_modified)
         {
             self.store_indexed_element(alloc_id, index, value.clone());
-            if index_count > 1 || matches!(value.ty.kind(), rustc_middle::ty::TyKind::RawPtr(..)) {
+            if index_count > 1 || pointer_value {
                 return;
             }
         }
@@ -849,6 +850,7 @@ impl<'tcx> VmExecutor<'tcx> {
             && matches!(
                 element_ty.kind(),
                 rustc_middle::ty::TyKind::RawPtr(..)
+                    | rustc_middle::ty::TyKind::Ref(..)
                     | rustc_middle::ty::TyKind::Int(..)
                     | rustc_middle::ty::TyKind::Uint(..)
                     | rustc_middle::ty::TyKind::Bool

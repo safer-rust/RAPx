@@ -74,7 +74,9 @@ impl WriteSemantics for VerifierCallSemantics {
 
     fn direct_write_arg(&self, tcx: TyCtxt<'_>, func: &Operand<'_>) -> Option<usize> {
         let callee = helpers::dep_callee_def_id(func);
-        if def_ids::is_ptr_write(tcx, callee) {
+        if def_ids::is_ptr_write(tcx, callee)
+            || callee.is_some_and(|id| def_ids::is_ptr_write_bytes(tcx, id))
+        {
             Some(0)
         } else if let Some(flow) = callee.and_then(|id| pointer_copy::copy_flow(tcx, id)) {
             Some(flow.destination_arg)

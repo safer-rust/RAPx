@@ -26,6 +26,15 @@ fn linked_list_nonnull() {
     }
     assert_function_result(&output, "LinkedList::<T>::clear", "LIKELY SOUND (with loop bound)");
     assert_function_result(&output, "LinkedList::<T>::from_vec", "LIKELY SOUND");
+    for function in [
+        "LinkedList::<T>::clear",
+        "LinkedList::<T>::from_vec",
+        "<LinkedList<T> as std::ops::Drop>::drop",
+    ] {
+        let report = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(report, "first entry) ValidNum(");
+        assert_contain(report, "backedge) ValidNum(");
+    }
 }
 
 // ================ LinkedList RawPtr Sound ================

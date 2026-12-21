@@ -1,4 +1,4 @@
-#![feature(register_tool)]
+#![feature(register_tool, stmt_expr_attributes)]
 #![register_tool(rapx)]
 #![allow(unused)]
 
@@ -94,14 +94,28 @@ impl<T> LinkedList<T> {
 
     #[rapx::verify]
     pub fn clear(&mut self) {
+        let initial_len = self.len;
+        let mut remaining = initial_len;
         // Unlink each node before its value's destructor can panic.
+        #[rapx::loops::invariant(remaining <= initial_len)]
         while let Some(value) = self.pop_front() {
+            remaining = self.len;
             drop(value);
         }
     }
 
     #[rapx::verify]
-    pub fn from_vec(values: Vec<T>) -> Self { let mut list = Self::new(); for value in values { list.push_back(value); } list }
+    pub fn from_vec(values: Vec<T>) -> Self {
+        let input_len = values.len();
+        let mut list = Self::new();
+        let mut inserted = 0;
+        #[rapx::loops::invariant(inserted <= input_len)]
+        for value in values {
+            list.push_back(value);
+            inserted = list.len;
+        }
+        list
+    }
 }
 
 impl<T: Copy> LinkedList<T> {
@@ -150,8 +164,18 @@ impl<T: Copy> LinkedList<T> {
 }
 
 impl<T> Drop for LinkedList<T> {
+    #[rapx::verify]
     fn drop(&mut self) {
         let mut current = self.head;
-        unsafe { while let Some(node) = current { current = node.as_ref().next; drop(Box::from_raw(node.as_ptr())); } }
+        let initial_len = self.len;
+        let mut remaining = initial_len;
+        unsafe {
+            #[rapx::loops::invariant(remaining <= initial_len)]
+            while let Some(node) = current {
+                current = node.as_ref().next;
+                drop(Box::from_raw(node.as_ptr()));
+                remaining = remaining.saturating_sub(1);
+            }
+        }
     }
 }

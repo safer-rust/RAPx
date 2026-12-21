@@ -1,8 +1,13 @@
 //! MIR-level alias hazard analysis independent of VM state and Z3 terms.
 
+mod slice_places;
+use slice_places::{Origin, SlicePlaces};
+
 use crate::analysis::dataflow::call_summary::VerifierCallSemantics;
 use crate::analysis::dataflow::call_summary::pointer_semantics;
-use crate::analysis::dataflow::mir_effects::call_uses_only_argument_storage;
+use crate::analysis::dataflow::mir_effects::{
+    call_avoids_referent_access, call_uses_only_argument_storage,
+};
 use crate::analysis::dataflow::pointer_flow::{self, trace_source_arg};
 use crate::analysis::dataflow::{call_read, call_write, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
@@ -10,7 +15,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use crate::contract::PropertyKind;
 use crate::contract::type_invariants::get_type_invariants_from_json;
-use crate::def_ids::type_ids;
+use crate::def_ids::{diagnostic_api, lang_api, other_api, type_ids};
 use crate::util::mir_utils;
 use std::collections::{HashMap, HashSet};
 
@@ -20,7 +25,6 @@ use rustc_middle::{
     mir::{
         AggregateKind, BasicBlock, Body, Local, LocalDecls, Operand, Place, ProjectionElem, Rvalue,
         StatementKind, TerminatorKind,
-        visit::{MutatingUseContext, PlaceContext, Visitor},
     },
     ty::{self, AssocKind, TyCtxt, TyKind},
 };
@@ -51,12 +55,6 @@ pub(crate) enum AliasProducer {
     OwnershipTransfer(usize),
     ReadMemory(usize),
     CopyMemory(usize),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RawAccessKind {
-    Read,
-    Write,
 }
 
 #[derive(Clone, Debug)]
@@ -585,7 +583,7 @@ pub(crate) fn destination_return_path(
             let call = match term {
                 TerminatorKind::Call {
                     destination: out, ..
-                } if terminator_uses_any_local(term, &HashSet::from([local]))
+                } if terminator_uses_any_local(term, |used| used == local)
                     && !out.ty(&body.local_decls, tcx).ty.is_primitive() =>
                 {
                     Some((out.local, field_path(out)))
@@ -1088,13 +1086,6 @@ fn self_field_key(self_local: Local, field_index: usize) -> PlaceKey {
 
 // ── Local hazard scanning ────────────────────────────────────────
 
-fn raw_access_conflicts(kind: HazardKind, access: RawAccessKind) -> bool {
-    match kind {
-        HazardKind::SharedView => access == RawAccessKind::Write,
-        HazardKind::UniqueView => true,
-    }
-}
-
 pub(crate) fn local_hazard_violation(
     tcx: TyCtxt<'_>,
     caller: DefId,
@@ -1117,8 +1108,8 @@ pub(crate) fn local_hazard_violation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn local_hazard_violation_with(
-    tcx: TyCtxt<'_>,
+fn local_hazard_violation_with<'tcx>(
+    tcx: TyCtxt<'tcx>,
     caller: DefId,
     call_block: BasicBlock,
     destination: Option<Local>,
@@ -1129,15 +1120,29 @@ fn local_hazard_violation_with(
 ) -> Option<String> {
     let body = tcx.optimized_mir(caller);
     let tree = crate::analysis::alias::tree::AliasTree::build(tcx, caller);
+    let slice_range = slice_parts(tcx, body, call_block).and_then(|(pointer, length)| {
+        SliceByteRange::from_parts(tcx, caller, body, pointer, length, &tree)
+    });
     let mut origins = origins.to_vec();
     expand_origin_aliases(&tree, &mut origins);
     let mut hazard_locals: HashSet<Local> = destination.into_iter().collect();
-    expand_hazard_alias_locals(tcx, caller, &mut hazard_locals);
+    expand_hazard_alias_locals(body, body.basic_blocks.iter(), &mut hazard_locals);
     origins.retain(|origin| !origin.local().is_some_and(|l| hazard_locals.contains(&l)));
+    let check_writes = destination.is_none() || !is_raw_slice_call(tcx, body, call_block);
+    let raw_read_matches = |place: &Place<'tcx>| {
+        slice_range
+            .as_ref()
+            .and_then(|range| range.overlaps_deref(tcx, caller, body, &tree, place, false))
+            .unwrap_or_else(|| {
+                place_is_raw_access_to_any_origin(place, &origins, &tree, &body.local_decls)
+            })
+    };
     let vec_owners = find_as_ptr_receivers(tcx, caller, &origins, &tree, true);
     let reachable = blocks_reachable_after_call(tcx, caller, call_block);
     let view_pointers = destination
-        .filter(|_| kind == HazardKind::UniqueView && !reachable.contains(&call_block))
+        .filter(|_| {
+            check_writes && kind == HazardKind::UniqueView && !reachable.contains(&call_block)
+        })
         .map(|view| view_derived_locals(tcx, caller, body, view))
         .unwrap_or_default();
 
@@ -1152,18 +1157,10 @@ fn local_hazard_violation_with(
                 }
                 StatementKind::Assign(assign) => {
                     let (target, rvalue) = assign.as_ref();
-                    if rvalue_mentions_any_local(rvalue, &hazard_locals) {
-                        let target_ty = body.local_decls[target.local].ty;
-                        if matches!(
-                            target_ty.kind(),
-                            TyKind::Ref(_, _, _) | TyKind::RawPtr(_, _)
-                        ) {
-                            hazard_locals.insert(target.local);
-                        }
-                    }
+                    extend_view_locals(body, target, rvalue, &mut hazard_locals);
                     if !hazard_locals.is_empty()
                         && !hazard_locals.contains(&target.local)
-                        && raw_access_conflicts(kind, RawAccessKind::Write)
+                        && check_writes
                         && place_is_raw_access_to_any_origin(
                             target,
                             &origins,
@@ -1185,11 +1182,11 @@ fn local_hazard_violation_with(
                     }
                     if !hazard_locals.is_empty()
                         && !hazard_locals.contains(&target.local)
-                        && raw_access_conflicts(kind, RawAccessKind::Read)
+                        && kind == HazardKind::UniqueView
                         && !mir_utils::rvalue_source_place(rvalue)
                             .is_some_and(|place| hazard_locals.contains(&place.local))
                         && !rvalue_reads_like_view(rvalue, tcx, caller, &origins, &tree)
-                        && rvalue_reads_any_origin(rvalue, &origins, &tree, &body.local_decls)
+                        && rvalue_any_place_matching(rvalue, &mut |place| raw_read_matches(place))
                         && hazard_used_after_statement(
                             tcx,
                             caller,
@@ -1210,14 +1207,16 @@ fn local_hazard_violation_with(
 
         if !hazard_locals.is_empty() {
             let terminator = &block.rapx_terminator();
-            if terminator_writes_origin(
-                tcx,
-                caller,
-                &terminator.kind,
-                &origins,
-                &tree,
-                &view_pointers,
-            ) && hazard_used_after_block(tcx, caller, block_index, &hazard_locals)
+            if check_writes
+                && terminator_writes_origin(
+                    tcx,
+                    caller,
+                    &terminator.kind,
+                    &origins,
+                    &tree,
+                    &view_pointers,
+                )
+                && hazard_used_after_block(tcx, caller, block_index, &hazard_locals)
             {
                 return Some(format!(
                     "raw write call through original pointer after {:?} view creation",
@@ -1284,6 +1283,354 @@ fn local_hazard_violation_with(
     }
 
     None
+}
+
+pub(crate) fn is_raw_slice_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    block: BasicBlock,
+) -> bool {
+    slice_parts(tcx, body, block).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SliceWriteOverlap {
+    Unresolved,
+    NonEmptySlice,
+    Confirmed,
+}
+
+#[derive(Clone)]
+pub(crate) enum SliceUse {
+    Local(usize, usize),
+    Call {
+        position: usize,
+        callee: DefId,
+        view_args: Vec<usize>,
+    },
+}
+
+/// Find later uses for each certainty of a conflicting write.
+pub(crate) fn slice_write_candidates<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    body: &Body<'tcx>,
+    path: &[(usize, BasicBlock)],
+    call_index: usize,
+    destination: Local,
+) -> impl Iterator<Item = (SliceUse, SliceWriteOverlap)> {
+    let mut candidates = Vec::new();
+    let Some((pointer, length)) = slice_parts(tcx, body, path[call_index].1) else {
+        return candidates.into_iter();
+    };
+    let blocks: Vec<_> = path.iter().map(|&(_, block)| block).collect();
+    let bindings = mir_utils::LocalBindings::collect_on_path(body, &blocks);
+    let tree =
+        crate::analysis::alias::tree::AliasTree::build_on_path(tcx, caller, &blocks, &bindings);
+    let range = SliceByteRange::from_parts(tcx, caller, body, pointer, length, &tree);
+    let origin = operand_mir_place(pointer);
+    let address = origin.and_then(|place| tree.resolve_pointer_address(place.as_ref()));
+    let origin = origin.map(|place| resolve_mir_place_tree(&tree, place));
+    let nonempty_can_overlap = range.is_none()
+        && address.is_some()
+        && mir_utils::pointee_ty(pointer.ty(body, tcx))
+            .and_then(|ty| mir_utils::layout_of_ty(tcx, caller, ty))
+            .is_some_and(|layout| layout.size.bytes() > 0)
+        && bindings.is_stable(destination, &[]);
+    use Origin::{MaybeSliceStart, MaybeView, Other, SliceStart, View};
+    let mut places = SlicePlaces::new(&tree, &bindings, address.as_ref());
+    // Record writes using the bindings at the write site, then wait for a later view use.
+    let mut pending = [false; 3];
+    let mut seen_local_use = [false; 3];
+    let mut observe_use = |site: SliceUse, pending: [bool; 3], definite: bool| {
+        for overlap in [
+            SliceWriteOverlap::Unresolved,
+            SliceWriteOverlap::NonEmptySlice,
+            SliceWriteOverlap::Confirmed,
+        ] {
+            if pending[overlap as usize] {
+                let overlap = if definite {
+                    overlap
+                } else {
+                    SliceWriteOverlap::Unresolved
+                };
+                if matches!(site, SliceUse::Local(..)) {
+                    if seen_local_use[overlap as usize] {
+                        continue;
+                    }
+                    seen_local_use[overlap as usize] = true;
+                }
+                candidates.push((site.clone(), overlap));
+            }
+        }
+    };
+    let classify = |pointer: rustc_middle::mir::PlaceRef<'tcx>,
+                    size: Option<i128>,
+                    same_origin,
+                    places: &SlicePlaces<'_>| {
+        if size == Some(0) {
+            return None;
+        }
+        let origin = places.pointer_origin(pointer);
+        match origin {
+            View => return None,
+            MaybeView | MaybeSliceStart => {
+                return Some(SliceWriteOverlap::Unresolved);
+            }
+            Other if tree.pointer_comes_from(pointer, destination) => return None,
+            _ => {}
+        }
+        let same_start = origin == SliceStart || places.has_slice_start(pointer);
+        let overlap = range.as_ref().and_then(|range| {
+            if same_start {
+                Some(size? > 0 && range.start < range.end)
+            } else {
+                range.overlaps(&tree, pointer, true, || size)
+            }
+        });
+        match overlap {
+            Some(true) => Some(SliceWriteOverlap::Confirmed),
+            Some(false) => None,
+            None if nonempty_can_overlap && same_start && size.is_some_and(|size| size > 0) => {
+                Some(SliceWriteOverlap::NonEmptySlice)
+            }
+            None if same_start || same_origin => Some(SliceWriteOverlap::Unresolved),
+            None => None,
+        }
+    };
+    for (index, &(position, block)) in path.iter().enumerate() {
+        let data = &body.basic_blocks[block];
+        let after_creation = index > call_index;
+        for (stmt_index, statement) in data.statements.iter().enumerate() {
+            match &statement.kind {
+                StatementKind::Assign(assign) => {
+                    let (target, value) = assign.as_ref();
+                    if pending.iter().any(|&overlap| overlap) {
+                        let uses = |origin| {
+                            places.access_origin(target.as_ref()) == origin
+                                || rvalue_any_place_matching(value, &mut |place| {
+                                    let access =
+                                        if matches!(value, Rvalue::Ref(..) | Rvalue::RawPtr(..)) {
+                                            places.address_use(place.as_ref())
+                                        } else {
+                                            places.access_origin(place.as_ref())
+                                        };
+                                    access == origin
+                                })
+                        };
+                        if uses(View) {
+                            observe_use(SliceUse::Local(position, stmt_index), pending, true);
+                        } else if uses(MaybeView) {
+                            observe_use(SliceUse::Local(position, stmt_index), pending, false);
+                        }
+                    }
+                    if after_creation
+                        && let Some((pointer, ProjectionElem::Deref)) =
+                            target.as_ref().last_projection()
+                    {
+                        let size = mir_utils::layout_of_ty(tcx, caller, target.ty(body, tcx).ty)
+                            .map(|layout| i128::from(layout.size.bytes()));
+                        let same_origin = origin.as_ref().is_some_and(|origin| {
+                            place_is_raw_access_to_origin(target, origin, &tree, &body.local_decls)
+                        });
+                        if let Some(overlap) = classify(pointer, size, same_origin, &places) {
+                            pending[overlap as usize] = true;
+                        }
+                    } else if after_creation
+                        && origin.as_ref().is_some_and(|origin| {
+                            place_is_raw_access_to_origin(target, origin, &tree, &body.local_decls)
+                        })
+                        && places.access_origin(target.as_ref()) != View
+                    {
+                        pending[SliceWriteOverlap::Unresolved as usize] = true;
+                    }
+
+                    places.assign(tcx, body, target, value);
+                }
+                StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                    places.clear_local(*local);
+                }
+                _ => {}
+            }
+        }
+        let terminator = &data.rapx_terminator().kind;
+        if pending.iter().any(|&overlap| overlap) {
+            let (origin, site) = slice_terminator_use(
+                tcx,
+                caller,
+                body,
+                terminator,
+                &places,
+                position,
+                data.statements.len(),
+            );
+            match origin {
+                View => observe_use(site, pending, true),
+                MaybeView => observe_use(site, pending, false),
+                _ => {}
+            }
+        }
+        if after_creation
+            && let Some(overlap) =
+                call_write_conflict(tcx, caller, terminator, &tree, |place, size| {
+                    let same_origin = origin.as_ref().is_some_and(|origin| {
+                        resolve_mir_place_tree(&tree, place).overlaps(origin)
+                    });
+                    let pointer = place.as_ref();
+                    let shares_root = range
+                        .as_ref()
+                        .is_some_and(|range| range.shares_root(&tree, pointer));
+                    classify(pointer, size, same_origin || shares_root, &places)
+                })
+        {
+            pending[overlap as usize] = true;
+        }
+        if matches!(terminator, TerminatorKind::Call { .. }) {
+            let origin = if index == call_index {
+                View
+            } else {
+                view_call_source(tcx, caller, body, terminator, |local| {
+                    places.pointer_origin(Place::from(local).as_ref()).is_view()
+                })
+                .map_or(Other, |local| {
+                    places.pointer_origin(Place::from(local).as_ref())
+                })
+            };
+            places.apply_call(tcx, caller, body, terminator, origin, index);
+        }
+    }
+    candidates.into_iter()
+}
+
+/// Classify a use of slice data separately from a use of the reference or its owner.
+fn slice_terminator_use<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    body: &Body<'tcx>,
+    terminator: &TerminatorKind<'tcx>,
+    places: &SlicePlaces<'_>,
+    position: usize,
+    statement: usize,
+) -> (Origin, SliceUse) {
+    let site = SliceUse::Local(position, statement);
+    let drop_use = |place: &Place<'tcx>, ty| {
+        if places.view_use(place.as_ref()).is_view() && drop_may_access_data(tcx, caller, ty) {
+            Origin::MaybeView
+        } else {
+            Origin::Other
+        }
+    };
+    let origin = match terminator {
+        TerminatorKind::Drop { place, .. } => drop_use(place, place.ty(body, tcx).ty),
+        TerminatorKind::Call { func, args, .. } => {
+            let callee = mir_utils::dep_callee_def_id(func);
+            if let Some(callee) = callee
+                && let Some(place) = args.first().and_then(|arg| operand_mir_place(&arg.node))
+            {
+                let ty = place.ty(body, tcx).ty;
+                if diagnostic_api::is_drop(tcx, callee) {
+                    return (drop_use(place, ty), site);
+                }
+                if diagnostic_api::is_drop_in_place(tcx, callee)
+                    && let Some(ty) = mir_utils::pointee_ty(ty)
+                {
+                    return (drop_use(place, ty), site);
+                }
+                if crate::def_ids::is_manually_drop_drop(tcx, Some(callee))
+                    && let Some(wrapper) = mir_utils::pointee_ty(ty)
+                    && let TyKind::Adt(_, args) = wrapper.kind_ref()
+                {
+                    return (drop_use(place, args.type_at(0)), site);
+                }
+            }
+            // Box construction transfers the payload into a fresh allocation.
+            // An explicit allocator argument can still have its own effects.
+            let payload =
+                usize::from(callee.is_some_and(|callee| other_api::is_box_new(tcx, callee)));
+            let uses_view = args
+                .iter()
+                .skip(payload)
+                .filter_map(|arg| operand_mir_place(&arg.node))
+                .any(|place| places.view_use(place.as_ref()).is_view());
+            if !uses_view || call_avoids_referent_access(tcx, caller, func, args) {
+                return (Origin::Other, site);
+            }
+            let direct_read = callee.is_some_and(|callee| diagnostic_api::is_ptr_read(tcx, callee))
+                && args
+                    .first()
+                    .and_then(|arg| operand_mir_place(&arg.node))
+                    .is_some_and(|place| places.pointer_origin(place.as_ref()) == Origin::View);
+            if direct_read {
+                return (Origin::View, site);
+            }
+            if let Some(callee) = callee {
+                let view_args: Vec<_> = args
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, arg)| {
+                        let place = operand_mir_place(&arg.node)?;
+                        (places.view_use(place.as_ref()) == Origin::View).then_some(index)
+                    })
+                    .collect();
+                if !view_args.is_empty() {
+                    return (
+                        Origin::View,
+                        SliceUse::Call {
+                            position,
+                            callee,
+                            view_args,
+                        },
+                    );
+                }
+            }
+            Origin::MaybeView
+        }
+        TerminatorKind::SwitchInt { discr, .. } | TerminatorKind::Assert { cond: discr, .. } => {
+            operand_mir_place(discr)
+                .map_or(Origin::Other, |place| places.access_origin(place.as_ref()))
+        }
+        _ => Origin::Other,
+    };
+    (origin, site)
+}
+
+fn drop_may_access_data<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: ty::Ty<'tcx>) -> bool {
+    fn inspect<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        env: ty::TypingEnv<'tcx>,
+        ty: ty::Ty<'tcx>,
+        remaining: usize,
+    ) -> bool {
+        if !ty.needs_drop(tcx, env) {
+            return false;
+        }
+        let Some(remaining) = remaining.checked_sub(1) else {
+            return true;
+        };
+        let inspect = |ty| inspect(tcx, env, ty, remaining);
+        match ty.kind_ref() {
+            TyKind::Adt(adt, args) if type_ids::is_std_box(adt.did()) => {
+                let global = args.type_at(1).ty_adt_def().is_some_and(|adt| {
+                    lang_api::matches(tcx, adt.did(), lang_api::LangItem::GlobalAlloc)
+                });
+                !global || inspect(args.type_at(0))
+            }
+            TyKind::Adt(adt, args) if !adt.has_dtor(tcx) => adt
+                .all_fields()
+                .any(|field| inspect(mir_utils::field_ty(tcx, field, args))),
+            TyKind::Array(element, _) | TyKind::Slice(element) => inspect(*element),
+            TyKind::Tuple(fields) => fields.iter().any(inspect),
+            // An unmodeled destructor can read through a reference carried by the value.
+            _ => true,
+        }
+    }
+
+    inspect(
+        tcx,
+        crate::compat::typing_env_post_analysis(tcx, caller),
+        ty,
+        crate::limit::MAX_FIELD_DEPTH,
+    )
 }
 
 fn reverse_postorder_blocks<'a, 'tcx>(
@@ -1391,29 +1738,61 @@ fn expand_origin_aliases(
     }
 }
 
-fn expand_hazard_alias_locals(tcx: TyCtxt<'_>, caller: DefId, hazard_locals: &mut HashSet<Local>) {
-    let body = tcx.optimized_mir(caller);
+fn expand_hazard_alias_locals<'a, 'tcx: 'a>(
+    body: &Body<'tcx>,
+    blocks: impl Iterator<Item = &'a rustc_middle::mir::BasicBlockData<'tcx>> + Clone,
+    hazard_locals: &mut HashSet<Local>,
+) {
     let mut changed = true;
     while changed {
         changed = false;
-        for block in body.basic_blocks.iter() {
+        for block in blocks.clone() {
             for statement in &block.statements {
                 let StatementKind::Assign(assign) = &statement.kind else {
                     continue;
                 };
                 let (target, rvalue) = assign.as_ref();
-                if rvalue_mentions_any_local(rvalue, hazard_locals)
-                    && hazard_locals.insert(target.local)
-                {
-                    changed = true;
-                }
+                changed |= extend_view_locals(body, target, rvalue, hazard_locals);
             }
         }
     }
 }
 
-fn rvalue_mentions_any_local(rvalue: &Rvalue<'_>, locals: &HashSet<Local>) -> bool {
-    rvalue_any_place_matching(rvalue, &mut |place| locals.contains(&place.local))
+fn extend_view_locals<'tcx>(
+    body: &Body<'tcx>,
+    target: &Place<'tcx>,
+    rvalue: &Rvalue<'tcx>,
+    locals: &mut HashSet<Local>,
+) -> bool {
+    view_address_source(body, target, rvalue)
+        .is_some_and(|source| locals.contains(&source) && locals.insert(target.local))
+}
+
+fn view_address_source<'tcx>(
+    body: &Body<'tcx>,
+    target: &Place<'tcx>,
+    rvalue: &Rvalue<'tcx>,
+) -> Option<Local> {
+    let target = target.as_local()?;
+    if !matches!(
+        body.local_decls[target].ty.kind(),
+        TyKind::Ref(..) | TyKind::RawPtr(..)
+    ) {
+        return None;
+    }
+    let source = match rvalue {
+        Rvalue::BinaryOp(rustc_middle::mir::BinOp::Offset, args) => operand_mir_place(&args.0),
+        _ => mir_utils::rvalue_source_place(rvalue),
+    };
+    let source = source?;
+    let derives_address = match rvalue {
+        Rvalue::Ref(..) | Rvalue::RawPtr(..) => {
+            matches!(source.projection.as_slice(), [ProjectionElem::Deref, rest @ ..]
+                if !rest.contains(&ProjectionElem::Deref))
+        }
+        _ => source.projection.is_empty(),
+    };
+    derives_address.then_some(source.local)
 }
 
 fn hazard_used_after_statement(
@@ -1426,12 +1805,12 @@ fn hazard_used_after_statement(
     let body = tcx.optimized_mir(caller);
     let data = &body.basic_blocks[block];
     for statement in data.statements.iter().skip(stmt_index + 1) {
-        if statement_uses_any_local(statement, hazard_locals) {
+        if statement_uses_any_local(statement, |local| hazard_locals.contains(&local)) {
             return true;
         }
     }
     let terminator = &data.rapx_terminator();
-    if terminator_uses_any_local(&terminator.kind, hazard_locals) {
+    if terminator_uses_any_local(&terminator.kind, |local| hazard_locals.contains(&local)) {
         return true;
     }
     hazard_used_after_block(tcx, caller, block, hazard_locals)
@@ -1456,12 +1835,12 @@ fn hazard_used_after_block(
         }
         let data = &body.basic_blocks[block];
         for statement in &data.statements {
-            if statement_uses_any_local(statement, hazard_locals) {
+            if statement_uses_any_local(statement, |local| hazard_locals.contains(&local)) {
                 return true;
             }
         }
         let terminator = &data.rapx_terminator();
-        if terminator_uses_any_local(&terminator.kind, hazard_locals) {
+        if terminator_uses_any_local(&terminator.kind, |local| hazard_locals.contains(&local)) {
             return true;
         }
         stack.extend(terminator.successors());
@@ -1472,57 +1851,76 @@ fn hazard_used_after_block(
 
 fn statement_uses_any_local(
     statement: &rustc_middle::mir::Statement<'_>,
-    locals: &HashSet<Local>,
+    matches: impl Fn(Local) -> bool,
 ) -> bool {
     let StatementKind::Assign(assign) = &statement.kind else {
         return false;
     };
     let (target, rvalue) = assign.as_ref();
-    locals.contains(&target.local) || rvalue_mentions_any_local(rvalue, locals)
+    (!target.projection.is_empty() && matches(target.local))
+        || rvalue_any_place_matching(rvalue, &mut |place| matches(place.local))
 }
 
-fn terminator_uses_any_local(terminator: &TerminatorKind<'_>, locals: &HashSet<Local>) -> bool {
+fn terminator_uses_any_local(
+    terminator: &TerminatorKind<'_>,
+    matches: impl Fn(Local) -> bool,
+) -> bool {
+    terminator_uses_place(terminator, |place| matches(place.local))
+}
+
+fn terminator_uses_place<'tcx>(
+    terminator: &TerminatorKind<'tcx>,
+    matches: impl Fn(&Place<'tcx>) -> bool,
+) -> bool {
     match terminator {
         TerminatorKind::Call { args, .. } => args.iter().any(|arg| match &arg.node {
-            Operand::Copy(place) | Operand::Move(place) => locals.contains(&place.local),
+            Operand::Copy(place) | Operand::Move(place) => matches(place),
             Operand::Constant(_) => false,
             Operand::RuntimeChecks(_) => false,
         }),
         TerminatorKind::SwitchInt { discr, .. } | TerminatorKind::Assert { cond: discr, .. } => {
             match discr {
-                Operand::Copy(place) | Operand::Move(place) => locals.contains(&place.local),
+                Operand::Copy(place) | Operand::Move(place) => matches(place),
                 Operand::Constant(_) => false,
                 Operand::RuntimeChecks(_) => false,
             }
         }
-        TerminatorKind::Drop { place, .. } => locals.contains(&place.local),
+        TerminatorKind::Drop { place, .. } => matches(place),
         _ => false,
     }
 }
 
-/// Resolve a MIR place through the alias tree: a field-projected place resolves
-/// to itself; a whole-local place resolves to its ultimate origin.
+/// Resolve a MIR place through the alias tree, including tracked aggregate fields.
 fn resolve_mir_place_tree(
     tree: &crate::analysis::alias::tree::AliasTree,
     place: &Place<'_>,
 ) -> PlaceKey {
+    if let Some((root, fields)) = tree.resolve_aggregate_field(place.as_ref()) {
+        return PlaceKey::from_origin(root, fields);
+    }
     let fields = PlaceKey::from_mir_place(place).fields;
     let (root, root_fields) = resolve_via_tree(tree, place.local, &fields);
     PlaceKey::from_origin(root, root_fields)
 }
 
-/// Resolve a place's *local* through the alias tree (ignoring the place's own
-/// field projections), falling back to the MIR place itself when unmapped.
-fn resolve_place_key_tree(
-    tree: &crate::analysis::alias::tree::AliasTree,
+fn raw_deref_origin(
     place: &Place<'_>,
-) -> PlaceKey {
-    if tree.tag_of(place.local).is_some() {
-        let (root, fields) = tree.resolve_local_to_root(place.local);
-        PlaceKey::from_origin(root, fields)
-    } else {
-        PlaceKey::from_mir_place(place)
+    tree: &crate::analysis::alias::tree::AliasTree,
+    local_decls: &LocalDecls<'_>,
+) -> Option<PlaceKey> {
+    let (pointer, _) = place
+        .iter_projections()
+        .find(|(_, projection)| matches!(projection, ProjectionElem::Deref))?;
+    if pointer.projection.is_empty() && local_decls[pointer.local].ty.is_raw_ptr() {
+        return Some(if tree.tag_of(place.local).is_some() {
+            let (root, fields) = tree.resolve_local_to_root(place.local);
+            PlaceKey::from_origin(root, fields)
+        } else {
+            PlaceKey::from_mir_place(place)
+        });
     }
+    let (root, fields) = tree.resolve_aggregate_field(pointer)?;
+    Some(PlaceKey::from_origin(root, fields))
 }
 
 fn place_is_raw_access_to_any_origin(
@@ -1531,9 +1929,8 @@ fn place_is_raw_access_to_any_origin(
     tree: &crate::analysis::alias::tree::AliasTree,
     local_decls: &LocalDecls<'_>,
 ) -> bool {
-    origins
-        .iter()
-        .any(|origin| place_is_raw_access_to_origin(place, origin, tree, local_decls))
+    raw_deref_origin(place, tree, local_decls)
+        .is_some_and(|pointer| origins.iter().any(|origin| pointer.overlaps(origin)))
 }
 
 fn place_is_raw_access_to_origin(
@@ -1542,19 +1939,7 @@ fn place_is_raw_access_to_origin(
     tree: &crate::analysis::alias::tree::AliasTree,
     local_decls: &LocalDecls<'_>,
 ) -> bool {
-    let local = place.local;
-    let has_raw_deref = place.projection.iter().any(|projection| {
-        if let ProjectionElem::Deref = projection {
-            matches!(local_decls[local].ty.kind(), TyKind::RawPtr(_, _))
-        } else {
-            false
-        }
-    });
-    if !has_raw_deref {
-        return false;
-    }
-    let pointer = resolve_place_key_tree(tree, place);
-    pointer.overlaps(origin)
+    place_is_raw_access_to_any_origin(place, std::slice::from_ref(origin), tree, local_decls)
 }
 
 fn rvalue_reads_like_view(
@@ -1567,29 +1952,104 @@ fn rvalue_reads_like_view(
     let Some(place) = mir_utils::rvalue_source_place(rvalue) else {
         return false;
     };
-    if !place
-        .projection
-        .iter()
-        .any(|p| matches!(p, ProjectionElem::Deref))
-    {
-        return false;
-    }
-    let pointer = resolve_place_key_tree(tree, place);
-    if !origins.iter().any(|origin| pointer.overlaps(origin)) {
-        return false;
-    }
-    is_origin_a_reference(tcx, caller, &pointer)
+    let body = tcx.optimized_mir(caller);
+    raw_deref_origin(place, tree, &body.local_decls).is_some_and(|pointer| {
+        origins.iter().any(|origin| pointer.overlaps(origin))
+            && is_origin_a_reference(tcx, caller, &pointer)
+    })
 }
 
-fn rvalue_reads_any_origin(
-    rvalue: &Rvalue<'_>,
-    origins: &[PlaceKey],
-    tree: &crate::analysis::alias::tree::AliasTree,
-    local_decls: &LocalDecls<'_>,
-) -> bool {
-    rvalue_any_place_matching(rvalue, &mut |place| {
-        place_is_raw_access_to_any_origin(place, origins, tree, local_decls)
-    })
+struct SliceByteRange {
+    root: (Local, Vec<usize>),
+    start: i128,
+    end: i128,
+}
+
+fn slice_parts<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    block: BasicBlock,
+) -> Option<(&'a Operand<'tcx>, &'a Operand<'tcx>)> {
+    let TerminatorKind::Call { func, args, .. } = &body.basic_blocks[block].rapx_terminator().kind
+    else {
+        return None;
+    };
+    let callee = mir_utils::dep_callee_def_id(func)?;
+    if !crate::def_ids::diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee)
+        && !tcx.is_diagnostic_item(rustc_span::Symbol::intern("slice_from_raw_parts"), callee)
+    {
+        return None;
+    }
+    let [pointer, length] = args.as_ref() else {
+        return None;
+    };
+    Some((&pointer.node, &length.node))
+}
+
+impl SliceByteRange {
+    fn from_parts<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        caller: DefId,
+        body: &Body<'tcx>,
+        pointer: &Operand<'tcx>,
+        length: &Operand<'tcx>,
+        tree: &crate::analysis::alias::tree::AliasTree,
+    ) -> Option<Self> {
+        let place = operand_mir_place(pointer)?;
+        let (root, start) = tree.resolve_pointer_address(place.as_ref())?;
+        let pointee = mir_utils::pointee_ty(place.ty(body, tcx).ty)?;
+        let item_size = i128::from(mir_utils::layout_of_ty(tcx, caller, pointee)?.size.bytes());
+        let bytes = item_size.checked_mul(tree.constant_value(length)?)?;
+        Some(Self {
+            root,
+            start,
+            end: start.checked_add(bytes)?,
+        })
+    }
+
+    fn overlaps_deref<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        caller: DefId,
+        body: &Body<'tcx>,
+        tree: &crate::analysis::alias::tree::AliasTree,
+        place: &Place<'tcx>,
+        include_base: bool,
+    ) -> Option<bool> {
+        let (pointer, ProjectionElem::Deref) = place.as_ref().last_projection()? else {
+            return None;
+        };
+        self.overlaps(tree, pointer, include_base, || {
+            let ty = place.ty(body, tcx).ty;
+            Some(i128::from(
+                mir_utils::layout_of_ty(tcx, caller, ty)?.size.bytes(),
+            ))
+        })
+    }
+
+    fn shares_root(
+        &self,
+        tree: &crate::analysis::alias::tree::AliasTree,
+        pointer: rustc_middle::mir::PlaceRef<'_>,
+    ) -> bool {
+        tree.resolve_pointer_address(pointer)
+            .is_some_and(|(root, _)| root == self.root)
+    }
+
+    fn overlaps(
+        &self,
+        tree: &crate::analysis::alias::tree::AliasTree,
+        pointer: rustc_middle::mir::PlaceRef<'_>,
+        include_base: bool,
+        size: impl FnOnce() -> Option<i128>,
+    ) -> Option<bool> {
+        let (root, start) = tree.resolve_pointer_address(pointer)?;
+        if root != self.root || (!include_base && self.start == 0 && start == 0) {
+            return None;
+        }
+        let end = start.checked_add(size()?)?;
+        Some(self.start < self.end && start < end && start < self.end && self.start < end)
+    }
 }
 
 fn terminator_writes_origin<'tcx>(
@@ -1600,35 +2060,89 @@ fn terminator_writes_origin<'tcx>(
     tree: &crate::analysis::alias::tree::AliasTree,
     view_pointers: &HashSet<Local>,
 ) -> bool {
+    let matches_origin = |place: &Place<'tcx>| {
+        origins
+            .iter()
+            .any(|origin| resolve_mir_place_tree(tree, place).overlaps(origin))
+    };
+    call_write_conflict(tcx, caller, terminator, tree, |place, _| {
+        (!(place.projection.is_empty() && view_pointers.contains(&place.local))
+            && matches_origin(place))
+        .then_some(SliceWriteOverlap::Confirmed)
+    })
+    .is_some()
+}
+
+fn call_write_conflict<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    terminator: &TerminatorKind<'tcx>,
+    tree: &crate::analysis::alias::tree::AliasTree,
+    classify: impl Fn(&Place<'tcx>, Option<i128>) -> Option<SliceWriteOverlap>,
+) -> Option<SliceWriteOverlap> {
     let TerminatorKind::Call { func, args, .. } = terminator else {
-        return false;
+        return None;
     };
     let body = tcx.optimized_mir(caller);
-    let writes_origin = |index: usize| {
-        args.get(index)
-            .and_then(|arg| operand_mir_place(&arg.node))
-            .is_some_and(|place| {
-                place.ty(body, tcx).ty.is_raw_ptr()
-                    && !(place.projection.is_empty() && view_pointers.contains(&place.local))
-                    && origins
-                        .iter()
-                        .any(|origin| resolve_mir_place_tree(tree, place).overlaps(origin))
-            })
+    let classify_arg = |index: usize, size| {
+        let place = operand_mir_place(&args.get(index)?.node)?;
+        if !place.ty(body, tcx).ty.is_raw_ptr() {
+            return None;
+        }
+        classify(place, size)
     };
-    if !(0..args.len()).any(writes_origin) {
-        return false;
+    if !(0..args.len()).any(|index| classify_arg(index, None).is_some()) {
+        return None;
     }
     let callee = mir_utils::dep_callee_def_id(func);
     let may_write = crate::def_ids::is_ptr_write(tcx, callee)
+        || callee.is_some_and(|id| crate::def_ids::is_ptr_write_bytes(tcx, id))
         || callee
             .and_then(|id| pointer_copy::direct_copy_flow(tcx, id))
             .is_some()
         || call_write::callsite_write_args(&VerifierCallSemantics::Dependencies, tcx, caller, func)
-            .is_some_and(|written| written.into_iter().any(writes_origin));
-    may_write
-        && call_write::nonempty_call_write_args(tcx, caller, body, func, args)
-            .into_iter()
-            .any(writes_origin)
+            .is_some_and(|written| {
+                written
+                    .into_iter()
+                    .any(|index| classify_arg(index, None).is_some())
+            });
+    if !may_write {
+        return None;
+    }
+    let known_count = |operand: &Operand<'tcx>| u128::try_from(tree.constant_value(operand)?).ok();
+    call_write::nonempty_call_writes(tcx, caller, body, func, args, known_count)
+        .into_iter()
+        .filter_map(|(index, size)| classify_arg(index, Some(size)))
+        .max()
+}
+
+fn view_call_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    body: &Body<'tcx>,
+    terminator: &TerminatorKind<'tcx>,
+    is_view: impl Fn(Local) -> bool,
+) -> Option<Local> {
+    let TerminatorKind::Call { func, args, .. } = terminator else {
+        return None;
+    };
+    let local_arg = |arg: &Operand<'tcx>| operand_mir_place(arg).and_then(|place| place.as_local());
+    if !args
+        .iter()
+        .any(|arg| local_arg(&arg.node).is_some_and(&is_view))
+    {
+        return None;
+    }
+    let callee = mir_utils::dep_callee_def_id(func)?;
+    let index = pointer_result_source_arg(tcx, callee)?;
+    let source = local_arg(&args.get(index)?.node)?;
+    (is_view(source)
+        && args.iter().enumerate().all(|(arg_index, arg)| {
+            let ty = arg.node.ty(body, tcx);
+            arg_index == index || ty.is_integral() || ty.is_bool()
+        })
+        && call_uses_only_argument_storage(tcx, caller, func, args, true))
+    .then_some(source)
 }
 
 /// Track addresses derived from this view through stable MIR locals.
@@ -1638,35 +2152,8 @@ fn view_derived_locals<'tcx>(
     body: &Body<'tcx>,
     view: Local,
 ) -> HashSet<Local> {
-    struct BindingUses(Vec<u8>);
-
-    impl<'tcx> Visitor<'tcx> for BindingUses {
-        fn visit_place(
-            &mut self,
-            place: &Place<'tcx>,
-            context: PlaceContext,
-            _: rustc_middle::mir::Location,
-        ) {
-            if place.projection.first() == Some(&ProjectionElem::Deref) {
-                return;
-            }
-            let definitions = &mut self.0[place.local.as_usize()];
-            if place.as_local().is_some()
-                && matches!(
-                    context,
-                    PlaceContext::MutatingUse(MutatingUseContext::Store | MutatingUseContext::Call)
-                )
-            {
-                *definitions = definitions.saturating_add(1);
-            } else if context.may_observe_address() || context.is_mutating_use() {
-                *definitions = u8::MAX;
-            }
-        }
-    }
-
-    let mut uses = BindingUses(vec![0; body.local_decls.len()]);
-    uses.visit_body(body);
-    let stable = |local: Local| uses.0[local.as_usize()] == 1;
+    let bindings = mir_utils::LocalBindings::collect(body);
+    let stable = |local: Local| bindings.is_stable(local, &[]);
     if !stable(view) {
         return HashSet::new();
     }
@@ -1702,33 +2189,13 @@ fn view_derived_locals<'tcx>(
                     derived.insert(dest);
                 }
             }
-            if let TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                ..
-            } = &data.rapx_terminator().kind
-                && let Some(dest) = destination
-                    .as_local()
-                    .filter(|&local| stable(local) && !derived.contains(&local))
-                && args.iter().any(|arg| {
-                    arg.node
-                        .place()
-                        .and_then(|place| place.as_local())
-                        .is_some_and(|arg| derived.contains(&arg))
+            let terminator = &data.rapx_terminator().kind;
+            if let TerminatorKind::Call { destination, .. } = terminator
+                && let Some(dest) = destination.as_local().filter(|&local| stable(local))
+                && view_call_source(tcx, caller, body, terminator, |local| {
+                    derived.contains(&local)
                 })
-                && let Some(callee) = mir_utils::dep_callee_def_id(func)
-                && let Some(index) = pointer_result_source_arg(tcx, callee)
-                && let Some(source) = args
-                    .get(index)
-                    .and_then(|arg| operand_mir_place(&arg.node))
-                    .and_then(|place| place.as_local())
-                && derived.contains(&source)
-                && args.iter().enumerate().all(|(arg_index, arg)| {
-                    let ty = arg.node.ty(body, tcx);
-                    arg_index == index || ty.is_integral() || ty.is_bool()
-                })
-                && call_uses_only_argument_storage(tcx, caller, func, args, true)
+                .is_some()
             {
                 derived.insert(dest);
             }

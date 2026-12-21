@@ -210,7 +210,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     func,
                     args,
                     destination,
-                    target: Some(_),
+                    target,
                     ..
                 } = &terminator.kind
                 else {
@@ -219,6 +219,10 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 let Some(base_callee) = mir_utils::dep_callee_def_id(func) else {
                     continue;
                 };
+                // A diverging local call can still contain an Alias read witness.
+                if target.is_none() && base_callee.as_local().is_none() {
+                    continue;
+                }
                 // Keep calls covered by the VM's array-map summary on the caller path.
                 if let Some(dest) = destination.as_local()
                     && ArrayMapSummary::new(

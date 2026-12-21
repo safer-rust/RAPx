@@ -73,7 +73,10 @@ fn alias_sound_22() {
 
 #[test]
 fn lifetime_escape_sound_05() {
-    let output = run_with_args("verify_units/alive/lifetime_escape_sound_05", CMD_VERIFY_TARGETED);
+    let output = run_with_args(
+        "verify_units/alive/lifetime_escape_sound_05",
+        CMD_VERIFY_TARGETED,
+    );
     assert_function_result(&output, "choose_slice", "SOUND");
     let block = extract_block_after(&output, "function: choose_slice");
     assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
@@ -173,6 +176,102 @@ unsound_tests_multi! {
     ],
 }
 
+#[test]
+fn alias_issue_432() {
+    let output = run_with_args("verify_units/alias/alias_issue_432", CMD_VERIFY_TARGETED);
+    for name in [
+        "fill_tuple",
+        "fill",
+        "write_after_sibling_update",
+        "write_nested_tuple",
+        "write_tuple_pointer_method",
+        "write_struct_field",
+        "write_array_element",
+        "write_enum_payload",
+        "write_after_same_assignment",
+        "write_returned_tuple_field",
+        "write_conditional_enum_payload",
+        "write_copied_pointer_field",
+        "write_overlapping_offset_field",
+        "write_overlapping_byte_offset_field",
+        "write_shifted_identity_pointer",
+        "write_origin_payload_of_same_variant",
+        "write_overlapping_dynamic_length",
+        "write_method_overlapping_dynamic_length",
+        "write_bytes_overlapping_shifted_slice",
+        "write_bytes_with_conditional_count",
+        "write_before_reassigning_to_view",
+        "write_after_shared_borrow_of_slice_binding",
+        "write_before_reading_shared_binding",
+        "write_before_call_that_reads",
+        "write_before_call_that_reads_and_panics",
+        "write_before_call_with_no_return_path",
+        "write_before_reading_aggregate_view",
+        "write_before_reading_local_binding",
+        "write_before_reading_dynamic_slot",
+        "write_before_reading_repeated_fixed_slot",
+        "write_before_reading_boxed_slice_slot",
+        "write_before_reading_boxed_slice_value",
+        "write_before_reading_through_new_box",
+    ] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "[hazard] Alias | Failed");
+    }
+    for name in [
+        "write_other_field",
+        "write_other_array_element",
+        "write_after_reassignment",
+        "write_view_derived_field",
+        "write_disjoint_offset_field",
+        "write_before_shifted_slice",
+        "write_other_payload_of_same_variant",
+        "write_disjoint_dynamic_length",
+        "write_other_payload_via_guard_call",
+        "write_other_payload_via_numeric_guard",
+        "use_copied_scalar_after_write",
+        "write_origin_only_on_infeasible_path",
+        "call_writer_only_on_infeasible_path",
+        "symbolic_length_write_on_infeasible_path",
+        "write_after_reassigning_to_view",
+        "write_before_implicit_drop_of_boxed_reference",
+        "write_before_explicit_drop_of_boxed_reference",
+        "write_before_moving_reference_into_box",
+        "write_before_wrapping_unused_reference",
+        "write_before_passing_reference_to_black_box",
+        "write_before_drop_of_nested_boxed_reference",
+        "write_before_passing_unused_slice",
+        "write_before_call_that_panics_before_read",
+        "write_before_call_with_out_of_bounds_index",
+    ] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in [
+        "write_after_mutable_borrow_of_slice_binding",
+        "write_before_wrapping_then_reading_reference",
+        "write_before_drop_that_reads_slice",
+        "write_before_reading_possible_dynamic_slot",
+        "write_after_changing_dynamic_index",
+        "write_before_reading_repeated_dynamic_slot",
+        "write_before_reading_large_repeat",
+        "check_slice_slot_via_get",
+        "check_slice_slot_via_first",
+        "check_slice_slot_via_ref_return",
+        "check_write_after_call_stores_view",
+        "check_write_after_call_wraps_view",
+        "check_write_after_call_stores_into_returned_slot",
+        "check_write_after_call_stores_into_get_mut_slot",
+        "check_direct_store_into_returned_slot",
+        "check_direct_store_into_get_mut_slot",
+        "write_before_reading_box_passed_through_call",
+        "write_before_reading_box_created_by_wrapper",
+    ] {
+        assert_function_result(&output, name, "UNKNOWN");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "[hazard] Alias | Unknown");
+    }
+}
+
 // An *independent* `*mut T` must be assumed to alias the shared `&[T]`
 // (raw pointers carry no borrow information): Ptr2Ref from it is an Alias
 // hazard, not discharged by the presence of a shared reference.  The raw
@@ -197,7 +296,10 @@ unsound_weak_tests! {
 fn alias_unsound_01() {
     let output = run_with_args("verify_units/alias/alias_unsound_01", CMD_VERIFY_TARGETED);
     assert_unproved(&output, "unsound_shared_slice_then_raw_write", "Alias");
-    for function in ["unsound_mut_slice_then_write_method", "unsound_enabled_write"] {
+    for function in [
+        "unsound_mut_slice_then_write_method",
+        "unsound_enabled_write",
+    ] {
         assert_function_result(&output, function, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(block, "[hazard] Alias | Failed");
@@ -244,7 +346,10 @@ unsound_weak_tests! {
 #[test]
 fn alias_unsound_31() {
     let output = run_with_args("verify_units/alias/alias_unsound_31", CMD_VERIFY_TARGETED);
-    for name in ["unsound_split_mut_overlap", "unsound_split_mut_overlap_reversed"] {
+    for name in [
+        "unsound_split_mut_overlap",
+        "unsound_split_mut_overlap_reversed",
+    ] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
         assert_contain(block, "[hazard] Alias | Failed");
