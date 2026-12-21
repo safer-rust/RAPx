@@ -35,8 +35,8 @@ use rustc_middle::ty::TyCtxt;
 use self::{
     config::{PostfixRepeat, VerifyConfig},
     display::{
-        emit_results_and_verdict, emit_verify_summary, fmt_ensures_clause, fmt_fn_path_with_bounds,
-        print_contracts_debug,
+        VerificationSummary, emit_results_and_verdict, emit_verify_summary, fmt_ensures_clause,
+        fmt_fn_path_with_bounds, print_contracts_debug,
     },
     function_verifier::{FunctionVerifier, preserved_exit_invariants},
     loops::{
@@ -545,13 +545,6 @@ impl<'tcx> VerifyDriver<'tcx> {
 
         let function_attempts = std::mem::take(&mut collector.function_attempts);
         let target_count = function_attempts.len();
-        crate::util::dashboard::summary::record(&[
-            ("SOUND verdicts", 0),
-            ("LIKELY SOUND verdicts", 0),
-            ("UNSOUND verdicts", 0),
-            ("UNKNOWN verdicts", 0),
-            ("Timed-out verdicts", 0),
-        ]);
         if let Some(dashboard) = &dashboard {
             dashboard.set_total(target_count);
         }
@@ -590,6 +583,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         };
 
         drop(dashboard);
+        let mut summary = VerificationSummary::default();
         let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();
         ordered.sort_by_key(|d| self.tcx.def_path_str(*d));
         for def_id in ordered {
@@ -604,7 +598,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
 
             if missing_target_contract {
-                crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
+                summary.unknown += 1;
                 rap_info!("============================================================");
                 rap_info!("[rapx::verify] function: {target_path}");
                 rap_info!("============================================================");
@@ -619,7 +613,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 && !limits.timed_out
             {
                 if !has_obligations {
-                    crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
+                    summary.sound += 1;
                     rap_info!("============================================================");
                     rap_info!("[rapx::verify] function: {target_path}");
                     rap_info!("============================================================");
@@ -629,7 +623,13 @@ impl<'tcx> VerifyDriver<'tcx> {
                 continue;
             }
 
-            emit_verify_summary(&target_path, &all_results, &generic_failures, limits);
+            emit_verify_summary(
+                &target_path,
+                &all_results,
+                &generic_failures,
+                limits,
+                &mut summary,
+            );
         }
 
         let marker_verifier = MarkerTraitVerifier::new(self.tcx);
@@ -684,7 +684,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                         rap_info!("      - {call}");
                     }
                     if clauses.is_empty() || !self.tcx.is_mir_available(item.def_id) {
-                        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
+                        summary.unknown += 1;
                         rap_warn!("      result: UNKNOWN (contract or MIR unavailable)");
                         continue;
                     }
@@ -711,7 +711,12 @@ impl<'tcx> VerifyDriver<'tcx> {
                             break;
                         }
                     }
-                    emit_results_and_verdict(&results, limits);
+                    emit_results_and_verdict(
+                        &self.tcx.def_path_str(item.def_id),
+                        &results,
+                        limits,
+                        &mut summary,
+                    );
                 }
                 for (method_name, clauses) in ensures {
                     if checked_methods.contains(method_name) {
@@ -723,11 +728,12 @@ impl<'tcx> VerifyDriver<'tcx> {
                             fmt_ensures_clause(self.tcx, clause, trait_target.self_ty_def_id, None);
                         rap_info!("      - {call}");
                     }
-                    crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
+                    summary.unknown += 1;
                     rap_warn!("      result: UNKNOWN (default method body not checked)");
                 }
             }
             rap_info!("");
         }
+        summary.emit(self.tcx);
     }
 }

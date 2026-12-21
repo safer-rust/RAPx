@@ -442,12 +442,61 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
     (failed, unknown)
 }
 
+/// One entry per reported target, after merging generic and concrete attempts.
+#[derive(Default)]
+pub(super) struct VerificationSummary {
+    pub(super) sound: usize,
+    pub(super) unknown: usize,
+    unsound: usize,
+    timed_out: usize,
+    limited: Vec<String>,
+    loops: Vec<String>,
+}
+
+impl VerificationSummary {
+    pub(super) fn emit(self, tcx: TyCtxt<'_>) {
+        let likely = self.limited.len();
+        let total = self.sound + likely + self.unsound + self.unknown;
+        crate::util::dashboard::summary::record(&[
+            ("SOUND verdicts", self.sound),
+            ("LIKELY SOUND verdicts", likely),
+            ("UNSOUND verdicts", self.unsound),
+            ("UNKNOWN verdicts", self.unknown),
+            ("Timed-out verdicts", self.timed_out),
+        ]);
+
+        let krate = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+        rap_info!("[rapx::verify] Summary for {krate}");
+        rap_info!(
+            "  Targets: {total}, SOUND: {}, LIKELY SOUND: {likely}, UNSOUND: {}, UNKNOWN: {}",
+            self.sound,
+            self.unsound,
+            self.unknown
+        );
+        if self.loops.is_empty() {
+            rap_info!("  Assumed or unproved loop contracts: none");
+        } else {
+            rap_warn!("  Assumed or unproved loop contracts:");
+            for line in self.loops {
+                rap_warn!("    {line}");
+            }
+        }
+        if !self.limited.is_empty() {
+            rap_warn!("  LIKELY SOUND targets:");
+            for line in self.limited {
+                rap_warn!("    {line}");
+            }
+        }
+    }
+}
+
 /// Print one function's heading and verification results.
-pub(crate) fn emit_verify_summary<'tcx>(
+pub(super) fn emit_verify_summary<'tcx>(
     target_path: &str,
     all_results: &[PropertyCheckResult<'tcx>],
     generic_failures: &[PropertyCheckResult<'tcx>],
     limits: VerificationLimits,
+    summary: &mut VerificationSummary,
 ) {
     rap_info!("============================================================");
     rap_info!("[rapx::verify] function: {target_path}");
@@ -457,46 +506,79 @@ pub(crate) fn emit_verify_summary<'tcx>(
         rap_warn!("  These findings are unconfirmed for concrete instances.");
         emit_results_counts_and_checkpoints(generic_failures);
     }
-    emit_results_and_verdict(all_results, limits);
+    emit_results_and_verdict(target_path, all_results, limits, summary);
     rap_info!("");
 }
 
 /// Print checkpoint results, the overall verdict, and any unknown diagnostics.
-pub(crate) fn emit_results_and_verdict<'tcx>(
+pub(super) fn emit_results_and_verdict<'tcx>(
+    target_path: &str,
     all_results: &[PropertyCheckResult<'tcx>],
     limits: VerificationLimits,
+    summary: &mut VerificationSummary,
 ) {
     let (failed, mut unknown) = emit_results_counts_and_checkpoints(all_results);
     let mut loop_results = 0;
     let mut loop_unknown = 0;
     let mut loop_failed = false;
+    let mut unproved = IndexMap::new();
     for result in all_results {
-        if result.callee_name.starts_with("loop contracts(") {
-            loop_results += 1;
-            if result.property.contract_kind() != ContractKind::Option_ {
-                loop_unknown += usize::from(matches!(result.result, CheckResult::Unknown(_)));
-                loop_failed |= result.result == CheckResult::Failed;
-            }
+        let Some(contract) = result.callee_name.strip_prefix("loop contracts(") else {
+            continue;
+        };
+        loop_results += 1;
+        if result.property.contract_kind() == ContractKind::Option_ || result.result.is_proved() {
+            continue;
         }
+        loop_unknown += usize::from(matches!(result.result, CheckResult::Unknown(_)));
+        loop_failed |= result.result == CheckResult::Failed;
+        *unproved
+            .entry((contract, result.result.label()))
+            .or_insert(0usize) += 1;
     }
+    let loop_proof = if loop_failed {
+        "UNSOUND"
+    } else if loop_unknown > 0 {
+        "UNKNOWN"
+    } else if loop_results > 0 {
+        "SOUND"
+    } else {
+        "not reported"
+    };
     if loop_results > 0 && loop_results < all_results.len() {
-        // The safety verdict still records assumptions used by its paths.
-        // An inconclusive loop proof is reported separately, and a
-        // demonstrated contract violation also fails the function.
+        // An inconclusive proof is separate from the mixed safety verdict.
+        // A demonstrated contract violation still fails the function.
         unknown -= loop_unknown;
-        if loop_failed {
-            rap_warn!("  loop contract proof: UNSOUND");
-        } else if loop_unknown > 0 {
-            rap_warn!("  loop contract proof: UNKNOWN");
+        if unproved.is_empty() {
+            rap_info!("  loop contract proof: {loop_proof}");
         } else {
-            rap_info!("  loop contract proof: SOUND");
+            rap_warn!("  loop contract proof: {loop_proof}");
         }
     }
-    if limits.timed_out {
-        crate::util::dashboard::summary::record(&[("Timed-out verdicts", 1)]);
+    // An unproved contract need not have been used as an assumption.
+    if limits.assumed_loop_contract || !unproved.is_empty() {
+        let assumed = if limits.assumed_loop_contract {
+            "yes"
+        } else {
+            "no"
+        };
+        summary.loops.push(format!(
+            "{target_path} (proof: {loop_proof}, assumed: {assumed})"
+        ));
+        for ((contract, reason), count) in unproved {
+            let times = if count > 1 {
+                format!(" (x{count})")
+            } else {
+                String::new()
+            };
+            summary
+                .loops
+                .push(format!("  ({contract}: {reason}{times}"));
+        }
     }
+    summary.timed_out += usize::from(limits.timed_out);
     if limits.timed_out && failed == 0 {
-        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
+        summary.unknown += 1;
         rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
     } else if failed == 0 && unknown == 0 {
         let mut labels = Vec::new();
@@ -516,10 +598,11 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
             labels.push("assumed loop contract");
         }
         if limits.has_coverage_limit() {
-            crate::util::dashboard::summary::record(&[("LIKELY SOUND verdicts", 1)]);
-            rap_warn!("  result: LIKELY SOUND (with {})", labels.join(", "));
+            let limits = labels.join(", ");
+            summary.limited.push(format!("{target_path} ({limits})"));
+            rap_warn!("  result: LIKELY SOUND (with {limits})");
         } else {
-            crate::util::dashboard::summary::record(&[("SOUND verdicts", 1)]);
+            summary.sound += 1;
             if labels.is_empty() {
                 rap_info!(green, "  result: SOUND");
             } else {
@@ -527,13 +610,13 @@ pub(crate) fn emit_results_and_verdict<'tcx>(
             }
         }
     } else if failed > 0 {
-        crate::util::dashboard::summary::record(&[("UNSOUND verdicts", 1)]);
+        summary.unsound += 1;
         rap_warn!("  result: UNSOUND ({failed} failed, {unknown} unknown)");
         if limits.timed_out {
             rap_warn!("  verification incomplete: target timeout");
         }
     } else {
-        crate::util::dashboard::summary::record(&[("UNKNOWN verdicts", 1)]);
+        summary.unknown += 1;
         rap_warn!("  result: UNKNOWN ({unknown} unproved)");
     }
 
