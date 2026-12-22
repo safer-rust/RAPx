@@ -75,6 +75,15 @@ fn check_use_after_drop_reported_once() {
     assert_eq!(output.matches("Use-after-drop: Location").count(), 1, "{output}");
 }
 
+#[test]
+fn check_option_box_lifetime() {
+    let output = run_with_args("check/uaf/option_box_lifetime", CMD_CHECK_UAF);
+    for function in ["read_before_take", "read_if_retained"] {
+        assert_contain(&output, &format!("Finished {function}"));
+        assert_not_contain(&output, &format!("detected in function \"{function}\""));
+    }
+}
+
 // Dangling pointer false positives
 check_not_contain_test!(check_uaf_false_01, "check/uaf/uaf_false_1",  CMD_CHECK_UAF, "detected");
 check_not_contain_test!(check_uaf_false_02, "check/uaf/uaf_false_2",  CMD_CHECK_UAF, "detected");
