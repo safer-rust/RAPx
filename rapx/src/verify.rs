@@ -605,7 +605,12 @@ impl<'tcx> VerifyDriver<'tcx> {
         drop(dashboard);
         let mut summary = VerificationSummary::default();
         let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();
-        ordered.sort_by_key(|d| self.tcx.def_path_str(*d));
+        ordered.sort_by_cached_key(|&def_id| {
+            (
+                tcx.def_span(def_id).source_callsite().lo(),
+                tcx.def_path_str(def_id),
+            )
+        });
         for def_id in ordered {
             let FunctionVerdicts {
                 results: all_results,

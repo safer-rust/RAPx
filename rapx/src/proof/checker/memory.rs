@@ -935,6 +935,11 @@ impl PropertyChecker {
                 {
                     return CheckResult::ProvedByRule;
                 }
+                if let Some(ty) = requested_ty
+                    && vm_state.initialized_maybe_uninit_elements_cover(prov, ty, access_val)
+                {
+                    return CheckResult::ProvedByRule;
+                }
                 if requires_field_evidence && vm_state.initialized_fields_cover(prov, access_val) {
                     return CheckResult::ProvedByRule;
                 }

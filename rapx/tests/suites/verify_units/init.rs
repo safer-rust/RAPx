@@ -39,6 +39,19 @@ sound_tests! {
     byte_view_integer_parameter_control: "verify_units/init/byte_view_integer_parameter" => "native_bytes_sum",
 }
 
+#[test]
+fn loop_ptr_write_init() {
+    let output = run_with_args("verify_units/init/loop_ptr_write_init", CMD_VERIFY_TARGETED);
+    assert_successful_verdict(&output, "fill_two_with_ptr_write");
+    assert_function_result(&output, "fill_two_in_reverse_order", "SOUND");
+}
+
+#[test]
+fn loop_ptr_write_init_control() {
+    let output = run_with_args("verify_units/init/loop_ptr_write_init", CMD_VERIFY_TARGETED);
+    assert_successful_verdict(&output, "fill_two_with_maybe_uninit_write");
+}
+
 unsound_tests! {
     init_std_unsound_01: "verify_units/init/init_std_unsound_01" => "unsound_assume_init_read_without_write" => "Init",
     init_std_unsound_02: "verify_units/init/init_std_unsound_02" => "unsound_assume_init_without_write" => "Init",

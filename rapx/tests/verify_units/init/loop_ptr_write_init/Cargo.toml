@@ -1,8 +1,6 @@
 [package]
-name = "conditional_ensures_01"
+name = "loop_ptr_write_init"
 version = "0.1.0"
 edition = "2024"
-
-[dependencies]
 
 [workspace]

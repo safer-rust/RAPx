@@ -2482,12 +2482,14 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             self.invalidate_dropped_values(provenance, value.ty, Some(1));
         }
+        // A buffer's element type is not the type of the whole allocation.
         let full_inner_write = pointer.provenance.as_ref().and_then(|prov| {
             let ty = self.alloc(prov.alloc_id).element_ty.as_ty()?;
             match ty.kind_ref() {
                 TyKind::Adt(def, args)
                     if type_ids::is_maybe_uninit_type(def.did())
                         && path.is_empty()
+                        && self.alloc(prov.alloc_id).slice_len().is_none()
                         && prov.offset.simplify().as_u64() == Some(0)
                         && value.facts.init =>
                 {
@@ -2528,6 +2530,9 @@ impl<'tcx> VmExecutor<'tcx> {
             content.facts.inner_uninit = false;
             content.facts.written_pointee_ty = Some(inner_ty);
             self.store_value(alloc_id, inner_ty, Vec::new(), value);
+            return true;
+        }
+        if path.is_empty() && self.write_maybe_uninit_element(pointer, &value) {
             return true;
         }
         if path.is_empty()
@@ -2650,6 +2655,90 @@ impl<'tcx> VmExecutor<'tcx> {
             self.store_value(alloc_id, view_ty, full, value);
             true
         }
+    }
+
+    /// Store a complete payload in one element of a MaybeUninit buffer.
+    fn write_maybe_uninit_element(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        value: &VmValue<'tcx>,
+    ) -> bool {
+        let Some(prov) = &pointer.provenance else {
+            return false;
+        };
+        let (id, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let Some(element) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        if !value.facts.init
+            || mir_utils::pointee_ty(pointer.ty) != Some(value.ty)
+            || !matches!(element.kind_ref(), TyKind::Adt(def, args)
+                if type_ids::is_maybe_uninit_type(def.did()) && args.type_at(0) == value.ty)
+        {
+            return false;
+        }
+        let Some(len) = self.alloc(id).slice_len() else {
+            return false;
+        };
+        let Some(start) = offset.as_u64() else {
+            return false;
+        };
+        let size = self.size_of_ty(element);
+        if size == 0 || start % size != 0 || !self.path_implies(&self.int(start / size).lt(len)) {
+            return false;
+        }
+
+        let index = start / size;
+        if let Some(array) = self.array_view_ty(id, element, index) {
+            let path = vec![index as usize];
+            self.content_mut(id)
+                .values
+                .retain(|(view, stored), _| *view != array || !stored.starts_with(&path));
+            self.store_value(id, array, path, value.clone());
+        }
+        self.store_indexed_element(id, self.int(index), value.clone());
+        true
+    }
+
+    /// Combine typed payload writes with byte writes for an array of MaybeUninit.
+    pub(crate) fn initialized_maybe_uninit_elements_cover(
+        &self,
+        prov: &Provenance,
+        ty: Ty<'tcx>,
+        access: u64,
+    ) -> bool {
+        let (id, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let Some(wrapper) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        if !matches!(wrapper.kind_ref(), TyKind::Adt(def, args)
+            if type_ids::is_maybe_uninit_type(def.did()) && args.type_at(0) == ty)
+        {
+            return false;
+        }
+        let Some(len) = self.alloc(id).slice_len() else {
+            return false;
+        };
+        let size = self.size_of_ty(wrapper);
+        let Some(start) = offset.as_u64() else {
+            return false;
+        };
+        let Some(end) = start.checked_add(access) else {
+            return false;
+        };
+        if size == 0
+            || start % size != 0
+            || end % size != 0
+            || !self.path_implies(&self.int(end / size).le(len))
+        {
+            return false;
+        }
+        (start / size..end / size).all(|index| {
+            self.stored_indexed_value(id, &self.int(index), ty)
+                .is_some_and(|value| value.facts.init)
+                || (index * size..(index + 1) * size)
+                    .all(|byte| usize::try_from(byte).is_ok_and(|byte| self.is_byte_init(id, byte)))
+        })
     }
 
     /// Store a direct field of a typed heap object even when its generic
