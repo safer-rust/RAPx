@@ -184,6 +184,18 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
         let mut inliner = None;
+        // Induction can replace unrolling only for the checkpoints it covers.
+        let induction = if matches!(config.postfix_repeat, PostfixRepeat::Auto) {
+            cache.loop_proofs.iter().find_map(|(&header, proof)| {
+                let (checks, latch) = proof.checkpoint_induction.as_ref()?;
+                target
+                    .all_checkpoints()
+                    .all(|cp| checks.contains(&cp.block))
+                    .then_some((header, *latch))
+            })
+        } else {
+            None
+        };
         let checkpoint_count = target.all_checkpoints().count();
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
             if cache.budget.expired() {
@@ -210,17 +222,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     target.callee_bodies.clone(),
                     Some(cache.budget),
                 );
-                // Induction can replace unrolling only for the checkpoints it covers.
-                if matches!(config.postfix_repeat, PostfixRepeat::Auto)
-                    && let Some((checks, latch)) = cache
-                        .loop_proofs
-                        .values()
-                        .find_map(|p| p.checkpoint_induction.as_ref())
-                    && target
-                        .all_checkpoints()
-                        .all(|cp| checks.contains(&cp.block))
-                {
-                    paths.stop_at_backedges(&[*latch]);
+                if let Some((_, latch)) = induction {
+                    paths.stop_at_backedges(&[latch]);
                 }
                 paths
             });
@@ -234,7 +237,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 break;
             }
             let first = results.len();
-            verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
+            verifier.verify_checkpoint(
+                cache,
+                checkpoint,
+                checkpoint_index,
+                induction.map(|(header, _)| header),
+                &mut results,
+            );
             let checkpoint_results = &results[first..];
             let incomplete_loop_proof = verifier.slicer.uses_proved_loop_contract()
                 && (checkpoint_results.is_empty()
@@ -274,6 +283,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     cache,
                     checkpoint,
                     checkpoint_index,
+                    None,
                     &mut fallback_results,
                 );
                 let fallback_limits = fallback.limits();
@@ -296,6 +306,16 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     limits.merge(fallback_limits);
                 }
             } else {
+                if let Some((header, _)) = induction
+                    && checkpoint_results
+                        .iter()
+                        .all(|result| result.result.is_proved())
+                {
+                    let suffix = format!(" (loop induction at {header:?})");
+                    for result in &mut results[first..] {
+                        result.path_desc.push_str(&suffix);
+                    }
+                }
                 limits.merge(verifier.limits());
             }
         }
@@ -322,6 +342,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         checkpoint_index: usize,
+        induction_header: Option<BasicBlock>,
         results: &mut Vec<PropertyCheckResult<'tcx>>,
     ) {
         let properties = self.target.properties_for_callsite(checkpoint);
@@ -353,7 +374,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 CheckResult::ProvedByRule,
             )]
         } else {
-            self.check_checkpoint_properties(cache, checkpoint, properties)
+            self.check_checkpoint_properties(cache, checkpoint, properties, induction_header)
         };
         let invalid_contract = checkpoint
             .callee

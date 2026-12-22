@@ -48,9 +48,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[Property<'tcx>],
+        induction_header: Option<BasicBlock>,
     ) -> Vec<(String, usize, CheckResult)> {
         let conjuncts = Self::collect_conjuncts(properties);
-        let path_results = self.check_flattened_conjuncts(cache, checkpoint, &conjuncts);
+        let path_results =
+            self.check_flattened_conjuncts(cache, checkpoint, &conjuncts, induction_header);
         let mut results = Vec::new();
         for mut conjunct_results in path_results {
             let mut next_conjunct = 0;
@@ -130,6 +132,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         cache: &mut VmCache<'tcx>,
         checkpoint: &Checkpoint<'tcx>,
         properties: &[&Property<'tcx>],
+        induction_header: Option<BasicBlock>,
     ) -> Vec<Vec<Option<(CheckResult, String)>>> {
         let manual_drop = def_ids::is_manually_drop_drop(self.tcx, checkpoint.callee);
         let drop_alias = manual_drop
@@ -192,7 +195,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     })
                     .collect();
                 let abstract_path = !contract_steps.is_empty();
-                let mut description = goal.path.describe_caller_indices(tree);
+                let mut description = goal.path.describe_caller_indices(tree, induction_header);
                 if abstract_path {
                     description.push_str(&format!(" ({})", contract_steps.join(", ")));
                 }

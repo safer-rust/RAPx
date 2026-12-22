@@ -18,6 +18,7 @@ mod call_index;
 pub(crate) use call_index::EntryBodies;
 
 use crate::compat::MirTerminatorExt as _;
+use itertools::Itertools;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Body, TerminatorKind},
@@ -680,11 +681,24 @@ pub(crate) struct Path {
 
 impl Path {
     /// Render only the caller's local blocks, excluding inlined callee blocks.
-    pub(crate) fn describe_caller_indices(&self, tree: &PathTree) -> String {
-        format!(
-            "{:?}",
-            caller_blocks(tree, self.target.caller, self.blocks.iter().copied())
-        )
+    pub(crate) fn describe_caller_indices(
+        &self,
+        tree: &PathTree,
+        induction_header: Option<BasicBlock>,
+    ) -> String {
+        let blocks = caller_blocks(tree, self.target.caller, self.blocks.iter().copied());
+        if let Some(header) = induction_header
+            && let Some(start) = blocks.iter().position(|&block| block == header.as_usize())
+        {
+            let (entry, iteration) = blocks.split_at(start);
+            let iteration = iteration.iter().format(", ");
+            return if entry.is_empty() {
+                format!("[({iteration})]")
+            } else {
+                format!("[{}, ({iteration})]", entry.iter().format(", "))
+            };
+        }
+        format!("{blocks:?}")
     }
 }
 
