@@ -180,7 +180,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         config: Rc<VerifyConfig>,
         cache: &mut VmCache<'tcx>,
         progress: &super::progress::VerifyProgress,
-    ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits) {
+    ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits, bool) {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
         let mut inliner = None;
@@ -196,6 +196,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         } else {
             None
         };
+        let mut used_loop_proof = induction.is_some();
         let checkpoint_count = target.all_checkpoints().count();
         for (checkpoint_index, checkpoint) in target.all_checkpoints().enumerate() {
             if cache.budget.expired() {
@@ -245,7 +246,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 &mut results,
             );
             let checkpoint_results = &results[first..];
-            let incomplete_loop_proof = verifier.slicer.uses_proved_loop_contract()
+            let uses_proved_contract = verifier.slicer.uses_proved_loop_contract();
+            let incomplete_loop_proof = uses_proved_contract
                 && (checkpoint_results.is_empty()
                     || checkpoint_results
                         .iter()
@@ -306,6 +308,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     limits.merge(fallback_limits);
                 }
             } else {
+                used_loop_proof |= uses_proved_contract;
                 if let Some((header, _)) = induction
                     && checkpoint_results
                         .iter()
@@ -320,7 +323,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
         }
         limits.assumed_loop_contract |= cache.assumed_range_invariant;
-        (results, limits)
+        let complete = used_loop_proof
+            && !limits.has_coverage_limit()
+            && !limits.assumed_loop_contract
+            && !results.is_empty()
+            && results.iter().all(|result| result.result.is_proved());
+        (results, limits, complete)
     }
 
     pub(super) fn needs_exchange_fallback(result: &CheckResult) -> bool {

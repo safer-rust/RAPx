@@ -84,6 +84,14 @@ enum ExitVerification {
     DeferredToConcreteLengths,
 }
 
+fn run_rounds(max_repeat: usize, budget: TargetTimeBudget, mut run: impl FnMut(usize) -> bool) {
+    for repeat in 0..=max_repeat {
+        if run(repeat) || budget.expired() {
+            break;
+        }
+    }
+}
+
 impl<'tcx> VerifyDriver<'tcx> {
     /// Create a verification pass with the selected options.
     pub(crate) fn new(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
@@ -97,7 +105,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         }
     }
 
-    /// Run `verify_checkpoints` at every repeat depth up to `max_repeat`.
+    /// Increase the repeat depth until a loop proof covers the checkpoints or the limit is reached.
     fn run_repeat_rounds(
         &self,
         target: &FunctionTarget<'tcx>,
@@ -111,8 +119,8 @@ impl<'tcx> VerifyDriver<'tcx> {
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
             let mut cache = VmCache::new(self.tcx, target.def_id, target.body, budget);
             cache.loop_proofs = proofs;
-            for repeat in 0..=max_repeat {
-                let (results, round_limits) = FunctionVerifier::verify_checkpoints(
+            run_rounds(max_repeat, budget, |repeat| {
+                let (results, round_limits, complete) = FunctionVerifier::verify_checkpoints(
                     self.tcx,
                     target,
                     repeat,
@@ -125,11 +133,9 @@ impl<'tcx> VerifyDriver<'tcx> {
                 // could still omit iterations for checkpoints.
                 limits.loop_bounded = round_limits.loop_bounded;
                 all_results.extend(results);
-                if budget.expired() {
-                    limits.timed_out = true;
-                    break;
-                }
-            }
+                complete
+            });
+            limits.timed_out |= budget.expired();
             cache.loop_proofs
         })
     }
@@ -719,24 +725,23 @@ impl<'tcx> VerifyDriver<'tcx> {
                     let mut results = Vec::new();
                     let mut limits = VerificationLimits::default();
                     let budget = TargetTimeBudget::new(self.config.target_timeout);
-                    for repeat in 0..=max_repeat {
+                    let proofs = LoopProofStatuses::default();
+                    run_rounds(max_repeat, budget, |repeat| {
                         let verifier = FunctionVerifier::new(
                             self.tcx,
                             &target,
                             repeat,
                             Rc::clone(&self.config),
                             budget,
-                            &LoopProofStatuses::default(),
+                            &proofs,
                         );
                         limits.merge(verifier.limits());
                         results.extend(
                             budget.run(|| verifier.verify_postconditions(&clauses, budget)),
                         );
-                        if budget.expired() {
-                            limits.timed_out = true;
-                            break;
-                        }
-                    }
+                        false
+                    });
+                    limits.timed_out |= budget.expired();
                     emit_results_and_verdict(
                         &self.tcx.def_path_str(item.def_id),
                         &results,

@@ -551,7 +551,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         // the ordinary backedge proof.
         let mut iteration = None;
         let mut proved_writes = None;
-        for exits in normal.as_ref().into_iter().map(Some).chain([None]) {
+        for exits in normal.into_iter().map(Some).chain([None]) {
             let Some(paths) = self.iteration_paths(header, &invariants, exits) else {
                 continue;
             };
@@ -762,23 +762,24 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
         let budget = self.cache.budget;
         let entries = self.replay_loop_entries(incoming);
-        let reentered = reentered_from_outside(self.graph, target.header);
-        let stable = (!reentered)
-            .then(|| LoopRegion::new(self.graph, target.header))
-            .flatten()
-            .and_then(|region| {
-                footprint_with_reads(
-                    self.graph.tcx(),
-                    self.graph.cfg.body(),
-                    &region.blocks,
-                    false,
-                    &FxHashSet::default(),
-                    &FxHashSet::default(),
-                )
-            });
-        let backedges = (!reentered)
-            .then(|| self.iteration_paths(target.header, &[], None))
-            .flatten();
+        let region = non_reentrant_loop_region(self.graph, target.header);
+        let stable = region.as_ref().and_then(|region| {
+            footprint_with_reads(
+                self.graph.tcx(),
+                self.graph.cfg.body(),
+                &region.blocks,
+                false,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+            )
+        });
+        let backedges = region.and_then(|region| {
+            self.iteration_paths(
+                target.header,
+                &[],
+                Some((region.blocks, FxHashSet::default())),
+            )
+        });
         let mut unsupported = None;
         let mut all_proved = true;
         for property in invariants {
@@ -997,7 +998,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         &self,
         header: BasicBlock,
         invariants: &[Property<'tcx>],
-        normal: Option<&(FxHashSet<usize>, FxHashSet<usize>)>,
+        normal: Option<(FxHashSet<usize>, FxHashSet<usize>)>,
     ) -> Option<Vec<Vec<usize>>> {
         let body = self.graph.cfg.body();
         if !invariants.iter().all(|fact| {
@@ -1006,7 +1007,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             return None;
         }
         let (mut blocks, exits) = if let Some(normal) = normal {
-            normal.clone()
+            normal
         } else {
             (
                 LoopRegion::new(self.graph, header)?.blocks,
@@ -1588,7 +1589,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let callee_name = if self.report_results {
             let (clause, _) =
                 fmt_contract_expanded(self.graph.tcx(), property, None, Some(target.def_id));
-            format!("loop contracts({:?}, {phase}) {clause}", target.header)
+            if phase.is_empty() {
+                // Group compact results by contract. The row label carries the phase.
+                format!("loop contracts({:?}) {clause}", target.header)
+            } else {
+                format!("loop contracts({:?}, {phase}) {clause}", target.header)
+            }
         } else {
             String::new()
         };
@@ -1863,30 +1869,31 @@ fn unknown(reason: &str) -> CheckResult {
 /// A first visit does not establish the entry state of a loop an enclosing
 /// cycle can enter again. Check the original MIR edges before using it.
 fn reentered_from_outside(graph: &PathGraph<'_>, header: BasicBlock) -> bool {
-    let Some(region) = LoopRegion::new(graph, header) else {
-        return true;
-    };
+    non_reentrant_loop_region(graph, header).is_none()
+}
+
+fn non_reentrant_loop_region(graph: &PathGraph<'_>, header: BasicBlock) -> Option<LoopRegion> {
+    let region = LoopRegion::new(graph, header)?;
     let blocks = &graph.cfg.body().basic_blocks;
-    let mut external_entries = blocks.predecessors()[header]
+    let external_entries: FxHashSet<_> = blocks.predecessors()[header]
         .iter()
         .copied()
         .filter(|block| !region.blocks.contains(&block.as_usize()))
-        .peekable();
-    if external_entries.peek().is_none() {
-        return false;
+        .collect();
+    if external_entries.is_empty() {
+        return Some(region);
     }
-    let external_entries = external_entries.collect::<FxHashSet<_>>();
     let mut visited = FxHashSet::default();
     let mut pending = vec![header];
     while let Some(block) = pending.pop() {
         if external_entries.contains(&block) {
-            return true;
+            return None;
         }
         if visited.insert(block) {
             pending.extend(blocks[block].rapx_terminator().successors());
         }
     }
-    false
+    Some(region)
 }
 
 fn deref_field(place: &Place<'_>) -> Option<usize> {

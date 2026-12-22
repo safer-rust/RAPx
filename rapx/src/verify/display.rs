@@ -431,6 +431,15 @@ pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
         rap_info!("  --- {title} ---");
         for ((_, checkpoint, name), results) in exit_groups {
             if prefix == "loop contracts(" {
+                if let Some(contract) =
+                    name.strip_prefix(&format!("{prefix}{:?}) ", checkpoint.block))
+                {
+                    rap_info!("      {contract} at {:?}", checkpoint.block);
+                    for row in results {
+                        rap_info!("        {:<11} | {}", row.path_desc, row.result.label());
+                    }
+                    continue;
+                }
                 rap_info!("      {name}");
             } else {
                 rap_info!("      checkpoint bb{}:", checkpoint.block.as_usize());

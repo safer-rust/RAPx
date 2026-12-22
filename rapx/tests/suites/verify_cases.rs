@@ -33,18 +33,9 @@ fn linked_list_nonnull() {
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
-    for (phase, path) in [
-        ("first entry", "copied input field"),
-        ("backedge", "successor allocation is newer than the released allocation"),
-    ] {
-        let proof = extract_block_after(
-            report,
-            &format!("loop contracts(bb1, {phase}) Typed(UnwrapIfSome(mut current), Node<T>)"),
-        );
-        let proof = proof.split("loop contracts(").next().unwrap();
-        assert_contain(proof, &format!("path {path} | SOUND:"));
-        assert_contain(proof, "Typed | Proved");
-    }
+    let proof = extract_block_after(report, "Typed(UnwrapIfSome(mut current), Node<T>) at bb1");
+    assert_contain(proof, "first entry | Proved");
+    assert_contain(proof, "backedge    | Proved");
     assert_contain(report, "loop contract proof: SOUND");
     assert_not_contain(report, "1, 2, 3, 4, 5, 6, 1");
     assert_contain(report, "[hazard] Alias | Proved");

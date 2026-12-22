@@ -506,17 +506,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             self.cache.budget,
         )?;
         for invariant in invariants {
-            for (phase, path) in [
-                ("first entry", "copied input field"),
-                (
-                    "backedge",
-                    "successor allocation is newer than the released allocation",
-                ),
-            ] {
+            for phase in ["first entry", "backedge"] {
                 self.record(
                     target,
-                    phase,
-                    path.into(),
+                    "",
+                    phase.into(),
                     invariant,
                     CheckResult::ProvedByRule,
                 );
