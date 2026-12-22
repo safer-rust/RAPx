@@ -702,11 +702,12 @@ pub(crate) fn eval_cast<'tcx>(
         }
     }
     // Array-to-slice coercion preserves the array length, including for ZSTs.
+    let unsize_pointee = |ty: Ty<'tcx>| match ty.kind() {
+        TyKind::Adt(adt, args) if type_ids::is_std_box(adt.did()) => args.types().next(),
+        _ => mir_utils::pointee_ty(ty),
+    };
     let unsized_array_len = if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _))
-        && let (Some(src), Some(dst)) = (
-            mir_utils::pointee_ty(src_ty),
-            mir_utils::pointee_ty(cast_ty),
-        )
+        && let (Some(src), Some(dst)) = (unsize_pointee(src_ty), unsize_pointee(cast_ty))
         && let (TyKind::Array(src_elem, count), TyKind::Slice(dst_elem)) =
             (src.kind_ref(), dst.kind_ref())
         && src_elem == dst_elem
@@ -791,7 +792,8 @@ pub(crate) fn eval_cast<'tcx>(
                 src_val.source.clone()
             }
             (_, ValueSource::SliceLen(len))
-                if src_is_ptr
+                if (mir_utils::pointee_ty(src_ty).is_some()
+                    || matches!(kind, CastKind::BoxDerefTransmute))
                     && mir_utils::pointee_ty(cast_ty)
                         .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str)) =>
             {

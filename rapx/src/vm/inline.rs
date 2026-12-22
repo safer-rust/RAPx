@@ -9,7 +9,7 @@ use rustc_middle::{
     },
     ty::{EarlyBinder, Instance, Ty, TyKind},
 };
-use z3::ast::{Bool, Int};
+use z3::ast::{Ast, Bool, Int};
 use z3::{Params, SatResult, Solver};
 
 use super::{
@@ -112,6 +112,12 @@ impl<'tcx> VmExecutor<'tcx> {
         receiver_local: Option<Local>,
         args: Vec<Int>,
     ) -> Option<Int> {
+        if args.is_empty()
+            && crate::def_ids::other_api::is_vec_method(self.tcx, method, "capacity")
+            && let Some(capacity) = self.eval_vec_capacity(&receiver)
+        {
+            return Some(capacity);
+        }
         if !super::method_cache::stable_contract_query(self.tcx, method) {
             return None;
         }
@@ -127,6 +133,29 @@ impl<'tcx> VmExecutor<'tcx> {
                 .map(|(term, ty)| VmValue::new(term, *ty)),
         );
         self.eval_contract_method_paths(method, &values, receiver_local)
+    }
+
+    fn eval_vec_capacity(&self, receiver: &VmValue<'tcx>) -> Option<Int> {
+        let ty = receiver.ty.peel_refs();
+        let elem = crate::analysis::dataflow::call_summary::effects::vec_elem_ty(ty)?;
+        let (_, max, _, _) = self.integer_limits(self.tcx.types.usize)?;
+        if self.known_size_of_ty(elem) == Some(0) {
+            return Some(max);
+        }
+        let path = self.vec_capacity_path(ty)?;
+        let prov = receiver.provenance.as_ref()?;
+        if prov.offset.simplify().as_u64() != Some(0) {
+            return None;
+        }
+        let capacity = self
+            .load_value(prov.alloc_id, ty, &path)
+            .map(|value| value.z3_term.clone())
+            .or_else(|| {
+                let field_ty = mir_utils::projected_field_ty(self.tcx, ty, &path)?;
+                self.load_transparent_field(prov.alloc_id, ty, &path, field_ty)
+                    .map(|value| value.z3_term)
+            })?;
+        Some(self.size_sym_read(elem).eq(0).ite(&max, &capacity))
     }
 
     fn eval_contract_method_paths(

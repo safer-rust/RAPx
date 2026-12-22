@@ -341,6 +341,13 @@ impl<'tcx> VmExecutor<'tcx> {
         } else {
             self.field_value(local, &field_path)
                 .map(|v| v.z3_term.clone())
+                .or_else(|| {
+                    let alloc = self.local_alloc_id(local)?;
+                    let ty = self.frame_body().local_decls[local].ty;
+                    let field_ty = mir_utils::projected_field_ty(self.tcx, ty, &field_path)?;
+                    self.load_transparent_field(alloc, ty, &field_path, field_ty)
+                        .map(|value| value.z3_term)
+                })
         }
     }
 

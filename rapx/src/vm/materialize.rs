@@ -923,6 +923,14 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    pub(super) fn vec_capacity_path(&self, ty: Ty<'tcx>) -> Option<Vec<usize>> {
+        let path = self.named_field_path(ty, &["buf", "inner", "cap", "0"])?;
+        let field_ty = mir_utils::projected_field_ty(self.tcx, ty, &path)?;
+        (field_ty == self.tcx.types.usize
+            || matches!(field_ty.kind_ref(), TyKind::Pat(inner, _) if *inner == self.tcx.types.usize))
+        .then_some(path)
+    }
+
     /// Materialize the Vec returned by the no-MIR slice-to-Vec call effect.
     /// `ptr.ty` is the element type; its provenance identifies the backing buffer.
     pub(crate) fn materialize_vec_fields(&mut self, local: Local, ptr: VmValue<'tcx>, len: Int) {
@@ -938,7 +946,12 @@ impl<'tcx> VmExecutor<'tcx> {
             VmValue::new(len.clone(), self.tcx.types.usize),
         );
         self.push_path_constraint(len.ge(&self.int(0)));
-        // This modeled Vec has capacity equal to its source slice length.
+        if let Some(path) = self.vec_capacity_path(ty)
+            && let Some(field_ty) = mir_utils::projected_field_ty(self.tcx, ty, &path)
+        {
+            let cap = elem_size.eq(0).ite(&self.int(0), &len);
+            self.set_field_value(local, path, VmValue::new(cap, field_ty));
+        }
         self.push_path_constraint(Int::mul(&[&len, &elem_size]).le(&self.isize_max()));
     }
 

@@ -1447,9 +1447,14 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Resolve a named or numbered field path against a materialized header view.
-    fn count_field_path(&self, mut ty: Ty<'tcx>, fields: &[String]) -> Option<Vec<usize>> {
+    pub(super) fn named_field_path(
+        &self,
+        mut ty: Ty<'tcx>,
+        fields: &[impl AsRef<str>],
+    ) -> Option<Vec<usize>> {
         let mut path = Vec::with_capacity(fields.len());
         for field in fields {
+            let field = field.as_ref();
             let TyKind::Adt(adt, args) = ty.kind() else {
                 return None;
             };
@@ -1493,7 +1498,7 @@ impl<'tcx> VmExecutor<'tcx> {
             && (type_ids::is_std_rc(owner.did()) || type_ids::is_std_arc(owner.did()))
         {
             let (_, view_ty, path, count) = self.strong_ref_count_field(pointer, owner_ty)?;
-            return (self.count_field_path(view_ty, fields)? == path).then_some(count);
+            return (self.named_field_path(view_ty, fields)? == path).then_some(count);
         }
         let alloc_id = self.root_alloc(pointer.provenance_alloc_id()?);
         if self.alloc(alloc_id).dead {
@@ -1510,7 +1515,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         .ty_adt_def()
                         .is_some_and(|adt| adt.did() == header.did());
                     let matching_path =
-                        self.count_field_path(*view_ty, fields).as_deref() == Some(path.as_slice());
+                        self.named_field_path(*view_ty, fields).as_deref() == Some(path.as_slice());
                     (matching_header && matching_path).then_some(value.z3_term.clone())
                 });
         let count = counts.next()?;

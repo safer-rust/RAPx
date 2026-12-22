@@ -1072,36 +1072,45 @@ impl<'tcx> VmExecutor<'tcx> {
         self.load_value(alloc_id, root_ty, &path)
             .filter(|value| value.ty == pointee_ty)
             .cloned()
-            .or_else(|| {
-                (0..path.len()).rev().find_map(|prefix_len| {
-                    let stored = self.load_value(alloc_id, root_ty, &path[..prefix_len])?;
-                    let mut ty = stored.ty;
-                    for &field_index in &path[prefix_len..] {
-                        let TyKind::Adt(adt, args) = ty.kind_ref() else {
-                            return None;
-                        };
-                        if !adt.repr().transparent() {
-                            return None;
-                        }
-                        let field = adt
-                            .non_enum_variant()
-                            .fields
-                            .get(rustc_abi::FieldIdx::from_usize(field_index))?;
-                        let field_ty = mir_utils::field_ty(self.tcx, field, args);
-                        if self.field_offset_in_bytes(ty, field_index) != 0
-                            || self.size_of_ty(ty) != self.size_of_ty(field_ty)
-                        {
-                            return None;
-                        }
-                        ty = field_ty;
-                    }
-                    (ty == pointee_ty).then(|| {
-                        let mut value = stored.clone();
-                        value.ty = pointee_ty;
-                        value
-                    })
-                })
+            .or_else(|| self.load_transparent_field(alloc_id, root_ty, &path, pointee_ty))
+    }
+
+    /// Read a field represented by the stored scalar of its transparent wrapper.
+    pub(super) fn load_transparent_field(
+        &self,
+        alloc_id: AllocId,
+        root_ty: Ty<'tcx>,
+        path: &[usize],
+        field_ty: Ty<'tcx>,
+    ) -> Option<VmValue<'tcx>> {
+        (0..path.len()).rev().find_map(|prefix_len| {
+            let stored = self.load_value(alloc_id, root_ty, &path[..prefix_len])?;
+            let mut ty = stored.ty;
+            for &field_index in &path[prefix_len..] {
+                let TyKind::Adt(adt, args) = ty.kind_ref() else {
+                    return None;
+                };
+                if !adt.repr().transparent() {
+                    return None;
+                }
+                let field = adt
+                    .non_enum_variant()
+                    .fields
+                    .get(rustc_abi::FieldIdx::from_usize(field_index))?;
+                let inner = mir_utils::field_ty(self.tcx, field, args);
+                if self.field_offset_in_bytes(ty, field_index) != 0
+                    || self.size_of_ty(ty) != self.size_of_ty(inner)
+                {
+                    return None;
+                }
+                ty = inner;
+            }
+            (ty == field_ty).then(|| {
+                let mut value = stored.clone();
+                value.ty = field_ty;
+                value
             })
+        })
     }
 
     /// Copy materialized fields when a pointer reads one element of an array allocation.
@@ -3832,12 +3841,21 @@ impl<'tcx> VmExecutor<'tcx> {
                             | TyKind::Float(_)
                     )
                 {
+                    let source = match (&base_val.source, base_val.ty.kind()) {
+                        // BoxRaw carries the slice metadata of the unsized Box.
+                        (ValueSource::SliceLen(_), TyKind::Adt(adt, _))
+                            if type_ids::is_std_box(adt.did()) && field_path == [0] =>
+                        {
+                            base_val.source.clone()
+                        }
+                        _ => ValueSource::None,
+                    };
                     return Some(VmValue {
                         z3_term: base_val.z3_term.clone(),
                         ty: place_ty,
                         provenance: Some(prov.clone()),
                         facts: base_val.facts.clone(),
-                        source: ValueSource::None,
+                        source,
                     });
                 }
                 return None;

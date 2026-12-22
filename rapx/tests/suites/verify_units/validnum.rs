@@ -75,6 +75,38 @@ fn call_summary_cases() {
     assert_result_counts(&output, [2, 11, 0]);
 }
 
+// A length above capacity should fail at Vec::set_len (#438).
+#[test]
+fn vec_set_len_capacity() {
+    let output = run_with_args(
+        "verify_units/validnum/vec_set_len_capacity",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_function_result(&output, "rebuild_with_set_len", "UNSOUND");
+    assert_function_result(&output, "set_len_at_capacity", "SOUND");
+    let block = extract_block_after(&output, "function: rebuild_with_set_len");
+    let checkpoint = block
+        .split_once("-> alloc::vec::set_len")
+        .expect("missing Vec::set_len checkpoint")
+        .1
+        .split("checkpoint")
+        .next()
+        .unwrap();
+    assert_contain(checkpoint, "ValidNum | Failed");
+}
+
+#[test]
+fn vec_set_len_capacity_raw_parts_control() {
+    let output = run_with_args(
+        "verify_units/validnum/vec_set_len_capacity",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_function_result(&output, "rebuild_with_raw_parts", "UNSOUND");
+    let block = extract_block_after(&output, "function: rebuild_with_raw_parts");
+    assert_contain(block, "Allocated | Failed");
+    assert_contain(block, "InBound | Failed");
+}
+
 // ValidNum Manual
 unsound_weak_tests! {
     validnum_std_unsound_01: "verify_units/validnum/validnum_std_unsound_01" => "unsound_std_from_raw_parts_validnum_overflow" => "ValidNum",
