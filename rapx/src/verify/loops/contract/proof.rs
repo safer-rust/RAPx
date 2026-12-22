@@ -206,9 +206,8 @@ fn prove_with_return<'tcx>(
             && annotations.len() == 1
             && matches!(mode, LoopProofMode::Reachable)
             && matches!(clauses.as_slice(), [clause] if clause.name == LoopAnnotationKind::Invariant && clause.properties.is_empty())
-            && let Some(proof) = verifier.infer_cursor(header)
+            && let Some(proof) = verifier.prove_cursor_induction(header)
         {
-            status.invariant = true;
             status.checkpoint_induction = Some(proof);
         }
         let target = LoopProofTarget {

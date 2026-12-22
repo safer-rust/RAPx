@@ -33,9 +33,8 @@ fn linked_list_nonnull() {
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
-    assert_contain(report, "inferred backedge) Allocated(");
+    assert_not_contain(report, "--- loop contracts ---");
     assert_contain(report, "[hazard] Alias | Proved");
-    assert_contain(report, "loop contract proof: SOUND");
     assert_contain(report, "Ptr2Ref | Proved");
     assert_contain(report, "Owning | Proved");
 }

@@ -282,10 +282,9 @@ enum Source {
 }
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
-    /// Infer pointer facts, then prove that an arbitrary step reads only the
-    /// current object and moves forward before reclaiming it.
-    pub(in super::super) fn infer_cursor(
-        &mut self,
+    /// Prove loop-head facts separately from the MIR effects of one iteration.
+    pub(in super::super) fn prove_cursor_induction(
+        &self,
         header: BasicBlock,
     ) -> Option<(Vec<BasicBlock>, BasicBlock)> {
         let graph = self.graph;
@@ -348,6 +347,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }) {
             return None;
         }
+        // Follow the Some branch and track the current node, box, and successor.
         let slot = cursor_view_slot(graph, path, cursor, &FxHashSet::default())?;
         let read = BasicBlock::from_usize(path[1]);
         let (_, _, view) = box_operation(
@@ -443,6 +443,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         if !released || values.get(&cursor) != Some(&Source::Field(field)) {
             return None;
         }
+        // Establish the head facts from the input field at entry and from
+        // the successor's field invariants on the backedge.
         let initial = initial?;
         let facts = instantiated_invariants(tcx, graph.def_id(), object);
         for kind in [
@@ -495,26 +497,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             self.path_limit,
             self.cache.budget,
         )?;
-        let target = LoopProofTarget {
-            def_id: graph.def_id(),
-            header,
-        };
-        for goal in goals {
-            self.record(
-                &target,
-                "inferred first entry",
-                "copied input field".into(),
-                &goal,
-                CheckResult::ProvedByRule,
-            );
-            self.record(
-                &target,
-                "inferred backedge",
-                "successor allocation is newer than the released allocation".into(),
-                &goal,
-                CheckResult::ProvedByRule,
-            );
-        }
         Some((checks, BasicBlock::from_usize(path[path.len() - 2])))
     }
 }
