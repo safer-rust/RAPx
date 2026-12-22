@@ -64,7 +64,7 @@ fn linked_list_rawptr() {
     ] {
         assert_function_result(&output, func, "SOUND");
     }
-    assert_function_result(&output, "LinkedList::<T>::from_vec", "LIKELY SOUND (with path limit, loop bound)");
+    assert_function_result(&output, "LinkedList::<T>::from_vec", "LIKELY SOUND (with loop bound)");
     // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still
     // points to the freed node, and dropping the list then reads it. This
     // was missed while `Node<T>` counted as a zero-sized type.

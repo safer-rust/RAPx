@@ -588,11 +588,10 @@ pub(super) fn emit_results_and_verdict<'tcx>(
         rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
     } else if failed == 0 && unknown == 0 {
         let mut labels = Vec::new();
-        if limits.path_limited {
-            labels.push("path limit");
-        }
         if limits.loop_bounded {
             labels.push("loop bound");
+        } else if limits.path_limited {
+            labels.push("path limit");
         }
         if limits.mono_limited {
             labels.push("mono limit");
@@ -603,17 +602,13 @@ pub(super) fn emit_results_and_verdict<'tcx>(
         if limits.assumed_loop_contract {
             labels.push("assumed loop contract");
         }
-        if limits.has_coverage_limit() {
+        if labels.is_empty() {
+            summary.sound += 1;
+            rap_info!(green, "  result: SOUND");
+        } else {
             let limits = labels.join(", ");
             summary.limited.push(format!("{target_path} ({limits})"));
             rap_warn!("  result: LIKELY SOUND (with {limits})");
-        } else {
-            summary.sound += 1;
-            if labels.is_empty() {
-                rap_info!(green, "  result: SOUND");
-            } else {
-                rap_info!(green, "  result: SOUND (with {})", labels.join(", "));
-            }
         }
     } else if failed > 0 {
         summary.unsound += 1;

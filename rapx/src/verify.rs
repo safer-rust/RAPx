@@ -620,6 +620,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             if all_results.is_empty()
                 && generic_failures.is_empty()
                 && !limits.has_coverage_limit()
+                && !limits.assumed_loop_contract
                 && !limits.timed_out
             {
                 if !has_obligations {
