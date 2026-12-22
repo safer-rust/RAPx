@@ -639,7 +639,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             None
         };
         // These summaries must hold independently of the caller's assumptions.
-        let (_, proofs) = with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+        let proofs = with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
             prove_loop_contracts(
                 proof_graph.as_ref().unwrap_or(graph),
                 body,

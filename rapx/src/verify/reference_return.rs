@@ -227,7 +227,7 @@ pub(super) fn forward_reference_array<'tcx>(
     }
     let mut graph = PathGraph::new_with_body(tcx, callee, callee_body);
     graph.find_scc();
-    let (_, statuses) = with_solver_context(Some(Z3_TIMEOUT_MS), || {
+    let statuses = with_solver_context(Some(Z3_TIMEOUT_MS), || {
         prove_loop_contracts(
             &graph,
             Some(callee_body),

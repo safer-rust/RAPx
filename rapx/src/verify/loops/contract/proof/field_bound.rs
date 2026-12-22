@@ -506,7 +506,8 @@ fn path_preserves_bound<'tcx>(
                             args,
                             false,
                         )
-                    || check_callee.is_none() && global_box_deallocation(graph, func, args)
+                    || check_callee.is_none()
+                        && global_box_deallocation(tcx, body, func, args)
                     || check_callee.is_some_and(|(limit, budget)| {
                         let [receiver] = &args[..] else { return false };
                         receiver
@@ -780,17 +781,17 @@ fn single_call_borrow(body: &Body<'_>, origin: Location, local: Local) -> bool {
 /// payload out. This only covers freeing global storage. Any payload drop
 /// or allocator callback must still pass its own effect check.
 pub(super) fn global_box_deallocation<'tcx>(
-    graph: &PathGraph<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
     func: &Operand<'tcx>,
     args: &[crate::compat::Spanned<Operand<'tcx>>],
 ) -> bool {
-    let tcx = graph.tcx();
     let [arg] = args else { return false };
-    let ty = arg.node.ty(&graph.cfg.body().local_decls, tcx);
+    let ty = arg.node.ty(&body.local_decls, tcx);
     let Some((callee, substs)) = func.const_fn_def() else {
         return false;
     };
-    let env = typing_env_post_analysis(tcx, graph.def_id());
+    let env = typing_env_post_analysis(tcx, body.source.def_id());
     rustc_middle::ty::Instance::try_resolve(tcx, env, callee, substs)
         .ok()
         .flatten()

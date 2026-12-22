@@ -140,8 +140,8 @@ pub(crate) fn prove_loop_contracts<'tcx>(
     path_limit: usize,
     budget: TargetTimeBudget,
     mode: LoopProofMode,
-) -> (Vec<PropertyCheckResult<'tcx>>, LoopProofStatuses) {
-    let (results, statuses, _) = prove_with_return(
+) -> LoopProofStatuses {
+    prove_with_return(
         graph,
         body,
         annotations,
@@ -149,8 +149,8 @@ pub(crate) fn prove_loop_contracts<'tcx>(
         path_limit,
         budget,
         mode,
-    );
-    (results, statuses)
+    )
+    .1
 }
 
 /// Only the top-level verifier can use the accumulator at a function return.
@@ -174,6 +174,7 @@ fn prove_with_return<'tcx>(
         graph,
         cache: VmCache::new(graph.tcx(), graph.def_id(), body, budget),
         path_limit,
+        report_results: matches!(mode, LoopProofMode::Reachable),
         function_requires: entry_facts,
         entry_facts: entry_facts
             .iter()
@@ -316,7 +317,8 @@ fn prove_with_return<'tcx>(
                     def_id: graph.def_id(),
                     header,
                 };
-                verifier.verify_pointer_invariants(&target, &goals, true);
+                let incoming = verifier.entry_paths(header);
+                verifier.verify_pointer_invariants(&target, &goals, incoming.as_deref(), true);
             }
         }
     }
@@ -327,6 +329,7 @@ struct LoopVerifier<'a, 'tcx> {
     graph: &'a PathGraph<'tcx>,
     cache: VmCache<'tcx>,
     path_limit: usize,
+    report_results: bool,
     function_requires: &'a [Property<'tcx>],
     entry_facts: Vec<Property<'tcx>>,
     entry_init: Vec<Property<'tcx>>,
@@ -395,9 +398,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .partition(|fact| reads_struct_field(self.graph, fact));
         let obligations: Vec<_> = invariants.iter().collect();
         let first_independent_result = self.results.len();
-        let (pointer_invariants_proved, max_backedges) =
-            self.verify_pointer_invariants(&induction, &pointer_invariants, false);
-        let field_invariants_proved = self.verify_field_invariants(&induction, &field_invariants);
+        let can_summarize = pointer_invariants.is_empty() && field_invariants.is_empty();
+        let entry_paths = if can_summarize {
+            None
+        } else {
+            self.entry_paths(header)
+        };
+        let (pointer_invariants_proved, max_backedges) = self.verify_pointer_invariants(
+            &induction,
+            &pointer_invariants,
+            entry_paths.as_deref(),
+            false,
+        );
+        let field_invariants_proved =
+            self.verify_field_invariants(&induction, &field_invariants, entry_paths.as_deref());
         if self.results[first_independent_result..]
             .iter()
             .any(|result| result.result == CheckResult::Failed)
@@ -410,7 +424,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let independent_invariants_proved = pointer_invariants_proved && field_invariants_proved;
         // Replaying reachable heap states can prove an invariant, but it
         // does not establish a heap effect that can replace the loop body.
-        let can_summarize = pointer_invariants.is_empty() && field_invariants.is_empty();
         let has_break_goals = clauses.iter().any(|clause| clause.break_span.is_some());
         self.ignored_control = if has_break_goals {
             range::unused_range_control(self.graph, header).unwrap_or_default()
@@ -462,12 +475,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .collect();
         let mut incoming = None;
         if !obligations.is_empty() && stable_buffer_bindings(body, &buffers) {
-            incoming = entry_paths_to(
-                self.graph,
-                header.as_usize(),
-                self.path_limit,
-                self.cache.budget,
-            )
+            incoming = if can_summarize {
+                self.entry_paths(header)
+            } else {
+                entry_paths
+            }
             .map(|paths| self.plan_paths(paths, &buffers, &index_arrays));
         }
 
@@ -734,14 +746,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         &mut self,
         target: &LoopProofTarget,
         invariants: &[Property<'tcx>],
+        incoming: Option<&[Vec<usize>]>,
     ) -> bool {
         if invariants.is_empty() {
             return true;
         }
-        let header = target.header.as_usize();
         let budget = self.cache.budget;
-        let incoming = entry_paths_to(self.graph, header, self.path_limit, budget);
-        let entries = self.replay_loop_entries(incoming.as_deref());
+        let entries = self.replay_loop_entries(incoming);
         let reentered = reentered_from_outside(self.graph, target.header);
         let stable = (!reentered)
             .then(|| LoopRegion::new(self.graph, target.header))
@@ -1197,6 +1208,15 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         self.path_items(path, false)
     }
 
+    fn entry_paths(&self, header: BasicBlock) -> Option<Vec<Vec<usize>>> {
+        entry_paths_to(
+            self.graph,
+            header.as_usize(),
+            self.path_limit,
+            self.cache.budget,
+        )
+    }
+
     fn path_items(&self, path: &[usize], allow_drop: bool) -> Option<Vec<RelevantItem<'tcx>>> {
         let def_id = self.graph.def_id();
         let body = self.graph.cfg.body();
@@ -1556,15 +1576,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         property: &Property<'tcx>,
         result: CheckResult,
     ) {
-        let (clause, _) =
-            fmt_contract_expanded(self.graph.tcx(), property, None, Some(target.def_id));
+        let callee_name = if self.report_results {
+            let (clause, _) =
+                fmt_contract_expanded(self.graph.tcx(), property, None, Some(target.def_id));
+            format!("loop contracts({:?}, {phase}) {clause}", target.header)
+        } else {
+            String::new()
+        };
         self.results.push(PropertyCheckResult {
             checkpoint: CheckpointLocation {
                 caller: target.def_id,
                 block: target.header,
             },
             checkpoint_index: target.header.as_usize(),
-            callee_name: format!("loop contracts({:?}, {phase}) {clause}", target.header),
+            callee_name,
             path_desc,
             property: property.clone(),
             result,

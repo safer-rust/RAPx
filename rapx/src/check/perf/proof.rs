@@ -68,7 +68,7 @@ impl<'tcx> PerfProof<'tcx> {
                 return Default::default();
             }
             // Perf's replay starts with no function contract assumptions.
-            let (_, proofs) = prove_loop_contracts(
+            let proofs = prove_loop_contracts(
                 &self.graph,
                 None,
                 &loops.by_header,
@@ -80,7 +80,7 @@ impl<'tcx> PerfProof<'tcx> {
             (loops.by_header, proofs)
         });
         let Some((graph, plan)) =
-            LoopPlan::prepare_proved_exits(&self.graph, annotations, proofs, block)
+            LoopPlan::prepare_exits(&self.graph, annotations, proofs, Some(block.as_usize()))
         else {
             return false;
         };

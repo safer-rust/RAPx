@@ -44,8 +44,8 @@ use crate::{
 
 use super::{
     super::{LocalUse, LoopRegion, footprint_with_reads, scalar_place},
-    LoopVerifier, deref_field, entry_paths_to, is_some_payload, link_payload_field,
-    reentered_from_outside, unknown,
+    LoopVerifier, deref_field, is_some_payload, link_payload_field, reentered_from_outside,
+    unknown,
 };
 
 #[derive(Clone, Copy)]
@@ -180,12 +180,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         &mut self,
         target: &LoopProofTarget,
         invariants: &[Property<'tcx>],
+        incoming: Option<&[Vec<usize>]>,
         inferred: bool,
     ) -> (bool, Option<usize>) {
         if invariants.is_empty() {
             return (true, None);
         }
-        let header = target.header.as_usize();
         let query = QueryContext {
             caller: target.def_id,
             callee: None,
@@ -197,19 +197,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             operation_name: "loop header".into(),
         };
         let budget = self.cache.budget;
-        let incoming = entry_paths_to(self.graph, header, self.path_limit, budget);
-        let entries = self.replay_loop_entries(incoming.as_deref());
+        let entries = self.replay_loop_entries(incoming);
         let carried_entry_facts: FxHashSet<_> = invariants
             .iter()
             .filter(|property| {
                 matches!(
                     property.kind(),
                     Some(PropertyKind::Owning | PropertyKind::Alias)
-                ) && self.carries_entry_pointer_fact(incoming.as_deref(), property)
+                ) && self.carries_entry_pointer_fact(incoming, property)
             })
             .collect();
         let closed_pointer_paths = incoming
-            .as_ref()
             .is_some_and(|paths| paths.iter().all(|path| self.closed_box_path(path, false)));
         // A relation between pointers can use private heap replay only when
         // every operand of the relation carries its own live Box transfer.

@@ -25,10 +25,7 @@ use crate::{
     },
 };
 
-use super::{
-    super::{entry_paths_to, reentered_from_outside},
-    *,
-};
+use super::{super::reentered_from_outside, *};
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     pub(super) fn prove_reference_array_return(
@@ -115,7 +112,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
 
         let header = target.header.as_usize();
-        let entries = entry_paths_to(self.graph, header, self.path_limit, self.cache.budget)?;
+        let entries = self.entry_paths(target.header)?;
         let (_, _, _, dispatch) = array::call(body, target.header)?;
         let (_, args, _, _) = array::call(body, proof.write)?;
         let [_, value] = args else { return None };

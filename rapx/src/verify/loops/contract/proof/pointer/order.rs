@@ -2,7 +2,7 @@
 //! and is only ever cleared or filled with a fresh allocation points forward in
 //! allocation time. Releasing its source cannot invalidate any later target.
 
-use super::super::{builder, field_bound, link_payload_field};
+use super::super::{builder, entry_paths_to, field_bound, link_payload_field};
 use super::*;
 use crate::compat::FxHashMap;
 use rustc_hir::def::DefKind;
@@ -234,7 +234,7 @@ fn only_clears<'tcx>(
                     || crate::analysis::dataflow::mir_effects::call_reborrows_without_writing(
                         tcx, did, func, args, false,
                     )
-                    || field_bound::global_box_deallocation(&PathGraph::new(tcx, did), func, args)
+                    || field_bound::global_box_deallocation(tcx, body, func, args)
                 {
                     continue;
                 }

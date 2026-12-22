@@ -334,17 +334,8 @@ impl<'tcx> LoopPlan<'tcx> {
         Self::prepare_exits(graph, annotations, proofs, Some(checkpoint))
     }
 
-    /// Replace proved loops that finish before the candidate with their exit summaries.
-    pub(crate) fn prepare_proved_exits(
-        graph: &PathGraph<'tcx>,
-        annotations: &LoopAnnotations<'tcx>,
-        proofs: &LoopProofStatuses,
-        checkpoint: BasicBlock,
-    ) -> Option<(PathGraph<'tcx>, Self)> {
-        Self::prepare_exits(graph, annotations, proofs, Some(checkpoint.as_usize()))
-    }
-
-    pub(in crate::verify) fn prepare_exits(
+    /// Replace proved loops with their exit summaries before a checkpoint.
+    pub(crate) fn prepare_exits(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,
