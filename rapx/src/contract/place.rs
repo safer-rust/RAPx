@@ -198,7 +198,8 @@ pub(crate) fn bind_call_property<'tcx>(
                     _ => false,
                 }
             }
-            ContractExpr::Len(inner, _)
+            ContractExpr::ValueBeforeLoop(inner)
+            | ContractExpr::Len(inner, _)
             | ContractExpr::IsEmpty(inner, _)
             | ContractExpr::Unary { expr: inner, .. } => bind_expr(inner, args, destination),
             ContractExpr::StrongRefCount { ptr, .. } | ContractExpr::RcOwnerCount { ptr, .. } => {
@@ -389,7 +390,8 @@ fn map_property_places<'tcx>(
 fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mut ContractPlace)) {
     match expr {
         ContractExpr::Place(cp) => map(cp),
-        ContractExpr::Len(inner, _)
+        ContractExpr::ValueBeforeLoop(inner)
+        | ContractExpr::Len(inner, _)
         | ContractExpr::IsEmpty(inner, _)
         | ContractExpr::Unary { expr: inner, .. } => map_expr_places(inner, map),
         ContractExpr::IndexAccess { slice, index } => {

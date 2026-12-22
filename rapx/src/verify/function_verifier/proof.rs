@@ -1087,6 +1087,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             contract::ContractExpr::Place(place) => {
                 contract::ContractExpr::Place(Self::rebind_place(place, checkpoint))
             }
+            contract::ContractExpr::ValueBeforeLoop(inner) => {
+                contract::ContractExpr::ValueBeforeLoop(Box::new(Self::rebind_contract_expr(
+                    inner, checkpoint,
+                )))
+            }
             contract::ContractExpr::Len(inner, method) => contract::ContractExpr::Len(
                 Box::new(Self::rebind_contract_expr(inner, checkpoint)),
                 *method,
@@ -1123,6 +1128,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             | contract::ContractExpr::AlignOf(_)
             | contract::ContractExpr::Const(_)
             | contract::ContractExpr::ConstParam { .. }
+            | contract::ContractExpr::LoopCount
             | contract::ContractExpr::Unknown => expr.clone(),
             contract::ContractExpr::IndexAccess { slice, index } => {
                 contract::ContractExpr::IndexAccess {

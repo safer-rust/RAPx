@@ -2,9 +2,17 @@
 //!
 //! `rapx::loops::invariant` holds at the loop head on first entry and on every
 //! backedge. The verifier can derive facts for a normal loop exit.
+//! An empty `invariant()` requests inference. For an owning list destructor,
+//! the verifier must establish the remaining chain at entry and on every
+//! backedge. The marker alone supplies no facts.
 //! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
 //! `rapx::loops::exit` replaces that obligation at an annotated break.
 //! Numeric comparisons also allow sums of names and unsuffixed integer literals.
+//! In an invariant, `ValueBeforeLoop(self.field)` and `ValueBeforeLoop(remaining())`
+//! denote the value on first entry, before the first condition or iterator step.
+//! `LoopCount()` is zero at first entry and increases by one on each backedge.
+//! It supports `acc.len == LoopCount()` and
+//! `ValueBeforeLoop(self.len) == self.len + LoopCount()`.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
@@ -202,7 +210,13 @@ fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>
     };
     Some((
         name,
-        parse_predicates(&attr, name == LoopAnnotationKind::BreakExit),
+        parse_predicates(
+            &attr,
+            matches!(
+                name,
+                LoopAnnotationKind::Invariant | LoopAnnotationKind::BreakExit
+            ),
+        ),
     ))
 }
 

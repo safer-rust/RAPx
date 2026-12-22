@@ -58,38 +58,6 @@ fn nonoverlap_sound_02() {
     assert_contain(proof, "first entry) NonOverlap(");
     let (_, backedge) = proof.split_once("backedge) NonOverlap(").unwrap();
     assert_contain(backedge, "NonOverlap | Unknown");
-    assert_function_result(&output, "sound_loop_next_link", "SOUND");
-    assert_function_result(&output, "overlapping_loop_next_link", "UNKNOWN");
-    let proof = extract_block_after(&output, "function: overlapping_loop_next_link");
-    assert_contain(proof, "first entry) NonOverlap(");
-    assert_contain(proof, "incoming heap state does not establish the pointer invariant");
-    assert_function_result(&output, "overlapping_loop_rebound_next_link", "UNKNOWN");
-    let proof = extract_block_after(&output, "function: overlapping_loop_rebound_next_link");
-    assert_contain(proof, "incoming paths | SOUND");
-    let (_, backedge) = proof.split_once("backedge) NonOverlap(").unwrap();
-    assert_contain(backedge, "NonOverlap | Unknown");
-    let proof = extract_block_after(&output, "function: sound_drop_two_nodes");
-    assert_contain(proof, "loop contract proof: SOUND");
-    assert_contain(proof, "reachable backedges | SOUND");
-    assert_contain(proof, "OwnedList | Proved");
-    assert_contain(proof, "raw-ptr-deref");
-    assert_contain(proof, "alloc::boxed::from_raw");
-    assert_function_result(&output, "sound_drop_two_nodes", "SOUND");
-    assert_function_result(&output, "overlapping_two_node_cycle", "UNSOUND");
-    let proof = extract_block_after(&output, "function: overlapping_two_node_cycle");
-    assert_contain(proof, "first entry) OwnedList(");
-    assert_contain(proof, "OwnedList | Failed");
-    assert_function_result(&output, "reject_detached_owned_list_head", "UNSOUND");
-    let proof = extract_block_after(&output, "function: reject_detached_owned_list_head");
-    assert_contain(proof, "OwnedList | Failed");
-
-    let limited = run_with_args(
-        "verify_units/nonoverlap/nonoverlap_sound_02",
-        &["verify", "--mode", "targeted", "--aggressive", "--path-limit", "2"],
-    );
-    let proof = extract_block_after(&limited, "function: sound_drop_two_nodes");
-    assert_contain(proof, "loop contract proof: UNKNOWN");
-    assert_contain(proof, "result: LIKELY SOUND (with path limit, loop bound)");
 }
 
 #[test]

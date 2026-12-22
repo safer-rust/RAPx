@@ -116,18 +116,30 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     if annotation_errors.is_empty()
         && target.loop_annotations.len() == 1
         && let Some((&header, status)) = statuses.iter_mut().next()
-        && status.invariant
         && !status.refuted
+        && !results.iter().any(|r| r.result == CheckResult::Failed)
+        // Only an empty invariant requests inference. An explicit predicate
+        // must match the proved cursor and link direction exactly.
+        && let [clause] = target.loop_annotations[&header].as_slice()
+        && clause.name == LoopAnnotationKind::Invariant
         && let Some((latch, fact)) = chain::owned_suffix(&graph, target, header, path_limit, budget)
+        && (clause.properties.is_empty() || clause.properties.as_slice() == std::slice::from_ref(&fact))
     {
+        results.retain(|result| result.property != fact);
+        status.invariant = true;
         status.owned_suffix = Some(latch);
+        let prefix = if clause.properties.is_empty() {
+            "inferred "
+        } else {
+            ""
+        };
         let (clause, _) = fmt_contract_expanded(tcx, &fact, None, Some(target.def_id));
         for (phase, reason) in [
+            ("first entry", "private endpoints preserve an owned chain"),
             (
-                "inferred first entry",
-                "private endpoints preserve an owned chain",
+                "backedge",
+                "advance to the next node before releasing the current Box",
             ),
-            ("inferred backedge", "unlink head before releasing its Box"),
         ] {
             results.push(PropertyCheckResult {
                 checkpoint: CheckpointLocation {
@@ -135,7 +147,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
                     block: header,
                 },
                 checkpoint_index: header.as_usize(),
-                callee_name: format!("loop contracts({header:?}, {phase}) {clause}"),
+                callee_name: format!("loop contracts({header:?}, {prefix}{phase}) {clause}"),
                 path_desc: reason.into(),
                 property: fact.clone(),
                 result: CheckResult::ProvedByRule,
@@ -778,7 +790,30 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let mut unsupported = None;
         let mut all_proved = true;
         for property in invariants {
+            // Only on first entry does a snapshot equal the current value.
+            let entry = match property.args() {
+                [PropertyArg::Predicates(predicates)]
+                    if predicates
+                        .iter()
+                        .any(|p| matches!(p.rhs, ContractExpr::ValueBeforeLoop(_))) =>
+                {
+                    let mut predicates = predicates.clone();
+                    for predicate in &mut predicates {
+                        if let ContractExpr::ValueBeforeLoop(value) = &predicate.rhs {
+                            predicate.rhs = *value.clone();
+                        }
+                    }
+                    Some(Property::new_atom(
+                        PropertyKind::ValidNum,
+                        vec![PropertyArg::Predicates(predicates)],
+                    ))
+                }
+                _ => None,
+            };
+            let countdown = field_bound::countdown_field(property).is_some();
             let result = match &entries {
+                // At the first visit the field equals its snapshot and LoopCount is zero.
+                Ok(_) if countdown => CheckResult::ProvedByRule,
                 Ok(states) => states
                     .iter()
                     .fold(CheckResult::ProvedByRule, |result, state| {
@@ -789,7 +824,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                                 None,
                                 state,
                                 &PropertyCache::default(),
-                                property,
+                                entry.as_ref().unwrap_or(property),
                                 false,
                                 false,
                             )
@@ -798,11 +833,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     }),
                 Err(reason) => unknown(reason),
             };
-            let preserved = result.is_proved()
+            let preserved = !countdown
+                && result.is_proved()
                 && stable.as_ref().is_some_and(|(writes, _)| {
                     !numeric_places_match(property, |place| writes.contains(&place.base.to_local()))
                 });
-            let refreshed = result.is_proved()
+            let refreshed = !countdown
+                && result.is_proved()
                 && backedges
                     .as_deref()
                     .is_some_and(|paths| field_snapshot_refreshed(self.graph, property, paths));
@@ -829,6 +866,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 "backedge",
                 if refreshed {
                     "field snapshot refreshed"
+                } else if non_increasing && countdown {
+                    "one checked decrement per backedge"
                 } else if non_increasing {
                     "field upper bound preserved"
                 } else {
@@ -1752,9 +1791,9 @@ fn numeric_places_match(
     ) -> bool {
         match expr {
             ContractExpr::Place(place) => matches(place),
-            ContractExpr::Unary { expr, .. } | ContractExpr::Len(expr, _) => {
-                expr_matches(expr, matches)
-            }
+            ContractExpr::ValueBeforeLoop(expr)
+            | ContractExpr::Unary { expr, .. }
+            | ContractExpr::Len(expr, _) => expr_matches(expr, matches),
             ContractExpr::Binary { lhs, rhs, .. } => {
                 expr_matches(lhs, matches) || expr_matches(rhs, matches)
             }

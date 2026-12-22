@@ -421,11 +421,36 @@ fn bind<'tcx>(
             }
             prefix_integer(expr)
         };
-        let predicate = NumericPredicate::new(
-            bind_comparison_operand(&cmp.left, &operand)?,
-            op,
-            bind_comparison_operand(&cmp.right, &operand)?,
-        );
+        let loop_operand = |expr: &Expr| {
+            if let Expr::Call(call) = expr
+                && kind == LoopAnnotationKind::Invariant
+            {
+                match identifier(&call.func)?.as_str() {
+                    "LoopCount" if call.args.is_empty() => return Ok(ContractExpr::LoopCount),
+                    "ValueBeforeLoop" => {
+                        let arg = call
+                            .args
+                            .iter()
+                            .exactly_one()
+                            .map_err(|_| "expected one operand in ValueBeforeLoop")?;
+                        let value = operand(super::unparen(arg))?;
+                        if !matches!(&value, ContractExpr::Place(p) if !p.projections.is_empty())
+                            && !matches!(value, ContractExpr::Len(_, None))
+                        {
+                            return Err(
+                                "ValueBeforeLoop expects an integer field or remaining()".into()
+                            );
+                        }
+                        return Ok(ContractExpr::ValueBeforeLoop(Box::new(value)));
+                    }
+                    _ => {}
+                }
+            }
+            operand(expr)
+        };
+        let lhs = bind_comparison_operand(&cmp.left, &loop_operand)?;
+        let rhs = bind_comparison_operand(&cmp.right, &loop_operand)?;
+        let predicate = NumericPredicate::new(lhs, op, rhs);
         Ok(Property::from_numeric_predicates(vec![predicate]))
     };
     terms

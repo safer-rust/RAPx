@@ -163,6 +163,15 @@ pub(super) fn owned_suffix<'tcx>(
         match &data.rapx_terminator().kind {
             TerminatorKind::Goto { target, .. } if *target == header && freed => break block,
             TerminatorKind::Goto { target, .. } => block = *target,
+            // A discarded Box::from_raw result is dropped at the end of the statement.
+            TerminatorKind::Drop { place, target, .. }
+                if !freed
+                    && values.get(&place.as_local()?) == Some(&Boxed)
+                    && matches!(values.get(&cursor), Some(Next(_))) =>
+            {
+                freed = true;
+                block = *target;
+            }
             TerminatorKind::Call {
                 func,
                 args,

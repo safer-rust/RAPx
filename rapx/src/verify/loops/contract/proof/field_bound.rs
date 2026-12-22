@@ -149,11 +149,41 @@ pub(super) fn preserves_link_alignment<'tcx>(
             (index, ty),
             path,
             Some((limit, budget)),
-            follows_typed_link,
+            if follows_typed_link {
+                FieldRule::TypedLink
+            } else {
+                FieldRule::Bound
+            },
         )
         .ok()?;
     }
     Some(())
+}
+
+/// Match the same field on both sides, with exactly one completed-iteration count.
+pub(super) fn countdown_field<'a>(property: &'a Property<'_>) -> Option<&'a ContractPlace> {
+    let [PropertyArg::Predicates(predicates)] = property.args() else {
+        return None;
+    };
+    let [predicate] = predicates.as_slice() else {
+        return None;
+    };
+    let (
+        ContractExpr::ValueBeforeLoop(initial),
+        RelOp::Eq,
+        ContractExpr::Binary {
+            op: crate::contract::BinOp::Add,
+            lhs,
+            rhs,
+        },
+    ) = (&predicate.lhs, predicate.op, &predicate.rhs)
+    else {
+        return None;
+    };
+    let ContractExpr::Place(field) = &**lhs else {
+        return None;
+    };
+    (initial == lhs && matches!(&**rhs, ContractExpr::LoopCount)).then_some(field)
 }
 
 pub(super) fn preserved<'tcx>(
@@ -163,7 +193,13 @@ pub(super) fn preserved<'tcx>(
     limit: usize,
     budget: TargetTimeBudget,
 ) -> BoundProof {
-    let (field, upper) = upper_bound(property).ok_or(None)?;
+    let countdown = countdown_field(property);
+    let (field, upper) = if let Some(field) = countdown {
+        (field, None)
+    } else {
+        let (field, upper) = upper_bound(property).ok_or(None)?;
+        (field, Some(upper))
+    };
     let root = Local::from_usize(field.local_base().ok_or(None)?);
     let fields = field.plain_field_path().ok_or(None)?;
     let [field_index] = fields.as_slice() else {
@@ -177,8 +213,8 @@ pub(super) fn preserved<'tcx>(
         return Err(None);
     }
     let bound = match upper {
-        ContractExpr::Const(_) => None,
-        ContractExpr::Place(place) if place.projections.is_empty() => {
+        None | Some(ContractExpr::Const(_) | ContractExpr::ValueBeforeLoop(_)) => None,
+        Some(ContractExpr::Place(place)) if place.projections.is_empty() => {
             let Some(local) = place.local_base().map(Local::from_usize) else {
                 return Err(None);
             };
@@ -189,7 +225,10 @@ pub(super) fn preserved<'tcx>(
         }
         _ => return Err(None),
     };
-    if paths.is_empty() || bound.is_some() && !super::scalar::scalar_storage_is_private(body) {
+    if paths.is_empty()
+        || bound.is_some() && !super::scalar::scalar_storage_is_private(body)
+        || countdown.is_some() && !exclusive_field(graph, root)
+    {
         return Err(None);
     }
     for path in paths {
@@ -202,7 +241,11 @@ pub(super) fn preserved<'tcx>(
             (*field_index, ty),
             path,
             Some((limit, budget)),
-            false,
+            if countdown.is_some() {
+                FieldRule::Decrement
+            } else {
+                FieldRule::Bound
+            },
         )?;
     }
     Ok(())
@@ -286,12 +329,19 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 (field, ty),
                 &path.blocks,
                 Some((self.path_limit, budget)),
-                false,
+                FieldRule::Bound,
             )
             .ok()?;
         }
         Some(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldRule {
+    Bound,
+    TypedLink,
+    Decrement,
 }
 
 fn path_preserves_bound<'tcx>(
@@ -300,8 +350,11 @@ fn path_preserves_bound<'tcx>(
     (field_index, ty): (usize, Ty<'tcx>),
     path: &[usize],
     check_callee: Option<(usize, TargetTimeBudget)>,
-    follows_typed_link: bool,
+    rule: FieldRule,
 ) -> BoundProof {
+    let follows_typed_link = rule == FieldRule::TypedLink;
+    let exact = rule == FieldRule::Decrement;
+    let mut decremented = false;
     let body = graph.cfg.body();
     let tcx = graph.tcx();
     let bound_or_receiver = |local| local == root || bound == Some(local);
@@ -374,6 +427,20 @@ fn path_preserves_bound<'tcx>(
                     if let Some(index) = receiver_field(dest) {
                         if index == field_index {
                             entry_link_unchanged = false;
+                            if exact {
+                                let Rvalue::Use(op, ..) = value else {
+                                    return Err(None);
+                                };
+                                let src = op.place().ok_or(None)?;
+                                if decremented
+                                    || locals.get(&src.local)
+                                        != Some(&LocalValue::CheckedSubtraction)
+                                    || !matches!(&src.projection[..], [ProjectionElem::Field(i, _)] if i.as_usize() == 0)
+                                {
+                                    return Err(None);
+                                }
+                                decremented = true;
+                            }
                             if !preserves_bound {
                                 return Err(None);
                             }
@@ -392,7 +459,10 @@ fn path_preserves_bound<'tcx>(
                         return Err(None);
                     }
                     let checked_sub = matches!(value, Rvalue::BinaryOp(BinOp::SubWithOverflow, operands)
-                            if operands.0.ty(&body.local_decls, tcx) == ty && below_bound(&operands.0));
+                            if operands.0.ty(&body.local_decls, tcx) == ty && below_bound(&operands.0)
+                            && (!exact || (operands.0.place().as_ref().and_then(receiver_field) == Some(field_index)
+                                && matches!(&operands.1, Operand::Constant(step)
+                                    if mir_utils::eval_const_bits(tcx, graph.def_id(), step.const_) == Some(1)))));
                     let reborrow = matches!(value,
                         Rvalue::Ref(_, BorrowKind::Mut { .. }, place)
                             if place.local == root && matches!(&place.projection[..], [ProjectionElem::Deref]));
@@ -509,13 +579,22 @@ fn path_preserves_bound<'tcx>(
                     || check_callee.is_none() && global_box_deallocation(graph, func, args)
                     || check_callee.is_some_and(|(limit, budget)| {
                         let [receiver] = &args[..] else { return false };
-                        receiver
+                        let valid = receiver
                             .node
                             .place()
                             .and_then(|place| place.as_local())
                             .is_some_and(|local| {
                                 local == root || locals.get(&local) == Some(&LocalValue::Receiver)
                             })
+                            && (!exact
+                                || !decremented
+                                    && takes_some_edge(
+                                        body,
+                                        *target,
+                                        destination.local,
+                                        path,
+                                        block,
+                                    ))
                             && callee_preserves_bound(
                                 graph,
                                 func,
@@ -523,8 +602,10 @@ fn path_preserves_bound<'tcx>(
                                 (field_index, ty),
                                 limit,
                                 budget,
-                                follows_typed_link,
-                            )
+                                rule,
+                            );
+                        decremented |= valid && exact;
+                        valid
                     })) =>
             {
                 let link_result = followed_link_call(tcx, func, args, &locals);
@@ -561,6 +642,9 @@ fn path_preserves_bound<'tcx>(
             TerminatorKind::Return if block == next => {}
             _ => return Err(None),
         }
+    }
+    if exact && !decremented {
+        return Err(None);
     }
     if snapshot.is_some_and(|local| locals.get(&local) != Some(&LocalValue::Bounded)) {
         return Err(None);
@@ -800,6 +884,67 @@ pub(super) fn global_box_deallocation<'tcx>(
         })
 }
 
+/// Only a successful Option return can contribute a backedge of a while-let loop.
+fn takes_some_edge(
+    body: &Body<'_>,
+    target: BasicBlock,
+    result: Local,
+    path: &[usize],
+    call: BasicBlock,
+) -> bool {
+    let data = &body.basic_blocks[target];
+    let mut statements = data
+        .statements
+        .iter()
+        .filter(|s| !matches!(s.kind, StatementKind::StorageDead(_) | StatementKind::Nop));
+    let (Some(stmt), None) = (statements.next(), statements.next()) else {
+        return false;
+    };
+    let StatementKind::Assign(a) = &stmt.kind else {
+        return false;
+    };
+    let TerminatorKind::SwitchInt { discr, targets, .. } = &data.rapx_terminator().kind else {
+        return false;
+    };
+    matches!(&a.1, Rvalue::Discriminant(p) if p.as_local() == Some(result))
+        && a.0.as_local().is_some()
+        && discr.place() == Some(a.0)
+        && targets.target_for_value(0) != targets.target_for_value(1)
+        && path.windows(3).any(|w| {
+            w == [
+                call.as_usize(),
+                target.as_usize(),
+                targets.target_for_value(1).as_usize(),
+            ]
+        })
+}
+
+/// A final None assignment exits the while-let without advancing LoopCount.
+/// Any intervening effect leaves the path subject to the decrement check.
+fn returns_none(body: &Body<'_>, path: &[usize]) -> bool {
+    for &bb in path.iter().rev() {
+        let data = &body.basic_blocks[BasicBlock::from_usize(bb)];
+        if !matches!(
+            data.rapx_terminator().kind,
+            TerminatorKind::Goto { .. } | TerminatorKind::Return
+        ) {
+            return false;
+        }
+        for stmt in data.statements.iter().rev() {
+            match &stmt.kind {
+                StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+                StatementKind::Assign(a)
+                    if a.0.as_local() == Some(rustc_middle::mir::RETURN_PLACE) =>
+                {
+                    return matches!(&a.1, Rvalue::Aggregate(kind, _) if matches!(&**kind, AggregateKind::Adt(_, v, ..) if v.as_usize() == 0));
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
 /// Independently check a direct call on the same receiver. The summary
 /// covers every normal return of the callee and has no recursive call rules.
 fn callee_preserves_bound<'tcx>(
@@ -809,7 +954,7 @@ fn callee_preserves_bound<'tcx>(
     (field, ty): (usize, Ty<'tcx>),
     limit: usize,
     budget: TargetTimeBudget,
-    follows_typed_link: bool,
+    rule: FieldRule,
 ) -> bool {
     let tcx = caller.tcx();
     let Some((callee, _)) = func.const_fn_def() else {
@@ -820,6 +965,17 @@ fn callee_preserves_bound<'tcx>(
     }
     let graph = PathGraph::new(tcx, callee);
     let body = graph.cfg.body();
+    if rule == FieldRule::Decrement
+        && !body.return_ty().ty_adt_def().is_some_and(|adt| {
+            crate::def_ids::lang_api::matches(
+                tcx,
+                adt.did(),
+                crate::def_ids::lang_api::LangItem::Option,
+            )
+        })
+    {
+        return false;
+    }
     if body.arg_count != 1 {
         return false;
     }
@@ -845,17 +1001,13 @@ fn callee_preserves_bound<'tcx>(
         for mut path in paths {
             // Include assignments in the return block.
             path.push(end);
+            if rule == FieldRule::Decrement && returns_none(body, &path) {
+                continue;
+            }
             saw_return = true;
             if budget.expired()
-                || path_preserves_bound(
-                    &graph,
-                    (root, None, None),
-                    (field, ty),
-                    &path,
-                    None,
-                    follows_typed_link,
-                )
-                .is_err()
+                || path_preserves_bound(&graph, (root, None, None), (field, ty), &path, None, rule)
+                    .is_err()
             {
                 return false;
             }

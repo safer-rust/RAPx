@@ -179,6 +179,7 @@ impl RelevantPlaces {
                     self.collect_contract_expr(arg);
                 }
             }
+            ContractExpr::ValueBeforeLoop(expr) => self.collect_contract_expr(expr),
             ContractExpr::Len(expr, _) | ContractExpr::IsEmpty(expr, _) => {
                 self.collect_contract_expr(expr);
                 if let ContractExpr::Place(place) = expr.as_ref() {
@@ -202,6 +203,7 @@ impl RelevantPlaces {
             | ContractExpr::ConstParam { .. }
             | ContractExpr::SizeOf(_)
             | ContractExpr::AlignOf(_)
+            | ContractExpr::LoopCount
             | ContractExpr::Unknown => {}
         }
     }

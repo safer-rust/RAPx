@@ -94,25 +94,19 @@ impl<T> LinkedList<T> {
 
     #[rapx::verify]
     pub fn clear(&mut self) {
-        let initial_len = self.len;
-        let mut remaining = initial_len;
         // Unlink each node before its value's destructor can panic.
-        #[rapx::loops::invariant(remaining <= initial_len)]
+        #[rapx::loops::invariant(ValueBeforeLoop(self.len) == self.len + LoopCount())]
         while let Some(value) = self.pop_front() {
-            remaining = self.len;
             drop(value);
         }
     }
 
     #[rapx::verify]
     pub fn from_vec(values: Vec<T>) -> Self {
-        let input_len = values.len();
         let mut list = Self::new();
-        let mut inserted = 0;
-        #[rapx::loops::invariant(inserted <= input_len)]
+        #[rapx::loops::invariant(list.len == LoopCount())]
         for value in values {
             list.push_back(value);
-            inserted = list.len;
         }
         list
     }
@@ -167,14 +161,11 @@ impl<T> Drop for LinkedList<T> {
     #[rapx::verify]
     fn drop(&mut self) {
         let mut current = self.head;
-        let initial_len = self.len;
-        let mut remaining = initial_len;
         unsafe {
-            #[rapx::loops::invariant(remaining <= initial_len)]
+            #[rapx::loops::invariant()]
             while let Some(node) = current {
                 current = node.as_ref().next;
-                drop(Box::from_raw(node.as_ptr()));
-                remaining = remaining.saturating_sub(1);
+                Box::from_raw(node.as_ptr());
             }
         }
     }

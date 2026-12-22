@@ -181,6 +181,10 @@ pub(crate) enum ContractExpr<'tcx> {
     },
     SizeOf(Ty<'tcx>),
     AlignOf(Ty<'tcx>),
+    /// Frozen on first entry to the annotated loop, never evaluated in the current VM state.
+    ValueBeforeLoop(Box<ContractExpr<'tcx>>),
+    /// Number of completed backedges of the annotated loop.
+    LoopCount,
     Len(Box<ContractExpr<'tcx>>, Option<DefId>),
     /// Strong count at a field path in the allocation containing the pointer.
     StrongRefCount {
