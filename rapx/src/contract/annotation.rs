@@ -1,6 +1,8 @@
 //! Contract annotations on functions and structs.
 
 use crate::compat::GenericArgsRef;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::{
     Property, PropertyArg, PropertyKind,
     attr::{
@@ -59,6 +61,22 @@ fn get_contract_from_annotation<'tcx>(
         None => crate::compat::get_all_attrs(tcx, source),
     };
     collect_properties_with_diagnostics(tcx, attrs, callee, "requires")
+}
+
+/// Resolve source invariants against the actual ADT arguments at the use site.
+pub(crate) fn instantiated_invariants<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    ty: Ty<'tcx>,
+) -> Vec<Property<'tcx>> {
+    let ty::TyKind::Adt(adt, args) = *ty.kind_ref() else {
+        return Vec::new();
+    };
+    let mut facts = get_struct_invariants_from_annotation(tcx, adt.did());
+    for fact in &mut facts {
+        super::place::instantiate_call_property(tcx, caller, args, fact);
+    }
+    facts
 }
 
 /// Read a struct's invariants for the struct or one of its associated functions.

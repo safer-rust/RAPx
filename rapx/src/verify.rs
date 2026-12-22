@@ -150,9 +150,9 @@ impl<'tcx> VerifyDriver<'tcx> {
             verdict.limits.timed_out = true;
             return verdict;
         }
-        let (mut all_results, proofs) =
+        let (mut all_results, proofs, loop_exit) =
             if target.loop_annotations.is_empty() && loop_errors.is_empty() {
-                (Vec::new(), LoopProofStatuses::default())
+                (Vec::new(), LoopProofStatuses::default(), None)
             } else {
                 progress.set_phase("checking loop contracts");
                 with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
@@ -218,7 +218,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             all_results.extend(results);
         } else if exits != ExitVerification::DeferredToConcreteLengths
             && !limits.timed_out
-            && !target.invariants.is_empty()
+            && (!target.invariants.is_empty() || loop_exit.is_some())
             && !(complete_coverage_only && limits.has_coverage_limit())
         {
             progress.set_phase("checking exit invariants");
@@ -227,7 +227,17 @@ impl<'tcx> VerifyDriver<'tcx> {
                 && !limits.assumed_loop_contract
                 && !target.loop_annotations.is_empty()
                 && all_results.iter().all(|result| result.result.is_proved())
-                && let Some(proved) = preserved_exit_invariants(self.tcx, target, &all_results)
+                && let Some(proved) = loop_exit
+                    .or_else(|| {
+                        FunctionVerifier::receiver_induction(
+                            self.tcx,
+                            target,
+                            Rc::clone(&self.config),
+                            budget,
+                            &proofs,
+                        )
+                    })
+                    .or_else(|| preserved_exit_invariants(self.tcx, target, &all_results))
             {
                 all_results.extend(proved);
             } else {

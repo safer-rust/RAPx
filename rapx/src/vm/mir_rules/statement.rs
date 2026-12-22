@@ -717,6 +717,14 @@ pub(crate) fn exec_assign<'tcx>(
                     writes.push((full, field));
                 }
                 for (path, field) in writes {
+                    if matches!(
+                        &place.projection[..],
+                        [ProjectionElem::Deref, ProjectionElem::Field(..)]
+                    ) && let Some(pointer) = &pointed
+                        && state.write_heap_field(pointer, &path, &field)
+                    {
+                        continue;
+                    }
                     if has_local_field {
                         state.write_local_path(place.local, path.clone(), field.clone());
                     }

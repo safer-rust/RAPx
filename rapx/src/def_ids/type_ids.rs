@@ -92,6 +92,7 @@ pub(crate) enum StdAdtType {
     SyncPrimitive,
     UnsafeCell,
     Vec,
+    VecIntoIter,
 }
 
 /// Resolve names used by `ContainNoType` to known standard-library types.
@@ -126,6 +127,9 @@ fn classify_type(
     Some(match name {
         "core::ffi::c_str::CStr" | "core::ffi::CStr" | "std::ffi::CStr" => StdAdtType::CStr,
         "alloc::string::String" | "std::string::String" => StdAdtType::String,
+        "alloc::vec::into_iter::IntoIter" | "alloc::vec::IntoIter" | "std::vec::IntoIter" => {
+            StdAdtType::VecIntoIter
+        }
         "core::slice::iter::Iter"
         | "core::slice::iter::IterMut"
         | "std::slice::Iter"
@@ -207,6 +211,8 @@ type_predicates! {
     is_std_cstring => CString,
     /// Whether this is `alloc::vec::Vec`.
     is_std_vec => Vec,
+    /// Whether this is the owning iterator for `alloc::vec::Vec`.
+    is_std_vec_into_iter => VecIntoIter,
     /// Whether this is `alloc::string::String`.
     is_std_string => String,
     /// Whether this is `core::ptr::NonNull`.

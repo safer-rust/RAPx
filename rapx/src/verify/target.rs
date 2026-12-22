@@ -1010,6 +1010,24 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             .filter_map(|inv| inv.strip_hazards())
             .collect();
 
+        // Keep the types in source contracts in the same instance as the
+        // MIR. In particular Typed(ptr, Node<T>) keys the allocation view.
+        let mut loop_annotations = self.collected_loops(def_id).by_header.clone();
+        if let (Some(_), Some(inst)) = (body, instance) {
+            for property in caller_requires
+                .iter_mut()
+                .chain(&mut struct_invariants)
+                .chain(
+                    loop_annotations
+                        .values_mut()
+                        .flatten()
+                        .flat_map(|a| &mut a.properties),
+                )
+            {
+                contract::place::instantiate_call_property(self.tcx, def_id, inst.args, property);
+            }
+        }
+
         // Methods inherit struct invariants as entry facts.
         caller_requires.extend(struct_invariants.clone());
 
@@ -1027,7 +1045,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             callee_requires,
             caller_requires,
             invariants: struct_invariants,
-            loop_annotations: self.collected_loops(def_id).by_header.clone(),
+            loop_annotations,
             raw_ptr_deref_checks,
             static_mut_checks,
         };

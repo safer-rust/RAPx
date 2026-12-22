@@ -19,10 +19,10 @@ use crate::compat::{FxHashMap, FxHashSet};
 pub(crate) struct Constraints<'tcx> {
     /// Path conditions, call preconditions, and layout facts asserted to Z3.
     pub(crate) assertions: Vec<Bool>,
-    /// Entry facts that the indices of an array do not overlap, one per pair.
+    /// Disjoint pointer ranges and pairwise disjoint indices from contracts.
     /// Only overlap queries read them, see [`VmExecutor::assert_overlap_query`].
     /// Among the path conditions, a case split per pair would slow every query.
-    pub(crate) disjoint_indices: Vec<Bool>,
+    pub(crate) disjoint_ranges: Vec<Bool>,
     /// Quantified facts for checked disjointness of symbolic index arrays.
     pub(crate) symbolic_disjoint_indices: Vec<Bool>,
     /// Quantified bounds for the elements of symbolic index arrays.
@@ -79,7 +79,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// [`Self::assert_all`] for a query that asks whether two regions overlap.
     pub(crate) fn assert_overlap_query(&self, solver: &Solver) {
         self.assert_all(solver);
-        for fact in &self.path_state.constraints.disjoint_indices {
+        for fact in &self.path_state.constraints.disjoint_ranges {
             solver.assert(fact);
         }
     }

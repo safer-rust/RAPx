@@ -263,6 +263,21 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 } else {
                     base_callee
                 };
+                // The VM call records the Box source before entering MIR and
+                // attaches its raw ownership to the returned mutable reference.
+                if crate::def_ids::other_api::is_box_method(self.tcx, callee, &["leak"]) {
+                    continue;
+                }
+                if let [receiver] = &args[..]
+                    && crate::def_ids::other_api::is_global_box_destructor(
+                        self.tcx,
+                        callee,
+                        receiver.node.ty(&self.body(block).local_decls, self.tcx),
+                    )
+                    && crate::def_ids::other_api::uses_default_global_allocator(self.tcx)
+                {
+                    continue;
+                }
                 if fn_info::get_type(self.tcx, callee) == FnKind::Constructor
                     && matches!(
                         effective_constructor_mir_mode(
@@ -483,6 +498,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
             TerminatorKind::TailCall { args, .. } => (args, RETURN_PLACE),
             _ => return,
         };
+        let parent = self.typing_owner(call_block);
         let args = args
             .iter()
             .map(|arg| {
@@ -515,8 +531,10 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 if matches!(
                     constant.const_.ty().kind(),
                     TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
-                ) && let Some(value) = mir_utils::operand_const_u128(&arg.node)
+                ) && let Some(value) =
+                    mir_utils::eval_const_bits(self.tcx, parent, constant.const_)
                 {
+                    // Named constants and literals must bind the same bits in the inlined frame.
                     return CallArg::Literal(value);
                 }
                 CallArg::Symbol(format!("{:?}", constant.const_))
@@ -527,7 +545,6 @@ impl<'tcx> CallSiteIndex<'tcx> {
             args,
             dest_local: destination.as_usize(),
         };
-        let parent = self.typing_owner(call_block);
         let instantiated = instance
             .filter(|instance| !resolve::has_unresolved_const_args(self.tcx, parent, instance.args))
             .and_then(|instance| {

@@ -10,6 +10,9 @@
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
 //! locally during symbolic replay. Supported loops can assume numeric facts and
 //! initialized prefixes at an arbitrary iteration or on a summarized exit.
+//! Pointer invariants use ordinary MIR replay at the first visit. A checked
+//! write footprint or complete backedge replay can establish preservation.
+//! Pointer obligations do not supply assumptions about an abstract heap.
 //! No clause is a function precondition.
 
 #[cfg(not(rapx_ty_kind_ref))]

@@ -81,6 +81,7 @@ pub(crate) fn projected_ty<'tcx>(
     projections.iter().try_fold(ty, |ty, projection| {
         let (variant, field) = match projection {
             ContractProjection::Field { index } => (0, *index),
+            ContractProjection::Deref => return mir_utils::pointee_ty(ty),
             ContractProjection::Downcast {
                 variant_index,
                 field_index,
@@ -438,19 +439,10 @@ pub(crate) fn parse_contract_place<'tcx>(
         && expr_method.args.is_empty()
         && let Some((base, fields, recv_ty)) =
             parse_expr_into_local_and_ty(tcx, def_id, &expr_method.receiver)
-        && let TyKind::Adt(adt, _) = recv_ty.peel_refs().kind()
-        && tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did())
-        && let Some((variant_index, variant)) = adt
-            .variants()
-            .iter_enumerated()
-            .find(|(_, variant)| variant.name.as_str() == "Some" && variant.fields.len() == 1)
+        && let Some((projection, _)) = option_payload(tcx, recv_ty)
     {
         let mut place = resolved_contract_place(tcx, def_id, base, fields);
-        place.projections.push(ContractProjection::Downcast {
-            variant_index: variant_index.as_usize(),
-            variant_name: variant.name.to_string(),
-            field_index: 0,
-        });
+        place.projections.push(projection);
         return Some(place);
     }
 
@@ -458,6 +450,90 @@ pub(crate) fn parse_contract_place<'tcx>(
         return Some(resolved_contract_place(tcx, def_id, base, fields));
     }
     parse_return_field_place(tcx, def_id, expr).or_else(|| parse_named_place(expr))
+}
+
+/// Resolve a projected place rooted at a local visible at a loop head.
+pub(super) fn parse_local_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    expr: &Expr,
+    local: impl FnOnce(&str) -> Option<(Local, Ty<'tcx>)>,
+) -> Option<(ContractPlace, Ty<'tcx>)> {
+    match expr {
+        Expr::Paren(paren) => parse_local_place(tcx, &paren.expr, local),
+        Expr::Field(field) => {
+            let (mut place, ty) = parse_local_place(tcx, &field.base, local)?;
+            let name = match &field.member {
+                syn::Member::Named(ident) => ident.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
+            };
+            let (index, field_ty) = resolve_next_field(tcx, ty, &name)?;
+            place.projections.push(ContractProjection::Field { index });
+            Some((place, field_ty))
+        }
+        Expr::MethodCall(call) if call.args.is_empty() && call.turbofish.is_none() => {
+            let (mut place, ty) = parse_local_place(tcx, &call.receiver, local)?;
+            let (projection, result_ty) = match call.method.to_string().as_str() {
+                "unwrap_some" => option_payload(tcx, ty)?,
+                "deref" => (ContractProjection::Deref, mir_utils::pointee_ty(ty)?),
+                _ => return None,
+            };
+            place.projections.push(projection);
+            Some((place, result_ty))
+        }
+        _ => {
+            let (name, fields) = access_ident_recursive(expr)?;
+            let (local, ty) = local(&name)?;
+            let (fields, ty) = walk_fields(tcx, ty, Vec::new(), &fields)?;
+            Some((ContractPlace::local(local.as_usize(), fields), ty))
+        }
+    }
+}
+
+pub(crate) fn option_payload<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Option<(ContractProjection, Ty<'tcx>)> {
+    let TyKind::Adt(adt, args) = ty.peel_refs().kind() else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did()) {
+        return None;
+    }
+    let (variant_index, variant) = adt
+        .variants()
+        .iter_enumerated()
+        .find(|(_, variant)| variant.name == rustc_span::sym::Some && variant.fields.len() == 1)?;
+    let field = &variant.fields[FieldIdx::from_usize(0)];
+    Some((
+        ContractProjection::Downcast {
+            variant_index: variant_index.as_usize(),
+            variant_name: variant.name.to_string(),
+            field_index: 0,
+        },
+        mir_utils::field_ty(tcx, field, args),
+    ))
+}
+
+/// Resolve the recursive field of an optional raw link to a struct.
+pub(crate) fn owned_list_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    option_ty: Ty<'tcx>,
+    name: &str,
+) -> Option<usize> {
+    let (_, pointer) = option_payload(tcx, option_ty)?;
+    if !pointer.is_raw_ptr()
+        && !pointer
+            .ty_adt_def()
+            .is_some_and(|adt| crate::def_ids::type_ids::is_std_nonnull(adt.did()))
+    {
+        return None;
+    }
+    let node = mir_utils::pointee_ty(pointer)?;
+    if !node.ty_adt_def().is_some_and(|adt| adt.is_struct()) {
+        return None;
+    }
+    let (field, field_ty) = resolve_next_field(tcx, node, name)?;
+    (field_ty == option_ty).then_some(field)
 }
 
 /// Attach a wrapped constructor's `Self` variant to a resolved field path.
@@ -655,6 +731,10 @@ fn resolve_next_field<'tcx>(
     field_name: &str,
 ) -> Option<(usize, Ty<'tcx>)> {
     let peeled_ty = base_ty.peel_refs();
+    if let TyKind::Tuple(fields) = peeled_ty.kind_ref() {
+        let index = field_name.parse::<usize>().ok()?;
+        return fields.iter().nth(index).map(|ty| (index, ty));
+    }
     if let TyKind::Adt(adt_def, arg_list) = *peeled_ty.kind_ref() {
         if !adt_def.is_struct() && !adt_def.is_union() {
             return None;

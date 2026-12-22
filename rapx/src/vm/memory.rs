@@ -15,7 +15,7 @@ use rustc_abi::{BackendRepr, VariantIdx};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, ProjectionElem},
-    ty::{IntTy, Mutability, Ty, TyKind, TypingEnv, UintTy},
+    ty::{IntTy, Mutability, Ty, TyKind, UintTy},
 };
 use z3::{
     FuncDecl, Sort,
@@ -1025,6 +1025,23 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return Some(value);
         }
+        // A reference cast from a raw pointer slot to NonNull<T> reads the
+        // stored pointer bits, with their original provenance and facts.
+        if let TyKind::Adt(adt, args) = pointee_ty.kind_ref()
+            && type_ids::is_std_nonnull(adt.did())
+            && let Some(root_ty) = owner_ty.or(element_ty)
+            && let Some(element) = args.types().next()
+            && let Some(mut value) =
+                [Mutability::Not, Mutability::Mut]
+                    .into_iter()
+                    .find_map(|mutability| {
+                        let raw = Ty::new_ptr(self.tcx, element, mutability);
+                        self.read_field_at(alloc_id, root_ty, offset, raw)
+                    })
+        {
+            value.ty = pointee_ty;
+            return Some(value);
+        }
         // An array owned by another frame, such as a caller's array read by an
         // inlined callee, stores its elements under its declared array type.
         if owner_ty.is_none()
@@ -1584,6 +1601,12 @@ impl<'tcx> VmExecutor<'tcx> {
         }
 
         let ty = place.ty(self.frame_body(), self.tcx).ty;
+        let into_raw_id = if matches!(place.projection.as_ref(), [ProjectionElem::Deref]) {
+            self.local_value(place.local)
+                .and_then(|value| value.facts.into_raw_id)
+        } else {
+            None
+        };
         Some(VmValue {
             z3_term: term,
             ty,
@@ -1591,6 +1614,7 @@ impl<'tcx> VmExecutor<'tcx> {
             facts: ValueFacts {
                 read_only,
                 interior_mutability_scopes,
+                into_raw_id,
                 ..Default::default()
             },
             source: ValueSource::None,
@@ -2619,6 +2643,70 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    /// Store a direct field of a typed heap object even when its generic
+    /// layout has no concrete byte offsets.
+    pub(super) fn write_heap_field(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        path: &[usize],
+        value: &VmValue<'tcx>,
+    ) -> bool {
+        let Some(prov) = &pointer.provenance else {
+            return false;
+        };
+        let id = prov.alloc_id;
+        let Some(ty) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        if prov.offset.simplify().as_u64() != Some(0)
+            || self.root_alloc(id) != id
+            || !matches!(self.alloc(id).kind, AllocKind::Object)
+            || self.allocation_is_dead(id)
+            || pointer.facts.read_only
+            || mir_utils::pointee_ty(pointer.ty) != Some(ty)
+            || mir_utils::projected_field_ty(self.tcx, ty, path) != Some(value.ty)
+        {
+            return false;
+        }
+        let frames = std::iter::once(&self.path_state.current_frame).chain(
+            self.path_state
+                .caller_frames
+                .iter()
+                .map(|saved| &saved.frame),
+        );
+        let mut aliases = Vec::new();
+        for frame in frames {
+            for (&local, &slot) in &frame.local_alloc {
+                if slot == id {
+                    return false;
+                }
+                let Some(reference) = self.frame_local_value(frame, local) else {
+                    continue;
+                };
+                if matches!(reference.ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+                    && mir_utils::pointee_ty(reference.ty) == Some(ty)
+                    && reference.provenance.as_ref().is_some_and(|other| {
+                        other.alloc_id == id && other.offset.simplify().as_u64() == Some(0)
+                    })
+                {
+                    aliases.push((slot, self.frame_local_ty(frame, local)));
+                }
+            }
+        }
+        self.clear_write_evidence(id);
+        self.content_mut(id).clear_byte_writes();
+        self.content_mut(id)
+            .values
+            .retain(|(view, _), _| *view == ty);
+        for (slot, view) in std::iter::once((id, ty)).chain(aliases) {
+            self.content_mut(slot)
+                .values
+                .retain(|(other, stored), _| *other != view || !stored.starts_with(path));
+            self.store_value(slot, view, path.to_vec(), value.clone());
+        }
+        true
+    }
+
     pub(crate) fn indexed_element_target(&self, place: &Place<'tcx>) -> Option<(AllocId, Int)> {
         let element_ty = place.ty(self.frame_body(), self.tcx).ty;
         if !matches!(
@@ -3196,7 +3284,6 @@ impl<'tcx> VmExecutor<'tcx> {
                         };
                     }
                 }
-                let text = format!("{:?}", constant.const_);
                 // `size_of::<T>()` / `align_of::<T>()` lower to the
                 // `SizedTypeProperties::SIZE`/`::ALIGN` associated consts for a
                 // generic `T`.  Bind them to the shared symbolic `sizeof_T` /
@@ -3230,14 +3317,8 @@ impl<'tcx> VmExecutor<'tcx> {
                         return VmValue::new(term, constant.const_.ty());
                     }
                 }
-                let int_val = mir_utils::eval_const_scalar_int(self.tcx, &constant.const_, &text)
-                    .or_else(|| match constant.const_ {
-                        rustc_middle::mir::Const::Ty(_, value) => value
-                            .try_to_target_usize(self.tcx)
-                            .filter(|value| *value <= u32::MAX as u64)
-                            .map(|value| value as i128),
-                        _ => None,
-                    });
+                let int_val =
+                    mir_utils::eval_const_bits(self.tcx, self.current_def_id(), constant.const_);
                 let field_offset = int_val.is_none()
                     && mir_utils::offset_of_container(self.tcx, &constant.const_).is_some();
                 let enum_variant = mir_utils::const_destructure(self.tcx, &constant.const_)
@@ -3254,25 +3335,8 @@ impl<'tcx> VmExecutor<'tcx> {
                         .then_some(0)
                     });
                 let ty = constant.const_.ty();
-                let wide_literal = matches!(
-                    ty.kind_ref(),
-                    TyKind::Int(IntTy::I128) | TyKind::Uint(UintTy::U128)
-                )
-                .then(|| {
-                    constant
-                        .const_
-                        .eval(
-                            self.tcx,
-                            TypingEnv::fully_monomorphized(),
-                            rustc_span::DUMMY_SP,
-                        )
-                        .ok()
-                        .and_then(|value| value.try_to_scalar_int())
-                        .and_then(|scalar| self.scalar_bits_term(ty, scalar.to_bits(scalar.size())))
-                })
-                .flatten();
-                let term = wide_literal
-                    .or_else(|| int_val.and_then(|value| self.scalar_bits_term(ty, value as u128)))
+                let term = int_val
+                    .and_then(|bits| self.scalar_bits_term(ty, bits))
                     .unwrap_or_else(|| Int::new_const(format!("const_{:?}", constant.const_)));
                 let enum_discriminant = enum_variant.and_then(|variant| {
                     self.variant_discriminant_term(ty, VariantIdx::from_usize(variant as usize))
@@ -3672,7 +3736,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if place.projection.len() == 1
             && matches!(place.projection[0], ProjectionElem::Deref)
-            && matches!(
+            && (matches!(
                 place_ty.kind_ref(),
                 TyKind::Int(_)
                     | TyKind::Uint(_)
@@ -3681,7 +3745,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     | TyKind::Float(_)
                     | TyKind::Ref(..)
                     | TyKind::RawPtr(..)
-            )
+            ) || matches!(place_ty.kind_ref(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did())))
         {
             let pointer = self.local_value(place.local)?;
             if let Some(provenance) = &pointer.provenance {
@@ -3858,7 +3922,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     return Some(value);
                 }
-                if matches!(place_ty.kind_ref(), TyKind::Ref(..) | TyKind::RawPtr(..)) {
+                // An unread pointer field cannot inherit the allocation of its container.
+                if matches!(place_ty.kind_ref(), TyKind::Ref(..) | TyKind::RawPtr(..))
+                    || self.transparent_wrapped_ptr_pointee(place_ty).is_some()
+                {
                     return Some(self.unknown_value_for_place(place));
                 }
             }

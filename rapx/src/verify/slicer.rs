@@ -93,8 +93,8 @@ impl<'tcx> BackwardSlicer<'tcx> {
         self.loop_plan.assumed()
     }
 
-    pub(super) fn uses_preserved_loop_entry(&self) -> bool {
-        self.loop_plan.preserves_entry()
+    pub(super) fn uses_proved_loop_contract(&self) -> bool {
+        self.loop_plan.uses_proved_contract()
     }
 
     pub(super) fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {

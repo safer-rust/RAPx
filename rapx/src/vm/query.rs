@@ -1,18 +1,22 @@
 //! Read-only queries over the symbolic VM state used by property checks.
 
+use crate::compat::FxHashSet;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property};
+use crate::contract::{
+    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
+    place::{option_payload, owned_list_field},
+};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
-use crate::vm::state::{AllocBoundFact, AllocId, VmExecutor, VmValue};
+use crate::vm::state::{AllocBoundFact, AllocId, AllocKind, VmExecutor, VmValue};
 use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{Local, Operand},
     ty::{Ty, TyKind},
 };
-use z3::ast::{Ast, Int};
+use z3::ast::{Ast, Bool, Int};
 
 impl<'tcx> VmExecutor<'tcx> {
     /// Resolve a property's target using the query's call arguments.
@@ -21,19 +25,97 @@ impl<'tcx> VmExecutor<'tcx> {
         args: &[Operand<'tcx>],
         property: &Property<'tcx>,
     ) -> Option<VmValue<'tcx>> {
-        let place = match property.args().first()?.expr()? {
-            ContractExpr::Const(index) => ContractPlace {
-                base: PlaceBase::Arg(usize::try_from(*index).ok()?),
-                projections: vec![],
-            },
-            ContractExpr::Place(place) => place.clone(),
+        match property.args().first()?.expr()? {
             ContractExpr::IndexAccess { slice, .. } => match slice.as_ref() {
-                ContractExpr::Place(place) => place.clone(),
-                _ => return None,
+                ContractExpr::Place(place) => self.callsite_contract_place_value(args, place),
+                _ => None,
             },
+            expr => self.callsite_contract_operand_value(args, expr),
+        }
+    }
+
+    /// Resolve a contract operand that names a place or a positional argument.
+    pub(crate) fn callsite_contract_operand_value(
+        &self,
+        args: &[Operand<'tcx>],
+        expr: &ContractExpr<'tcx>,
+    ) -> Option<VmValue<'tcx>> {
+        match expr {
+            ContractExpr::Const(index) => args
+                .get(usize::try_from(*index).ok()?)
+                .map(|arg| self.value_of_operand(arg)),
+            ContractExpr::Place(place) => self.callsite_contract_place_value(args, place),
+            _ => None,
+        }
+    }
+
+    /// One guard for each downcast, with `None` for an unknown discriminant.
+    pub(crate) fn contract_variant_conditions(
+        &self,
+        args: &[Operand<'tcx>],
+        place: &ContractPlace,
+    ) -> Vec<Option<Bool>> {
+        place
+            .projections
+            .iter()
+            .enumerate()
+            .filter_map(|(index, projection)| match projection {
+                ContractProjection::Downcast { variant_index, .. } => Some((index, *variant_index)),
+                _ => None,
+            })
+            .map(|(index, variant_index)| {
+                let mut container = place.clone();
+                container.projections.truncate(index);
+                let value = self.callsite_contract_place_value(args, &container)?;
+                let variant = VariantIdx::from_usize(variant_index);
+                let target = self.variant_discriminant_term(value.ty, variant)?;
+                Some(value.discriminant()?.eq(&target))
+            })
+            .collect()
+    }
+
+    /// Whether the two resolved pointer ranges of a `NonOverlap` atom overlap.
+    pub(crate) fn pointer_ranges_overlap(
+        &self,
+        property: &Property<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+        first: &VmValue<'tcx>,
+        second: &VmValue<'tcx>,
+    ) -> Option<Bool> {
+        let count = match property.args().get(3) {
+            Some(arg) => match query {
+                Some(query) => self.eval_contract_tree(arg.expr()?, Some(query))?,
+                None => self.eval_contract_expr_simple(arg.expr()?)?,
+            },
+            None => self.int(1),
+        };
+        if count.simplify().as_u64() == Some(0) {
+            return Some(Bool::from_bool(false));
+        }
+        let elem_size = match property.args().get(2) {
+            Some(PropertyArg::Ty(ty)) => {
+                let ty = query.map_or(*ty, |query| self.instantiate_callsite_ty(query, *ty));
+                self.known_size_of_ty(ty)
+                    .map(|size| self.int(size))
+                    .or_else(|| self.cached_size(ty).cloned())?
+            }
+            None => {
+                let size = self
+                    .pointee_elem_size(first.ty)
+                    .max(self.pointee_elem_size(second.ty));
+                if size == 0 {
+                    return None;
+                }
+                self.int(size)
+            }
             _ => return None,
         };
-        self.callsite_contract_place_value(args, &place)
+        let bytes = Int::mul(&[&elem_size, &count]);
+        Some(Bool::and(&[
+            &bytes.gt(self.int(0)),
+            &first.z3_term.lt(&second.z3_term + &bytes),
+            &second.z3_term.lt(&first.z3_term + &bytes),
+        ]))
     }
 
     /// Resolve a bound place, including its enum payload, at a call site.
@@ -58,19 +140,31 @@ impl<'tcx> VmExecutor<'tcx> {
             PlaceBase::Local(index) => Local::from_usize(index),
         };
         let mut fields = Vec::new();
+        let mut storage = None;
+        let mut selected_payload = None;
         for (position, projection) in place.projections.iter().enumerate() {
+            let read = |fields: &[usize]| match storage {
+                Some((allocation, ty)) => self.load_value(allocation, ty, fields),
+                None if fields.is_empty() => self.local_value(local),
+                None => self.field_value(local, fields),
+            };
             match projection {
-                ContractProjection::Field { index } => fields.push(*index),
+                ContractProjection::Field { index } => {
+                    fields.push(*index);
+                    selected_payload = None;
+                }
+                ContractProjection::Deref => {
+                    let pointer = selected_payload.as_ref().or_else(|| read(&fields))?;
+                    storage = Some(self.contract_pointee_storage(pointer)?);
+                    fields.clear();
+                    selected_payload = None;
+                }
                 ContractProjection::Downcast {
                     variant_index,
                     field_index,
                     ..
                 } => {
-                    let enum_value = if fields.is_empty() {
-                        self.local_value(local)
-                    } else {
-                        self.field_value(local, &fields)
-                    }?;
+                    let enum_value = selected_payload.as_ref().or_else(|| read(&fields))?;
                     let mut payload_path = fields.clone();
                     payload_path.push(*field_index);
                     let TyKind::Adt(adt, adt_args) = enum_value.ty.kind() else {
@@ -80,6 +174,15 @@ impl<'tcx> VmExecutor<'tcx> {
                         return None;
                     }
                     let variant = adt.variants().get(VariantIdx::from_usize(*variant_index))?;
+                    if place.projections[position + 1..].contains(&ContractProjection::Deref) {
+                        let target = self.variant_discriminant_term(
+                            enum_value.ty,
+                            VariantIdx::from_usize(*variant_index),
+                        )?;
+                        if !self.path_implies(&enum_value.discriminant()?.eq(&target)) {
+                            return None;
+                        }
+                    }
                     let payload_ty = mir_utils::field_ty(
                         self.tcx,
                         variant.fields.iter().nth(*field_index)?,
@@ -88,7 +191,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     let payload = enum_value
                         .nonzero_payload(*variant_index, *field_index)
                         .or_else(|| {
-                            self.field_value(local, &payload_path)
+                            read(&payload_path)
                                 // A reference from a generic callee can name its
                                 // pointee by the callee's types.
                                 .filter(|field| {
@@ -104,8 +207,12 @@ impl<'tcx> VmExecutor<'tcx> {
                         return Some(payload);
                     }
                     fields.push(*field_index);
+                    selected_payload = Some(payload);
                 }
                 ContractProjection::ForEach => {
+                    if storage.is_some() {
+                        return None;
+                    }
                     if let Some(value) = self.field_value(local, &fields) {
                         return Some(value.clone());
                     }
@@ -123,6 +230,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     return None;
                 }
             }
+        }
+        if let Some((allocation, ty)) = storage {
+            return self.load_value(allocation, ty, &fields).cloned();
         }
         if let Some(value) = self.field_value(local, &fields) {
             return Some(value.clone());
@@ -280,6 +390,96 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             PlaceBase::Return => None,
         }
+    }
+
+    /// Check a fully tracked chain without inferring any links from unknown memory.
+    /// A repeated or released allocation refutes the chain.
+    pub(crate) fn owned_list(
+        &self,
+        args: &[Operand<'tcx>],
+        property: &Property<'tcx>,
+    ) -> Option<bool> {
+        let [
+            PropertyArg::Expr(ContractExpr::Place(cursor)),
+            PropertyArg::Ident(next),
+        ] = property.args()
+        else {
+            return None;
+        };
+        let mut link = self.callsite_contract_place_value(args, cursor)?;
+        let link_ty = link.ty;
+        let field = owned_list_field(self.tcx, link_ty, next)?;
+        let (some, pointer_ty) = option_payload(self.tcx, link_ty)?;
+        let ContractProjection::Downcast {
+            variant_index,
+            field_index,
+            ..
+        } = some
+        else {
+            return None;
+        };
+        let mut first_payload = cursor.clone();
+        first_payload.projections.push(some);
+        let none_discr = self.variant_discriminant_term(link_ty, VariantIdx::from_usize(0))?;
+        let some_discr =
+            self.variant_discriminant_term(link_ty, VariantIdx::from_usize(variant_index))?;
+        let mut parent = None;
+        let mut owned = true;
+        let mut seen = FxHashSet::default();
+        loop {
+            let discr = link.discriminant()?;
+            let present = discr.eq(&some_discr);
+            match present.simplify().as_bool() {
+                Some(false) if self.path_implies(&discr.eq(&none_discr)) => {
+                    return owned.then_some(true);
+                }
+                Some(true) => {}
+                None if self.path_implies(&present) => {}
+                None if self.path_implies(&discr.eq(&none_discr)) => return owned.then_some(true),
+                _ => return None,
+            }
+            let pointer = match parent {
+                None => self.callsite_contract_place_value(args, &first_payload)?,
+                Some((id, ty)) => self
+                    .load_value(id, ty, &[field, field_index])
+                    .filter(|value| value.ty == pointer_ty)
+                    .cloned()
+                    .or_else(|| self.transparent_enum_payload_value(&link, variant_index))?,
+            };
+            if pointer.provenance_alloc_id().is_some_and(|id| {
+                matches!(self.alloc(self.root_alloc(id)).kind, AllocKind::Object)
+                    && self.allocation_is_dead(id)
+            }) {
+                return Some(false);
+            }
+            let (id, ty) = self.contract_pointee_storage(&pointer)?;
+            if !seen.insert(id) {
+                return Some(false);
+            }
+            owned &= self.has_exclusive_box_transfer(&pointer);
+            link = self.load_value(id, ty, &[field])?.clone();
+            if link.ty != link_ty {
+                return None;
+            }
+            parent = Some((id, ty));
+        }
+    }
+
+    /// A contract may inspect a tracked, initialized object through its base pointer.
+    fn contract_pointee_storage(&self, pointer: &VmValue<'tcx>) -> Option<(AllocId, Ty<'tcx>)> {
+        let ty = mir_utils::pointee_ty(pointer.ty)?;
+        let provenance = pointer.provenance.as_ref()?;
+        let (id, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        let allocation = self.alloc(id);
+        (offset.simplify().as_u64() == Some(0)
+            && matches!(allocation.kind, AllocKind::Object)
+            && allocation.element_ty.as_ty() == Some(ty)
+            && !self.allocation_is_dead(provenance.alloc_id)
+            && !allocation.drop_may_free
+            && !allocation.function_var_may_free
+            && self.content(id).facts.init
+            && self.path_implies(&pointer.z3_term.eq(&allocation.base)))
+        .then_some((id, ty))
     }
 
     /// Penetrate a reference/raw-pointer target down to the owned heap behind

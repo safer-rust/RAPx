@@ -7,12 +7,20 @@ use rustc_middle::mir::{
 };
 
 use crate::{
-    analysis::dataflow::mir_effects::call_preserves_storage_on_return,
+    analysis::dataflow::mir_effects::{
+        call_preserves_storage_on_return, call_writes_only_receiver_on_return,
+    },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
-    def_ids::lang_api::{self, LangItem},
+    def_ids::{
+        lang_api::{self, LangItem},
+        type_ids,
+    },
+    util::mir_utils,
     vm::SliceCursor,
 };
+use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 
+use super::super::LocalUse;
 use super::{LoopRegion, LoopVerifier, scalar_value};
 
 pub(super) struct CursorLoop {
@@ -25,6 +33,15 @@ impl CursorLoop {
     /// A summary must not drop aggregates observed outside the loop or retain
     /// aliases to locals whose storage it havocs.
     pub(super) fn exit_havoc(&self, body: &Body<'_>) -> Option<Vec<Local>> {
+        // Finishing an owning cursor can drop its remaining elements and
+        // deallocate the Vec buffer. The slice exit summary models neither.
+        if body.local_decls[self.cursor.local]
+            .ty
+            .ty_adt_def()
+            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()))
+        {
+            return None;
+        }
         let mut havoc = self.locals.clone();
         havoc.insert(self.cursor.local);
         checked_exit_havoc(body, &self.blocks, havoc)
@@ -154,6 +171,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     | TerminatorKind::Assert { .. } => {}
                     TerminatorKind::Call {
                         func,
+                        args,
                         destination,
                         target: Some(_),
                         ..
@@ -169,10 +187,26 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             self.graph.def_id(),
                             func,
                         ) {
-                            log::debug!(
-                                "cannot prove cursor loop call preserves storage at {block:?}: {func:?}"
-                            );
-                            return None;
+                            let Some(receiver) = private_numeric_receiver(
+                                self.graph.tcx(),
+                                body,
+                                block,
+                                args,
+                                destination.local,
+                            )
+                            .filter(|_| {
+                                call_writes_only_receiver_on_return(
+                                    self.graph.tcx(),
+                                    self.graph.def_id(),
+                                    func,
+                                )
+                            }) else {
+                                log::debug!(
+                                    "cannot isolate cursor loop call writes at {block:?}: {func:?}"
+                                );
+                                return None;
+                            };
+                            entry.locals.insert(receiver);
                         }
                         entry.locals.insert(destination.as_local()?);
                     }
@@ -185,6 +219,109 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
         Some(loops)
     }
+}
+
+pub(super) fn numeric_struct_fields<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Option<Vec<Ty<'tcx>>> {
+    let TyKind::Adt(adt, args) = ty.kind() else {
+        return None;
+    };
+    if !adt.is_struct() {
+        return None;
+    }
+    adt.non_enum_variant()
+        .fields
+        .iter()
+        .map(|field| {
+            let field = mir_utils::field_ty(tcx, field, args);
+            scalar_value(field).then_some(field)
+        })
+        .collect()
+}
+
+fn private_numeric_receiver<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    block: BasicBlock,
+    args: &[crate::compat::Spanned<rustc_middle::mir::Operand<'tcx>>],
+    destination: Local,
+) -> Option<Local> {
+    let [argument, rest @ ..] = args else {
+        return None;
+    };
+    if !scalar_value(body.local_decls[destination].ty)
+        || !rest
+            .iter()
+            .all(|arg| scalar_value(arg.node.ty(&body.local_decls, tcx)))
+    {
+        return None;
+    }
+    let reference = argument.node.place()?.as_local()?;
+    let (borrow, receiver) = body.basic_blocks[block]
+        .statements
+        .iter()
+        .enumerate()
+        .find_map(|(index, stmt)| {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                return None;
+            };
+            let Rvalue::Ref(_, rustc_middle::mir::BorrowKind::Mut { .. }, place) = &assign.1 else {
+                return None;
+            };
+            (assign.0.as_local() == Some(reference)).then_some((index, place.as_local()?))
+        })?;
+    if receiver.as_usize() <= body.arg_count || receiver == rustc_middle::mir::RETURN_PLACE {
+        return None;
+    }
+    let ty = body.local_decls[receiver].ty;
+    if ty.needs_drop(
+        tcx,
+        crate::compat::typing_env_post_analysis(tcx, body.source.def_id()),
+    ) {
+        return None;
+    }
+    numeric_struct_fields(tcx, ty)?;
+
+    let locals = [reference].into_iter().collect();
+    let mut uses = LocalUse {
+        locals: &locals,
+        found: false,
+    };
+    for (other, data) in body.basic_blocks.iter_enumerated() {
+        for (statement_index, statement) in data.statements.iter().enumerate() {
+            if other == block && statement_index == borrow {
+                continue;
+            }
+            match &statement.kind {
+                StatementKind::Assign(assign)
+                    if matches!(&assign.1, Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place)
+                        if place.local == receiver) =>
+                {
+                    return None;
+                }
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => continue,
+                _ => uses.visit_statement(
+                    statement,
+                    Location {
+                        block: other,
+                        statement_index,
+                    },
+                ),
+            }
+        }
+        if other != block {
+            uses.visit_terminator(
+                data.rapx_terminator(),
+                Location {
+                    block: other,
+                    statement_index: data.statements.len(),
+                },
+            );
+        }
+    }
+    (!uses.found).then_some(receiver)
 }
 
 fn iterator_borrow(

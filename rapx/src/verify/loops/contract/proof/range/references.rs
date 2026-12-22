@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    super::{enumerate, predecessors_of, reentered_from_outside},
+    super::{entry_paths_to, reentered_from_outside},
     *,
 };
 
@@ -115,14 +115,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
 
         let header = target.header.as_usize();
-        let entries = enumerate(
-            self.graph,
-            0,
-            self.path_limit,
-            self.cache.budget,
-            |path| path.last() == Some(&header),
-            &predecessors_of(self.graph, header),
-        )?;
+        let entries = entry_paths_to(self.graph, header, self.path_limit, self.cache.budget)?;
         let (_, _, _, dispatch) = array::call(body, target.header)?;
         let (_, args, _, _) = array::call(body, proof.write)?;
         let [_, value] = args else { return None };

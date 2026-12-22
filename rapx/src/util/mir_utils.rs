@@ -1025,65 +1025,17 @@ pub(crate) fn ty_has_type_param(ty: Ty<'_>) -> bool {
 
 // ── Constant scalar / byte-string extraction ───────────────────
 
-/// Parse an integer from a MIR constant's `Debug` text. Handles decimal,
-/// `0x` hex, and `Value(...)` forms.
-pub fn const_int_from_debug(text: &str) -> Option<u64> {
-    if let Ok(v) = text.parse::<u64>() {
-        return Some(v);
-    }
-    if let Some(start) = text.find("0x") {
-        let hex_part = &text[start..];
-        let end = hex_part
-            .find(|c: char| !c.is_ascii_hexdigit() && c != 'x')
-            .unwrap_or(hex_part.len());
-        u64::from_str_radix(&hex_part[2..end], 16).ok()
-    } else if let Some(start) = text.find("Value(") {
-        let inner = &text[start + 6..];
-        if let Some(end) = inner.find(')') {
-            inner[..end].parse::<u64>().ok()
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Resolve a MIR constant to a concrete integer, falling back from the cheap
-/// debug-text parse to full const evaluation.
-///
-/// Layout constants (`offset_of!(Container, field)`) and the `T::{BITS,MAX,MIN}`
-/// associated constants of *small* integer types (`u8`..`u32`, `i8`..`i32`) are
-/// evaluated here.  Arbitrary unevaluated consts — and the wide bounds
-/// `usize::MAX` / `u64::MAX` / `u128::MAX` — are deliberately left symbolic:
-/// forcing them to a concrete `u64` would overflow downstream size arithmetic.
-pub fn eval_const_scalar_int<'tcx>(
+/// Keep the original bit pattern so the consumer can apply the signedness
+/// and width of the destination. Unresolved constants remain symbolic.
+pub(crate) fn eval_const_bits<'tcx>(
     tcx: TyCtxt<'tcx>,
-    constant: &rustc_middle::mir::Const<'tcx>,
-    text: &str,
-) -> Option<i128> {
-    if let Some(v) = const_int_from_debug(text) {
-        return Some(v as i128);
-    }
-    // Resolve `T::{BITS,MAX,MIN}` associated constants of small integer types,
-    // used in numeric bounds (`u32::MAX`) and shift-width masks (`u32::BITS`).
-    let is_num_bound = text.contains("::BITS") || text.contains("::MAX") || text.contains("::MIN");
-    // An unevaluated `const` item (e.g. `const CAPACITY: usize = 2 * B - 1`)
-    // must be const-evaluated to its scalar value, so comparisons like
-    // `idx < CAPACITY` are modeled as `idx < 11` rather than an opaque symbol.
-    let is_unevaluated = matches!(*constant, rustc_middle::mir::Const::Unevaluated(..));
-    if !is_num_bound && !is_unevaluated && offset_of_container(tcx, constant).is_none() {
-        return None;
-    }
-    let typing_env = TypingEnv::fully_monomorphized();
-    let val = constant.eval(tcx, typing_env, rustc_span::DUMMY_SP).ok()?;
-    let scalar = val.try_to_scalar_int()?;
-    // Keep wide bounds (`u64::MAX`, `usize::MAX`, `u128::MAX`) symbolic so
-    // they don't overflow downstream size arithmetic.
-    if scalar.to_bits(scalar.size()) > u32::MAX as u128 {
-        return None;
-    }
-    Some(scalar_int_value(scalar, constant.ty()))
+    caller: DefId,
+    constant: rustc_middle::mir::Const<'tcx>,
+) -> Option<u128> {
+    let scalar = constant.try_to_scalar_int().or_else(|| {
+        constant.try_eval_scalar_int(tcx, crate::compat::typing_env_post_analysis(tcx, caller))
+    })?;
+    Some(scalar.to_bits(scalar.size()))
 }
 
 pub(crate) fn const_destructure<'tcx>(
@@ -1220,11 +1172,6 @@ pub fn extract_local(operand: &Operand<'_>) -> Option<Local> {
 /// Extract a constant u64 value from an operand, if it's a known constant.
 pub fn operand_const_u64(operand: &Operand<'_>) -> Option<u64> {
     operand_scalar_int(operand).and_then(|v| u64::try_from(v).ok())
-}
-
-/// Extract a scalar constant's full bit pattern for typed interpretation.
-pub fn operand_const_u128(operand: &Operand<'_>) -> Option<u128> {
-    operand_scalar_int(operand)
 }
 
 /// Whether a type is a `u8` array (`[u8; N]`) or `u8` slice (`[u8]`).
@@ -1462,7 +1409,6 @@ fn operand_scalar_int(operand: &Operand<'_>) -> Option<u128> {
         .const_
         .try_to_scalar_int()
         .map(|s| s.to_uint(s.size()))
-        .or_else(|| const_int_from_debug(&format!("{:?}", constant.const_)).map(|v| v as u128))
 }
 
 fn rvalue_const_bytes<'tcx>(tcx: TyCtxt<'tcx>, rvalue: &Rvalue<'tcx>) -> Option<Vec<u8>> {

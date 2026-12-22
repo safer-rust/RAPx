@@ -15,7 +15,7 @@ use crate::{
     contract::{
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind, RelOp, UnaryOp,
-        annotation::{get_struct_invariants_from_annotation, instantiate_alive_regions},
+        annotation::{instantiate_alive_regions, instantiated_invariants},
         ensures::get_call_ensures,
         place::{
             CallArgBinding, bind_call_property, index_access_locals, instantiate_call_property,
@@ -389,7 +389,13 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.push_path_constraint(condition);
                 }
             }
-            PropertyKind::NonOverlap => self.assert_non_overlap_indices(property),
+            PropertyKind::NonOverlap => {
+                if property.args().len() == 1 {
+                    self.assert_non_overlap_indices(property);
+                } else if let Some(fact) = self.non_overlapping_pointer_ranges(property) {
+                    self.path_state.constraints.disjoint_ranges.push(fact);
+                }
+            }
             PropertyKind::Allocated => {
                 if property.for_each().is_none() {
                     self.assert_allocated_fact(property);
@@ -635,8 +641,15 @@ impl<'tcx> VmExecutor<'tcx> {
     /// - For a plain pointer *field* (e.g. `RawVecInner::ptr`), the allocation
     ///   is written back to the field via `set_contract_target_value` and
     ///   retains an unknown extent with a separately recorded covered range.
-    /// - For `Downcast` targets, the legacy whole-local behaviour applies.
+    /// - For `Downcast` targets, record the range on the existing payload.
     fn assert_allocated_fact(&mut self, property: &Property<'tcx>) {
+        if self
+            .contract_target_value(property)
+            .and_then(|value| value.provenance_alloc_id())
+            .is_some_and(|id| self.allocation_is_dead(id))
+        {
+            return;
+        }
         self.materialize_allocated_fact(property);
         let Some(value) = self.contract_target_value(property) else {
             return;
@@ -707,19 +720,9 @@ impl<'tcx> VmExecutor<'tcx> {
             .unwrap_or(false);
 
         if has_nonfield {
-            let Some(local) = self.contract_target_local(property) else {
-                return;
-            };
-            let Some(val) = self.local_value(local).cloned() else {
-                return;
-            };
-            if let Some(alloc_id) = val.provenance_alloc_id() {
-                self.alloc_mut(alloc_id).dead = false;
-            }
-            let mut v = self.materialize_external_alloc(elem_ty, count_term, val.ty, false);
-            // A new allocation does not change the pointer's metadata.
-            v.source = val.source;
-            self.set_local(local, v);
+            // The range belongs to the projected value. Replacing its container
+            // would erase the identity of the existing link (or invent a link).
+            return;
         } else {
             let Some((local, field_path)) = self.contract_field_path(property) else {
                 return;
@@ -782,19 +785,18 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Resolve a contract place to `(local, field_path)`. Field projections
-    /// are accumulated into `field_path`; `Downcast`/`ForEach` terminate
-    /// the path (they unwrap the value in place).
+    /// Resolve a contract place to the slot holding its value. An enum
+    /// payload has a separate slot from its container and its discriminant.
     fn contract_field_path(&self, property: &Property<'tcx>) -> Option<(Local, Vec<usize>)> {
         let cp = property.target_place()?;
         let local = cp.base.to_local();
         let mut path = Vec::new();
         for proj in &cp.projections {
             match proj {
-                crate::contract::ContractProjection::Field { index } => {
-                    path.push(*index);
-                }
-                _ => break,
+                ContractProjection::Field { index } => path.push(*index),
+                ContractProjection::Downcast { field_index, .. } => path.push(*field_index),
+                ContractProjection::Deref => return None,
+                ContractProjection::ForEach => break,
             }
         }
         Some((local, path))
@@ -976,6 +978,28 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    /// Keep range facts about the current field values, including their variant guards.
+    fn non_overlapping_pointer_ranges(&self, property: &Property<'tcx>) -> Option<Bool> {
+        let [
+            PropertyArg::Expr(ContractExpr::Place(first)),
+            PropertyArg::Expr(ContractExpr::Place(second)),
+            ..,
+        ] = property.args()
+        else {
+            return None;
+        };
+        let guards = [first, second]
+            .into_iter()
+            .flat_map(|place| self.contract_variant_conditions(&[], place))
+            .collect::<Option<Vec<_>>>()?;
+        let first = self.callsite_contract_place_value(&[], first)?;
+        let second = self.callsite_contract_place_value(&[], second)?;
+        let disjoint = self
+            .pointer_ranges_overlap(property, None, &first, &second)?
+            .not();
+        Some(Bool::and(&guards).implies(&disjoint))
+    }
+
     /// `NonOverlap(indices)` over an array of indices: no two of them overlap.
     fn assert_non_overlap_indices(&mut self, property: &Property<'tcx>) {
         let [PropertyArg::Expr(ContractExpr::Place(place))] = property.args() else {
@@ -1002,7 +1026,7 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         self.path_state
             .constraints
-            .disjoint_indices
+            .disjoint_ranges
             .extend(overlaps.iter().map(Bool::not));
     }
 
@@ -1101,6 +1125,11 @@ impl<'tcx> VmExecutor<'tcx> {
         self.set_local(index_local, index);
     }
 
+    /// Instantiate source invariants with the arguments of the actual ADT.
+    pub(super) fn declared_invariants(&self, ty: Ty<'tcx>) -> Vec<Property<'tcx>> {
+        instantiated_invariants(self.tcx, self.current_def_id(), ty)
+    }
+
     /// When a `&T`/`&mut T` reference is created (e.g. via `&*NonNull<T>`), assume
     /// `T`'s `#[rapx::invariant]`s on the new reference local, rebinding the
     /// invariant's `self` place to that reference. This is what lets a struct's
@@ -1114,14 +1143,9 @@ impl<'tcx> VmExecutor<'tcx> {
             rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner,
             _ => return,
         };
-        let adt_def = match pointee.kind_ref() {
-            rustc_middle::ty::TyKind::Adt(adt_def, _) => *adt_def,
-            _ => return,
-        };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(
-            self.tcx,
-            adt_def.did(),
-        );
+        let mut invariants = self.declared_invariants(pointee);
+        // Borrowing a value establishes no relationship between its current fields.
+        invariants.retain(|invariant| !invariant.contains_kind(PropertyKind::NonOverlap));
         self.assert_invariants_on_local(dest_local, invariants);
     }
 
@@ -1137,13 +1161,7 @@ impl<'tcx> VmExecutor<'tcx> {
         alloc_id: AllocId,
         pointee_ty: Ty<'tcx>,
     ) {
-        let rustc_middle::ty::TyKind::Adt(adt_def, _) = pointee_ty.kind() else {
-            return;
-        };
-        let invariants = crate::contract::annotation::get_struct_invariants_from_annotation(
-            self.tcx,
-            adt_def.did(),
-        );
+        let invariants = self.declared_invariants(pointee_ty);
         for inv in &invariants {
             let Property::Atom(atom) = inv else {
                 continue;
@@ -1607,38 +1625,47 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut fields = Vec::new();
         for (position, projection) in place.projections.iter().enumerate() {
             match projection {
+                ContractProjection::Deref => return None,
                 ContractProjection::Field { index } => fields.push(*index),
                 ContractProjection::Downcast {
                     variant_index,
                     field_index,
                     ..
                 } => {
+                    let container = if fields.is_empty() {
+                        self.local_value(local)
+                    } else {
+                        self.field_value(local, &fields)
+                    }?;
+                    let target = self.variant_discriminant_term(
+                        container.ty,
+                        VariantIdx::from_usize(*variant_index),
+                    )?;
                     if position + 1 != place.projections.len() {
-                        let container = if fields.is_empty() {
-                            self.local_value(local)
-                        } else {
-                            self.field_value(local, &fields)
-                        }?;
-                        let discr = container.discriminant()?;
-                        let target = self.variant_discriminant_term(
-                            container.ty,
-                            VariantIdx::from_usize(*variant_index),
-                        )?;
-                        if !self.path_implies(&discr.eq(&target)) {
+                        if !self.path_implies(&container.discriminant()?.eq(&target)) {
                             return None;
                         }
                         fields.push(*field_index);
                         continue;
                     }
-                    let mut payload_path = fields.clone();
-                    payload_path.push(*field_index);
-                    return self.field_value(local, &payload_path).cloned().or_else(|| {
-                        if fields.is_empty() {
-                            self.local_value(local).cloned()
-                        } else {
-                            self.field_value(local, &fields).cloned()
-                        }
-                    });
+                    if container
+                        .discriminant()
+                        .is_some_and(|discr| discr.eq(&target).simplify().as_bool() == Some(false))
+                    {
+                        return None;
+                    }
+                    fields.push(*field_index);
+                    return self
+                        .field_value(local, &fields)
+                        .cloned()
+                        .or_else(|| container.nonzero_payload(*variant_index, *field_index))
+                        .or_else(|| {
+                            (*field_index == 0)
+                                .then(|| {
+                                    self.transparent_enum_payload_value(container, *variant_index)
+                                })
+                                .flatten()
+                        });
                 }
                 ContractProjection::ForEach => {
                     return if fields.is_empty() {
@@ -1722,7 +1749,13 @@ impl<'tcx> VmExecutor<'tcx> {
                         return Some(result);
                     }
                 }
-                if let Some(term) = local.and_then(|local| self.std_slice_iter_len(local)) {
+                if let Some(term) = local.and_then(|local| {
+                    if method.is_none() {
+                        self.std_iter_remaining(local)
+                    } else {
+                        self.std_slice_iter_len(local)
+                    }
+                }) {
                     return Some(term);
                 }
                 if self.is_local_adt_receiver(&val) {
@@ -1818,10 +1851,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         };
         let ty = result.ty;
-        let mut invariants = match ty.kind() {
-            TyKind::Adt(adt, _) => get_struct_invariants_from_annotation(self.tcx, adt.did()),
-            _ => Vec::new(),
-        };
+        let mut invariants = self.declared_invariants(ty);
         invariants.extend(get_type_invariants_from_json(
             self.tcx,
             ty,
@@ -1874,10 +1904,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Return unconditional invariants that relate an allocation to its initialized prefix.
     pub(crate) fn bounded_init_invariants(&self, ty: Ty<'tcx>) -> Vec<Property<'tcx>> {
-        let TyKind::Adt(adt, _) = ty.kind() else {
-            return Vec::new();
-        };
-        let invariants = get_struct_invariants_from_annotation(self.tcx, adt.did());
+        let invariants = self.declared_invariants(ty);
         let has_pair = invariants
             .iter()
             .filter(|property| {

@@ -152,7 +152,8 @@ pub(in crate::verify) fn replay<'tcx>(
                             func
                         )
                         .as_deref(),
-                        Some([CallEffect::SelectUnpredictable])
+                        Some([CallEffect::SelectUnpredictable
+                            | CallEffect::ReturnBoundedArithmetic { .. }])
                     ) || scalar_call_uses_only_local_storage(tcx, def_id, func));
                 if !scalar_call {
                     items.push(RelevantItem::LoopScalarLoad {

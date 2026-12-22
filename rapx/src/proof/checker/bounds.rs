@@ -649,73 +649,44 @@ impl PropertyChecker {
         if property.args().len() == 1 {
             return self.check_pairwise_non_overlap(vm_state, query, property);
         }
-        let solver = Solver::new();
-        vm_state.assert_overlap_query(&solver);
-        let Some(v1) = self.target_value(vm_state, query, property) else {
+        let resolve_pointer = |arg: &PropertyArg<'tcx>| {
+            vm_state.callsite_contract_operand_value(&query.args, arg.expr()?)
+        };
+        let [left, right, ..] = property.args() else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let v2 = property
-            .args()
-            .get(1)
-            .and_then(|a| {
-                let cp = match a {
-                    PropertyArg::Expr(ContractExpr::Place(cp))
-                    | PropertyArg::ForEach(ContractExpr::Place(cp)) => cp.clone(),
-                    _ => return None,
-                };
-                match cp.base {
-                    PlaceBase::Arg(n) => query.args.get(n).map(|op| vm_state.value_of_operand(op)),
-                    PlaceBase::Local(n) => vm_state.local_value(Local::from_usize(n)).cloned(),
-                    _ => None,
-                }
-            })
-            .or_else(|| query.args.get(1).map(|op| vm_state.value_of_operand(op)));
-        let Some(v2) = v2 else {
+        let (Some(v1), Some(v2)) = (resolve_pointer(left), resolve_pointer(right)) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        // Only discharge non-overlap when both pointers carry provenance into
-        // distinct allocations. `Option` comparison here is unsound: a `None`
-        // (unknown) provenance would compare unequal to any concrete `AllocId`
-        // and spuriously report the pointers as non-overlapping.
+        // The provenance shortcut requires two known root allocations.
+        // Distinct views of one allocation can still overlap.
         if let (Some(a), Some(b)) = (v1.provenance_alloc_id(), v2.provenance_alloc_id())
-            && a != b
+            && vm_state.root_alloc(a) != vm_state.root_alloc(b)
         {
             return CheckResult::ProvedByRule;
         }
 
-        let Some(count_term) = query
-            .args
-            .get(2)
-            .map(|op| vm_state.value_of_operand(op).z3_term)
-        else {
+        let Some(overlap) = vm_state.pointer_ranges_overlap(property, Some(query), &v1, &v2) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let elem_size = vm_state
-            .pointee_elem_size(v1.ty)
-            .max(vm_state.pointee_elem_size(v2.ty));
-        if count_term.simplify().as_u64() == Some(0) {
+        if overlap.simplify().as_bool() == Some(false) {
             return CheckResult::ProvedByRule;
         }
-        if elem_size == 0 {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        let solver = Solver::new();
+        vm_state.assert_overlap_query(&solver);
+        for pointer in [left, right] {
+            if let Some(ContractExpr::Place(place)) = pointer.expr() {
+                for present in variant_conditions(vm_state, query, place) {
+                    solver.assert(&present);
+                }
+            }
         }
-        let range = Int::mul(&[&vm_state.int(elem_size), &count_term]);
-        let src_end = Int::add(&[&v1.z3_term, &range]);
-        let dst_end = Int::add(&[&v2.z3_term, &range]);
-        solver.push();
-        let overlap = Bool::and(&[
-            &range.gt(&vm_state.int(0)),
-            &v1.z3_term.lt(&dst_end),
-            &v2.z3_term.lt(&src_end),
-        ]);
         solver.assert(&overlap);
-        let r = match crate::vm::solver::check(&solver) {
+        match crate::vm::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-        };
-        solver.pop(1).expect("solver scope was pushed");
-        r
+        }
     }
 
     /// `NonOverlap` with one argument: an array of indices, or a tuple or an

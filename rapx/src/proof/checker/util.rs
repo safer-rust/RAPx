@@ -17,7 +17,6 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{VmExecutor, VmValue};
-use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{GenericArg, GenericArgKind, Ty, TyKind},
@@ -36,24 +35,10 @@ pub(super) fn variant_conditions<'tcx>(
     query: &QueryContext<'tcx>,
     place: &ContractPlace,
 ) -> Vec<Bool> {
-    let mut conditions = Vec::new();
-    for (index, projection) in place.projections.iter().enumerate() {
-        let ContractProjection::Downcast { variant_index, .. } = projection else {
-            continue;
-        };
-        let mut container = place.clone();
-        container.projections.truncate(index);
-        let Some(value) = vm.callsite_contract_place_value(&query.args, &container) else {
-            continue;
-        };
-        let variant = VariantIdx::from_usize(*variant_index);
-        if let Some(discr) = value.discriminant()
-            && let Some(target) = vm.variant_discriminant_term(value.ty, variant)
-        {
-            conditions.push(discr.eq(&target));
-        }
-    }
-    conditions
+    vm.contract_variant_conditions(&query.args, place)
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn place_has_absent_variant<'tcx>(
@@ -122,7 +107,7 @@ impl PropertyChecker {
     }
 
     /// An enum payload is vacuous for another variant; `iter()` keeps its element rule.
-    pub(super) fn is_vacuous_projected_property<'tcx>(
+    pub(crate) fn is_vacuous_projected_property<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,

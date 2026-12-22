@@ -171,8 +171,7 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return;
         }
-        let invariants =
-            crate::contract::annotation::get_struct_invariants_from_annotation(self.tcx, adt.did());
+        let invariants = self.declared_invariants(pointee);
         if invariants.is_empty() {
             return;
         }

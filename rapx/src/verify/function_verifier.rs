@@ -7,6 +7,7 @@ use crate::vm::solver::with_solver_context;
 
 mod proof;
 mod range;
+mod receiver;
 mod shared_slice;
 pub(super) use shared_slice::preserved_exit_invariants;
 
@@ -200,7 +201,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 checkpoint.block.as_usize(),
             ));
             let inliner = inliner.get_or_insert_with(|| {
-                PathInliner::new_with_body(
+                let mut paths = PathInliner::new_with_body(
                     tcx,
                     Rc::clone(&config),
                     target.def_id,
@@ -208,7 +209,15 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     target.body,
                     target.callee_bodies.clone(),
                     Some(cache.budget),
-                )
+                );
+                // The structural proof covers every suffix of the input chain.
+                // Replay the checkpoint obligations for an arbitrary head.
+                if matches!(config.postfix_repeat, PostfixRepeat::Auto)
+                    && let Some(latch) = cache.loop_proofs.values().find_map(|p| p.owned_suffix)
+                {
+                    paths.stop_at_backedges(&[latch]);
+                }
+                paths
             });
             if cache.budget.expired() {
                 break;
@@ -221,17 +230,21 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
             let first = results.len();
             verifier.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
-            let incomplete_loop_proof = verifier.slicer.uses_preserved_loop_entry()
-                && (results.len() == first
-                    || results[first..]
+            let checkpoint_results = &results[first..];
+            let incomplete_loop_proof = verifier.slicer.uses_proved_loop_contract()
+                && (checkpoint_results.is_empty()
+                    || checkpoint_results
                         .iter()
                         .any(|result| !result.result.is_proved()));
+            let invalid_exchange = checkpoint_results
+                .iter()
+                .any(|result| Self::needs_exchange_fallback(&result.result));
             if matches!(config.postfix_repeat, PostfixRepeat::Auto)
                 && !cache.budget.expired()
-                && (incomplete_loop_proof
-                    || results[first..]
-                        .iter()
-                        .any(|result| Self::needs_exchange_fallback(&result.result)))
+                && !checkpoint_results
+                    .iter()
+                    .any(|result| result.result == CheckResult::Failed)
+                && (incomplete_loop_proof || invalid_exchange)
             {
                 let mut bounded = (*config).clone();
                 bounded.postfix_repeat = PostfixRepeat::Fixed(allow_repeat);
@@ -251,9 +264,32 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     &mut fallback,
                     &cache.loop_proofs,
                 );
-                results.truncate(first);
-                fallback.verify_checkpoint(cache, checkpoint, checkpoint_index, &mut results);
-                limits.merge(fallback.limits());
+                let mut fallback_results = Vec::new();
+                fallback.verify_checkpoint(
+                    cache,
+                    checkpoint,
+                    checkpoint_index,
+                    &mut fallback_results,
+                );
+                let fallback_limits = fallback.limits();
+                let fallback_found_failure = fallback_results
+                    .iter()
+                    .any(|result| result.result == CheckResult::Failed);
+                // An intervening write invalidates the exchange summary. Use
+                // the replay and report its bounds in that case. Otherwise
+                // partial successes cannot supersede an unresolved proof.
+                if fallback_results.is_empty()
+                    || (!checkpoint_results.is_empty()
+                        && (cache.budget.expired()
+                            || (!invalid_exchange && fallback_limits.has_coverage_limit()))
+                        && !fallback_found_failure)
+                {
+                    limits.merge(verifier.limits());
+                } else {
+                    results.truncate(first);
+                    results.extend(fallback_results);
+                    limits.merge(fallback_limits);
+                }
             } else {
                 limits.merge(verifier.limits());
             }

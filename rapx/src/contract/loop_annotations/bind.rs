@@ -5,14 +5,15 @@ use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations};
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
 use crate::contract::{
-    BinOp, ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind,
-    resolve,
+    BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, Property,
+    PropertyArg, PropertyKind, place, resolve,
 };
 use crate::def_ids::{
     diagnostic_api,
     lang_api::{self, LangItem},
     type_ids,
 };
+use crate::util::mir_utils;
 use itertools::Itertools;
 use rustc_hir::{
     ExprKind, HirId, LoopSource, MatchSource, Node, Pat, PatKind, StmtKind, def_id::DefId,
@@ -352,9 +353,12 @@ fn bind<'tcx>(
             let Some(iterator) = head.iterator.filter(|&iterator| {
                 kind != LoopAnnotationKind::BreakExit
                     && matches!(body.local_decls[iterator].ty.kind(), TyKind::Adt(adt, _)
-                        if type_ids::is_std_iter_or_itermut(adt.did()))
+                        if type_ids::is_std_iter_or_itermut(adt.did())
+                            || type_ids::is_std_vec_into_iter(adt.did()))
             }) else {
-                return Err("remaining() needs a standard slice iterator at the loop head".into());
+                return Err(
+                    "remaining() needs a standard slice or Vec iterator at the loop head".into(),
+                );
             };
             let place = ContractPlace::local(iterator.as_usize(), vec![]);
             return Ok(ContractExpr::Len(
@@ -384,6 +388,20 @@ fn bind<'tcx>(
         };
         let op = resolve::comparison_op(&cmp.op).ok_or("expected a comparison operator")?;
         let operand = |expr: &Expr| {
+            if matches!(expr, Expr::Field(_)) {
+                let (field, ty) = place::parse_local_place(tcx, expr, |name| {
+                    let id = local(name).ok().flatten()?;
+                    Some((id, body.local_decls[id].ty))
+                })
+                .ok_or("cannot resolve integer field at the loop head")?;
+                if field.projections.contains(&ContractProjection::Deref) {
+                    return Err("deref() is supported in NonOverlap loop invariants".into());
+                }
+                return ty
+                    .is_integral()
+                    .then_some(ContractExpr::Place(field))
+                    .ok_or_else(|| "expected an integer field at the loop head".into());
+            }
             if let Expr::MethodCall(call) = expr
                 && call.method == "len"
                 && call.args.is_empty()
@@ -401,7 +419,7 @@ fn bind<'tcx>(
                     Some(method),
                 ));
             }
-            integer(expr)
+            prefix_integer(expr)
         };
         let predicate = NumericPredicate::new(
             bind_comparison_operand(&cmp.left, &operand)?,
@@ -416,8 +434,102 @@ fn bind<'tcx>(
             let Expr::Call(call) = super::unparen(term) else {
                 return comparison(term);
             };
-            match identifier(&call.func)?.as_str() {
+            let tag = identifier(&call.func)?;
+            match tag.as_str() {
                 "ValidNum" if call.args.len() == 1 => comparison(&call.args[0]),
+                "OwnedList" if kind == LoopAnnotationKind::Invariant => {
+                    let [cursor, next] = call.args.iter().collect::<Vec<_>>()[..] else {
+                        return Err("expected OwnedList(cursor, next_field)".into());
+                    };
+                    let (cursor, ty) = place::parse_local_place(tcx, cursor, |name| {
+                        let id = local(name).ok().flatten()?;
+                        Some((id, body.local_decls[id].ty))
+                    })
+                    .ok_or("cannot resolve OwnedList cursor at the loop head")?;
+                    let next = identifier(next)?;
+                    if cursor.projections.contains(&ContractProjection::Deref)
+                        || place::owned_list_field(tcx, ty, &next).is_none()
+                    {
+                        return Err("expected an optional raw link and its recursive field".into());
+                    }
+                    Ok(Property::new_atom(
+                        PropertyKind::OwnedList,
+                        vec![
+                            PropertyArg::Expr(ContractExpr::Place(cursor)),
+                            PropertyArg::Ident(next),
+                        ],
+                    ))
+                }
+                "Align" | "Allocated" | "Typed" | "Owning" | "Alias" | "NonOverlap"
+                    if kind == LoopAnnotationKind::Invariant
+                        && (tag != "NonOverlap" || call.args.len() == 4) =>
+                {
+                    let args: Vec<_> = call.args.iter().collect();
+                    let tag_kind = match tag.as_str() {
+                        "Align" => PropertyKind::Align,
+                        "Allocated" => PropertyKind::Allocated,
+                        "Typed" => PropertyKind::Typed,
+                        "Owning" => PropertyKind::Owning,
+                        "NonOverlap" => PropertyKind::NonOverlap,
+                        _ => PropertyKind::Alias,
+                    };
+                    let (target, other, pointee, count) = match (tag_kind, args.as_slice()) {
+                        (PropertyKind::Align | PropertyKind::Typed, [target, ty]) => {
+                            (target, None, Some(ty), None)
+                        }
+                        (PropertyKind::Allocated, [target, ty, count]) => {
+                            (target, None, Some(ty), Some(count))
+                        }
+                        (PropertyKind::Owning | PropertyKind::Alias, [target]) => {
+                            (target, None, None, None)
+                        }
+                        (PropertyKind::NonOverlap, [first, second, ty, count]) => {
+                            (first, Some(second), Some(ty), Some(count))
+                        }
+                        _ => return Err(format!("wrong arguments for loop invariant {tag}")),
+                    };
+                    let resolve_place = |expr| {
+                        place::parse_local_place(tcx, expr, |name| {
+                            let id = local(name).ok().flatten()?;
+                            Some((id, body.local_decls[id].ty))
+                        })
+                        .ok_or_else(|| format!("cannot resolve {tag} target at the loop head"))
+                    };
+                    let (target, ty) = resolve_place(target)?;
+                    if tag_kind != PropertyKind::NonOverlap
+                        && target.projections.contains(&ContractProjection::Deref)
+                    {
+                        return Err("deref() is supported in NonOverlap loop invariants".into());
+                    }
+                    let actual = mir_utils::pointee_ty(ty)
+                        .ok_or_else(|| format!("expected a pointer for {tag}"))?;
+                    let mut args = vec![PropertyArg::Expr(ContractExpr::Place(target))];
+                    if let Some(other) = other {
+                        let (other, ty) = resolve_place(other)?;
+                        if mir_utils::pointee_ty(ty).is_none() {
+                            return Err(format!("expected a second pointer for {tag}"));
+                        }
+                        args.push(PropertyArg::Expr(ContractExpr::Place(other)));
+                    }
+                    if let Some(ty) = pointee {
+                        let name = identifier(ty)?;
+                        let actual_named = actual
+                            .ty_adt_def()
+                            .and_then(|adt| tcx.opt_item_name(adt.did()))
+                            .is_some_and(|item| item.as_str() == name);
+                        let ty = if actual_named {
+                            actual
+                        } else {
+                            resolve::parse_type(tcx, def_id, ty, &tag)
+                                .ok_or_else(|| format!("cannot resolve {tag} type `{name}`"))?
+                        };
+                        args.push(PropertyArg::Ty(ty));
+                    }
+                    if let Some(count) = count {
+                        args.push(PropertyArg::Expr(integer(count)?));
+                    }
+                    Ok(Property::new_atom(tag_kind, args))
+                }
                 "IndicesInBound" => {
                     let [array, length] = call.args.iter().collect::<Vec<_>>()[..] else {
                         return Err("expected IndicesInBound(indices, len)".into());

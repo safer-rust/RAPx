@@ -115,6 +115,17 @@ impl<'tcx> PathInliner<'tcx> {
         }
     }
 
+    /// Turn induction steps into additional exits for receiver invariant checks.
+    pub(super) fn stop_at_backedges(&mut self, latches: &[BasicBlock]) {
+        for latch in latches {
+            self.caller_graph
+                .cfg_block_mut(latch.as_usize())
+                .next
+                .clear();
+        }
+        self.caller_graph.refresh_scc();
+    }
+
     pub(crate) fn run(&mut self) -> PathTree {
         self.extract_paths(&[], None, None, &LoopPlan::default(), false)
     }
@@ -160,6 +171,13 @@ impl<'tcx> PathInliner<'tcx> {
         let summarize_callees = matches!(self.config.postfix_repeat, PostfixRepeat::Auto);
         if summarize_callees {
             plan.exact_ranges.extend(exact_ranges(proofs));
+            // These bounds were proved from the original function entry.
+            if graph.is_none() {
+                plan.backedge_bounds
+                    .extend(proofs.iter().filter_map(|(header, proof)| {
+                        proof.max_backedges.map(|bound| (header.as_usize(), bound))
+                    }));
+            }
         }
         let tree = self.extract_paths(
             checkpoints,
@@ -221,6 +239,11 @@ impl<'tcx> PathInliner<'tcx> {
             plan.exact_ranges
                 .iter()
                 .map(|(&header, &range)| (header, range)),
+        )
+        .with_backedge_bounds(
+            plan.backedge_bounds
+                .iter()
+                .map(|(&header, &bound)| (header, bound)),
         )
         .enumerate_paths_from(plan.entry_block(), self.allow_repeat);
         if self.budget.is_some_and(TargetTimeBudget::expired) {

@@ -14,7 +14,8 @@ use rustc_middle::{
 
 use crate::{
     compat::{FxHashSet, MirTerminatorExt as _, Spanned, typing_env_post_analysis},
-    def_ids::{intrinsic_api, lang_api, other_api},
+    def_ids::{diagnostic_api, intrinsic_api, lang_api, other_api},
+    util::mir_utils,
 };
 
 const MAX_CALL_DEPTH: usize = 12;
@@ -83,6 +84,12 @@ pub(crate) fn call_preserves_storage_on_return<'tcx>(
     func: &Operand<'tcx>,
 ) -> bool {
     let env = typing_env_post_analysis(tcx, caller);
+    if let Some((callee, args)) = func.const_fn_def()
+        && diagnostic_api::is_drop(tcx, callee)
+        && let Some(ty) = args.types().next()
+    {
+        return drop_preserves_other_storage(tcx, env, ty);
+    }
     inspect_call(
         tcx,
         env,
@@ -93,6 +100,25 @@ pub(crate) fn call_preserves_storage_on_return<'tcx>(
         &[],
         &mut FxHashSet::default(),
     ) || scalar_call_uses_only_local_storage(tcx, caller, func)
+}
+
+/// Allow normal-return writes rooted in the first argument. The caller must
+/// separately prove that this argument borrows its private storage.
+pub(crate) fn call_writes_only_receiver_on_return<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    func: &Operand<'tcx>,
+) -> bool {
+    inspect_call(
+        tcx,
+        typing_env_post_analysis(tcx, caller),
+        func,
+        &[],
+        StoragePolicy::Private,
+        false,
+        &[Local::from_usize(1)],
+        &mut FxHashSet::default(),
+    )
 }
 
 /// A call may derive mutable references without writing through them.
@@ -209,6 +235,45 @@ pub(crate) fn scalar_call_uses_only_local_storage<'tcx>(
         )
 }
 
+/// Check that dropping a value cannot change other storage on its normal continuation.
+pub(crate) fn drop_preserves_other_storage<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    !ty.needs_drop(tcx, env)
+        || !mir_utils::ty_has_type_param(ty)
+            && inspect_drop(tcx, env, ty, false, &mut FxHashSet::default())
+}
+
+fn inspect_drop<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    may_unwind: bool,
+    stack: &mut FxHashSet<Instance<'tcx>>,
+) -> bool {
+    let Some(callee) = tcx.lang_items().get(lang_api::LangItem::DropGlue) else {
+        return false;
+    };
+    Instance::try_resolve(tcx, env, callee, tcx.mk_args(&[ty.into()]))
+        .ok()
+        .flatten()
+        .is_some_and(|drop| {
+            // The first argument points at the consumed object. Pointer values
+            // loaded from the object do not inherit its private provenance.
+            inspect_instance(
+                tcx,
+                env,
+                drop,
+                StoragePolicy::Private,
+                may_unwind,
+                &[Local::from_usize(1)],
+                stack,
+            )
+        })
+}
+
 fn inspect_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
@@ -238,9 +303,13 @@ fn inspect_call<'tcx>(
             "assume"
             | "ub_checks"
             | "ptr_metadata"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
             | "abort"
             | "abort_immediate"
             | "assert_inhabited"
+            | "saturating_add"
+            | "saturating_sub"
             | "select_unpredictable" => true,
             "caller_location" => policy != StoragePolicy::Private,
             "black_box" => policy == StoragePolicy::ReferentAccess,
@@ -326,7 +395,11 @@ fn inspect_body<'tcx>(
     if local_storage && has_external_storage_constants(body) {
         return false;
     }
-    if policy == StoragePolicy::ReborrowPreserve && moves_from_indirect_place(body) {
+    if matches!(
+        policy,
+        StoragePolicy::ReborrowPreserve | StoragePolicy::Private
+    ) && moves_from_indirect_place(body)
+    {
         return false;
     }
     if policy == StoragePolicy::Private {
@@ -336,6 +409,8 @@ fn inspect_body<'tcx>(
             return false;
         }
     }
+    let can_write_referent = policy == StoragePolicy::ReborrowPreserve
+        || policy == StoragePolicy::Private && !private_args.is_empty();
     let exits = if local_storage {
         runtime_reachable_blocks(tcx, body)
     } else {
@@ -363,7 +438,7 @@ fn inspect_body<'tcx>(
                         .projection
                         .iter()
                         .any(|projection| matches!(projection, ProjectionElem::Deref))
-                        || (policy == StoragePolicy::ReborrowPreserve
+                        || (can_write_referent
                             && private_place(
                                 body,
                                 &assign.0,
@@ -426,7 +501,7 @@ fn inspect_body<'tcx>(
                     unwind,
                     ..
                 } => {
-                    let private = if policy == StoragePolicy::ReborrowPreserve {
+                    let private = if can_write_referent {
                         args.iter()
                             .enumerate()
                             .filter_map(|(index, arg)| {
@@ -462,31 +537,15 @@ fn inspect_body<'tcx>(
                     if !ty.needs_drop(tcx, env) {
                         policy == StoragePolicy::Private || place.as_local().is_some()
                     } else {
-                        let drop =
-                            tcx.lang_items()
-                                .get(lang_api::LangItem::DropGlue)
-                                .and_then(|callee| {
-                                    Instance::try_resolve(
-                                        tcx,
-                                        env,
-                                        callee,
-                                        tcx.mk_args(&[ty.into()]),
-                                    )
-                                    .ok()
-                                    .flatten()
-                                });
                         policy == StoragePolicy::Private
-                            && drop.is_some_and(|drop| {
-                                inspect_instance(
-                                    tcx,
-                                    env,
-                                    drop,
-                                    StoragePolicy::Private,
-                                    call_may_unwind(*unwind, may_unwind),
-                                    &[],
-                                    stack,
-                                )
-                            })
+                            && private_place(body, place, private_args, &mut FxHashSet::default())
+                            && inspect_drop(
+                                tcx,
+                                env,
+                                ty,
+                                call_may_unwind(*unwind, may_unwind),
+                                stack,
+                            )
                     }
                 }
                 _ => false,

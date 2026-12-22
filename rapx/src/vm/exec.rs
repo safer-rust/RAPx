@@ -458,6 +458,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 _ => None,
             })
             .collect();
+        if let Some(owner) = crate::def_ids::other_api::box_raw_reconstruction(self.tcx, callee) {
+            let value = projected.first().and_then(Option::as_ref).or_else(|| {
+                let local = param_sources.first().copied().flatten()?;
+                self.local_value(local)
+            });
+            self.consume_ownership_share(value.cloned().as_ref(), owner, false);
+        }
         let arg_referents: Vec<Option<Local>> = param_sources
             .iter()
             .enumerate()
@@ -744,11 +751,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let dest_ty = self.frame_body().local_decls[Local::from_usize(dest)].ty;
             v.ty = dest_ty;
             self.set_local(Local::from_usize(dest), v);
-            if let Some(owner) =
-                crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
-            {
-                self.begin_ownership_transfer(Local::from_usize(dest), owner, callee);
-            }
+            self.record_raw_owner_return(Local::from_usize(dest), callee);
             if ret_inner_uninit
                 && let Some(&dest_id) = self
                     .path_state

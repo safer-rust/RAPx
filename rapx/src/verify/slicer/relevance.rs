@@ -27,10 +27,11 @@ impl PlaceKey {
             fields: place
                 .projections
                 .iter()
+                .take_while(|projection| !matches!(projection, ContractProjection::Deref))
                 .filter_map(|projection| match projection {
                     ContractProjection::Field { index } => Some(*index),
                     ContractProjection::Downcast { field_index, .. } => Some(*field_index),
-                    ContractProjection::ForEach => None,
+                    ContractProjection::Deref | ContractProjection::ForEach => None,
                 })
                 .collect(),
         }

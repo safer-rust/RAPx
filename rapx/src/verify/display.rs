@@ -19,7 +19,7 @@ use crate::contract::{
 
 use super::{
     checkpoint::CheckpointLocation,
-    report::{CheckResult, PropertyCheckResult, Soundness, VerificationLimits},
+    report::{CheckResult, PropertyCheckResult, Soundness, UnknownReason, VerificationLimits},
 };
 
 type CountEntry = (
@@ -532,9 +532,15 @@ pub(super) fn emit_results_and_verdict<'tcx>(
         }
         loop_unknown += usize::from(matches!(result.result, CheckResult::Unknown(_)));
         loop_failed |= result.result == CheckResult::Failed;
-        *unproved
-            .entry((contract, result.result.label()))
-            .or_insert(0usize) += 1;
+        let label = if let CheckResult::Unknown(UnknownReason::UnsupportedEffect(details)) =
+            &result.result
+            && !details.is_empty()
+        {
+            format!("Unknown ({})", details.join(", "))
+        } else {
+            result.result.label()
+        };
+        *unproved.entry((contract, label)).or_insert(0usize) += 1;
     }
     let loop_proof = if loop_failed {
         "UNSOUND"

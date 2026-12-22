@@ -115,6 +115,15 @@ pub(crate) const PROPERTY_RULES: &[PropertyRule] = &[
         apply: PropertyChecker::check_non_overlap,
     },
     PropertyRule {
+        name: "owned_list",
+        kind: PropertyKind::OwnedList,
+        apply: |_, vm, query, property| match vm.owned_list(&query.args, property) {
+            Some(true) => CheckResult::ProvedByRule,
+            Some(false) => CheckResult::Failed,
+            None => CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+        },
+    },
+    PropertyRule {
         name: "non_volatile",
         kind: PropertyKind::NonVolatile,
         // Assume analyzed code does not mix volatile and non-volatile access.

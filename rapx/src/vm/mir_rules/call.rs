@@ -6,7 +6,7 @@ mod index;
 
 use self::{comparison::ComparisonPlan, index::BuiltinIndexPlan};
 use super::{
-    super::state::{VmExecutor, VmValue},
+    super::state::{AllocId, AllocKind, VmExecutor, VmValue},
     RuleFlow,
 };
 use crate::analysis::dataflow::call_summary::{self, CallEffect};
@@ -101,6 +101,14 @@ pub(super) fn exec_call<'tcx>(
         .collect();
     let typing_owner = state.path_state.current_frame.typing_owner();
     let callee = resolve::resolve_callee_def_id(state.tcx, typing_owner, func);
+    if let Some(callee) = callee
+        && let [receiver] = arg_values.as_slice()
+        && def_ids::other_api::is_global_box_destructor(state.tcx, callee, receiver.ty)
+        && def_ids::other_api::uses_default_global_allocator(state.tcx)
+        && state.replay_shallow_box_drop(receiver, destination)
+    {
+        return RuleFlow::Continue;
+    }
     if state.path_state.memory_events.is_none()
         && let Some(callee) = callee
         && let Some(summary) = ArrayMapSummary::new(
@@ -118,11 +126,12 @@ pub(super) fn exec_call<'tcx>(
         }
         return RuleFlow::Continue;
     }
-    if let Some((source, owner)) =
-        callee.and_then(|id| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
-        && let Some(value) = arg_values.get(source)
-    {
-        state.consume_ownership_share(value, owner, false);
+    if let Some((source, owner)) = callee.and_then(|id| {
+        crate::def_ids::other_api::box_raw_reconstruction(state.tcx, id)
+            .map(|owner| (0, owner))
+            .or_else(|| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
+    }) {
+        state.consume_ownership_share(arg_values.get(source), owner, false);
     }
     let site = CallSite {
         func,
@@ -133,6 +142,7 @@ pub(super) fn exec_call<'tcx>(
         destination,
         caller_def_id,
     };
+    let leaked_box = callee.and_then(|id| state.box_leak_source(id, args));
     let drop_call = if callee.is_some_and(|id| diagnostic_api::is_drop(state.tcx, id))
         || callee.is_some_and(|id| state.tcx.def_path_str(id).contains("::ptr::drop_glue"))
     {
@@ -252,11 +262,88 @@ pub(super) fn exec_call<'tcx>(
         prior_result.as_ref(),
         assert_result_invariants,
         method_call,
+        leaked_box,
     );
     RuleFlow::Continue
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    /// The compiler's direct Box destructor releases its allocation. Drop glue
+    /// is responsible for running the payload destructor before this call.
+    fn replay_shallow_box_drop(&mut self, receiver: &VmValue<'tcx>, destination: Local) -> bool {
+        let Some(owner) = self.find_local_by_address(&receiver.z3_term) else {
+            return false;
+        };
+        let box_ty = receiver.ty.peel_refs();
+        if self.frame_body().local_decls[owner].ty != box_ty
+            || self.local_alloc_id(owner) != receiver.provenance_alloc_id()
+        {
+            return false;
+        }
+        let TyKind::Adt(_, args) = box_ty.kind() else {
+            return false;
+        };
+        let payload = args.type_at(0);
+        let env = crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id());
+        if !payload.is_sized(self.tcx, env) {
+            return false;
+        }
+        let Some(path) = self.container_ptr_field(box_ty) else {
+            return false;
+        };
+        let Some(pointer) = self.field_value(owner, &path) else {
+            return false;
+        };
+        let Some(provenance) = &pointer.provenance else {
+            return false;
+        };
+        let (allocation, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        let storage = self.alloc(allocation);
+        // The owning Box field supplies the storage identity, even when
+        // the VM uses separate symbols for the address and allocation base.
+        if !matches!(storage.kind, AllocKind::Object)
+            || storage.element_ty.as_ty() != Some(payload)
+            || storage.drop_may_free
+            || storage.function_var_may_free
+            || self.allocation_is_dead(provenance.alloc_id)
+            || offset.as_u64() != Some(0)
+        {
+            return false;
+        }
+        // Box drops of ZSTs have no allocation to release.
+        let Some(has_storage) = self.shallow_box_has_storage(payload) else {
+            return false;
+        };
+        if has_storage {
+            self.record_memory_drop(allocation, owner);
+            log::debug!("replayed Box storage deallocation for {owner:?}");
+        }
+        self.set_local(destination, VmValue::new(self.int(0), self.tcx.types.unit));
+        true
+    }
+
+    fn shallow_box_has_storage(&self, payload: rustc_middle::ty::Ty<'tcx>) -> Option<bool> {
+        if let Some(size) = self.known_size_of_ty(payload) {
+            return Some(size > 0);
+        }
+        // A generic struct containing a nonzero-sized field cannot be a ZST.
+        if let TyKind::Adt(adt, args) = payload.kind()
+            && adt.is_struct()
+            && adt.non_enum_variant().fields.iter().any(|field| {
+                let ty = mir_utils::field_ty(self.tcx, field, args);
+                self.known_size_of_ty(ty).is_some_and(|size| size > 0)
+            })
+        {
+            return Some(true);
+        }
+        let size = self.cached_size(payload)?;
+        if self.path_implies(&size.gt(0)) {
+            Some(true)
+        } else {
+            self.path_implies(&size.eq(0)).then_some(false)
+        }
+    }
+
     /// Give an unmodeled call a fresh return value without assuming its semantics.
     fn set_opaque_return(&mut self, destination: Local) {
         let ty = self.frame_body().local_decls[destination].ty;
@@ -532,12 +619,14 @@ impl<'tcx> VmExecutor<'tcx> {
         prior_result: Option<&Int>,
         assert_result_invariants: bool,
         method_call: Option<super::super::method_cache::MethodSnapshot<'tcx>>,
+        leaked_box: Option<AllocId>,
     ) {
         self.finish_call_state(
             site,
             prior_result,
             assert_result_invariants,
             method_call.clone(),
+            leaked_box,
         );
         let mut alternatives = std::mem::take(&mut self.path_state.inline.pending_states);
         for state in &mut alternatives {
@@ -546,6 +635,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 prior_result,
                 assert_result_invariants,
                 method_call.clone(),
+                leaked_box,
             );
         }
         self.path_state.inline.pending_states = alternatives;
@@ -579,16 +669,25 @@ impl<'tcx> VmExecutor<'tcx> {
         prior_result: Option<&Int>,
         assert_result_invariants: bool,
         method_call: Option<super::super::method_cache::MethodSnapshot<'tcx>>,
+        leaked_box: Option<AllocId>,
     ) {
         let callee = site.callee;
-        if let Some(callee) = callee
-            && let Some(owner) =
-                crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
-        {
-            self.begin_ownership_transfer(site.destination, owner, callee);
-        }
         let destination = site.destination;
+        if matches!(site.arg_values, [value] if matches!(value.ty.kind(), TyKind::Adt(adt, _) if def_ids::type_ids::is_std_vec(adt.did())))
+            && site.func.const_fn_def().is_some_and(|(method, _)| {
+                lang_api::matches(self.tcx, method, lang_api::LangItem::IntoIterIntoIter)
+            })
+            && self.execution_status() == crate::vm::outcome::ExecutionStatus::Complete
+        {
+            self.record_vec_iterator_span(destination);
+        }
         if let Some(callee) = callee {
+            self.record_raw_owner_return(destination, callee);
+            if let Some(source) = leaked_box
+                && self.execution_status() == crate::vm::outcome::ExecutionStatus::Complete
+            {
+                self.record_box_leak(destination, source, callee);
+            }
             let contract_args: Vec<CallArgBinding> = site
                 .args
                 .iter()

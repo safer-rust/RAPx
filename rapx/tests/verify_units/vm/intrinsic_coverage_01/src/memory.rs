@@ -1,6 +1,14 @@
 use super::need_nonzero;
 use core::intrinsics;
 
+// Both test sites use aligned u32 locals, so newer compilers can use the aligned pair.
+#[cfg(rapx_unaligned_volatile)]
+use core::intrinsics::{
+    unaligned_volatile_load as volatile_load, unaligned_volatile_store as volatile_store,
+};
+#[cfg(not(rapx_unaligned_volatile))]
+use core::intrinsics::{volatile_load, volatile_store};
+
 #[rapx::verify]
 pub fn memory_intrinsics(value: u32) {
     let mut source = value;
@@ -40,8 +48,8 @@ pub fn more_memory_intrinsics(value: u32) {
     unsafe { intrinsics::copy(source_ptr, target_ptr, 1) };
     unsafe { intrinsics::volatile_copy_nonoverlapping_memory(other_ptr, source_ptr, 1) };
     unsafe { intrinsics::volatile_copy_memory(target_ptr, other_ptr, 1) };
-    unsafe { intrinsics::unaligned_volatile_store(target_ptr, value) };
-    let loaded = unsafe { intrinsics::unaligned_volatile_load(target_ptr) };
+    unsafe { volatile_store(target_ptr, value) };
+    let loaded = unsafe { volatile_load(target_ptr) };
     unsafe { intrinsics::nontemporal_store(target_ptr, loaded) };
     unsafe { intrinsics::typed_swap_nonoverlapping(target_ptr, other_ptr) };
     unsafe { intrinsics::volatile_set_memory(source_ptr, 0, 0) };
@@ -77,8 +85,8 @@ pub fn pointer_misc_intrinsics(value: u32) {
 #[rapx::verify]
 pub fn volatile_store_flow() {
     let mut value = 0_u32;
-    unsafe { intrinsics::unaligned_volatile_store(&mut value, 1) };
-    let loaded = unsafe { intrinsics::unaligned_volatile_load(&value) };
+    unsafe { volatile_store(&mut value, 1) };
+    let loaded = unsafe { volatile_load(&value) };
     unsafe { need_nonzero(loaded) };
 }
 

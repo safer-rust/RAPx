@@ -8,8 +8,8 @@
 //! types, signatures, or standard-library paths. Do not depend on RAPx modules
 //! outside `def_ids` or implement call semantics here.
 
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{TyCtxt, TyKind, UintTy};
+use rustc_hir::def_id::{DefId, LOCAL_CRATE};
+use rustc_middle::ty::{Ty, TyCtxt, TyKind, UintTy};
 
 use crate::def_ids::lang_api;
 
@@ -184,13 +184,11 @@ pub fn is_ub_check(tcx: TyCtxt<'_>, callee: DefId) -> bool {
         || path.contains("ub_checks::maybe_is_nonoverlapping")
 }
 
-/// Identify standard `Box::new` and `Box::new_in`. Dependency slicing keeps
-/// all inputs, and constructor modeling avoids treating the input as a
-/// pre-existing raw owner pointer.
-pub fn is_box_new(tcx: TyCtxt<'_>, did: DefId) -> bool {
+/// Identify an inherent method on the compiler's standard Box type.
+pub(crate) fn is_box_method(tcx: TyCtxt<'_>, did: DefId, names: &[&str]) -> bool {
     if !tcx
         .opt_item_name(did)
-        .is_some_and(|name| matches!(name.as_str(), "new" | "new_in"))
+        .is_some_and(|name| names.contains(&name.as_str()))
     {
         return false;
     }
@@ -199,6 +197,59 @@ pub fn is_box_new(tcx: TyCtxt<'_>, did: DefId) -> bool {
     };
     let self_ty = tcx.type_of(impl_id).instantiate_identity().skip_norm_wip();
     matches!(self_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_box(adt.did()))
+}
+
+/// Identify standard `Box::new` and `Box::new_in`. Dependency slicing keeps
+/// all inputs, and constructor modeling avoids treating the input as a
+/// pre-existing raw owner pointer.
+pub fn is_box_new(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_box_method(tcx, did, &["new", "new_in"])
+}
+
+/// Identify the standard Global Box destructor method, distinct from drop glue.
+pub(crate) fn is_global_box_destructor<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    receiver: Ty<'tcx>,
+) -> bool {
+    let TyKind::Adt(adt, args) = receiver.peel_refs().kind() else {
+        return false;
+    };
+    type_ids::is_std_box(adt.did())
+        && args
+            .type_at(1)
+            .ty_adt_def()
+            .is_some_and(|allocator| Some(allocator.did()) == tcx.lang_items().global_alloc_ty())
+        && adt
+            .destructor(tcx)
+            .is_some_and(|destructor| destructor.did == callee)
+}
+
+/// Check whether the linked crates leave the global allocator to the runtime.
+pub(crate) fn uses_default_global_allocator(tcx: TyCtxt<'_>) -> bool {
+    !tcx.has_global_allocator(LOCAL_CRATE)
+        && !tcx
+            .crates(())
+            .iter()
+            .any(|&krate| tcx.has_global_allocator(krate))
+}
+
+/// The Box class reclaimed from the first argument of a raw reconstruction.
+pub(crate) fn box_raw_reconstruction(tcx: TyCtxt<'_>, did: DefId) -> Option<DefId> {
+    if is_box_method(
+        tcx,
+        did,
+        &[
+            "from_raw",
+            "from_raw_in",
+            "from_non_null",
+            "from_non_null_in",
+        ],
+    ) {
+        tcx.lang_items().owned_box()
+    } else {
+        None
+    }
 }
 
 /// Identify `NonNull::dangling` for its default constructor result model.

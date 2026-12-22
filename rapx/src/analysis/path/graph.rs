@@ -1789,6 +1789,7 @@ pub struct PathEnumerator<'g, 'tcx> {
     time_budget: Option<TargetTimeBudget>,
     scc_paths: FxHashMap<(usize, usize), (Rc<Vec<SccPath>>, bool)>,
     exact_ranges: FxHashMap<usize, ExactRange>,
+    backedge_bounds: FxHashMap<usize, usize>,
     loop_bounded: bool,
     visited_sccs: FxHashSet<(usize, ConstraintHash)>,
     coverage_targets: FxHashSet<usize>,
@@ -1808,6 +1809,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             time_budget: None,
             scc_paths: FxHashMap::default(),
             exact_ranges: FxHashMap::default(),
+            backedge_bounds: FxHashMap::default(),
             loop_bounded: false,
             visited_sccs: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
@@ -1839,6 +1841,14 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         ranges: impl IntoIterator<Item = (usize, ExactRange)>,
     ) -> Self {
         self.exact_ranges.extend(ranges);
+        self
+    }
+
+    pub(crate) fn with_backedge_bounds(
+        mut self,
+        bounds: impl IntoIterator<Item = (usize, usize)>,
+    ) -> Self {
+        self.backedge_bounds.extend(bounds);
         self
     }
 
@@ -1999,13 +2009,22 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         depth: usize,
     ) {
         let exact = self.exact_ranges.get(&scc.enter).copied();
+        let backedge_bound = self.backedge_bounds.get(&scc.enter).copied();
+        // Count returns to the header. At the last allowed visit, still explore
+        // exits and checkpoint prefixes before the next backedge.
+        if let Some(max_backedges) = backedge_bound
+            && cur == scc.enter
+            && path.iter().filter(|&&block| block == scc.enter).count() - 1 > max_backedges
+        {
+            return;
+        }
         if depth > SCC_MAX_DEPTH
             || self.time_budget.is_some_and(TargetTimeBudget::expired)
             || out.len() >= SCC_MAX_SEEN_PATHS
             || path.len() > SCC_MAX_PATH_LEN
         {
-            // The ordinary depth and path ceilings still apply to exact ranges.
-            self.loop_bounded |= exact.is_some();
+            // Ordinary depth and path ceilings still apply to proved bounds.
+            self.loop_bounded |= exact.is_some() || backedge_bound.is_some();
             return;
         }
         if cur != scc.enter && !scc.nodes.contains(&cur) {
@@ -2013,6 +2032,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         }
 
         if exact.is_none()
+            && backedge_bound.is_none()
             && cur == scc.enter
             && path.len() > 1
             && !check_postfix_segment(path, scc.enter, segment_counts, postfix_repeat)

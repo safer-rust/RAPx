@@ -102,22 +102,18 @@ impl<'tcx> VmExecutor<'tcx> {
         let arg = args.skip_binder().get(index as usize)?;
         match arg.kind() {
             GenericArgKind::Const(actual_const) => {
-                let value = actual_const
-                    .try_to_target_usize(self.tcx)
-                    .or_else(|| mir_utils::const_int_from_debug(&format!("{actual_const:?}")));
                 let param = self
                     .tcx
                     .generics_of(*callee_def_id)
                     .param_at(index as usize, self.tcx);
                 let param_ty = self.tcx.type_of(param.def_id).instantiate_identity();
                 let param_ty = param_ty.skip_norm_wip();
-                Some(match value {
-                    Some(value) => self.int(value),
-                    None => Int::new_const(format!(
-                        "const_{:?}",
-                        rustc_middle::mir::Const::Ty(param_ty, actual_const)
-                    )),
-                })
+                let constant = rustc_middle::mir::Const::Ty(param_ty, actual_const);
+                Some(
+                    mir_utils::eval_const_bits(self.tcx, self.current_def_id(), constant)
+                        .and_then(|bits| self.scalar_bits_term(param_ty, bits))
+                        .unwrap_or_else(|| Int::new_const(format!("const_{constant:?}"))),
+                )
             }
             _ => None,
         }
@@ -350,28 +346,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     fn eval_contract_operand(&self, op: &Operand<'tcx>) -> Option<Int> {
         match op {
-            Operand::Constant(c) => {
-                let const_text = format!("{:?}", c.const_);
-                let typing_env = rustc_middle::ty::TypingEnv::fully_monomorphized();
-                if let Ok(val) = c.const_.eval(self.tcx, typing_env, rustc_span::DUMMY_SP)
-                    && let Some(scalar) = val.try_to_scalar_int()
-                {
-                    let bits = scalar.to_bits(scalar.size());
-                    if bits != 0
-                        || !(const_text.contains("AlignOf")
-                            || const_text.contains("SizeOf")
-                            || const_text.contains("min_align_of")
-                            || const_text.contains("min_size_of"))
-                    {
-                        return self.scalar_bits_term(c.const_.ty(), bits);
-                    }
-                }
-                Some(
-                    mir_utils::const_int_from_debug(&const_text)
-                        .map(|v| self.int(v))
-                        .unwrap_or_else(|| Int::new_const(format!("const_{:?}", c.const_))),
-                )
-            }
+            Operand::Constant(_) => Some(self.value_of_operand(op).z3_term),
             Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
                 self.local_value(p.local).map(|v| v.z3_term.clone())
             }

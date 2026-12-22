@@ -1,7 +1,11 @@
 //! Independent induction over supported loops. A proof uses the body and its
 //! incoming edges, yielding facts the checkpoint pass can use.
 
+mod builder;
+mod chain;
 mod cursors;
+mod field_bound;
+mod pointer;
 mod range;
 pub(in crate::verify) use range::preserves_source_storage;
 mod reachable;
@@ -18,13 +22,21 @@ use rustc_middle::{
 use z3::ast::Bool;
 
 use crate::{
-    analysis::path::graph::PathGraph,
-    compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
+    analysis::{
+        dataflow::mir_effects::{call_preserves_storage_on_return, drop_preserves_other_storage},
+        path::graph::PathGraph,
+    },
+    compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{
-        ContractExpr, ContractKind, Property, PropertyArg, PropertyKind,
+        ContractExpr, ContractKind, ContractPlace, ContractProjection, Property, PropertyArg,
+        PropertyKind, RelOp,
         loop_annotations::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations},
     },
-    def_ids::other_api,
+    def_ids::{
+        diagnostic_api,
+        lang_api::{self, LangItem},
+        other_api,
+    },
     limit::{TargetTimeBudget, WHOLE_CFG_PATH_DEPTH_LIMIT},
     proof::{
         cache::PropertyCache,
@@ -55,7 +67,11 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     annotation_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
     path_limit: usize,
     budget: TargetTimeBudget,
-) -> (Vec<PropertyCheckResult<'tcx>>, LoopProofStatuses) {
+) -> (
+    Vec<PropertyCheckResult<'tcx>>,
+    LoopProofStatuses,
+    Option<Vec<PropertyCheckResult<'tcx>>>,
+) {
     let mut results = annotation_errors
         .iter()
         .map(|(span, kind, message)| PropertyCheckResult {
@@ -71,14 +87,14 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
         })
         .collect::<Vec<_>>();
     if target.loop_annotations.is_empty() {
-        return (results, LoopProofStatuses::default());
+        return (results, LoopProofStatuses::default(), None);
     }
     let mut graph = target.body.map_or_else(
         || PathGraph::new(tcx, target.def_id),
         |body| PathGraph::new_with_body(tcx, target.def_id, body),
     );
     graph.find_scc();
-    let (proofs, mut statuses) = prove_loop_contracts(
+    let (proofs, mut statuses, returned) = prove_with_return(
         &graph,
         target.body,
         &target.loop_annotations,
@@ -91,18 +107,49 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     // Unbound source clauses may belong to any of this function's loops.
     if !annotation_errors.is_empty() {
         for status in statuses.values_mut() {
-            status.invariant = false;
-            status.exit_facts.clear();
-            status.initialized_array_at = None;
-            status.local_array_exit = None;
-            status.exact_range = None;
-            status.reference_array_return = None;
-            status.proved_writes = None;
-            status.exchange = None;
-            status.break_exits = None;
+            *status = LoopProofStatus {
+                refuted: status.refuted,
+                ..LoopProofStatus::default()
+            };
         }
     }
-    (results, statuses)
+    if annotation_errors.is_empty()
+        && target.loop_annotations.len() == 1
+        && let Some((&header, status)) = statuses.iter_mut().next()
+        && status.invariant
+        && !status.refuted
+        && let Some((latch, fact)) = chain::owned_suffix(&graph, target, header, path_limit, budget)
+    {
+        status.owned_suffix = Some(latch);
+        let (clause, _) = fmt_contract_expanded(tcx, &fact, None, Some(target.def_id));
+        for (phase, reason) in [
+            (
+                "inferred first entry",
+                "private endpoints preserve an owned chain",
+            ),
+            ("inferred backedge", "unlink head before releasing its Box"),
+        ] {
+            results.push(PropertyCheckResult {
+                checkpoint: CheckpointLocation {
+                    caller: target.def_id,
+                    block: header,
+                },
+                checkpoint_index: header.as_usize(),
+                callee_name: format!("loop contracts({header:?}, {phase}) {clause}"),
+                path_desc: reason.into(),
+                property: fact.clone(),
+                result: CheckResult::ProvedByRule,
+            });
+        }
+    }
+    let exit = returned.and_then(|proof| {
+        let header = proof.header;
+        if !statuses.get(&header)?.invariant || target.loop_annotations.len() != 1 {
+            return None;
+        }
+        builder::direct_return(&graph, target, proof)
+    });
+    (results, statuses, exit)
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +169,34 @@ pub(crate) fn prove_loop_contracts<'tcx>(
     budget: TargetTimeBudget,
     mode: LoopProofMode,
 ) -> (Vec<PropertyCheckResult<'tcx>>, LoopProofStatuses) {
+    let (results, statuses, _) = prove_with_return(
+        graph,
+        body,
+        annotations,
+        entry_facts,
+        path_limit,
+        budget,
+        mode,
+    );
+    (results, statuses)
+}
+
+/// Only the top-level verifier can use the accumulator at a function return.
+/// Other clients consume just loop-local evidence.
+fn prove_with_return<'tcx>(
+    graph: &PathGraph<'tcx>,
+    body: Option<&'tcx Body<'tcx>>,
+    annotations: &LoopAnnotations<'tcx>,
+    entry_facts: &[Property<'tcx>],
+    path_limit: usize,
+    budget: TargetTimeBudget,
+    mode: LoopProofMode,
+) -> (
+    Vec<PropertyCheckResult<'tcx>>,
+    LoopProofStatuses,
+    Option<builder::BuilderReturn<'tcx>>,
+) {
+    let mut returned = None;
     let mut statuses = LoopProofStatuses::default();
     let mut verifier = LoopVerifier {
         graph,
@@ -154,7 +229,7 @@ pub(crate) fn prove_loop_contracts<'tcx>(
             break;
         }
         let candidates = exit_candidates(clauses, graph);
-        let mut status = verifier.verify(header, clauses, &candidates, mode);
+        let mut status = verifier.verify(header, clauses, &candidates, mode, &mut returned);
         let target = LoopProofTarget {
             def_id: graph.def_id(),
             header,
@@ -231,15 +306,39 @@ pub(crate) fn prove_loop_contracts<'tcx>(
             .results
             .iter()
             .any(|result| result.result == CheckResult::Failed)
-        && let Some(reachable_statuses) = verifier.prove_reachable_loop_invariants(
+    {
+        if let Some(reachable_statuses) = verifier.prove_reachable_loop_invariants(
             annotations,
             matches!(mode, LoopProofMode::CalleeExits),
-        )
-    {
-        verifier.results.drain(..induction_results);
-        statuses = reachable_statuses;
+        ) {
+            verifier.results.drain(..induction_results);
+            statuses = reachable_statuses;
+        } else if matches!(mode, LoopProofMode::Reachable) {
+            verifier.prove_numeric_cursor_obligations(annotations);
+        }
     }
-    (verifier.results, statuses)
+    // Try auxiliary pointer induction only after discharging the annotated
+    // goals. Never assume a conjecture or use one to elide loop iterations.
+    if matches!(mode, LoopProofMode::Reachable) && !budget.expired() {
+        for (&header, clauses) in annotations {
+            if !statuses.get(&header).is_some_and(|s| s.invariant)
+                || !clauses
+                    .iter()
+                    .flat_map(|c| &c.properties)
+                    .all(|p| p.kind() == Some(PropertyKind::ValidNum))
+            {
+                continue;
+            }
+            if let Some(goals) = verifier.link_candidates(header) {
+                let target = LoopProofTarget {
+                    def_id: graph.def_id(),
+                    header,
+                };
+                verifier.verify_pointer_invariants(&target, &goals, true);
+            }
+        }
+    }
+    (verifier.results, statuses, returned)
 }
 
 struct LoopVerifier<'a, 'tcx> {
@@ -269,18 +368,65 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         clauses: &[LoopAnnotation<'tcx>],
         candidates: &[Property<'tcx>],
         mode: LoopProofMode,
+        returned: &mut Option<builder::BuilderReturn<'tcx>>,
     ) -> LoopProofStatus {
-        let invariants: Vec<_> = clauses
+        let (pointer_invariants, invariants): (Vec<_>, Vec<_>) = clauses
             .iter()
             .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
             .flat_map(|clause| &clause.properties)
             .cloned()
-            .collect();
-        let entry: Vec<_> = invariants.iter().collect();
+            .partition(|fact| {
+                matches!(
+                    fact.kind(),
+                    Some(
+                        PropertyKind::Align
+                            | PropertyKind::Allocated
+                            | PropertyKind::Typed
+                            | PropertyKind::Owning
+                            | PropertyKind::Alias
+                            | PropertyKind::NonOverlap
+                            | PropertyKind::OwnedList
+                    )
+                )
+            });
         let induction = LoopProofTarget {
             def_id: self.graph.def_id(),
             header,
         };
+        if (!pointer_invariants.is_empty() || !invariants.is_empty())
+            && clauses
+                .iter()
+                .all(|clause| clause.name == LoopAnnotationKind::Invariant)
+            && let Some(proof) =
+                self.prove_builder_loop(&induction, &pointer_invariants, &invariants)
+        {
+            *returned = Some(proof);
+            return LoopProofStatus {
+                invariant: true,
+                ..LoopProofStatus::default()
+            };
+        }
+        let (field_invariants, invariants): (Vec<_>, Vec<_>) = invariants
+            .into_iter()
+            .partition(|fact| reads_struct_field(self.graph, fact));
+        let obligations: Vec<_> = invariants.iter().collect();
+        let first_independent_result = self.results.len();
+        let (pointer_invariants_proved, max_backedges) =
+            self.verify_pointer_invariants(&induction, &pointer_invariants, false);
+        let field_invariants_proved = self.verify_field_invariants(&induction, &field_invariants);
+        if self.results[first_independent_result..]
+            .iter()
+            .any(|result| result.result == CheckResult::Failed)
+        {
+            return LoopProofStatus {
+                refuted: true,
+                ..LoopProofStatus::default()
+            };
+        }
+        let independent_invariants_proved = pointer_invariants_proved && field_invariants_proved;
+        // Replaying reachable heap states can prove an invariant, but it
+        // does not establish a heap effect that can replace the loop body.
+        let can_summarize = pointer_invariants.is_empty() && field_invariants.is_empty();
         let has_break_goals = clauses.iter().any(|clause| clause.break_span.is_some());
         self.ignored_control = if has_break_goals {
             range::unused_range_control(self.graph, header).unwrap_or_default()
@@ -294,13 +440,21 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         if let Some(status) = self.prove_range_invariant(
             &induction,
             &invariants,
-            !matches!(mode, LoopProofMode::Induction),
+            can_summarize && !matches!(mode, LoopProofMode::Induction),
         ) {
-            return status;
+            return if can_summarize {
+                status
+            } else {
+                LoopProofStatus {
+                    invariant: status.invariant && independent_invariants_proved,
+                    refuted: status.refuted,
+                    ..LoopProofStatus::default()
+                }
+            };
         }
 
         let body = self.graph.cfg.body();
-        let mut buffers: Vec<_> = entry
+        let mut buffers: Vec<_> = obligations
             .iter()
             .filter_map(|fact| init_buffer(fact, body))
             .collect();
@@ -323,14 +477,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             })
             .collect();
         let mut incoming = None;
-        if (!entry.is_empty() || !buffers.is_empty()) && stable_buffer_bindings(body, &buffers) {
-            incoming = enumerate(
+        if !obligations.is_empty() && stable_buffer_bindings(body, &buffers) {
+            incoming = entry_paths_to(
                 self.graph,
-                0,
+                header.as_usize(),
                 self.path_limit,
                 self.cache.budget,
-                |path| path.last() == Some(&header.as_usize()),
-                &predecessors_of(self.graph, header.as_usize()),
             )
             .map(|paths| self.plan_paths(paths, &buffers, &index_arrays));
         }
@@ -338,12 +490,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let empty_prefix = [LoopProofPath::default()];
         // Initiation uses the actual incoming paths and no loop hypothesis.
         let first = self.results.len();
-        let projected_entry = !entry.is_empty()
+        let projected_entry = !obligations.is_empty()
             && self.check_paths(
                 &induction,
                 "first entry",
                 incoming.as_deref(),
-                &entry,
+                &obligations,
                 None,
                 &buffers,
                 Some(&empty_prefix),
@@ -351,13 +503,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             );
 
         let entry_results = &self.results[first..];
-        let entry_proved = (entry.is_empty() || !entry_results.is_empty())
+        let entry_proved = (obligations.is_empty() || !entry_results.is_empty())
             && entry_results.iter().all(|result| result.result.is_proved());
         let refuted = entry_results
             .iter()
             .any(|result| result.result == CheckResult::Failed);
         if refuted || invariants.is_empty() {
             return LoopProofStatus {
+                invariant: !refuted
+                    && independent_invariants_proved
+                    && (!pointer_invariants.is_empty() || !field_invariants.is_empty()),
+                max_backedges: max_backedges.filter(|_| !refuted && independent_invariants_proved),
                 refuted,
                 ..LoopProofStatus::default()
             };
@@ -458,20 +614,39 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 .partition(|path| path.blocks.last() == Some(&header.as_usize()))
         });
         let first_backedge = self.results.len();
-        let projected_backedge = !invariants.is_empty()
-            && self.check_paths(
+        let projected_backedge = if entry_proved
+            && !reentered_from_outside(self.graph, header)
+            && let [property] = invariants.as_slice()
+            && let Some(incoming) = &incoming
+            && let Some((backedges, _)) = &phases
+            && self
+                .preserves_field_snapshot_bound(property, incoming, backedges)
+                .is_some()
+        {
+            self.record(
+                &induction,
+                "backedge",
+                "snapshot of bounded receiver field".into(),
+                property,
+                CheckResult::ProvedByRule,
+            );
+            true
+        } else {
+            self.check_paths(
                 &induction,
                 "backedge",
                 phases.as_ref().map(|(backedges, _)| backedges.as_slice()),
-                &invariants.iter().collect::<Vec<_>>(),
+                &obligations,
                 Some(&head),
                 &buffers,
                 prefixes,
                 true,
-            );
+            )
+        };
         let backedge_results = &self.results[first_backedge..];
-        let invariant = entry_proved
-            && (invariants.is_empty() || !backedge_results.is_empty())
+        let invariant = independent_invariants_proved
+            && entry_proved
+            && !backedge_results.is_empty()
             && backedge_results
                 .iter()
                 .all(|result| result.result.is_proved());
@@ -480,6 +655,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         // A scalar projection establishes invariants but does not track the
         // changes to memory that an exit summary would have to reproduce.
         if invariant
+            && can_summarize
             && !projected_entry
             && !projected_backedge
             && proved_writes.is_some()
@@ -521,16 +697,164 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         LoopProofStatus {
             invariant: invariant && complete,
             exit_facts: if complete { exit_facts } else { Vec::new() },
-            cursor_exits: None,
-            local_array_exit: None,
-            exact_range: None,
-            reference_array_return: None,
-            initialized_array_at: None,
-            refuted: false,
-            proved_writes,
-            exchange: None,
+            proved_writes: proved_writes.filter(|_| can_summarize),
             break_exits,
+            ..LoopProofStatus::default()
         }
+    }
+
+    /// Report the operations the storage-preservation rule cannot cross.
+    /// This is only a diagnostic after stronger backedge proofs have failed.
+    fn unproved_backedge(&self, header: BasicBlock) -> CheckResult {
+        let Some(region) = LoopRegion::new(self.graph, header) else {
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        };
+        let tcx = self.graph.tcx();
+        let body = self.graph.cfg.body();
+        let caller = self.graph.def_id();
+        let env = typing_env_post_analysis(tcx, caller);
+        let mut blocks: Vec<_> = region.blocks.into_iter().collect();
+        blocks.sort_unstable();
+        let mut effects = Vec::new();
+        for index in blocks {
+            if self.cache.budget.expired() {
+                return unknown("loop proof budget expired");
+            }
+            let block = BasicBlock::from_usize(index);
+            let term = body.basic_blocks[block].rapx_terminator();
+            match &term.kind {
+                TerminatorKind::Call { func, .. }
+                    if !call_preserves_storage_on_return(tcx, caller, func) =>
+                {
+                    effects.push(format!("{block:?}: storage effects of {func:?}"));
+                }
+                TerminatorKind::Drop { place, .. } => {
+                    let ty = place.ty(&body.local_decls, tcx).ty;
+                    if !drop_preserves_other_storage(tcx, env, ty) {
+                        effects.push(format!("{block:?}: drop of {ty}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if effects.is_empty() {
+            CheckResult::Unknown(UnknownReason::UnsupportedProperty)
+        } else {
+            CheckResult::Unknown(UnknownReason::UnsupportedEffect(effects))
+        }
+    }
+
+    /// Check field predicates at the first visit and preserve them when the
+    /// loop's write footprint leaves every operand unchanged.
+    fn verify_field_invariants(
+        &mut self,
+        target: &LoopProofTarget,
+        invariants: &[Property<'tcx>],
+    ) -> bool {
+        if invariants.is_empty() {
+            return true;
+        }
+        let header = target.header.as_usize();
+        let budget = self.cache.budget;
+        let incoming = entry_paths_to(self.graph, header, self.path_limit, budget);
+        let entries = self.replay_loop_entries(incoming.as_deref());
+        let reentered = reentered_from_outside(self.graph, target.header);
+        let stable = (!reentered)
+            .then(|| LoopRegion::new(self.graph, target.header))
+            .flatten()
+            .and_then(|region| {
+                footprint_with_reads(
+                    self.graph.tcx(),
+                    self.graph.cfg.body(),
+                    &region.blocks,
+                    false,
+                    &FxHashSet::default(),
+                    &FxHashSet::default(),
+                )
+            });
+        let backedges = (!reentered)
+            .then(|| self.iteration_paths(target.header, &[], None))
+            .flatten();
+        let mut unsupported = None;
+        let mut all_proved = true;
+        for property in invariants {
+            let result = match &entries {
+                Ok(states) => states
+                    .iter()
+                    .fold(CheckResult::ProvedByRule, |result, state| {
+                        let checked = if budget.expired() {
+                            unknown("loop entry proof budget expired")
+                        } else {
+                            check_contract_state(
+                                None,
+                                state,
+                                &PropertyCache::default(),
+                                property,
+                                false,
+                                false,
+                            )
+                        };
+                        result.and(checked)
+                    }),
+                Err(reason) => unknown(reason),
+            };
+            let preserved = result.is_proved()
+                && stable.as_ref().is_some_and(|(writes, _)| {
+                    !numeric_places_match(property, |place| writes.contains(&place.base.to_local()))
+                });
+            let refreshed = result.is_proved()
+                && backedges
+                    .as_deref()
+                    .is_some_and(|paths| field_snapshot_refreshed(self.graph, property, paths));
+            let bound = if result.is_proved()
+                && !preserved
+                && !refreshed
+                && let Some(paths) = &backedges
+            {
+                field_bound::preserved(self.graph, property, paths, self.path_limit, budget)
+            } else {
+                Err(None)
+            };
+            let non_increasing = bound.is_ok();
+            all_proved &= preserved || refreshed || non_increasing;
+            self.record(
+                target,
+                "first entry",
+                "incoming paths".into(),
+                property,
+                result,
+            );
+            self.record(
+                target,
+                "backedge",
+                if refreshed {
+                    "field snapshot refreshed"
+                } else if non_increasing {
+                    "field upper bound preserved"
+                } else {
+                    "field write footprint"
+                }
+                .into(),
+                property,
+                if preserved || refreshed || non_increasing {
+                    CheckResult::ProvedByRule
+                } else if let Err(Some(block)) = bound
+                    && let TerminatorKind::Call { func, .. } = &self.graph.cfg.body().basic_blocks
+                        [block]
+                        .rapx_terminator()
+                        .kind
+                {
+                    unknown(&format!(
+                        "{block:?}: field bound not proved across {func:?}"
+                    ))
+                } else {
+                    unsupported
+                        .get_or_insert_with(|| self.unproved_backedge(target.header))
+                        .clone()
+                },
+            );
+        }
+        all_proved
     }
 
     fn check_break_exits(
@@ -742,6 +1066,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             if self.cache.budget.expired() {
                 return projected;
             }
+            let full_entry = head.is_none() && prefix.blocks.is_empty();
             let mut projected_path = false;
             let mut replay = |path: &LoopProofPath<'tcx>, head: Option<&LoopContractStep<'tcx>>| {
                 self.items(path, head, buffers)
@@ -756,6 +1081,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             .flatten()?;
                         projected_path = true;
                         Some(items)
+                    })
+                    .or_else(|| {
+                        (full_entry && project_scalars)
+                            .then(|| self.numeric_entry_items(&path.blocks))
+                            .flatten()
                     })
             };
             let items = replay(prefix, None).and_then(|mut before| {
@@ -818,7 +1148,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             if budget.expired() {
                 return projected;
             }
-            let results: Vec<_> = obligations
+            let mut results: Vec<_> = obligations
                 .iter()
                 .map(|&property| {
                     goal.iter()
@@ -835,6 +1165,42 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         .fold(CheckResult::ProvedByRule, CheckResult::and)
                 })
                 .collect();
+            // A projected prefix can lose relationships established inside a
+            // call. Retry unproved entry facts with the original MIR.
+            if projected_path
+                && full_entry
+                && results.iter().any(|result| !result.is_proved())
+                && let Some(items) = self.numeric_entry_items(&path.blocks)
+            {
+                let states = self.cache.states_for(ProofGoal {
+                    items,
+                    entry_facts: self.function_requires.to_vec(),
+                });
+                for (&property, result) in obligations.iter().zip(&mut results) {
+                    if result.is_proved() || states.is_empty() {
+                        continue;
+                    }
+                    let replayed = states
+                        .iter()
+                        .map(|(state, cache)| {
+                            if budget.expired() {
+                                return unknown("loop entry proof budget expired");
+                            }
+                            check_contract_state(
+                                Some(self.graph),
+                                state,
+                                cache,
+                                property,
+                                false,
+                                false,
+                            )
+                        })
+                        .fold(CheckResult::ProvedByRule, CheckResult::and);
+                    if replayed.is_proved() {
+                        *result = replayed;
+                    }
+                }
+            }
             for (&property, result) in obligations.iter().zip(results) {
                 self.record(target, phase, description.clone(), property, result);
             }
@@ -844,6 +1210,10 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 
     /// Replay real incoming paths with the ordinary VM, including iterator constructors.
     fn entry_items(&self, path: &[usize]) -> Option<Vec<RelevantItem<'tcx>>> {
+        self.path_items(path, false)
+    }
+
+    fn path_items(&self, path: &[usize], allow_drop: bool) -> Option<Vec<RelevantItem<'tcx>>> {
         let def_id = self.graph.def_id();
         let body = self.graph.cfg.body();
         let mut items = Vec::new();
@@ -861,6 +1231,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     target: Some(target),
                     ..
                 } if *target == next => {}
+                TerminatorKind::Drop { target, .. } if allow_drop && *target == next => {}
                 _ => return None,
             }
             items.extend(
@@ -1217,6 +1588,186 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     }
 }
 
+/// Re-establish a local-to-field equality by copying the field after the last
+/// potentially effectful operation on every returning iteration.
+fn field_snapshot_refreshed<'tcx>(
+    graph: &PathGraph<'tcx>,
+    property: &Property<'tcx>,
+    paths: &[Vec<usize>],
+) -> bool {
+    let body = graph.cfg.body();
+    let [PropertyArg::Predicates(predicates)] = property.args() else {
+        return false;
+    };
+    let [predicate] = &predicates[..] else {
+        return false;
+    };
+    let (ContractExpr::Place(left), ContractExpr::Place(right)) = (&predicate.lhs, &predicate.rhs)
+    else {
+        return false;
+    };
+    if predicate.op != RelOp::Eq || paths.is_empty() {
+        return false;
+    }
+    let (local, field) = match (left.projections.is_empty(), right.projections.is_empty()) {
+        (true, false) => (left, right),
+        (false, true) => (right, left),
+        _ => return false,
+    };
+    let (Some(snapshot), Some(root)) = (local.local_base(), field.local_base()) else {
+        return false;
+    };
+    let snapshot = Local::from_usize(snapshot);
+    let root = Local::from_usize(root);
+    if field.plain_field_path().is_none()
+        || !body.local_decls[snapshot].ty.is_integral()
+        || (body.local_decls[root].ty.is_ref() && root.as_usize() > body.arg_count)
+    {
+        return false;
+    }
+    paths
+        .iter()
+        .all(|path| copies_field_at_end(graph, path, field, snapshot))
+}
+
+fn copies_field_at_end<'tcx>(
+    graph: &PathGraph<'tcx>,
+    path: &[usize],
+    field: &ContractPlace,
+    snapshot: Local,
+) -> bool {
+    let body = graph.cfg.body();
+    let tcx = graph.tcx();
+    let field_root = field.base.to_local();
+    let mut needed = snapshot;
+    for edge in path.windows(2).rev() {
+        let data = &body.basic_blocks[BasicBlock::from_usize(edge[0])];
+        let next = BasicBlock::from_usize(edge[1]);
+        let unrelated = |local| local != needed && local != snapshot && local != field_root;
+        match &data.rapx_terminator().kind {
+            TerminatorKind::Goto { .. } => {}
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(target),
+                ..
+            } if *target == next
+                && destination.as_local().is_some_and(unrelated)
+                && args.iter().all(|arg| {
+                    !matches!(&arg.node, Operand::Move(place)
+                        if place.is_indirect() || !unrelated(place.local))
+                })
+                && call_preserves_storage_on_return(tcx, graph.def_id(), func) => {}
+            TerminatorKind::Drop { place, target, .. }
+                if *target == next
+                    && !place.is_indirect()
+                    && unrelated(place.local)
+                    && drop_preserves_other_storage(
+                        tcx,
+                        typing_env_post_analysis(tcx, graph.def_id()),
+                        place.ty(&body.local_decls, tcx).ty,
+                    ) => {}
+            _ => return false,
+        }
+        for statement in data.statements.iter().rev() {
+            match &statement.kind {
+                StatementKind::Nop => {}
+                StatementKind::StorageLive(local) | StatementKind::StorageDead(local)
+                    if *local != needed && *local != snapshot && *local != field_root => {}
+                StatementKind::Assign(assign) if assign.0.as_local() == Some(needed) => {
+                    let Rvalue::Use(operand @ (Operand::Copy(_) | Operand::Move(_)), ..) =
+                        &assign.1
+                    else {
+                        return false;
+                    };
+                    let Some(source) = operand.place() else {
+                        return false;
+                    };
+                    if let Some(local) = source.as_local() {
+                        if !body.local_decls[local].ty.is_integral() {
+                            return false;
+                        }
+                        needed = local;
+                    } else {
+                        return matches!(operand, Operand::Copy(_))
+                            && pointer::copied_place_source(
+                                body,
+                                operand,
+                                &ContractPlace::local(needed.as_usize(), Vec::new()),
+                            )
+                            .as_ref()
+                                == Some(field);
+                    }
+                }
+                // Argument setup and discarded results can write other locals
+                // without changing either side of the equality.
+                StatementKind::Assign(assign)
+                    if assign
+                        .0
+                        .as_local()
+                        .is_some_and(|local| ![needed, snapshot, field_root].contains(&local))
+                        && match &assign.1 {
+                            Rvalue::Use(Operand::Copy(_) | Operand::Constant(_), ..) => true,
+                            Rvalue::Use(Operand::Move(source), ..) => {
+                                !source.is_indirect()
+                                    && ![needed, snapshot, field_root].contains(&source.local)
+                            }
+                            _ => false,
+                        } => {}
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+fn reads_struct_field<'tcx>(graph: &PathGraph<'tcx>, property: &Property<'tcx>) -> bool {
+    numeric_places_match(property, |place| {
+        !place.projections.is_empty()
+            && place.local_base().is_some_and(|local| {
+                graph.cfg.body().local_decls[Local::from_usize(local)]
+                    .ty
+                    .peel_refs()
+                    .ty_adt_def()
+                    .is_some_and(|adt| {
+                        // The loop index binds to Range.start or Enumerate.count.
+                        // Keep it with the iterator proof even when verifying core itself.
+                        let id = adt.did();
+                        id.is_local()
+                            && !lang_api::matches(graph.tcx(), id, LangItem::Range)
+                            && !diagnostic_api::is_enumerate(graph.tcx(), id)
+                    })
+            })
+    })
+}
+
+fn numeric_places_match(
+    property: &Property<'_>,
+    mut matches: impl FnMut(&crate::contract::ContractPlace) -> bool,
+) -> bool {
+    fn expr_matches(
+        expr: &ContractExpr<'_>,
+        matches: &mut impl FnMut(&crate::contract::ContractPlace) -> bool,
+    ) -> bool {
+        match expr {
+            ContractExpr::Place(place) => matches(place),
+            ContractExpr::Unary { expr, .. } | ContractExpr::Len(expr, _) => {
+                expr_matches(expr, matches)
+            }
+            ContractExpr::Binary { lhs, rhs, .. } => {
+                expr_matches(lhs, matches) || expr_matches(rhs, matches)
+            }
+            _ => false,
+        }
+    }
+
+    property.kind() == Some(PropertyKind::ValidNum)
+        && matches!(property.args(), [PropertyArg::Predicates(predicates)]
+            if predicates.iter().any(|predicate| expr_matches(&predicate.lhs, &mut matches)
+                || expr_matches(&predicate.rhs, &mut matches)))
+}
+
 fn loop_proof_predicate<'tcx>(
     graph: Option<&PathGraph<'tcx>>,
     state: &VmExecutor<'tcx>,
@@ -1320,7 +1871,41 @@ fn reentered_from_outside(graph: &PathGraph<'_>, header: BasicBlock) -> bool {
     false
 }
 
-fn predecessors_of(graph: &PathGraph<'_>, target: usize) -> FxHashSet<usize> {
+fn deref_field(place: &Place<'_>) -> Option<usize> {
+    match &place.projection[..] {
+        [ProjectionElem::Deref, ProjectionElem::Field(i, _)] => Some(i.as_usize()),
+        _ => None,
+    }
+}
+
+fn is_some_payload(place: &Place<'_>) -> bool {
+    matches!(&place.projection[..], [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
+        if v.as_usize() == 1 && i.as_usize() == 0)
+}
+
+/// Match only a direct field followed by the payload projection of Some.
+/// Callers check the field's type separately.
+fn link_payload_field(place: &ContractPlace) -> Option<usize> {
+    match place.projections.as_slice() {
+        [
+            ContractProjection::Field { index },
+            ContractProjection::Downcast {
+                variant_index: 1,
+                field_index: 0,
+                ..
+            },
+        ] => Some(*index),
+        _ => None,
+    }
+}
+
+/// Enumerate paths from function entry, pruning blocks that cannot reach the target.
+fn entry_paths_to(
+    graph: &PathGraph<'_>,
+    target: usize,
+    limit: usize,
+    budget: TargetTimeBudget,
+) -> Option<Vec<Vec<usize>>> {
     let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
     for (from, block) in graph.cfg.blocks.iter().enumerate() {
         for &to in &block.next {
@@ -1334,7 +1919,14 @@ fn predecessors_of(graph: &PathGraph<'_>, target: usize) -> FxHashSet<usize> {
             pending.extend(&incoming[block]);
         }
     }
-    reachable
+    enumerate(
+        graph,
+        0,
+        limit,
+        budget,
+        |path| path.last() == Some(&target),
+        &reachable,
+    )
 }
 
 /// Enumerate every acyclic prefix ending at the given boundary. Edges into

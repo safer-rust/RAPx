@@ -3,6 +3,7 @@
 use rustc_middle::mir::{BasicBlock, START_BLOCK, TerminatorKind};
 use z3::{SatResult, Solver};
 
+use crate::analysis::dataflow::mir_effects::call_preserves_storage_on_return;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
@@ -10,12 +11,18 @@ use crate::contract::{
     ContractExpr, Property, PropertyArg, PropertyKind,
     loop_annotations::{LoopAnnotationKind, LoopAnnotations},
 };
+use crate::def_ids::{
+    lang_api::{self, LangItem},
+    type_ids,
+};
 use crate::proof::{cache::PropertyCache, replay::ProofGoal};
 use crate::util::mir_utils::eval_array_len;
 use crate::vm::{
-    CursorStorage, VmExecutor, outcome::ExecutionStatus, session::CleanupPolicy, state::VmValue,
+    CursorStorage, RelevantItem, VmExecutor, outcome::ExecutionStatus, session::CleanupPolicy,
+    state::VmValue,
 };
 
+use super::cursors::numeric_struct_fields;
 use super::{
     CheckResult, LoopProofStatus, LoopProofStatuses, LoopProofTarget, LoopVerifier,
     check_contract_state, index_fact, init_buffer, loop_proof_predicate,
@@ -29,6 +36,40 @@ struct ExitProof<'tcx> {
 }
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
+    /// Replay scalar entry prefixes only when normal calls have checked
+    /// effects. In particular, VM drop replay does not execute arbitrary
+    /// destructors. Owned Vec iteration changes only the cursor and its item.
+    pub(super) fn numeric_entry_items(&self, path: &[usize]) -> Option<Vec<RelevantItem<'tcx>>> {
+        let body = self.graph.cfg.body();
+        let tcx = self.graph.tcx();
+        for &index in path.split_last()?.1 {
+            let term = body.basic_blocks[BasicBlock::from_usize(index)].rapx_terminator();
+            let TerminatorKind::Call { func, args, .. } = &term.kind else {
+                continue;
+            };
+            if call_preserves_storage_on_return(tcx, self.graph.def_id(), func) {
+                continue;
+            }
+            let (def_id, _) = func.const_fn_def()?;
+            let [receiver] = &args[..] else { return None };
+            let ty = receiver.node.ty(&body.local_decls, tcx);
+            let vec_constructor = lang_api::matches(tcx, def_id, LangItem::IntoIterIntoIter)
+                && ty
+                    .ty_adt_def()
+                    .is_some_and(|adt| type_ids::is_std_vec(adt.did()));
+            let vec_next = lang_api::matches(tcx, def_id, LangItem::IteratorNext)
+                && ty
+                    .peel_refs()
+                    .ty_adt_def()
+                    .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()));
+            if !vec_constructor && !vec_next {
+                log::debug!("cannot replay numeric entry call with unchecked effects: {func:?}");
+                return None;
+            }
+        }
+        self.entry_items(path)
+    }
+
     /// Replay entries and backedges, lifting each supported symbolic cursor at its entry.
     pub(super) fn prove_reachable_loop_invariants(
         &mut self,
@@ -37,6 +78,60 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     ) -> Option<LoopProofStatuses> {
         self.prove_reachable_invariants(annotations, true, export_cursor_exits)
             .or_else(|| self.prove_reachable_invariants(annotations, false, false))
+    }
+
+    /// Prove numerical obligations of a mixed contract with the cursor proof.
+    /// The remaining obligations still determine the full loop's status.
+    pub(super) fn prove_numeric_cursor_obligations(&mut self, annotations: &LoopAnnotations<'tcx>) {
+        let mut headers: Vec<_> = annotations.keys().copied().collect();
+        headers.sort_unstable();
+        for header in headers {
+            if self.cache.budget.expired() {
+                return;
+            }
+            let clauses = &annotations[&header];
+            if clauses
+                .iter()
+                .any(|clause| clause.name != LoopAnnotationKind::Invariant)
+            {
+                continue;
+            }
+            let pending: FxHashSet<_> = self
+                .results
+                .iter()
+                .filter(|result| result.checkpoint.block == header && !result.result.is_proved())
+                .map(|result| result.property.clone())
+                .collect();
+            if !pending
+                .iter()
+                .any(|fact| fact.kind() != Some(PropertyKind::ValidNum))
+            {
+                continue;
+            }
+            let selected: Vec<_> = clauses
+                .iter()
+                .cloned()
+                .filter_map(|mut clause| {
+                    clause.properties.retain(|fact| {
+                        fact.kind() == Some(PropertyKind::ValidNum) && pending.contains(fact)
+                    });
+                    (!clause.properties.is_empty()).then_some(clause)
+                })
+                .collect();
+            if selected.is_empty() {
+                continue;
+            }
+            let original_count = self.results.len();
+            let selected = [(header, selected)].into_iter().collect();
+            self.prove_reachable_invariants(&selected, true, false);
+            let mut proved = self.results.split_off(original_count);
+            proved.retain(|result| result.result.is_proved());
+            self.results.retain(|result| {
+                result.checkpoint.block != header
+                    || !proved.iter().any(|proof| proof.property == result.property)
+            });
+            self.results.extend(proved);
+        }
     }
 
     fn prove_reachable_invariants(
@@ -227,6 +322,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     let ty = body.local_decls[local].ty;
                     let term = state.fresh_integer_input("loop_local", ty);
                     state.write_local_path(local, Vec::new(), VmValue::new(term, ty));
+                    if let Some(fields) = numeric_struct_fields(self.graph.tcx(), ty) {
+                        for (index, field) in fields.into_iter().enumerate() {
+                            state.havoc_loop_value(local, &[index], field);
+                        }
+                    }
                 }
                 let Some(storage) = state.generalize_slice_cursor(&entry.cursor) else {
                     log::debug!("cannot generalize cursor at {block:?}");
@@ -260,7 +360,18 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 if !replay && export.is_none() {
                     continue;
                 }
-                let Some(items) = self.entry_items(&[block.as_usize(), next.as_usize()]) else {
+                // Cursor bodies already have a checked write footprint. A prefix
+                // reaching one must independently justify all call effects.
+                let edge = [block.as_usize(), next.as_usize()];
+                let items = if cursors
+                    .values()
+                    .any(|cursor| cursor.blocks.contains(&edge[0]))
+                {
+                    self.entry_items(&edge)
+                } else {
+                    self.numeric_entry_items(&edge)
+                };
+                let Some(items) = items else {
                     if replay {
                         return None;
                     }

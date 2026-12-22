@@ -114,6 +114,9 @@ impl PropertyChecker {
         let Some(alloc_id) = alloc_id else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
+        if vm_state.allocation_is_dead(alloc_id) {
+            return CheckResult::Failed;
+        }
         // `Owning(container.iter())` for_each: every element pointer is the
         // sole owner of its pointee, so a pointer loaded from the container
         // (whose provenance names the container allocation) is a valid owner.

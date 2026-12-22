@@ -93,3 +93,15 @@ jobs:
           tail -60 /tmp/rapx-verify-output.txt || true
           exit 1
         fi
+        # A bounded replay can keep the same verdict while losing the range proof.
+        for method in get_disjoint_mut get_disjoint_unchecked_mut; do
+          result=$(awk -v name="slice::<impl [T]>::$method" '
+            { gsub(/\033\[[0-9;]*m/, "") }
+            sub(/^.*function: /, "") { target = ($0 == name); next }
+            target && sub(/^.*result: /, "") { print; exit }
+          ' /tmp/rapx-verify-output.txt)
+          if [[ "$result" != "SOUND" && "$result" != "LIKELY SOUND (with mono limit)" ]]; then
+            echo "Expected $method to be proved with at most the mono limit, got ${result:-no result}"
+            exit 1
+          fi
+        done

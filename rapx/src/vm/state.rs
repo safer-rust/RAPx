@@ -15,7 +15,7 @@ pub(crate) use super::{
     value::{IndexBoundFact, OffsetKind, Provenance, ValueFacts, ValueSource, VmValue},
 };
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::def_ids::other_api;
+use crate::def_ids::{other_api, type_ids};
 use crate::util::mir_utils;
 
 /// Reserved field-path index for array repeats, not a valid element bound.
@@ -336,7 +336,125 @@ impl<'tcx> VmExecutor<'tcx> {
             .any(|transfer| transfer.alloc_id == root && transfer.remaining_shares > 0)
     }
 
-    pub(crate) fn begin_ownership_transfer(&mut self, local: Local, owner: DefId, callee: DefId) {
+    /// A live allocation base with its one outstanding raw Box transfer.
+    /// A borrowed view or an interior pointer cannot carry this ownership.
+    pub(crate) fn has_exclusive_box_transfer(&self, value: &VmValue<'tcx>) -> bool {
+        if !(value.ty.is_raw_ptr()
+            || value
+                .ty
+                .ty_adt_def()
+                .is_some_and(|adt| type_ids::is_std_nonnull(adt.did())))
+        {
+            return false;
+        }
+        self.has_exclusive_box_share_at_base(value)
+    }
+
+    pub(crate) fn has_exclusive_box_share_at_base(&self, value: &VmValue<'tcx>) -> bool {
+        let Some(owner) = self.tcx.lang_items().owned_box() else {
+            return false;
+        };
+        let Some(id) = value.provenance_alloc_id() else {
+            return false;
+        };
+        let root = self.root_alloc(id);
+        let alloc = self.alloc(root);
+        self.ownership_share(value, owner) == Some(1)
+            && !value.facts.read_only
+            && !self.allocation_is_dead(id)
+            && !alloc.drop_may_free
+            && !alloc.function_var_may_free
+            && self.path_implies(&value.z3_term.eq(&alloc.base))
+            && self
+                .path_state
+                .raw_owner_shares
+                .iter()
+                .filter(|transfer| transfer.alloc_id == root && transfer.remaining_shares > 0)
+                .count()
+                == 1
+    }
+
+    pub(crate) fn record_raw_owner_return(&mut self, local: Local, callee: DefId) {
+        let owner = if other_api::is_box_method(self.tcx, callee, &["into_raw"]) {
+            if !self.bind_raw_box_base(local) {
+                return;
+            }
+            self.tcx.lang_items().owned_box()
+        } else {
+            crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
+        };
+        if let Some(owner) = owner {
+            self.begin_ownership_transfer(local, owner, callee);
+        }
+    }
+
+    pub(crate) fn box_leak_source(
+        &self,
+        callee: DefId,
+        args: &[crate::compat::Spanned<rustc_middle::mir::Operand<'tcx>>],
+    ) -> Option<AllocId> {
+        use rustc_middle::ty::TyKind;
+        if !other_api::is_box_method(self.tcx, callee, &["leak"]) {
+            return None;
+        }
+        let [arg] = args else { return None };
+        let local = arg.node.place()?.as_local()?;
+        let TyKind::Adt(adt, substs) = self.frame_body().local_decls[local].ty.kind() else {
+            return None;
+        };
+        let global = self.tcx.lang_items().global_alloc_ty()?;
+        if !type_ids::is_std_box(adt.did())
+            || !substs
+                .type_at(1)
+                .ty_adt_def()
+                .is_some_and(|allocator| allocator.did() == global)
+        {
+            return None;
+        }
+        let id = self.root_alloc(self.owner_ptr_field(local)?.provenance_alloc_id()?);
+        (!self.allocation_is_dead(id) && !self.has_available_transfer(id)).then_some(id)
+    }
+
+    /// `Box::leak` releases the Box's ownership and returns its unique reference.
+    /// Keep the share on the reference so a subsequent raw conversion can use it.
+    pub(crate) fn record_box_leak(&mut self, local: Local, source: AllocId, callee: DefId) {
+        if !self.has_available_transfer(source)
+            && self.local_value(local).is_some_and(|value| {
+                matches!(
+                    value.ty.kind(),
+                    rustc_middle::ty::TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut)
+                ) && value.provenance_alloc_id() == Some(source)
+            })
+            && let Some(owner) = self.tcx.lang_items().owned_box()
+            && self.bind_raw_box_base(local)
+        {
+            self.begin_ownership_transfer(local, owner, callee);
+        }
+    }
+
+    /// Box::into_raw returns the original allocation base. Even when the
+    /// VM materializes a pointer field with a separate symbolic address,
+    /// this operation equates it with its backing allocation.
+    fn bind_raw_box_base(&mut self, local: Local) -> bool {
+        let Some(value) = self.local_value(local) else {
+            return false;
+        };
+        let Some(provenance) = &value.provenance else {
+            return false;
+        };
+        let id = provenance.alloc_id;
+        if self.root_alloc(id) != id || provenance.offset.simplify().as_u64() != Some(0) {
+            return false;
+        }
+        let base = value.z3_term.eq(self.allocation_base(id));
+        if self.path_implies(&base.not()) {
+            return false;
+        }
+        self.push_path_constraint(base);
+        true
+    }
+
+    fn begin_ownership_transfer(&mut self, local: Local, owner: DefId, callee: DefId) {
         let Some(alloc_id) = self
             .local_value(local)
             .and_then(|value| value.provenance_alloc_id())
@@ -372,11 +490,28 @@ impl<'tcx> VmExecutor<'tcx> {
 
     pub(crate) fn consume_ownership_share(
         &mut self,
-        value: &VmValue<'tcx>,
+        value: Option<&VmValue<'tcx>>,
         owner: DefId,
         may_free: bool,
     ) {
-        if self.ownership_share(value, owner).is_some()
+        if Some(owner) == self.tcx.lang_items().owned_box() {
+            // Reconstructing a Box takes the allocation back even if casts
+            // erased the transfer ID on the pointer passed to from_raw.
+            let has_transfer =
+                value.is_some_and(|value| self.ownership_share(value, owner).is_some());
+            let root = value
+                .and_then(VmValue::provenance_alloc_id)
+                .map(|id| self.root_alloc(id))
+                .filter(|&id| {
+                    has_transfer || !matches!(self.alloc(id).kind, AllocKind::External { .. })
+                });
+            for transfer in &mut self.path_state.raw_owner_shares {
+                if transfer.owner == owner && root.is_none_or(|root| transfer.alloc_id == root) {
+                    transfer.remaining_shares = 0;
+                }
+            }
+        } else if let Some(value) = value
+            && self.ownership_share(value, owner).is_some()
             && let Some(id) = value.facts.into_raw_id
         {
             self.path_state.raw_owner_shares[id].remaining_shares =
@@ -384,7 +519,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     .remaining_shares
                     .saturating_sub(1);
         }
-        if may_free && let Some(alloc_id) = value.provenance_alloc_id() {
+        if may_free && let Some(alloc_id) = value.and_then(VmValue::provenance_alloc_id) {
             let root = self.root_alloc(alloc_id);
             self.alloc_mut(root).drop_may_free = true;
         }

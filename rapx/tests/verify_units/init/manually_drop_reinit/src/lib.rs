@@ -37,3 +37,37 @@ pub fn unsound_branch_drop_then_use(first_branch: bool) {
         std::hint::black_box(&other);
     }
 }
+
+struct DetachedNode<T> {
+    payload: T,
+    _tag: u8,
+}
+
+#[rapx::requires(Allocated(_ptr, T, 1))]
+unsafe fn require_live_allocation<T>(_ptr: *const T) {}
+
+#[rapx::verify]
+pub fn reject_released_box_storage<T>(payload: T) -> T {
+    let node = Box::new(DetachedNode { payload, _tag: 0 });
+    let raw = &raw const *node;
+    let payload = {
+        let node = node;
+        let DetachedNode { payload, .. } = *node;
+        payload
+    };
+    unsafe { require_live_allocation(raw) };
+    payload
+}
+
+#[rapx::verify]
+pub fn sound_moved_payload_stays_allocated() {
+    let payload = {
+        let node = Box::new(DetachedNode {
+            payload: Box::new(7),
+            _tag: 0,
+        });
+        let DetachedNode { payload, .. } = *node;
+        payload
+    };
+    unsafe { require_live_allocation(&raw const *payload) };
+}

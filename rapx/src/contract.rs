@@ -79,11 +79,13 @@ impl PlaceBase {
 }
 
 /// A step into a place, from the base down to the value a contract talks
-/// about (written as `.field`, `.unwrap_some()`, or `.iter()` in the DSL).
+/// about (written as `.field`, `.deref()`, `.unwrap_some()`, or `.iter()` in the DSL).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ContractProjection {
     /// Select a struct/tuple field by index; its type is derived when needed.
     Field { index: usize },
+    /// Read the designated pointee from the VM's tracked storage.
+    Deref,
     /// Select a field of an enum variant, e.g. the payload of `Some`.
     Downcast {
         variant_index: usize,
@@ -100,7 +102,7 @@ pub(crate) enum ContractProjection {
 pub(crate) struct ContractPlace {
     /// The root: return value, an argument, or a MIR local.
     pub base: PlaceBase,
-    /// Field, enum-payload, or element steps from the base down.
+    /// Projection steps from the base down.
     pub projections: Vec<ContractProjection>,
 }
 
@@ -134,8 +136,8 @@ impl ContractPlace {
         }
     }
 
-    /// The field indices when this place is a pure `Field` chain (no `Downcast`
-    /// / `ForEach` steps), otherwise `None`.  Shared by the exec- and
+    /// The field indices when this place is a pure `Field` chain,
+    /// otherwise `None`. Shared by the exec- and
     /// checker-side `Len` evaluators.
     pub(crate) fn plain_field_path(&self) -> Option<Vec<usize>> {
         let mut path = Vec::new();
@@ -262,6 +264,7 @@ pub(crate) enum PropertyKind {
     SliceOffset,
     NonOverlap,
     NonOverlapPrefix,
+    OwnedList,
     ValidNum,
     ValidString,
     ValidCStr,

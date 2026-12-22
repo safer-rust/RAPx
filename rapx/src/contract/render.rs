@@ -84,6 +84,7 @@ impl ContractPlace {
         let mut result = base_str;
         for projection in &self.projections {
             match projection {
+                ContractProjection::Deref => result.push_str(".deref()"),
                 ContractProjection::Field { index } => {
                     let field_name =
                         crate::util::name::resolve_field_name(tcx, index, struct_def_id);

@@ -44,6 +44,10 @@ pub(crate) struct LoopProofStatus {
     cursor_exits: Option<CursorExits>,
     local_array_exit: Option<LocalArrayExit>,
     exact_range: Option<ExactRange>,
+    /// Maximum completed backedges established by exhaustive heap replay.
+    pub(in crate::verify) max_backedges: Option<usize>,
+    /// Backedge at which the remaining owned suffix replaces the input chain.
+    pub(in crate::verify) owned_suffix: Option<BasicBlock>,
     /// The whole return value is a proved array of reborrows of one input slice.
     pub(in crate::verify) reference_array_return: Option<ReferenceArrayReturn>,
     pub(in crate::verify) refuted: bool,
@@ -112,6 +116,7 @@ pub(crate) struct LoopPlan<'tcx> {
     pub(in crate::verify) entry: Option<LoopContractStep<'tcx>>,
     pub(in crate::verify) exits: FxHashMap<(usize, usize), LoopContractStep<'tcx>>,
     pub(in crate::verify) exact_ranges: FxHashMap<usize, ExactRange>,
+    pub(in crate::verify) backedge_bounds: FxHashMap<usize, usize>,
     /// Apply the arbitrary-iteration step after replaying the actual loop entry.
     preserve_entry: bool,
     /// Replay only local scalar dependencies after the arbitrary loop visit.
@@ -564,8 +569,9 @@ impl<'tcx> LoopPlan<'tcx> {
             .filter(|step| self.preserve_entry && step.target.header.as_usize() == block)
     }
 
-    pub(in crate::verify) fn preserves_entry(&self) -> bool {
-        self.preserve_entry
+    pub(in crate::verify) fn uses_proved_contract(&self) -> bool {
+        self.entry.as_ref().is_some_and(|step| step.proved)
+            || self.exits.values().any(|step| step.proved)
     }
 
     pub(in crate::verify) fn projects_continuation(&self) -> bool {
@@ -1014,7 +1020,20 @@ fn buffer_element<'tcx>(body: &Body<'tcx>, local: Local) -> Option<Ty<'tcx>> {
 
 fn scalar_expr<'tcx>(expr: &ContractExpr<'tcx>, graph: Option<&PathGraph<'tcx>>) -> bool {
     match expr {
-        ContractExpr::Place(place) => place.local_base().is_some() && place.projections.is_empty(),
+        ContractExpr::Place(place) => place.local_base().is_some_and(|local| {
+            if place.projections.is_empty() {
+                return true;
+            }
+            graph.is_some_and(|graph| {
+                let body = graph.cfg.body();
+                let ty = body.local_decls[Local::from_usize(local)].ty;
+                matches!(ty.kind(), TyKind::Tuple(_))
+                    && scalar_value(ty)
+                    && place.plain_field_path().is_some()
+                    && crate::contract::place::projected_ty(graph.tcx(), ty, &place.projections)
+                        .is_some_and(|leaf| leaf.is_integral())
+            })
+        }),
         ContractExpr::Const(_) => true,
         ContractExpr::Unary { expr, .. } => scalar_expr(expr, graph),
         ContractExpr::Len(slice, method) => graph.is_some_and(|graph| {

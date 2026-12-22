@@ -155,7 +155,14 @@ pub(crate) fn eval_ref<'tcx>(
                 align_n: slice_elem_align.or(ref_align).or(alloc_align),
                 dangling: false,
                 received: false,
-                into_raw_id: addr.facts.into_raw_id,
+                into_raw_id: if matches!(
+                    dest_ty.kind(),
+                    TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut)
+                ) {
+                    addr.facts.into_raw_id
+                } else {
+                    None
+                },
             },
             source: match state.local_value(place.local).map(|value| &value.source) {
                 // `&*p` keeps the length of `p`, also when the pointee type is an
@@ -266,6 +273,11 @@ pub(crate) fn eval_raw_ptr<'tcx>(
                 read_only: addr.facts.read_only,
                 interior_mutability_scopes: addr.facts.interior_mutability_scopes,
                 in_bounds: source_in_bounds,
+                into_raw_id: if addr.facts.read_only {
+                    None
+                } else {
+                    addr.facts.into_raw_id
+                },
                 align_n: source_align.or(alloc_align),
                 ..Default::default()
             },
