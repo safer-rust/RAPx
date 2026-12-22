@@ -9,11 +9,11 @@ struct Entry {
     next: *mut Entry,
 }
 
-#[rapx::invariant(Align(buckets.iter(), Entry))]
-#[rapx::invariant(Allocated(buckets.iter(), Entry, 1))]
-#[rapx::invariant(Typed(buckets.iter(), Entry))]
-#[rapx::invariant(Owning(buckets.iter()))]
-#[rapx::invariant(Alias(buckets.iter()))]
+#[rapx::invariant(Align(Iter(buckets), Entry))]
+#[rapx::invariant(Allocated(Iter(buckets), Entry, 1))]
+#[rapx::invariant(Typed(Iter(buckets), Entry))]
+#[rapx::invariant(Owning(Iter(buckets)))]
+#[rapx::invariant(Alias(Iter(buckets)))]
 struct HashMap {
     buckets: Box<[*mut Entry]>,
     cap: usize,

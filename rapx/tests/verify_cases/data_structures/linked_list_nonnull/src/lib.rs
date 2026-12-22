@@ -5,28 +5,28 @@
 use std::ptr::NonNull;
 use std::marker::PhantomData;
 
-#[rapx::invariant(Align(prev.unwrap_some(), Node))]
-#[rapx::invariant(Allocated(prev.unwrap_some(), Node, 1))]
-#[rapx::invariant(Typed(prev.unwrap_some(), Node))]
-#[rapx::invariant(Owning(prev.unwrap_some()))]
-#[rapx::invariant(Align(next.unwrap_some(), Node))]
-#[rapx::invariant(Allocated(next.unwrap_some(), Node, 1))]
-#[rapx::invariant(Typed(next.unwrap_some(), Node))]
-#[rapx::invariant(Owning(next.unwrap_some()))]
+#[rapx::invariant(Align(UnwrapIfSome(prev), Node))]
+#[rapx::invariant(Allocated(UnwrapIfSome(prev), Node, 1))]
+#[rapx::invariant(Typed(UnwrapIfSome(prev), Node))]
+#[rapx::invariant(Owning(UnwrapIfSome(prev)))]
+#[rapx::invariant(Align(UnwrapIfSome(next), Node))]
+#[rapx::invariant(Allocated(UnwrapIfSome(next), Node, 1))]
+#[rapx::invariant(Typed(UnwrapIfSome(next), Node))]
+#[rapx::invariant(Owning(UnwrapIfSome(next)))]
 struct Node<T> {
     value: T,
     prev: Option<NonNull<Node<T>>>,
     next: Option<NonNull<Node<T>>>,
 }
 
-#[rapx::invariant(Align(head.unwrap_some(), Node))]
-#[rapx::invariant(Allocated(head.unwrap_some(), Node, 1))]
-#[rapx::invariant(Typed(head.unwrap_some(), Node))]
-#[rapx::invariant(Owning(head.unwrap_some()))]
-#[rapx::invariant(Align(tail.unwrap_some(), Node))]
-#[rapx::invariant(Allocated(tail.unwrap_some(), Node, 1))]
-#[rapx::invariant(Typed(tail.unwrap_some(), Node))]
-#[rapx::invariant(Owning(tail.unwrap_some()))]
+#[rapx::invariant(Align(UnwrapIfSome(head), Node))]
+#[rapx::invariant(Allocated(UnwrapIfSome(head), Node, 1))]
+#[rapx::invariant(Typed(UnwrapIfSome(head), Node))]
+#[rapx::invariant(Owning(UnwrapIfSome(head)))]
+#[rapx::invariant(Align(UnwrapIfSome(tail), Node))]
+#[rapx::invariant(Allocated(UnwrapIfSome(tail), Node, 1))]
+#[rapx::invariant(Typed(UnwrapIfSome(tail), Node))]
+#[rapx::invariant(Owning(UnwrapIfSome(tail)))]
 struct LinkedList<T> {
     head: Option<NonNull<Node<T>>>,
     tail: Option<NonNull<Node<T>>>,

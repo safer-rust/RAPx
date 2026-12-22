@@ -79,7 +79,7 @@ impl PlaceBase {
 }
 
 /// A step into a place, from the base down to the value a contract talks
-/// about (written as `.field`, `.deref()`, `.unwrap_some()`, or `.iter()` in the DSL).
+/// about (written as `x.field`, `Deref(x)`, `UnwrapIfSome(x)`, or `Iter(x)` in the DSL).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ContractProjection {
     /// Select a struct/tuple field by index; its type is derived when needed.
@@ -92,7 +92,7 @@ pub(crate) enum ContractProjection {
         variant_name: String,
         field_index: usize,
     },
-    /// Treat `iter()` or `each_element()` syntax as a per-element projection.
+    /// Treat `Iter(x)` as a per-element projection.
     ForEach,
 }
 

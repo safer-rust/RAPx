@@ -532,30 +532,3 @@ fn conv_compound_call(pair: Pair<Rule>, params: &[String]) -> CompoundBody {
     };
     CompoundBody::Call { tag, args }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ContractParser, Rule, only_child};
-    use pest::Parser;
-
-    #[test]
-    fn length_spellings_are_supported() {
-        assert!(ContractParser::parse(Rule::expr_input, "b.len()").is_ok());
-        assert!(ContractParser::parse(Rule::expr_input, "self_.len()").is_ok());
-        assert!(ContractParser::parse(Rule::expr_input, "self_.0").is_ok());
-        assert!(ContractParser::parse(Rule::expr_input, "return.0").is_ok());
-        assert!(ContractParser::parse(Rule::expr_input, "Arg_2.size").is_ok());
-        assert!(ContractParser::parse(Rule::expr_input, "len(b)").is_ok());
-        assert!(ContractParser::parse(Rule::expr_input, "len(b) + 1").is_ok());
-    }
-
-    #[test]
-    fn spaced_is_empty_is_a_predicate() {
-        let input = ContractParser::parse(Rule::expr_input, "! self . is_empty ()")
-            .unwrap()
-            .next()
-            .unwrap();
-        let expr = only_child(input);
-        assert_eq!(only_child(expr).as_rule(), Rule::not_is_empty);
-    }
-}

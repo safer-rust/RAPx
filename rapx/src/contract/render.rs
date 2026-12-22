@@ -84,7 +84,7 @@ impl ContractPlace {
         let mut result = base_str;
         for projection in &self.projections {
             match projection {
-                ContractProjection::Deref => result.push_str(".deref()"),
+                ContractProjection::Deref => result = format!("Deref({result})"),
                 ContractProjection::Field { index } => {
                     let field_name =
                         crate::util::name::resolve_field_name(tcx, index, struct_def_id);
@@ -96,13 +96,13 @@ impl ContractPlace {
                 }
                 ContractProjection::Downcast { variant_name, .. } => {
                     if variant_name == "Some" {
-                        result.push_str(".unwrap_some()");
+                        result = format!("UnwrapIfSome({result})");
                     } else {
                         result.push_str(&format!(".{variant_name}"));
                     }
                 }
                 ContractProjection::ForEach => {
-                    result.push_str(".iter()");
+                    result = format!("Iter({result})");
                 }
             }
         }
@@ -218,9 +218,13 @@ impl<'tcx> PropertyArg<'tcx> {
     ) -> String {
         match self {
             PropertyArg::Ty(ty) => format!("{}", ty),
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
+            PropertyArg::Expr(expr) => {
                 display_expr_user_friendly(expr, tcx, struct_def_id, fn_def_id)
             }
+            PropertyArg::ForEach(expr) => format!(
+                "Iter({})",
+                display_expr_user_friendly(expr, tcx, struct_def_id, fn_def_id)
+            ),
             PropertyArg::Predicates(preds) => {
                 let p: Vec<_> = preds
                     .iter()

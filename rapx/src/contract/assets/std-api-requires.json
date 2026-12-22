@@ -152,7 +152,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "self.iter()",
+        "Iter(self)",
         "[0, 127]"
       ]
     }
@@ -4567,7 +4567,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "self.iter()",
+        "Iter(self)",
         "[0, 127]"
       ]
     }

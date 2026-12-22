@@ -63,7 +63,8 @@ size_of_call = { ("std" ~ "::" ~ "mem" ~ "::" | "core" ~ "::" ~ "mem" ~ "::")? ~
 
 // ── Places and projections ──────────────────────────────────────────────────
 
-place      = { base ~ projection* }
+place      = { (place_call | base) ~ projection* }
+place_call = { ("UnwrapIfSome" | "Deref" | "Iter") ~ "(" ~ place ~ ")" }
 // Parse the whole identifier so names such as `self_` are not split at `self`.
 base       = { ident }
 projection = { "." ~ member }

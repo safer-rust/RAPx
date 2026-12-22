@@ -395,7 +395,7 @@ fn bind<'tcx>(
                 })
                 .ok_or("cannot resolve integer field at the loop head")?;
                 if field.projections.contains(&ContractProjection::Deref) {
-                    return Err("deref() is supported in NonOverlap loop invariants".into());
+                    return Err("Deref(x) is supported in NonOverlap loop invariants".into());
                 }
                 return ty
                     .is_integral()
@@ -501,7 +501,7 @@ fn bind<'tcx>(
                     if tag_kind != PropertyKind::NonOverlap
                         && target.projections.contains(&ContractProjection::Deref)
                     {
-                        return Err("deref() is supported in NonOverlap loop invariants".into());
+                        return Err("Deref(x) is supported in NonOverlap loop invariants".into());
                     }
                     let actual = mir_utils::pointee_ty(ty)
                         .ok_or_else(|| format!("expected a pointer for {tag}"))?;

@@ -14,6 +14,18 @@ impl Capacity {
         self.cap
     }
 
+    fn iter(&self) -> usize {
+        self.cap
+    }
+}
+
+impl Capacity {
+    #[rapx::verify]
+    #[rapx::requires(ValidNum(value <= self.iter()))]
+    pub unsafe fn sound_iter(&self, value: usize) {
+        unsafe { require_bound(value, self.cap) }
+    }
+
     fn capacity_ext(&self, size: usize) -> usize {
         if size == 0 { usize::MAX } else { self.cap }
     }

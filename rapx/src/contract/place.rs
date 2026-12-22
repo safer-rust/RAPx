@@ -422,36 +422,43 @@ fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mu
     }
 }
 
+/// Projection operators are unqualified unary calls. Dot calls are reserved
+/// for method resolution, even if the method has the same name as a projection.
+fn projection_arg<'a>(expr: &'a Expr, name: &str) -> Option<&'a Expr> {
+    let Expr::Call(call) = expr else { return None };
+    if !matches!(&*call.func, Expr::Path(p) if p.qself.is_none() && p.path.is_ident(name))
+        || call.args.len() != 1
+    {
+        return None;
+    }
+    call.args.first()
+}
+
 pub(crate) fn parse_contract_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     expr: &Expr,
 ) -> Option<ContractPlace> {
-    if let Expr::MethodCall(expr_method) = expr
-        && (expr_method.method == "iter" || expr_method.method == "each_element")
-        && expr_method.args.is_empty()
-    {
-        let mut place = parse_contract_place(tcx, def_id, &expr_method.receiver)?;
+    if let Some(arg) = projection_arg(expr, "Iter") {
+        let mut place = parse_contract_place(tcx, def_id, arg)?;
         place.projections.push(ContractProjection::ForEach);
         return Some(place);
     }
+    typed_contract_place(tcx, def_id, expr)
+        .map(|(place, _)| place)
+        .or_else(|| parse_return_field_place(tcx, def_id, expr))
+        .or_else(|| parse_named_place(expr))
+}
 
-    if let Expr::MethodCall(expr_method) = expr
-        && expr_method.method == "unwrap_some"
-        && expr_method.args.is_empty()
-        && let Some((base, fields, recv_ty)) =
-            parse_expr_into_local_and_ty(tcx, def_id, &expr_method.receiver)
-        && let Some((projection, _)) = option_payload(tcx, recv_ty)
-    {
-        let mut place = resolved_contract_place(tcx, def_id, base, fields);
-        place.projections.push(projection);
-        return Some(place);
-    }
-
-    if let Some((base, fields, _ty)) = parse_expr_into_local_and_ty(tcx, def_id, expr) {
-        return Some(resolved_contract_place(tcx, def_id, base, fields));
-    }
-    parse_return_field_place(tcx, def_id, expr).or_else(|| parse_named_place(expr))
+pub(super) fn typed_contract_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    expr: &Expr,
+) -> Option<(ContractPlace, Ty<'tcx>)> {
+    projected_place(tcx, expr, |root| {
+        let (base, fields, ty) = parse_expr_into_local_and_ty(tcx, def_id, root)?;
+        Some((resolved_contract_place(tcx, def_id, base, fields), ty))
+    })
 }
 
 /// Resolve a projected place rooted at a local visible at a loop head.
@@ -460,35 +467,41 @@ pub(super) fn parse_local_place<'tcx>(
     expr: &Expr,
     local: impl FnOnce(&str) -> Option<(Local, Ty<'tcx>)>,
 ) -> Option<(ContractPlace, Ty<'tcx>)> {
-    match expr {
-        Expr::Paren(paren) => parse_local_place(tcx, &paren.expr, local),
-        Expr::Field(field) => {
-            let (mut place, ty) = parse_local_place(tcx, &field.base, local)?;
-            let name = match &field.member {
-                syn::Member::Named(ident) => ident.to_string(),
-                syn::Member::Unnamed(index) => index.index.to_string(),
-            };
-            let (index, field_ty) = resolve_next_field(tcx, ty, &name)?;
-            place.projections.push(ContractProjection::Field { index });
-            Some((place, field_ty))
-        }
-        Expr::MethodCall(call) if call.args.is_empty() && call.turbofish.is_none() => {
-            let (mut place, ty) = parse_local_place(tcx, &call.receiver, local)?;
-            let (projection, result_ty) = match call.method.to_string().as_str() {
-                "unwrap_some" => option_payload(tcx, ty)?,
-                "deref" => (ContractProjection::Deref, mir_utils::pointee_ty(ty)?),
-                _ => return None,
-            };
-            place.projections.push(projection);
-            Some((place, result_ty))
-        }
-        _ => {
-            let (name, fields) = access_ident_recursive(expr)?;
-            let (local, ty) = local(&name)?;
-            let (fields, ty) = walk_fields(tcx, ty, Vec::new(), &fields)?;
-            Some((ContractPlace::local(local.as_usize(), fields), ty))
-        }
-    }
+    projected_place(tcx, expr, |root| {
+        let (name, fields) = access_ident_recursive(root)?;
+        let (local, ty) = local(&name)?;
+        let (fields, ty) = walk_fields(tcx, ty, Vec::new(), &fields)?;
+        Some((ContractPlace::local(local.as_usize(), fields), ty))
+    })
+}
+
+fn projected_place<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    expr: &Expr,
+    root: impl FnOnce(&Expr) -> Option<(ContractPlace, Ty<'tcx>)>,
+) -> Option<(ContractPlace, Ty<'tcx>)> {
+    let (mut place, projection, ty) = if let Some(arg) = projection_arg(expr, "UnwrapIfSome") {
+        let (place, ty) = projected_place(tcx, arg, root)?;
+        let (projection, ty) = option_payload(tcx, ty)?;
+        (place, projection, ty)
+    } else if let Some(arg) = projection_arg(expr, "Deref") {
+        let (place, ty) = projected_place(tcx, arg, root)?;
+        (place, ContractProjection::Deref, mir_utils::pointee_ty(ty)?)
+    } else if let Expr::Field(field) = expr {
+        let (place, ty) = projected_place(tcx, &field.base, root)?;
+        let name = match &field.member {
+            syn::Member::Named(ident) => ident.to_string(),
+            syn::Member::Unnamed(index) => index.index.to_string(),
+        };
+        let (index, ty) = resolve_next_field(tcx, ty, &name)?;
+        (place, ContractProjection::Field { index }, ty)
+    } else if let Expr::Paren(paren) = expr {
+        return projected_place(tcx, &paren.expr, root);
+    } else {
+        return root(expr);
+    };
+    place.projections.push(projection);
+    Some((place, ty))
 }
 
 pub(crate) fn option_payload<'tcx>(

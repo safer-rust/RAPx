@@ -264,11 +264,11 @@ fn resolve_arg_string<'tcx>(
 
 /// Substitute compound formal parameters with the concrete call-site arguments inside
 /// a literal expression (e.g. turn `size_of(T) * n` into `size_of(u32) * len`,
-/// or `p.unwrap_some()` into `head.unwrap_some()`).
+/// or `UnwrapIfSome(p)` into `UnwrapIfSome(head)`).
 ///
 /// Only a bare single-segment path that exactly matches a formal parameter name
 /// is replaced, so builtin function names (`size_of`), method names
-/// (`unwrap_some`) and field names are never rewritten.
+/// (`len`) and field names are never rewritten.
 struct Subst<'a> {
     params: &'a [String],
     args: &'a [Expr],

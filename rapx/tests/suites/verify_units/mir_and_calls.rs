@@ -282,6 +282,7 @@ fn rvalue_rare_sound_01() {
 fn contract_method_call_01() {
     let output = run_with_args("verify_units/contracts/contract_method_call_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "Capacity::sound_len", "SOUND");
+    assert_function_result(&output, "Capacity::sound_iter", "SOUND");
     assert_function_result(&output, "Capacity::sound_nonzero", "SOUND");
     assert_function_result(&output, "Capacity::unsound_zero", "UNSOUND");
 }

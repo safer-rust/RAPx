@@ -131,15 +131,16 @@ pub(crate) fn parse_is_empty_call<'tcx>(
 /// Resolve an inherent method only when the receiver type selects one definition.
 fn resolve_method(tcx: TyCtxt<'_>, def_id: DefId, receiver: &Expr, name: &str) -> Option<DefId> {
     if matches!(receiver, Expr::Path(path) if path.path.is_ident("self")) {
-        return tcx
-            .opt_associated_item(def_id)
-            .and_then(|assoc| assoc.impl_container(tcx))
-            .and_then(|impl_id| {
-                tcx.associated_items(impl_id)
-                    .in_definition_order()
-                    .find(|item| item.name().as_str() == name)
-                    .map(|item| item.def_id)
-            });
+        let impl_id = tcx.opt_associated_item(def_id)?.impl_container(tcx)?;
+        if let Some(method) = tcx
+            .associated_items(impl_id)
+            .in_definition_order()
+            .find(|item| item.is_method() && item.name().as_str() == name)
+        {
+            return Some(method.def_id);
+        }
+        // A type can split its inherent methods across several impl blocks.
+        return resolve_inherent_method(tcx, tcx.type_of(impl_id).skip_binder(), name);
     }
     let receiver_ty = if let Expr::Path(path) = receiver
         && let Some(index) = path
@@ -154,7 +155,7 @@ fn resolve_method(tcx: TyCtxt<'_>, def_id: DefId, receiver: &Expr, name: &str) -
             .skip_binder()
             .get(index)?
     } else {
-        place::parse_expr_into_local_and_ty(tcx, def_id, receiver)?.2
+        place::typed_contract_place(tcx, def_id, receiver)?.1
     };
     resolve_inherent_method(tcx, receiver_ty, name)
 }
@@ -181,10 +182,7 @@ pub(super) fn resolve_inherent_method<'tcx>(
         .flat_map(|impl_id| {
             tcx.associated_items(*impl_id)
                 .in_definition_order()
-                .filter(move |item| {
-                    item.name().as_str() == name
-                        && matches!(tcx.def_kind(item.def_id), DefKind::AssocFn)
-                })
+                .filter(move |item| item.is_method() && item.name().as_str() == name)
                 .map(|item| item.def_id)
         });
     let method = methods.next()?;
