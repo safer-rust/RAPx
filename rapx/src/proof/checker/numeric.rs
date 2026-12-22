@@ -26,6 +26,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> Option<CheckResult> {
+        let enriched = vm_state.with_recursive_const_args(&query.args);
+        let vm_state = enriched.as_ref().unwrap_or(vm_state);
         let solver = Solver::new();
         vm_state.assert_all(&solver);
         let mut disjuncts = Vec::new();
@@ -83,6 +85,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
+        let enriched = vm_state.with_recursive_const_args(&query.args);
+        let vm_state = enriched.as_ref().unwrap_or(vm_state);
         // The library contract names Arg_0 so backward slicing keeps the
         // vector construction; the actual requirement is lane mask validity.
         if intrinsic_api::intrinsic_name(vm_state.tcx, query.callee)

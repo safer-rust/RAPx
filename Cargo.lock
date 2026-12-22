@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "rapx"
-version = "0.8.5"
+version = "0.8.81"
 dependencies = [
  "annotate-snippets",
  "anyhow",

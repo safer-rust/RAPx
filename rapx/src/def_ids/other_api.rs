@@ -365,15 +365,6 @@ pub fn is_align_offset(tcx: TyCtxt<'_>, did: DefId) -> bool {
         )
 }
 
-/// Identify the standard gcd called by slice alignment's generic const block.
-/// Recursive expansion is costly, and CTFE leaves generic sizes symbolic;
-/// the VM uses this identity to retain the divisibility facts needed for proof.
-pub fn is_gcd(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    let path = tcx.def_path_str(did);
-    tcx.crate_name(did.krate).as_str() == "core"
-        && (path.ends_with("::align_to_offsets::gcd") || path.ends_with("::align_to_gcd"))
-}
-
 /// Standard operations used by the borrowed-string collection proof.
 #[derive(Clone, Copy)]
 pub(crate) enum BorrowedStringSetApi {

@@ -549,6 +549,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 RuleFlow::Continue
             }
             CallModel::Inline(callee) => {
+                if self.summarize_recursive_call(callee, func, arg_values, destination) {
+                    return RuleFlow::Continue;
+                }
                 let typing_owner = self.path_state.current_frame.typing_owner();
                 let instance = resolve::resolve_callee_instance(self.tcx, typing_owner, func)
                     .or_else(|| {

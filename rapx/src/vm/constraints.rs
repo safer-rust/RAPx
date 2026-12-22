@@ -40,6 +40,8 @@ pub(crate) struct Constraints<'tcx> {
 /// independent — they share only the path-scoped, monotonic lifetime.
 #[derive(Default, Clone)]
 pub(crate) struct TermCaches<'tcx> {
+    /// Proved scalar templates keyed by definition and CTFE vs runtime MIR.
+    pub(super) recursive: FxHashMap<(rustc_hir::def_id::DefId, bool), Vec<super::recursive::Fact>>,
     /// Shared symbolic `sizeof_T` term for each generic type.
     pub(crate) sizes: FxHashMap<Ty<'tcx>, Int>,
     /// Positive size terms already proved on this path. Assertions only accumulate.
