@@ -229,17 +229,15 @@ fn length_bounds(
             return None;
         };
         for pred in preds {
-            // Entry checks count == 0. Every returning append increments
-            // precisely this field once on the sole backedge.
-            if let (ContractExpr::Place(field), RelOp::Eq, ContractExpr::LoopCount) =
-                (&pred.lhs, pred.op, &pred.rhs)
+            let ContractExpr::Place(bound) = &pred.rhs else {
+                return None;
+            };
+            let local = Local::from_usize(bound.local_base()?);
+            if !bound.projections.is_empty()
+                || writes.locals.contains(&local)
+                || !body.local_decls[local].ty.is_usize()
             {
-                if field.local_base()? != receiver.as_usize()
-                    || field.plain_field_path()? != [count]
-                {
-                    return None;
-                }
-                continue;
+                return None;
             }
             let lhs = match (&pred.lhs, pred.op) {
                 (lhs, RelOp::Le) => lhs,
@@ -264,26 +262,6 @@ fn length_bounds(
             if field.projections.is_empty() && writes.snapshots.get(&source) == Some(&count) {
                 snapshots.insert(source);
             } else if source != receiver || field.plain_field_path()? != [count] {
-                return None;
-            }
-            // The count starts at zero and each append consumes one item.
-            // The equality above must refer to the same iterator on both sides.
-            if let ContractExpr::ValueBeforeLoop(initial) = &pred.rhs {
-                if !matches!((&pred.lhs, pred.op),
-                    (ContractExpr::Binary { rhs, .. }, RelOp::Eq) if rhs == initial)
-                {
-                    return None;
-                }
-                continue;
-            }
-            let ContractExpr::Place(bound) = &pred.rhs else {
-                return None;
-            };
-            let local = Local::from_usize(bound.local_base()?);
-            if !bound.projections.is_empty()
-                || writes.locals.contains(&local)
-                || !body.local_decls[local].ty.is_usize()
-            {
                 return None;
             }
             bounds.insert(local);

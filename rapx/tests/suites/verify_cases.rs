@@ -27,8 +27,9 @@ fn linked_list_nonnull() {
     assert_function_result(&output, "LinkedList::<T>::clear", "SOUND");
     let clear = extract_block_after(&output, "function: LinkedList::<T>::clear");
     assert_contain(clear, "receiver invariant on backedge");
-    assert_contain(clear, "ValueBeforeLoop(");
     assert_function_result(&output, "LinkedList::<T>::from_vec", "SOUND");
+    let from_vec = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
+    assert_contain(from_vec, "exhausted, accumulator moved to return");
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
@@ -37,13 +38,6 @@ fn linked_list_nonnull() {
     assert_contain(report, "loop contract proof: SOUND");
     assert_contain(report, "Ptr2Ref | Proved");
     assert_contain(report, "Owning | Proved");
-    for function in ["LinkedList::<T>::clear", "LinkedList::<T>::from_vec"] {
-        let report = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(report, "first entry) ValidNum(");
-        assert_contain(report, "backedge) ValidNum(");
-        assert_contain(report, "LoopCount()");
-        assert_contain(report, "loop contract proof: SOUND");
-    }
 }
 
 // ================ LinkedList RawPtr Sound ================

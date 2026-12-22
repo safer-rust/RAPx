@@ -7,11 +7,6 @@
 //! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
 //! `rapx::loops::exit` replaces that obligation at an annotated break.
 //! Numeric comparisons also allow sums of names and unsuffixed integer literals.
-//! In an invariant, `ValueBeforeLoop(self.field)` and `ValueBeforeLoop(remaining())`
-//! denote the value on first entry, before the first condition or iterator step.
-//! `LoopCount()` is zero at first entry and increases by one on each backedge.
-//! It supports `acc.len == LoopCount()` and
-//! `ValueBeforeLoop(self.len) == self.len + LoopCount()`.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
 //! receives a separate local on `Some`. Numeric range invariants can be assumed

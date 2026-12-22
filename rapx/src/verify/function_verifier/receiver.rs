@@ -2,6 +2,7 @@
 //! Replay from an arbitrary valid receiver and check the same obligations at
 //! every backedge, normal return and unwind exit.
 use super::*;
+use crate::contract::loop_annotations::LoopAnnotationKind;
 use rustc_middle::mir::{
     Place, ProjectionElem, START_BLOCK,
     visit::{PlaceContext, Visitor},
@@ -73,7 +74,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let TerminatorKind::Goto { target: header, .. } = entry.rapx_terminator().kind else {
             return None;
         };
-        if !proofs.get(&header)?.invariant
+        let proof = proofs.get(&header)?;
+        let clauses = target.loop_annotations.get(&header)?;
+        let infer = matches!(clauses.as_slice(), [clause]
+            if clause.name == LoopAnnotationKind::Invariant && clause.properties.is_empty());
+        if proof.refuted
+            || !(proof.invariant || infer)
             || !body.basic_blocks.predecessors()[START_BLOCK].is_empty()
         {
             return None;

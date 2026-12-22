@@ -113,11 +113,13 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
         }
     }
     let exit = returned.and_then(|proof| {
-        let header = proof.header;
-        if !statuses.get(&header)?.invariant || target.loop_annotations.len() != 1 {
+        if !annotation_errors.is_empty() || target.loop_annotations.len() != 1 {
             return None;
         }
-        builder::direct_return(&graph, target, proof)
+        let status = statuses.get_mut(&proof.header)?;
+        let exit = builder::direct_return(&graph, target, proof)?;
+        status.invariant = true;
+        Some(exit)
     });
     (results, statuses, exit)
 }
@@ -373,7 +375,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             def_id: self.graph.def_id(),
             header,
         };
-        if (!pointer_invariants.is_empty() || !invariants.is_empty())
+        let explicit_invariant = !pointer_invariants.is_empty() || !invariants.is_empty();
+        if (explicit_invariant || matches!(mode, LoopProofMode::Reachable))
             && clauses
                 .iter()
                 .all(|clause| clause.name == LoopAnnotationKind::Invariant)
@@ -382,7 +385,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         {
             *returned = Some(proof);
             return LoopProofStatus {
-                invariant: true,
+                // An inferred builder covers the loop only once its direct
+                // return is verified.
+                invariant: explicit_invariant,
                 ..LoopProofStatus::default()
             };
         }
@@ -758,30 +763,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let mut unsupported = None;
         let mut all_proved = true;
         for property in invariants {
-            // Only on first entry does a snapshot equal the current value.
-            let entry = match property.args() {
-                [PropertyArg::Predicates(predicates)]
-                    if predicates
-                        .iter()
-                        .any(|p| matches!(p.rhs, ContractExpr::ValueBeforeLoop(_))) =>
-                {
-                    let mut predicates = predicates.clone();
-                    for predicate in &mut predicates {
-                        if let ContractExpr::ValueBeforeLoop(value) = &predicate.rhs {
-                            predicate.rhs = *value.clone();
-                        }
-                    }
-                    Some(Property::new_atom(
-                        PropertyKind::ValidNum,
-                        vec![PropertyArg::Predicates(predicates)],
-                    ))
-                }
-                _ => None,
-            };
-            let countdown = field_bound::countdown_field(property).is_some();
             let result = match &entries {
-                // At the first visit the field equals its snapshot and LoopCount is zero.
-                Ok(_) if countdown => CheckResult::ProvedByRule,
                 Ok(states) => states
                     .iter()
                     .fold(CheckResult::ProvedByRule, |result, state| {
@@ -792,7 +774,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                                 None,
                                 state,
                                 &PropertyCache::default(),
-                                entry.as_ref().unwrap_or(property),
+                                property,
                                 false,
                                 false,
                             )
@@ -801,13 +783,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     }),
                 Err(reason) => unknown(reason),
             };
-            let preserved = !countdown
-                && result.is_proved()
+            let preserved = result.is_proved()
                 && stable.as_ref().is_some_and(|(writes, _)| {
                     !numeric_places_match(property, |place| writes.contains(&place.base.to_local()))
                 });
-            let refreshed = !countdown
-                && result.is_proved()
+            let refreshed = result.is_proved()
                 && backedges
                     .as_deref()
                     .is_some_and(|paths| field_snapshot_refreshed(self.graph, property, paths));
@@ -834,8 +814,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 "backedge",
                 if refreshed {
                     "field snapshot refreshed"
-                } else if non_increasing && countdown {
-                    "one checked decrement per backedge"
                 } else if non_increasing {
                     "field upper bound preserved"
                 } else {
@@ -1759,9 +1737,9 @@ fn numeric_places_match(
     ) -> bool {
         match expr {
             ContractExpr::Place(place) => matches(place),
-            ContractExpr::ValueBeforeLoop(expr)
-            | ContractExpr::Unary { expr, .. }
-            | ContractExpr::Len(expr, _) => expr_matches(expr, matches),
+            ContractExpr::Unary { expr, .. } | ContractExpr::Len(expr, _) => {
+                expr_matches(expr, matches)
+            }
             ContractExpr::Binary { lhs, rhs, .. } => {
                 expr_matches(lhs, matches) || expr_matches(rhs, matches)
             }

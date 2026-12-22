@@ -184,6 +184,25 @@ impl<'tcx> VerifyDriver<'tcx> {
         } else {
             proofs
         };
+        let loop_exit = loop_exit.or_else(|| {
+            if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
+                && exits != ExitVerification::DeferredToConcreteLengths
+                && loop_errors.is_empty()
+                && !limits.timed_out
+                && !limits.has_coverage_limit()
+                && !limits.assumed_loop_contract
+                && all_results.iter().all(|result| result.result.is_proved())
+            {
+                return FunctionVerifier::receiver_induction(
+                    self.tcx,
+                    target,
+                    Rc::clone(&self.config),
+                    budget,
+                    &proofs,
+                );
+            }
+            None
+        });
         let array_exit = if exits == ExitVerification::DeferredToConcreteLengths
             && !limits.timed_out
             && !limits.has_coverage_limit()
@@ -227,17 +246,8 @@ impl<'tcx> VerifyDriver<'tcx> {
                 && !limits.assumed_loop_contract
                 && !target.loop_annotations.is_empty()
                 && all_results.iter().all(|result| result.result.is_proved())
-                && let Some(proved) = loop_exit
-                    .or_else(|| {
-                        FunctionVerifier::receiver_induction(
-                            self.tcx,
-                            target,
-                            Rc::clone(&self.config),
-                            budget,
-                            &proofs,
-                        )
-                    })
-                    .or_else(|| preserved_exit_invariants(self.tcx, target, &all_results))
+                && let Some(proved) =
+                    loop_exit.or_else(|| preserved_exit_invariants(self.tcx, target, &all_results))
             {
                 all_results.extend(proved);
             } else {

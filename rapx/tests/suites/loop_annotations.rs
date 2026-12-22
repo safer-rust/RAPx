@@ -243,24 +243,6 @@ fn verify_independent_loop_contracts() {
         assert_contain(proof, phase);
         assert_contain(proof, "obligation does not follow from the loop invariant");
     }
-    let output = run_loop_case("false_on_backedge", &["verify"]);
-    assert_function_result(&output, "Counter::strict_at_entry", "UNSOUND");
-    let strict = extract_block_after(&output, "function: Counter::strict_at_entry");
-    assert_contain(strict, "first entry) ValidNum(");
-    assert_contain(strict, "ValidNum | Failed");
-    assert_function_result(&output, "Counter::counts_down", "SOUND");
-    for function in [
-        "Counter::grows",
-        "loses_items",
-        "Counter::skips_decrement",
-        "Counter::subtracts_two",
-        "Counter::some_without_decrement",
-    ] {
-        let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(proof, "backedge) ValidNum(");
-        assert_contain(proof, "ValueBeforeLoop(");
-        assert_function_result(&output, function, "UNKNOWN");
-    }
     let output = run_loop_case("false_on_break", &["verify"]);
     assert_function_result(&output, "false_on_break", "SOUND");
     assert_not_contain(&output, "ValidNum(mut i == 3)");

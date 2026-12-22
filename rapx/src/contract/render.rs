@@ -145,11 +145,6 @@ pub(crate) fn display_expr_user_friendly<'tcx>(
         ContractExpr::Place(p) => p.display_user_friendly(tcx, struct_def_id, fn_def_id),
         ContractExpr::SizeOf(ty) => format!("size_of({ty})"),
         ContractExpr::AlignOf(ty) => format!("align_of({ty})"),
-        ContractExpr::LoopCount => "LoopCount()".into(),
-        ContractExpr::ValueBeforeLoop(e) => format!(
-            "ValueBeforeLoop({})",
-            display_expr_user_friendly(e, tcx, struct_def_id, fn_def_id)
-        ),
         ContractExpr::Len(e, _) => format!(
             "{}.len()",
             display_expr_user_friendly(e, tcx, struct_def_id, fn_def_id)
