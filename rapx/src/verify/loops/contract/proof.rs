@@ -201,20 +201,29 @@ fn prove_with_return<'tcx>(
         if budget.expired() {
             break;
         }
-        let candidates = exit_candidates(clauses, graph);
-        let mut status = verifier.verify(header, clauses, &candidates, mode, &mut returned);
-        if body.is_none()
-            && annotations.len() == 1
-            && matches!(mode, LoopProofMode::Reachable)
-            && matches!(clauses.as_slice(), [clause] if clause.name == LoopAnnotationKind::Invariant && clause.properties.is_empty())
-            && let Some(proof) = verifier.prove_cursor_induction(header)
-        {
-            status.checkpoint_induction = Some(proof);
-        }
         let target = LoopProofTarget {
             def_id: graph.def_id(),
             header,
         };
+        if body.is_none()
+            && annotations.len() == 1
+            && matches!(mode, LoopProofMode::Reachable)
+            && let [clause] = clauses.as_slice()
+            && clause.name == LoopAnnotationKind::Invariant
+            && let Some(proof) = verifier.prove_cursor_induction(&target, &clause.properties)
+        {
+            statuses.insert(
+                header,
+                LoopProofStatus {
+                    invariant: true,
+                    checkpoint_induction: Some(proof),
+                    ..LoopProofStatus::default()
+                },
+            );
+            continue;
+        }
+        let candidates = exit_candidates(clauses, graph);
+        let mut status = verifier.verify(header, clauses, &candidates, mode, &mut returned);
         let has_break_goals = clauses.iter().any(|clause| clause.break_span.is_some());
         for goal in exit_goals(clauses) {
             if has_break_goals

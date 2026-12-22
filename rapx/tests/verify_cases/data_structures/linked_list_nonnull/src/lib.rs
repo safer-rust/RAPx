@@ -158,7 +158,7 @@ impl<T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         let mut current = self.head;
         unsafe {
-            #[rapx::loops::invariant()]
+            #[rapx::loops::invariant(Typed(UnwrapIfSome(current), Node))]
             while let Some(node) = current {
                 current = node.as_ref().next;
                 Box::from_raw(node.as_ptr());

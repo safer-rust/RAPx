@@ -284,14 +284,22 @@ enum Source {
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     /// Prove loop-head facts separately from the MIR effects of one iteration.
     pub(in super::super) fn prove_cursor_induction(
-        &self,
-        header: BasicBlock,
+        &mut self,
+        target: &LoopProofTarget,
+        invariants: &[Property<'tcx>],
     ) -> Option<(Vec<BasicBlock>, BasicBlock)> {
+        let header = target.header;
         let graph = self.graph;
         let tcx = graph.tcx();
         let body = graph.cfg.body();
         let goals = self.link_candidates(header)?;
-        if goals.len() != 4 {
+        if goals.len() != 4
+            || !invariants.iter().all(|invariant| {
+                goals
+                    .iter()
+                    .any(|goal| invariant.kind() == goal.kind() && invariant.args() == goal.args())
+            })
+        {
             return None;
         }
         let cursor = goals.first()?.target_place()?.base.to_local();
@@ -497,6 +505,23 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             self.path_limit,
             self.cache.budget,
         )?;
+        for invariant in invariants {
+            for (phase, path) in [
+                ("first entry", "copied input field"),
+                (
+                    "backedge",
+                    "successor allocation is newer than the released allocation",
+                ),
+            ] {
+                self.record(
+                    target,
+                    phase,
+                    path.into(),
+                    invariant,
+                    CheckResult::ProvedByRule,
+                );
+            }
+        }
         Some((checks, BasicBlock::from_usize(path[path.len() - 2])))
     }
 }
