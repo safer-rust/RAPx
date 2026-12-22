@@ -224,12 +224,41 @@ fn prove_with_return<'tcx>(
         }
         let candidates = exit_candidates(clauses, graph);
         let mut status = verifier.verify(header, clauses, &candidates, mode, &mut returned);
+        let memory: Vec<_> = clauses
+            .iter()
+            .flat_map(|clause| &clause.properties)
+            .filter(|goal| goal.kind() == Some(PropertyKind::Mem))
+            .collect();
+        if !memory.is_empty() {
+            let result = match range::prove_memory(graph, header, &memory) {
+                Ok((exit, exchange, exchanged)) => {
+                    let proved = range::exchange_has_entry_fact(graph, &exchange, entry_facts);
+                    // Caller replay independently checks the instantiated ranges.
+                    if exchanged {
+                        status.exchange = Some((exit, exchange));
+                    }
+                    if proved {
+                        CheckResult::ProvedByRule
+                    } else {
+                        unknown("Mem needs disjoint chunk ranges at loop entry")
+                    }
+                }
+                Err(reason) => unknown(reason),
+            };
+            status.invariant &= result.is_proved();
+            for goal in memory {
+                verifier.record(
+                    &target,
+                    "invariant",
+                    "memory range induction".into(),
+                    goal,
+                    result.clone(),
+                );
+            }
+        }
         let has_break_goals = clauses.iter().any(|clause| clause.break_span.is_some());
         for goal in exit_goals(clauses) {
-            if has_break_goals
-                && status.break_exits.is_some()
-                && goal.kind() != Some(PropertyKind::Swapped)
-            {
+            if has_break_goals && status.break_exits.is_some() {
                 continue;
             }
             if status
@@ -237,28 +266,6 @@ fn prove_with_return<'tcx>(
                 .iter()
                 .any(|&index| &candidates[index] == goal)
             {
-                continue;
-            }
-            if goal.kind() == Some(PropertyKind::Swapped) {
-                let result = match range::recognize_exchange(graph, header, goal) {
-                    Ok((exit, exchange)) => {
-                        let proved = range::exchange_has_entry_fact(graph, &exchange, entry_facts);
-                        status.exchange = Some((exit, exchange));
-                        if proved {
-                            CheckResult::ProvedByRule
-                        } else {
-                            unknown("Swapped needs disjoint chunk ranges at loop entry")
-                        }
-                    }
-                    Err(reason) => unknown(reason),
-                };
-                verifier.record(
-                    &target,
-                    "normal exit",
-                    "range exchange".into(),
-                    goal,
-                    result,
-                );
                 continue;
             }
             verifier.record(
@@ -368,6 +375,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .iter()
             .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
             .flat_map(|clause| &clause.properties)
+            .filter(|goal| goal.kind() != Some(PropertyKind::Mem))
             .cloned()
             .partition(|fact| {
                 matches!(
@@ -937,9 +945,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
             let (indices, selected): (Vec<_>, Vec<_>) = selected.into_iter().unzip();
             for (goal_index, goal) in clause.properties.iter().enumerate() {
-                if goal.kind() == Some(PropertyKind::Swapped) {
-                    continue;
-                }
                 let first = self.results.len();
                 self.check_paths(
                     target,

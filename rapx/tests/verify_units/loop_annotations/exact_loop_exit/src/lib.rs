@@ -127,9 +127,45 @@ fn overwrite_chunk(a: &mut u8, b: &mut u8) {
 
 #[rapx::verify]
 #[rapx::requires(NonOverlap(x, y, u8, chunks))]
+pub unsafe fn copied_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
+    #[rapx::loops::invariant(i <= chunks)]
+    #[rapx::loops::invariant(Mem(x, 0..i) == Mem(y, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, 0..chunks) == Mem(y, 0..chunks)@loop_entry)]
+    for i in 0..chunks {
+        unsafe { *x.add(i) = *y.add(i) };
+    }
+}
+
+#[rapx::verify]
+#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+pub unsafe fn false_entry(x: *mut u8, y: *mut u8, chunks: usize) {
+    #[rapx::loops::invariant(i <= chunks)]
+    #[rapx::loops::invariant(Mem(x, 0..chunks) == Mem(y, 0..chunks)@loop_entry)]
+    for i in 0..chunks {
+        unsafe { *x.add(i) = *y.add(i) };
+    }
+}
+
+#[rapx::verify]
+#[rapx::requires(NonOverlap(x, y, u8, chunks))]
 pub unsafe fn exchanged_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
-    #[rapx::loops::ensures(Swapped(x, y, chunks))]
+    #[rapx::loops::invariant(Mem(x, 0..i) == Mem(y, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, 0..i) == Mem(x, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(x, i..chunks) == Mem(x, i..chunks)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, i..chunks) == Mem(y, i..chunks)@loop_entry)]
+    for i in 0..chunks {
+        unsafe { exchange_chunk(&mut *x.add(i), &mut *y.add(i)) };
+    }
+}
+
+#[rapx::verify]
+#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+pub unsafe fn incomplete_exchange(x: *mut u8, y: *mut u8, chunks: usize) {
+    #[rapx::loops::invariant(i <= chunks)]
+    #[rapx::loops::invariant(Mem(x, 0..i) == Mem(y, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, 0..i) == Mem(x, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(x, i..chunks) == Mem(x, i..chunks)@loop_entry)]
     for i in 0..chunks {
         unsafe { exchange_chunk(&mut *x.add(i), &mut *y.add(i)) };
     }
@@ -139,7 +175,10 @@ pub unsafe fn exchanged_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
 #[rapx::requires(NonOverlap(x, y, u8, chunks))]
 pub unsafe fn overwritten_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
-    #[rapx::loops::ensures(Swapped(x, y, chunks))]
+    #[rapx::loops::invariant(Mem(x, 0..i) == Mem(y, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, 0..i) == Mem(x, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(x, i..chunks) == Mem(x, i..chunks)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, i..chunks) == Mem(y, i..chunks)@loop_entry)]
     for i in 0..chunks {
         unsafe { overwrite_chunk(&mut *x.add(i), &mut *y.add(i)) };
     }
@@ -149,7 +188,10 @@ pub unsafe fn overwritten_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
 #[rapx::requires(ValidNum(chunks <= 16))]
 pub unsafe fn potentially_overlapping_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
-    #[rapx::loops::ensures(Swapped(x, y, chunks))]
+    #[rapx::loops::invariant(Mem(x, 0..i) == Mem(y, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, 0..i) == Mem(x, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(x, i..chunks) == Mem(x, i..chunks)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, i..chunks) == Mem(y, i..chunks)@loop_entry)]
     for i in 0..chunks {
         unsafe { exchange_chunk(&mut *x.add(i), &mut *y.add(i)) };
     }
@@ -159,7 +201,10 @@ pub unsafe fn potentially_overlapping_chunks(x: *mut u8, y: *mut u8, chunks: usi
 #[rapx::requires(NonOverlap(x, y, u8, chunks))]
 unsafe fn contextual_exchange(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
-    #[rapx::loops::ensures(Swapped(x, y, chunks))]
+    #[rapx::loops::invariant(Mem(x, 0..i) == Mem(y, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, 0..i) == Mem(x, 0..i)@loop_entry)]
+    #[rapx::loops::invariant(Mem(x, i..chunks) == Mem(x, i..chunks)@loop_entry)]
+    #[rapx::loops::invariant(Mem(y, i..chunks) == Mem(y, i..chunks)@loop_entry)]
     for i in 0..chunks {
         unsafe { exchange_chunk(&mut *x.add(i), &mut *y.add(i)) };
     }

@@ -268,8 +268,9 @@ pub(crate) enum PropertyKind {
     ValidString,
     ValidCStr,
     Init,
-    /// Byte chunks exchanged relative to loop entry.
-    Swapped,
+    /// Mem(dst, lo..hi) == Mem(src, lo..hi)@loop_entry.
+    /// Only the source memory is frozen. Both bounds use the current loop head.
+    Mem,
     Unwrap,
     Typed,
     Owning,

@@ -334,9 +334,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     pub(super) fn needs_exchange_fallback(result: &CheckResult) -> bool {
         fn unsupported(reason: &UnknownReason) -> bool {
             match reason {
-                UnknownReason::UnsupportedEffect(messages) => {
-                    messages.iter().any(|message| message.contains("Swapped "))
-                }
+                UnknownReason::UnsupportedEffect(messages) => messages
+                    .iter()
+                    .any(|message| message.contains("Mem exchange ")),
                 UnknownReason::Multiple(reasons) => reasons.iter().any(unsupported),
                 _ => false,
             }

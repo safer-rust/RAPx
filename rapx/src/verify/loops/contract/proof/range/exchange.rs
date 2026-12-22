@@ -1,4 +1,4 @@
-//! Prove a range exchange from the order of loads and stores in the callee MIR.
+//! Bind range equalities and replay one iteration over symbolic VM memory.
 
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::UnwindAction;
@@ -10,47 +10,95 @@ use crate::{
     compat::FxHashMap,
     contract::{ContractKind, loop_annotations::local_init_array},
     verify::loops::contract::stable_buffer_bindings,
-    vm::{LoopRangeExchange, is_byte_exchange_body},
+    vm::{
+        LoopRangeExchange,
+        memory::range::{Bound, Equality, RangeStep},
+        transfer_chunks,
+    },
 };
 
 use super::{array, *};
 
-pub(in crate::verify::loops::contract::proof) fn recognize_exchange<'tcx>(
+pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
     graph: &PathGraph<'tcx>,
     header: BasicBlock,
-    goal: &Property<'tcx>,
-) -> Result<(BasicBlock, LoopRangeExchange), &'static str> {
+    goals: &[&Property<'tcx>],
+) -> Result<(BasicBlock, LoopRangeExchange, bool), &'static str> {
     let range =
-        RangeIterator::recognize(graph, header).ok_or("Swapped needs a private range iterator")?;
+        RangeIterator::recognize(graph, header).ok_or("Mem needs a private range iterator")?;
     let body = graph.cfg.body();
     let tcx = graph.tcx();
     let env = crate::compat::typing_env_post_analysis(tcx, graph.def_id());
     let zero = matches!(range.start, Operand::Constant(value)
         if value.const_.try_eval_bits(tcx, env) == Some(0));
-    let [left, right, count] = goal.args() else {
-        return Err("expected Swapped(left, right, count)");
+    let mut pointers = Vec::new();
+    let mut pointer = |arg: &PropertyArg<'_>| {
+        let id = argument(body, arg).ok_or("Mem needs stable pointer parameters")?;
+        if let Some(index) = pointers.iter().position(|&p| p == id) {
+            return Ok(index);
+        }
+        pointers.push(id);
+        Ok::<_, &'static str>(pointers.len() - 1)
     };
-    let (Some(a), Some(b)) = (argument(body, left), argument(body, right)) else {
-        return Err("Swapped currently requires two stable pointer parameters");
+    let mut count = None;
+    let mut bound = |arg: &PropertyArg<'_>| match arg {
+        PropertyArg::Expr(ContractExpr::Const(0)) => Ok::<_, &'static str>(Bound::Zero),
+        PropertyArg::Expr(ContractExpr::Place(place))
+            if place.base.to_local() == range.local
+                && place.plain_field_path().as_deref() == Some(&[0]) =>
+        {
+            Ok(Bound::Cursor)
+        }
+        _ => {
+            let end = plain_local(arg)
+                .filter(|id| range.end_locals.contains(id))
+                .ok_or("Mem bounds must be zero, the cursor or the range end")?;
+            count = Some(end);
+            Ok(Bound::End)
+        }
     };
+    let mut facts = Vec::new();
+    for goal in goals {
+        let [dst, src, lo, hi] = goal.args() else {
+            return Err("expected a Mem range equality");
+        };
+        facts.push(Equality {
+            dst: pointer(dst)?,
+            src: pointer(src)?,
+            lo: bound(lo)?,
+            hi: bound(hi)?,
+        });
+    }
+    let [a, b] = pointers[..] else {
+        return Err("Mem induction needs two pointer parameters");
+    };
+    let count = count
+        .or_else(|| {
+            range
+                .end_locals
+                .iter()
+                .copied()
+                .find(|id| id.as_usize() <= body.arg_count)
+        })
+        .ok_or("Mem needs a stable range end")?;
+    if body.local_decls[a].ty != body.local_decls[b].ty {
+        return Err("Mem needs matching pointer types");
+    }
     let TyKind::RawPtr(chunk, _) = body.local_decls[a].ty.kind_ref() else {
         return Err("expected a chunk pointer");
     };
-    let Some(count) = plain_local(count).filter(|local| range.end_locals.contains(local)) else {
-        return Err("Swapped count must be the range's upper bound");
-    };
     if !zero || !stable_buffer_bindings(body, &[a, b]) {
-        return Err("Swapped needs stable pointers and the full zero-based range");
+        return Err("Mem needs stable pointers and the full zero-based range");
     }
     if *chunk != tcx.types.u8
         && !local_init_array(*chunk).is_some_and(|(element, _)| element == tcx.types.u8)
     {
-        return Err("Swapped currently supports u8 and MaybeUninit byte chunks");
+        return Err("Mem currently supports u8 and MaybeUninit byte chunks");
     }
-    let exit = iteration(graph, header, &range, [a, b])
-        .ok_or("MIR does not exchange the corresponding chunks on every iteration")?;
-    // Each iteration extends the exchanged prefix by one, provided the
-    // two complete ranges are disjoint at entry.
+    let mut step = RangeStep::new();
+    let exit = iteration(graph, header, &range, [a, b], &mut step)
+        .ok_or("unsupported memory effect in range loop")?;
+    let exchanged = step.prove(&facts)?;
     Ok((
         exit,
         LoopRangeExchange {
@@ -58,6 +106,7 @@ pub(in crate::verify::loops::contract::proof) fn recognize_exchange<'tcx>(
             right: b,
             count,
         },
+        exchanged,
     ))
 }
 
@@ -98,11 +147,12 @@ fn plain_local(arg: &PropertyArg<'_>) -> Option<Local> {
     place.projections.is_empty().then(|| place.base.to_local())
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 enum Value {
     Index,
-    Base(Local),
-    Chunk(Local),
+    Base(usize),
+    Chunk(usize),
+    Loaded(Int),
     Unit,
 }
 
@@ -111,6 +161,7 @@ fn iteration(
     header: BasicBlock,
     range: &RangeIterator<'_, '_>,
     pointers: [Local; 2],
+    step: &mut RangeStep,
 ) -> Option<BasicBlock> {
     let body = graph.cfg.body();
     let tcx = graph.tcx();
@@ -177,24 +228,30 @@ fn iteration(
     }
 
     let mut values = FxHashMap::default();
-    for pointer in pointers {
-        values.insert(pointer, Value::Base(pointer));
+    for (index, pointer) in pointers.into_iter().enumerate() {
+        values.insert(pointer, Value::Base(index));
     }
     let mut block = some;
     let mut seen = FxHashSet::default();
-    let mut exchanged = false;
+
     while block != header {
         if !region.blocks.contains(&block.as_usize()) || !seen.insert(block) {
             return None;
         }
         let data = &body.basic_blocks[block];
-        let get = |op: &Operand<'_>, locals: &FxHashMap<Local, Value>| {
+        let get = |step: &RangeStep, op: &Operand<'_>, locals: &FxHashMap<Local, Value>| {
             if matches!(op, Operand::Constant(value) if value.const_.ty().is_unit()) {
                 return Some(Value::Unit);
             }
             let place = op.place()?;
             match &place.projection[..] {
-                [] => locals.get(&place.local).copied(),
+                [] => locals.get(&place.local).cloned(),
+                [ProjectionElem::Deref] => {
+                    let Value::Chunk(base) = locals.get(&place.local)? else {
+                        return None;
+                    };
+                    Some(Value::Loaded(step.read(*base)))
+                }
                 [
                     ProjectionElem::Downcast(_, variant),
                     ProjectionElem::Field(field, _),
@@ -211,9 +268,17 @@ fn iteration(
             });
             match &statement.kind {
                 StatementKind::Assign(assign) => {
-                    let local = assign.0.as_local()?;
                     let value = match &assign.1 {
-                        Rvalue::Use(op, ..) => get(op, &values)?,
+                        Rvalue::Use(op, ..) => get(step, op, &values)?,
+                        Rvalue::BinaryOp(rustc_middle::mir::BinOp::Offset, operands) => {
+                            let Value::Base(base) = get(step, &operands.0, &values)? else {
+                                return None;
+                            };
+                            if !matches!(get(step, &operands.1, &values)?, Value::Index) {
+                                return None;
+                            }
+                            Value::Chunk(base)
+                        }
                         Rvalue::Ref(_, BorrowKind::Mut { .. }, referent)
                             if matches!(&referent.projection[..], [ProjectionElem::Deref]) =>
                         {
@@ -224,6 +289,17 @@ fn iteration(
                         }
                         _ => return None,
                     };
+                    if matches!(&assign.0.projection[..], [ProjectionElem::Deref]) {
+                        let Value::Chunk(base) = values.get(&assign.0.local)? else {
+                            return None;
+                        };
+                        let Value::Loaded(term) = value else {
+                            return None;
+                        };
+                        step.write(*base, &term);
+                        continue;
+                    }
+                    let local = assign.0.as_local()?;
                     if local.as_usize() <= body.arg_count || values.insert(local, value).is_some() {
                         return None;
                     }
@@ -249,22 +325,21 @@ fn iteration(
             TerminatorKind::Call { unwind, .. } if !matches!(unwind, UnwindAction::Cleanup(_)) => {
                 let (id, args, dest, next) = array::call(body, block)?;
                 let [left, right] = args else { return None };
-                let left = get(&left.node, &values)?;
-                let right = get(&right.node, &values)?;
+                let left = get(step, &left.node, &values)?;
+                let right = get(step, &right.node, &values)?;
                 let value = match (left, right) {
                     (Value::Base(base), Value::Index) if array::raw_method(tcx, id, "add") => {
                         Value::Chunk(base)
                     }
                     (Value::Chunk(a), Value::Chunk(b))
-                        if !exchanged
-                            && a != b
-                            && pointers.contains(&a)
-                            && pointers.contains(&b)
+                        if a != b
                             && tcx.def_kind(id) == DefKind::Fn
-                            && tcx.is_mir_available(id)
-                            && is_byte_exchange_body(tcx.optimized_mir(id)) =>
+                            && tcx.is_mir_available(id) =>
                     {
-                        exchanged = true;
+                        let [x, y] =
+                            transfer_chunks(tcx.optimized_mir(id), [step.read(a), step.read(b)])?;
+                        step.write(a, &x);
+                        step.write(b, &y);
                         Value::Unit
                     }
                     _ => return None,
@@ -279,5 +354,5 @@ fn iteration(
         }
     }
     private.visit_body(body);
-    (exchanged && !private.escapes).then_some(none)
+    (!private.escapes).then_some(none)
 }

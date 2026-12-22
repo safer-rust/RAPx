@@ -1,5 +1,15 @@
 //! Symbolic memory model for the VM.
 
+pub(crate) mod range;
+
+fn array_read(array: &Array, index: &Int) -> Int {
+    array
+        .select(index)
+        .as_int()
+        .expect("integer memory cell")
+        .simplify()
+}
+
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use std::{
@@ -2065,11 +2075,7 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn byte_read(&self, alloc_id: AllocId, i: &Int) -> Int {
         let (alloc_id, i) = self.storage_location(alloc_id, i);
         match &self.path_state.mem_units[alloc_id.0].content.byte_array {
-            Some(arr) => arr
-                .select(&i)
-                .as_int()
-                .expect("byte array range is Int")
-                .simplify(),
+            Some(arr) => array_read(arr, &i),
             None => self.uninit_byte(),
         }
     }

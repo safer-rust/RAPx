@@ -5,7 +5,7 @@ mod bounds;
 mod exchange;
 mod references;
 
-pub(super) use exchange::{exchange_has_entry_fact, recognize_exchange};
+pub(super) use exchange::{exchange_has_entry_fact, prove_memory};
 pub(in crate::verify) use references::preserves_source_storage;
 
 use itertools::Itertools;

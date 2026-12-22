@@ -95,7 +95,9 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         }
         if self.path_state.inline.pending_exchange.is_some() {
-            self.record_unsupported_effect("Swapped continuation crosses another loop summary");
+            self.record_unsupported_effect(
+                "Mem exchange continuation crosses another loop summary",
+            );
             return;
         }
         for &local in &step.havoc {
@@ -325,7 +327,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     )
                 {
                     self.record_unsupported_effect(
-                        "Swapped continuation may access memory outside a proved exchange",
+                        "Mem exchange continuation may access memory outside a proved exchange",
                     );
                 }
                 true

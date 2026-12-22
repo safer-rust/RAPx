@@ -12,6 +12,12 @@
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
 //! locally during symbolic replay. Supported loops can assume numeric facts and
 //! initialized prefixes at an arbitrary iteration or on a summarized exit.
+//! `Mem(x, lo..hi) == Mem(y, lo..hi)@loop_entry` compares current chunks
+//! with memory before the first iteration of this loop. Bounds are evaluated
+//! at the current head. For `0..n`, bounds may be zero, the cursor or n.
+//! The proof replays whole-chunk transfers between two disjoint ranges.
+//! A caller can use the exchange summary only if both directions follow
+//! from the proved equalities at exhaustion.
 //! Pointer invariants use ordinary MIR replay at the first visit. A checked
 //! write footprint or complete backedge replay can establish preservation.
 //! Pointer obligations do not supply assumptions about an abstract heap.
@@ -168,7 +174,7 @@ fn integer_literal<'tcx>(expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
     })
 }
 
-fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>)> {
+fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<LoopTerm>>)> {
     let attr = super::attr::parse_outer_attr.parse_str(text).ok()?;
     let mut path = attr.path().segments.iter();
     let (Some(tool), Some(scope), Some(clause), None) =
@@ -214,7 +220,27 @@ fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<Expr>>
     ))
 }
 
-fn parse_predicates(attr: &Attribute, allow_empty: bool) -> syn::Result<Vec<Expr>> {
+struct LoopTerm {
+    expr: Expr,
+    loop_entry: bool,
+}
+
+impl syn::parse::Parse for LoopTerm {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let expr = input.parse()?;
+        let loop_entry = input.peek(Token![@]);
+        if loop_entry {
+            input.parse::<Token![@]>()?;
+            let label: syn::Ident = input.parse()?;
+            if label != "loop_entry" {
+                return Err(syn::Error::new(label.span(), "expected @loop_entry"));
+            }
+        }
+        Ok(Self { expr, loop_entry })
+    }
+}
+
+fn parse_predicates(attr: &Attribute, allow_empty: bool) -> syn::Result<Vec<LoopTerm>> {
     if !matches!(&attr.meta, Meta::List(list) if matches!(list.delimiter, MacroDelimiter::Paren(_)))
     {
         return Err(syn::Error::new_spanned(
@@ -222,7 +248,7 @@ fn parse_predicates(attr: &Attribute, allow_empty: bool) -> syn::Result<Vec<Expr
             "expected a parenthesized list of loop predicates",
         ));
     }
-    let terms = attr.parse_args_with(Punctuated::<Expr, Token![,]>::parse_terminated)?;
+    let terms = attr.parse_args_with(Punctuated::<LoopTerm, Token![,]>::parse_terminated)?;
     if terms.is_empty() && !allow_empty {
         return Err(syn::Error::new_spanned(
             attr,

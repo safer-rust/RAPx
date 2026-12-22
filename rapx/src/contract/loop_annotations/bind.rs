@@ -291,7 +291,7 @@ fn bind<'tcx>(
     head: &LoopHead<'_>,
     scope: SourceScope,
     kind: LoopAnnotationKind,
-    terms: &[Expr],
+    terms: &[super::LoopTerm],
 ) -> Result<Vec<Property<'tcx>>, String> {
     let local = |name: &str| {
         // A body-only item must not silently resolve to a shadowed outer local.
@@ -428,9 +428,63 @@ fn bind<'tcx>(
         );
         Ok(Property::from_numeric_predicates(vec![predicate]))
     };
+    let memory_range = |expr: &Expr| {
+        let Expr::Call(call) = super::unparen(expr) else {
+            return Err("expected Mem(pointer, start..end)".to_owned());
+        };
+        let (ptr, range) = call
+            .args
+            .iter()
+            .collect_tuple()
+            .ok_or("expected two Mem arguments")?;
+        let Expr::Range(range) = super::unparen(range) else {
+            return Err("expected a half-open Mem range".into());
+        };
+        let (Some(start), Some(end)) = (&range.start, &range.end) else {
+            return Err("Mem needs both range bounds".into());
+        };
+        if identifier(&call.func)? != "Mem"
+            || !matches!(range.limits, syn::RangeLimits::HalfOpen(_))
+        {
+            return Err("expected Mem(pointer, start..end)".into());
+        }
+        let name = identifier(ptr)?;
+        let ptr = local(&name)?.ok_or_else(|| format!("cannot resolve Mem pointer `{name}`"))?;
+        if !matches!(
+            body.local_decls[ptr].ty.kind(),
+            TyKind::RawPtr(_, Mutability::Mut)
+        ) {
+            return Err(format!("expected a mutable raw pointer for `{name}`"));
+        }
+        Ok((ptr, integer(start)?, integer(end)?))
+    };
     terms
         .iter()
-        .map(|term| {
+        .map(|item| {
+            let term = &item.expr;
+            if item.loop_entry {
+                let Expr::Binary(cmp) = super::unparen(term) else {
+                    return Err("expected a Mem equality before @loop_entry".into());
+                };
+                if kind != LoopAnnotationKind::Invariant || !matches!(cmp.op, syn::BinOp::Eq(_)) {
+                    return Err("@loop_entry requires a Mem equality in a loop invariant".into());
+                }
+                let (dst, start, end) = memory_range(&cmp.left)?;
+                let (src, lo, hi) = memory_range(&cmp.right)?;
+                if start != lo || end != hi || body.local_decls[dst].ty != body.local_decls[src].ty
+                {
+                    return Err("Mem equality requires matching ranges and pointer types".into());
+                }
+                let pointer =
+                    |id: Local| ContractExpr::Place(ContractPlace::local(id.as_usize(), vec![]));
+                return Ok(Property::new_atom(
+                    PropertyKind::Mem,
+                    vec![pointer(dst), pointer(src), start, end]
+                        .into_iter()
+                        .map(PropertyArg::Expr)
+                        .collect(),
+                ));
+            }
             let Expr::Call(call) = super::unparen(term) else {
                 return comparison(term);
             };
@@ -544,44 +598,6 @@ fn bind<'tcx>(
                         _ => return Err("expected an element of the same index array".into()),
                     }
                     Ok(Property::new_atom(PropertyKind::NonOverlapPrefix, args))
-                }
-                "Swapped" if kind == LoopAnnotationKind::Exit => {
-                    let (left, right, count) = call
-                        .args
-                        .iter()
-                        .collect_tuple()
-                        .ok_or("expected Swapped(left, right, count)")?;
-                    let pointer = |expr| {
-                        let name = identifier(expr)?;
-                        let local = local(&name)?
-                            .ok_or_else(|| format!("cannot resolve Swapped pointer `{name}`"))?;
-                        if !matches!(
-                            body.local_decls[local].ty.kind(),
-                            TyKind::RawPtr(_, rustc_middle::ty::Mutability::Mut)
-                        ) {
-                            return Err(format!("expected a mutable raw pointer for `{name}`"));
-                        }
-                        Ok(local)
-                    };
-                    let left = pointer(left)?;
-                    let right = pointer(right)?;
-                    if left == right || body.local_decls[left].ty != body.local_decls[right].ty {
-                        return Err("Swapped needs two pointers of the same type".into());
-                    }
-                    let place = |local: Local| {
-                        PropertyArg::Expr(ContractExpr::Place(ContractPlace::local(
-                            local.as_usize(),
-                            vec![],
-                        )))
-                    };
-                    Ok(Property::new_atom(
-                        PropertyKind::Swapped,
-                        vec![
-                            place(left),
-                            place(right),
-                            PropertyArg::Expr(integer(count)?),
-                        ],
-                    ))
                 }
                 "Init" => {
                     let (target, ty, count) = call
