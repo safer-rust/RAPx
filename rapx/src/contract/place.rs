@@ -516,28 +516,6 @@ pub(crate) fn option_payload<'tcx>(
     ))
 }
 
-/// Resolve the recursive field of an optional raw link to a struct.
-pub(crate) fn owned_list_field<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    option_ty: Ty<'tcx>,
-    name: &str,
-) -> Option<usize> {
-    let (_, pointer) = option_payload(tcx, option_ty)?;
-    if !pointer.is_raw_ptr()
-        && !pointer
-            .ty_adt_def()
-            .is_some_and(|adt| crate::def_ids::type_ids::is_std_nonnull(adt.did()))
-    {
-        return None;
-    }
-    let node = mir_utils::pointee_ty(pointer)?;
-    if !node.ty_adt_def().is_some_and(|adt| adt.is_struct()) {
-        return None;
-    }
-    let (field, field_ty) = resolve_next_field(tcx, node, name)?;
-    (field_ty == option_ty).then_some(field)
-}
-
 /// Attach a wrapped constructor's `Self` variant to a resolved field path.
 fn resolved_contract_place(
     tcx: TyCtxt<'_>,

@@ -1,11 +1,9 @@
 //! Read-only queries over the symbolic VM state used by property checks.
 
-use crate::compat::FxHashSet;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{
     ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
-    place::{option_payload, owned_list_field},
 };
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
@@ -389,79 +387,6 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             PlaceBase::Return => None,
-        }
-    }
-
-    /// Check a fully tracked chain without inferring any links from unknown memory.
-    /// A repeated or released allocation refutes the chain.
-    pub(crate) fn owned_list(
-        &self,
-        args: &[Operand<'tcx>],
-        property: &Property<'tcx>,
-    ) -> Option<bool> {
-        let [
-            PropertyArg::Expr(ContractExpr::Place(cursor)),
-            PropertyArg::Ident(next),
-        ] = property.args()
-        else {
-            return None;
-        };
-        let mut link = self.callsite_contract_place_value(args, cursor)?;
-        let link_ty = link.ty;
-        let field = owned_list_field(self.tcx, link_ty, next)?;
-        let (some, pointer_ty) = option_payload(self.tcx, link_ty)?;
-        let ContractProjection::Downcast {
-            variant_index,
-            field_index,
-            ..
-        } = some
-        else {
-            return None;
-        };
-        let mut first_payload = cursor.clone();
-        first_payload.projections.push(some);
-        let none_discr = self.variant_discriminant_term(link_ty, VariantIdx::from_usize(0))?;
-        let some_discr =
-            self.variant_discriminant_term(link_ty, VariantIdx::from_usize(variant_index))?;
-        let mut parent = None;
-        let mut owned = true;
-        let mut seen = FxHashSet::default();
-        loop {
-            let discr = link.discriminant()?;
-            let present = discr.eq(&some_discr);
-            match present.simplify().as_bool() {
-                Some(false) if self.path_implies(&discr.eq(&none_discr)) => {
-                    return owned.then_some(true);
-                }
-                Some(true) => {}
-                None if self.path_implies(&present) => {}
-                None if self.path_implies(&discr.eq(&none_discr)) => return owned.then_some(true),
-                _ => return None,
-            }
-            let pointer = match parent {
-                None => self.callsite_contract_place_value(args, &first_payload)?,
-                Some((id, ty)) => self
-                    .load_value(id, ty, &[field, field_index])
-                    .filter(|value| value.ty == pointer_ty)
-                    .cloned()
-                    .or_else(|| self.transparent_enum_payload_value(&link, variant_index))?,
-            };
-            if pointer.provenance_alloc_id().is_some_and(|id| {
-                matches!(self.alloc(self.root_alloc(id)).kind, AllocKind::Object)
-                    && self.allocation_is_dead(id)
-            }) {
-                return Some(false);
-            }
-            let (id, ty) = self.contract_pointee_storage(&pointer)?;
-            if !seen.insert(id) {
-                return Some(false);
-            }
-            owned &= self.has_exclusive_box_transfer(&pointer);
-            link = self.load_value(id, ty, &[field])?.clone();
-            if link.ty != link_ty {
-                return None;
-            }
-            parent = Some((id, ty));
         }
     }
 

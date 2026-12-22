@@ -46,8 +46,9 @@ pub(crate) struct LoopProofStatus {
     exact_range: Option<ExactRange>,
     /// Maximum completed backedges established by exhaustive heap replay.
     pub(in crate::verify) max_backedges: Option<usize>,
-    /// Backedge at which the remaining owned suffix replaces the input chain.
-    pub(in crate::verify) owned_suffix: Option<BasicBlock>,
+    /// Checkpoints whose operands are covered by pointer induction, and the
+    /// backedge at which their entry obligations repeat.
+    pub(in crate::verify) checkpoint_induction: Option<(Vec<BasicBlock>, BasicBlock)>,
     /// The whole return value is a proved array of reborrows of one input slice.
     pub(in crate::verify) reference_array_return: Option<ReferenceArrayReturn>,
     pub(in crate::verify) refuted: bool,

@@ -85,13 +85,6 @@ static SPECS: &[PropertySpec] = &[
         "ownership(*{0}) = none: no other live owner points to the pointee",
     ),
     ps(
-        "OwnedList",
-        PropertyKind::OwnedList,
-        &[&[Target, Ident]],
-        ContractKind::Precond,
-        "{0} owns a finite chain of distinct live Box nodes linked through {1}",
-    ),
-    ps(
         "PtrFrom",
         PropertyKind::PtrFrom,
         &[&[Target, Ty]],

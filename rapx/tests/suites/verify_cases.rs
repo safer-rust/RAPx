@@ -28,27 +28,20 @@ fn linked_list_nonnull() {
     let clear = extract_block_after(&output, "function: LinkedList::<T>::clear");
     assert_contain(clear, "receiver invariant on backedge");
     assert_contain(clear, "ValueBeforeLoop(");
-    let built = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
-    assert_contain(built, "OwnedList | Proved");
     assert_function_result(&output, "LinkedList::<T>::from_vec", "SOUND");
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
-    assert_contain(report, "inferred first entry) OwnedList(");
-    assert_contain(report, "inferred backedge) OwnedList(");
+    assert_contain(report, "inferred backedge) Allocated(");
+    assert_contain(report, "[hazard] Alias | Proved");
+    assert_contain(report, "loop contract proof: SOUND");
     assert_contain(report, "Ptr2Ref | Proved");
     assert_contain(report, "Owning | Proved");
-    for (function, invariant) in [
-        ("LinkedList::<T>::clear", "ValidNum"),
-        ("LinkedList::<T>::from_vec", "ValidNum"),
-        (destructor, "OwnedList"),
-    ] {
+    for function in ["LinkedList::<T>::clear", "LinkedList::<T>::from_vec"] {
         let report = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(report, &format!("first entry) {invariant}("));
-        assert_contain(report, &format!("backedge) {invariant}("));
-        if invariant == "ValidNum" {
-            assert_contain(report, "LoopCount()");
-        }
+        assert_contain(report, "first entry) ValidNum(");
+        assert_contain(report, "backedge) ValidNum(");
+        assert_contain(report, "LoopCount()");
         assert_contain(report, "loop contract proof: SOUND");
     }
 }

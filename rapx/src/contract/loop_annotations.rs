@@ -2,9 +2,8 @@
 //!
 //! `rapx::loops::invariant` holds at the loop head on first entry and on every
 //! backedge. The verifier can derive facts for a normal loop exit.
-//! An empty `invariant()` requests inference. For an owning list destructor,
-//! the verifier must establish the remaining chain at entry and on every
-//! backedge. The marker alone supplies no facts.
+//! An empty `invariant()` requests pointer induction without supplying facts.
+//! Reclaiming a cursor requires proof that later targets survive the release.
 //! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
 //! `rapx::loops::exit` replaces that obligation at an annotated break.
 //! Numeric comparisons also allow sums of names and unsuffixed integer literals.

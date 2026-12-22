@@ -1,5 +1,7 @@
 //! Pointer invariant proof from ordinary MIR replay and a checked write footprint.
 
+mod order;
+
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
     BasicBlock, Body, BorrowKind, CastKind, Local, Location, Operand, Place, ProjectionElem,
@@ -216,9 +218,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 states.iter().all(|state| {
                     let cache = PropertyCache::default();
                     invariants.iter().all(|property| {
-                        if property.kind() == Some(PropertyKind::OwnedList) {
-                            return state.owned_list(&query.args, property) == Some(true);
-                        }
                         PropertyChecker
                             .is_vacuous_projected_property(state, &query, property, &cache)
                             || property
@@ -1605,12 +1604,6 @@ fn check_pointer_state<'tcx>(
     carried_entry_fact: bool,
     closed_pointer_paths: bool,
 ) -> CheckResult {
-    if property.kind() == Some(PropertyKind::OwnedList) {
-        return match prove_property(state, query, property, cache) {
-            PredicateProof::Unreachable => CheckResult::ProvedBySmt,
-            PredicateProof::Checked(result) => result,
-        };
-    }
     // Use the pointer checkers at a loop head only where their rule is a
     // property of the current state. A fresh Box transfer can also establish
     // Alias when the replay has no operation that could expose the allocation.

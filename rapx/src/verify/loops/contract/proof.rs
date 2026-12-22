@@ -2,7 +2,6 @@
 //! incoming edges, yielding facts the checkpoint pass can use.
 
 mod builder;
-mod chain;
 mod cursors;
 mod field_bound;
 mod pointer;
@@ -113,47 +112,6 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
             };
         }
     }
-    if annotation_errors.is_empty()
-        && target.loop_annotations.len() == 1
-        && let Some((&header, status)) = statuses.iter_mut().next()
-        && !status.refuted
-        && !results.iter().any(|r| r.result == CheckResult::Failed)
-        // Only an empty invariant requests inference. An explicit predicate
-        // must match the proved cursor and link direction exactly.
-        && let [clause] = target.loop_annotations[&header].as_slice()
-        && clause.name == LoopAnnotationKind::Invariant
-        && let Some((latch, fact)) = chain::owned_suffix(&graph, target, header, path_limit, budget)
-        && (clause.properties.is_empty() || clause.properties.as_slice() == std::slice::from_ref(&fact))
-    {
-        results.retain(|result| result.property != fact);
-        status.invariant = true;
-        status.owned_suffix = Some(latch);
-        let prefix = if clause.properties.is_empty() {
-            "inferred "
-        } else {
-            ""
-        };
-        let (clause, _) = fmt_contract_expanded(tcx, &fact, None, Some(target.def_id));
-        for (phase, reason) in [
-            ("first entry", "private endpoints preserve an owned chain"),
-            (
-                "backedge",
-                "advance to the next node before releasing the current Box",
-            ),
-        ] {
-            results.push(PropertyCheckResult {
-                checkpoint: CheckpointLocation {
-                    caller: target.def_id,
-                    block: header,
-                },
-                checkpoint_index: header.as_usize(),
-                callee_name: format!("loop contracts({header:?}, {prefix}{phase}) {clause}"),
-                path_desc: reason.into(),
-                property: fact.clone(),
-                result: CheckResult::ProvedByRule,
-            });
-        }
-    }
     let exit = returned.and_then(|proof| {
         let header = proof.header;
         if !statuses.get(&header)?.invariant || target.loop_annotations.len() != 1 {
@@ -242,6 +200,15 @@ fn prove_with_return<'tcx>(
         }
         let candidates = exit_candidates(clauses, graph);
         let mut status = verifier.verify(header, clauses, &candidates, mode, &mut returned);
+        if body.is_none()
+            && annotations.len() == 1
+            && matches!(mode, LoopProofMode::Reachable)
+            && matches!(clauses.as_slice(), [clause] if clause.name == LoopAnnotationKind::Invariant && clause.properties.is_empty())
+            && let Some(proof) = verifier.infer_cursor(header)
+        {
+            status.invariant = true;
+            status.checkpoint_induction = Some(proof);
+        }
         let target = LoopProofTarget {
             def_id: graph.def_id(),
             header,
@@ -333,7 +300,9 @@ fn prove_with_return<'tcx>(
     // goals. Never assume a conjecture or use one to elide loop iterations.
     if matches!(mode, LoopProofMode::Reachable) && !budget.expired() {
         for (&header, clauses) in annotations {
-            if !statuses.get(&header).is_some_and(|s| s.invariant)
+            if !statuses
+                .get(&header)
+                .is_some_and(|s| s.invariant && s.checkpoint_induction.is_none())
                 || !clauses
                     .iter()
                     .flat_map(|c| &c.properties)
@@ -397,7 +366,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             | PropertyKind::Owning
                             | PropertyKind::Alias
                             | PropertyKind::NonOverlap
-                            | PropertyKind::OwnedList
                     )
                 )
             });

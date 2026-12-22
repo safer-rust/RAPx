@@ -10,10 +10,7 @@ use super::{
 use crate::{
     analysis::path::graph::PathGraph,
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
-    contract::{
-        ContractExpr, ContractProjection, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,
-        place::owned_list_field,
-    },
+    contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp},
     def_ids::{
         lang_api::{self, LangItem},
         other_api, type_ids,
@@ -36,7 +33,6 @@ pub(super) struct BuilderReturn<'tcx> {
     pub header: BasicBlock,
     iter: Local,
     receiver: Local,
-    chain: Option<BuilderChain>,
 }
 
 #[derive(Default)]
@@ -102,32 +98,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             return None;
         }
         let graph = PathGraph::new(tcx, callee);
-        let chain = builder_chain(tcx, ty, links, receiver, &endpoints)?;
         let method = graph.cfg.body();
         if method.arg_count != 2 || method.local_decls[Local::from_usize(1)].ty.peel_refs() != ty {
             return None;
-        }
-        // Infer the direction from the stores, never from field names.
-        // Each candidate must survive every normal return of the append method.
-        let mut candidates = Vec::new();
-        if chain.is_none() && endpoints.len() == 2 {
-            for (&head, &node) in &endpoints {
-                let Some((&tail, _)) = endpoints.iter().find(|&(&i, &t)| i != head && t == node)
-                else {
-                    continue;
-                };
-                let link = mir_utils::projected_field_ty(tcx, ty, &[head])?;
-                for field in &node.ty_adt_def()?.non_enum_variant().fields {
-                    if let Some(next) = owned_list_field(tcx, link, field.name.as_str()) {
-                        candidates.push(BuilderChain {
-                            head,
-                            tail,
-                            next,
-                            prev: None,
-                        });
-                    }
-                }
-            }
         }
         let mut count = None;
         let mut remaining = self.path_limit;
@@ -139,23 +112,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let returns = entry_paths_to(&graph, end, remaining, self.cache.budget)?;
             remaining -= returns.len();
             for path in returns {
-                candidates.retain(|&shape| {
-                    append_effect(&graph, &path, &endpoints, Some(shape)).is_some()
-                });
-                let field = append_effect(&graph, &path, &endpoints, chain)?;
+                let field = append_effect(&graph, &path, &endpoints, None)?;
                 if count.replace(field).is_some_and(|other| other != field) {
                     return None;
                 }
             }
         }
         let count = count?;
-        let chain = chain.or_else(|| match candidates.as_slice() {
-            [shape] => Some(*shape),
-            _ => None,
-        });
-        if links.is_empty() && chain.is_none() {
-            return None;
-        }
         check_link_goals(links, receiver, &endpoints)?;
         let (bounds, snapshots) = length_bounds(body, numbers, receiver, count, iter, &writes)?;
         let incoming = entry_paths_to(
@@ -215,21 +178,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             header,
             iter,
             receiver,
-            chain,
             endpoints,
         })
     }
 }
 
-pub(super) fn check_link_goals<'tcx>(
+fn check_link_goals<'tcx>(
     links: &[Property<'tcx>],
     receiver: Local,
     endpoints: &FxHashMap<usize, Ty<'tcx>>,
 ) -> Option<()> {
     for fact in links {
-        if fact.kind() == Some(PropertyKind::OwnedList) {
-            continue; // Checked with the chain's append effects.
-        }
         let [PropertyArg::Expr(ContractExpr::Place(place)), rest @ ..] = fact.args() else {
             return None;
         };
@@ -253,57 +212,6 @@ pub(super) fn check_link_goals<'tcx>(
         }
     }
     Some(())
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct BuilderChain {
-    pub(super) head: usize,
-    pub(super) tail: usize,
-    pub(super) next: usize,
-    pub(super) prev: Option<usize>,
-}
-
-fn builder_chain<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    receiver_ty: Ty<'tcx>,
-    links: &[Property<'tcx>],
-    receiver: Local,
-    endpoints: &FxHashMap<usize, Ty<'tcx>>,
-) -> Option<Option<BuilderChain>> {
-    let mut goals = links
-        .iter()
-        .filter(|property| property.kind() == Some(PropertyKind::OwnedList));
-    let Some(goal) = goals.next() else {
-        return Some(None);
-    };
-    if goals.next().is_some() || endpoints.len() != 2 {
-        return None;
-    }
-    let [
-        PropertyArg::Expr(ContractExpr::Place(place)),
-        PropertyArg::Ident(next),
-    ] = goal.args()
-    else {
-        return None;
-    };
-    let [ContractProjection::Field { index: head }] = place.projections.as_slice() else {
-        return None;
-    };
-    let head = *head;
-    let node = endpoints.get(&head)?;
-    let (&tail, _) = endpoints
-        .iter()
-        .find(|&(&index, ty)| index != head && ty == node)?;
-    if place.local_base()? != receiver.as_usize() {
-        return None;
-    }
-    let link = mir_utils::projected_field_ty(tcx, receiver_ty, &[head])?;
-    Some(Some(BuilderChain {
-        head,
-        tail,
-        next: owned_list_field(tcx, link, next)?,
-        prev: None,
-    }))
 }
 
 fn length_bounds(
@@ -547,15 +455,8 @@ enum Origin {
     Increment,
     Checked,
     EmptyLink,
-    TerminalNode,
-    Endpoint(usize),
+    Endpoint,
     Other,
-}
-
-#[derive(PartialEq, Eq)]
-enum ChainWrite {
-    Receiver(usize),
-    Node(usize),
 }
 
 // The only allowed indirect store outside the receiver installs a freshly
@@ -564,7 +465,7 @@ pub(super) fn append_effect<'tcx>(
     graph: &PathGraph<'tcx>,
     path: &[usize],
     endpoints: &FxHashMap<usize, Ty<'tcx>>,
-    chain: Option<BuilderChain>,
+    forward_field: Option<usize>,
 ) -> Option<usize> {
     use Origin::*;
     let tcx = graph.tcx();
@@ -578,8 +479,7 @@ pub(super) fn append_effect<'tcx>(
     let mut increment = None;
     let mut allocated = false;
     let mut borrowed = false;
-    let mut tail_present = None;
-    let mut chain_writes = Vec::new();
+    let mut published = false;
     let field = |p: &Place<'tcx>| deref_field(p).filter(|_| p.local == root);
     for (pos, &index) in path.iter().enumerate() {
         let data = &body.basic_blocks[BasicBlock::from_usize(index)];
@@ -612,17 +512,11 @@ pub(super) fn append_effect<'tcx>(
                 } else if source.as_local().is_some()
                     && locals.get(&source.local) == Some(&Link)
                     && link_target(tcx, dst_ty).is_some()
-                    && let Some(index) = deref_field(dest)
+                    && deref_field(dest).is_some()
                     && (dest.local == root || locals.get(&dest.local) == Some(&Node))
                 {
-                    if chain.is_some() {
-                        chain_writes.push(if dest.local == root {
-                            ChainWrite::Receiver(index)
-                        } else {
-                            ChainWrite::Node(index)
-                        });
-                    }
                     if dest.local == root {
+                        published = true;
                         present = None;
                     }
                 } else {
@@ -640,9 +534,10 @@ pub(super) fn append_effect<'tcx>(
                     let p = op.place()?;
                     if let Some(l) = p.as_local() {
                         *locals.get(&l)?
-                    } else if let Some(i) = field(&p).filter(|i| endpoints.contains_key(i)) {
-                        Endpoint(i)
+                    } else if field(&p).is_some_and(|i| endpoints.contains_key(&i)) {
+                        Endpoint
                     } else if p.local == root
+                        && (forward_field.is_none() || !published)
                         && matches!(&p.projection[..],
                         [ProjectionElem::Deref, ProjectionElem::Field(f,_), ProjectionElem::Downcast(_,v), ProjectionElem::Field(k,_)]
                         if Some(f.as_usize()) == present && v.as_usize() == 1 && k.as_usize() == 0)
@@ -668,28 +563,20 @@ pub(super) fn append_effect<'tcx>(
                             return None;
                         }
                     } else if tcx.adt_def(*id).is_struct()
+                        && forward_field.is_none_or(|index| {
+                            // A new object starts with no outgoing edge in this field.
+                            ops.get(rustc_abi::FieldIdx::from_usize(index))
+                                .and_then(Operand::place)
+                                .and_then(|p| p.as_local())
+                                .is_some_and(|l| locals.get(&l) == Some(&EmptyLink))
+                        })
                         && ops.iter().all(|op| {
                             op.place().and_then(|p| p.as_local()).is_some_and(|l| {
-                                matches!(locals.get(&l), Some(Other | EmptyLink | Endpoint(_)))
+                                matches!(locals.get(&l), Some(Other | EmptyLink | Endpoint))
                             })
                         })
                     {
-                        if chain.is_some_and(|shape| {
-                            shape.prev.is_none_or(|prev| {
-                                ops.get(rustc_abi::FieldIdx::from_usize(prev))
-                                    .and_then(Operand::place)
-                                    .and_then(|p| p.as_local())
-                                    .is_some_and(|l| locals.get(&l) == Some(&Endpoint(shape.tail)))
-                            }) && ops
-                                .get(rustc_abi::FieldIdx::from_usize(shape.next))
-                                .and_then(Operand::place)
-                                .and_then(|place| place.as_local())
-                                .is_some_and(|local| locals.get(&local) == Some(&EmptyLink))
-                        }) {
-                            TerminalNode
-                        } else {
-                            Other
-                        }
+                        Other
                     } else {
                         return None;
                     }
@@ -723,42 +610,11 @@ pub(super) fn append_effect<'tcx>(
         match &data.rapx_terminator().kind {
             TerminatorKind::Goto { .. } => {}
             TerminatorKind::Return if next.is_none() && allocated => {
-                if let Some(shape) = chain {
-                    let wanted = if tail_present? {
-                        [
-                            ChainWrite::Node(shape.next),
-                            ChainWrite::Receiver(shape.tail),
-                        ]
-                    } else {
-                        [
-                            ChainWrite::Receiver(shape.head),
-                            ChainWrite::Receiver(shape.tail),
-                        ]
-                    };
-                    if chain_writes.as_slice() != wanted {
-                        return None;
-                    }
-                }
                 return count;
             }
             TerminatorKind::SwitchInt { discr, targets, .. }
                 if locals.get(&discr.place()?.as_local()?) == Some(&Tag) =>
             {
-                if let Some(shape) = chain {
-                    if tested != Some(shape.tail)
-                        || tail_present.is_some()
-                        || targets.target_for_value(1) == targets.target_for_value(0)
-                    {
-                        return None;
-                    }
-                    tail_present = if next == Some(targets.target_for_value(1)) {
-                        Some(true)
-                    } else if next == Some(targets.target_for_value(0)) {
-                        Some(false)
-                    } else {
-                        return None;
-                    };
-                }
                 if Some(targets.target_for_value(1)) == next
                     && Some(targets.target_for_value(0)) != next
                 {
@@ -794,10 +650,9 @@ pub(super) fn append_effect<'tcx>(
                 }
                 let ty = body.local_decls[dst].ty;
                 let origin = match *locals.get(&src)? {
-                    origin @ (Other | TerminalNode)
+                    Other
                         if !allocated
                             && other_api::is_box_method(tcx, callee, &["new"])
-                            && (chain.is_none() || origin == TerminalNode)
                             && endpoints.values().any(|t| *t == body.local_decls[src].ty) =>
                     {
                         allocated = true;
@@ -834,7 +689,7 @@ pub(super) fn append_effect<'tcx>(
     None
 }
 
-/// Transport proved endpoint and list facts through the exhausted iterator's None edge.
+/// Transport proved endpoint facts through the exhausted iterator's None edge.
 /// An empty global Vec iterator drops no elements and frees only its buffer.
 /// The builder proof establishes that every live endpoint is a separate Box.
 pub(super) fn direct_return<'tcx>(
@@ -847,7 +702,6 @@ pub(super) fn direct_return<'tcx>(
         header,
         iter,
         receiver,
-        chain,
     } = proof;
     let body = graph.cfg.body();
     let TyKind::Adt(_, args) = body.local_decls[iter].ty.kind() else {
@@ -963,32 +817,10 @@ pub(super) fn direct_return<'tcx>(
                 return None;
             }
             place.base = PlaceBase::Local(receiver.as_usize());
-            if expected.kind == PropertyKind::OwnedList {
-                return None;
-            }
             check_link_goals(&[Property::Atom(expected)], receiver, &endpoints)?;
             Some(return_result(property.clone(), "invariants"))
         })
         .collect();
-    let mut checked = checked?;
-    if let Some(shape) = chain {
-        let node = endpoints.get(&shape.head)?;
-        let name = node.ty_adt_def()?.non_enum_variant().fields
-            [rustc_abi::FieldIdx::from_usize(shape.next)]
-        .name;
-        let returned = crate::contract::AtomProperty {
-            kind: PropertyKind::OwnedList,
-            contract_kind: crate::contract::ContractKind::Postcond,
-            origin: None,
-            args: vec![
-                PropertyArg::Expr(ContractExpr::Place(crate::contract::ContractPlace::local(
-                    0,
-                    vec![shape.head],
-                ))),
-                PropertyArg::Ident(name.to_string()),
-            ],
-        };
-        checked.push(return_result(Property::Atom(returned), "postconditions"));
-    }
+    let checked = checked?;
     (!checked.is_empty()).then_some(checked)
 }

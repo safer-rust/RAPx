@@ -268,7 +268,6 @@ pub(crate) enum PropertyKind {
     SliceOffset,
     NonOverlap,
     NonOverlapPrefix,
-    OwnedList,
     ValidNum,
     ValidString,
     ValidCStr,

@@ -210,12 +210,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     target.callee_bodies.clone(),
                     Some(cache.budget),
                 );
-                // The structural proof covers every suffix of the input chain.
-                // Replay the checkpoint obligations for an arbitrary head.
+                // Induction can replace unrolling only for the checkpoints it covers.
                 if matches!(config.postfix_repeat, PostfixRepeat::Auto)
-                    && let Some(latch) = cache.loop_proofs.values().find_map(|p| p.owned_suffix)
+                    && let Some((checks, latch)) = cache
+                        .loop_proofs
+                        .values()
+                        .find_map(|p| p.checkpoint_induction.as_ref())
+                    && target
+                        .all_checkpoints()
+                        .all(|cp| checks.contains(&cp.block))
                 {
-                    paths.stop_at_backedges(&[latch]);
+                    paths.stop_at_backedges(&[*latch]);
                 }
                 paths
             });

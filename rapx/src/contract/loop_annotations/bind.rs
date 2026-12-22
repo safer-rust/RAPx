@@ -462,29 +462,6 @@ fn bind<'tcx>(
             let tag = identifier(&call.func)?;
             match tag.as_str() {
                 "ValidNum" if call.args.len() == 1 => comparison(&call.args[0]),
-                "OwnedList" if kind == LoopAnnotationKind::Invariant => {
-                    let [cursor, next] = call.args.iter().collect::<Vec<_>>()[..] else {
-                        return Err("expected OwnedList(cursor, next_field)".into());
-                    };
-                    let (cursor, ty) = place::parse_local_place(tcx, cursor, |name| {
-                        let id = local(name).ok().flatten()?;
-                        Some((id, body.local_decls[id].ty))
-                    })
-                    .ok_or("cannot resolve OwnedList cursor at the loop head")?;
-                    let next = identifier(next)?;
-                    if cursor.projections.contains(&ContractProjection::Deref)
-                        || place::owned_list_field(tcx, ty, &next).is_none()
-                    {
-                        return Err("expected an optional raw link and its recursive field".into());
-                    }
-                    Ok(Property::new_atom(
-                        PropertyKind::OwnedList,
-                        vec![
-                            PropertyArg::Expr(ContractExpr::Place(cursor)),
-                            PropertyArg::Ident(next),
-                        ],
-                    ))
-                }
                 "Align" | "Allocated" | "Typed" | "Owning" | "Alias" | "NonOverlap"
                     if kind == LoopAnnotationKind::Invariant
                         && (tag != "NonOverlap" || call.args.len() == 4) =>
