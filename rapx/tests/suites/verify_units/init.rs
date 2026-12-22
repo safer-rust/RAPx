@@ -26,6 +26,19 @@ fn init_std_sound_07() {
     assert_function_result(&output, "sound_raw_odd_three", "SOUND");
 }
 
+#[test]
+fn byte_view_integer_parameter() {
+    let output = run_with_args(
+        "verify_units/init/byte_view_integer_parameter",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_function_result(&output, "byte_sum", "SOUND");
+}
+
+sound_tests! {
+    byte_view_integer_parameter_control: "verify_units/init/byte_view_integer_parameter" => "native_bytes_sum",
+}
+
 unsound_tests! {
     init_std_unsound_01: "verify_units/init/init_std_unsound_01" => "unsound_assume_init_read_without_write" => "Init",
     init_std_unsound_02: "verify_units/init/init_std_unsound_02" => "unsound_assume_init_without_write" => "Init",

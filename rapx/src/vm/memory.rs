@@ -3144,6 +3144,36 @@ impl<'tcx> VmExecutor<'tcx> {
         (initialized == size).then_some(size)
     }
 
+    /// Check a byte view of an initialized scalar stored in its original slot.
+    pub(crate) fn initialized_scalar_covers(&self, prov: &Provenance, access: &Int) -> bool {
+        let (id, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let content = self.content(id);
+        let Some(ty) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        if content.facts.may_be_uninit
+            || !matches!(self.alloc(id).kind, AllocKind::Object)
+            || !matches!(
+                ty.kind_ref(),
+                TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+            )
+            || !self
+                .load_value(id, ty, &[])
+                .is_some_and(|value| value.ty == ty && value.facts.init)
+        {
+            return false;
+        }
+        let Some(size) = self.fully_initialized_type_size(ty, 0) else {
+            return false;
+        };
+        let zero = self.int(0);
+        self.path_implies(&Bool::and(&[
+            &offset.ge(&zero),
+            &access.ge(&zero),
+            &(&offset + access).le(self.int(size)),
+        ]))
+    }
+
     /// A typed aggregate can be readable even if its `MaybeUninit` fields are
     /// not safe to read through a different type.
     pub(crate) fn init_requires_field_evidence(

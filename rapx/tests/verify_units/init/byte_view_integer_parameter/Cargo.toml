@@ -1,0 +1,6 @@
+[package]
+name = "byte_view_integer_parameter"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

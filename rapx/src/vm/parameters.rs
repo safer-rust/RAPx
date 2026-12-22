@@ -103,7 +103,10 @@ impl<'tcx> VmExecutor<'tcx> {
                                 z3_term: val,
                                 ty,
                                 provenance: None,
-                                facts: invariants,
+                                facts: ValueFacts {
+                                    init: true,
+                                    ..invariants
+                                },
                                 source: ValueSource::None,
                             },
                         );

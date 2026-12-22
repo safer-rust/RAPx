@@ -952,6 +952,12 @@ impl PropertyChecker {
                 }
                 return CheckResult::ProvedByRule;
             }
+            if requested_ty == Some(vm_state.tcx.types.u8)
+                && let Some(prov) = &value.provenance
+                && vm_state.initialized_scalar_covers(prov, &access)
+            {
+                return CheckResult::ProvedByRule;
+            }
             if value.facts.init
                 && !backing_maybe_uninit
                 && value.facts.non_null
