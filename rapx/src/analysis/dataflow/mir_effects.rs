@@ -492,6 +492,26 @@ fn inspect_body<'tcx>(
     };
     exits.into_iter().all(|block| {
         let data = &body.basic_blocks[block];
+        // Debug UB checks construct fmt::Arguments using pointer transmutes
+        // on their abort edge. Those temporaries cannot reach a returning path.
+        let panic_message = if matches!(
+            policy,
+            StoragePolicy::RawAddress | StoragePolicy::LocalReborrow
+        ) && let TerminatorKind::Call {
+            func,
+            target: None,
+            unwind: UnwindAction::Unreachable,
+            ..
+        } = &data.rapx_terminator().kind
+            && func
+                .const_fn_def()
+                .is_some_and(|(id, _)| other_api::is_panic_nounwind_fmt(tcx, id))
+        {
+            other_api::is_ub_check(tcx, body.source.def_id())
+                && !has_indirect_access(data, block, false, None)
+        } else {
+            false
+        };
         if matches!(
             policy,
             StoragePolicy::RawAddress | StoragePolicy::ReferentAccess
@@ -544,6 +564,7 @@ fn inspect_body<'tcx>(
                             Rvalue::Cast(CastKind::Transmute, _, ty) => {
                                 (!local_storage && policy != StoragePolicy::Private)
                                     || policy == StoragePolicy::ReferentAccess
+                                    || panic_message
                                     || ty.is_integral()
                                     || ty.is_bool()
                             }
@@ -595,16 +616,17 @@ fn inspect_body<'tcx>(
                         Vec::new()
                     };
                     destination.as_local().is_some()
-                        && inspect_call(
-                            tcx,
-                            env,
-                            func,
-                            args,
-                            policy,
-                            call_may_unwind(*unwind, may_unwind),
-                            &private,
-                            stack,
-                        )
+                        && (panic_message
+                            || inspect_call(
+                                tcx,
+                                env,
+                                func,
+                                args,
+                                policy,
+                                call_may_unwind(*unwind, may_unwind),
+                                &private,
+                                stack,
+                            ))
                 }
                 TerminatorKind::Drop { place, unwind, .. } => {
                     let ty = place.ty(&body.local_decls, tcx).ty;

@@ -121,9 +121,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             Some(matches!(proof, PredicateProof::Checked(result) if result.is_proved()))
         };
 
-        let array_exit = match init {
-            None => None,
-            Some(init) => Some(array::prove(
+        let prove_prefix = |init: &Property<'tcx>| {
+            array::prove(
                 self.graph,
                 target.header,
                 iterator,
@@ -134,7 +133,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 self.path_limit,
                 self.cache.budget,
                 export_exit,
-            )?),
+            )
+        };
+        let array_exit = match init {
+            Some(init) => Some(prove_prefix(init)?),
+            None if export_exit => array::returned_prefix(self.graph, iterator)
+                .and_then(|candidate| prove_prefix(&candidate)),
+            None => None,
         };
         set_start(&mut state, start);
         if !holds(&state)? {

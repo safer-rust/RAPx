@@ -10,7 +10,7 @@ use z3::ast::Ast as _;
 use crate::{
     analysis::dataflow::mir_effects::call_reborrows_without_writing,
     analysis::path::graph::ExactRange,
-    contract::loop_annotations::local_init_array,
+    contract::{ContractPlace, loop_annotations::local_init_array},
     def_ids::{intrinsic_api, type_ids},
     limit::{SCC_MAX_DEPTH, SCC_MAX_PATH_LEN},
 };
@@ -29,6 +29,46 @@ pub(super) struct ArrayInitProof<'tcx> {
     pub(super) write: BasicBlock,
     pub(super) paths: Vec<Vec<usize>>,
     pub(super) private_locations: FxHashSet<Location>,
+}
+
+/// A candidate for induction, never an entry assumption. Only the existing
+/// write and escape checks in `prove` can certify the initialized prefix.
+pub(super) fn returned_prefix<'tcx>(
+    graph: &PathGraph<'tcx>,
+    iterator: Local,
+) -> Option<Property<'tcx>> {
+    let body = graph.cfg.body();
+    let TyKind::Array(element, len) = body.return_ty().kind_ref() else {
+        return None;
+    };
+    if !element.is_ref() || !matches!(len.kind(), ConstKind::Param(_)) {
+        return None;
+    }
+    let array = body
+        .basic_blocks
+        .indices()
+        .filter_map(|block| {
+            let (id, _, dest, _) = call(body, block)?;
+            (graph.tcx().is_diagnostic_item(sym::maybe_uninit_uninit, id)
+                && local_init_array(body.local_decls[dest].ty) == Some((*element, *len)))
+            .then_some(dest)
+        })
+        .exactly_one()
+        .ok()?;
+    let place = |local: Local, fields| {
+        PropertyArg::Expr(ContractExpr::Place(ContractPlace::local(
+            local.as_usize(),
+            fields,
+        )))
+    };
+    Some(Property::new_atom(
+        PropertyKind::Init,
+        vec![
+            place(array, vec![]),
+            PropertyArg::Ty(*element),
+            place(iterator, vec![0]),
+        ],
+    ))
 }
 
 pub(super) fn prove<'tcx>(

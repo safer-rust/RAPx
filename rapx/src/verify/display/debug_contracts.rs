@@ -1,13 +1,17 @@
 //! Expanded contract display for `--debug-contracts`.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::contract::loop_annotations;
-use crate::contract::{
-    ContractExpr, PropertyArg, PropertyKind, render::display_expr_user_friendly,
-};
+use crate::contract::{PlaceBase, Property, PropertyKind};
 use crate::target_filter::TargetFilter;
 use itertools::Itertools;
 use rustc_hir::def_id::DefId;
-use rustc_middle::{mir::VarDebugInfoContents, ty::TyCtxt};
+use rustc_middle::ty::{ConstKind, Mutability, TyKind};
+use rustc_middle::{
+    mir::{BasicBlock, Body},
+    ty::TyCtxt,
+};
 
 use super::{
     dedup_compound_props, fmt_contract_expanded, fmt_ensures_clause, fmt_fn_path_with_generics,
@@ -27,24 +31,44 @@ pub(in crate::verify) fn print_contracts_debug<'tcx>(
     filter: TargetFilter<'_>,
     collector: &VerifyTargetCollector<'tcx>,
 ) {
-    ContractDebugPrinter { tcx }.print(&collector.function_attempts, &collector.trait_targets);
-    print_loop_annotations(tcx, filter, collector);
+    let loops = collect_loop_annotations(tcx, filter, collector);
+    ContractDebugPrinter { tcx, loops }
+        .print(&collector.function_attempts, &collector.trait_targets);
+}
+
+struct LoopDisplay {
+    shape: String,
+    details: Vec<String>,
+}
+
+/// Walk back from all back edges to this header. Dominance keeps an inner
+/// loop separate from its enclosing loop and excludes unreachable predecessors.
+fn loop_shape(body: &Body<'_>, header: BasicBlock) -> String {
+    let predecessors = body.basic_blocks.predecessors();
+    let dominators = body.basic_blocks.dominators();
+    let mut blocks = std::collections::BTreeSet::from([header]);
+    let mut pending = vec![header];
+    while let Some(block) = pending.pop() {
+        for &pred in &predecessors[block] {
+            if dominators.is_reachable(pred)
+                && dominators.dominates(header, pred)
+                && blocks.insert(pred)
+            {
+                pending.push(pred);
+            }
+        }
+    }
+    let nodes = blocks.iter().map(|bb| bb.as_usize()).join(",");
+    format!("{} ({nodes})", header.as_usize())
 }
 
 /// A loop can carry a source annotation even when its function has no verification target.
-fn print_loop_annotations<'tcx>(
+fn collect_loop_annotations<'tcx>(
     tcx: TyCtxt<'tcx>,
     filter: TargetFilter<'_>,
     collector: &VerifyTargetCollector<'tcx>,
-) {
-    let mut by_function = FxHashMap::default();
-    for attempt in &collector.function_attempts {
-        let target = &attempt.target;
-        by_function
-            .entry(target.def_id)
-            .or_insert_with(Vec::new)
-            .push(attempt);
-    }
+) -> FxHashMap<DefId, Vec<LoopDisplay>> {
+    let mut loops = FxHashMap::default();
     for owner in tcx.hir_crate_items(()).owners() {
         let def_id = owner.to_def_id();
         if !filter.matches(tcx, def_id) {
@@ -58,7 +82,6 @@ fn print_loop_annotations<'tcx>(
                 &extra
             }
         };
-        let attempts = by_function.remove(&def_id).unwrap_or_default();
         for (span, name, error) in &collected.errors {
             let loc = tcx.sess.source_map().span_to_diagnostic_string(*span);
             rap_warn!("invalid loop annotation at {loc}: rapx::loops::{name}: {error}");
@@ -68,16 +91,9 @@ fn print_loop_annotations<'tcx>(
             .iter()
             .sorted_by_key(|(_, c)| c[0].site.span.lo())
         {
-            let loc = tcx
-                .sess
-                .source_map()
-                .span_to_diagnostic_string(clauses[0].site.span);
-            let function = tcx.def_path_str(def_id);
-            rap_info!("loop annotations in {function} at {loc} (header {header:?})");
-            let index = collected.indices.get(&header);
-            let mut bindings = Vec::new();
-            let mut lengths = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-            for (i, annotation) in clauses.iter().enumerate() {
+            let body = tcx.optimized_mir(def_id);
+            let mut details = Vec::new();
+            for annotation in clauses {
                 // Preserve the written ranges, @loop_entry snapshots and empty exits.
                 let text = tcx
                     .sess
@@ -96,113 +112,27 @@ fn print_loop_annotations<'tcx>(
                             .join(", ");
                         format!("#[rapx::loops::{name}({args})]")
                     });
-                rap_info!("  {text}");
-
-                // Binding an array length changes only const parameter leaves.
-                // Keep the source names alongside the actual planned instances.
-                let operands = loop_operands(annotation);
-                for expr in &operands {
-                    if let ContractExpr::Place(place) = expr
-                        && place.projections.is_empty()
-                    {
-                        let local = place.base.to_local();
-                        let body = tcx.optimized_mir(def_id);
-                        let name = body
-                            .var_debug_info
-                            .iter()
-                            .find_map(|info| match info.value {
-                                VarDebugInfoContents::Place(p) if p.as_local() == Some(local) => {
-                                    Some(info.name.to_string())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| {
-                                display_expr_user_friendly(expr, tcx, None, Some(def_id))
-                            });
-                        bindings.push(format!("{name} = {local:?}"));
-                    }
-                }
-                for attempt in &attempts {
-                    if !matches!(attempt.kind, FunctionAttemptKind::ArrayLength { .. }) {
-                        continue;
-                    }
-                    let bound = &attempt.target.loop_annotations[&header][i];
-                    for (expr, value) in operands.iter().zip(loop_operands(bound)) {
-                        if let (ContractExpr::ConstParam { name, .. }, ContractExpr::Const(n)) =
-                            (expr, value)
-                        {
-                            lengths.entry(name).or_default().insert(*n);
-                        }
-                    }
-                }
+                details.push(text);
             }
-            if let Some(index) = index {
-                rap_info!(
-                    "  loop index at header: {} = {:?}.{} (next index)",
-                    index.name,
-                    index.iterator,
-                    index.field_name
-                );
-            }
-            if !bindings.is_empty() {
-                rap_info!(
-                    "  MIR bindings: {}",
-                    bindings.into_iter().unique().join(", ")
-                );
-            }
-            let symbolic = attempts
-                .iter()
-                .any(|a| matches!(a.kind, FunctionAttemptKind::SymbolicArrayLength { .. }));
-            for (name, values) in lengths {
-                let range = match (values.first(), values.last()) {
-                    (Some(lo), Some(hi)) if lo < hi && hi - lo == (values.len() - 1) as u128 => {
-                        format!("{lo}..={hi}")
-                    }
-                    _ => values.iter().join(", "),
-                };
-                if symbolic {
-                    rap_info!("  array length {name}: symbolic first, fallback values {range}");
-                } else {
-                    rap_info!("  array length {name}: concrete values {range}");
-                }
-            }
+            loops
+                .entry(def_id)
+                .or_insert_with(Vec::new)
+                .push(LoopDisplay {
+                    shape: loop_shape(body, header),
+                    details,
+                });
         }
     }
-}
-
-fn loop_operands<'a, 'tcx>(
-    annotation: &'a loop_annotations::LoopAnnotation<'tcx>,
-) -> Vec<&'a ContractExpr<'tcx>> {
-    fn collect<'a, 'tcx>(expr: &'a ContractExpr<'tcx>, out: &mut Vec<&'a ContractExpr<'tcx>>) {
-        if let ContractExpr::Binary { lhs, rhs, .. } = expr {
-            collect(lhs, out);
-            collect(rhs, out);
-        } else {
-            out.push(expr);
-        }
-    }
-    let mut out = Vec::new();
-    for arg in annotation.properties.iter().flat_map(|p| p.args()) {
-        match arg {
-            PropertyArg::Expr(expr) => collect(expr, &mut out),
-            PropertyArg::Predicates(predicates) => {
-                for pred in predicates {
-                    collect(&pred.lhs, &mut out);
-                    collect(&pred.rhs, &mut out);
-                }
-            }
-            _ => {}
-        }
-    }
-    out
+    loops
 }
 
 struct ContractDebugPrinter<'tcx> {
     tcx: TyCtxt<'tcx>,
+    loops: FxHashMap<DefId, Vec<LoopDisplay>>,
 }
 
 impl<'tcx> ContractDebugPrinter<'tcx> {
-    fn print(&self, attempts: &[FunctionAttempt<'tcx>], trait_targets: &[TraitEnsurance<'tcx>]) {
+    fn print(mut self, attempts: &[FunctionAttempt<'tcx>], trait_targets: &[TraitEnsurance<'tcx>]) {
         rap_info!("{:=<1$}", "", 76);
         rap_info!("[rapx::debug-contracts] Expanded Contract Assertions");
         rap_info!("{:=<1$}", "", 76);
@@ -211,8 +141,21 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         let mut struct_groups: FxHashMap<DefId, Vec<&FunctionTarget<'tcx>>> = FxHashMap::default();
         let mut free_targets: Vec<&FunctionTarget<'tcx>> = Vec::new();
 
+        // Callee contracts are collected from the definition. Retain distinct
+        // caller contracts when a type or length changes their meaning.
+        let mut arrays = crate::compat::FxHashSet::default();
         for attempt in attempts {
             let target = &attempt.target;
+            if matches!(
+                attempt.kind,
+                FunctionAttemptKind::SymbolicArrayLength { .. }
+                    | FunctionAttemptKind::ArrayLength { .. }
+            ) {
+                let caller = self.caller_contracts(target).collect_vec();
+                if !arrays.insert((target.def_id, caller)) {
+                    continue;
+                }
+            }
             if let Some(sid) = target.owner_struct_def_id {
                 struct_groups.entry(sid).or_default().push(target);
             } else {
@@ -270,6 +213,17 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
 
         for target in &free_targets {
             self.print_target_contracts(target, "- ", "  ");
+        }
+
+        // Annotated functions can have no verification attempt.
+        for (&def_id, loops) in self
+            .loops
+            .iter()
+            .sorted_by_key(|(id, _)| self.tcx.def_path_str(**id))
+        {
+            self.print_method_header(def_id, "- ", "  ");
+            self.print_loops("  ", loops);
+            rap_info!("");
         }
 
         let mut traits = trait_targets.iter().collect::<Vec<_>>();
@@ -342,17 +296,46 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         self.tcx.fn_sig(def_id).skip_binder().safety() == rustc_hir::Safety::Unsafe
     }
 
+    fn caller_contracts<'a>(
+        &self,
+        target: &'a FunctionTarget<'tcx>,
+    ) -> impl Iterator<Item = &'a Property<'tcx>> {
+        let array = self.reference_array_return(target.def_id).is_some();
+        target.caller_requires.iter().filter(move |p| {
+            p.kind() != Some(PropertyKind::Unknown)
+                && !(array
+                    && matches!(
+                        p.kind(),
+                        Some(PropertyKind::Alive | PropertyKind::NonOverlap)
+                    )
+                    && p.target_place()
+                        .is_some_and(|place| place.base == PlaceBase::Return))
+        })
+    }
+
     fn has_caller_contracts(&self, target: &FunctionTarget<'tcx>, is_unsafe_fn: bool) -> bool {
-        is_unsafe_fn
-            && target
-                .caller_requires
-                .iter()
-                .any(|p| p.kind() != Some(PropertyKind::Unknown))
+        is_unsafe_fn && self.caller_contracts(target).next().is_some()
+    }
+
+    fn reference_array_return(&self, def_id: DefId) -> Option<(rustc_span::Symbol, bool)> {
+        let output = self.tcx.fn_sig(def_id).skip_binder().output().skip_binder();
+        let TyKind::Array(element, length) = output.kind_ref() else {
+            return None;
+        };
+        let ConstKind::Param(param) = length.kind() else {
+            return None;
+        };
+        let TyKind::Ref(_, _, mutability) = element.kind_ref() else {
+            return None;
+        };
+        Some((param.name, *mutability == Mutability::Mut))
     }
 
     fn has_printable_contracts(&self, target: &FunctionTarget<'tcx>) -> bool {
         let is_unsafe_fn = self.is_unsafe_fn(target.def_id);
-        self.has_caller_contracts(target, is_unsafe_fn)
+        self.loops.contains_key(&target.def_id)
+            || self.has_caller_contracts(target, is_unsafe_fn)
+            || self.reference_array_return(target.def_id).is_some()
             || target.callee_requires.values().any(|c| {
                 c.properties
                     .iter()
@@ -368,18 +351,49 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         }
     }
 
+    fn print_method_header(&self, def_id: DefId, branch: &str, cont: &str) {
+        use rustc_hir::def::DefKind;
+        if !matches!(self.tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+            rap_info!("{branch} {}", self.tcx.def_path_str(def_id));
+            return;
+        }
+        let (arg_names_typed, ret_ty) = self.resolve_arg_names_with_types(def_id);
+        let target_path = fmt_fn_path_with_generics(self.tcx, def_id);
+        let short_name = short_fn_name(self.tcx, def_id);
+        let fn_display = fmt_fn_with_params(&target_path, &arg_names_typed, ret_ty.as_deref());
+        let header = format!("--- method: {short_name}");
+        let dashes = 72usize.saturating_sub(header.len());
+        rap_info!("{branch} {header} {}", "-".repeat(dashes));
+        rap_info!("{cont}  {fn_display}");
+    }
+
+    fn print_loops(&self, cont: &str, loops: &[LoopDisplay]) {
+        rap_info!("{cont}  [Loop Annotations]:");
+        for (i, item) in loops.iter().enumerate() {
+            let (branch, indent) = if i + 1 == loops.len() {
+                ("`-", "  ")
+            } else {
+                ("|-", "| ")
+            };
+            rap_info!("{cont}  {branch} Loop {}", item.shape);
+            for (j, detail) in item.details.iter().enumerate() {
+                let child = if j + 1 == item.details.len() {
+                    "`-"
+                } else {
+                    "|-"
+                };
+                rap_info!("{cont}  {indent}{child} {detail}");
+            }
+        }
+    }
+
     fn print_target_contracts(
-        &self,
+        &mut self,
         target: &FunctionTarget<'tcx>,
         branch: &str,
         cont: &str,
     ) -> bool {
-        let (arg_names_typed, ret_ty) = self.resolve_arg_names_with_types(target.def_id);
         let is_unsafe_fn = self.is_unsafe_fn(target.def_id);
-
-        let target_path = fmt_fn_path_with_generics(self.tcx, target.def_id);
-        let short_name = short_fn_name(self.tcx, target.def_id);
-
         let has_caller = self.has_caller_contracts(target, is_unsafe_fn);
         let mut callee_ids: Vec<_> = target.callee_requires.keys().copied().collect();
         callee_ids.retain(|did| {
@@ -392,25 +406,18 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         callee_ids.sort_by_key(|did| self.tcx.def_path_str(*did));
         let has_callees = !callee_ids.is_empty();
 
-        if !has_caller && !has_callees {
+        let returned = self.reference_array_return(target.def_id);
+        let loops = self.loops.remove(&target.def_id);
+        if !has_caller && !has_callees && returned.is_none() && loops.is_none() {
             return false;
         }
 
-        let fn_display = fmt_fn_with_params(&target_path, &arg_names_typed, ret_ty.as_deref());
-        let header = format!("--- method: {short_name}");
-        let dashes = 72usize.saturating_sub(header.len());
-        rap_info!("{branch} {header} {}", "-".repeat(dashes));
-        rap_info!("{cont}  {fn_display}");
+        self.print_method_header(target.def_id, branch, cont);
 
         // Caller Contracts (only for unsafe functions)
         if has_caller {
             rap_info!("{cont}  [Caller Contracts]:");
-            let caller_props = dedup_compound_props(
-                target
-                    .caller_requires
-                    .iter()
-                    .filter(|p| p.kind() != Some(PropertyKind::Unknown)),
-            );
+            let caller_props = dedup_compound_props(self.caller_contracts(target));
             for (pi, property) in caller_props.iter().enumerate() {
                 let is_last = pi + 1 == caller_props.len();
                 let pbranch = if is_last { "`-" } else { "|-" };
@@ -422,8 +429,13 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
                 );
                 self.print_contract_lines(&format!("{cont}  "), pbranch, &call, &meaning);
             }
-            if !has_callees {
-                rap_info!("");
+        }
+        if let Some((length, exclusive)) = returned {
+            rap_info!("{cont}  [Return Invariants]:");
+            let branch = if exclusive { "|-" } else { "`-" };
+            rap_info!("{cont}  {branch} Alive(return[i]) for i in 0..{length}");
+            if exclusive {
+                rap_info!("{cont}  `- NonOverlap(return)");
             }
         }
 
@@ -462,6 +474,9 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
             }
         }
 
+        if let Some(loops) = loops {
+            self.print_loops(cont, &loops);
+        }
         rap_info!("");
         true
     }

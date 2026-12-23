@@ -400,7 +400,17 @@ impl<'tcx> VerifyDriver<'tcx> {
         while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {
             let budget = TargetTimeBudget::new(self.config.target_timeout);
             let task = Task::start(self.tcx, def_id, "preparing");
-            rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
+            let instance = match kind {
+                FunctionAttemptKind::ArrayLength {
+                    parameter, length, ..
+                } => {
+                    format!(" ({parameter} = {length})")
+                }
+                _ => String::new(),
+            };
+            rap_info!(
+                "[rapx::verify] [{progress}/{target_count}] Verifying {target_path}{instance}"
+            );
             let mut proved = false;
             let contract_first = matches!(kind, FunctionAttemptKind::ContractFirst);
             // Try all index types and lengths together before specializing either.
@@ -541,7 +551,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                             }
                         }
                         FunctionAttemptKind::Monomorphized => verdict.limits.mono_limited = true,
-                        FunctionAttemptKind::ArrayLength { type_limited } => {
+                        FunctionAttemptKind::ArrayLength { type_limited, .. } => {
                             verdict.limits.array_length_limited = true;
                             verdict.limits.mono_limited |= type_limited;
                         }
@@ -564,7 +574,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 }
             }
             rap_info!(
-                "[rapx::verify] [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
+                "[rapx::verify] [{progress}/{target_count}] Finished {target_path}{instance} ({:.2}s)",
                 budget.elapsed().as_secs_f64()
             );
             if proved {

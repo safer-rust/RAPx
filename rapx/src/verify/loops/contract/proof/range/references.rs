@@ -1,6 +1,6 @@
 //! Prove the reference elements of a private array moved directly to the return place.
 
-use rustc_middle::mir::RETURN_PLACE;
+use rustc_middle::mir::{AssertKind, CastKind, RETURN_PLACE};
 use rustc_middle::ty::{EarlyBinder, Mutability, Ty, TyCtxt};
 use z3::{SatResult, Solver};
 
@@ -406,20 +406,28 @@ fn isolated_element_borrow<'tcx>(
     }
     uses.locals.extend([slice, raw_slice]);
     uses.locations.insert(raw);
+    let checks = pointer_check_statements(body, pointer);
+    uses.locations.extend(checks.iter().copied());
     uses.visit_body(body);
     if uses.escapes {
         return None;
     }
 
     let confined = body.basic_blocks.iter_enumerated().all(|(block, data)| {
-        if data.statements.iter().any(|statement| {
-            matches!(&statement.kind, StatementKind::Assign(assign) if matches!(&assign.1,
-                Rvalue::Cast(kind, _, _) if !matches!(kind,
-                    rustc_middle::mir::CastKind::IntToInt
-                    | rustc_middle::mir::CastKind::PtrToPtr
-                    | rustc_middle::mir::CastKind::PointerCoercion(..))))
-        }) {
-            return false;
+        for (statement_index, statement) in data.statements.iter().enumerate() {
+            if let StatementKind::Assign(assign) = &statement.kind
+                && let Rvalue::Cast(kind, _, _) = &assign.1
+                && !matches!(
+                    kind,
+                    CastKind::IntToInt | CastKind::PtrToPtr | CastKind::PointerCoercion(..)
+                )
+                && !checks.contains(&Location {
+                    block,
+                    statement_index,
+                })
+            {
+                return false;
+            }
         }
         let TerminatorKind::Call { func, args, .. } = &data.rapx_terminator().kind else {
             return true;
@@ -435,6 +443,81 @@ fn isolated_element_borrow<'tcx>(
             )
     });
     confined.then_some(borrow)
+}
+
+/// Debug MIR casts the pointer to *const () and then to usize for these
+/// assertions. Admit only a closed chain of private temporaries from that
+/// pointer to the assertion. The assertion itself supplies no proof facts.
+fn pointer_check_statements(body: &Body<'_>, pointer: Local) -> FxHashSet<Location> {
+    let mut checks = PrivateIterator::default();
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        let TerminatorKind::Assert { msg, cond, .. } = &data.rapx_terminator().kind else {
+            continue;
+        };
+        if !matches!(
+            &**msg,
+            AssertKind::MisalignedPointerDereference { .. }
+                | AssertKind::NullPointerDereference
+                | AssertKind::NullReferenceConstructed
+        ) {
+            continue;
+        }
+        let Some(condition) = cond.place().and_then(|p| p.as_local()) else {
+            continue;
+        };
+        let mut needed = FxHashSet::default();
+        needed.insert(condition);
+        let mut temps = PrivateIterator::default();
+        for (statement_index, statement) in data.statements.iter().enumerate().rev() {
+            let StatementKind::Assign(assign) = &statement.kind else {
+                continue;
+            };
+            let Some(dest) = assign.0.as_local() else {
+                continue;
+            };
+            if !needed.contains(&dest) || dest == pointer {
+                continue;
+            }
+            let inputs = match &assign.1 {
+                Rvalue::BinaryOp(_, operands) => [Some(&operands.0), Some(&operands.1)],
+                Rvalue::UnaryOp(_, operand) => [Some(operand), None],
+                Rvalue::Cast(CastKind::Transmute, operand, ty) if ty.is_usize() => {
+                    [Some(operand), None]
+                }
+                Rvalue::Cast(CastKind::PtrToPtr, operand, _)
+                    if operand.place().and_then(|p| p.as_local()) == Some(pointer) =>
+                {
+                    [Some(operand), None]
+                }
+                _ => break,
+            };
+            needed.remove(&dest);
+            for op in inputs.into_iter().flatten() {
+                if let Some(place) = op.place() {
+                    if !place.projection.is_empty() {
+                        return FxHashSet::default();
+                    }
+                    needed.insert(place.local);
+                }
+            }
+            temps.locals.insert(dest);
+            temps.locations.insert(Location {
+                block,
+                statement_index,
+            });
+        }
+        if needed.len() == 1 && needed.contains(&pointer) {
+            checks.locals.extend(temps.locals);
+            checks.locations.extend(temps.locations);
+            checks.locations.insert(array::terminator(body, block));
+        }
+    }
+    checks.visit_body(body);
+    if checks.escapes {
+        FxHashSet::default()
+    } else {
+        checks.locations
+    }
 }
 
 /// Every returning path moves the initialized array unchanged after assume_init.

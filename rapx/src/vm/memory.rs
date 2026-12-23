@@ -1780,7 +1780,11 @@ impl<'tcx> VmExecutor<'tcx> {
             .term_caches
             .sizes
             .insert(ty, s.clone());
-        if mir_utils::frozen_non_zst_param(self.tcx, self.path_state.current_frame.typing_owner(), ty) {
+        if mir_utils::frozen_non_zst_param(
+            self.tcx,
+            self.path_state.current_frame.typing_owner(),
+            ty,
+        ) {
             self.push_path_constraint(s.gt(0));
         } else {
             self.push_path_constraint(s.ge(0));

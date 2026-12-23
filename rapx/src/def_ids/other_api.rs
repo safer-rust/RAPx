@@ -169,6 +169,10 @@ pub(crate) fn shared_owner_raw_arg(tcx: TyCtxt<'_>, did: DefId) -> Option<usize>
         .position(|ty| matches!(ty.kind(), TyKind::RawPtr(..)))
 }
 
+pub(crate) fn is_panic_nounwind_fmt(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    super::std_definition_path(tcx, id).as_deref() == Some("core::panicking::panic_nounwind_fmt")
+}
+
 /// Identify standard-library UB and precondition checks. The path builder
 /// skips their costly MIR, while the VM handles them as check calls.
 pub fn is_ub_check(tcx: TyCtxt<'_>, callee: DefId) -> bool {

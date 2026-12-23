@@ -132,6 +132,8 @@ pub(super) enum FunctionAttemptKind {
         fallbacks: usize,
     },
     ArrayLength {
+        parameter: rustc_span::Symbol,
+        length: usize,
         type_limited: bool,
     },
 }
@@ -1053,8 +1055,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 self.tcx.optimized_mir(def_id).return_ty(),
             );
         if !defer_arrays
-            && let Some(attempts) =
-                self.array_attempts(def_id, plan != GenericDispatch::Abstract)
+            && let Some(attempts) = self.array_attempts(def_id, plan != GenericDispatch::Abstract)
         {
             return attempts;
         }
@@ -1143,6 +1144,8 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             concrete.push(FunctionAttempt {
                                 target,
                                 kind: FunctionAttemptKind::ArrayLength {
+                                    parameter: param.name,
+                                    length,
                                     type_limited: has_type_params,
                                 },
                             });

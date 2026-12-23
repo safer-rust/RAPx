@@ -86,17 +86,31 @@ fn loop_annotations_by_header() {
     ];
     let output = run_loop_case("count_up_and_down", &args);
     // The first loop has two invariant predicates, the second has one.
-    let heads: Vec<_> = output
-        .split("loop annotations in ")
-        .filter(|s| s.starts_with("count_up_and_down at "))
-        .collect();
+    assert_contain(&output, "method: count_up_and_down");
+    assert_eq!(output.matches("[Loop Annotations]").count(), 1, "{output}");
+    assert_contain(&output, "|- Loop ");
+    assert_contain(&output, "`- Loop ");
+    let heads: Vec<_> = output.split("- Loop ").skip(1).collect();
     assert_eq!(heads.len(), 2, "{output}");
-    assert_contain(heads[0], "rapx::loops::invariant(0 <= i, ValidNum(i <= limit))");
-    assert_contain(heads[0], "MIR bindings: i = _");
-    assert_contain(heads[0], "limit = _");
+    let mut seen = std::collections::HashSet::new();
+    for head in &heads {
+        let shape = head.lines().next().unwrap();
+        let (header, nodes) = shape.strip_suffix(')').unwrap().split_once(" (").unwrap();
+        let header = header.parse::<usize>().unwrap();
+        let blocks: Vec<_> = nodes
+            .split(',')
+            .map(|n| n.parse::<usize>().unwrap())
+            .collect();
+        assert!(blocks.contains(&header), "{head}");
+        assert!(blocks.windows(2).all(|pair| pair[0] < pair[1]), "{head}");
+        // These two sequential loops have disjoint sets of basic blocks.
+        assert!(blocks.into_iter().all(|bb| seen.insert(bb)), "{output}");
+    }
+    assert_contain(
+        heads[0],
+        "rapx::loops::invariant(0 <= i, ValidNum(i <= limit))",
+    );
     assert_contain(heads[1], "rapx::loops::invariant(i >= 0)");
-    assert_contain(heads[1], "MIR bindings: i = _");
-    assert_not_contain(heads[1], "limit = _");
 
     let exchange = run_loop_case("exact_loop_exit", &args);
     assert_contain(&exchange, "Mem(x, 0..i) == Mem(y, 0..i)@loop_entry");
@@ -148,9 +162,10 @@ fn loop_invariant_init_operands() {
         ],
     );
     assert_not_contain(&output, "invalid loop annotation");
-    assert_contain(&output, "loop annotations in initialize at ");
+    assert_contain(&output, "method: initialize");
+    assert_contain(&output, "[Loop Annotations]");
     assert_contain(&output, "Init(buf, u32, _i)");
-    assert_contain(&output, "MIR bindings: buf = _1");
+    assert_not_contain(&output, "MIR bindings:");
 }
 
 #[test]
@@ -321,21 +336,52 @@ fn loop_invariant_disjoint_indices() {
         ],
     );
     assert_not_contain(&output, "invalid loop annotation");
-    assert_contain(&output, "loop annotations in get_disjoint_unchecked_mut");
     assert_not_contain(&output, VERIFY_SUMMARY);
-    assert_contain(&output, "(header bb");
     assert_contain(&output, "rapx::loops::invariant(i <= N)");
-    assert_contain(&output, "loop index at header: i = _");
-    assert_contain(&output, ".start (next index)");
-    assert_contain(&output, "array length N: concrete values 0..=2");
-    assert_not_contain(&output, "fallback values");
     assert_not_contain(&output, "operands:");
 
     let default = run_loop_case(
         "get_disjoint_unchecked_mut",
         &["verify", "--mode", "targeted", "--debug-contracts"],
     );
-    assert_contain(&default, "array length N: symbolic first, fallback values 0..=10");
+    for report in [&default, &output] {
+        for line in [
+            "method: get_disjoint_unchecked_mut",
+            "Alive(return[i]) for i in 0..N",
+            "NonOverlap(return)",
+            "[Unsafe Callees]",
+            "[Loop Annotations]",
+            "`- Loop ",
+        ] {
+            assert_eq!(report.matches(line).count(), 1, "{report}");
+        }
+        let (_, after_callees) = report.split_once("[Unsafe Callees]").unwrap();
+        assert_contain(after_callees, "[Loop Annotations]");
+        assert_not_contain(after_callees, "MIR blocks:");
+        assert_not_contain(after_callees, "header bb");
+        assert_not_contain(report, "loop annotations in ");
+        assert_not_contain(report, "loop index at header:");
+        assert_not_contain(report, "array length N:");
+        assert_not_contain(report, "fallback values");
+        assert_not_contain(report, "Alive(0)");
+    }
+}
+
+#[test]
+fn loop_disjoint_indices_symbolic_return() {
+    let output = run_loop_case("get_disjoint_unchecked_mut", LOOP_VERIFY_TARGETED);
+    assert_function_result(&output, "get_disjoint_unchecked_mut", "SOUND");
+    assert_contain(&output, "symbolic reference array");
+    assert_contain(&output, "initialized array prefix");
+    assert_contain(&output, "NonOverlap | Proved");
+    assert_contain(&output, "Assumed or unproved loop contracts: none");
+    assert_eq!(
+        output
+            .matches("Verifying get_disjoint_unchecked_mut")
+            .count(),
+        1,
+        "{output}"
+    );
 }
 
 #[test]
@@ -349,6 +395,12 @@ fn loop_invariant_symbolic_range() {
         "get_disjoint_unchecked_mut",
         "LIKELY SOUND (with loop bound, array length limit)",
     );
+    for n in 0..=2 {
+        assert_contain(
+            &output,
+            &format!("Verifying get_disjoint_unchecked_mut (N = {n})"),
+        );
+    }
     // All concrete lengths contribute a single verdict. The invariant is proved.
     let (_, summary) = output.split_once(VERIFY_SUMMARY).unwrap();
     assert_contain(

@@ -36,7 +36,10 @@ impl PropertyChecker {
             let Property::Atom(atom) = disjunct else {
                 return None;
             };
-            if matches!(atom.kind, PropertyKind::IndexInBound | PropertyKind::IndicesDisjoint) {
+            if matches!(
+                atom.kind,
+                PropertyKind::IndexInBound | PropertyKind::IndicesDisjoint
+            ) {
                 disjuncts.push(vm_state.index_contract_condition(disjunct, Some(query))?);
                 continue;
             }

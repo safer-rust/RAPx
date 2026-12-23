@@ -30,15 +30,13 @@ use syn::Expr;
 pub(crate) struct CollectedLoops<'tcx> {
     pub by_header: LoopAnnotations<'tcx>,
     pub errors: Vec<(Span, LoopAnnotationKind, String)>,
-    pub indices: FxHashMap<BasicBlock, LoopIndex>,
 }
 
 /// The iterator field that supplies a named index at the loop head.
-pub(crate) struct LoopIndex {
-    pub name: Symbol,
-    pub iterator: Local,
-    pub field: usize,
-    pub field_name: Symbol,
+struct LoopIndex {
+    name: Symbol,
+    iterator: Local,
+    field: usize,
 }
 
 struct LoopHead<'hir> {
@@ -228,9 +226,6 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                 }
                 Err(err) => result.errors.push((span, name, err)),
             }
-        }
-        if let Some(index) = head.index {
-            result.indices.insert(header, index);
         }
     }
     for (span, ..) in breaks.into_values().flatten() {
@@ -788,7 +783,6 @@ fn loop_index<'tcx>(
         name,
         iterator,
         field,
-        field_name: def.name,
     })
 }
 

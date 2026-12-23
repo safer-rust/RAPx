@@ -233,7 +233,11 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
             match property.args().first().and_then(PropertyArg::expr) {
                 Some(ContractExpr::IndexAccess { slice, index }) => {
                     let (s, i) = fmt_index_access(slice, index, tcx, struct_def_id, fn_def_id);
-                    format!("0 <= {i} < {s}.len()")
+                    if matches!(property.args().first(), Some(PropertyArg::ForEach(_))) {
+                        format!("for each index in {i}, the selected range is within {s}")
+                    } else {
+                        format!("0 <= {i} < {s}.len()")
+                    }
                 }
                 Some(ContractExpr::Place(place)) => {
                     let ptr = place.display_user_friendly(tcx, struct_def_id, fn_def_id);
