@@ -15,15 +15,21 @@ fn slice_postcond_verify() {
     // A concrete `[T]` result is checked over its whole length.
     let sub = block("Sub");
     assert_contain(&sub, "InBound | Proved");
+    assert_contain(&sub, "SliceOffset | Proved");
     assert_contain(&sub, "result: SOUND");
     let sub_long = block("SubLong");
     assert_contain(&sub_long, "InBound | Failed");
+    assert_contain(&sub_long, "SliceOffset | Failed");
     assert_contain(&sub_long, "result: UNSOUND");
     // `Self::Output` comes from the trait, however the impl spells its return type.
     let at = block("At");
     assert_contain(&at, "InBound(return, T)");
     assert_contain(&at, "InBound | Proved");
     assert_contain(&at, "result: SOUND");
+    let different = block("Different");
+    assert_contain(&different, "Size(u32, 1)");
+    assert_contain(&different, "Size | Failed");
+    assert_contain(&different, "result: UNSOUND");
     // `InBound(s, r)` bounds the end of the range `r`.
     assert_function_result(&output, "range_deref", "SOUND");
 }
@@ -48,14 +54,14 @@ fn slice_index_generic_verify() {
     assert_contain(raw, "Align | Unknown");
 }
 
-// Trait Object Inline
+// An open safe trait can have downstream implementations, even if only
+// one local implementation or a default body is visible.
 #[test]
 fn trait_obj_inline_default_limit() {
     let output = run_with_args("verify_units/trait_resolution/trait_obj_inline_01", CMD_VERIFY_TARGETED);
-    // Single-implementor trait: inlined, so the sole impl's `dangling()` pointer
-    // proves NonNull.
-    assert_function_result(&output, "single_impl_sound", "LIKELY SOUND (with mono limit)");
-    assert_function_result(&output, "multi_impl_truncated", "LIKELY SOUND (with mono limit)");
+    assert_function_result(&output, "single_impl", "UNKNOWN");
+    assert_function_result(&output, "multi_impl", "UNKNOWN");
+    assert_not_contain(&output, "mono limit");
 }
 
 #[test]
@@ -64,29 +70,61 @@ fn trait_obj_inline_limit_four() {
         "verify_units/trait_resolution/trait_obj_inline_01",
         &["verify", "--mode", "targeted", "--trait-impl-limit", "4"],
     );
-    // All four impls inlined: `Dd`'s null pointer now fails NonNull.
-    assert_function_result(&output, "multi_impl_truncated", "UNSOUND");
-    let typed = extract_block_after(&output, "function: typed_trait_argument");
-    assert_contain(typed, "result: LIKELY SOUND (with mono limit)");
-    let default_method = extract_block_after(&output, "function: default_method_dispatch");
-    assert_contain(default_method, "result: LIKELY SOUND (with mono limit)");
-    let unresolved_default = extract_block_after(&output, "function: unresolved_default_dispatch");
-    assert_contain(unresolved_default, "result: LIKELY SOUND (with mono limit)");
+    for name in ["multi_impl", "typed_trait_argument", "default_method_dispatch", "unresolved_default_dispatch"] {
+        assert_function_result(&output, name, "UNKNOWN");
+    }
+    assert_not_contain(&output, "mono limit");
 }
 
-// Generic Monomorphization
 #[test]
 fn generic_mono() {
     let output = run_with_args(
         "verify_units/trait_resolution/generic_mono_01",
         &["verify", "--mode", "targeted", "--trait-impl-limit", "2"],
     );
-    // The generic caller is monomorphized per impl and merged into one report:
-    //   I = Dangling -> inlined `dangling()` -> NonNull Proved
-    //   I = Null     -> inlined `null()`     -> NonNull Failed
-    // so the merged verdict is UNSOUND (a generic function must be sound for
-    // every impl).
+    // An unsafe trait without a contract still enumerates both implementations.
     assert_function_result(&output, "generic_ptr", "UNSOUND");
-    let block = extract_block_after(&output, "function: generic_known_impl");
-    assert_contain(block, "result: LIKELY SOUND (with mono limit)");
+    assert_function_result(&output, "generic_known_impl", "UNKNOWN");
+}
+
+#[test]
+fn trait_contract_first() {
+    let output = run_with_args("verify_units/trait_resolution/contract_first", CMD_VERIFY_TARGETED);
+    for name in [
+        "accepted", "not_rejected", "explicit_guards", "generic", "dynamic", "guarded",
+        "numeric", "abstract_ptr", "with_array",
+    ] {
+        assert_function_result(&output, name, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_not_contain(block, "mono limit");
+    }
+    for name in ["open_generic", "open_dynamic", "clone_may_change", "possible_write", "interior_write"] {
+        assert_function_result(&output, name, "UNKNOWN");
+        assert_not_contain(extract_block_after(&output, &format!("function: {name}")), "mono limit");
+    }
+    assert_unproved(&output, "open_concrete", "NonNull");
+    assert_function_result(&output, "open_checked", "SOUND");
+    assert_function_result(&output, "checked_write", "SOUND");
+    assert_function_result(&output, "clone_opaque", "SOUND");
+    for name in ["range_endpoints", "guarded_bound", "reference_result"] {
+        assert_function_result(&output, name, "SOUND");
+        assert_not_contain(extract_block_after(&output, &format!("function: {name}")), "mono limit");
+    }
+    assert_function_result(&output, "unchecked_bound", "UNKNOWN");
+    assert_unproved(&output, "wrong_branch", "ValidNum");
+    assert_unproved(&output, "missing_guard", "NonNull");
+    assert_unproved(&output, "mutable_input", "ValidNum");
+    assert_function_result(&output, "dynamic_fallback", "LIKELY SOUND (with mono limit)");
+    assert_function_result(&output, "insufficient", "LIKELY SOUND (with mono limit)");
+    // Specializing S still permits a proof for every array length.
+    assert_function_result(&output, "array_fallback", "LIKELY SOUND (with mono limit)");
+    let bounded = run_with_args(
+        "verify_units/trait_resolution/contract_first",
+        &["verify", "--mode", "targeted", "--array-length-limit", "2"],
+    );
+    assert_function_result(
+        &bounded,
+        "array_fallback",
+        "LIKELY SOUND (with mono limit, array length limit)",
+    );
 }

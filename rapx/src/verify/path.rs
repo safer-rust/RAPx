@@ -537,7 +537,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         let cursor_invariants = generalize_cursor_lengths
             && clauses
                 .clone()
-                .all(|clause| clause.name == LoopAnnotationKind::Invariant)
+                .all(|clause| clause.site.name == LoopAnnotationKind::Invariant)
             && facts.clone().all(|fact| {
                 matches!(
                     fact.kind(),
@@ -559,22 +559,27 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         let mut generalized_length = false;
         let body = if self.call_index.has_body_override(entry) {
             let instance = self.call_index.instance_at(entry)?;
-            for (index, arg) in instance.args.iter().enumerate() {
-                if let Some(ty) = arg.as_type()
-                    && ty.has_param()
-                    && !matches!(ty.kind(), rustc_middle::ty::TyKind::Param(param)
-                        if param.index as usize == index
-                            && param.name == tcx.generics_of(def_id).param_at(index, tcx).name)
-                {
-                    return None;
-                }
-            }
             let mut proof_args: Vec<_> = instance.args.iter().collect();
             for (index, arg) in instance.args.iter().enumerate() {
+                let declared = tcx.generics_of(def_id).param_at(index, tcx);
+                if let Some(ty) = arg.as_type()
+                    && ty.has_param()
+                {
+                    let rustc_middle::ty::TyKind::Param(param) = ty.kind() else {
+                        return None;
+                    };
+                    if param.index as usize != index || param.name != declared.name {
+                        // Prove cursor facts over the callee's own type parameter.
+                        // Only bare parameters can be generalized this way.
+                        if !cursor_invariants {
+                            return None;
+                        }
+                        proof_args[index] = tcx.mk_param_from_def(declared);
+                    }
+                }
                 let Some(value) = arg.as_const() else {
                     continue;
                 };
-                let declared = tcx.generics_of(def_id).param_at(index, tcx);
                 let used_in_contracts = annotations
                     .by_header
                     .values()

@@ -18,8 +18,8 @@ use crate::compat::TyKindRef as _;
 use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
-    ensures::{EnsuresClause, get_trait_method_ensures},
-    loop_annotations::{self, CollectedLoops, LoopAnnotations},
+    loop_annotations::{CollectedLoops, LoopAnnotations},
+    registry::ContractRegistry,
     resolve::int_type_min_max,
     type_invariants::build_type_invariants_for_fn_params,
 };
@@ -67,8 +67,7 @@ use crate::util::mir_utils::{
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, collect_unsafe_callsites};
 
 use crate::contract::annotation::{
-    bind_alive_regions, function_has_rapx_struct_invariant, get_call_requires_from_annotation,
-    get_struct_invariants_from_annotation,
+    bind_alive_regions, function_has_rapx_struct_invariant, get_struct_invariants_from_annotation,
 };
 use crate::contract::attr::CollectedProperties;
 
@@ -125,6 +124,7 @@ pub(crate) struct FunctionTarget<'tcx> {
 /// How a function body was selected for a verification attempt.
 #[derive(Clone, Copy)]
 pub(super) enum FunctionAttemptKind {
+    ContractFirst,
     Generic,
     Monomorphized,
     SymbolicArrayLength {
@@ -444,20 +444,6 @@ fn rebind_base<'tcx>(
     }
 }
 
-fn declared_requires_from_cache<'a, 'tcx>(
-    tcx: TyCtxt<'tcx>,
-    cache: &'a mut HashMap<DefId, CollectedProperties<'tcx>>,
-    def_id: DefId,
-) -> &'a CollectedProperties<'tcx> {
-    cache.entry(def_id).or_insert_with(|| {
-        let collected = get_call_requires_from_annotation(tcx, def_id);
-        for diagnostic in &collected.diagnostics {
-            rap_error!("{}", diagnostic.display(tcx));
-        }
-        collected
-    })
-}
-
 /// Collect preconditions inherited through an unsafe callee's call chain.
 ///
 /// For an unannotated wrapper, inspect its unsafe calls and rebind their
@@ -467,7 +453,7 @@ fn declared_requires_from_cache<'a, 'tcx>(
 /// `visited` tracks the active recursion path and prevents cycles.
 fn resolve_chain_contracts<'tcx>(
     tcx: TyCtxt<'tcx>,
-    declared: &mut HashMap<DefId, CollectedProperties<'tcx>>,
+    declared: &mut ContractRegistry<'tcx>,
     callee_def_id: DefId,
     visited: &mut HashSet<DefId>,
 ) -> CollectedProperties<'tcx> {
@@ -499,7 +485,7 @@ fn resolve_chain_contracts<'tcx>(
                 continue;
             }
 
-            let mut reqs = declared_requires_from_cache(tcx, declared, sub_def_id).clone();
+            let mut reqs = declared.requires(sub_def_id).clone();
 
             if reqs.is_empty() && is_std_crate_def_id(tcx, sub_def_id) {
                 reqs.properties = crate::contract::json::query_json_contracts(tcx, sub_def_id);
@@ -700,10 +686,7 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     /// All trait impls to verify (marker traits and unsafe traits), one entry
     /// per `impl` block.
     pub trait_targets: Vec<TraitEnsurance<'tcx>>,
-    /// Loop bindings share MIR locals across all instances of a source function.
-    pub(super) loop_annotation_cache: FxHashMap<DefId, CollectedLoops<'tcx>>,
-    /// Source annotations resolved in the callee's signature.
-    declared_requires: HashMap<DefId, CollectedProperties<'tcx>>,
+    pub(super) contracts: ContractRegistry<'tcx>,
     /// Cached contracts for each callee function so repeated callees are parsed once.
     fn_contract_cache: HashMap<(DefId, bool), Arc<CollectedProperties<'tcx>>>,
 }
@@ -718,8 +701,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             function_attempts: Vec::new(),
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
-            loop_annotation_cache: FxHashMap::default(),
-            declared_requires: HashMap::new(),
+            contracts: ContractRegistry::new(tcx),
             fn_contract_cache: HashMap::new(),
         }
     }
@@ -733,13 +715,11 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     }
 
     pub(super) fn declared_requires(&mut self, def_id: DefId) -> &CollectedProperties<'tcx> {
-        declared_requires_from_cache(self.tcx, &mut self.declared_requires, def_id)
+        self.contracts.requires(def_id)
     }
 
     pub(super) fn collected_loops(&mut self, def_id: DefId) -> &CollectedLoops<'tcx> {
-        self.loop_annotation_cache
-            .entry(def_id)
-            .or_insert_with(|| loop_annotations::collect(self.tcx, def_id))
+        self.contracts.loops(def_id)
     }
 
     /// Resolve and cache preconditions for a callee.
@@ -757,14 +737,13 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         follow_chain: bool,
     ) -> Arc<CollectedProperties<'tcx>> {
         let tcx = self.tcx;
-        let declared = &mut self.declared_requires;
+        let declared = &mut self.contracts;
         let is_std = is_std_crate_def_id(tcx, callee_def_id);
 
         self.fn_contract_cache
             .entry((callee_def_id, follow_chain))
             .or_insert_with(|| {
-                let mut requires =
-                    declared_requires_from_cache(tcx, declared, callee_def_id).clone();
+                let mut requires = declared.requires(callee_def_id).clone();
 
                 if requires.is_empty() && is_std {
                     requires.properties =
@@ -1061,16 +1040,57 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         target
     }
 
-    /// Check small concrete array lengths, or monomorphize unmodeled trait calls.
     fn build_function_attempts(&mut self, def_id: DefId) -> Vec<FunctionAttempt<'tcx>> {
+        use crate::util::mir_utils::{GenericDispatch, generic_dispatch};
+        let plan = generic_dispatch(self.tcx, def_id);
+        // A symbolic trait proof can also cover a generic array length. Keep
+        // explicit length requests and unmodeled return invariants on the
+        // dedicated array path, which checks exits for each concrete length.
+        let defer_arrays = plan == GenericDispatch::ContractFirst
+            && self.config.array_length_limit.is_none()
+            && !crate::contract::type_invariants::has_unmodeled_return_array_invariants(
+                self.tcx,
+                self.tcx.optimized_mir(def_id).return_ty(),
+            );
+        if !defer_arrays
+            && let Some(attempts) =
+                self.array_attempts(def_id, plan != GenericDispatch::Abstract)
+        {
+            return attempts;
+        }
+        match plan {
+            GenericDispatch::Resolved | GenericDispatch::Abstract => {
+                vec![FunctionAttempt::generic(
+                    self.build_function_target(def_id, None),
+                )]
+            }
+            GenericDispatch::ContractFirst => vec![FunctionAttempt {
+                target: self.build_function_target(def_id, None),
+                kind: FunctionAttemptKind::ContractFirst,
+            }],
+            GenericDispatch::Enumerate => self.mono_attempts(def_id),
+        }
+    }
+
+    pub(super) fn contract_fallbacks(&mut self, def_id: DefId) -> Vec<FunctionAttempt<'tcx>> {
+        self.array_attempts(def_id, true)
+            .unwrap_or_else(|| self.mono_attempts(def_id))
+    }
+
+    fn array_attempts(
+        &mut self,
+        def_id: DefId,
+        enumerate_types: bool,
+    ) -> Option<Vec<FunctionAttempt<'tcx>>> {
         if self.tcx.is_mir_available(def_id) {
             let params: Vec<_> =
                 std::iter::successors(Some(def_id), |id| self.tcx.generics_of(*id).parent)
                     .flat_map(|id| self.tcx.generics_of(id).own_params.iter())
                     .collect();
-            let has_type_params = params
-                .iter()
-                .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
+            let has_type_params = enumerate_types
+                && params
+                    .iter()
+                    .any(|param| matches!(param.kind, GenericParamDefKind::Type { .. }));
             let const_params: Vec<_> = params
                 .iter()
                 .copied()
@@ -1149,14 +1169,13 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         self.build_function_target(def_id, None),
                     ));
                 }
-                return targets;
+                return Some(targets);
             }
         }
-        if !crate::util::mir_utils::has_unmodeled_generic_call(self.tcx, def_id) {
-            return vec![FunctionAttempt::generic(
-                self.build_function_target(def_id, None),
-            )];
-        }
+        None
+    }
+
+    fn mono_attempts(&mut self, def_id: DefId) -> Vec<FunctionAttempt<'tcx>> {
         let instances = crate::util::mir_utils::enumerate_mono_instances(
             self.tcx,
             def_id,
@@ -1282,7 +1301,7 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
                         kind: TraitEnsuranceKind::Marker(kind, obligations),
                     });
                 } else if is_trait_unsafe(self.tcx, trait_def_id) {
-                    let ensures = get_trait_contracts_from_annotation(self.tcx, trait_def_id);
+                    let ensures = self.contracts.trait_obligations(trait_def_id).to_vec();
 
                     self.trait_targets.push(TraitEnsurance {
                         def_id: trait_def_id,
@@ -1517,10 +1536,18 @@ impl<'tcx> PrepareTargets<'tcx> {
         let TraitEnsuranceKind::Unsafe(ensures) = &trait_target.kind else {
             return;
         };
-        if ensures.is_empty() {
+        let inherited =
+            crate::contract::ensures::inherited_snapshots(self.tcx, trait_target.def_id);
+        if ensures.is_empty() && inherited.is_empty() {
             rap_info!("  ensures: <none>");
         } else {
             rap_info!("  ensures (implementor must satisfy):");
+            for method in inherited {
+                rap_info!(
+                    "    fn {}: return = Mem(self)@fn_entry",
+                    self.tcx.def_path_str(method)
+                );
+            }
             for (method_name, clauses) in ensures {
                 rap_info!("    fn {}:", method_name);
                 for clause in clauses {
@@ -1694,24 +1721,6 @@ impl<'tcx> PrepareTargets<'tcx> {
 
         path_map
     }
-}
-
-/// Collects method `ensures` from trait annotations or the bundled std trait
-/// contracts, grouped by method name.
-fn get_trait_contracts_from_annotation<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    trait_def_id: DefId,
-) -> Vec<(String, Vec<EnsuresClause<'tcx>>)> {
-    let mut ensures = Vec::new();
-    for trait_item in tcx.associated_items(trait_def_id).in_definition_order() {
-        let trait_item_def_id = trait_item.def_id;
-        let clauses = get_trait_method_ensures(tcx, trait_item_def_id);
-        if !clauses.is_empty() {
-            ensures.push((tcx.def_path_str(trait_item_def_id), clauses));
-        }
-    }
-
-    ensures
 }
 
 fn is_drop_impl(tcx: TyCtxt<'_>, fn_did: DefId) -> bool {

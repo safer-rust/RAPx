@@ -82,15 +82,16 @@ impl PropertyChecker {
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
         let wrong = if output_is_slice {
             let (Some(actual_len), Some(expected_len)) = (
-                vm_state.field_value(*dest, &[1]),
+                actual.slice_metadata_len(),
                 vm_state.slice_index_output_len(base, index, *index_local),
             ) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            Bool::or(&[&address_wrong, &actual_len.z3_term.eq(&expected_len).not()])
+            Bool::or(&[&address_wrong, &actual_len.eq(&expected_len).not()])
         } else {
             address_wrong
         };
+        solver.push();
         solver.assert(&wrong);
         match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
@@ -102,6 +103,17 @@ impl PropertyChecker {
                     ) =>
             {
                 CheckResult::Failed
+            }
+            SatResult::Sat if output_is_slice => {
+                // A possible mismatch may come from an opaque value. Report
+                // failure only if no matching result exists on this path.
+                solver.pop(1).expect("solver scope was pushed");
+                solver.assert(&wrong.not());
+                match crate::solver::check(&solver) {
+                    SatResult::Unsat => CheckResult::Failed,
+                    SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
+                    SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
+                }
             }
             SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -451,6 +463,9 @@ impl PropertyChecker {
         };
         if let Some(index_op) = index_arg_idx.and_then(|idx| query.args.get(idx)) {
             let index_val = vm_state.value_of_operand(index_op);
+            if let Some(bound) = vm_state.snapshot_index_bound(&slice_val, &index_val) {
+                return crate::proof::query::check_negated(solver, &bound.not());
+            }
             if vm_state.has_matching_index_access_fact(&slice_val, &index_val) {
                 return CheckResult::ProvedByRule;
             }
@@ -460,8 +475,8 @@ impl PropertyChecker {
         {
             Some(op) => {
                 if let Some(end_val) = self.extract_range_end(vm_state, op) {
-                    let index_ty = vm_state.value_of_operand(op).ty;
-                    let (needs_start, inclusive) = match index_ty.kind() {
+                    let index = vm_state.value_of_operand(op);
+                    let (needs_start, inclusive) = match index.ty.kind() {
                         TyKind::Adt(def, _) => {
                             let kind = mir_utils::range_kind(vm_state.tcx, def.did());
                             (
@@ -476,8 +491,17 @@ impl PropertyChecker {
                         _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
                     };
                     let start = if needs_start {
-                        match self.extract_range_field(vm_state, op, 0) {
-                            Some(value) => Some(value.z3_term),
+                        // An exhausted RangeInclusive starts at its exclusive end.
+                        // Use the same offset as the slice pointer and length model.
+                        let start = op
+                            .place()
+                            .and_then(|place| place.as_local())
+                            .and_then(|local| vm_state.slice_index_start(&index, local))
+                            .or_else(|| {
+                                self.extract_range_field(vm_state, op, 0).map(|v| v.z3_term)
+                            });
+                        match start {
+                            Some(start) => Some(start),
                             None => return CheckResult::Unknown(UnknownReason::Unimplemented),
                         }
                     } else {

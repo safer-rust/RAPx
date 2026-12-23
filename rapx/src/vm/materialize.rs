@@ -81,6 +81,47 @@ impl<'tcx> VmExecutor<'tcx> {
         self.set_local(local, VmValue::new(term, ty));
     }
 
+    /// Enum field paths omit the variant. Only populate a first field shared
+    /// by all data-carrying variants, and keep the tag independent of it.
+    pub(crate) fn materialize_abstract_enum(&mut self, local: Local) {
+        let ty = self.frame_body().local_decls[local].ty;
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return;
+        };
+        if !adt.is_enum() {
+            return;
+        }
+        let mut value = VmValue::new(Int::fresh_const("enum_result"), ty);
+        value.source = self.symbolic_enum_source(ty);
+        self.set_local(local, value);
+        let mut fields = adt
+            .variants()
+            .iter()
+            .filter_map(|v| v.fields.iter().next())
+            .map(|f| mir_utils::field_ty(self.tcx, f, args));
+        let Some(field) = fields.next() else { return };
+        if fields.any(|ty| ty != field) {
+            return;
+        }
+        match field.kind_ref() {
+            TyKind::Ref(_, inner, Mutability::Not) if inner.is_integral() => {
+                if self.materialize_external_field(local, 0, field)
+                    && let Some(id) = self
+                        .field_value(local, &[0])
+                        .and_then(|v| v.provenance_alloc_id())
+                {
+                    let payload = self.fresh_integer_input("enum_pointee", *inner);
+                    self.store_value(id, *inner, vec![], VmValue::new(payload, *inner));
+                }
+            }
+            TyKind::Int(_) | TyKind::Uint(_) => {
+                let payload = self.fresh_integer_input("enum_payload", field);
+                self.set_field_value(local, vec![0], VmValue::new(payload, field));
+            }
+            _ => {}
+        }
+    }
+
     /// Materialize a struct result using its declared or standard-library invariants.
     /// Used for skipped constructors and SafeDrop's opaque-call recovery. Pointer
     /// fields alone do not establish ownership: only an `Owning` invariant does.
@@ -230,6 +271,10 @@ impl<'tcx> VmExecutor<'tcx> {
         if self.transparent_enum_ptr_pointee(ty).is_none() {
             return ValueSource::None;
         }
+        self.symbolic_enum_source(ty)
+    }
+
+    fn symbolic_enum_source(&mut self, ty: Ty<'tcx>) -> ValueSource {
         let TyKind::Adt(adt, _) = ty.kind() else {
             return ValueSource::None;
         };
@@ -254,14 +299,15 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Shared by direct reference parameters and reference fields.
     pub(super) fn allocate_typed_referent(&mut self, pointee_ty: Ty<'tcx>) -> (AllocId, Int) {
         match pointee_ty.kind_ref() {
-            TyKind::Slice(elem_ty) => {
+            TyKind::Slice(_) | TyKind::Str => {
+                let elem_ty = pointee_ty.sequence_element_type(self.tcx);
                 let len = self.fresh_integer_input("slice_len", self.tcx.types.usize);
-                let size = self.size_sym(*elem_ty);
+                let size = self.size_sym(elem_ty);
                 // Bound total bytes; a ZST slice can have `usize::MAX` elements.
                 let byte_size = Int::mul(&[&len, &size]);
                 self.push_path_constraint(byte_size.le(&self.isize_max()));
-                let align = self.align_sym(*elem_ty);
-                self.allocate_slice(len, size, align, Some(*elem_ty))
+                let align = self.align_sym(elem_ty);
+                self.allocate_slice(len, size, align, Some(elem_ty))
             }
             TyKind::Array(elem_ty, const_len) => {
                 let len = self.const_len_term(const_len);
@@ -347,7 +393,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// carry any `usize` length, so it gets a fresh `usize` term.
     pub(crate) fn raw_slice_len_source(&mut self, pointee: Ty<'tcx>, prefix: &str) -> ValueSource {
         match pointee.kind() {
-            TyKind::Slice(_) => {
+            TyKind::Slice(_) | TyKind::Str => {
                 ValueSource::SliceLen(self.fresh_integer_input(prefix, self.tcx.types.usize))
             }
             _ => ValueSource::None,

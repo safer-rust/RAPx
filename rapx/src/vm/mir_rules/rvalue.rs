@@ -226,12 +226,31 @@ pub(crate) fn eval_ref<'tcx>(
             ..Default::default()
         };
         state.restrict_shared_writes(dest_ty, &term, None, &mut facts);
+        // MIR match guards borrow a downcast payload before the arm reads it.
+        // An opaque variant offset does not make that shared integer change.
+        let source = match dest_ty.kind_ref() {
+            TyKind::Ref(_, ty, rustc_hir::Mutability::Not)
+                if ty.is_integral()
+                    && place
+                        .projection
+                        .iter()
+                        .any(|p| matches!(p, ProjectionElem::Downcast(..))) =>
+            {
+                state
+                    .value_of_place(place)
+                    .filter(|value| value.ty == *ty)
+                    .map_or(ValueSource::None, |value| {
+                        ValueSource::BorrowedInteger(value.z3_term)
+                    })
+            }
+            _ => ValueSource::None,
+        };
         VmValue {
             z3_term: term,
             ty: dest_ty,
             provenance: None,
             facts,
-            source: ValueSource::None,
+            source,
         }
     }
 }

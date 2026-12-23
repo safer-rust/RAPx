@@ -46,6 +46,7 @@ use super::{Property, PropertyKind, attr::mentions_return, ensures::EnsuresClaus
 /// }
 /// ```
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JsonProperty {
     #[serde(default)]
     pub tag: String,
@@ -57,10 +58,15 @@ pub(crate) struct JsonProperty {
     /// Each element is either a single entry or a conjunction group.
     #[serde(default)]
     pub any: Option<Vec<AnyItem>>,
-    /// Premise of a conditional trait-method `ensures`: the entry is promised
-    /// only when this property holds before the call.
-    #[serde(default)]
-    pub when: Option<Box<JsonProperty>>,
+    #[serde(default, rename = "if")]
+    condition: Option<JsonCondition>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+enum JsonCondition {
+    Entry(Box<JsonProperty>),
+    Return(String),
 }
 
 /// One disjunct inside a JSON `any` entry.
@@ -80,6 +86,14 @@ struct StdTraitContracts {
     ensures: Vec<JsonProperty>,
     #[serde(default)]
     methods: HashMap<String, StdTraitMethodContracts>,
+    #[serde(default)]
+    supertrait_methods: HashMap<String, InheritedMethod>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InheritedMethod {
+    ensures: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +198,7 @@ fn get_std_trait_method_requires(path: &str) -> Option<&'static [JsonProperty]> 
 }
 
 /// The `ensures` clauses of a standard-library trait method. An entry with
-/// `when` is a conditional clause.
+/// `if` is a conditional clause.
 pub(crate) fn query_trait_method_ensures<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -197,30 +211,47 @@ pub(crate) fn query_trait_method_ensures<'tcx>(
     let has_names = !param_names.is_empty() && !param_names[0].chars().all(|c| c.is_ascii_digit());
     let mut clauses = Vec::new();
     for entry in &method.ensures {
-        let when = match &entry.when {
+        let mut conclusion = entry.clone();
+        let condition = conclusion.condition.take();
+        let mut properties = entry_to_property(tcx, def_id, &conclusion, &param_names, has_names);
+        if properties.is_empty() {
+            continue;
+        }
+        let premise = match condition {
             None => Vec::new(),
-            Some(when) => {
-                if when.when.is_some() || when.args.iter().any(|arg| mentions_return(arg)) {
-                    rap_error!(
-                        "std trait contract {path}: `when` must be a single property without `return`"
-                    );
+            Some(JsonCondition::Entry(input)) => {
+                if input.condition.is_some()
+                    || input.any.is_some()
+                    || input.args.iter().any(|arg| mentions_return(arg))
+                {
+                    rap_error!("std trait contract {path}: expected a single entry property");
                     continue;
                 }
-                let premise = entry_to_property(tcx, def_id, when, &param_names, has_names);
+                let premise = entry_to_property(tcx, def_id, &input, &param_names, has_names);
                 if premise.is_empty() {
                     continue;
                 }
                 premise
             }
+            Some(JsonCondition::Return(expr)) => {
+                let Ok(guard) = syn::parse_str::<super::syntax::ReturnGuard>(&expr) else {
+                    rap_error!("std trait contract {path}: invalid return guard '{expr}'");
+                    continue;
+                };
+                if !super::ensures::guard_return(tcx, def_id, guard.0, &mut properties) {
+                    rap_error!("std trait contract {path}: expected a bool return type");
+                    continue;
+                }
+                Vec::new()
+            }
         };
-        let conclusion = JsonProperty {
-            when: None,
-            ..entry.clone()
-        };
-        let ensures = entry_to_property(tcx, def_id, &conclusion, &param_names, has_names);
-        if !ensures.is_empty() {
-            clauses.push(EnsuresClause { when, ensures });
-        }
+        clauses.push(EnsuresClause {
+            site: super::attr::Declaration {
+                span: None,
+                premise,
+            },
+            properties,
+        });
     }
     clauses
 }
@@ -263,9 +294,9 @@ pub(crate) fn entry_to_property<'tcx>(
     param_names: &[String],
     has_names: bool,
 ) -> Vec<Property<'tcx>> {
-    if entry.when.is_some() {
+    if entry.condition.is_some() {
         rap_error!(
-            "JSON `when` is only supported in trait-method ensures (tag '{}')",
+            "JSON `if` is only supported in trait-method ensures (tag '{}')",
             entry.tag
         );
         return Vec::new();
@@ -354,8 +385,8 @@ fn resolve_entry_group<'tcx>(
     param_names: &[String],
     has_names: bool,
 ) -> Vec<Property<'tcx>> {
-    if entry.any.is_some() {
-        rap_error!("Nested 'any' inside 'any' is not supported in JSON contracts");
+    if entry.condition.is_some() || entry.any.is_some() {
+        rap_error!("Nested 'if' or 'any' inside 'any' is not supported in JSON contracts");
         return Vec::new();
     }
     let exprs = resolve_json_args(&entry.args, param_names, has_names, &entry.tag);
@@ -561,4 +592,22 @@ fn parse_json_contracts<'tcx>(
         ));
     }
     results
+}
+
+pub(super) fn receiver_snapshot(owner: &str, method: &str) -> bool {
+    let Some(entry) = load_std_trait_json()
+        .get(owner)
+        .and_then(|contracts| contracts.supertrait_methods.get(method))
+    else {
+        return false;
+    };
+    entry.ensures.iter().any(
+        |expr| match syn::parse_str::<super::syntax::ReceiverSnapshot>(expr) {
+            Ok(_) => true,
+            Err(err) => {
+                rap_error!("invalid inherited contract for {owner} on {method}: {err}");
+                false
+            }
+        },
+    )
 }

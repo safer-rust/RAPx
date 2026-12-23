@@ -16,7 +16,7 @@ use crate::def_ids::{self, intrinsic_api, other_api};
 use crate::util::mir_utils as helpers;
 use crate::util::resolve;
 
-use super::{CallEffect, effects, function_var};
+use super::{CallEffect, effects, function_var, trait_method};
 
 pub(crate) enum VerifierCallSemantics {
     Dependencies,
@@ -44,8 +44,18 @@ impl CallSemantics for VerifierCallSemantics {
         args: &[Spanned<Operand<'tcx>>],
         body: &Body<'tcx>,
     ) -> Option<CallDependencies> {
-        function_var::estimate(tcx, callee, args, body)
-            .or_else(|| modeled_dependency_summary(tcx, caller, callee, func, args.len()))
+        if crate::analysis::dataflow::closure::is_opaque_fn_call(tcx, callee) {
+            return Some(function_var::estimate(tcx, args, body));
+        }
+        modeled_dependency_summary(tcx, caller, callee, func, args.len()).or_else(|| {
+            // An ignored result does not make an open trait call pure. Retain
+            // possible writes through shared arguments with interior mutability.
+            (trait_method::is_safe(tcx, callee)
+                && !resolve::resolve_callee_instance(tcx, caller, func).is_some_and(|instance| {
+                    matches!(instance.def, rustc_middle::ty::InstanceKind::Item(_))
+                }))
+            .then(|| function_var::estimate(tcx, args, body))
+        })
     }
 
     fn skip_mir_dependencies(&self, tcx: TyCtxt<'_>, callee: DefId) -> bool {

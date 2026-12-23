@@ -29,12 +29,12 @@ impl ValuedExits {
         header: BasicBlock,
         clauses: &[LoopAnnotation<'_>],
     ) -> Option<Self> {
-        let span = clauses.first()?.loop_span?;
+        let span = clauses.first()?.site.loop_span?;
         let region = LoopRegion::new(graph, header)?;
         let body = graph.cfg.body();
         let marks: Vec<_> = clauses
             .iter()
-            .filter_map(|clause| clause.break_span)
+            .filter_map(|clause| clause.site.break_span)
             .collect();
         if marks.is_empty() {
             return None;

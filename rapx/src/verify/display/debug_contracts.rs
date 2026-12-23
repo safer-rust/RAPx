@@ -51,7 +51,7 @@ fn print_loop_annotations<'tcx>(
             continue;
         }
         let extra;
-        let collected = match collector.loop_annotation_cache.get(&def_id) {
+        let collected = match collector.contracts.cached_loops(def_id) {
             Some(cached) => cached,
             None => {
                 extra = loop_annotations::collect(tcx, def_id);
@@ -66,12 +66,12 @@ fn print_loop_annotations<'tcx>(
         for (&header, clauses) in collected
             .by_header
             .iter()
-            .sorted_by_key(|(_, c)| c[0].span.lo())
+            .sorted_by_key(|(_, c)| c[0].site.span.lo())
         {
             let loc = tcx
                 .sess
                 .source_map()
-                .span_to_diagnostic_string(clauses[0].span);
+                .span_to_diagnostic_string(clauses[0].site.span);
             let function = tcx.def_path_str(def_id);
             rap_info!("loop annotations in {function} at {loc} (header {header:?})");
             let index = collected.indices.get(&header);
@@ -82,10 +82,10 @@ fn print_loop_annotations<'tcx>(
                 let text = tcx
                     .sess
                     .source_map()
-                    .span_to_snippet(annotation.span)
+                    .span_to_snippet(annotation.site.span)
                     .map(|s| s.split_whitespace().join(" "))
                     .unwrap_or_else(|_| {
-                        let name = match annotation.name {
+                        let name = match annotation.site.name {
                             loop_annotations::LoopAnnotationKind::Exit => "ensures".to_owned(),
                             kind => kind.to_string(),
                         };
@@ -290,6 +290,12 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
                         for (method_name, clauses) in ensures {
                             rap_info!("  fn {method_name}:");
                             for clause in clauses {
+                                if let Some(span) = clause.site.span {
+                                    rap_info!(
+                                        "    declared at {}",
+                                        self.tcx.sess.source_map().span_to_diagnostic_string(span)
+                                    );
+                                }
                                 let (call, meaning) = fmt_ensures_clause(
                                     self.tcx,
                                     clause,

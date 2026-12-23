@@ -287,10 +287,30 @@
       }
     }
   },
+  "core::slice::GetDisjointMutIndex": {
+    "supertrait_methods": {
+      "core::clone::Clone::clone": {
+        "ensures": ["return = Mem(self)@fn_entry"]
+      }
+    },
+    "methods": {
+      "is_in_bounds": {
+        "ensures": [
+          { "tag": "IndexInBound", "args": ["self", "len"], "if": "return = true" }
+        ]
+      },
+      "is_overlapping": {
+        "ensures": [
+          { "tag": "IndicesDisjoint", "args": ["self", "other"], "if": "return = false" }
+        ]
+      }
+    }
+  },
   "core::slice::index::SliceIndex": {
     "methods": {
       "get_unchecked": {
         "requires": [
+          { "tag": "Allocated", "args": ["slice", "T", "1"] },
           {
             "tag": "InBound",
             "args": [
@@ -305,12 +325,13 @@
           {
             "tag": "Ptr2Ref",
             "args": ["return", "Self::Output"],
-            "when": { "tag": "Ptr2Ref", "args": ["slice", "T"] }
+            "if": { "tag": "Ptr2Ref", "args": ["slice", "T"] }
           }
         ]
       },
       "get_unchecked_mut": {
         "requires": [
+          { "tag": "Allocated", "args": ["slice", "T", "1"] },
           {
             "tag": "InBound",
             "args": [
@@ -325,7 +346,7 @@
           {
             "tag": "Ptr2Ref",
             "args": ["return", "Self::Output"],
-            "when": { "tag": "Ptr2Ref", "args": ["slice", "T"] }
+            "if": { "tag": "Ptr2Ref", "args": ["slice", "T"] }
           }
         ]
       }

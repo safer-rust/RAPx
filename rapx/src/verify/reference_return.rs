@@ -445,7 +445,7 @@ fn return_after_wrapping<'tcx>(
 ) -> Option<BasicBlock> {
     let mut wrapped = false;
     let mut seen = FxHashSet::default();
-    let env = typing_env_post_analysis(tcx, target.def_id);
+    let caller = target.def_id;
     while seen.insert(block) {
         let data = &body.basic_blocks[block];
         for (statement_index, statement) in data.statements.iter().enumerate() {
@@ -473,7 +473,11 @@ fn return_after_wrapping<'tcx>(
             TerminatorKind::Drop { place, target, .. }
                 if place.as_local().is_some_and(|local| {
                     local != RETURN_PLACE && (wrapped || local != carrier)
-                }) && !place.ty(&body.local_decls, tcx).ty.needs_drop(tcx, env) =>
+                }) && mir_utils::trivial_drop(
+                    tcx,
+                    caller,
+                    place.ty(&body.local_decls, tcx).ty,
+                ) =>
             {
                 block = *target
             }

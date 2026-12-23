@@ -262,6 +262,8 @@ impl<'tcx> Property<'tcx> {
                         ty.peel_refs().kind(),
                         rustc_middle::ty::TyKind::Slice(..) | rustc_middle::ty::TyKind::Array(..)
                     )
+                    && !matches!(ty.kind(), rustc_middle::ty::TyKind::RawPtr(inner, _)
+                        if matches!(inner.kind(), rustc_middle::ty::TyKind::Slice(_) | rustc_middle::ty::TyKind::Array(..)))
                 {
                     rap_error!(
                         "InBound(slice, index): first argument must be a slice or array, got `{ty}`"

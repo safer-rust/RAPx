@@ -1,12 +1,12 @@
 //! Resolve clauses at the MIR loop head without changing path enumeration or VM facts.
 
-use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations};
+use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations, LoopSite};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
 use crate::contract::{
-    BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, Property,
-    PropertyArg, PropertyKind, place, resolve,
+    BinOp, ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg, PropertyKind,
+    place, resolve,
 };
 use crate::def_ids::{
     diagnostic_api,
@@ -183,10 +183,12 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .entry(header)
                         .or_default()
                         .push(LoopAnnotation {
-                            span,
-                            name,
-                            loop_span,
-                            break_span: None,
+                            site: LoopSite {
+                                span,
+                                name,
+                                loop_span,
+                                break_span: None,
+                            },
                             properties,
                         })
                 }
@@ -215,10 +217,12 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .entry(header)
                         .or_default()
                         .push(LoopAnnotation {
-                            span,
-                            name,
-                            loop_span,
-                            break_span: Some(value_span),
+                            site: LoopSite {
+                                span,
+                                name,
+                                loop_span,
+                                break_span: Some(value_span),
+                            },
                             properties,
                         })
                 }
@@ -383,10 +387,6 @@ fn bind<'tcx>(
         )))
     };
     let comparison = |term: &Expr| {
-        let Expr::Binary(cmp) = super::unparen(term) else {
-            return Err("expected an integer comparison".to_owned());
-        };
-        let op = resolve::comparison_op(&cmp.op).ok_or("expected a comparison operator")?;
         let operand = |expr: &Expr| {
             if matches!(expr, Expr::Field(_)) {
                 let (field, ty) = place::parse_local_place(tcx, expr, |name| {
@@ -421,11 +421,9 @@ fn bind<'tcx>(
             }
             prefix_integer(expr)
         };
-        let predicate = NumericPredicate::new(
-            bind_comparison_operand(&cmp.left, &operand)?,
-            op,
-            bind_comparison_operand(&cmp.right, &operand)?,
-        );
+        let predicate = resolve::bind_comparison(super::unparen(term), |expr| {
+            bind_comparison_operand(expr, &operand)
+        })?;
         Ok(Property::from_numeric_predicates(vec![predicate]))
     };
     let memory_range = |expr: &Expr| {
@@ -489,21 +487,20 @@ fn bind<'tcx>(
                 return comparison(term);
             };
             let tag = identifier(&call.func)?;
-            match tag.as_str() {
-                "ValidNum" if call.args.len() == 1 => comparison(&call.args[0]),
-                "Align" | "Allocated" | "Typed" | "Owning" | "Alias" | "NonOverlap"
-                    if kind == LoopAnnotationKind::Invariant
-                        && (tag != "NonOverlap" || call.args.len() == 4) =>
+            use PropertyKind as K;
+            match super::super::spec::find_spec(&tag).map(|spec| spec.kind) {
+                Some(K::ValidNum) if call.args.len() == 1 => comparison(&call.args[0]),
+                Some(
+                    tag_kind @ (K::Align
+                    | K::Allocated
+                    | K::Typed
+                    | K::Owning
+                    | K::Alias
+                    | K::NonOverlap),
+                ) if kind == LoopAnnotationKind::Invariant
+                    && (tag_kind != K::NonOverlap || call.args.len() == 4) =>
                 {
                     let args: Vec<_> = call.args.iter().collect();
-                    let tag_kind = match tag.as_str() {
-                        "Align" => PropertyKind::Align,
-                        "Allocated" => PropertyKind::Allocated,
-                        "Typed" => PropertyKind::Typed,
-                        "Owning" => PropertyKind::Owning,
-                        "NonOverlap" => PropertyKind::NonOverlap,
-                        _ => PropertyKind::Alias,
-                    };
                     let (target, other, pointee, count) = match (tag_kind, args.as_slice()) {
                         (PropertyKind::Align | PropertyKind::Typed, [target, ty]) => {
                             (target, None, Some(ty), None)
@@ -561,7 +558,7 @@ fn bind<'tcx>(
                     }
                     Ok(Property::new_atom(tag_kind, args))
                 }
-                "IndicesInBound" => {
+                Some(K::IndicesInBound) => {
                     let [array, length] = call.args.iter().collect::<Vec<_>>()[..] else {
                         return Err("expected IndicesInBound(indices, len)".into());
                     };
@@ -576,7 +573,7 @@ fn bind<'tcx>(
                     }
                     Ok(Property::new_atom(PropertyKind::IndicesInBound, args))
                 }
-                "NonOverlap" => {
+                Some(K::NonOverlap) => {
                     let args = call.args.iter().collect::<Vec<_>>();
                     let [first, tail @ ..] = args.as_slice() else {
                         return Err("expected NonOverlap(indices[..count])".into());
@@ -599,7 +596,7 @@ fn bind<'tcx>(
                     }
                     Ok(Property::new_atom(PropertyKind::NonOverlapPrefix, args))
                 }
-                "Init" => {
+                Some(K::Init) => {
                     let (target, ty, count) = call
                         .args
                         .iter()

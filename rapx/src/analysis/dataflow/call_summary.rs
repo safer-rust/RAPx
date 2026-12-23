@@ -3,6 +3,7 @@ mod dependency_semantics;
 pub(crate) mod effects;
 pub(crate) mod function_var;
 pub(crate) mod pointer_semantics;
+pub(crate) mod trait_method;
 
 use rustc_middle::{
     mir::Operand,

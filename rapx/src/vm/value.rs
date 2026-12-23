@@ -190,8 +190,12 @@ pub(crate) enum ValueSource {
     CallsiteConst,
     /// The stored scalar value of a shared primitive reference parameter.
     SharedScalarReferent,
+    /// Value behind a shared integer borrow when the field address is opaque.
+    BorrowedInteger(Int),
     /// The original storage identity of a by-value index array parameter.
     IndexArrayInput(AllocId),
+    /// Immutable input slot captured by a proved receiver snapshot.
+    EntryIndex { allocation: Int, position: Int },
     /// Bytes carried by a constant byte-array reference through generic calls.
     ConstBytes(Vec<u8>),
     /// Length metadata carried by a slice pointer or reference.

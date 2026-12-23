@@ -1,6 +1,12 @@
-#![feature(register_tool, slice_ptr_get, stmt_expr_attributes)]
+#![feature(
+    get_disjoint_mut_helpers,
+    register_tool,
+    slice_ptr_get,
+    stmt_expr_attributes
+)]
 #![register_tool(rapx)]
 
+use core::slice::{GetDisjointMutIndex, SliceIndex};
 use std::mem::MaybeUninit;
 
 fn buffer_pointer<T>(buffer: &mut MaybeUninit<T>) -> *mut T {
@@ -122,4 +128,117 @@ pub unsafe fn wrapped_unique_references<'a, const COUNT: usize>(
 ) -> Result<[&'a mut u32; COUNT], ()> {
     available(enabled)?;
     Ok(unsafe { unique_references(values, indices, enabled) })
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(values, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn indexed_references<T, I, const N: usize>(
+    values: &mut [T],
+    indices: [I; N],
+) -> [&mut I::Output; N]
+where
+    I: GetDisjointMutIndex + SliceIndex<[T]>,
+{
+    let slice: *mut [T] = values;
+    let mut result = MaybeUninit::<[&mut I::Output; N]>::uninit();
+    let result_ptr = result.as_mut_ptr();
+    #[rapx::loops::invariant(i <= N)]
+    #[rapx::loops::invariant(Init(result, &mut I::Output, i))]
+    for i in 0..N {
+        unsafe {
+            let index = indices.get_unchecked(i).clone();
+            result_ptr
+                .cast::<&mut I::Output>()
+                .add(i)
+                .write(&mut *slice.get_unchecked_mut(index));
+        }
+    }
+    unsafe { result.assume_init() }
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(values, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn wrapped_indexed_references<T, I, const N: usize>(
+    values: &mut [T],
+    indices: [I; N],
+) -> Result<[&mut I::Output; N], ()>
+where
+    I: GetDisjointMutIndex + SliceIndex<[T]>,
+{
+    Ok(unsafe { indexed_references(values, indices) })
+}
+
+// Even non-overlapping inputs cannot justify reading the same slot twice.
+#[rapx::verify]
+#[rapx::requires(InBound(values, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn repeated_index<T, I, const N: usize>(
+    values: &mut [T],
+    indices: [I; N],
+) -> [&mut I::Output; N]
+where
+    I: GetDisjointMutIndex + SliceIndex<[T]>,
+{
+    assert!(N <= 2);
+    let slice: *mut [T] = values;
+    let mut result = MaybeUninit::<[&mut I::Output; N]>::uninit();
+    let result_ptr = result.as_mut_ptr();
+    #[rapx::loops::invariant(i <= N)]
+    #[rapx::loops::invariant(Init(result, &mut I::Output, i))]
+    for i in 0..N {
+        unsafe {
+            let index = indices.get_unchecked(0).clone();
+            result_ptr
+                .cast::<&mut I::Output>()
+                .add(i)
+                .write(&mut *slice.get_unchecked_mut(index));
+        }
+    }
+    unsafe { result.assume_init() }
+}
+
+// The association is Project<T>::Part, with T denoting the element.
+pub unsafe trait Project<T> {
+    type Part: ?Sized;
+    #[rapx::requires(InBound(slice, self))]
+    #[rapx::requires(Allocated(slice, [T], 1))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
+    #[rapx::ensures(InBound(return, Self::Part))]
+    #[rapx::ensures(Ptr2Ref(return, Self::Part) if Ptr2Ref(slice, [T]))]
+    unsafe fn project(self, slice: *mut [T]) -> *mut Self::Part;
+}
+unsafe impl<T, I: SliceIndex<[T]>> Project<T> for I {
+    type Part = I::Output;
+    unsafe fn project(self, slice: *mut [T]) -> *mut Self::Part {
+        unsafe { slice.get_unchecked_mut(self) }
+    }
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(values, indices))]
+#[rapx::requires(NonOverlap(indices))]
+pub unsafe fn projected_references<T, I, const N: usize>(
+    values: &mut [T],
+    indices: [I; N],
+) -> [&mut I::Part; N]
+where
+    I: GetDisjointMutIndex + Project<T>,
+{
+    let slice: *mut [T] = values;
+    let mut result = MaybeUninit::<[&mut I::Part; N]>::uninit();
+    let result_ptr = result.as_mut_ptr();
+    #[rapx::loops::invariant(i <= N)]
+    #[rapx::loops::invariant(Init(result, &mut I::Part, i))]
+    for i in 0..N {
+        unsafe {
+            let index = indices.get_unchecked(i).clone();
+            result_ptr
+                .cast::<&mut I::Part>()
+                .add(i)
+                .write(&mut *index.project(slice));
+        }
+    }
+    unsafe { result.assume_init() }
 }

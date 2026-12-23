@@ -30,6 +30,20 @@ use super::{
 
 use super::super::{CursorExits, cursor_exit_candidates};
 
+// Quantified index hypotheses are needed for induction and exit obligations.
+// Exploring branches without them conservatively visits more paths and keeps
+// iterator inlining independent of quantified array predicates.
+fn proof_state<'a, 'tcx>(
+    state: &'a VmExecutor<'tcx>,
+    hypotheses: &[z3::ast::Bool],
+) -> std::borrow::Cow<'a, VmExecutor<'tcx>> {
+    let mut checked = std::borrow::Cow::Borrowed(state);
+    for hypothesis in hypotheses {
+        checked.to_mut().push_path_constraint(hypothesis.clone());
+    }
+    checked
+}
+
 struct ExitProof<'tcx> {
     candidates: Vec<Property<'tcx>>,
     summary: CursorExits,
@@ -92,7 +106,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let clauses = &annotations[&header];
             if clauses
                 .iter()
-                .any(|clause| clause.name != LoopAnnotationKind::Invariant)
+                .any(|clause| clause.site.name != LoopAnnotationKind::Invariant)
             {
                 continue;
             }
@@ -148,7 +162,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         for (&header, clauses) in annotations {
             let mut facts = Vec::new();
             for clause in clauses {
-                if clause.name != LoopAnnotationKind::Invariant {
+                if clause.site.name != LoopAnnotationKind::Invariant {
                     return None;
                 }
                 for fact in &clause.properties {
@@ -243,6 +257,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 START_BLOCK,
                 state,
                 Vec::<(BasicBlock, CursorStorage)>::new(),
+                Vec::new(),
                 false,
             ));
         }
@@ -251,7 +266,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
 
         let mut counts = FxHashMap::<BasicBlock, usize>::default();
-        while let Some((block, mut state, mut active, mut generalized)) = pending.pop() {
+        while let Some((block, mut state, mut active, mut hypotheses, mut generalized)) =
+            pending.pop()
+        {
             if self.cache.budget.expired() || state.execution_status() != ExecutionStatus::Complete
             {
                 return None;
@@ -270,11 +287,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 return None;
             }
             if let Some(facts) = obligations.get(&block) {
+                let checked = proof_state(&state, &hypotheses);
                 let cache = PropertyCache::default();
                 cache.reachability.set(Some(SatResult::Sat));
                 for fact in facts {
                     let result =
-                        check_contract_state(None, &state, &cache, fact, generalized, false);
+                        check_contract_state(None, &checked, &cache, fact, generalized, false);
                     if result == CheckResult::Failed && !generalized && !self.cache.budget.expired()
                     {
                         let target = LoopProofTarget {
@@ -338,7 +356,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     .partition::<Vec<_>, _>(|fact| fact.kind() == Some(PropertyKind::Init));
                 for fact in predicates {
                     let condition = loop_proof_predicate(None, &state, fact)?;
-                    state.push_path_constraint(condition);
+                    if index_fact(fact) {
+                        hypotheses.push(condition);
+                    } else {
+                        state.push_path_constraint(condition);
+                    }
                 }
                 for fact in initialized {
                     if !state.assume_loop_initialized_prefix(fact) {
@@ -404,12 +426,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         .entry(next.as_usize())
                         .or_insert_with(|| (0..proof.candidates.len()).collect());
                     for state in &states {
+                        let checked = proof_state(state, &hypotheses);
                         let cache = PropertyCache::default();
                         facts.retain(|&index| {
                             state.execution_status() == ExecutionStatus::Complete
                                 && check_contract_state(
                                     None,
-                                    state,
+                                    &checked,
                                     &cache,
                                     &proof.candidates[index],
                                     true,
@@ -422,11 +445,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 if replay {
                     let mut parent = active.clone();
                     parent.retain(|(header, _)| cursors[header].blocks.contains(&next.as_usize()));
-                    pending.extend(
-                        states
-                            .into_iter()
-                            .map(|state| (next, state, parent.clone(), generalized)),
-                    );
+                    pending.extend(states.into_iter().map(|state| {
+                        (next, state, parent.clone(), hypotheses.clone(), generalized)
+                    }));
                 }
             }
         }

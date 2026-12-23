@@ -29,7 +29,7 @@ fn resolve<'tcx>(
     Instance::try_resolve(tcx, env, callee, args).ok().flatten()
 }
 
-fn instantiated_body<'tcx>(
+pub(crate) fn instantiated_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
     instance: Instance<'tcx>,
@@ -90,6 +90,25 @@ pub(crate) fn call_preserves_storage_on_return<'tcx>(
     {
         return drop_preserves_other_storage(tcx, env, ty);
     }
+    // A postcondition alone says nothing about writes. For a closed trait,
+    // require every possible implementation to preserve storage on return.
+    if let Some((callee, args)) = func.const_fn_def()
+        && args.len() == 1
+        && args
+            .types()
+            .next()
+            .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)))
+        && let Some(id) = tcx.trait_of_assoc(callee)
+        && let Some(types) = mir_utils::closed_trait_types(tcx, id)
+    {
+        return types.into_iter().all(|ty| {
+            let args = tcx.mk_args(&[ty.into()]);
+            Instance::try_resolve(tcx, env, callee, args)
+                .ok()
+                .flatten()
+                .is_some_and(|instance| instance_preserves_storage(tcx, env, instance))
+        });
+    }
     inspect_call(
         tcx,
         env,
@@ -121,6 +140,42 @@ pub(crate) fn call_writes_only_receiver_on_return<'tcx>(
     )
 }
 
+// A closed bound on a caller parameter lets us inspect a generic call
+// exhaustively, including supertrait calls and inherent slice methods.
+fn inspect_closed_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    func: &Operand<'tcx>,
+    policy: StoragePolicy,
+    may_unwind: bool,
+) -> bool {
+    let Some((callee, args)) = func.const_fn_def() else {
+        return false;
+    };
+    let env = typing_env_post_analysis(tcx, caller);
+    args.types().any(|ty| {
+        mir_utils::all_param_instances(tcx, caller, ty, |_, subst| {
+            let args = EarlyBinder::bind(tcx, args)
+                .instantiate(tcx, subst)
+                .skip_norm_wip();
+            Instance::try_resolve(tcx, env, callee, args)
+                .ok()
+                .flatten()
+                .is_some_and(|instance| {
+                    inspect_instance(
+                        tcx,
+                        env,
+                        instance,
+                        policy,
+                        may_unwind,
+                        &[],
+                        &mut FxHashSet::default(),
+                    )
+                })
+        })
+    })
+}
+
 /// A call may derive mutable references without writing through them.
 pub(crate) fn call_reborrows_without_writing<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -129,20 +184,22 @@ pub(crate) fn call_reborrows_without_writing<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     may_unwind: bool,
 ) -> bool {
+    let policy = if may_unwind {
+        StoragePolicy::ReborrowPreserve
+    } else {
+        StoragePolicy::Reborrow
+    };
     inspect_call(
         tcx,
         typing_env_post_analysis(tcx, caller),
         func,
         args,
-        if may_unwind {
-            StoragePolicy::ReborrowPreserve
-        } else {
-            StoragePolicy::Reborrow
-        },
+        policy,
         may_unwind,
         &[],
         &mut FxHashSet::default(),
     ) || scalar_call_uses_only_local_storage(tcx, caller, func)
+        || inspect_closed_call(tcx, caller, func, policy, may_unwind)
 }
 
 /// Check that a call uses only storage reachable from its arguments or locals.
@@ -154,20 +211,21 @@ pub(crate) fn call_uses_only_argument_storage<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     raw_address: bool,
 ) -> bool {
+    let policy = if raw_address {
+        StoragePolicy::RawAddress
+    } else {
+        StoragePolicy::LocalReborrow
+    };
     inspect_call(
         tcx,
         typing_env_post_analysis(tcx, caller),
         func,
         args,
-        if raw_address {
-            StoragePolicy::RawAddress
-        } else {
-            StoragePolicy::LocalReborrow
-        },
+        policy,
         true,
         &[],
         &mut FxHashSet::default(),
-    )
+    ) || inspect_closed_call(tcx, caller, func, policy, true)
 }
 
 /// Prove that a call only forwards addresses or metadata and leaves referents untouched.
@@ -327,6 +385,22 @@ fn inspect_call<'tcx>(
         return false;
     };
     inspect_instance(tcx, env, instance, policy, may_unwind, private_args, stack)
+}
+
+pub(crate) fn instance_preserves_storage<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    instance: Instance<'tcx>,
+) -> bool {
+    inspect_instance(
+        tcx,
+        env,
+        instance,
+        StoragePolicy::Preserve,
+        false,
+        &[],
+        &mut FxHashSet::default(),
+    )
 }
 
 fn inspect_instance<'tcx>(

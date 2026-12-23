@@ -357,7 +357,9 @@ impl SliceCursor {
             if count.is_some() || !(scalar || symbolic_element) {
                 return None;
             }
-        } else if !stride.is_some_and(|size| size > 0) {
+        } else if stride == Some(0)
+            || (stride.is_none() && !mir_utils::frozen_non_zst_param(tcx, caller, elem))
+        {
             return None;
         }
         Some(Self {
@@ -397,7 +399,14 @@ impl<'tcx> VmExecutor<'tcx> {
             return Some(storage);
         }
         if cursor.stride.is_none() {
-            let (storage, stride, mut ptr) = self.symbolic_vec_cursor_state(cursor)?;
+            if cursor.count.is_some_and(|count| {
+                !self
+                    .field_value(cursor.local, &[count])
+                    .is_some_and(|v| self.path_implies(&v.z3_term.eq(0)))
+            }) {
+                return None;
+            }
+            let (storage, stride, mut ptr) = self.symbolic_cursor_state(cursor)?;
             let (path, _) = self.cursor_field_paths(cursor)?;
             let index = self.fresh_integer_input("iterator_index", self.tcx.types.usize);
             self.push_path_constraint(index.le(&storage.end - &storage.start));
@@ -407,10 +416,17 @@ impl<'tcx> VmExecutor<'tcx> {
             let provenance = ptr.provenance.as_mut()?;
             provenance.offset += displacement;
             provenance.offset_kind = Some(OffsetKind::Element {
-                index: &storage.start + index,
+                index: &storage.start + &index,
                 stride,
             });
             self.write_local_path(cursor.local, path, ptr);
+            if let Some(count) = cursor.count {
+                self.set_field_value(
+                    cursor.local,
+                    vec![count],
+                    VmValue::new(index, self.tcx.types.usize),
+                );
+            }
             return Some(storage);
         }
         let (alloc, start, end, ptr) = self.slice_cursor_span(cursor)?;
@@ -481,12 +497,18 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let Some(stride) = cursor.stride else {
             return self
-                .symbolic_vec_cursor_state(cursor)
+                .symbolic_cursor_state(cursor)
                 .is_some_and(|(current, _, _)| {
-                    current.alloc == storage.alloc
-                        && self.path_implies(
-                            &(current.start.ge(&storage.start) & current.end.eq(&storage.end)),
-                        )
+                    let mut preserved =
+                        current.start.ge(&storage.start) & current.end.eq(&storage.end);
+                    if let Some(count) = cursor.count {
+                        let Some(value) = self.field_value(cursor.local, &[count]) else {
+                            return false;
+                        };
+                        preserved =
+                            preserved & (&current.start - &storage.start).eq(&value.z3_term);
+                    }
+                    current.alloc == storage.alloc && self.path_implies(&preserved)
                 });
         };
         let Some((alloc, current, end, _)) = self.slice_cursor_span(cursor) else {
@@ -520,11 +542,11 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Use element indices rather than dividing symbolic byte offsets.
-    fn symbolic_vec_cursor_state(
+    fn symbolic_cursor_state(
         &self,
         cursor: &SliceCursor,
     ) -> Option<(CursorStorage, Int, VmValue<'tcx>)> {
-        let (alloc, _, _, ptr) = self.slice_cursor_span(cursor)?;
+        let (alloc, start_offset, end_offset, ptr) = self.slice_cursor_span(cursor)?;
         let (_, end_path) = self.cursor_field_paths(cursor)?;
         let end = self.field_value(cursor.local, &end_path)?;
         let ptr_prov = ptr.provenance.as_ref()?;
@@ -547,11 +569,29 @@ impl<'tcx> VmExecutor<'tcx> {
             _ => return None,
         };
         let bytes = (limit - &start) * stride;
-        if ptr_prov.alloc_id != alloc
-            || end_prov.alloc_id != alloc
-            || !self.path_implies(&(stride.gt(0) & start.ge(0) & start.le(limit)))
-            || !self.has_bounded_range(alloc, &ptr.z3_term, &bytes)
-        {
+        if !self.path_implies(&(stride.gt(0) & start.ge(0) & start.le(limit))) {
+            return None;
+        }
+        // Vec iteration uses the recorded initialized byte range. For a shared
+        // slice, relate both cursor offsets to the original allocation, even
+        // when the iterator was created from a borrowed prefix.
+        let owned = self.frame_body().local_decls[cursor.local]
+            .ty
+            .ty_adt_def()
+            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()));
+        let bounded = if owned {
+            ptr_prov.alloc_id == alloc
+                && end_prov.alloc_id == alloc
+                && self.has_bounded_range(alloc, &ptr.z3_term, &bytes)
+        } else {
+            !self.alloc(alloc).has_unbounded_size()
+                && self.path_implies(
+                    &(start_offset.eq(&start * stride)
+                        & end_offset.eq(limit * stride)
+                        & end_offset.le(self.allocation_size(alloc))),
+                )
+        };
+        if !bounded {
             return None;
         }
         Some((

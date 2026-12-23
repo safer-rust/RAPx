@@ -1,277 +1,20 @@
-//! Parsing utilities for RAPx contract attributes.
-//!
-//! Parses raw `#[rapx::<name>(...)]` attributes (`requires` / `invariant` /
-//! `ensures`) and resolves their properties for verification.
-//!
-//! The supported shape is:
-//!
-//! ```text
-//! #[rapx::<name>(property_call, kind = "...", when = property_call)]
-//! ```
-//!
-//! where `kind = "..."` (a string literal) applies to the property in the same
-//! attribute. `when = ...` is only valid in `ensures`: the property is promised
-//! only when the `when` property holds before the call.
-
-use syn::{
-    Expr, Lit, Result as SynResult, Token, Type,
-    parse::{Parse, ParseStream},
-};
-
+//! Bind declaration attributes in the signature or ADT that uses them.
+use super::ContractClause;
+use super::syntax::{AttrProperty, Condition, parse_rapx_attr};
 use quote::ToTokens;
-
 use rustc_attr_ir::Attribute;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{Span, Symbol};
 
-use super::{Property, PropertyKind, ensures::EnsuresClause};
+use super::{Property, PropertyKind};
 
-/// The raw syntactic form of a property call `tag(arg0, arg1, ...)` parsed
-/// from an attribute — the *unevaluated* stage, before semantic resolution
-/// into a [`Property`].
-#[derive(Debug, Clone)]
-pub(crate) struct AttrProperty {
-    /// The property name extracted from the call target.
-    pub tag: String,
-    /// The positional arguments passed to the property call.
-    pub args: Vec<Expr>,
-    /// Optional `kind` metadata associated with this property.
-    pub kind: Option<String>,
-    /// Optional premise from `when = ...` in an `ensures` attribute.
-    pub when: Option<Box<AttrProperty>>,
-}
-
-impl Parse for AttrProperty {
-    /// Parse a single property item from an attribute argument list.
-    ///
-    /// Supported forms:
-    /// - `NonNull(x)`
-    /// - `NonNull(x), kind = "precond"`
-    /// - `Align(return, T), when = Align(p, T)`
-    fn parse(input: ParseStream<'_>) -> SynResult<Self> {
-        let mut property = parse_property_head(input)?;
-
-        while input.peek(Token![,]) {
-            let fork = input.fork();
-            let _: Token![,] = fork.parse()?;
-            if !(fork.peek(syn::Ident) && fork.peek2(Token![=])) {
-                break;
-            }
-            let _: Token![,] = input.parse()?;
-            let ident: syn::Ident = input.parse()?;
-            let _: Token![=] = input.parse()?;
-
-            if ident == "kind" {
-                let value: Expr = input.parse()?;
-                if let Expr::Lit(ref expr_lit) = value
-                    && let Lit::Str(ref kind) = expr_lit.lit
-                {
-                    property.kind = Some(kind.value());
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "RAPx requires attribute kind must be a string literal",
-                    ));
-                }
-            } else if ident == "when" {
-                property.when = Some(Box::new(parse_property_head(input)?));
-            } else {
-                return Err(syn::Error::new(
-                    ident.span(),
-                    "unsupported named RAPx requires attribute argument",
-                ));
-            }
-        }
-
-        Ok(property)
+/// Use HIR for local declarations and metadata for external declarations.
+pub(super) fn declaration_attrs(tcx: TyCtxt<'_>, source: DefId) -> &[Attribute] {
+    match source.as_local() {
+        Some(local) => tcx.hir_attrs(tcx.local_def_id_to_hir_id(local)),
+        None => crate::compat::get_all_attrs(tcx, source),
     }
-}
-
-pub(crate) fn parse_outer_attr(input: ParseStream<'_>) -> SynResult<syn::Attribute> {
-    input
-        .call(syn::Attribute::parse_outer)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| input.error("expected an outer attribute"))
-}
-
-/// Parse a raw attribute string into a structured `requires` property.
-///
-/// Returns `Ok(None)` when the attribute does not match `rapx::<expected_name>`
-/// or when it is not a list attribute.
-pub(crate) fn parse_rapx_attr(
-    attr_str: &str,
-    expected_name: &str,
-) -> SynResult<Option<AttrProperty>> {
-    let attr_str = strip_lifetime_ticks(attr_str);
-    let attr = syn::parse::Parser::parse_str(parse_outer_attr, &attr_str)?;
-    if !is_expected_syn_rapx_attr(&attr, expected_name) {
-        return Ok(None);
-    }
-
-    let syn::Meta::List(meta_list) = &attr.meta else {
-        return Ok(None);
-    };
-
-    let property = meta_list.parse_args::<AttrProperty>()?;
-    Ok(Some(property))
-}
-
-/// Check whether an attribute path is exactly `rapx::<expected_name>`.
-fn is_expected_syn_rapx_attr(attr: &syn::Attribute, expected_name: &str) -> bool {
-    let mut segments = attr.path().segments.iter();
-    matches!(
-        (segments.next(), segments.next(), segments.next()),
-        (Some(first), Some(second), None)
-            if first.ident == "rapx" && second.ident == expected_name
-    )
-}
-
-/// Parse a property call head `tag(arg0, arg1, ...)`.
-///
-/// The argument list is parsed position-by-position rather than as a single
-/// `Expr::Call`, because property arguments may be generic *types* (e.g.
-/// `ValidTransmute(T, Option<NonZero<T>>)`) that `syn` cannot parse as value
-/// expressions.
-fn parse_property_head(input: ParseStream<'_>) -> SynResult<AttrProperty> {
-    let path: syn::Path = input.parse()?;
-    let tag = path
-        .segments
-        .last()
-        .map(|seg| seg.ident.to_string())
-        .ok_or_else(|| syn::Error::new_spanned(&path, "missing property name"))?;
-
-    let content;
-    syn::parenthesized!(content in input);
-
-    let mut args: Vec<Expr> = Vec::new();
-    while !content.is_empty() {
-        args.push(parse_property_arg(&content)?);
-        if content.is_empty() {
-            break;
-        }
-        content.parse::<Token![,]>()?;
-    }
-
-    Ok(AttrProperty {
-        tag,
-        args,
-        kind: None,
-        when: None,
-    })
-}
-
-/// Parse a single property argument as an `Expr`.
-///
-/// Arguments are usually types (`Option<NonZero<T>>`, `[T; N]`, `T`), which
-/// `syn` cannot parse as value expressions (it would read `<`/`>` as comparison
-/// operators), so we try `Type` first and wrap its token stream as
-/// `Expr::Verbatim`.  Plain path types (single- or multi-segment identifiers
-/// without generics) are kept as `Expr::Path` so downstream place/ident
-/// resolution still recognises them.  Arguments that are genuine expressions
-/// (`0`, `x + 1`, `ptr.0`) fail type parsing and fall back to `Expr`.
-fn parse_property_arg(input: ParseStream<'_>) -> SynResult<Expr> {
-    // Arguments that begin with a parenthesised group are tuple/parenthesised
-    // expressions (e.g. the disjunctive grouping `(Align(head, T), ValidPtr(...))`
-    // inside `any`), never types.  syn's `Type` parser is fooled by these: it
-    // parses `(Align(head, T))` as a `Type::Paren` around just `Align` and
-    // silently leaves the rest of the group unparsed, which then surfaces as a
-    // spurious `unexpected token, expected `)`` error.  Parse them directly as
-    // expressions instead.
-    if input.peek(syn::token::Paren) {
-        return input.parse::<Expr>();
-    }
-
-    let fork = input.fork();
-    if fork.parse::<Type>().is_ok() && (fork.is_empty() || fork.peek(Token![,])) {
-        let ty: Type = input.parse()?;
-        return Ok(type_to_arg_expr(ty));
-    }
-    input.parse::<Expr>()
-}
-
-/// Convert a parsed argument `Type` back into the `Expr` form expected by the
-/// property builder: plain paths stay `Expr::Path`, everything else (generics,
-/// arrays, tuples, references) becomes `Expr::Verbatim`.
-fn type_to_arg_expr(ty: Type) -> Expr {
-    if let Type::Path(type_path) = &ty
-        && type_path.qself.is_none()
-        && type_path
-            .path
-            .segments
-            .iter()
-            .all(|s| matches!(s.arguments, syn::PathArguments::None))
-    {
-        return Expr::Path(syn::ExprPath {
-            attrs: Vec::new(),
-            qself: None,
-            path: type_path.path.clone(),
-        });
-    }
-    Expr::Verbatim(ty.to_token_stream())
-}
-
-/// Strips the leading `'` from Rust lifetime tokens so that `syn` can
-/// parse them as regular identifier expressions inside attribute arguments.
-/// For example, `'a` becomes `a`, `'static` becomes `static_lifetime`.
-///
-/// String literals (`"..."`) and char literals (`'x'`) are copied verbatim so
-/// their contents are never altered.
-fn strip_lifetime_ticks(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '"' => {
-                out.push('"');
-                i += 1;
-                while i < chars.len() {
-                    let c = chars[i];
-                    out.push(c);
-                    i += 1;
-                    if c == '\\' && i < chars.len() {
-                        out.push(chars[i]);
-                        i += 1;
-                    } else if c == '"' {
-                        break;
-                    }
-                }
-            }
-            '\'' => {
-                // `'static` is a Rust keyword, so it cannot be parsed as a
-                // plain ident after the tick is stripped. Map it to a
-                // non-keyword token that `resolve_region_name` recognises.
-                let rest: String = chars[i + 1..].iter().collect();
-                if rest.starts_with("static")
-                    && chars
-                        .get(i + 1 + "static".len())
-                        .is_none_or(|&c| !c.is_ascii_alphanumeric() && c != '_')
-                {
-                    out.push_str(super::STATIC_LIFETIME_IDENT);
-                    i += 1 + "static".len();
-                    continue;
-                }
-                let len = match chars.get(i + 1) {
-                    Some('\\') if chars.get(i + 3) == Some(&'\'') => 4,
-                    Some(_) if chars.get(i + 2) == Some(&'\'') => 3,
-                    _ => 0,
-                };
-                if len > 0 {
-                    out.extend(&chars[i..i + len]);
-                    i += len;
-                } else {
-                    i += 1;
-                }
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 pub(crate) fn is_rapx_named_attr(attr: &Attribute, name: &str) -> bool {
@@ -349,94 +92,139 @@ fn resolve_attr_property<'tcx>(
     properties
 }
 
-/// Read matching attributes and resolve their arguments in `context_def_id`.
-/// `ensures` attributes are read by [`collect_ensures_from_attrs`].
-pub(crate) fn collect_properties_with_diagnostics<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    attrs: impl IntoIterator<Item = &'tcx Attribute>,
-    context_def_id: DefId,
-    attr_name: &str,
-) -> CollectedProperties<'tcx> {
-    let mut collected = CollectedProperties::default();
-    for parsed in parse_named_attrs(attrs, attr_name, attr_name) {
-        let (span, attr_str, property) = match parsed {
-            Ok(parsed) => parsed,
-            Err(diagnostic) => {
-                collected.diagnostics.push(diagnostic);
-                continue;
-            }
-        };
-        if property.when.is_some() {
-            collected.diagnostics.push(ContractDiagnostic {
-                span,
-                message: format!(
-                    "`when` is only supported in RAPx ensures attrs, found in {attr_name} attr '{attr_str}'"
-                ),
-            });
-            continue;
-        }
-        let properties = resolve_attr_property(tcx, context_def_id, &property);
-        if properties.is_empty()
-            || (property.tag != "Unknown"
-                && properties
-                    .iter()
-                    .any(|property| property.contains_kind(PropertyKind::Unknown)))
-        {
-            collected.diagnostics.push(ContractDiagnostic {
-                span,
-                message: format!("Could not bind RAPx {attr_name} attr '{attr_str}'"),
-            });
-        }
-        collected.properties.extend(properties);
-    }
-    collected
+#[derive(Clone, Debug)]
+pub(crate) struct Declaration<'tcx> {
+    pub span: Option<Span>,
+    pub premise: Vec<Property<'tcx>>,
 }
 
-/// Read `#[rapx::ensures(...)]` attributes, with or without `when = ...`, and
-/// resolve their properties in `context_def_id`.
-pub(crate) fn collect_ensures_from_attrs<'tcx>(
+pub(crate) type DeclarationClause<'tcx> = ContractClause<'tcx, Declaration<'tcx>>;
+
+pub(super) enum AttributeKind {
+    Requires,
+    Invariant,
+    Ensures(&'static str),
+}
+
+/// Bind each source attribute once. An invalid premise must never become an
+/// empty (unconditional) premise. Keep unresolved requirements visible to
+/// the verifier along with their diagnostics.
+fn bind_declarations<'tcx>(
     tcx: TyCtxt<'tcx>,
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
-    context_def_id: DefId,
-    parse_error_label: &str,
-) -> Vec<EnsuresClause<'tcx>> {
-    let mut results = Vec::new();
-    for parsed in parse_named_attrs(attrs, "ensures", parse_error_label) {
-        let (_, attr_str, property) = match parsed {
+    context: DefId,
+    kind: AttributeKind,
+    diagnostics: &mut Vec<ContractDiagnostic>,
+) -> Vec<DeclarationClause<'tcx>> {
+    let (name, label) = match kind {
+        AttributeKind::Requires => ("requires", "requires"),
+        AttributeKind::Invariant => ("invariant", "invariant"),
+        AttributeKind::Ensures(label) => ("ensures", label),
+    };
+    let mut clauses = Vec::new();
+    for parsed in parse_named_attrs(attrs, name, label) {
+        let (span, text, property) = match parsed {
             Ok(parsed) => parsed,
-            Err(diagnostic) => {
-                rap_error!("{}", diagnostic.display(tcx));
+            Err(error) => {
+                diagnostics.push(error);
                 continue;
             }
         };
-        let when = match &property.when {
-            None => Vec::new(),
-            Some(when) => {
-                if when
+        let error = |message| ContractDiagnostic { span, message };
+        let unresolved = |properties: &[Property<'tcx>]| {
+            properties.is_empty()
+                || properties
+                    .iter()
+                    .any(|p| p.contains_kind(PropertyKind::Unknown))
+        };
+        let mut entry = Vec::new();
+        if let Some(condition) = &property.condition {
+            if !matches!(kind, AttributeKind::Ensures(_)) {
+                diagnostics.push(error(format!(
+                    "`if` is only supported in RAPx ensures attrs, found in {name} attr '{text}'"
+                )));
+                continue;
+            }
+            if let Condition::Entry(premise) = condition {
+                if premise
                     .args
                     .iter()
                     .any(|arg| mentions_return(&arg.to_token_stream().to_string()))
                 {
-                    rap_error!(
-                        "RAPx {} attr '{}': `when` must not mention `return`",
-                        parse_error_label,
-                        attr_str
-                    );
+                    diagnostics.push(error(format!(
+                        "RAPx {label} attr '{text}': an entry property cannot mention `return`"
+                    )));
                     continue;
                 }
-                let premise = resolve_attr_property(tcx, context_def_id, when);
-                if premise.is_empty() {
+                entry = resolve_attr_property(tcx, context, premise);
+                if unresolved(&entry) {
+                    diagnostics.push(error(format!(
+                        "Could not bind `if` in RAPx {label} attr '{text}'"
+                    )));
                     continue;
                 }
-                premise
             }
-        };
-        let ensures = resolve_attr_property(tcx, context_def_id, &property);
-        if !ensures.is_empty() {
-            results.push(EnsuresClause { when, ensures });
         }
+        let mut properties = resolve_attr_property(tcx, context, &property);
+        if unresolved(&properties) && (property.tag != "Unknown" || properties.is_empty()) {
+            diagnostics.push(error(format!("Could not bind RAPx {label} attr '{text}'")));
+            if matches!(kind, AttributeKind::Ensures(_)) {
+                continue;
+            }
+        }
+        if let Some(Condition::Return(expected)) = property.condition
+            && !super::ensures::guard_return(tcx, context, expected, &mut properties)
+        {
+            diagnostics.push(error(format!(
+                "RAPx {label} attr '{text}': expected a bool return type"
+            )));
+            continue;
+        }
+        clauses.push(DeclarationClause {
+            site: Declaration {
+                span,
+                premise: entry,
+            },
+            properties,
+        });
     }
-    results
+    clauses
+}
+
+pub(super) fn collect_properties_with_diagnostics<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    attrs: impl IntoIterator<Item = &'tcx Attribute>,
+    context: DefId,
+    kind: AttributeKind,
+) -> CollectedProperties<'tcx> {
+    let mut diagnostics = Vec::new();
+    let properties = bind_declarations(tcx, attrs, context, kind, &mut diagnostics)
+        .into_iter()
+        .flat_map(|clause| clause.properties)
+        .collect();
+    CollectedProperties {
+        properties,
+        diagnostics,
+    }
+}
+
+pub(crate) fn declared_ensures<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    label: &'static str,
+) -> Vec<DeclarationClause<'tcx>> {
+    let mut diagnostics = Vec::new();
+    let clauses = bind_declarations(
+        tcx,
+        declaration_attrs(tcx, id),
+        id,
+        AttributeKind::Ensures(label),
+        &mut diagnostics,
+    );
+    for error in diagnostics {
+        rap_error!("{}", error.display(tcx));
+    }
+    clauses
 }
 
 /// Whether contract source text names the `return` place.

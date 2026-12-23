@@ -69,8 +69,9 @@ pub struct VerifyConfig {
     /// up verification; paths omitted by the cap are treated as proved.
     #[arg(long)]
     pub path_limit: Option<usize>,
-    /// Cap on trait impls inlined for a virtual call and generic type combinations
-    /// checked during monomorphization. Defaults to 1; 0 also selects that default.
+    /// Cap on implementations checked during unsafe trait fallback. Open safe
+    /// traits use abstract results regardless of this limit. Defaults to 1;
+    /// 0 also selects that default.
     #[arg(long)]
     pub trait_impl_limit: Option<usize>,
     /// Check array const generic lengths from zero through this bound.
@@ -83,6 +84,9 @@ pub struct VerifyConfig {
     /// contracts (expanded form), without running verification.
     #[arg(long)]
     pub debug_contracts: bool,
+    /// Try declared trait postconditions before enumerating implementations.
+    #[arg(skip)]
+    pub(crate) contract_first: bool,
 }
 
 impl VerifyConfig {

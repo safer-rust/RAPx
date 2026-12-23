@@ -23,12 +23,15 @@ pub(crate) struct Constraints<'tcx> {
     /// Only overlap queries read them, see [`VmExecutor::assert_overlap_query`].
     /// Among the path conditions, a case split per pair would slow every query.
     pub(crate) disjoint_ranges: Vec<Bool>,
+    /// Immutable array indices whose selected regions occur in this path.
+    pub(super) selected_slots: Vec<(super::slice::IndexValue, Int)>,
     /// Quantified facts for checked disjointness of symbolic index arrays.
     pub(crate) symbolic_disjoint_indices: Vec<Bool>,
     /// Quantified bounds for the elements of symbolic index arrays.
     pub(crate) symbolic_index_bounds: Vec<Bool>,
     /// Session-wide templates only. Concrete bindings stay on this path.
     pub(super) recursive: Option<super::recursive::SummaryCache>,
+    pub(super) entry_values: super::entry_value::ProofCache,
     /// Path-scoped term provenance caches used to keep expressions compact.
     pub(crate) term_caches: TermCaches<'tcx>,
 }
@@ -81,6 +84,9 @@ impl<'tcx> VmExecutor<'tcx> {
     /// [`Self::assert_all`] for a query that asks whether two regions overlap.
     pub(crate) fn assert_overlap_query(&self, solver: &Solver) {
         self.assert_all(solver);
+        if self.path_state.constraints.selected_slots.len() > 1 {
+            self.assert_symbolic_index_disjointness(solver);
+        }
         for fact in &self.path_state.constraints.disjoint_ranges {
             solver.assert(fact);
         }

@@ -109,6 +109,40 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    /// Translate a logical fact without applying either branch as a side effect.
+    /// An unsupported disjunct makes the whole assumption unavailable.
+    fn postcondition_formula(&self, property: &Property<'tcx>) -> Option<Bool> {
+        match property {
+            Property::Atom(atom) if atom.kind == PropertyKind::ValidNum => {
+                let [PropertyArg::Predicates(predicates)] = atom.args.as_slice() else {
+                    return None;
+                };
+                let terms = predicates
+                    .iter()
+                    .map(|p| self.eval_predicate_as_bool(p))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Bool::and(&terms))
+            }
+            Property::Atom(_) => self.index_contract_condition(property, None),
+            Property::And(and) => {
+                let terms = and
+                    .conjuncts
+                    .iter()
+                    .map(|p| self.postcondition_formula(p))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Bool::and(&terms))
+            }
+            Property::Or(or) => {
+                let terms = or
+                    .disjuncts
+                    .iter()
+                    .map(|p| self.postcondition_formula(p))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Bool::or(&terms))
+            }
+        }
+    }
+
     /// Assert a postcondition of a call. Unlike an entry fact, which sets up
     /// the state, a postcondition only adds to what the caller knows, so an
     /// `Init` fact never marks memory as less initialized.
@@ -123,6 +157,14 @@ impl<'tcx> VmExecutor<'tcx> {
             Property::And(and) => {
                 for conj in &and.conjuncts {
                     self.assert_postcondition_fact(conj);
+                }
+            }
+            Property::Or(or)
+                if or.disjuncts.first().and_then(Property::kind)
+                    == Some(PropertyKind::ValidNum) =>
+            {
+                if let Some(formula) = self.postcondition_formula(property) {
+                    self.push_path_constraint(formula);
                 }
             }
             _ => self.assert_contract_fact(property),
@@ -383,7 +425,10 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.assert_allocated_fact(property);
                 }
             }
-            PropertyKind::IndicesInBound | PropertyKind::NonOverlapPrefix => {
+            PropertyKind::IndexInBound
+            | PropertyKind::IndicesDisjoint
+            | PropertyKind::IndicesInBound
+            | PropertyKind::NonOverlapPrefix => {
                 if let Some(condition) = self.index_contract_condition(property, None) {
                     self.push_path_constraint(condition);
                 }
@@ -813,7 +858,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// `[E]` object has as many `E` elements as its length, as the checker's
     /// `access_bytes` counts it. `None` when that length is unknown.
     fn contract_elem_count(&self, value: &VmValue<'tcx>, ty: Ty<'tcx>, count: &Int) -> Option<Int> {
-        if !matches!(ty.kind(), TyKind::Slice(_)) {
+        if !matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str) {
             return Some(count.clone());
         }
         let len = self.len_from_value(value)?;
@@ -1009,9 +1054,9 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let local = place.base.to_local();
         let Some(overlaps) = self.index_pair_overlaps(local) else {
-            // A symbolic usize array can establish the same fact over its input snapshot.
+            // A symbolic index array can establish the same fact over its input snapshot.
             if let TyKind::Array(element, len) = self.frame_body().local_decls[local].ty.kind_ref()
-                && element.is_usize()
+                && (element.is_usize() || matches!(element.kind(), TyKind::Param(_)))
                 && mir_utils::eval_array_len(self.tcx, len).is_none()
                 && let Some(disjoint) = property.index_array_non_overlap()
                 && let Some(condition) = self.index_contract_condition(&disjoint, None)
@@ -2026,8 +2071,8 @@ impl<'tcx> VmExecutor<'tcx> {
     ) {
         let ensures = get_call_ensures(self.tcx, callee)
             .into_iter()
-            .filter(|clause| !clause.is_conditional())
-            .flat_map(|clause| clause.ensures);
+            .filter(|clause| !clause.has_entry_premise())
+            .flat_map(|clause| clause.properties);
         for property in ensures {
             if !self.assert_call_fact(property, generic_args, args, destination) {
                 self.record_unsupported(&format!(

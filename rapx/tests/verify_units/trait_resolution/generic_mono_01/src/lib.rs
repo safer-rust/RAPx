@@ -6,19 +6,19 @@
 unsafe fn require_nonnull(_ptr: *const u8) {}
 
 // A single-trait bound so the generic caller is monomorphized per impl.
-pub trait PtrSource {
+pub unsafe trait PtrSource {
     fn ptr(&self) -> *const u8;
 }
 
 struct Dangling;
-impl PtrSource for Dangling {
+unsafe impl PtrSource for Dangling {
     fn ptr(&self) -> *const u8 {
         std::ptr::NonNull::<u8>::dangling().as_ptr()
     }
 }
 
 struct Null;
-impl PtrSource for Null {
+unsafe impl PtrSource for Null {
     fn ptr(&self) -> *const u8 {
         std::ptr::null()
     }

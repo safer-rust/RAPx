@@ -1,19 +1,16 @@
 //! Compile local numeric promises to induction goals. They never enter the
 //! caller's ordinary (trusted trait/foreign) postcondition lookup.
 use super::Fact;
-use crate::solver::numeric;
-use crate::{
-    compat::get_all_attrs,
-    contract::{
-        BinOp, ContractExpr, Property, PropertyArg, PropertyKind, attr::collect_ensures_from_attrs,
-    },
+use crate::contract::{
+    BinOp, ContractExpr, Property, PropertyArg, PropertyKind, attr::declared_ensures,
 };
+use crate::solver::numeric;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use z3::ast::{Bool, Int};
 
 pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec<Fact>) {
-    let clauses = collect_ensures_from_attrs(tcx, get_all_attrs(tcx, id), id, "recursive ensures");
+    let clauses = declared_ensures(tcx, id, "recursive ensures");
     if clauses.is_empty() {
         return (0, Vec::new());
     }
@@ -25,12 +22,12 @@ pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec
         .into_iter()
         .filter_map(|clause| {
             let mut defined = Vec::new();
-            let premise = conjunction(&clause.when, &formals, &mut defined)?;
+            let premise = conjunction(&clause.site.premise, &formals, &mut defined)?;
             // Prove the premise is defined for every input, but require
             // defined arithmetic in the conclusion only when it applies.
             let valid_premise = Bool::and(&defined);
             defined.clear();
-            let goal = conjunction(&clause.ensures, &formals, &mut defined)?;
+            let goal = conjunction(&clause.properties, &formals, &mut defined)?;
             defined.push(goal);
             Some(Fact::Declared {
                 formals: formals.clone(),

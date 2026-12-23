@@ -209,7 +209,7 @@ fn prove_with_return<'tcx>(
             && annotations.len() == 1
             && matches!(mode, LoopProofMode::Reachable)
             && let [clause] = clauses.as_slice()
-            && clause.name == LoopAnnotationKind::Invariant
+            && clause.site.name == LoopAnnotationKind::Invariant
             && let Some(proof) = verifier.prove_cursor_induction(&target, &clause.properties)
         {
             statuses.insert(
@@ -256,7 +256,9 @@ fn prove_with_return<'tcx>(
                 );
             }
         }
-        let has_break_goals = clauses.iter().any(|clause| clause.break_span.is_some());
+        let has_break_goals = clauses
+            .iter()
+            .any(|clause| clause.site.break_span.is_some());
         for goal in exit_goals(clauses) {
             if has_break_goals && status.break_exits.is_some() {
                 continue;
@@ -279,7 +281,7 @@ fn prove_with_return<'tcx>(
         if has_break_goals && status.break_exits.is_none() {
             for goal in clauses
                 .iter()
-                .filter(|clause| clause.break_span.is_some())
+                .filter(|clause| clause.site.break_span.is_some())
                 .flat_map(|clause| &clause.properties)
             {
                 verifier.record(
@@ -373,7 +375,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     ) -> LoopProofStatus {
         let (pointer_invariants, invariants): (Vec<_>, Vec<_>) = clauses
             .iter()
-            .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+            .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
             .flat_map(|clause| &clause.properties)
             .filter(|goal| goal.kind() != Some(PropertyKind::Mem))
             .cloned()
@@ -398,7 +400,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         if (explicit_invariant || matches!(mode, LoopProofMode::Reachable))
             && clauses
                 .iter()
-                .all(|clause| clause.name == LoopAnnotationKind::Invariant)
+                .all(|clause| clause.site.name == LoopAnnotationKind::Invariant)
             && let Some(proof) =
                 self.prove_builder_loop(&induction, &pointer_invariants, &invariants)
         {
@@ -441,7 +443,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let independent_invariants_proved = pointer_invariants_proved && field_invariants_proved;
         // Replaying reachable heap states can prove an invariant, but it
         // does not establish a heap effect that can replace the loop body.
-        let has_break_goals = clauses.iter().any(|clause| clause.break_span.is_some());
+        let has_break_goals = clauses
+            .iter()
+            .any(|clause| clause.site.break_span.is_some());
         self.ignored_control = if has_break_goals {
             range::unused_range_control(self.graph, header).unwrap_or_default()
         } else {
@@ -552,7 +556,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     ));
                 }
                 let region = LoopRegion::new(self.graph, header)?;
-                region.normal_exits(self.graph, clauses.first()?.loop_span?)
+                region.normal_exits(self.graph, clauses.first()?.site.loop_span?)
             })
             .flatten();
         // Early exits can have effects that prevent a summary without preventing
@@ -880,7 +884,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         valued: Option<&ValuedExits>,
     ) -> Option<BreakExits> {
         let body = self.graph.cfg.body();
-        let span = clauses.first()?.loop_span?;
+        let span = clauses.first()?.site.loop_span?;
         let unit_slot = valued
             .is_none()
             .then(|| loop_result_slot(body, target.header, span))
@@ -906,15 +910,18 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .collect::<Option<Vec<_>>>()?;
         if clauses
             .iter()
-            .filter_map(|clause| clause.break_span)
+            .filter_map(|clause| clause.site.break_span)
             .any(|site| !writes.iter().any(|&(write, _)| site.contains(write)))
         {
             return None;
         }
         let marked = |write| {
-            clauses
-                .iter()
-                .any(|clause| clause.break_span.is_some_and(|site| site.contains(write)))
+            clauses.iter().any(|clause| {
+                clause
+                    .site
+                    .break_span
+                    .is_some_and(|site| site.contains(write))
+            })
         };
         let mut per_path: Vec<_> = writes
             .iter()
@@ -924,7 +931,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             })
             .collect();
         for (clause_index, clause) in clauses.iter().enumerate() {
-            let phase = match clause.name {
+            let phase = match clause.site.name {
                 LoopAnnotationKind::BreakExit => "break exit",
                 LoopAnnotationKind::Exit => "default exit",
                 _ => continue,
@@ -935,6 +942,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 .zip(&writes)
                 .filter(|&(_, &(write, _))| {
                     clause
+                        .site
                         .break_span
                         .map_or_else(|| !marked(write), |site| site.contains(write))
                 })

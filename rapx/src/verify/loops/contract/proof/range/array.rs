@@ -273,7 +273,9 @@ pub(super) fn prove<'tcx>(
             if writes.contains(&array) {
                 return None;
             }
-            let havoc = checked_exit_havoc(body, &region.blocks, writes)?;
+            let havoc = checked_exit_havoc(body, &region.blocks, writes, &|ty| {
+                crate::util::mir_utils::trivial_drop(tcx, graph.def_id(), ty)
+            })?;
             Some(LocalArrayExit {
                 block: none,
                 array,

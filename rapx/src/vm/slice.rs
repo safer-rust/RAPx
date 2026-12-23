@@ -6,7 +6,10 @@ use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
 };
-use z3::ast::{Ast, Bool, Int, forall_const};
+use z3::{
+    FuncDecl, Sort,
+    ast::{Ast, Bool, Int, forall_const},
+};
 
 use crate::contract::{
     ContractExpr, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
@@ -21,6 +24,35 @@ use crate::vm::query_context::QueryContext;
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
 
 const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
+
+/// An opaque index is identified by its slot in an immutable array. Do not
+/// infer a particular range representation or equality of different slots.
+#[derive(Clone)]
+pub(super) enum IndexValue {
+    Range(Int, Option<Int>),
+    Slot { allocation: Int, position: Int },
+}
+
+impl IndexValue {
+    // Abstract endpoints belong to an immutable index value. Neither the
+    // address of the cloned temporary nor the caller's element size is a key.
+    fn region(&self, limit: &Int) -> Option<(Int, Int)> {
+        let Self::Slot {
+            allocation,
+            position,
+        } = self
+        else {
+            return None;
+        };
+        let int = Sort::int();
+        let endpoint = |name: &'static str| {
+            FuncDecl::new(name, &[&int, &int, &int], &int)
+                .apply(&[allocation, position, limit])
+                .as_int()
+        };
+        Some((endpoint("index_start")?, endpoint("index_end")?))
+    }
+}
 
 struct IndexArray<'tcx> {
     ty: Ty<'tcx>,
@@ -190,29 +222,40 @@ impl<'tcx> VmExecutor<'tcx> {
                 TyKind::Slice(_) | TyKind::Str | TyKind::Alias(..)
             )
         });
-        let start = if let Some(start) = self.slice_index_start(index, index_local) {
-            start
-        } else {
-            let Some(len) = self.len_from_value(base) else {
+        // The selected span is measured in elements, even for a ZST.
+        // A proved entry snapshot identifies the same slot across calls.
+        let exact_start = self.slice_index_start(index, index_local);
+        let limit = self.len_from_value(base);
+        let selected = self
+            .snapshot_slot(index)
+            .and_then(|slot| self.select_region(slot, limit.as_ref()?));
+        let start = exact_start
+            .clone()
+            .or_else(|| selected.as_ref().map(|(start, _)| start.clone()))
+            .unwrap_or_else(|| Int::fresh_const("slice_offset_index"));
+        let output_len = is_slice.then(|| {
+            self.slice_index_output_len(base, index, index_local)
+                .or_else(|| selected.as_ref().map(|(_, end)| end - &start))
+                .unwrap_or_else(|| Int::fresh_const("slice_offset_len"))
+        });
+        // Only constrain abstract results. Implementation checks must prove
+        // concrete offsets without assuming the equality being checked.
+        if exact_start.is_none() {
+            let Some(limit) = limit else {
                 return false;
             };
-            let start = Int::fresh_const("slice_offset_index");
-            self.push_path_constraint(start.ge(&self.int(0)));
-            self.push_path_constraint(if is_slice {
-                start.le(&len)
+            self.push_path_constraint(start.ge(0));
+            if let Some(len) = &output_len {
+                self.push_path_constraint(len.ge(0) & (&start + len).le(&limit));
             } else {
-                start.lt(&len)
-            });
-            start
-        };
+                self.push_path_constraint(start.lt(&limit));
+            }
+        }
         let offset = VmValue::new(start, self.tcx.types.usize);
         self.apply_pointer_add(dest, base, &offset, None, base.facts.in_bounds);
-        // A sub-slice has its own length. When it cannot be computed, it is
-        // unknown; it is never the length of the whole base slice.
-        if is_slice && let Some(mut value) = self.local_value(dest).cloned() {
-            let len = self
-                .slice_index_output_len(base, index, index_local)
-                .unwrap_or_else(|| Int::fresh_const("slice_offset_len"));
+        if let Some(len) = output_len
+            && let Some(mut value) = self.local_value(dest).cloned()
+        {
             value.source = ValueSource::SliceLen(len);
             self.set_local(dest, value);
         }
@@ -237,7 +280,15 @@ impl<'tcx> VmExecutor<'tcx> {
         index_local: Local,
         path: &[usize],
     ) -> Option<Int> {
-        self.slice_index_start_with(ty, term, || self.index_field(index_local, path, 0))
+        let field = |i| self.index_field(index_local, path, i);
+        // ops::RangeInclusive::into_slice_range maps an exhausted iterator
+        // to end+1..end+1. The Copy range has no iterator state.
+        if let TyKind::Adt(def, _) = ty.kind()
+            && lang_api::matches(self.tcx, def.did(), LangItem::RangeInclusiveStruct)
+        {
+            return Some(field(2)?.eq(0).ite(&field(0)?, &(field(1)? + self.int(1))));
+        }
+        self.slice_index_start_with(ty, term, || field(0))
     }
 
     fn slice_index_start_with(
@@ -289,7 +340,8 @@ impl<'tcx> VmExecutor<'tcx> {
         if !ty.is_adt() {
             return None;
         }
-        let (start, end) = self.slice_index_range_at(ty, term, index_local, path)?;
+        let start = self.slice_index_start_at(ty, term, index_local, path)?;
+        let (_, end) = self.slice_index_range_at(ty, term, index_local, path)?;
         let end = match end {
             Some(end) => end,
             None => self.len_from_value(base)?,
@@ -340,12 +392,221 @@ impl<'tcx> VmExecutor<'tcx> {
         Some((start, end))
     }
 
+    fn index_contract_local(
+        &self,
+        place: &ContractPlace,
+        query: Option<&QueryContext<'tcx>>,
+    ) -> Option<Local> {
+        if !place.projections.is_empty() {
+            return None;
+        }
+        // A JSON Arg_N refers to a formal local when checking the impl itself.
+        let Some(query) = query.filter(|q| q.callee.is_some()) else {
+            return Some(place.base.to_local());
+        };
+        match place.base {
+            PlaceBase::Arg(index) => query.args.get(index)?.place()?.as_local(),
+            PlaceBase::Local(index) => self
+                .callsite_operand_for_local(query, index)?
+                .place()?
+                .as_local(),
+            PlaceBase::Return => None,
+        }
+    }
+
+    /// Read the index through the shared reference passed to a trait method.
+    /// The same range conversion is used for elements of an index array.
+    fn referenced_index(
+        &self,
+        arg: &PropertyArg<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+    ) -> Option<(Ty<'tcx>, IndexValue)> {
+        let PropertyArg::Expr(ContractExpr::Place(place)) = arg else {
+            return None;
+        };
+        let local = self.index_contract_local(place, query)?;
+        let value = self.local_value(local)?;
+        let TyKind::Ref(_, ty, _) = value.ty.kind_ref() else {
+            return None;
+        };
+        let ty = *ty;
+        let provenance = value.provenance.as_ref()?;
+        let id = provenance.alloc_id;
+        if self.alloc(id).dead || self.content(self.root_alloc(id)).indexed_elements_modified {
+            return None;
+        }
+        let offset = &provenance.offset;
+        if matches!(ty.kind(), TyKind::Param(_)) {
+            return Some((ty, self.referenced_slot(provenance, ty)?));
+        }
+        let read = |field: Option<usize>| {
+            if offset.simplify().as_u64() == Some(0)
+                && let Some(v) = self.load_value(id, ty, field.as_slice())
+            {
+                return Some(v.z3_term.clone());
+            }
+            if let Some(i) = field
+                && let Some(term) = self.index_field(local, &[], i)
+            {
+                return Some(term);
+            }
+            match field {
+                Some(i) => self.shared_input_field(id, offset, ty, i),
+                None => self.shared_input_scalar(id, offset, ty),
+            }
+            .map(|v| v.z3_term)
+        };
+        let term = if ty.is_usize() {
+            read(None)?
+        } else {
+            read(Some(0))?
+        };
+        let (start, end) = self.slice_index_range_with(ty, &term, |i| read(Some(i)))?;
+        Some((ty, IndexValue::Range(start, end)))
+    }
+
+    pub(super) fn referenced_slot(
+        &self,
+        provenance: &Provenance,
+        ty: Ty<'tcx>,
+    ) -> Option<IndexValue> {
+        let position = match &provenance.offset_kind {
+            Some(super::state::OffsetKind::Element { index, stride })
+                if Some(stride) == self.cached_size(ty) =>
+            {
+                index.clone()
+            }
+            _ if provenance.offset.simplify().as_u64() == Some(0) => self.int(0),
+            _ => return None,
+        };
+        self.index_slot(provenance.alloc_id, ty, &position)
+    }
+
+    pub(crate) fn snapshot_index_bound(
+        &self,
+        slice: &VmValue<'tcx>,
+        index: &VmValue<'tcx>,
+    ) -> Option<Bool> {
+        self.index_in_bound(
+            index.ty,
+            self.snapshot_slot(index)?,
+            &self.len_from_value(slice)?,
+        )
+    }
+
+    // Instantiate the separation implication only for actual projections.
+    // Expanding every quantified loop invariant into endpoint arithmetic
+    // would also burden unrelated bounds and iterator queries.
+    fn select_region(&mut self, slot: IndexValue, limit: &Int) -> Option<(Int, Int)> {
+        let (start, end) = slot.region(limit)?;
+        let constraints = &mut self.path_state.constraints;
+        for (previous, previous_limit) in &constraints.selected_slots {
+            if limit != previous_limit {
+                continue;
+            }
+            let (left, right) = previous.region(limit)?;
+            if left == start && right == end {
+                return Some((start, end));
+            }
+            let disjoint = Self::indices_disjoint(previous, &slot)?;
+            constraints
+                .disjoint_ranges
+                .push(disjoint.implies(&(right.le(&start) | end.le(&left))));
+        }
+        constraints.selected_slots.push((slot, limit.clone()));
+        Some((start, end))
+    }
+
+    fn snapshot_slot(&self, index: &VmValue<'tcx>) -> Option<IndexValue> {
+        let ValueSource::EntryIndex {
+            allocation,
+            position,
+        } = &index.source
+        else {
+            return None;
+        };
+        Some(IndexValue::Slot {
+            allocation: allocation.clone(),
+            position: position.clone(),
+        })
+    }
+
+    fn index_slot(&self, storage: AllocId, ty: Ty<'tcx>, index: &Int) -> Option<IndexValue> {
+        let (root, origin) = self.storage_location(storage, &self.int(0));
+        if origin.as_u64() != Some(0)
+            || self.allocation_is_dead(storage)
+            || self.content(root).indexed_elements_modified
+            || !mir_utils::frozen_non_zst_param(self.tcx, self.path_state.current_frame.typing_owner(), ty)
+            || !self.frame_body().args_iter().any(|local| {
+                let Some(value) = self.local_value(local) else { return false };
+                if let ValueSource::IndexArrayInput(original) = &value.source {
+                    return *original == root && self.local_alloc_id(local) == Some(root)
+                        && matches!(value.ty.kind_ref(), TyKind::Array(element, _) if *element == ty);
+                }
+                value.facts.read_only && value.provenance_alloc_id() == Some(root)
+                    && matches!(value.ty.kind(), TyKind::Ref(_, array, rustc_middle::ty::Mutability::Not)
+                        if matches!(array.kind_ref(), TyKind::Array(element, _) if *element == ty))
+            })
+        {
+            return None;
+        }
+        Some(IndexValue::Slot {
+            allocation: self.int(root.0 as u64),
+            position: index.clone(),
+        })
+    }
+
+    fn index_in_bound(&self, ty: Ty<'tcx>, value: IndexValue, len: &Int) -> Option<Bool> {
+        let (start, end) = match &value {
+            IndexValue::Range(start, end) => (start, end.as_ref()?),
+            IndexValue::Slot {
+                allocation,
+                position,
+            } => {
+                let i = Sort::int();
+                return FuncDecl::new("index_in_bound", &[&i, &i, &i], &Sort::bool())
+                    .apply(&[allocation, position, len])
+                    .as_bool();
+            }
+        };
+        let ordered = match ty.kind_ref() {
+            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => start.lt(end),
+            TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
+                mir_utils::RangeKind::Range => start.le(end),
+                mir_utils::RangeKind::RangeInclusive => start.lt(end),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(ordered & end.le(len))
+    }
+
     pub(crate) fn index_contract_condition(
         &self,
         property: &Property<'tcx>,
         query: Option<&QueryContext<'tcx>>,
     ) -> Option<Bool> {
         match property.kind()? {
+            PropertyKind::IndexInBound => {
+                let [index, PropertyArg::Expr(len)] = property.args() else {
+                    return None;
+                };
+                let (ty, index) = self.referenced_index(index, query)?;
+                self.index_in_bound(
+                    ty,
+                    index,
+                    &self.eval_index_contract_term(len, query.filter(|q| q.callee.is_some()))?,
+                )
+            }
+            PropertyKind::IndicesDisjoint => {
+                let [left, right] = property.args() else {
+                    return None;
+                };
+                let (ty, left) = self.referenced_index(left, query)?;
+                let (other, right) = self.referenced_index(right, query)?;
+                (ty == other).then_some(())?;
+                Self::indices_disjoint(&left, &right)
+            }
             PropertyKind::IndicesInBound => self.indices_in_bound_condition(property, query),
             PropertyKind::NonOverlapPrefix => self.non_overlap_prefix_condition(property, query),
             _ => None,
@@ -387,24 +648,9 @@ impl<'tcx> VmExecutor<'tcx> {
             _ => return None,
         };
         let prefix_ok = prefix.ge(0) & prefix.le(capacity_term);
-        let strict = match array.index_ty.kind_ref() {
-            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => true,
-            TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
-                mir_utils::RangeKind::Range => false,
-                mir_utils::RangeKind::RangeInclusive => true,
-                _ => return None,
-            },
-            _ => return None,
-        };
         let index_in_bound = |index: &Int| {
-            let (start, end) = self.contract_index_range(&array, index)?;
-            let end = end?;
-            let valid_range = if strict {
-                start.lt(&end)
-            } else {
-                start.le(&end)
-            };
-            Some(valid_range & end.le(&length))
+            let value = self.contract_index_value(&array, index)?;
+            self.index_in_bound(array.index_ty, value, &length)
         };
         let all_in_bounds = if let Some(count) = array.prefix_count(&prefix) {
             let conditions = (0..count)
@@ -462,30 +708,30 @@ impl<'tcx> VmExecutor<'tcx> {
             .filter(|_| !other_needs_quantifier)
         else {
             let left = Int::fresh_const("left_index");
-            let left_range = self.contract_index_range(&array, &left)?;
+            let left_range = self.contract_index_value(&array, &left)?;
             let domain = left.ge(0) & left.lt(&prefix);
             let disjoint = if let Some(other) = other {
-                let right_range = self.contract_index_range(&array, &other)?;
+                let right_range = self.contract_index_value(&array, &other)?;
                 forall_const(
                     &[&left],
                     &[],
-                    &domain.implies(&Self::index_ranges_overlap(&left_range, &right_range).not()),
+                    &domain.implies(&Self::indices_disjoint(&left_range, &right_range)?),
                 )
             } else {
                 let right = Int::fresh_const("right_index");
-                let right_range = self.contract_index_range(&array, &right)?;
+                let right_range = self.contract_index_value(&array, &right)?;
                 let domain = domain & left.lt(&right) & right.lt(&prefix);
                 forall_const(
                     &[&left, &right],
                     &[],
-                    &domain.implies(&Self::index_ranges_overlap(&left_range, &right_range).not()),
+                    &domain.implies(&Self::indices_disjoint(&left_range, &right_range)?),
                 )
             };
             conditions.push(disjoint);
             return Some(Bool::and(&conditions));
         };
         let ranges = (0..count)
-            .map(|index| self.contract_index_range(&array, &self.int(index)))
+            .map(|index| self.contract_index_value(&array, &self.int(index)))
             .collect::<Option<Vec<_>>>()?;
         if let Some(other) = other {
             if !ranges.is_empty() {
@@ -495,13 +741,12 @@ impl<'tcx> VmExecutor<'tcx> {
                     0..array.capacity.as_u64()?
                 };
                 for candidate in candidates {
-                    let other_range = self.contract_index_range(&array, &self.int(candidate))?;
+                    let other_range = self.contract_index_value(&array, &self.int(candidate))?;
                     for (k, left) in ranges.iter().enumerate() {
                         let compare =
                             other.eq(self.int(candidate)) & self.int(k as u64).lt(&prefix);
-                        conditions.push(
-                            compare.implies(&Self::index_ranges_overlap(left, &other_range).not()),
-                        );
+                        conditions
+                            .push(compare.implies(&Self::indices_disjoint(left, &other_range)?));
                     }
                 }
             }
@@ -511,7 +756,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     conditions.push(
                         self.int(j as u64)
                             .lt(&prefix)
-                            .implies(&Self::index_ranges_overlap(left, right).not()),
+                            .implies(&Self::indices_disjoint(left, right)?),
                     );
                 }
             }
@@ -559,19 +804,21 @@ impl<'tcx> VmExecutor<'tcx> {
         place: &ContractPlace,
         query: Option<&QueryContext<'tcx>>,
     ) -> Option<IndexArray<'tcx>> {
-        if !place.projections.is_empty() {
-            return None;
-        }
-        let local = match (place.base, query) {
-            (PlaceBase::Arg(index), Some(query)) => query.args.get(index)?.place()?.as_local()?,
-            (PlaceBase::Local(index), Some(query)) if query.callee.is_some() => self
-                .callsite_operand_for_local(query, index)?
-                .place()?
-                .as_local()?,
-            (base, _) => base.to_local(),
-        };
+        let local = self.index_contract_local(place, query)?;
         let ty = self.frame_body().local_decls[local].ty;
         let (array_ty, storage) = match ty.kind_ref() {
+            TyKind::Array(element, _) if matches!(element.kind(), TyKind::Param(_)) => {
+                let storage = self.local_alloc_id(local)?;
+                if self.allocation_is_dead(storage)
+                    || self.content(storage).indexed_elements_modified
+                {
+                    return None;
+                }
+                let ValueSource::IndexArrayInput(original) = self.local_value(local)?.source else {
+                    return None;
+                };
+                (ty, Some(original))
+            }
             TyKind::Array(..) => (ty, self.local_alloc_id(local)),
             TyKind::Ref(_, array, _) => {
                 let value = self.local_value(local)?;
@@ -601,14 +848,59 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
-    pub(crate) fn index_array_element(&self, local: Local, index: &Int) -> Option<Int> {
+    pub(crate) fn index_array_region(
+        &self,
+        local: Local,
+        index: &Int,
+        slice: Local,
+    ) -> Option<(Int, Option<Int>)> {
         let array =
             self.contract_index_array(&ContractPlace::local(local.as_usize(), vec![]), None)?;
-        if !array.index_ty.is_usize() {
-            return None;
+        if array.index_ty.is_usize() {
+            return self
+                .contract_index_range(&array, index)
+                .map(|(start, _)| (start, None));
         }
-        self.contract_index_range(&array, index)
-            .map(|(start, _)| start)
+        let limit = self.len_from_value(self.local_value(slice)?)?;
+        let (start, end) = self.contract_index_value(&array, index)?.region(&limit)?;
+        let len = end - &start;
+        Some((start, Some(len)))
+    }
+
+    fn contract_index_value(&self, array: &IndexArray<'tcx>, index: &Int) -> Option<IndexValue> {
+        if matches!(array.index_ty.kind(), TyKind::Param(_)) {
+            return self.index_slot(array.storage?, array.index_ty, index);
+        }
+        let (start, end) = self.contract_index_range(array, index)?;
+        Some(IndexValue::Range(start, end))
+    }
+
+    /// Pairwise disjointness is symmetric. The two orientations share one
+    /// uninterpreted relation, with no additional axioms about index values.
+    fn indices_disjoint(left: &IndexValue, right: &IndexValue) -> Option<Bool> {
+        match (left, right) {
+            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(
+                Self::index_ranges_overlap(&(a.clone(), b.clone()), &(c.clone(), d.clone())).not(),
+            ),
+            (
+                IndexValue::Slot {
+                    allocation: a,
+                    position: i,
+                },
+                IndexValue::Slot {
+                    allocation: b,
+                    position: j,
+                },
+            ) => {
+                let int = Sort::int();
+                let overlap =
+                    FuncDecl::new("index_overlap", &[&int, &int, &int, &int], &Sort::bool());
+                let forward = overlap.apply(&[a, i, b, j]).as_bool()?;
+                let reverse = overlap.apply(&[b, j, a, i]).as_bool()?;
+                Some((forward | reverse).not())
+            }
+            _ => None,
+        }
     }
 
     fn contract_index_range(

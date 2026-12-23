@@ -207,7 +207,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     init: true,
                     ..Default::default()
                 },
-                source: if elem_ty.is_usize() {
+                source: if elem_ty.is_usize() || matches!(elem_ty.kind(), TyKind::Param(_)) {
                     ValueSource::IndexArrayInput(alloc_id)
                 } else {
                     ValueSource::None

@@ -1,7 +1,8 @@
-//! Conditional `ensures` at call sites.
+//! Entry conditions on `ensures` at call sites. Boolean return guards are
+//! already part of the exit formula and need no pre-call replay.
 //!
 //! The VM adds a callee's `ensures` as facts after every call. A conditional
-//! `ensures` (`#[rapx::ensures(Q, when = P)]`) needs a check first: `Q` becomes
+//! `ensures` (`#[rapx::ensures(Q if P)]`) needs a check first: `Q` becomes
 //! a fact only if `P` holds on the caller's state before the call. The VM can
 //! only add facts, and checking a property needs [`PropertyChecker`], so this
 //! check runs here while verify replays a path.
@@ -12,7 +13,7 @@
 //! facts, so this second replay can prove more, but never less.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{BasicBlock, Local, Operand, TerminatorKind};
+use rustc_middle::mir::{Local, TerminatorKind};
 use rustc_middle::ty::TyCtxt;
 
 use crate::{
@@ -35,7 +36,7 @@ use super::{
 };
 
 /// Replay `items` like [`VmExecutor::execute_items`], and add the conditional
-/// `ensures` of each call whose `when` is proved before the call.
+/// `ensures` of each call whose premise is proved before the call.
 pub(crate) fn execute_items<'tcx>(
     tcx: TyCtxt<'tcx>,
     states: Vec<VmExecutor<'tcx>>,
@@ -55,7 +56,7 @@ pub(crate) fn execute_items<'tcx>(
 fn conditional_clauses<'tcx>(tcx: TyCtxt<'tcx>, callee: DefId) -> Vec<EnsuresClause<'tcx>> {
     get_call_ensures(tcx, callee)
         .into_iter()
-        .filter(EnsuresClause::is_conditional)
+        .filter(EnsuresClause::has_entry_premise)
         .collect()
 }
 
@@ -103,13 +104,12 @@ pub(crate) fn chunk_ends<'tcx>(
 
 /// A call to a callee with conditional `ensures`, starting at one replay item.
 struct CallWithConditionalEnsures<'tcx> {
-    site: CallSite,
+    site: CallSite<'tcx>,
     clauses: Vec<EnsuresClause<'tcx>>,
     /// The generic arguments of the call, which instantiate the types in its
     /// contract, such as `Self::Output`, as for its unconditional `ensures`.
     /// The VM keeps none for an inlined call.
     generic_args: Option<GenericArgsRef<'tcx>>,
-    args: CallArgs<'tcx>,
     /// The caller local receiving the result, if the call returns within the
     /// replayed items.
     destination: Option<Local>,
@@ -117,17 +117,10 @@ struct CallWithConditionalEnsures<'tcx> {
     end: usize,
 }
 
-/// How to find the call's checkpoint in the caller.
-enum CallSite {
-    /// A call kept as a terminator item.
-    Block { caller: DefId, block: BasicBlock },
-    /// An inlined call: the replay items keep no terminator, so the call is
-    /// found by the local it writes in the current function.
-    Destination,
-}
-
-enum CallArgs<'tcx> {
-    Operands(Vec<Operand<'tcx>>),
+/// Direct calls carry their own query operands. Inlined calls have only
+/// argument bindings and must recover their checkpoint by destination.
+enum CallSite<'tcx> {
+    Direct(Checkpoint<'tcx>),
     Inlined(Vec<CallArg>),
 }
 
@@ -174,7 +167,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
                     Some(_) => self.proved_facts(&state, &call),
                     None => Vec::new(),
                 };
-                let bindings = call_bindings(&state, &call.args);
+                let bindings = call_bindings(&state, &call.site);
                 let after = VmExecutor::execute_items_with_budget(
                     vec![state],
                     &items[index..=index],
@@ -249,13 +242,21 @@ impl<'tcx> ConditionalReplay<'tcx> {
                     && switch_succ.is_none_or(|succ| Some(succ) == *target)
                     && destination.projection.is_empty();
                 Some(CallWithConditionalEnsures {
-                    site: CallSite::Block {
+                    // Even safe methods need a query context for the premise. This
+                    // temporary checkpoint never becomes an unsafe obligation.
+                    site: CallSite::Direct(Checkpoint {
                         caller: *def_id,
+                        callee: Some(callee),
                         block: *block,
-                    },
+                        stmt_index: body.basic_blocks[*block].statements.len(),
+                        args: args.iter().map(|arg| arg.node.clone()).collect(),
+                        destination: Some(destination.local),
+                        kind: CheckpointKind::UnsafeCall,
+                        is_mut_ref: false,
+                        requires: Vec::new(),
+                    }),
                     clauses,
                     generic_args: Some(generic_args),
-                    args: CallArgs::Operands(args.iter().map(|arg| arg.node.clone()).collect()),
                     destination: returns.then_some(destination.local),
                     end: index + 1,
                 })
@@ -267,10 +268,9 @@ impl<'tcx> ConditionalReplay<'tcx> {
                 }
                 let exit = matching_exit(items, index);
                 Some(CallWithConditionalEnsures {
-                    site: CallSite::Destination,
+                    site: CallSite::Inlined(args.clone()),
                     clauses,
                     generic_args: None,
-                    args: CallArgs::Inlined(args.clone()),
                     destination: exit.map(|(_, dest)| dest),
                     end: exit.map_or(items.len(), |(exit, _)| exit + 1),
                 })
@@ -279,30 +279,30 @@ impl<'tcx> ConditionalReplay<'tcx> {
         }
     }
 
-    /// The `ensures` of the clauses whose `when` is proved on `state`, just
+    /// The `ensures` of the clauses whose premise is proved on `state`, just
     /// before the call.
     fn proved_facts(
         &mut self,
         state: &VmExecutor<'tcx>,
         call: &CallWithConditionalEnsures<'tcx>,
     ) -> Vec<Property<'tcx>> {
-        // The premise is checked like a precondition of the call, so it needs
-        // the call's checkpoint. Only unsafe calls have one; `ensures` are
-        // written on unsafe trait methods and foreign functions, whose calls
-        // are unsafe.
-        let caller = match call.site {
-            CallSite::Block { caller, .. } => caller,
-            CallSite::Destination => state.current_def_id(),
-        };
-        let Some(checkpoint) = self.checkpoint(call, caller) else {
-            return Vec::new();
+        let inlined;
+        let checkpoint = match &call.site {
+            CallSite::Direct(checkpoint) => checkpoint,
+            CallSite::Inlined(_) => {
+                let Some(checkpoint) = self.checkpoint(call, state.current_def_id()) else {
+                    return Vec::new();
+                };
+                inlined = checkpoint;
+                &inlined
+            }
         };
         let mut facts = Vec::new();
         // Every premise is checked on this one state, so they share its queries.
         let checks = PropertyCache::default();
         for clause in &call.clauses {
-            let proved = clause.when.iter().all(|premise| {
-                let premise = FunctionVerifier::bind_property_to_checkpoint(premise, &checkpoint);
+            let proved = clause.site.premise.iter().all(|premise| {
+                let premise = FunctionVerifier::bind_property_to_checkpoint(premise, checkpoint);
                 PropertyChecker
                     .check(
                         state,
@@ -315,7 +315,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
             if !proved {
                 continue;
             }
-            facts.extend(clause.ensures.iter().cloned());
+            facts.extend(clause.properties.iter().cloned());
         }
         facts
     }
@@ -335,10 +335,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
             .or_insert_with(|| collect_unsafe_callsites(tcx, caller));
         let mut matches = checkpoints.iter().filter(|checkpoint| {
             checkpoint.kind == CheckpointKind::UnsafeCall
-                && match call.site {
-                    CallSite::Block { block, .. } => checkpoint.block == block,
-                    CallSite::Destination => checkpoint.destination == call.destination,
-                }
+                && checkpoint.destination == call.destination
         });
         let checkpoint = matches.next()?;
         matches.next().is_none().then(|| checkpoint.clone())
@@ -346,13 +343,14 @@ impl<'tcx> ConditionalReplay<'tcx> {
 }
 
 /// Bind the call's arguments for its callee contract.
-fn call_bindings<'tcx>(state: &VmExecutor<'tcx>, args: &CallArgs<'tcx>) -> Vec<CallArgBinding> {
-    match args {
-        CallArgs::Operands(operands) => operands
+fn call_bindings<'tcx>(state: &VmExecutor<'tcx>, site: &CallSite<'tcx>) -> Vec<CallArgBinding> {
+    match site {
+        CallSite::Direct(checkpoint) => checkpoint
+            .args
             .iter()
             .map(|arg| call_arg_binding(arg, &state.value_of_operand(arg)))
             .collect(),
-        CallArgs::Inlined(args) => args
+        CallSite::Inlined(args) => args
             .iter()
             .map(|arg| match arg {
                 CallArg::Local(local) => CallArgBinding::Local(Local::from_usize(*local)),

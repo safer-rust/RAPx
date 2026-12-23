@@ -166,7 +166,7 @@ impl<'tcx> LoopPlan<'tcx> {
             // contents are irrelevant to checks within the current iteration.
             let facts = clauses
                 .iter()
-                .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+                .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
                 .flat_map(|clause| &clause.properties)
                 .filter(|fact| fact.kind() == Some(PropertyKind::ValidNum))
                 .cloned()
@@ -471,7 +471,7 @@ impl<'tcx> LoopPlan<'tcx> {
             if checkpoint.is_some_and(|checkpoint| region.blocks.contains(&checkpoint)) {
                 continue;
             }
-            let Some(loop_span) = clauses.first().and_then(|source| source.loop_span) else {
+            let Some(loop_span) = clauses.first().and_then(|source| source.site.loop_span) else {
                 continue;
             };
             let normal = match valued {
@@ -840,7 +840,7 @@ fn supported_facts<'tcx>(
 ) -> Option<Vec<Property<'tcx>>> {
     let facts: Vec<_> = clauses
         .iter()
-        .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+        .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
         .flat_map(|clause| clause.properties.iter().cloned())
         .collect();
     (!facts.is_empty()
@@ -858,7 +858,7 @@ fn exit_candidates<'tcx>(
 ) -> Vec<Property<'tcx>> {
     let invariants: Vec<_> = clauses
         .iter()
-        .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+        .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
         .flat_map(|clause| &clause.properties)
         .filter(|fact| {
             numeric_fact(graph, fact)
@@ -934,7 +934,7 @@ fn exit_candidates<'tcx>(
 fn cursor_exit_candidates<'tcx>(clauses: &[LoopAnnotation<'tcx>]) -> Vec<Property<'tcx>> {
     clauses
         .iter()
-        .filter(|clause| clause.name == LoopAnnotationKind::Invariant)
+        .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
         .flat_map(|clause| &clause.properties)
         .filter_map(|fact| match (fact.kind()?, fact.args()) {
             (PropertyKind::IndicesInBound, [array, length, _]) => Some(Property::new_atom(
@@ -958,7 +958,7 @@ fn exit_goals<'a, 'tcx>(
 ) -> impl Iterator<Item = &'a Property<'tcx>> {
     clauses
         .iter()
-        .filter(|clause| clause.name == LoopAnnotationKind::Exit)
+        .filter(|clause| clause.site.name == LoopAnnotationKind::Exit)
         .flat_map(|clause| &clause.properties)
 }
 

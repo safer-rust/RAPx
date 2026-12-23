@@ -18,7 +18,7 @@ impl SingleSource for Dangling {
     }
 }
 
-// A multi-implementor trait: the default limit inlines one impl.
+// An open trait with both null and non-null implementations.
 pub trait MultiSource {
     fn ptr(&self) -> *const u8;
 }
@@ -52,21 +52,17 @@ impl MultiSource for Dd {
     }
 }
 
-// SOUND: the sole `SingleSource` impl is inlined, so `p = dangling()` is NonNull.
+// The sole known implementation cannot establish a generic guarantee.
 #[rapx::verify]
-pub fn single_impl_sound(x: &dyn SingleSource) {
+pub fn single_impl(x: &dyn SingleSource) {
     let p = x.ptr();
     unsafe {
         require_nonnull(p);
     }
 }
 
-// SOUND (under the default limit of 1): the call is truncated to `Da`, so
-// NonNull is proved. `Dd` returns null and would fail, but is dropped by the
-// limit. With `--trait-impl-limit 4`, all impls are inlined and the null branch
-// makes this UNSOUND.
 #[rapx::verify]
-pub fn multi_impl_truncated(x: &dyn MultiSource) {
+pub fn multi_impl(x: &dyn MultiSource) {
     let p = x.ptr();
     unsafe {
         require_nonnull(p);

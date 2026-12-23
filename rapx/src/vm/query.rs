@@ -479,7 +479,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let accessed = required_ty
             .filter(|ty| !matches!(ty.kind(), TyKind::Alias(..)))
             .or_else(|| mir_utils::pointee_ty(value.ty))?;
-        if !matches!(accessed.kind(), TyKind::Slice(_)) {
+        if !matches!(accessed.kind(), TyKind::Slice(_) | TyKind::Str) {
             return None;
         }
         Some(
@@ -510,6 +510,12 @@ impl<'tcx> VmExecutor<'tcx> {
             .map(|ty| self.size_sym_read(ty))
             .unwrap_or_else(|| self.int(1));
         let count = match self.unsized_slice_len(value, required_ty) {
+            Some(len)
+                if len.simplify().as_u64() == Some(0)
+                    || elem_ty.is_some_and(|ty| self.known_size_of_ty(ty) == Some(0)) =>
+            {
+                return self.int(0);
+            }
             Some(len) => Int::mul(&[&count, &len]),
             None => count,
         };

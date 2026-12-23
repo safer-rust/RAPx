@@ -68,7 +68,7 @@ static SPECS: &[PropertySpec] = &[
         PropertyKind::SliceOffset,
         &[&[Target, Target, Target]],
         ContractKind::Postcond,
-        "addr({0}) = addr({1}) + start({2}) * size_of_element({1})",
+        "{0} points into {1} at the start of {2} and preserves the selected length for slice results",
     ),
     ps(
         "Null",
@@ -248,6 +248,20 @@ static SPECS: &[PropertySpec] = &[
         ],
         ContractKind::Precond,
         "{0} points to a live allocation of size: size_of({1}) * {2}",
+    ),
+    ps(
+        "IndexInBound",
+        PropertyKind::IndexInBound,
+        &[&[Target, Expr]],
+        ContractKind::Precond,
+        "Index {0} is valid for a slice of length {1}",
+    ),
+    ps(
+        "IndicesDisjoint",
+        PropertyKind::IndicesDisjoint,
+        &[&[Target, Target]],
+        ContractKind::Precond,
+        "Indices {0} and {1} select disjoint elements",
     ),
     ps(
         "IndicesInBound",

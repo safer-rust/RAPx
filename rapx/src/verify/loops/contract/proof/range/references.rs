@@ -1,7 +1,7 @@
 //! Prove the reference elements of a private array moved directly to the return place.
 
 use rustc_middle::mir::RETURN_PLACE;
-use rustc_middle::ty::Mutability;
+use rustc_middle::ty::{EarlyBinder, Mutability, Ty, TyCtxt};
 use z3::{SatResult, Solver};
 
 #[cfg(not(rapx_ty_kind_ref))]
@@ -11,11 +11,11 @@ use crate::{
         call_reborrows_without_writing, call_uses_only_argument_storage,
         has_external_storage_constants, moves_from_indirect_place,
     },
-    compat::typing_env_post_analysis,
     contract::{
         ContractKind, ContractPlace, PlaceBase, loop_annotations::local_init_array,
         type_invariants::get_type_invariants_from_json,
     },
+    util::mir_utils,
     verify::loops::contract::{ReferenceArrayReturn, binding_is_live},
     vm::{
         RelevantItem,
@@ -56,20 +56,48 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             return None;
         };
 
-        let slice = body
-            .args_iter()
-            .filter(|&local| {
-                matches!(body.local_decls[local].ty.kind_ref(), TyKind::Ref(_, data, m)
-                    if (*mutability == Mutability::Not || *m == Mutability::Mut)
-                        && matches!(data.kind_ref(), TyKind::Slice(item) if item == pointee))
-            })
-            .exactly_one()
-            .ok()?;
-        let indices = body
-            .args_iter()
-            .filter(|&local| {
-                matches!(body.local_decls[local].ty.kind_ref(), TyKind::Array(item, len)
-                    if item.is_usize() && *len == capacity)
+        // Bind the inputs from the declared relation. The position or name
+        // of an associated type's generic arguments need not encode either.
+        let (slice, indices, source_item, bounds) = self
+            .function_requires
+            .iter()
+            .filter(|fact| fact.contract_kind() == ContractKind::Precond)
+            .filter_map(|fact| {
+                let bounds = fact.index_array_bound()?;
+                let [
+                    PropertyArg::Expr(ContractExpr::Place(indices)),
+                    PropertyArg::Expr(ContractExpr::Len(base, None)),
+                ] = bounds.args()
+                else {
+                    return None;
+                };
+                let ContractExpr::Place(slice) = base.as_ref() else {
+                    return None;
+                };
+                if !indices.projections.is_empty() || !slice.projections.is_empty() {
+                    return None;
+                }
+                let (slice, indices) = (slice.base.to_local(), indices.base.to_local());
+                if !body.args_iter().any(|l| l == slice) || !body.args_iter().any(|l| l == indices)
+                {
+                    return None;
+                }
+                let TyKind::Ref(_, data, m) = body.local_decls[slice].ty.kind_ref() else {
+                    return None;
+                };
+                let TyKind::Slice(item) = data.kind_ref() else {
+                    return None;
+                };
+                let TyKind::Array(index, len) = body.local_decls[indices].ty.kind_ref() else {
+                    return None;
+                };
+                if *len != capacity
+                    || (*mutability == Mutability::Mut && *m != Mutability::Mut)
+                    || !matches_index_output(tcx, target.def_id, *index, *item, *pointee)
+                {
+                    return None;
+                }
+                Some((slice, indices, *item, bounds))
             })
             .exactly_one()
             .ok()?;
@@ -81,13 +109,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
         let local =
             |local: Local| ContractExpr::Place(ContractPlace::local(local.as_usize(), vec![]));
-        let bounds = Property::new_atom(
-            PropertyKind::IndicesInBound,
-            vec![
-                PropertyArg::Expr(local(indices)),
-                PropertyArg::Expr(ContractExpr::Len(Box::new(local(slice)), None)),
-            ],
-        );
         let disjoint = Property::new_atom(
             PropertyKind::NonOverlap,
             vec![PropertyArg::Expr(local(indices))],
@@ -193,7 +214,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 let mut start = VmValue::new(index.clone(), tcx.types.usize);
                 start.facts.init = true;
                 state.write_local_path(plan.iterator, vec![0], start);
-                let selected = state.index_array_element(indices, &index)?;
+                let (selected, extent) = state.index_array_region(indices, &index, slice)?;
                 for items in &iteration_items {
                     for replayed in VmExecutor::execute_items_with_budget(
                         vec![state.clone()],
@@ -210,10 +231,15 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         let provenance = value.provenance.as_ref()?;
                         let (referent, actual) =
                             replayed.storage_location(provenance.alloc_id, &provenance.offset);
-                        let expected = &offset + &selected * replayed.contract_size_of(*pointee);
+                        let expected = &offset + &selected * replayed.contract_size_of(source_item);
+                        let same_length = match &extent {
+                            None => Bool::from_bool(true),
+                            Some(len) => value.slice_metadata_len()?.eq(len),
+                        };
                         let same_element = Bool::from_bool(
                             referent == root && !replayed.allocation_is_dead(provenance.alloc_id),
-                        ) & actual.eq(expected);
+                        ) & actual.eq(expected)
+                            & same_length;
                         match prove_predicate(&replayed, &same_element, &PropertyCache::default()) {
                             PredicateProof::Checked(result) if result.is_proved() => {
                                 observed = true
@@ -248,6 +274,43 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             borrow,
         })
     }
+}
+
+/// Check the concrete shape of the returned region independently of
+/// the offset and extent proved by replay.
+fn matches_index_output<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: rustc_hir::def_id::DefId,
+    index: Ty<'tcx>,
+    item: Ty<'tcx>,
+    output: Ty<'tcx>,
+) -> bool {
+    if index.is_usize() {
+        return output == item;
+    }
+    let env = crate::compat::typing_env_post_analysis(tcx, caller);
+    mir_utils::all_param_instances(tcx, caller, index, |concrete, args| {
+        let normalize = |ty| {
+            tcx.try_normalize_erasing_regions(
+                env,
+                EarlyBinder::bind(tcx, ty).instantiate(tcx, args),
+            )
+            .ok()
+        };
+        let (Some(actual), Some(element)) = (normalize(output), normalize(item)) else {
+            return false;
+        };
+        if concrete.is_usize() {
+            return actual == element;
+        }
+        let TyKind::Adt(def, _) = concrete.kind() else {
+            return false;
+        };
+        !matches!(
+            mir_utils::range_kind(tcx, def.did()),
+            mir_utils::RangeKind::Other
+        ) && matches!(actual.kind_ref(), TyKind::Slice(inner) if *inner == element)
+    })
 }
 
 /// All access through the input slice is confined to one new borrow per visit.
@@ -314,7 +377,9 @@ fn isolated_element_borrow<'tcx>(
         .ok()?;
     if args.iter().any(|arg| {
         let ty = arg.node.ty(body, tcx);
-        !(ty.is_raw_ptr() || ty.is_usize())
+        !(ty.is_raw_ptr()
+            || ty.is_usize()
+            || mir_utils::frozen_non_zst_param(tcx, graph.def_id(), ty))
             || arg
                 .node
                 .place()
@@ -411,10 +476,11 @@ fn initialized_array_return_block(
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::Drop { place, target, .. }
                 if place.as_local().is_some_and(|local| local != carrier)
-                    && !place
-                        .ty(&body.local_decls, tcx)
-                        .ty
-                        .needs_drop(tcx, typing_env_post_analysis(tcx, graph.def_id())) =>
+                    && mir_utils::trivial_drop(
+                        tcx,
+                        graph.def_id(),
+                        place.ty(&body.local_decls, tcx).ty,
+                    ) =>
             {
                 block = *target;
             }
@@ -442,7 +508,6 @@ pub(in crate::verify) fn preserves_source_storage<'tcx>(
     body: &Body<'tcx>,
     private: &FxHashSet<Location>,
 ) -> bool {
-    let env = typing_env_post_analysis(tcx, def_id);
     !moves_from_indirect_place(body)
         && body.basic_blocks.iter_enumerated().all(|(block, data)| {
             data.statements
@@ -465,7 +530,7 @@ pub(in crate::verify) fn preserves_source_storage<'tcx>(
                     | TerminatorKind::UnwindResume
                     | TerminatorKind::UnwindTerminate(_) => true,
                     TerminatorKind::Drop { place, .. } => {
-                        !place.ty(&body.local_decls, tcx).ty.needs_drop(tcx, env)
+                        mir_utils::trivial_drop(tcx, def_id, place.ty(&body.local_decls, tcx).ty)
                     }
                     TerminatorKind::Call {
                         func,

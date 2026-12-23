@@ -19,8 +19,9 @@ use z3::{
 use super::PropertyChecker;
 
 impl PropertyChecker {
-    /// Check all numeric disjuncts against one shared counterexample.
-    pub(super) fn check_valid_num_disjunction<'tcx>(
+    /// A boolean return guard and its conclusion must hold on the same model.
+    /// Checking the alternatives separately can lose their correlation.
+    pub(super) fn check_numeric_disjunction<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
@@ -35,6 +36,10 @@ impl PropertyChecker {
             let Property::Atom(atom) = disjunct else {
                 return None;
             };
+            if matches!(atom.kind, PropertyKind::IndexInBound | PropertyKind::IndicesDisjoint) {
+                disjuncts.push(vm_state.index_contract_condition(disjunct, Some(query))?);
+                continue;
+            }
             if atom.kind != PropertyKind::ValidNum {
                 return None;
             }

@@ -446,8 +446,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Check `ensures` clauses at normal return blocks using entry requirements.
-    /// A clause also assumes its `when` at entry, since callers only rely on
-    /// it after proving `when`. Clauses with the same premise are checked
+    /// A clause also assumes its premise at entry, since callers only rely on
+    /// it after proving the premise. Clauses with the same premise are checked
     /// together, as they share entry facts.
     pub(crate) fn verify_postconditions(
         &self,
@@ -458,14 +458,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         for clause in clauses {
             match groups
                 .iter_mut()
-                .find(|(when, _)| *when == clause.when.as_slice())
+                .find(|(premise, _)| *premise == clause.site.premise.as_slice())
             {
-                Some((_, ensures)) => ensures.extend(clause.ensures.iter().cloned()),
-                None => groups.push((&clause.when, clause.ensures.clone())),
+                Some((_, ensures)) => ensures.extend(clause.properties.iter().cloned()),
+                None => groups.push((&clause.site.premise, clause.properties.clone())),
             }
         }
         let mut results = Vec::new();
-        for (when, ensures) in groups {
+        for (premise, ensures) in groups {
             if budget.expired() {
                 break;
             }
@@ -473,7 +473,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 .target
                 .caller_requires
                 .iter()
-                .chain(when)
+                .chain(premise)
                 .filter(|property| !matches!(property.kind(), Some(PropertyKind::Unknown)))
                 .cloned()
                 .collect();

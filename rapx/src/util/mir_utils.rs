@@ -1,4 +1,4 @@
-use crate::analysis::dataflow::call_summary::effects::has_registered_effect;
+use crate::analysis::dataflow::call_summary::{effects::has_registered_effect, trait_method};
 use crate::analysis::dataflow::closure;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
@@ -188,6 +188,7 @@ pub(crate) fn type_param_impl_tys<'tcx>(
         return Vec::new();
     }
     let mut bounds = Vec::new();
+    let mut unsafe_bound = false;
     let clauses = std::iter::successors(Some(def_id), |&did| tcx.clauses_of(did).parent)
         .flat_map(|did| tcx.clauses_of(did).clauses.iter().map(|(clause, _)| clause));
     for clause in clauses {
@@ -198,6 +199,7 @@ pub(crate) fn type_param_impl_tys<'tcx>(
         if self_ty != param_ty || tcx.trait_is_auto(trait_clause.def_id()) {
             continue;
         }
+        unsafe_bound |= tcx.trait_def(trait_clause.def_id()).safety.is_unsafe();
         let requested_args = trait_clause.skip_binder().trait_ref.args;
         let mut impl_tys: Vec<Ty<'tcx>> = tcx
             .all_impls(trait_clause.def_id())
@@ -237,6 +239,11 @@ pub(crate) fn type_param_impl_tys<'tcx>(
         }
         bounds.push(impl_tys);
     }
+    // Do not specialize an unrelated safe-only parameter when another
+    // parameter in the same signature needs unsafe trait fallback.
+    if !unsafe_bound {
+        return Vec::new();
+    }
     let Some(best) = bounds.iter().min_by_key(|types| types.len()) else {
         return Vec::new();
     };
@@ -244,6 +251,95 @@ pub(crate) fn type_param_impl_tys<'tcx>(
         .copied()
         .filter(|ty| bounds.iter().all(|types| types.contains(ty)))
         .collect()
+}
+
+/// A restricted trait with only concrete implementations has a closed set
+/// of possible self types. A blanket impl invalidates this inference.
+pub(crate) fn closed_trait_types<'tcx>(tcx: TyCtxt<'tcx>, id: DefId) -> Option<Vec<Ty<'tcx>>> {
+    if !matches!(
+        tcx.trait_def(id).impl_restriction,
+        rustc_middle::ty::RestrictionKind::Restricted(..)
+    ) || tcx.generics_of(id).count() != 1
+        || tcx.trait_is_auto(id)
+    {
+        return None;
+    }
+    let mut types = Vec::new();
+    for impl_id in tcx.all_impls(id) {
+        if tcx.impl_polarity(impl_id) != rustc_middle::ty::ImplPolarity::Positive
+            || tcx.generics_of(impl_id).count() != 0
+        {
+            return None;
+        }
+        types.push(tcx.type_of(impl_id).skip_binder());
+    }
+    (!types.is_empty()).then_some(types)
+}
+
+/// A positive closed bound supplies a complete set of candidates. Never
+/// use the visible implementations of an open trait for a universal check.
+fn all_param_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    ty: Ty<'tcx>,
+    check: impl Fn(Ty<'tcx>) -> bool,
+) -> bool {
+    if !matches!(ty.kind(), TyKind::Param(_)) {
+        return false;
+    }
+    tcx.clauses_of(caller).clauses.iter().any(|(clause, _)| {
+        let Some(bound) = clause.as_trait_clause() else {
+            return false;
+        };
+        bound.self_ty().skip_binder() == ty
+            && bound.skip_binder().polarity == rustc_middle::ty::ClausePolarity::Positive
+            && closed_trait_types(tcx, bound.def_id())
+                .is_some_and(|types| types.into_iter().all(&check))
+    })
+}
+
+/// Specialize just the bounded parameter, keeping the caller's other
+/// parameters symbolic for both type normalization and MIR inspection.
+pub(crate) fn all_param_instances<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    ty: Ty<'tcx>,
+    check: impl Fn(Ty<'tcx>, GenericArgsRef<'tcx>) -> bool,
+) -> bool {
+    let TyKind::Param(param) = ty.kind() else {
+        return false;
+    };
+    all_param_types(tcx, caller, ty, |concrete| {
+        let id = tcx
+            .generics_of(caller)
+            .param_at(param.index as usize, tcx)
+            .def_id;
+        check(
+            concrete,
+            monomorphize_instance(tcx, caller, id, concrete).args,
+        )
+    })
+}
+
+/// Generic MIR retains drops even when a restricted bound rules out drop glue.
+pub(crate) fn trivial_drop<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty<'tcx>) -> bool {
+    let env = crate::compat::typing_env_post_analysis(tcx, caller);
+    if !ty.needs_drop(tcx, env) {
+        return true;
+    }
+    let ty = match ty.kind_ref() {
+        TyKind::Array(item, _) => *item,
+        _ => ty,
+    };
+    all_param_types(tcx, caller, ty, |item| !item.needs_drop(tcx, env))
+}
+
+/// Only use a symbolic element stride for immutable, non-ZST elements.
+pub(crate) fn frozen_non_zst_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty<'tcx>) -> bool {
+    all_param_types(tcx, caller, ty, |item| {
+        item.is_freeze(tcx, crate::compat::typing_env_post_analysis(tcx, caller))
+            && layout_of_ty(tcx, caller, item).is_some_and(|layout| layout.size.bytes() > 0)
+    })
 }
 
 /// Enumerate up to `limit` instances of a generic function using concrete
@@ -272,14 +368,21 @@ pub(crate) fn enumerate_mono_instances<'tcx>(
         .collect()
 }
 
-/// Whether `def_id`'s body (or any callee it would inline) contains a
-/// trait-method call with no executable MIR (a still-generic `T: Bound` or
-/// virtual dispatch) *and* no symbolic model — i.e. a call whose opaque
-/// fallback would lose dataflow and therefore benefits from caller
-/// monomorphization.
+/// Keep the caller's concrete arguments when they can resolve nested dispatch.
 pub(crate) fn has_unmodeled_generic_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
-    let mut visited = HashSet::default();
-    has_unmodeled_generic_call_rec(tcx, def_id, &mut visited)
+    generic_dispatch(tcx, def_id) != GenericDispatch::Resolved
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GenericDispatch {
+    Resolved,
+    Abstract,
+    ContractFirst,
+    Enumerate,
+}
+
+pub(crate) fn generic_dispatch(tcx: TyCtxt<'_>, def_id: DefId) -> GenericDispatch {
+    dispatch_in_body(tcx, def_id, Some(&mut HashSet::default()))
 }
 
 pub(crate) fn has_generic_const_call_argument(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
@@ -306,77 +409,74 @@ pub(crate) fn has_generic_const_call_argument(tcx: TyCtxt<'_>, def_id: DefId) ->
 /// A callee may need its own MIR instantiated when an immediate trait call
 /// can change target after substituting the caller's type arguments.
 pub(crate) fn has_direct_unmodeled_generic_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
-    if !tcx.is_mir_available(def_id) {
-        return false;
+    dispatch_in_body(tcx, def_id, None) != GenericDispatch::Resolved
+}
+
+/// A visited set enables transitive lookup. Instantiating an intermediate
+/// callee only needs to inspect its own call sites.
+fn dispatch_in_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    mut visited: Option<&mut HashSet<DefId>>,
+) -> GenericDispatch {
+    if visited
+        .as_deref_mut()
+        .is_some_and(|seen| !seen.insert(def_id))
+        || !tcx.is_mir_available(def_id)
+    {
+        return GenericDispatch::Resolved;
     }
+    let mut plan = GenericDispatch::Resolved;
     let body = tcx.optimized_mir(def_id);
-    body.basic_blocks.iter().any(|bb| {
+    for bb in body.basic_blocks.iter() {
         let TerminatorKind::Call {
             func, destination, ..
         } = &bb.rapx_terminator().kind
         else {
-            return false;
-        };
-        let Some(callee) = dep_callee_def_id(func) else {
-            return false;
-        };
-        tcx.opt_associated_item(callee)
-            .and_then(|item| item.trait_container(tcx))
-            .is_some()
-            && resolve::resolve_callee_def_id(tcx, def_id, func)
-                .is_none_or(|target| !tcx.is_mir_available(target))
-            && !closure::can_abstract_call(tcx, callee, body.local_decls[destination.local].ty)
-            && !has_registered_effect(tcx, Some(callee))
-    })
-}
-
-fn has_unmodeled_generic_call_rec<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    visited: &mut HashSet<DefId>,
-) -> bool {
-    if !visited.insert(def_id) || !tcx.is_mir_available(def_id) {
-        return false;
-    }
-    let body = tcx.optimized_mir(def_id);
-    for bb in body.basic_blocks.iter() {
-        let term = &bb.rapx_terminator();
-        let TerminatorKind::Call {
-            func, destination, ..
-        } = &term.kind
-        else {
             continue;
         };
         let Some(callee) = dep_callee_def_id(func) else {
             continue;
         };
-        let is_trait_method = tcx
+        let target = if tcx
             .opt_associated_item(callee)
             .and_then(|a| a.trait_container(tcx))
-            .is_some();
-        if is_trait_method {
-            // A resolved `Instance` may still be virtual or name the trait
-            // method itself. What matters is whether the actual target has
-            // executable MIR after resolving this call.
-            let target = resolve::resolve_callee_def_id(tcx, def_id, func);
-            if target.is_none_or(|target| !tcx.is_mir_available(target))
+            .is_some()
+        {
+            if has_registered_effect(tcx, Some(callee)) {
+                continue;
+            }
+            let resolved = resolve::resolve_callee_instance(tcx, def_id, func)
+                .filter(|instance| matches!(instance.def, rustc_middle::ty::InstanceKind::Item(_)))
+                .map(|instance| instance.def_id());
+            // Keep scanning for unsafe trait obligations in the same body.
+            if resolved.is_none() && trait_method::is_safe(tcx, callee) {
+                plan = GenericDispatch::Abstract;
+                continue;
+            }
+            if resolved.is_none() && trait_method::can_summarize(tcx, callee) {
+                return GenericDispatch::ContractFirst;
+            }
+            if resolved.is_none_or(|target| !tcx.is_mir_available(target))
                 && !closure::can_abstract_call(tcx, callee, body.local_decls[destination.local].ty)
-                && !has_registered_effect(tcx, Some(callee))
             {
-                return true;
+                return GenericDispatch::Enumerate;
             }
-            if target.is_some_and(|target| has_unmodeled_generic_call_rec(tcx, target, visited)) {
-                return true;
-            }
+            let Some(target) = resolved else { continue };
+            target
+        } else {
+            callee
+        };
+        let Some(seen) = visited.as_deref_mut() else {
             continue;
-        }
-        // A concrete callee gets inlined, so recurse to surface its own
-        // unmodeled generic trait calls.
-        if has_unmodeled_generic_call_rec(tcx, callee, visited) {
-            return true;
+        };
+        match dispatch_in_body(tcx, target, Some(seen)) {
+            GenericDispatch::Resolved => {}
+            GenericDispatch::Abstract => plan = GenericDispatch::Abstract,
+            other => return other,
         }
     }
-    false
+    plan
 }
 
 /// Collect all return basic block indices for a function body.

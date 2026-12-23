@@ -44,18 +44,20 @@ impl CursorLoop {
         }
         let mut havoc = self.locals.clone();
         havoc.insert(self.cursor.local);
-        checked_exit_havoc(body, &self.blocks, havoc)
+        checked_exit_havoc(body, &self.blocks, havoc, &|_| false)
     }
 }
 
-pub(super) fn checked_exit_havoc(
-    body: &Body<'_>,
+pub(super) fn checked_exit_havoc<'tcx>(
+    body: &Body<'tcx>,
     blocks: &FxHashSet<usize>,
     havoc: FxHashSet<Local>,
+    no_drop: &dyn Fn(Ty<'tcx>) -> bool,
 ) -> Option<Vec<Local>> {
     let mut check = OutsideAccess {
         body,
         havoc: &havoc,
+        no_drop,
         observed: false,
     };
     for (block, data) in body.basic_blocks.iter_enumerated() {
@@ -74,6 +76,7 @@ pub(super) fn checked_exit_havoc(
 struct OutsideAccess<'a, 'tcx> {
     body: &'a Body<'tcx>,
     havoc: &'a FxHashSet<Local>,
+    no_drop: &'a dyn Fn(Ty<'tcx>) -> bool,
     observed: bool,
 }
 
@@ -94,7 +97,8 @@ impl<'tcx> Visitor<'tcx> for OutsideAccess<'_, 'tcx> {
             let scalar = scalar_value(self.body.local_decls[local].ty);
             // MIR can retain a generic drop after specialization to a scalar.
             let trivial_drop =
-                scalar && matches!(context, PlaceContext::MutatingUse(MutatingUseContext::Drop));
+                matches!(context, PlaceContext::MutatingUse(MutatingUseContext::Drop))
+                    && (scalar || (self.no_drop)(self.body.local_decls[local].ty));
             self.observed |= !trivial_drop && (!scalar || context.may_observe_address());
         }
     }

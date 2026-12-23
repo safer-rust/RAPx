@@ -399,10 +399,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 let base_pointee = mir_utils::pointee_ty(base.ty).unwrap_or(base.ty);
                 // A generic callee can name the caller's element type with a
                 // distinct Ty::Param. Pointer arithmetic uses the incoming
-                // pointer's element size when both types are generic.
+                // pointer's element size when the callee parameter stands
+                // for a generic element or a reference with unknown layout.
                 let generic_pointer = matches!(
                     (base_pointee.kind(), dest_pointee.kind()),
-                    (TyKind::Param(_), TyKind::Param(_))
+                    (TyKind::Param(_) | TyKind::Ref(..), TyKind::Param(_))
                 );
                 let pointee = match base_pointee.kind_ref() {
                     TyKind::Array(element, _) | TyKind::Slice(element) => *element,

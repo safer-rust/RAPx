@@ -9,6 +9,7 @@ pub unsafe trait Sub<T> {
     /// The result covers its whole length within `slice`.
     #[rapx::requires(InBound(slice, self))]
     #[rapx::ensures(InBound(return, [T]))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
     unsafe fn sub(self, slice: &[T]) -> *const [T];
 }
 
@@ -23,6 +24,7 @@ unsafe impl<T> Sub<T> for Range<usize> {
 pub unsafe trait SubLong<T> {
     #[rapx::requires(InBound(slice, self))]
     #[rapx::ensures(InBound(return, [T]))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
     unsafe fn sub_long(self, slice: &[T]) -> *const [T];
 }
 
@@ -59,4 +61,18 @@ unsafe impl<T> At<[T]> for usize {
 #[rapx::requires(InBound(s, r))]
 pub unsafe fn range_deref<T>(s: &[T], r: Range<usize>) -> &[T] {
     unsafe { &*ptr::slice_from_raw_parts(s.as_ptr().add(r.start), r.end - r.start) }
+}
+
+// The returned pointer targets u8, while the contract names the associated u32.
+pub unsafe trait Different {
+    type Output;
+    #[rapx::ensures(Size(Self::Output, 1))]
+    fn ptr(self) -> *const u8;
+}
+#[rapx::verify]
+unsafe impl Different for u8 {
+    type Output = u32;
+    fn ptr(self) -> *const u8 {
+        &0
+    }
 }

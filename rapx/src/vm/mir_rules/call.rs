@@ -9,7 +9,7 @@ use super::{
     super::state::{AllocId, AllocKind, VmExecutor, VmValue},
     RuleFlow,
 };
-use crate::analysis::dataflow::call_summary::{self, CallEffect};
+use crate::analysis::dataflow::call_summary::{self, CallEffect, trait_method};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::compat::{GenericArgsRef, Spanned};
@@ -47,6 +47,7 @@ enum CallModel<'tcx> {
     UnsupportedIntrinsic,
     BuiltinIndex(BuiltinIndexPlan<'tcx>),
     PostconditionsOnly,
+    AbstractTrait(DefId),
     Summary(Vec<CallEffect>),
     Constructor(DefId),
     Inline(DefId),
@@ -77,7 +78,8 @@ impl CallModel<'_> {
 
     fn should_assert_result_invariants(&self) -> bool {
         // Constructors already establish invariants before copying payloads.
-        matches!(self, Self::Summary(effects) if !effects.is_empty())
+        matches!(self, Self::AbstractTrait(_))
+            || matches!(self, Self::Summary(effects) if !effects.is_empty())
     }
 }
 
@@ -351,7 +353,58 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         }
         let term = self.fresh_integer_input("opaque_return", ty);
+        if ty.is_bool() {
+            self.push_path_constraint(term.ge(0) & term.le(1));
+        }
         self.set_local(destination, VmValue::new(term, ty));
+    }
+
+    /// Forget observations that an unknown implementation may invalidate.
+    /// A mutable borrow of an entire integer leaves an arbitrary valid integer.
+    /// More complex writes require an effect model to continue replay.
+    fn abstract_trait_argument(&mut self, arg: &VmValue<'tcx>) -> bool {
+        match arg.ty.kind_ref() {
+            TyKind::Ref(_, ty, rustc_hir::Mutability::Not) => {
+                let env = crate::compat::typing_env_post_analysis(
+                    self.tcx,
+                    self.path_state.current_frame.typing_owner(),
+                );
+                if !ty.is_freeze(self.tcx, env) {
+                    // A concrete interior-mutable aggregate may have cached
+                    // field views or reachable storage beyond its allocation.
+                    // Only an opaque receiver has no typed fields to replay.
+                    if !matches!(ty.kind(), TyKind::Param(_) | TyKind::Dynamic(..)) {
+                        return false;
+                    }
+                    let Some(id) = arg.provenance_alloc_id() else {
+                        return false;
+                    };
+                    self.forget_memory_values(id);
+                }
+                true
+            }
+            TyKind::Ref(_, ty, rustc_hir::Mutability::Mut) if ty.is_integral() => {
+                let Some(local) = self.find_local_by_address(&arg.z3_term) else {
+                    return false;
+                };
+                let Some(id) = arg.provenance_alloc_id() else {
+                    return false;
+                };
+                if self.local_alloc_id(local) != Some(id)
+                    || self.frame_body().local_decls[local].ty != *ty
+                {
+                    return false;
+                }
+                self.forget_memory_values(id);
+                let term = self.fresh_integer_input("trait_write", *ty);
+                self.set_local(local, VmValue::new(term, *ty));
+                true
+            }
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => {
+                true
+            }
+            _ => false,
+        }
     }
 
     fn select_call_model(
@@ -389,9 +442,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if let Some(plan) = self.prepare_builtin_index(callee, args, arg_locals, destination) {
                 return CallModel::BuiltinIndex(plan);
             }
-            if callee
-                .is_some_and(|id| crate::contract::ensures::has_slice_offset_ensures(self.tcx, id))
-            {
+            if callee.is_some_and(|id| trait_method::has_slice_offset_ensures(self.tcx, id)) {
                 return CallModel::PostconditionsOnly;
             }
             if let Some(effects) =
@@ -417,6 +468,15 @@ impl<'tcx> VmExecutor<'tcx> {
         )
         .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)))
         {
+            if let Some(id) = callee
+                && trait_method::is_safe(self.tcx, id)
+                && !resolve::is_compiler_callable_trait_method(self.tcx, id)
+            {
+                return CallModel::AbstractTrait(id);
+            }
+            if callee.is_some_and(|id| trait_method::can_summarize(self.tcx, id)) {
+                return CallModel::PostconditionsOnly;
+            }
             return CallModel::Unknown;
         }
         if let Some(callee) = callee
@@ -532,7 +592,39 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.apply_builtin_index(plan, destination);
                 RuleFlow::Continue
             }
-            CallModel::PostconditionsOnly => RuleFlow::Continue,
+            CallModel::AbstractTrait(method) => {
+                if let Some(value) = self.entry_value(method, arg_values, destination) {
+                    self.invalidate_field_descendants(destination, &[]);
+                    self.invalidate_indexed_array(destination);
+                    self.set_local(destination, value);
+                    return RuleFlow::Continue;
+                }
+                self.path_state.diagnostics.abstract_trait_call = Some(method);
+                for arg in arg_values {
+                    if !self.abstract_trait_argument(arg) {
+                        self.record_unsupported_effect(&format!(
+                            "unmodeled writes by safe trait method {}",
+                            self.tcx.def_path_str(method)
+                        ));
+                        return RuleFlow::Continue;
+                    }
+                }
+                self.invalidate_field_descendants(destination, &[]);
+                self.invalidate_indexed_array(destination);
+                let ty = self.frame_body().local_decls[destination].ty;
+                if matches!(ty.kind(), TyKind::Adt(adt, _) if adt.is_enum()) {
+                    self.materialize_abstract_enum(destination);
+                } else {
+                    self.set_opaque_return(destination);
+                }
+                RuleFlow::Continue
+            }
+            CallModel::PostconditionsOnly => {
+                // The postconditions constrain a fresh return, never the previous
+                // value of a reused destination.
+                self.set_opaque_return(destination);
+                RuleFlow::Continue
+            }
             CallModel::Summary(effects) => {
                 for effect in &effects {
                     self.apply_call_effect(effect, arg_values, arg_locals, args, destination, func);
@@ -576,6 +668,8 @@ impl<'tcx> VmExecutor<'tcx> {
                             // Preserve known type structure even when its fields remain generic.
                             && (instance.args.types().next().is_none()
                                 || instance.args.types().any(|ty| !matches!(ty.kind(), TyKind::Param(..)))
+                                // Keep the caller's size symbol across generic iterator helpers.
+                                || instance.args.types().any(|ty| mir_utils::frozen_non_zst_param(self.tcx, typing_owner, ty))
                                 || self.path_state.inline.symbolic_generic_const_inline
                                 || mir_utils::has_generic_const_call_argument(self.tcx, callee)
                                 || lang_api::is_from_residual(self.tcx, callee))

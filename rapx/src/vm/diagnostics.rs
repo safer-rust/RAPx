@@ -46,6 +46,9 @@ pub(crate) struct Diagnostics {
     unsupported_effects: FxHashSet<String>,
     missing_mir: FxHashSet<String>,
     incomplete_inline_branch: bool,
+    /// An arbitrary result is sufficient for a proof, but cannot witness a
+    /// concrete failure without knowing the actual implementation.
+    pub(crate) abstract_trait_call: Option<DefId>,
 }
 
 impl Diagnostics {

@@ -60,6 +60,16 @@ pub(crate) const PROPERTY_RULES: &[PropertyRule] = &[
         apply: PropertyChecker::check_in_bound,
     },
     PropertyRule {
+        name: "index_in_bound",
+        kind: PropertyKind::IndexInBound,
+        apply: PropertyChecker::check_index_contract,
+    },
+    PropertyRule {
+        name: "indices_disjoint",
+        kind: PropertyKind::IndicesDisjoint,
+        apply: PropertyChecker::check_index_contract,
+    },
+    PropertyRule {
         name: "indices_in_bound",
         kind: PropertyKind::IndicesInBound,
         apply: PropertyChecker::check_index_contract,
@@ -235,6 +245,13 @@ impl PropertyChecker {
         };
         if reachable == z3::SatResult::Unsat {
             CheckResult::ProvedBySmt
+        } else if result == CheckResult::Failed
+            && let Some(method) = vm_state.diagnostics().abstract_trait_call
+        {
+            CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![format!(
+                "unconstrained result of safe trait method {}",
+                vm_state.tcx.def_path_str(method)
+            )]))
         } else {
             result
         }
@@ -366,7 +383,7 @@ impl PropertyChecker {
             .map(|disjunct| self.check_inner(vm_state, query, disjunct, cache))
             .collect();
         if results.len() >= 2 && results.iter().all(|r| matches!(r, CheckResult::Failed)) {
-            if let Some(result) = self.check_valid_num_disjunction(vm_state, query, property) {
+            if let Some(result) = self.check_numeric_disjunction(vm_state, query, property) {
                 return result;
             }
         }

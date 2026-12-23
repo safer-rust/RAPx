@@ -317,7 +317,7 @@ fn fmt_meaning_template(template: &str, args: &[String]) -> String {
     out
 }
 
-/// Render an `ensures` clause as `Q`, or `Q when P` when it is conditional,
+/// Render an `ensures` clause as `Q`, or `Q if P` when it is conditional,
 /// with the meaning of each part.
 pub(crate) fn fmt_ensures_clause<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -332,17 +332,17 @@ pub(crate) fn fmt_ensures_clause<'tcx>(
             .unzip();
         (calls.join(" && "), meanings.join("\n"))
     };
-    let (call, meaning) = render(&clause.ensures);
-    if !clause.is_conditional() {
+    let (call, meaning) = render(&clause.properties);
+    if !clause.has_entry_premise() {
         return (call, meaning);
     }
-    let (premise, premise_meaning) = render(&clause.when);
-    let meaning = [meaning, format!("when: {premise_meaning}")]
+    let (premise, premise_meaning) = render(&clause.site.premise);
+    let meaning = [meaning, format!("if: {premise_meaning}")]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    (format!("{call} when {premise}"), meaning)
+    (format!("{call} if {premise}"), meaning)
 }
 
 /// Drop consecutive duplicate compound-`def` entries: a `def` expands to several

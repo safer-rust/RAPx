@@ -1,4 +1,4 @@
-//! Conservative dependencies for a `Fn*` function variable with no concrete body.
+//! Conservative dependencies for calls with no concrete implementation.
 //!
 //! Rust-call bundles the callable's arguments in a tuple. Inspect the actual
 //! call operands rather than the generic `FnMut::call_mut` signature so nested
@@ -7,26 +7,19 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Body, Operand},
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 
 use crate::analysis::dataflow::call::CallDependencies;
-use crate::analysis::dataflow::closure;
 use crate::compat::Spanned;
 
 pub(super) fn estimate<'tcx>(
     tcx: TyCtxt<'tcx>,
-    callee: DefId,
     args: &[Spanned<Operand<'tcx>>],
     body: &Body<'tcx>,
-) -> Option<CallDependencies> {
-    if !closure::is_opaque_fn_call(tcx, callee) {
-        return None;
-    }
-
+) -> CallDependencies {
     // Fn can reach shared interior-mutable captures, FnMut can mutate its
     // captures, and FnOnce can consume them. Keep the receiver in every case.
     // Other arguments may expose mutable or interior-mutable storage,
@@ -40,11 +33,11 @@ pub(super) fn estimate<'tcx>(
         })
         .collect();
     let all_args: Vec<_> = (0..args.len()).collect();
-    Some(CallDependencies {
+    CallDependencies {
         return_depends_on_args: all_args.clone(),
         write_args,
         write_inputs: all_args,
-    })
+    }
 }
 
 fn operand_ty<'tcx>(

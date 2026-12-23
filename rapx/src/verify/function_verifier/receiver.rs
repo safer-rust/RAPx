@@ -77,7 +77,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let proof = proofs.get(&header)?;
         let clauses = target.loop_annotations.get(&header)?;
         let infer = matches!(clauses.as_slice(), [clause]
-            if clause.name == LoopAnnotationKind::Invariant && clause.properties.is_empty());
+            if clause.site.name == LoopAnnotationKind::Invariant && clause.properties.is_empty());
         if proof.refuted
             || !(proof.invariant || infer)
             || !body.basic_blocks.predecessors()[START_BLOCK].is_empty()

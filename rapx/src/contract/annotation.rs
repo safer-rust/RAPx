@@ -6,10 +6,10 @@ use crate::compat::TyKindRef as _;
 use crate::contract::{
     Property, PropertyArg, PropertyKind,
     attr::{
-        CollectedProperties, collect_properties_with_diagnostics, is_rapx_named_attr,
-        parse_rapx_attr,
+        AttributeKind, CollectedProperties, collect_properties_with_diagnostics, is_rapx_named_attr,
     },
     is_static_lifetime_ident,
+    syntax::parse_rapx_attr,
 };
 use crate::util::fn_info::{get_adt_def_id_by_adt_method, self_adt_args};
 use crate::util::mir_utils::has_rapx_attr;
@@ -54,13 +54,8 @@ fn get_contract_from_annotation<'tcx>(
     source: DefId,
     callee: DefId,
 ) -> CollectedProperties<'tcx> {
-    // Prefer HIR-level attrs for local defs (tool attributes visible),
-    // fall back to get_all_attrs for external defs.
-    let attrs = match source.as_local() {
-        Some(local) => tcx.hir_attrs(tcx.local_def_id_to_hir_id(local)),
-        None => crate::compat::get_all_attrs(tcx, source),
-    };
-    collect_properties_with_diagnostics(tcx, attrs, callee, "requires")
+    let attrs = super::attr::declaration_attrs(tcx, source);
+    collect_properties_with_diagnostics(tcx, attrs, callee, AttributeKind::Requires)
 }
 
 /// Resolve source invariants against the actual ADT arguments at the use site.
@@ -104,7 +99,7 @@ pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
         tcx,
         crate::compat::get_all_attrs(tcx, struct_def_id),
         def_id,
-        "invariant",
+        AttributeKind::Invariant,
     );
     for diagnostic in &collected.diagnostics {
         rap_error!("{}", diagnostic.display(tcx));

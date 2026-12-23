@@ -8,6 +8,7 @@ mod contract;
 mod contract_eval;
 pub(crate) mod diagnostics;
 pub(crate) mod display;
+pub(crate) mod entry_value;
 pub(crate) mod exec;
 mod frame;
 pub(crate) mod inline;

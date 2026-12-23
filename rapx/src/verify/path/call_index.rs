@@ -1,7 +1,7 @@
 use super::CalleeBodies;
+use crate::analysis::dataflow::call_summary::trait_method;
 use crate::analysis::path::{CallArg, CallBinding, PathTree};
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
-use crate::contract::ensures::has_slice_offset_ensures;
 use crate::contract::loop_annotations;
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::limit::{HINTED_CALLEE_BLOCK_LIMIT, LOCAL_CALLEE_BLOCK_LIMIT};
@@ -247,10 +247,11 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     .opt_associated_item(base_callee)
                     .and_then(|item| item.trait_container(self.tcx))
                     .is_some();
-                let effect_modeled = crate::verify::call_summary::effects::has_registered_effect(
-                    self.tcx,
-                    Some(base_callee),
-                ) || has_slice_offset_ensures(self.tcx, base_callee);
+                let effect_modeled =
+                    crate::verify::call_summary::effects::has_registered_effect(
+                        self.tcx,
+                        Some(base_callee),
+                    ) || trait_method::has_slice_offset_ensures(self.tcx, base_callee);
                 let resolve_to_impl = !cross_crate || !is_trait_method || !effect_modeled;
                 let local_caller = actual_caller.as_local().is_some()
                     || self.callee_bodies.contains_key(&actual_caller)
@@ -318,6 +319,12 @@ impl<'tcx> CallSiteIndex<'tcx> {
                         && !resolved_instance
                             .is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)));
                     if is_virtual || unresolved {
+                        if trait_method::is_safe(self.tcx, base_callee)
+                            || self.config.contract_first
+                                && trait_method::can_summarize(self.tcx, base_callee)
+                        {
+                            continue;
+                        }
                         if !effect_modeled
                             && !resolve::is_compiler_callable_trait_method(self.tcx, base_callee)
                         {
@@ -394,6 +401,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                             && instance.args.types().all(|ty| {
                                 !mir_utils::ty_has_type_param(ty)
                                     || size_or_align_of
+                                    || mir_utils::frozen_non_zst_param(self.tcx, caller, ty)
                                     || (generic_trait_call && has_concrete_arg)
                                     || (cross_crate
                                         && returns_adt
@@ -443,7 +451,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                         self.tcx,
                         Some(callee),
                     ) && !matches!(ctor_mode, Some(ConstructorMirMode::Expand)))
-                    || has_slice_offset_ensures(self.tcx, callee)
+                    || trait_method::has_slice_offset_ensures(self.tcx, callee)
                     || crate::def_ids::other_api::is_ub_check(self.tcx, callee)
                     || (range_next
                         && mir_utils::blocks_reachable_after_call(

@@ -280,12 +280,37 @@ pub(crate) fn parse_type<'tcx>(
     sp: &str,
 ) -> Option<Ty<'tcx>> {
     if let Expr::Path(path) = expr
+        && path.qself.is_none()
         && path.path.segments.len() == 2
         && path.path.segments[0].ident == "Self"
-        && path.path.segments[1].ident == "Output"
     {
-        let output = tcx.fn_sig(def_id).skip_binder().output().skip_binder();
-        return mir_utils::pointee_ty(output);
+        // Resolve the named associated type on the declaring trait. The
+        // method's return type may be unrelated or already normalized.
+        let member = &path.path.segments[1];
+        if !member.arguments.is_empty() {
+            return None;
+        }
+        let method = tcx.opt_associated_item(def_id)?;
+        let owner = method.trait_item_def_id().unwrap_or(def_id);
+        let trait_id = tcx.trait_of_assoc(owner)?;
+        let assoc = tcx
+            .associated_items(trait_id)
+            .in_definition_order()
+            .find(|item| item.is_type() && member.ident == item.name().as_str())?;
+        if !tcx.generics_of(assoc.def_id).own_params.is_empty() {
+            return None;
+        }
+        if let Some(impl_id) = method.impl_container(tcx) {
+            let impl_type = *tcx.impl_item_implementor_ids(impl_id).get(&assoc.def_id)?;
+            return Some(tcx.type_of(impl_type).skip_binder());
+        }
+        let args = rustc_middle::ty::GenericArgs::identity_for_item(tcx, trait_id);
+        return Some(Ty::new_projection_from_args(
+            tcx,
+            rustc_middle::ty::IsRigid::No,
+            assoc.def_id,
+            args,
+        ));
     }
     if let Expr::Verbatim(ts) = expr {
         let syn_ty = syn::parse2::<syn::Type>(ts.clone()).ok();
@@ -438,35 +463,43 @@ pub(super) fn comparison_op(op: &syn::BinOp) -> Option<RelOp> {
     })
 }
 
+/// The comparison grammar is common. Only operand lookup depends on the
+/// scope (signature parameters versus locals visible at a loop header).
+pub(super) fn bind_comparison<'tcx>(
+    expr: &Expr,
+    bind: impl Fn(&Expr) -> Result<ContractExpr<'tcx>, String>,
+) -> Result<NumericPredicate<'tcx>, String> {
+    let Expr::Binary(binary) = expr else {
+        return Err("expected an integer comparison".into());
+    };
+    let op = comparison_op(&binary.op).ok_or("expected a comparison operator")?;
+    Ok(NumericPredicate::new(
+        bind(&binary.left)?,
+        op,
+        bind(&binary.right)?,
+    ))
+}
+
 fn parse_numeric_predicate<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     expr: &Expr,
 ) -> Option<NumericPredicate<'tcx>> {
-    let text = expr.to_token_stream().to_string();
-    let has_method_operand = matches!(expr, Expr::Binary(binary)
-        if matches!(&*binary.left, Expr::MethodCall(_))
-            || matches!(&*binary.right, Expr::MethodCall(_)));
-    if !has_method_operand {
-        if let Some(predicate) = super::pest::parse_predicate_pest(tcx, def_id, &text) {
-            return Some(predicate);
-        }
+    if matches!(expr, Expr::Binary(binary) if comparison_op(&binary.op).is_some()) {
+        return bind_comparison(expr, |operand| {
+            let term = if matches!(operand, Expr::MethodCall(_)) {
+                parse_contract_expr(tcx, def_id, operand, "predicate")
+            } else {
+                expr_to_pest(tcx, def_id, operand)
+            };
+            if matches!(term, ContractExpr::Unknown) {
+                return Err("unknown predicate operand".into());
+            }
+            Ok(term)
+        })
+        .ok();
     }
-    let Expr::Binary(binary) = expr else {
-        return None;
-    };
-    let op = comparison_op(&binary.op)?;
-    let parse_operand = |operand: &Expr| {
-        if matches!(operand, Expr::MethodCall(_)) {
-            parse_contract_expr(tcx, def_id, operand, "predicate")
-        } else {
-            super::pest::parse_expr_pest(tcx, def_id, &operand.to_token_stream().to_string())
-        }
-    };
-    let lhs = parse_operand(&binary.left);
-    let rhs = parse_operand(&binary.right);
-    (!matches!(lhs, ContractExpr::Unknown) && !matches!(rhs, ContractExpr::Unknown))
-        .then(|| NumericPredicate::new(lhs, op, rhs))
+    super::pest::parse_predicate_pest(tcx, def_id, &expr.to_token_stream().to_string())
 }
 
 pub(crate) fn expr_to_pest<'tcx>(

@@ -34,10 +34,20 @@ pub(crate) mod json;
 pub(crate) mod loop_annotations;
 pub(crate) mod pest;
 pub(crate) mod place;
+pub(crate) mod registry;
 pub(crate) mod render;
 pub(crate) mod resolve;
 pub(crate) mod spec;
+mod syntax;
 pub(crate) mod type_invariants;
+
+/// A bound group of properties from one attribute or JSON entry. Its site
+/// carries the information needed to apply it (a premise or a loop location).
+#[derive(Clone, Debug)]
+pub(crate) struct ContractClause<'tcx, Site> {
+    pub site: Site,
+    pub properties: Vec<Property<'tcx>>,
+}
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -260,6 +270,8 @@ pub(crate) enum PropertyKind {
     NonNull,
     Allocated,
     InBound,
+    IndexInBound,
+    IndicesDisjoint,
     IndicesInBound,
     SliceOffset,
     NonOverlap,

@@ -777,7 +777,7 @@ fn is_def_property_attr(attr: &Attribute) -> bool {
 /// Extract the string literal from a `#[rapx::def_property("compound ...")]`
 /// attribute's textual representation.
 fn extract_def_property_string(attr_str: &str) -> Option<String> {
-    let attr = syn::parse::Parser::parse_str(super::attr::parse_outer_attr, attr_str).ok()?;
+    let attr = syn::parse::Parser::parse_str(super::syntax::parse_outer_attr, attr_str).ok()?;
     let syn::Meta::List(list) = attr.meta else {
         return None;
     };

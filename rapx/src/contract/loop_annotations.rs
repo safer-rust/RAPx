@@ -51,9 +51,7 @@ use crate::compat::FxHashMap;
 use rustc_middle::mir::BasicBlock;
 use rustc_span::Span;
 
-use syn::{
-    Attribute, Expr, Lit, MacroDelimiter, Meta, Token, parse::Parser, punctuated::Punctuated,
-};
+use syn::{Attribute, Expr, Lit, MacroDelimiter, Meta, Token, punctuated::Punctuated};
 
 /// Local to one MIR body. All clauses at a head share the same binding context.
 pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation<'tcx>>>;
@@ -82,15 +80,16 @@ impl std::fmt::Display for LoopAnnotationKind {
 /// One source attribute. Its kind determines when its properties apply.
 /// These properties never enter the function's caller requirements.
 #[derive(Clone, Debug)]
-pub(crate) struct LoopAnnotation<'tcx> {
+pub(crate) struct LoopSite {
     pub span: Span,
     pub name: LoopAnnotationKind,
     /// Source extent used to identify the loop's normal exits.
     pub loop_span: Option<Span>,
     /// Source span of the break that completes this loop.
     pub break_span: Option<Span>,
-    pub properties: Vec<Property<'tcx>>,
 }
+
+pub(crate) type LoopAnnotation<'tcx> = super::ContractClause<'tcx, LoopSite>;
 
 impl LoopAnnotation<'_> {
     /// Substitute the selected array length without touching other const parameters.
@@ -175,17 +174,8 @@ fn integer_literal<'tcx>(expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
 }
 
 fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<LoopTerm>>)> {
-    let attr = super::attr::parse_outer_attr.parse_str(text).ok()?;
-    let mut path = attr.path().segments.iter();
-    let (Some(tool), Some(scope), Some(clause), None) =
-        (path.next(), path.next(), path.next(), path.next())
-    else {
-        return None;
-    };
-    if tool.ident != "rapx" || scope.ident != "loops" {
-        return None;
-    }
-    let name = match clause.ident.to_string().as_str() {
+    let (name, attr) = super::syntax::scoped_attribute(text, &["loops"]).ok()??;
+    let name = match name.as_str() {
         "requires" => {
             return Some((
                 LoopAnnotationKind::RemovedRequires,

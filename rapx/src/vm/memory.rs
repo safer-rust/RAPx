@@ -1713,7 +1713,9 @@ impl<'tcx> VmExecutor<'tcx> {
         if let Some(layout) =
             mir_utils::layout_of_ty(self.tcx, self.path_state.current_frame.current_def_id, ty)
         {
-            return Some(layout.size.bytes());
+            // The static layout of a DST only describes its sized prefix.
+            // A zero-byte prefix does not make a slice a ZST.
+            return layout.is_sized().then(|| layout.size.bytes());
         }
         // An array of a zero-sized element is zero-sized for every length.
         match ty.kind_ref() {
@@ -1756,7 +1758,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// strides, access counts, allocation sizes) lets SMT cancel the factor in
     /// `InBound`.
     pub(crate) fn size_sym(&mut self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(ty);
+        let ty = peel_slice_elem(self.tcx, ty);
         if let TyKind::Array(elem, count) = ty.kind_ref() {
             let count = self.const_len_term(count);
             let elem_size = self.size_sym(*elem);
@@ -1778,7 +1780,11 @@ impl<'tcx> VmExecutor<'tcx> {
             .term_caches
             .sizes
             .insert(ty, s.clone());
-        self.push_path_constraint(s.ge(&self.int(0)));
+        if mir_utils::frozen_non_zst_param(self.tcx, self.path_state.current_frame.typing_owner(), ty) {
+            self.push_path_constraint(s.gt(0));
+        } else {
+            self.push_path_constraint(s.ge(0));
+        }
         if let TyKind::Adt(def, args) = ty.kind_ref()
             && (def.is_struct() || def.is_union())
         {
@@ -1826,7 +1832,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// ZST or a not-yet-created generic constant falls back to `1` — a non-zero
     /// element size keeps `size / elem_size` derivations from dividing by zero.
     pub(crate) fn size_sym_read(&self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(ty);
+        let ty = peel_slice_elem(self.tcx, ty);
         if let TyKind::Array(elem, count) = ty.kind_ref() {
             let count = self.const_len_term(count);
             let elem_size = self.size_sym_read(*elem);
@@ -1917,7 +1923,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// constrained to be a multiple of each field's alignment, so a field
     /// pointer (`(*node).value`) inherits the container's alignment.
     pub(crate) fn align_sym(&mut self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(ty);
+        let ty = peel_slice_elem(self.tcx, ty);
         if let TyKind::Array(elem, _) = ty.kind_ref() {
             return self.align_sym(*elem);
         }
@@ -1999,7 +2005,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// that only appears in a cast/contract, never as an allocation element
     /// type).  Concrete types return their constant alignment.
     pub(crate) fn align_sym_read(&self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(ty);
+        let ty = peel_slice_elem(self.tcx, ty);
         if let TyKind::Array(elem, _) = ty.kind_ref() {
             return self.align_sym_read(*elem);
         }
@@ -2456,8 +2462,9 @@ fn utf8_validity_dfa(bytes: &[Int]) -> Bool {
 }
 
 /// Peel a slice type `[T]` to its element `T` (other types unchanged).
-fn peel_slice_elem(ty: Ty<'_>) -> Ty<'_> {
+fn peel_slice_elem<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
     match ty.kind_ref() {
+        TyKind::Str => tcx.types.u8,
         TyKind::Slice(elem) => *elem,
         _ => ty,
     }
@@ -3608,6 +3615,13 @@ impl<'tcx> VmExecutor<'tcx> {
             return self.local_value(place.local).cloned();
         }
         let declared_ty = place.ty(self.frame_body(), self.tcx).ty;
+        if matches!(&place.projection[..], [ProjectionElem::Deref])
+            && let Some(pointer) = self.local_value(place.local)
+            && matches!(pointer.ty.kind_ref(), TyKind::Ref(_, ty, rustc_hir::Mutability::Not) if *ty == declared_ty)
+            && let ValueSource::BorrowedInteger(term) = &pointer.source
+        {
+            return Some(VmValue::new(term.clone(), declared_ty));
+        }
         let place_ty = if place.projection.len() == 1
             && matches!(place.projection[0], ProjectionElem::Deref)
             && mir_utils::ty_has_type_param(declared_ty)

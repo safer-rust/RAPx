@@ -16,7 +16,7 @@ fn loop_reference_array_return() {
     );
     assert_contain(
         &output,
-        "Targets: 5, SOUND: 3, LIKELY SOUND: 0, UNSOUND: 2, UNKNOWN: 0",
+        "Targets: 9, SOUND: 6, LIKELY SOUND: 0, UNSOUND: 3, UNKNOWN: 0",
     );
     assert_function_result(&output, "shared_references", "SOUND");
     let proof = extract_block_after(&output, "function: shared_references");
@@ -33,6 +33,21 @@ fn loop_reference_array_return() {
     let wrapped = extract_block_after(&output, "function: wrapped_unique_references");
     assert_contain(wrapped, "symbolic reference array");
     assert_contain(wrapped, "NonOverlap | Proved");
+    assert_function_result(&output, "repeated_index", "UNSOUND");
+    let repeated = extract_block_after(&output, "function: repeated_index");
+    assert_contain(repeated, "NonOverlap | Failed");
+    assert_not_contain(repeated, "symbolic reference array");
+    for name in [
+        "indexed_references",
+        "wrapped_indexed_references",
+        "projected_references",
+    ] {
+        assert_function_result(&output, name, "SOUND");
+        let proof = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(proof, "symbolic reference array");
+        assert_contain(proof, "NonOverlap | Proved");
+        assert_not_contain(proof, "mono limit");
+    }
 }
 
 #[test]

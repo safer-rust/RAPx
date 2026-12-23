@@ -68,7 +68,7 @@ impl<'tcx> FunctionVerifier<'_, 'tcx> {
         let clauses = &target.loop_annotations[&header];
         let predicates = clauses
             .iter()
-            .filter(|c| c.name == LoopAnnotationKind::Invariant)
+            .filter(|c| c.site.name == LoopAnnotationKind::Invariant)
             .flat_map(|c| &c.properties)
             .filter_map(|p| match p.args() {
                 [PropertyArg::Predicates(predicates)] => Some(predicates),

@@ -54,7 +54,7 @@ use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
     PropertyArg, PropertyKind, compound::register_compound_properties,
-    ensures::get_trait_method_ensures, loop_annotations::LoopAnnotationKind,
+    ensures::instantiate_trait_ensures, loop_annotations::LoopAnnotationKind,
 };
 use crate::util::dashboard::{Dashboard, Task};
 use crate::util::mir_scan::get_fn_safety;
@@ -75,6 +75,16 @@ struct FunctionVerdicts<'tcx> {
     missing_target_contract: bool,
     certified_array_return: bool,
     limits: VerificationLimits,
+}
+
+impl FunctionVerdicts<'_> {
+    fn all_required_proved(&self) -> bool {
+        !self.results.is_empty()
+            && self.results.iter().all(|result| {
+                result.property.contract_kind() == ContractKind::Option_
+                    || result.result.is_proved()
+            })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -391,80 +401,67 @@ impl<'tcx> VerifyDriver<'tcx> {
             let budget = TargetTimeBudget::new(self.config.target_timeout);
             let task = Task::start(self.tcx, def_id, "preparing");
             rap_info!("[rapx::verify] [{progress}/{target_count}] Verifying {target_path}");
-            if let FunctionAttemptKind::SymbolicArrayLength {
-                type_limited,
-                fallbacks,
-            } = kind
-            {
-                let exits = if fallbacks != 0
-                    && target.has_checkable_checkpoint()
-                    && target.body.is_some_and(|body| {
-                        crate::contract::type_invariants::has_unmodeled_return_array_invariants(
-                            self.tcx,
-                            body.local_decls[rustc_middle::mir::RETURN_PLACE].ty,
-                        )
-                    }) {
-                    ExitVerification::DeferredToConcreteLengths
-                } else {
-                    ExitVerification::CompleteCoverageOnly
-                };
-                let mut verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
-                    progress.set_phase("checking symbolic array length");
-                    budget.run(|| {
-                        self.verify_function_target(&target, &loop_errors, budget, progress, exits)
-                    })
-                });
-                let proved = !malformed_requires
-                    && !verdict.limits.timed_out
-                    && !verdict.limits.has_coverage_limit()
-                    && !verdict.limits.assumed_loop_contract
-                    && !verdict.results.is_empty()
-                    && verdict.results.iter().all(|result| {
-                        result.property.contract_kind() == ContractKind::Option_
-                            || result.result.is_proved()
-                    });
-                if proved {
-                    verdict.limits.mono_limited |= type_limited;
-                    entry.results.extend(verdict.results);
-                    entry.has_obligations |= verdict.has_obligations;
-                    entry.limits.merge(verdict.limits);
-                    if exits == ExitVerification::CompleteCoverageOnly
-                        || verdict.certified_array_return
-                    {
-                        for _ in attempts.by_ref().take(fallbacks) {}
-                        Dashboard::skip(fallbacks);
-                    }
-                }
-                rap_info!(
-                    "[rapx::verify] [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
-                    budget.elapsed().as_secs_f64()
-                );
-                continue;
-            }
-
             let mut proved = false;
-            if !tried_generic && matches!(kind, FunctionAttemptKind::Monomorphized) {
+            let contract_first = matches!(kind, FunctionAttemptKind::ContractFirst);
+            // Try all index types and lengths together before specializing either.
+            // A deferred exit only counts if the reference array was certified.
+            let generic_array = !tried_generic
+                && matches!(
+                    kind,
+                    FunctionAttemptKind::SymbolicArrayLength {
+                        type_limited: true,
+                        ..
+                    }
+                )
+                && crate::contract::type_invariants::has_unmodeled_return_array_invariants(
+                    self.tcx,
+                    self.tcx.optimized_mir(def_id).return_ty(),
+                );
+            if contract_first
+                || generic_array
+                || (!tried_generic && matches!(kind, FunctionAttemptKind::Monomorphized))
+            {
                 tried_generic = true;
                 let verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
                     progress.set_phase("preparing generic body");
-                    let generic = collector.build_function_target(def_id, None);
+                    let generic;
+                    let body = if contract_first {
+                        &target
+                    } else {
+                        generic = collector.build_function_target(
+                            def_id,
+                            generic_array.then(|| {
+                                rustc_middle::ty::Instance::new_raw(
+                                    def_id,
+                                    rustc_middle::ty::GenericArgs::identity_for_item(
+                                        self.tcx, def_id,
+                                    ),
+                                )
+                            }),
+                        );
+                        &generic
+                    };
+                    let mut config = (*self.config).clone();
+                    config.contract_first = true;
+                    let driver = Self::new(self.tcx, Rc::new(config));
                     budget.run(|| {
-                        self.verify_function_target(
-                            &generic,
+                        driver.verify_function_target(
+                            body,
                             &loop_errors,
                             budget,
                             progress,
-                            ExitVerification::Full,
+                            if generic_array {
+                                ExitVerification::DeferredToConcreteLengths
+                            } else {
+                                ExitVerification::Full
+                            },
                         )
                     })
                 });
-                proved = !malformed_requires
+                proved = (!generic_array || verdict.certified_array_return)
+                    && !malformed_requires
                     && !verdict.limits.timed_out
-                    && !verdict.results.is_empty()
-                    && verdict.results.iter().all(|result| {
-                        result.property.contract_kind() == ContractKind::Option_
-                            || result.result.is_proved()
-                    });
+                    && verdict.all_required_proved();
                 if proved {
                     entry = verdict;
                 } else if verdict.limits.timed_out {
@@ -478,38 +475,93 @@ impl<'tcx> VerifyDriver<'tcx> {
                 }
             }
             if !proved {
-                let mut verdict = VerifyProgress::run(&target_path, task.as_ref(), |progress| {
-                    budget.run(|| {
-                        self.verify_function_target(
-                            &target,
-                            &loop_errors,
-                            budget,
-                            progress,
-                            ExitVerification::Full,
-                        )
-                    })
-                });
-                match kind {
-                    FunctionAttemptKind::Generic
-                    | FunctionAttemptKind::SymbolicArrayLength { .. } => {}
-                    FunctionAttemptKind::Monomorphized => verdict.limits.mono_limited = true,
-                    FunctionAttemptKind::ArrayLength { type_limited } => {
-                        verdict.limits.array_length_limited = true;
-                        verdict.limits.mono_limited |= type_limited;
+                // Deferred instances share the original task and time budget.
+                // Never merge failed speculative checks with concrete results.
+                let fallbacks = if contract_first && !budget.expired() {
+                    collector.contract_fallbacks(def_id)
+                } else {
+                    vec![FunctionAttempt { target, kind }]
+                };
+                // Specializing a type still leaves a symbolic array length.
+                // Try it before the concrete lengths on both dispatch paths.
+                let mut pending = fallbacks.into_iter();
+                while let Some(FunctionAttempt { target, kind }) = pending.next() {
+                    let exits = match kind {
+                        FunctionAttemptKind::SymbolicArrayLength { fallbacks, .. }
+                            if fallbacks != 0
+                                && target.has_checkable_checkpoint()
+                                && target.body.is_some_and(|body| {
+                                    crate::contract::type_invariants::has_unmodeled_return_array_invariants(
+                                        self.tcx, body.return_ty(),
+                                    )
+                                }) => ExitVerification::DeferredToConcreteLengths,
+                        FunctionAttemptKind::SymbolicArrayLength { .. } => ExitVerification::CompleteCoverageOnly,
+                        _ => ExitVerification::Full,
+                    };
+                    let mut verdict =
+                        VerifyProgress::run(&target_path, task.as_ref(), |progress| {
+                            if exits != ExitVerification::Full {
+                                progress.set_phase("checking symbolic array length");
+                            }
+                            budget.run(|| {
+                                self.verify_function_target(
+                                    &target,
+                                    &loop_errors,
+                                    budget,
+                                    progress,
+                                    exits,
+                                )
+                            })
+                        });
+                    match kind {
+                        FunctionAttemptKind::Generic | FunctionAttemptKind::ContractFirst => {}
+                        FunctionAttemptKind::SymbolicArrayLength {
+                            type_limited,
+                            fallbacks,
+                        } => {
+                            if malformed_requires
+                                || verdict.limits.timed_out
+                                || verdict.limits.has_coverage_limit()
+                                || verdict.limits.assumed_loop_contract
+                                || !verdict.all_required_proved()
+                            {
+                                continue;
+                            }
+                            verdict.limits.mono_limited |= type_limited;
+                            if exits == ExitVerification::CompleteCoverageOnly
+                                || verdict.certified_array_return
+                            {
+                                if contract_first {
+                                    // Deferred instances share one dashboard task.
+                                    for _ in pending.by_ref().take(fallbacks) {}
+                                } else {
+                                    for _ in attempts.by_ref().take(fallbacks) {}
+                                    Dashboard::skip(fallbacks);
+                                }
+                            }
+                        }
+                        FunctionAttemptKind::Monomorphized => verdict.limits.mono_limited = true,
+                        FunctionAttemptKind::ArrayLength { type_limited } => {
+                            verdict.limits.array_length_limited = true;
+                            verdict.limits.mono_limited |= type_limited;
+                        }
+                    }
+                    if verdict.limits.timed_out {
+                        if let Some(task) = &task {
+                            task.mark_timeout();
+                        }
+                        rap_warn!(
+                            "[rapx::verify] Target timeout ({}s): {target_path}",
+                            self.config.target_timeout
+                        );
+                    }
+                    entry.results.extend(verdict.results);
+                    entry.has_obligations |= verdict.has_obligations;
+                    entry.limits.merge(verdict.limits);
+                    if entry.limits.timed_out {
+                        break;
                     }
                 }
-                if verdict.limits.timed_out {
-                    if let Some(task) = &task {
-                        task.mark_timeout();
-                    }
-                    rap_warn!(
-                        "[rapx::verify] Target timeout ({}s): {target_path}",
-                        self.config.target_timeout
-                    );
-                }
-                entry.results.extend(verdict.results);
-                entry.has_obligations |= verdict.has_obligations;
-                entry.limits.merge(verdict.limits);
             }
             rap_info!(
                 "[rapx::verify] [{progress}/{target_count}] Finished {target_path} ({:.2}s)",
@@ -684,10 +736,28 @@ impl<'tcx> VerifyDriver<'tcx> {
                     self.tcx.def_path_str(trait_target.impl_def_id)
                 );
             }
-            if ensures.is_empty() {
+            let inherited =
+                crate::contract::ensures::inherited_snapshots(self.tcx, trait_target.def_id);
+            if ensures.is_empty() && inherited.is_empty() {
                 rap_info!("  ensures: <none>");
             } else {
                 rap_info!("  ensures (implementor must satisfy):");
+                for method in inherited {
+                    rap_info!(
+                        "    fn {}: return = Mem(self)@fn_entry",
+                        self.tcx.def_path_str(method)
+                    );
+                    let id = trait_target.impl_def_id;
+                    let ty = self.tcx.type_of(id).skip_binder();
+                    let env = crate::compat::typing_env_post_analysis(self.tcx, id);
+                    if crate::vm::entry_value::prove_snapshot(self.tcx, env, method, ty).is_some() {
+                        summary.sound += 1;
+                        rap_info!("      result: SOUND");
+                    } else {
+                        summary.unknown += 1;
+                        rap_warn!("      result: UNKNOWN (entry value equality not proved)");
+                    }
+                }
                 let mut checked_methods = FxHashSet::default();
                 for item in self
                     .tcx
@@ -697,14 +767,13 @@ impl<'tcx> VerifyDriver<'tcx> {
                     let Some(trait_method) = item.trait_item_def_id() else {
                         continue;
                     };
-                    if !ensures
-                        .iter()
-                        .any(|(name, _)| *name == self.tcx.def_path_str(trait_method))
-                    {
+                    let path = self.tcx.def_path_str(trait_method);
+                    let Some((_, declared)) = ensures.iter().find(|(name, _)| *name == path) else {
                         continue;
-                    }
-                    checked_methods.insert(self.tcx.def_path_str(trait_method));
-                    let clauses = get_trait_method_ensures(self.tcx, item.def_id);
+                    };
+                    checked_methods.insert(path);
+                    let mut clauses = declared.clone();
+                    instantiate_trait_ensures(self.tcx, item.def_id, &mut clauses);
                     rap_info!("    fn {}:", item.name());
                     for clause in &clauses {
                         let (call, _) = fmt_ensures_clause(
