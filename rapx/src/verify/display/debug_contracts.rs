@@ -2,7 +2,7 @@
 
 use crate::contract::loop_annotations;
 use crate::contract::{
-    ContractExpr, PlaceBase, PropertyArg, PropertyKind, render::display_expr_user_friendly,
+    ContractExpr, PropertyArg, PropertyKind, render::display_expr_user_friendly,
 };
 use crate::target_filter::TargetFilter;
 use itertools::Itertools;
@@ -17,7 +17,7 @@ use crate::{
     compat::FxHashMap,
     util::name::short_fn_name,
     verify::{
-        target::{FunctionAttempt, FunctionTarget, VerifyTargetCollector},
+        target::{FunctionAttempt, FunctionAttemptKind, FunctionTarget, VerifyTargetCollector},
         trait_ensurance::{MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind},
     },
 };
@@ -43,7 +43,7 @@ fn print_loop_annotations<'tcx>(
         by_function
             .entry(target.def_id)
             .or_insert_with(Vec::new)
-            .push(&target.loop_annotations);
+            .push(attempt);
     }
     for owner in tcx.hir_crate_items(()).owners() {
         let def_id = owner.to_def_id();
@@ -58,9 +58,7 @@ fn print_loop_annotations<'tcx>(
                 &extra
             }
         };
-        let instances = by_function
-            .remove(&def_id)
-            .unwrap_or_else(|| vec![&collected.by_header]);
+        let attempts = by_function.remove(&def_id).unwrap_or_default();
         for (span, name, error) in &collected.errors {
             let loc = tcx.sess.source_map().span_to_diagnostic_string(*span);
             rap_warn!("invalid loop annotation at {loc}: rapx::loops::{name}: {error}");
@@ -77,92 +75,126 @@ fn print_loop_annotations<'tcx>(
             let function = tcx.def_path_str(def_id);
             rap_info!("loop annotations in {function} at {loc} (header {header:?})");
             let index = collected.indices.get(&header);
+            let mut bindings = Vec::new();
+            let mut lengths = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+            for (i, annotation) in clauses.iter().enumerate() {
+                // Preserve the written ranges, @loop_entry snapshots and empty exits.
+                let text = tcx
+                    .sess
+                    .source_map()
+                    .span_to_snippet(annotation.span)
+                    .map(|s| s.split_whitespace().join(" "))
+                    .unwrap_or_else(|_| {
+                        let name = match annotation.name {
+                            loop_annotations::LoopAnnotationKind::Exit => "ensures".to_owned(),
+                            kind => kind.to_string(),
+                        };
+                        let args = annotation
+                            .properties
+                            .iter()
+                            .map(|p| p.display_for_report(tcx, None, Some(def_id)))
+                            .join(", ");
+                        format!("#[rapx::loops::{name}({args})]")
+                    });
+                rap_info!("  {text}");
+
+                // Binding an array length changes only const parameter leaves.
+                // Keep the source names alongside the actual planned instances.
+                let operands = loop_operands(annotation);
+                for expr in &operands {
+                    if let ContractExpr::Place(place) = expr
+                        && place.projections.is_empty()
+                    {
+                        let local = place.base.to_local();
+                        let body = tcx.optimized_mir(def_id);
+                        let name = body
+                            .var_debug_info
+                            .iter()
+                            .find_map(|info| match info.value {
+                                VarDebugInfoContents::Place(p) if p.as_local() == Some(local) => {
+                                    Some(info.name.to_string())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| {
+                                display_expr_user_friendly(expr, tcx, None, Some(def_id))
+                            });
+                        bindings.push(format!("{name} = {local:?}"));
+                    }
+                }
+                for attempt in &attempts {
+                    if !matches!(attempt.kind, FunctionAttemptKind::ArrayLength { .. }) {
+                        continue;
+                    }
+                    let bound = &attempt.target.loop_annotations[&header][i];
+                    for (expr, value) in operands.iter().zip(loop_operands(bound)) {
+                        if let (ContractExpr::ConstParam { name, .. }, ContractExpr::Const(n)) =
+                            (expr, value)
+                        {
+                            lengths.entry(name).or_default().insert(*n);
+                        }
+                    }
+                }
+            }
             if let Some(index) = index {
                 rap_info!(
-                    "  {}: {:?}.{} at head",
+                    "  loop index at header: {} = {:?}.{} (next index)",
                     index.name,
                     index.iterator,
                     index.field_name
                 );
             }
-            // Render from the same bound properties as the verification targets.
-            for (i, annotation) in clauses.iter().enumerate() {
-                let text = annotation
-                    .properties
-                    .iter()
-                    .map(|property| match property.args() {
-                        [PropertyArg::Predicates(predicates)] => predicates
-                            .iter()
-                            .map(|p| p.display_with(|e| loop_operand(tcx, e, index, Some(def_id))))
-                            .join(", "),
-                        _ => property.display_for_report(tcx, None, Some(def_id)),
-                    })
-                    .join(", ");
-                rap_info!("  rapx::loops::{}: {text}", annotation.name);
-                for j in 0..annotation.properties.len() {
-                    let mut columns = Vec::<Vec<String>>::new();
-                    for instance in &instances {
-                        let property = &instance[&header][i].properties[j];
-                        let render = |expr| loop_operand(tcx, expr, index, None);
-                        let values = match property.args() {
-                            [PropertyArg::Predicates(ps)] => ps
-                                .iter()
-                                .flat_map(|p| [render(&p.lhs), render(&p.rhs)])
-                                .collect::<Vec<_>>(),
-                            args => args
-                                .iter()
-                                .map(|arg| match arg {
-                                    PropertyArg::Expr(e) => render(e),
-                                    _ => arg.display_for_report(tcx, None, None),
-                                })
-                                .collect(),
-                        };
-                        columns.resize_with(values.len(), Vec::new);
-                        for (column, value) in columns.iter_mut().zip(values) {
-                            column.push(value);
-                        }
+            if !bindings.is_empty() {
+                rap_info!(
+                    "  MIR bindings: {}",
+                    bindings.into_iter().unique().join(", ")
+                );
+            }
+            let symbolic = attempts
+                .iter()
+                .any(|a| matches!(a.kind, FunctionAttemptKind::SymbolicArrayLength { .. }));
+            for (name, values) in lengths {
+                let range = match (values.first(), values.last()) {
+                    (Some(lo), Some(hi)) if lo < hi && hi - lo == (values.len() - 1) as u128 => {
+                        format!("{lo}..={hi}")
                     }
-                    let operands = columns
-                        .into_iter()
-                        .map(|col| format!("[{}]", col.into_iter().unique().join(", ")))
-                        .join(", ");
-                    rap_info!("    operands: {operands}");
+                    _ => values.iter().join(", "),
+                };
+                if symbolic {
+                    rap_info!("  array length {name}: symbolic first, fallback values {range}");
+                } else {
+                    rap_info!("  array length {name}: concrete values {range}");
                 }
             }
         }
     }
 }
 
-fn loop_operand<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    expr: &ContractExpr<'tcx>,
-    index: Option<&loop_annotations::LoopIndex>,
-    source: Option<DefId>,
-) -> String {
-    if let ContractExpr::Place(place) = expr
-        && let PlaceBase::Local(n) = place.base
-    {
-        if let Some(i) = index
-            && n == i.iterator.as_usize()
-            && place.plain_field_path().as_deref() == Some(&[i.field])
-        {
-            return if source.is_some() {
-                i.name.to_string()
-            } else {
-                format!("_{n}.{}", i.field_name)
-            };
-        }
-        let Some(def_id) = source else {
-            return format!("_{n}");
-        };
-        let body = tcx.optimized_mir(def_id);
-        if let Some(info) = body.var_debug_info.iter().find(|info|
-            matches!(info.value, VarDebugInfoContents::Place(p) if p.as_local().is_some_and(|l| l.as_usize() == n))
-        ) {
-            return info.name.to_string();
+fn loop_operands<'a, 'tcx>(
+    annotation: &'a loop_annotations::LoopAnnotation<'tcx>,
+) -> Vec<&'a ContractExpr<'tcx>> {
+    fn collect<'a, 'tcx>(expr: &'a ContractExpr<'tcx>, out: &mut Vec<&'a ContractExpr<'tcx>>) {
+        if let ContractExpr::Binary { lhs, rhs, .. } = expr {
+            collect(lhs, out);
+            collect(rhs, out);
+        } else {
+            out.push(expr);
         }
     }
-    display_expr_user_friendly(expr, tcx, None, source)
+    let mut out = Vec::new();
+    for arg in annotation.properties.iter().flat_map(|p| p.args()) {
+        match arg {
+            PropertyArg::Expr(expr) => collect(expr, &mut out),
+            PropertyArg::Predicates(predicates) => {
+                for pred in predicates {
+                    collect(&pred.lhs, &mut out);
+                    collect(&pred.rhs, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 struct ContractDebugPrinter<'tcx> {

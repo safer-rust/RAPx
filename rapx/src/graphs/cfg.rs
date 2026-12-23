@@ -193,8 +193,8 @@ fn rerun_scc_in_isolation<'tcx>(graph: &mut ControlFlowGraph<'tcx>, root: usize)
     // Re-run SCC discovery on the transformed graph.
     graph.find_scc();
 
-    // Restore all modified edges.
-    for (idx, saved_next) in backups {
+    // Several exits may share a target. Restore its original edges last.
+    for (idx, saved_next) in backups.into_iter().rev() {
         graph.block_mut(idx).next = saved_next;
     }
 }

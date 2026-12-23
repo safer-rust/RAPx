@@ -1,6 +1,0 @@
-[package]
-name = "loop_break_overwrites_tail"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]

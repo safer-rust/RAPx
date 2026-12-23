@@ -27,7 +27,7 @@
 use crate::compat::TyKindRef as _;
 
 mod bind;
-pub(crate) use bind::{CollectedLoops, LoopIndex, collect};
+pub(crate) use bind::{CollectedLoops, collect};
 
 pub(crate) fn local_init_array(
     ty: rustc_middle::ty::Ty<'_>,

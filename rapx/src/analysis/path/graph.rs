@@ -2088,6 +2088,12 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
 
                 let mut branch_counts = segment_counts.clone();
                 for &next in &child_path.exit_successors {
+                    // A labeled break can leave both loops. End the parent
+                    // segment at the exit source so its caller follows the edge.
+                    if next != scc.enter && !scc.nodes.contains(&next) {
+                        self.record_unique_path(path, scc, out, seen_paths);
+                        continue;
+                    }
                     let mut next_constraints = child_constraints.clone();
                     if !self.check_transition(*path.last().unwrap(), next, &mut next_constraints) {
                         continue;

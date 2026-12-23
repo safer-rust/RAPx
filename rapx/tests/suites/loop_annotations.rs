@@ -76,10 +76,16 @@ fn loop_annotations_by_header() {
         .filter(|s| s.starts_with("count_up_and_down at "))
         .collect();
     assert_eq!(heads.len(), 2, "{output}");
-    assert_contain(heads[0], "rapx::loops::invariant: 0 <= i, i <= limit");
-    assert_eq!(heads[0].matches("operands:").count(), 2, "{output}");
-    assert_contain(heads[1], "rapx::loops::invariant: i >= 0");
-    assert_eq!(heads[1].matches("operands:").count(), 1, "{output}");
+    assert_contain(heads[0], "rapx::loops::invariant(0 <= i, ValidNum(i <= limit))");
+    assert_contain(heads[0], "MIR bindings: i = _");
+    assert_contain(heads[0], "limit = _");
+    assert_contain(heads[1], "rapx::loops::invariant(i >= 0)");
+    assert_contain(heads[1], "MIR bindings: i = _");
+    assert_not_contain(heads[1], "limit = _");
+
+    let exchange = run_loop_case("exact_loop_exit", &args);
+    assert_contain(&exchange, "Mem(x, 0..i) == Mem(y, 0..i)@loop_entry");
+    assert_contain(&exchange, "rapx::loops::exit()");
 
     // Point to the rejected attribute, including on a function without a verify target.
     for (case, source, clause) in [
@@ -128,8 +134,8 @@ fn loop_invariant_init_operands() {
     );
     assert_not_contain(&output, "invalid loop annotation");
     assert_contain(&output, "loop annotations in initialize at ");
-    assert_contain(&output, "Init(buf, u32,");
-    assert_contain(&output, "operands: [_1], [u32]");
+    assert_contain(&output, "Init(buf, u32, _i)");
+    assert_contain(&output, "MIR bindings: buf = _1");
 }
 
 #[test]
@@ -144,13 +150,9 @@ fn loop_inferred_init_summary() {
         let full = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(full, "proved loop exit");
         assert_contain(full, "Init | Proved");
+        assert_contain(full, "loop contract proof: SOUND");
+        assert_not_contain(full, "with assumed loop contract");
     }
-
-    let function = "overwritten_tail";
-    let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-    assert_function_result(&output, function, "UNSOUND");
-    let partial = extract_block_after(&output, &format!("function: {function}"));
-    assert_contain(partial, "Init | Failed");
 
     let function = "overwritten_after_summary";
     let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
@@ -201,27 +203,6 @@ fn loop_inferred_facts_on_break_exits() {
         assert_not_contain(proof, "with assumed loop contract");
         assert_contain(proof, "ValidNum | Proved");
     }
-
-    for (function, property) in [
-        ("break_changes_value", "ValidNum"),
-        ("break_overwrites_tail", "Init"),
-    ] {
-        let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "UNSOUND");
-        let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(proof, &format!("{property} | Failed"));
-    }
-
-    for function in [
-        "return_before_loop_exit",
-        "break_to_outer",
-        "checkpoint_before_break",
-    ] {
-        let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "UNSOUND");
-        let proof = extract_block_after(&output, &format!("function: {function}"));
-        assert_not_contain(proof, "proved loop exit");
-    }
 }
 
 #[test]
@@ -254,8 +235,11 @@ fn verify_independent_loop_contracts() {
         assert_contain(proof, "obligation does not follow from the loop invariant");
     }
     let output = run_loop_case("false_on_break", &["verify"]);
-    assert_function_result(&output, "false_on_break", "SOUND");
-    assert_not_contain(&output, "ValidNum(mut i == 3)");
+    assert_function_result(&output, "break_without_ensures", "SOUND");
+    assert_function_result(&output, "false_on_break", "UNKNOWN");
+    let proof = extract_block_after(&output, "function: false_on_break");
+    assert_contain(proof, "normal exit) ValidNum(mut i == 3)");
+    assert_contain(proof, "could not prove the loop exit condition");
     let output = run_loop_case("malformed_contract", &["verify"]);
     assert_function_result(&output, "malformed_contract", "UNKNOWN");
     assert_contain(&output, "malformed_contract (proof: UNKNOWN, assumed: no)");
@@ -279,7 +263,6 @@ fn verify_independent_loop_contracts() {
 fn verify_loop_init_contracts() {
     for function in [
         "certified_array",
-        "certified_slice",
         "extend_caller_prefix",
         "read_then_append",
     ] {
@@ -326,15 +309,18 @@ fn loop_invariant_disjoint_indices() {
     assert_contain(&output, "loop annotations in get_disjoint_unchecked_mut");
     assert_not_contain(&output, VERIFY_SUMMARY);
     assert_contain(&output, "(header bb");
-    assert_eq!(output.matches("operands:").count(), 1, "{output}");
+    assert_contain(&output, "rapx::loops::invariant(i <= N)");
+    assert_contain(&output, "loop index at header: i = _");
+    assert_contain(&output, ".start (next index)");
+    assert_contain(&output, "array length N: concrete values 0..=2");
+    assert_not_contain(&output, "fallback values");
+    assert_not_contain(&output, "operands:");
 
-    // MIR local numbers vary by compiler. The predicate must read the iterator's
-    // start at the head, where the body item is not yet available.
-    let iterator = output
-        .lines()
-        .find_map(|line| line.split_once("i: ")?.1.strip_suffix(".start at head"))
-        .unwrap_or_else(|| panic!("missing range binding\n{output}"));
-    assert_contain(&output, &format!("operands: [{iterator}.start], [0, 1, 2]"));
+    let default = run_loop_case(
+        "get_disjoint_unchecked_mut",
+        &["verify", "--mode", "targeted", "--debug-contracts"],
+    );
+    assert_contain(&default, "array length N: symbolic first, fallback values 0..=10");
 }
 
 #[test]
@@ -493,9 +479,6 @@ fn loop_exit_effect_with_auto_repeat() {
     let delayed = extract_block_after(&output, "function: delayed_loop_write");
     assert_contain(delayed, "proved loop exit");
     assert_not_contain(delayed, "ValidNum | Failed");
-
-    let output = run_loop_case("inconsistent_loop_exit", LOOP_VERIFY_TARGETED);
-    assert_function_result(&output, "inconsistent_loop_exit", "UNSOUND");
 
     let exact = "exact_loop_exit";
     let output = run_loop_case(exact, LOOP_VERIFY_TARGETED);

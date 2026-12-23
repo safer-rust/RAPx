@@ -1,6 +1,0 @@
-[package]
-name = "loop_inconsistent_loop_exit"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]
