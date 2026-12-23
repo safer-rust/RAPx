@@ -6,6 +6,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::MirBase as _;
 use crate::contract::type_invariants::{HeldReference, held_references, must_not_overlap};
 use crate::contract::{
     BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,

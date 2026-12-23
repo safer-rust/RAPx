@@ -1,5 +1,6 @@
 //! Induction over a private Range<usize> iterator and its stable bounds.
 
+use crate::contract::MirBase as _;
 mod array;
 mod bounds;
 mod exchange;

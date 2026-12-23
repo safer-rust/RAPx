@@ -18,15 +18,15 @@ use rustc_abi::FieldIdx;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::mir::{Body, Local};
 use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
+use safety_tags::{bind::Numbers, invariants};
 use syn::{Expr, Member};
 
 use crate::contract::{
-    BinOp, ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
+    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
     PropertyKind,
     annotation::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
-    json::{AnyItem, JsonProperty, get_std_type_invariants},
+    json::{JsonProperty, get_std_type_invariants},
     place,
-    spec::{self, ArgKind},
 };
 
 /// Instantiate built-in type invariants for a function's inputs and return type.
@@ -129,16 +129,11 @@ pub(crate) fn held_references<'tcx>(
 /// Whether two references in one value must not overlap: one is a `&mut`, and
 /// they are not in different variants of the same enum.
 pub(crate) fn must_not_overlap(left: &HeldReference<'_>, right: &HeldReference<'_>) -> bool {
-    if !left.1.is_mutable_ptr() && !right.1.is_mutable_ptr() {
-        return false;
-    }
-    let mut steps = left.0.projections.iter().zip(&right.0.projections);
-    !matches!(
-        steps.find(|(a, b)| a != b),
-        Some((
-            ContractProjection::Downcast { variant_index: a, .. },
-            ContractProjection::Downcast { variant_index: b, .. },
-        )) if a != b
+    invariants::must_not_overlap(
+        &left.0,
+        left.1.is_mutable_ptr(),
+        &right.0,
+        right.1.is_mutable_ptr(),
     )
 }
 
@@ -194,49 +189,35 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(
     if annotated {
         return true;
     }
-    let tag = match kind {
-        PropertyKind::Allocated => "Allocated",
-        PropertyKind::Owning => "Owning",
-        _ => return false,
-    };
     let key = public_def_path(tcx, adt.did());
     let Some(entries) = get_std_type_invariants().get(&key) else {
         return false;
     };
     entries.iter().any(|entry| {
-        entry.tag == tag
-            && (kind != PropertyKind::Allocated
-                || entry
-                    .args
-                    .get(2)
-                    .is_none_or(|count| count.parse::<u128>().is_ok_and(|count| count > 0)))
-            && entry
-                .args
-                .first()
-                .and_then(|arg| {
-                    let mut field_ty = ty;
-                    arg.strip_prefix("$self.")?
-                        .split('.')
-                        .map(|name| {
-                            let TyKind::Adt(adt, substs) = field_ty.kind_ref() else {
-                                return None;
-                            };
-                            if adt.is_enum() {
-                                return None;
-                            }
-                            let field = adt.non_enum_variant().fields.iter().enumerate().find(
-                                |(index, field)| {
-                                    name.parse::<usize>().ok() == Some(*index)
-                                        || field.name.as_str() == name
-                                },
-                            )?;
-                            field_ty = mir_utils::field_ty(tcx, field.1, substs);
-                            Some(field.0)
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-                .as_deref()
-                == Some(path)
+        invariants::owner_field(entry, kind)
+            .and_then(|arg| {
+                let mut field_ty = ty;
+                arg.split('.')
+                    .map(|name| {
+                        let TyKind::Adt(adt, substs) = field_ty.kind_ref() else {
+                            return None;
+                        };
+                        if adt.is_enum() {
+                            return None;
+                        }
+                        let field = adt.non_enum_variant().fields.iter().enumerate().find(
+                            |(index, field)| {
+                                name.parse::<usize>().ok() == Some(*index)
+                                    || field.name.as_str() == name
+                            },
+                        )?;
+                        field_ty = mir_utils::field_ty(tcx, field.1, substs);
+                        Some(field.0)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .as_deref()
+            == Some(path)
     })
 }
 
@@ -277,19 +258,8 @@ fn collect_type_invariants<'tcx>(
     if references_only && !ty.is_ref() {
         return Vec::new();
     }
-    let db = get_std_type_invariants();
     let (type_path, elem_ty) = type_path_key(tcx, ty);
     let mut results = Vec::new();
-    // A returned reference has the `&T` invariants, whatever its pointee
-    // type. A reference parameter is kept live by the caller.
-    if root == PlaceBase::Return
-        && ty.is_ref()
-        && let Some(entries) = db.get("&T")
-    {
-        for entry in entries {
-            results.extend(instantiate(tcx, ty, None, root, entry));
-        }
-    }
     let zst_vec = ty
         .peel_refs()
         .ty_adt_def()
@@ -301,13 +271,18 @@ fn collect_type_invariants<'tcx>(
                     .and_then(|adt| mir_utils::layout_of_ty(tcx, adt.did(), elem))
             })
             .is_some_and(|layout| layout.size.bytes() == 0);
-    if let Some(entries) = db.get(&type_path) {
-        for entry in entries {
-            if zst_vec && is_vec_capacity_bound(entry) {
-                continue;
-            }
-            results.extend(instantiate(tcx, ty, elem_ty, root, entry));
-        }
+    for (entry, use_element) in invariants::templates(
+        &type_path,
+        root == PlaceBase::Return && ty.is_ref(),
+        zst_vec,
+    ) {
+        results.extend(instantiate(
+            tcx,
+            ty,
+            if use_element { elem_ty } else { None },
+            root,
+            entry,
+        ));
     }
     results
 }
@@ -336,10 +311,6 @@ fn invariant_parts<'tcx>(
         _ => false,
     };
     is_split.then(|| place::value_parts(tcx, ty))
-}
-
-fn is_vec_capacity_bound(entry: &JsonProperty) -> bool {
-    entry.tag == "ValidNum" && entry.args == ["$self.len <= $self.buf.inner.cap.0"]
 }
 
 fn transparent_nonnull_path<'tcx>(
@@ -378,110 +349,36 @@ fn instantiate<'tcx>(
     root: PlaceBase,
     entry: &JsonProperty,
 ) -> Vec<Property<'tcx>> {
-    if let Some(disjuncts) = &entry.any {
-        let parts: Vec<_> = disjuncts
-            .iter()
-            .filter_map(|item| {
-                let entries = match item {
-                    AnyItem::Single(entry) => std::slice::from_ref(entry),
-                    AnyItem::And(entries) => entries.as_slice(),
-                };
-                let group: Vec<_> = entries
-                    .iter()
-                    .filter_map(|entry| instantiate_entry(tcx, ty, elem_ty, root, entry))
-                    .collect();
-                (!group.is_empty()).then(|| Property::conjunction(group))
-            })
-            .collect();
-        if parts.len() < 2 {
-            return Vec::new();
-        }
-        let mut property = Property::new_or(parts);
-        property.apply_kind(entry.kind.as_deref());
-        return vec![property];
-    }
-    instantiate_entry(tcx, ty, elem_ty, root, entry)
-        .into_iter()
-        .collect()
-}
-
-fn instantiate_entry<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    elem_ty: Option<Ty<'tcx>>,
-    root: PlaceBase,
-    entry: &JsonProperty,
-) -> Option<Property<'tcx>> {
-    let spec = spec::find_spec(&entry.tag)?;
-    let expressions: Vec<Expr> = entry
-        .args
-        .iter()
-        .map(|arg| syn::parse_str(&arg.replace("$self", "self").replace("$elem", "__elem")).ok())
-        .collect::<Option<_>>()?;
-    let form = spec
-        .select_call(&expressions, |expr, role| match role {
-            ArgKind::Ty => parse_type(tcx, elem_ty, expr).is_some(),
-            ArgKind::Expr => parse_type(tcx, elem_ty, expr).is_none(),
-            ArgKind::Target => true,
-            ArgKind::Lifetime | ArgKind::Ident | ArgKind::Bool(_) => false,
+    entry
+        .bind(|leaf| {
+            invariants::instantiate(
+                leaf,
+                &InvariantScope {
+                    tcx,
+                    ty,
+                    elem_ty,
+                    root,
+                },
+                |path| {
+                    let field_ty = mir_utils::projected_field_ty(tcx, ty, path)?;
+                    transparent_nonnull_path(tcx, field_ty, 5)
+                },
+            )
+            .map(|property| vec![property])
+            .ok_or_else(|| format!("unresolved invariant {}", leaf.tag))
         })
-        .ok()?;
-    let args = if spec.kind.binding(form) == spec::Binding::SliceIndex {
-        let [slice, index] = expressions.as_slice() else {
-            return None;
-        };
-        vec![PropertyArg::Expr(ContractExpr::IndexAccess {
-            slice: Box::new(parse_expr(tcx, ty, elem_ty, root, slice)?),
-            index: Box::new(parse_expr(tcx, ty, elem_ty, root, index)?),
-        })]
-    } else if spec.kind == PropertyKind::ValidNum {
-        let predicates = expressions
-            .iter()
-            .map(|expr| {
-                super::resolve::bind_comparison(expr, |operand| {
-                    parse_expr(tcx, ty, elem_ty, root, operand)
-                        .ok_or_else(|| "unknown invariant operand".into())
-                })
-                .ok()
-            })
-            .collect::<Option<Vec<_>>>()?;
-        vec![PropertyArg::Predicates(predicates)]
-    } else {
-        Property::bind_positional(spec, form, &expressions, |kind, expr| match kind {
-            ArgKind::Target | ArgKind::Expr => {
-                Some(PropertyArg::Expr(parse_expr(tcx, ty, elem_ty, root, expr)?))
-            }
-            ArgKind::Ty => Some(PropertyArg::Ty(parse_type(tcx, elem_ty, expr)?)),
-            ArgKind::Ident if spec.kind == PropertyKind::Size => {
-                let Expr::Path(path) = expr else { return None };
-                Some(PropertyArg::Ident(path.path.get_ident()?.to_string()))
-            }
-            _ => None,
-        })?
-    };
-    let mut property = Property::new_atom(spec.kind, args);
-    property.set_contract_kind(spec.contract_kind);
-    property.apply_kind(entry.kind.as_deref());
-    if let Property::Atom(atom) = &mut property
-        && !matches!(atom.kind, PropertyKind::NonNull | PropertyKind::Align)
-        && let Some(PropertyArg::Expr(ContractExpr::Place(place))) = atom.args.first_mut()
-        && let Some(path) = place.plain_field_path()
-        && !path.is_empty()
-        && let Some(field_ty) = mir_utils::projected_field_ty(tcx, ty, &path)
-        && let Some(fields) = transparent_nonnull_path(tcx, field_ty, 5)
-    {
-        place.projections.extend(
-            fields
-                .into_iter()
-                .map(|index| ContractProjection::Field { index }),
-        );
-    }
-    Some(property)
+        .unwrap_or_else(|error| {
+            rap_debug!("{error} for {ty}");
+            Vec::new()
+        })
 }
 
-fn parse_type<'tcx>(tcx: TyCtxt<'tcx>, elem_ty: Option<Ty<'tcx>>, expr: &Expr) -> Option<Ty<'tcx>> {
-    let Expr::Path(path) = expr else { return None };
-    match path.path.get_ident()?.to_string().as_str() {
+fn invariant_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    elem_ty: Option<Ty<'tcx>>,
+    id: &syn::Ident,
+) -> Option<Ty<'tcx>> {
+    match id.to_string().as_str() {
         "__elem" => elem_ty,
         "u8" => Some(tcx.types.u8),
         _ => None,
@@ -526,73 +423,33 @@ fn parse_place<'tcx>(
     }
 }
 
-fn parse_expr<'tcx>(
+struct InvariantScope<'tcx> {
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     elem_ty: Option<Ty<'tcx>>,
     root: PlaceBase,
-    expr: &Expr,
-) -> Option<ContractExpr<'tcx>> {
-    if let Some((place, _)) = parse_place(tcx, ty, root, expr) {
-        return Some(ContractExpr::Place(place));
-    }
-    match expr {
-        Expr::Lit(lit) => Some(ContractExpr::Const(match &lit.lit {
-            syn::Lit::Int(n) => n.base10_parse().ok()?,
-            _ => return None,
-        })),
-        Expr::Path(path)
-            if path.path.segments.len() == 2
-                && path.path.segments[0].ident == "isize"
-                && path.path.segments[1].ident == "MAX" =>
+}
+impl<'tcx> Numbers<Ty<'tcx>, DefId> for InvariantScope<'tcx> {
+    fn place(&self, expr: &Expr) -> Option<ContractExpr<'tcx>> {
+        if let Expr::MethodCall(call) = expr
+            && call.method == "len"
+            && call.args.is_empty()
         {
-            Some(ContractExpr::Const(
-                (1u128 << (tcx.data_layout.pointer_size().bits() - 1)) - 1,
-            ))
-        }
-        Expr::MethodCall(call) if call.method == "len" && call.args.is_empty() => {
-            Some(ContractExpr::Len(
-                Box::new(parse_expr(tcx, ty, elem_ty, root, &call.receiver)?),
+            return Some(ContractExpr::Len(
+                Box::new(self.number(&call.receiver)?),
                 None,
-            ))
+            ));
         }
-        Expr::Call(call) => {
-            let Expr::Path(path) = &*call.func else {
-                return None;
-            };
-            match path.path.get_ident()?.to_string().as_str() {
-                "size_of" if call.args.len() == 1 => Some(ContractExpr::SizeOf(parse_type(
-                    tcx,
-                    elem_ty,
-                    &call.args[0],
-                )?)),
-                "strong_ref_count" if call.args.len() == 2 => {
-                    let field_path = safety_tags::expression::field_path(&call.args[1])?;
-                    Some(ContractExpr::StrongRefCount {
-                        ptr: Box::new(parse_expr(tcx, ty, elem_ty, root, &call.args[0])?),
-                        field_path,
-                    })
-                }
-                _ => None,
-            }
-        }
-        Expr::Binary(binary) => {
-            let op = match binary.op {
-                syn::BinOp::Add(_) => BinOp::Add,
-                syn::BinOp::Sub(_) => BinOp::Sub,
-                syn::BinOp::Mul(_) => BinOp::Mul,
-                syn::BinOp::Div(_) => BinOp::Div,
-                syn::BinOp::Rem(_) => BinOp::Rem,
-                _ => return None,
-            };
-            Some(ContractExpr::Binary {
-                op,
-                lhs: Box::new(parse_expr(tcx, ty, elem_ty, root, &binary.left)?),
-                rhs: Box::new(parse_expr(tcx, ty, elem_ty, root, &binary.right)?),
-            })
-        }
-        Expr::Paren(paren) => parse_expr(tcx, ty, elem_ty, root, &paren.expr),
-        _ => None,
+        let (place, _) = parse_place(self.tcx, self.ty, self.root, expr)?;
+        Some(ContractExpr::Place(place))
+    }
+    fn ty(&self, id: &syn::Ident) -> Option<Ty<'tcx>> {
+        invariant_ty(self.tcx, self.elem_ty, id)
+    }
+    fn limit(&self, id: &syn::Ident, which: &syn::Ident) -> Option<ContractExpr<'tcx>> {
+        (id == "isize" && which == "MAX").then(|| {
+            ContractExpr::Const((1u128 << (self.tcx.data_layout.pointer_size().bits() - 1)) - 1)
+        })
     }
 }
 

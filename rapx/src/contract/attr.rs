@@ -1,13 +1,13 @@
 //! Bind declaration attributes in the signature or ADT that uses them.
 use super::ContractClause;
-use super::syntax::{AttrProperty, Condition, parse_rapx_attr};
-use quote::ToTokens;
+use super::syntax::{AttrProperty, parse_rapx_attr};
 use rustc_attr_ir::Attribute;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{Span, Symbol};
+use safety_tags::bind::DeclarationError;
 
-use super::{Property, PropertyKind};
+use super::Property;
 
 /// Use HIR for local declarations and metadata for external declarations.
 pub(super) fn declaration_attrs(tcx: TyCtxt<'_>, source: DefId) -> &[Attribute] {
@@ -78,26 +78,7 @@ fn parse_named_attrs<'tcx>(
     })
 }
 
-/// Resolve one parsed property call in `context_def_id`, with its `kind`.
-fn resolve_attr_property<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    context_def_id: DefId,
-    property: &AttrProperty,
-) -> Vec<Property<'tcx>> {
-    let mut properties =
-        Property::parse_list(tcx, context_def_id, property.tag.as_str(), &property.args);
-    for p in &mut properties {
-        p.apply_kind(property.kind.as_deref());
-    }
-    properties
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Declaration<'tcx> {
-    pub span: Option<Span>,
-    pub premise: Vec<Property<'tcx>>,
-}
-
+pub(crate) type Declaration<'tcx> = safety_tags::ir::Declaration<Property<'tcx>, Span>;
 pub(crate) type DeclarationClause<'tcx> = ContractClause<'tcx, Declaration<'tcx>>;
 
 pub(super) enum AttributeKind {
@@ -130,63 +111,34 @@ fn bind_declarations<'tcx>(
                 continue;
             }
         };
-        let error = |message| ContractDiagnostic { span, message };
-        let unresolved = |properties: &[Property<'tcx>]| {
-            properties.is_empty()
-                || properties
-                    .iter()
-                    .any(|p| p.contains_kind(PropertyKind::Unknown))
-        };
-        let mut entry = Vec::new();
-        if let Some(condition) = &property.condition {
-            if !matches!(kind, AttributeKind::Ensures(_)) {
-                diagnostics.push(error(format!(
-                    "`if` is only supported in RAPx ensures attrs, found in {name} attr '{text}'"
-                )));
-                continue;
-            }
-            if let Condition::Entry(premise) = condition {
-                if premise
-                    .args
-                    .iter()
-                    .any(|arg| mentions_return(&arg.to_token_stream().to_string()))
-                {
-                    diagnostics.push(error(format!(
+
+        let clause = safety_tags::bind::declaration(
+            &property,
+            span,
+            matches!(kind, AttributeKind::Ensures(_)),
+            |tag, args| super::builder::parse_list(tcx, context, tag, args),
+            || super::ensures::returns_bool(tcx, context),
+            |err| {
+                use DeclarationError::*;
+                let message = match err {
+                    ConditionalRequirement => format!(
+                        "`if` is only supported in RAPx ensures attrs, found in {name} attr '{text}'"
+                    ),
+                    ReturnInPremise => format!(
                         "RAPx {label} attr '{text}': an entry property cannot mention `return`"
-                    )));
-                    continue;
-                }
-                entry = resolve_attr_property(tcx, context, premise);
-                if unresolved(&entry) {
-                    diagnostics.push(error(format!(
-                        "Could not bind `if` in RAPx {label} attr '{text}'"
-                    )));
-                    continue;
-                }
-            }
-        }
-        let mut properties = resolve_attr_property(tcx, context, &property);
-        if unresolved(&properties) && (property.tag != "Unknown" || properties.is_empty()) {
-            diagnostics.push(error(format!("Could not bind RAPx {label} attr '{text}'")));
-            if matches!(kind, AttributeKind::Ensures(_)) {
-                continue;
-            }
-        }
-        if let Some(Condition::Return(expected)) = property.condition
-            && !super::ensures::guard_return(tcx, context, expected, &mut properties)
-        {
-            diagnostics.push(error(format!(
-                "RAPx {label} attr '{text}': expected a bool return type"
-            )));
-            continue;
-        }
-        clauses.push(DeclarationClause {
-            site: Declaration {
-                span,
-                premise: entry,
+                    ),
+                    UnresolvedPremise => {
+                        format!("Could not bind `if` in RAPx {label} attr '{text}'")
+                    }
+                    UnresolvedProperty => format!("Could not bind RAPx {label} attr '{text}'"),
+                    NonBooleanReturn => {
+                        format!("RAPx {label} attr '{text}': expected a bool return type")
+                    }
+                };
+                diagnostics.push(ContractDiagnostic { span, message });
             },
-            properties,
-        });
+        );
+        clauses.extend(clause);
     }
     clauses
 }
@@ -225,10 +177,4 @@ pub(crate) fn declared_ensures<'tcx>(
         rap_error!("{}", error.display(tcx));
     }
     clauses
-}
-
-/// Whether contract source text names the `return` place.
-pub(crate) fn mentions_return(text: &str) -> bool {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|word| word == "return")
 }

@@ -22,9 +22,7 @@ pub enum CompoundArg {
 
 /// The body of a compound property: a boolean tree over primitive-property
 /// calls (`Call` leaves), freely nested via `And`/`Or`.  The DSL `&&`/`||`
-/// grammar permits arbitrary nesting (an `And` may contain an `Or` and vice
-/// versa), so this is *not* constrained to DNF; `expand_compound_body`
-/// recurses over whatever shape was parsed.
+/// grammar permits arbitrary nesting of conjunctions and disjunctions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompoundBody {
     And(Vec<CompoundBody>),
@@ -193,6 +191,27 @@ fn collect_compound_refs(body: &CompoundBody, out: &mut Vec<String>) {
         }
         CompoundBody::Call { tag, .. } => out.push(tag.clone()),
     }
+}
+
+/// Render a `syn::Expr` back to source-like text.  `proc_macro2` stringifies
+/// tokens space-separated (`self . 0`, `size_of (T)`), so collapse the spaces
+/// around punctuation for a readable form.
+pub fn render_expr_src(e: &Expr) -> String {
+    quote::ToTokens::to_token_stream(e)
+        .to_string()
+        .replace(" . ", ".")
+        .replace(" ,", ",")
+        .replace(" (", "(")
+        .replace(" :: ", "::")
+}
+
+pub fn extract_def_property_string(attr_str: &str) -> Option<String> {
+    let attr = syn::parse::Parser::parse_str(super::syntax::parse_outer_attr, attr_str).ok()?;
+    let syn::Meta::List(list) = attr.meta else {
+        return None;
+    };
+    let lit: syn::LitStr = syn::parse2(list.tokens).ok()?;
+    Some(lit.value())
 }
 
 #[cfg(test)]

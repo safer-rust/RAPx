@@ -1,9 +1,5 @@
-//! User-facing rendering of contract data structures.
-//!
-//! Converts `ContractPlace`, `ContractExpr`, `NumericPredicate`, `PropertyArg`
-//! and `Property` into readable strings for reports and debug output.  Kept
-//! separate from the data model (`types.rs`) so the model stays
-//! presentation-free.
+//! Resolve names, source snippets and compiler types for contract diagnostics.
+//! Generic tag explanations live in safety_tags::ir.
 
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -11,7 +7,7 @@ use rustc_middle::ty::TyCtxt;
 
 use super::{
     BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase, Property,
-    PropertyArg, PropertyKind, UnaryOp,
+    PropertyArg, UnaryOp,
 };
 
 /// Best-effort source snippet for a MIR local's declaration, if its function
@@ -42,8 +38,16 @@ fn local_snippet<'tcx>(
     tcx.sess.source_map().span_to_snippet(span).ok()
 }
 
-impl ContractPlace {
-    pub(crate) fn display_user_friendly<'tcx>(
+pub(crate) trait RenderPlace {
+    fn display_user_friendly<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> String;
+}
+impl RenderPlace for ContractPlace {
+    fn display_user_friendly<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
         struct_def_id: Option<DefId>,
@@ -110,18 +114,22 @@ impl ContractPlace {
     }
 }
 
-impl<'tcx> NumericPredicate<'tcx> {
-    pub(crate) fn display_user_friendly(
+pub(crate) trait RenderPredicate<'tcx> {
+    fn display_user_friendly(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> String;
+}
+impl<'tcx> RenderPredicate<'tcx> for NumericPredicate<'tcx> {
+    fn display_user_friendly(
         &self,
         tcx: TyCtxt<'tcx>,
         struct_def_id: Option<DefId>,
         fn_def_id: Option<DefId>,
     ) -> String {
         self.display_with(|expr| display_expr_user_friendly(expr, tcx, struct_def_id, fn_def_id))
-    }
-
-    pub(crate) fn display_with(&self, operand: impl Fn(&ContractExpr<'tcx>) -> String) -> String {
-        format!("{} {} {}", operand(&self.lhs), self.op, operand(&self.rhs))
     }
 }
 
@@ -196,8 +204,16 @@ pub(crate) fn display_expr_user_friendly<'tcx>(
     }
 }
 
-impl<'tcx> PropertyArg<'tcx> {
-    pub(crate) fn display_for_report(
+pub(crate) trait RenderArg<'tcx> {
+    fn display_for_report(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> String;
+}
+impl<'tcx> RenderArg<'tcx> for PropertyArg<'tcx> {
+    fn display_for_report(
         &self,
         tcx: TyCtxt<'tcx>,
         struct_def_id: Option<DefId>,
@@ -226,8 +242,22 @@ impl<'tcx> PropertyArg<'tcx> {
     }
 }
 
-impl<'tcx> Property<'tcx> {
-    pub(crate) fn display_for_report(
+pub(crate) trait RenderProperty<'tcx> {
+    fn display_for_report(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> String;
+    fn expanded_atom(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> (String, String);
+}
+impl<'tcx> RenderProperty<'tcx> for Property<'tcx> {
+    fn display_for_report(
         &self,
         tcx: TyCtxt<'tcx>,
         struct_def_id: Option<DefId>,
@@ -239,107 +269,21 @@ impl<'tcx> Property<'tcx> {
             return format!("{}({})", origin.name, origin.args.join(", "));
         }
 
-        self.format_call(&self.report_args(tcx, struct_def_id, fn_def_id))
+        self.format_call(&self.report_args(
+            |e| display_expr_user_friendly(e, tcx, struct_def_id, fn_def_id),
+            |a| a.display_for_report(tcx, struct_def_id, fn_def_id),
+        ))
     }
 
-    pub(crate) fn expanded_atom(
+    fn expanded_atom(
         &self,
         tcx: TyCtxt<'tcx>,
         struct_def_id: Option<DefId>,
         fn_def_id: Option<DefId>,
     ) -> (String, String) {
-        let kind = self.kind().expect("atom property");
-        let args = self.report_args(tcx, struct_def_id, fn_def_id);
-        let call = match (kind, args.as_slice()) {
-            (PropertyKind::SubsliceTransmute, [src, dst]) => {
-                format!("{kind:?}([{src}], [{dst}])")
-            }
-            (PropertyKind::Alive, [ptr, lt]) => {
-                format!("{kind:?}({ptr}, '{})", lt.trim_start_matches('\''))
-            }
-            (_, []) => format!("{kind:?}()"),
-            _ => self.format_call(&args),
-        };
-        let meaning = match kind {
-            PropertyKind::ValidCString => self
-                .cstr_input(|_| Some(()))
-                .map(|input| safety_tags::spec::render_template(input.mode().meaning(), &args))
-                .unwrap_or_else(|| "(unresolved contract)".to_string()),
-            PropertyKind::InBound => match (
-                self.args().first().and_then(PropertyArg::expr),
-                args.as_slice(),
-            ) {
-                (Some(ContractExpr::IndexAccess { .. }), [s, i])
-                    if matches!(self.args().first(), Some(PropertyArg::ForEach(_))) =>
-                {
-                    format!("for each index in {i}, the selected range is within {s}")
-                }
-                (Some(ContractExpr::IndexAccess { .. }), [s, i]) => format!("0 <= {i} < {s}.len()"),
-                (Some(ContractExpr::Place(_)), _) => kind.render_meaning(&args),
-                _ => call.clone(),
-            },
-            _ => kind.render_meaning(&args),
-        };
-        (call, meaning)
-    }
-
-    /// Render a numeric conjunction once, retaining each comparison for the explanation.
-    fn report_args(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        struct_def_id: Option<DefId>,
-        fn_def_id: Option<DefId>,
-    ) -> Vec<String> {
-        if self.kind() == Some(PropertyKind::InBound)
-            && let Some(ContractExpr::IndexAccess { slice, index }) =
-                self.args().first().and_then(PropertyArg::expr)
-        {
-            let s = display_expr_user_friendly(slice, tcx, struct_def_id, fn_def_id);
-            let s = s
-                .strip_prefix("&mut ")
-                .or_else(|| s.strip_prefix('&'))
-                .unwrap_or(&s);
-            return vec![
-                s.to_owned(),
-                display_expr_user_friendly(index, tcx, struct_def_id, fn_def_id),
-            ];
-        }
-        if let [PropertyArg::Predicates(preds)] = self.args() {
-            return preds
-                .iter()
-                .map(|pred| pred.display_user_friendly(tcx, struct_def_id, fn_def_id))
-                .collect();
-        }
-        self.args()
-            .iter()
-            .map(|arg| arg.display_for_report(tcx, struct_def_id, fn_def_id))
-            .collect()
-    }
-
-    fn format_call(&self, args: &[String]) -> String {
-        let Some(kind) = self.kind() else {
-            return if matches!(self, Property::And(_)) {
-                "And"
-            } else {
-                "Or"
-            }
-            .into();
-        };
-        match (kind, args) {
-            (PropertyKind::LoopEntryRangeEq, [dst, src, start, end]) => {
-                format!("mem({dst}, {start}..{end}) == mem({src}, {start}..{end})@loop_entry")
-            }
-            (PropertyKind::NonOverlapPrefix, [array, prefix, other]) => {
-                format!("NonOverlap({array}[..{prefix}], {array}[{other}])")
-            }
-            (PropertyKind::NonOverlapPrefix, [array, prefix]) => {
-                format!("NonOverlap({array}[..{prefix}])")
-            }
-            (PropertyKind::IndicesInBound, [array, length, prefix]) => {
-                format!("{kind:?}({array}[..{prefix}], {length})")
-            }
-            (_, []) => format!("{kind:?}"),
-            _ => format!("{kind:?}({})", args.join(", ")),
-        }
+        self.explain_atom(self.report_args(
+            |e| display_expr_user_friendly(e, tcx, struct_def_id, fn_def_id),
+            |a| a.display_for_report(tcx, struct_def_id, fn_def_id),
+        ))
     }
 }

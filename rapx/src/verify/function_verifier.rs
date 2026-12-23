@@ -2,6 +2,7 @@
 //!
 //! Extract paths, slice retained MIR, and check checkpoints, invariants, and postconditions.
 
+use crate::contract::MirBase as _;
 use crate::solver::with_solver_context;
 use crate::verify::replay::VmCache;
 
@@ -361,7 +362,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             results.push(PropertyCheckResult {
                 checkpoint: checkpoint.location(),
                 checkpoint_index,
-                property: Property::new(self.tcx, self.target.def_id, "Unknown", &[]),
+                property: Property::new_simple(crate::contract::PropertyKind::Unknown),
                 result: CheckResult::Unknown(UnknownReason::UnresolvedUnsafeCall),
                 path_desc: String::new(),
                 callee_name: checkpoint.callee_name(self.tcx),

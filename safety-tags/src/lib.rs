@@ -1,7 +1,8 @@
 //! RAPx safety predicates and source annotations, usable without compiler internals.
 //!
 //! [`spec`] declares the built-in properties. [`syntax`] and [`loops`] parse
-//! source text before RAPx resolves names, types and memory locations.
+//! source text. [`bind`] and [`expand`] produce the shared [`ir`] using a host's
+//! name and type resolution. [`invariants`] instantiates type rules from [`json`].
 //!
 //! ```
 //! use safety_tags::{PropertyKind, spec, syntax};
@@ -13,9 +14,13 @@
 //! assert_eq!(spec.forms[0].len(), attr.args.len());
 //! ```
 
+pub mod bind;
 pub mod compound;
+pub mod expand;
 pub mod expression;
 pub mod formula;
+pub mod invariants;
+pub mod ir;
 pub mod json;
 pub mod layout;
 pub mod loops;

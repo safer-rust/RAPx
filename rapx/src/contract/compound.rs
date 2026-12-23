@@ -1,63 +1,20 @@
-//! User-defined compound-contract layer.
-//!
-//! Users (downloading a prebuilt `rapx` binary) can define *new* named safety
-//! contracts as boolean combinations of the primitive safety properties, and
-//! reference them from `#[rapx::requires(MyTag(...))]` — without recompiling
-//! `rapx`.
-//!
-//! A compound property is a DNF macro over primitive property calls:
-//!
-//! ```text
-//! MySafeRead(p: Ptr, T: Ty, n: Expr) {
-//!     NonNull(p) && Align(p, T) && Allocated(p, T, n)
-//! }
-//!
-//! StrOrBytes(s: Ptr, T: Ty, n: Expr) {
-//!     ValidCString(s, n) || (Allocated(s, T, n) && Init(s, T, n))
-//! }
-//! ```
-//!
-//! The DSL only *composes* existing primitives; it cannot invent new primitive
-//! semantics (defined in `safety-tags` and evaluated by RAPx).  Expansion is a pure
-//! front-end that produces ordinary `Property` values consumed by the existing
-//! checker.
-
+//! Collect crate-local predicates and resolve their arguments in the calling signature.
+use crate::contract::render::RenderArg as _;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{OnceLock, RwLock},
 };
 
+use super::{ContractExpr, Property};
 use rustc_attr_ir::Attribute;
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_span::Symbol;
-use syn::{
-    Expr,
-    visit_mut::{self, VisitMut},
+pub(crate) use safety_tags::expand::subsumption_closure;
+use safety_tags::{
+    compound::{CompoundSpec, extract_def_property_string, render_expr_src},
+    expand::Registry,
 };
-
-use super::spec::ArgKind;
-use super::{AtomProperty, ContractExpr, ContractKind, Property, PropertyArg, PropertyKind};
-
-use safety_tags::compound::{self, CompoundArg, CompoundBody, CompoundSpec, find_cycle_in};
-
-fn parse_compounds(source: &str) -> Vec<CompoundSpec> {
-    compound::parse_compounds(source).unwrap_or_else(|err| {
-        rap_error!("failed to parse contract compound: {err}");
-        Vec::new()
-    })
-}
-
-/// Render a `syn::Expr` back to source-like text.  `proc_macro2` stringifies
-/// tokens space-separated (`self . 0`, `size_of (T)`), so collapse the spaces
-/// around punctuation for a readable form.
-fn render_expr_src(e: &Expr) -> String {
-    quote::ToTokens::to_token_stream(e)
-        .to_string()
-        .replace(" . ", ".")
-        .replace(" ,", ",")
-        .replace(" (", "(")
-        .replace(" :: ", "::")
-}
+use syn::Expr;
 
 /// Resolve a call-site argument expression to its display form, following the
 /// compound parameter's declared role so internal placeholders (e.g. `Arg_0` from a
@@ -91,304 +48,36 @@ fn resolve_arg_string<'tcx>(
     }
 }
 
-/// Substitute compound formal parameters with the concrete call-site arguments inside
-/// a literal expression (e.g. turn `size_of(T) * n` into `size_of(u32) * len`,
-/// or `unwrap_if_some(p)` into `unwrap_if_some(head)`).
-///
-/// Only a bare single-segment path that exactly matches a formal parameter name
-/// is replaced, so builtin function names (`size_of`), method names
-/// (`len`) and field names are never rewritten.
-struct Subst<'a> {
-    params: &'a [String],
-    args: &'a [Expr],
-}
-
-impl VisitMut for Subst<'_> {
-    fn visit_expr_mut(&mut self, node: &mut Expr) {
-        if let Expr::Path(path) = node
-            && path.qself.is_none()
-            && path.path.leading_colon.is_none()
-            && path.path.segments.len() == 1
-        {
-            let ident = path.path.segments[0].ident.to_string();
-            if let Some(i) = self.params.iter().position(|n| *n == ident)
-                && let Some(arg) = self.args.get(i)
-            {
-                // The substituted argument comes from the call site and
-                // never refers to this compound's formals, so stop recursing.
-                *node = arg.clone();
-                return;
-            }
-        }
-        visit_mut::visit_expr_mut(self, node);
-    }
-}
-
-/// Whether a compound parameter annotation matches a primitive argument role.
-fn compound_param_ty_matches_arg_kind(def_ty: &str, kind: super::spec::ArgKind) -> bool {
-    matches!(
-        (def_ty, kind),
-        ("Ptr", ArgKind::Target)
-            | ("Ty", ArgKind::Ty)
-            | ("Expr", ArgKind::Expr)
-            | ("Ident", ArgKind::Ident | ArgKind::Lifetime)
-    )
-}
-
-/// Expand a `CompoundBody` into the property list it denotes.
-///
-/// `and` produces multiple `Property` values (the caller's `requires` list is
-/// already a conjunction); `or` produces a single `Property::Or` property
-/// whose `groups` encode the DNF groups.
-fn expand_compound_body<'tcx>(
-    tcx: rustc_middle::ty::TyCtxt<'tcx>,
-    def_id: rustc_hir::def_id::DefId,
-    body: &CompoundBody,
-    exprs: &[Expr],
-    params: &[String],
-    param_tys: &[String],
-) -> Vec<Property<'tcx>> {
-    match body {
-        CompoundBody::And(parts) => parts
-            .iter()
-            .flat_map(|p| expand_compound_body(tcx, def_id, p, exprs, params, param_tys))
-            .collect(),
-        CompoundBody::Or(parts) => {
-            let mut disjuncts: Vec<Property<'tcx>> = Vec::new();
-            for part in parts {
-                let conjuncts = expand_compound_body(tcx, def_id, part, exprs, params, param_tys);
-                if !conjuncts.is_empty() {
-                    disjuncts.push(Property::conjunction(conjuncts));
-                }
-            }
-            vec![Property::new_or(disjuncts)]
-        }
-        CompoundBody::Call { tag, args } => {
-            // Validate the compound's parameter annotations against the primitive's
-            // declared argument roles (e.g. a `Ptr` param used in a `Ty` slot).
-            if let Some(spec) = super::spec::find_spec(tag) {
-                match spec.kind {
-                    PropertyKind::Unknown => {}
-                    // Literal roles may remain ambiguous until substitution.
-                    _ => {
-                        let form = spec.select_form(args.len(), |pos, role| match &args[pos] {
-                            CompoundArg::Param(i) => param_tys
-                                .get(*i)
-                                .is_none_or(|ty| compound_param_ty_matches_arg_kind(ty, role)),
-                            CompoundArg::Lit(_) => true,
-                        });
-                        if matches!(form, Err(super::spec::FormError::NoMatch))
-                            && spec.accepts_arity(args.len())
-                        {
-                            rap_warn!(
-                                "contract compound type mismatch: `{tag}` expects one of {:?}, compound parameters {params:?} have types {param_tys:?}",
-                                spec.forms
-                            );
-                        }
-                    }
-                }
-            }
-
-            let mut resolved: Vec<Expr> = Vec::with_capacity(args.len());
-            for (idx, a) in args.iter().enumerate() {
-                match a {
-                    CompoundArg::Param(i) => {
-                        match exprs.get(*i) {
-                            Some(e) => resolved.push(e.clone()),
-                            None => {
-                                // Omitted trailing optional parameter. Truncate
-                                // the call only when the remaining args are all
-                                // params too; a literal after the omitted param
-                                // (e.g. `Size(T, 0)` with `T` omitted) has no
-                                // sensible partial form — drop the whole call.
-                                if args[idx..].iter().any(|a| matches!(a, CompoundArg::Lit(_))) {
-                                    return Vec::new();
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    CompoundArg::Lit(s) => {
-                        let Ok(mut e) = syn::parse_str::<Expr>(s) else {
-                            return vec![unknown_property()];
-                        };
-                        Subst {
-                            params,
-                            args: exprs,
-                        }
-                        .visit_expr_mut(&mut e);
-                        resolved.push(e);
-                    }
-                }
-            }
-            // Recurse through the normal property parser so nested compounds and
-            // primitives are handled uniformly.
-            Property::parse_list(tcx, def_id, tag, &resolved)
-        }
-    }
-}
-
-fn unknown_property<'tcx>() -> Property<'tcx> {
-    Property::new_atom(PropertyKind::Unknown, Vec::new())
-}
-
-// ── Subsumption (one-way weakening) ───────────────────────────
-
-/// Cached builtin subsumption map (see [`subsumption_closure`]).
-fn builtin_subsumptions_map() -> &'static HashMap<String, CompoundSpec> {
-    static BUILTIN: OnceLock<HashMap<String, CompoundSpec>> = OnceLock::new();
-    BUILTIN.get_or_init(|| {
-        parse_compounds(compound::SUBSUMPTION)
-            .into_iter()
-            .map(|c| (c.name.clone(), c))
-            .collect()
-    })
-}
-
-/// Apply the builtin subsumption rules to an asserted fact: a stronger
-/// primitive also asserts its weaker consequences — a one-way weakening, unlike
-/// the `≡` compound equivalences above.  The rules are declared declaratively
-/// in `std-subsumption.rs` with the same `Name(params) { body }` syntax; the
-/// head is an existing primitive tag and the body a pure conjunction of weaker
-/// primitive calls whose parameters map positionally to the head's arguments
-/// (e.g. `Init(p, T, n) ⇒ Typed(p, T)`).  Pointer-validity primitives
-/// (`NonNull`/`Allocated`/`InBound`) are deliberately *not* implied: they are
-/// orthogonal requirements stated explicitly by contracts.
-///
-/// Returns the *transitive closure* of the subsumption relation applied to
-/// `atom`, deduplicated: each weaker consequence appears exactly once.
-pub(crate) fn subsumption_closure<'tcx>(atom: &AtomProperty<'tcx>) -> Vec<AtomProperty<'tcx>> {
-    let Some(head_tag) = super::spec::tag_name_for_kind(atom.kind) else {
-        return Vec::new();
-    };
-
-    // BFS over the subsumption graph, tracking `(tag, args)` pairs at the
-    // declared level, where `args` stay positionally relative to the original
-    // `atom` (substitution keeps them as `Param(i)`/`Lit`).  `CompoundArg` is
-    // `Eq + Hash`, so the pair is a valid dedup key.
-    let mut out: Vec<AtomProperty<'tcx>> = Vec::new();
-    let mut seen: HashSet<(String, Vec<CompoundArg>)> = HashSet::new();
-    let mut queue: Vec<(String, Vec<CompoundArg>)> = Vec::new();
-    if let Some(spec) = builtin_subsumptions_map().get(head_tag) {
-        queue.extend(flatten_subsumption_body(&spec.body));
-    }
-    let mut cursor = 0;
-    while cursor < queue.len() {
-        let (tag, args) = queue[cursor].clone();
-        cursor += 1;
-        if !seen.insert((tag.clone(), args.clone())) {
-            continue;
-        }
-        if let Some(kind) = super::spec::find_spec(&tag).map(|s| s.kind)
-            && let Some(resolved) = resolve_subsumption_args(&args, atom)
-        {
-            out.push(AtomProperty {
-                kind,
-                args: resolved,
-                contract_kind: ContractKind::Precond,
-                origin: None,
-            });
-        }
-        // Enqueue this tag's own consequences, substituting its params with the
-        // actual `args` passed to it (kept relative to `atom`).
-        if let Some(spec) = builtin_subsumptions_map().get(&tag) {
-            for (child_tag, child_args) in flatten_subsumption_body(&spec.body) {
-                let substituted: Vec<CompoundArg> = child_args
-                    .into_iter()
-                    .map(|a| match a {
-                        CompoundArg::Param(j) => args
-                            .get(j)
-                            .cloned()
-                            .unwrap_or(CompoundArg::Lit(String::new())),
-                        lit @ CompoundArg::Lit(_) => lit,
-                    })
-                    .collect();
-                queue.push((child_tag, substituted));
-            }
-        }
-    }
-    out
-}
-
-/// Resolve a subsumption body's `(tag, args)` — whose `args` are `Param(i)`
-/// indices into `atom`'s own arguments — into concrete `PropertyArg`s.
-fn resolve_subsumption_args<'tcx>(
-    args: &[CompoundArg],
-    atom: &AtomProperty<'tcx>,
-) -> Option<Vec<PropertyArg<'tcx>>> {
-    let mut resolved: Vec<PropertyArg<'tcx>> = Vec::with_capacity(args.len());
-    for a in args {
-        match a {
-            CompoundArg::Param(i) => {
-                let pa = atom.args.get(*i)?;
-                resolved.push(pa.clone())
-            }
-            CompoundArg::Lit(s) => {
-                rap_warn!("subsumption body literal `{s}` unsupported; skipping");
-                return None;
-            }
-        }
-    }
-    Some(resolved)
-}
-
-/// Flatten a subsumption body (a pure conjunction of primitive calls) into a
-/// list of `(tag, args)` pairs.
-fn flatten_subsumption_body(body: &CompoundBody) -> Vec<(String, Vec<CompoundArg>)> {
-    match body {
-        CompoundBody::And(parts) => parts.iter().flat_map(flatten_subsumption_body).collect(),
-        CompoundBody::Call { tag, args } => vec![(tag.clone(), args.clone())],
-        CompoundBody::Or(_) => {
-            rap_warn!("subsumption body must be a conjunction (no `||`); ignoring disjunction");
-            Vec::new()
-        }
-    }
-}
-
-// ── Registry ───────────────────────────────────────────────────
-
-/// Cached, shared builtin compound map (see [`builtin_compounds`]).
-fn builtin_compounds_map() -> &'static HashMap<String, CompoundSpec> {
-    static BUILTIN: OnceLock<HashMap<String, CompoundSpec>> = OnceLock::new();
-    BUILTIN.get_or_init(builtin_compounds)
-}
-
 /// Per-crate user compounds, registered from `#[rapx::def_property]` attributes.
 ///
 /// Keyed by `CrateNum` so that compounds defined in one crate cannot leak into (or
 /// collide with) another crate analyzed in the same process.  A crate's own
 /// compounds shadow builtin compounds of the same name.
-fn user_compounds_map() -> &'static RwLock<HashMap<CrateNum, HashMap<String, CompoundSpec>>> {
-    static USER: OnceLock<RwLock<HashMap<CrateNum, HashMap<String, CompoundSpec>>>> =
-        OnceLock::new();
+fn user_compounds_map() -> &'static RwLock<HashMap<CrateNum, Registry>> {
+    static USER: OnceLock<RwLock<HashMap<CrateNum, Registry>>> = OnceLock::new();
     USER.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Builtin compounds shipped with `rapx`: the standard compound safety properties
-/// (`std-compound-properties.rs`) plus user extensions
-/// (`user-compound-properties.rs`).
-fn builtin_compounds() -> HashMap<String, CompoundSpec> {
-    let mut map = HashMap::new();
-    for compound in parse_compounds(compound::STD_PROPERTIES) {
-        map.insert(compound.name.clone(), compound);
-    }
-    for compound in parse_compounds(compound::USER_PROPERTIES) {
-        map.insert(compound.name.clone(), compound);
-    }
-    map
-}
-
-/// Look up a compound property by name, in the given crate's namespace first,
-/// then the builtin namespace.
-pub(crate) fn find_compound(krate: CrateNum, name: &str) -> Option<CompoundSpec> {
-    if let Some(d) = user_compounds_map()
+// Release the registry read lock before binding nested compounds.
+fn lookup(krate: CrateNum, name: &str, check_cycle: bool) -> Option<CompoundSpec> {
+    let table = user_compounds_map()
         .read()
-        .ok()
-        .and_then(|t| t.get(&krate).and_then(|m| m.get(name).cloned()))
-    {
-        return Some(d);
+        .expect("compound table poisoned");
+    let registry = table.get(&krate).unwrap_or(Registry::builtins());
+    if check_cycle {
+        registry
+            .checked(name)
+            .unwrap_or_else(|error| {
+                rap_error!("{error}");
+                None
+            })
+            .cloned()
+    } else {
+        registry.lookup(name).cloned()
     }
-    builtin_compounds_map().get(name).cloned()
+}
+pub(crate) fn find_compound(krate: CrateNum, name: &str) -> Option<CompoundSpec> {
+    lookup(krate, name, false)
 }
 
 /// Expand a named compound against concrete argument expressions.
@@ -398,95 +87,37 @@ pub(crate) fn expand_compound<'tcx>(
     name: &str,
     exprs: &[Expr],
 ) -> Option<Vec<Property<'tcx>>> {
-    let compound = find_compound(def_id.krate, name)?;
-    if exprs.len() < compound.required || exprs.len() > compound.params.len() {
-        let expected = if compound.required == compound.params.len() {
-            compound.params.len().to_string()
-        } else {
-            format!("{}-{}", compound.required, compound.params.len())
-        };
-        rap_warn!(
-            "contract compound `{name}` expects {expected} argument(s), got {}",
-            exprs.len()
-        );
-        return None;
-    }
-    // Guard against self-referential compounds (direct or mutual) before recursing;
-    // otherwise `expand_compound_body` → `Property::parse_list` → `expand_compound` would
-    // recurse forever and overflow the stack.
-    if let Some(cycle) = find_compound_cycle(def_id.krate, name) {
-        rap_error!("contract compound cycle detected: {}", cycle.join(" -> "));
-        return None;
-    }
-    let mut props = expand_compound_body(
-        tcx,
-        def_id,
-        &compound.body,
-        exprs,
-        &compound.params,
-        &compound.param_tys,
-    );
-    // Tag expanded properties with the compound name, its full call-site arguments,
-    // and its doc-derived meaning so reports can show the compound as a single
-    // entry instead of the underlying primitives.
-    let arg_strings: Vec<String> = exprs
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let param_ty = compound.param_tys.get(i).map(|s| s.as_str()).unwrap_or("");
-            resolve_arg_string(tcx, def_id, param_ty, e)
+    let compound = lookup(def_id.krate, name, true)?;
+    let mut props = compound
+        .expand(
+            exprs,
+            |tag, args| super::builder::parse_list(tcx, def_id, tag, args),
+            |message| {
+                rap_warn!("{message}");
+            },
+        )
+        .map_err(|err| {
+            rap_warn!("{err}");
         })
-        .collect();
-    let meaning = if compound.doc.is_empty() {
-        None
-    } else {
-        Some(compound.doc.join(" "))
-    };
-    for p in &mut props {
-        p.set_origin(name.to_string(), arg_strings.clone(), meaning.clone());
-    }
+        .ok()?;
+    compound.attach_origin(&mut props, exprs, |role, e| {
+        resolve_arg_string(tcx, def_id, role, e)
+    });
     Some(props)
 }
 
-/// Return a cycle path (e.g. `["A", "B", "A"]`) if expanding `start` can reach
-/// itself again through compound-to-compound references, `None` otherwise.
-///
-/// Only edges that resolve to another registered compound are followed; calls to
-/// primitives (`Allocated`, `Align`, ...) terminate the walk.  The crate's own
-/// compounds are overlaid on the builtin namespace.
-pub(crate) fn find_compound_cycle(krate: CrateNum, start: &str) -> Option<Vec<String>> {
-    let mut combined = builtin_compounds_map().clone();
-    if let Ok(user) = user_compounds_map().read()
-        && let Some(crate_defs) = user.get(&krate)
-    {
-        for (name, compound) in crate_defs {
-            combined.insert(name.clone(), compound.clone());
-        }
-    }
-    find_cycle_in(start, &combined)
-}
-
-// ── Registration of user-defined compounds ─────────────────────────
-
-/// Parse compound-property declarations from `source` and insert them into the
-/// given crate's namespace.  Returns the number of compounds registered.
-pub(crate) fn register_compounds_from_source(krate: CrateNum, source: &str) -> usize {
-    let compounds = parse_compounds(source);
-    let n = compounds.len();
-    if n == 0 {
-        return 0;
-    }
-    let mut table = user_compounds_map()
+fn register_compounds_from_source(krate: CrateNum, source: &str) -> usize {
+    user_compounds_map()
         .write()
-        .expect("compound table poisoned");
-    let entry = table.entry(krate).or_default();
-    for compound in compounds {
-        entry.insert(compound.name.clone(), compound);
-    }
-    n
+        .expect("compound table poisoned")
+        .entry(krate)
+        .or_insert_with(|| Registry::builtins().clone())
+        .register(source)
+        .unwrap_or_else(|err| {
+            rap_error!("failed to parse contract compound: {err}");
+            0
+        })
 }
-
-// ── Procedural-macro contract definitions ─────────────────────
 
 /// Scan the local crate for `#[rapx::def_property("...")]` tool attributes
 /// (emitted by the `safety_tags::pred` proc-macro) and register each embedded
@@ -530,15 +161,4 @@ fn is_def_property_attr(attr: &Attribute) -> bool {
     let name = Symbol::intern("def_property");
     crate::compat::attribute_path_matches(attr, &[Symbol::intern("rapx"), name])
         || crate::compat::attribute_path_matches(attr, &[name])
-}
-
-/// Extract the string literal from a `#[rapx::def_property("compound ...")]`
-/// attribute's textual representation.
-fn extract_def_property_string(attr_str: &str) -> Option<String> {
-    let attr = syn::parse::Parser::parse_str(super::syntax::parse_outer_attr, attr_str).ok()?;
-    let syn::Meta::List(list) = attr.meta else {
-        return None;
-    };
-    let lit: syn::LitStr = syn::parse2(list.tokens).ok()?;
-    Some(lit.value())
 }

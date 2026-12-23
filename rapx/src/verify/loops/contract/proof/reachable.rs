@@ -1,5 +1,6 @@
 //! Prove invariants by concrete replay or by induction over slice cursors.
 
+use crate::contract::MirBase as _;
 use rustc_middle::mir::{BasicBlock, START_BLOCK, TerminatorKind};
 use z3::{SatResult, Solver};
 

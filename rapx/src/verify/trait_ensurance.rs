@@ -4,12 +4,11 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{Ty, TyCtxt};
 
 use crate::contract::{
-    Property, PropertyArg, PropertyKind,
+    Property, PropertyKind,
     annotation::get_struct_invariants_from_annotation,
     compound::{expand_compound, find_compound},
     ensures::EnsuresClause,
-    json::{self, AnyItem, JsonProperty},
-    spec::find_spec,
+    json::{self, JsonProperty},
 };
 
 /// Obligations from an unsafe trait implementation.
@@ -92,88 +91,19 @@ fn build_type_atom<'tcx>(
     entry: &JsonProperty,
     self_ty: Ty<'tcx>,
 ) -> Option<Property<'tcx>> {
-    if let Some(items) = &entry.any {
-        let disjuncts: Vec<Property<'tcx>> = items
-            .iter()
-            .filter_map(|item| match item {
-                AnyItem::Single(e) => build_type_atom(tcx, def_id, e, self_ty),
-                AnyItem::And(es) => {
-                    let conjuncts: Vec<_> = es
-                        .iter()
-                        .filter_map(|e| build_type_atom(tcx, def_id, e, self_ty))
-                        .collect();
-                    (!conjuncts.is_empty()).then(|| Property::new_and(conjuncts))
+    entry.trait_property(self_ty, |entry| {
+        let mut exprs = entry.parse_args(None).ok()?;
+        if let Some(spec) = find_compound(def_id.krate, &entry.tag) {
+            for role in spec.param_tys.iter().skip(exprs.len()) {
+                if role != "Ptr" {
+                    return None;
                 }
-            })
-            .collect();
-        return (!disjuncts.is_empty()).then(|| Property::new_or(disjuncts));
-    }
-
-    match entry.tag.as_str() {
-        "ContainNoType" => {
-            let mut args = vec![PropertyArg::Ty(self_ty)];
-            args.extend(
-                entry
-                    .args
-                    .iter()
-                    .skip(1)
-                    .map(|s| PropertyArg::Ident(s.strip_prefix("ty:").unwrap_or(s).to_string())),
-            );
-            Some(Property::new_atom(PropertyKind::ContainNoType, args))
-        }
-        "NoRawPtr" | "NoInternalMut" | "UniInternalMut" | "AtomicUpdate" | "RefSend" => Some(
-            Property::new_atom(find_spec(&entry.tag)?.kind, vec![PropertyArg::Ty(self_ty)]),
-        ),
-        // Fall back to a named compound property (e.g. `TamedRawPtr` defined in
-        // `std-compound-properties.rs`).  The `ty:Self` placeholder is normalized
-        // to `Self` and resolved by the compound's `Ty` parameter; a `Ptr`
-        // parameter not supplied by the JSON template is filled in from the
-        // struct's own `Allocated`/`Owning` invariant field.
-        _ => {
-            let mut exprs: Vec<syn::Expr> = entry
-                .args
-                .iter()
-                .filter_map(|s| {
-                    syn::parse_str::<syn::Expr>(&json::normalize_json_contract_arg(s)).ok()
-                })
-                .collect();
-            if exprs.len() != entry.args.len() {
-                return None;
-            }
-
-            if let Some(spec) = find_compound(def_id.krate, &entry.tag) {
-                for i in exprs.len()..spec.param_tys.len() {
-                    if spec.param_tys.get(i).map(|s| s.as_str()) != Some("Ptr") {
-                        return None;
-                    }
-                    let field = extract_tamed_field(tcx, def_id)?;
-                    let Ok(e) = syn::parse_str::<syn::Expr>(&field) else {
-                        return None;
-                    };
-                    exprs.push(e);
-                }
-            }
-
-            match expand_compound(tcx, def_id, &entry.tag, &exprs) {
-                Some(mut props) if !props.is_empty() => {
-                    // A compound body expands into one property per conjunct, each
-                    // tagged with the compound's origin.  Hoist that origin onto the
-                    // combined node so the report shows `Name(args)` once instead of
-                    // `And(Name, Name, Name)`.
-                    let origin = props.first().and_then(|p| p.origin()).cloned();
-                    for p in &mut props {
-                        p.clear_origin();
-                    }
-                    let mut combined = Property::conjunction(props);
-                    if let Some(o) = origin {
-                        combined.set_origin(o.name, o.args, o.meaning);
-                    }
-                    Some(combined)
-                }
-                _ => None,
+                let field = extract_tamed_field(tcx, def_id)?;
+                exprs.push(syn::parse_str(&field).ok()?);
             }
         }
-    }
+        expand_compound(tcx, def_id, &entry.tag, &exprs)
+    })
 }
 
 /// The raw-pointer field name a struct declares via `#[rapx::invariant(Allocated(field))]`

@@ -148,7 +148,7 @@ pub fn parse_rapx_attr(attr_str: &str, expected_name: &str) -> SynResult<Option<
     attr.parse_args::<AttrProperty>().map(Some)
 }
 
-pub(crate) fn unparen(mut expr: &Expr) -> &Expr {
+pub fn unparen(mut expr: &Expr) -> &Expr {
     while let Expr::Paren(p) = expr {
         expr = &p.expr;
     }
@@ -472,4 +472,10 @@ impl Parse for InheritedEnsures {
         input.parse::<ReceiverSnapshot>()?;
         Ok(Self(method))
     }
+}
+
+/// Whether contract source text names the `return` place.
+pub fn mentions_return(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| word == "return")
 }

@@ -46,14 +46,13 @@ pub(crate) fn local_init_array(
     Some((*element, *length))
 }
 
-use super::{ContractExpr, Property, PropertyArg};
 use crate::compat::FxHashMap;
 use rustc_middle::mir::BasicBlock;
 use rustc_span::Span;
 
 pub(crate) use safety_tags::loops::LoopAnnotationKind;
 use safety_tags::loops::{LoopTerm, read_clause};
-use syn::{Expr, Lit};
+use safety_tags::{loops::integer_literal, syntax::unparen};
 
 /// Local to one MIR body. All clauses at a head share the same binding context.
 pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation<'tcx>>>;
@@ -71,85 +70,3 @@ pub(crate) struct LoopSite {
 }
 
 pub(crate) type LoopAnnotation<'tcx> = super::ContractClause<'tcx, LoopSite>;
-
-impl LoopAnnotation<'_> {
-    /// Substitute the selected array length without touching other const parameters.
-    pub(crate) fn bind_length(&mut self, index: u32, length: usize) {
-        self.rewrite_lengths(&mut |param| (param == index).then_some(length));
-    }
-
-    pub(crate) fn uses_length(&self, index: u32) -> bool {
-        let mut used = false;
-        self.clone().rewrite_lengths(&mut |param| {
-            used |= index == param;
-            None
-        });
-        used
-    }
-
-    fn rewrite_lengths(&mut self, resolve: &mut impl FnMut(u32) -> Option<usize>) {
-        fn bind(expr: &mut ContractExpr<'_>, resolve: &mut impl FnMut(u32) -> Option<usize>) {
-            match expr {
-                ContractExpr::ConstParam { index, .. } => {
-                    if let Some(length) = resolve(*index) {
-                        *expr = ContractExpr::Const(length as u128);
-                    }
-                }
-                ContractExpr::Binary { lhs, rhs, .. } => {
-                    bind(lhs, resolve);
-                    bind(rhs, resolve);
-                }
-                _ => {}
-            }
-        }
-        for property in &mut self.properties {
-            let Property::Atom(atom) = property else {
-                continue;
-            };
-            for arg in &mut atom.args {
-                match arg {
-                    PropertyArg::Expr(expr) => bind(expr, resolve),
-                    PropertyArg::Predicates(predicates) => {
-                        for predicate in predicates {
-                            bind(&mut predicate.lhs, resolve);
-                            bind(&mut predicate.rhs, resolve);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-fn unparen(mut expr: &Expr) -> &Expr {
-    while let Expr::Paren(p) = expr {
-        expr = &p.expr;
-    }
-    expr
-}
-
-fn integer_literal<'tcx>(expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
-    let (literal, negative) = match expr {
-        Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => (unparen(&u.expr), true),
-        _ => (expr, false),
-    };
-    let Expr::Lit(syn::ExprLit {
-        lit: Lit::Int(n), ..
-    }) = literal
-    else {
-        return Err("expected a name or an unsuffixed integer literal".into());
-    };
-    if !n.suffix().is_empty() {
-        return Err("expected an unsuffixed integer literal".into());
-    }
-    let value = ContractExpr::Const(n.base10_parse().map_err(|e| e.to_string())?);
-    Ok(if negative {
-        ContractExpr::Unary {
-            op: super::UnaryOp::Neg,
-            expr: Box::new(value),
-        }
-    } else {
-        value
-    })
-}

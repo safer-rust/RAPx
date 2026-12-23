@@ -5,8 +5,8 @@ use super::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations, LoopSite};
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
 use crate::contract::{
-    BinOp, ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg, PropertyKind,
-    place, resolve,
+    ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg, PropertyKind, place,
+    resolve,
 };
 use crate::def_ids::{
     diagnostic_api,
@@ -23,6 +23,7 @@ use rustc_middle::{
     ty::{Mutability, TyCtxt, TyKind},
 };
 use rustc_span::{DesugaringKind, Span, Symbol};
+use safety_tags::loops::Predicate;
 use syn::Expr;
 
 /// Per-function collector cache. Only the bound properties are cloned into targets.
@@ -461,39 +462,16 @@ fn bind<'tcx>(
                     ));
                 }
             };
-            let Expr::Call(call) = super::unparen(term) else {
-                return comparison(term);
-            };
-            let tag = identifier(&call.func)?;
-            use PropertyKind as K;
-            match super::super::spec::find_spec(&tag).map(|spec| spec.kind) {
-                Some(K::ValidNum) if call.args.len() == 1 => comparison(&call.args[0]),
-                Some(
-                    tag_kind @ (K::Align
-                    | K::Allocated
-                    | K::Typed
-                    | K::Owning
-                    | K::Alias
-                    | K::NonOverlap),
-                ) if kind == LoopAnnotationKind::Invariant
-                    && (tag_kind != K::NonOverlap || call.args.len() == 4) =>
-                {
-                    let args: Vec<_> = call.args.iter().collect();
-                    let (target, other, pointee, count) = match (tag_kind, args.as_slice()) {
-                        (PropertyKind::Align | PropertyKind::Typed, [target, ty]) => {
-                            (target, None, Some(ty), None)
-                        }
-                        (PropertyKind::Allocated, [target, ty, count]) => {
-                            (target, None, Some(ty), Some(count))
-                        }
-                        (PropertyKind::Owning | PropertyKind::Alias, [target]) => {
-                            (target, None, None, None)
-                        }
-                        (PropertyKind::NonOverlap, [first, second, ty, count]) => {
-                            (first, Some(second), Some(ty), Some(count))
-                        }
-                        _ => return Err(format!("wrong arguments for loop invariant {tag}")),
-                    };
+            match safety_tags::loops::predicate(term, kind)? {
+                Predicate::Comparison(term) => comparison(term),
+                Predicate::Pointer {
+                    kind: tag_kind,
+                    target,
+                    other,
+                    pointee,
+                    count,
+                } => {
+                    let tag = format!("{tag_kind:?}");
                     let resolve_place = |expr| {
                         place::parse_local_place(tcx, expr, |name| {
                             let id = local(name).ok().flatten()?;
@@ -536,12 +514,11 @@ fn bind<'tcx>(
                     }
                     Ok(Property::new_atom(tag_kind, args))
                 }
-                Some(K::IndicesInBound) => {
-                    let [array, length] = call.args.iter().collect::<Vec<_>>()[..] else {
-                        return Err("expected IndicesInBound(indices, len)".into());
-                    };
-                    let (array, prefix) = super::super::builder::index_array_prefix(array)
-                        .ok_or("expected an index array or a half-open prefix")?;
+                Predicate::Indices {
+                    array,
+                    prefix,
+                    length,
+                } => {
                     let mut args = vec![
                         PropertyArg::Expr(index_array(array)?),
                         PropertyArg::Expr(integer(length)?),
@@ -551,35 +528,24 @@ fn bind<'tcx>(
                     }
                     Ok(Property::new_atom(PropertyKind::IndicesInBound, args))
                 }
-                Some(K::NonOverlap) => {
-                    let args = call.args.iter().collect::<Vec<_>>();
-                    let [first, tail @ ..] = args.as_slice() else {
-                        return Err("expected NonOverlap(indices[..count])".into());
-                    };
-                    let (array, Some(prefix)) = super::super::builder::index_array_prefix(first)
-                        .ok_or("expected an index array prefix in NonOverlap")?
-                    else {
-                        return Err("expected an index array prefix in NonOverlap".into());
-                    };
+                Predicate::Prefix {
+                    array,
+                    count: prefix,
+                    other,
+                } => {
                     let target = index_array(array)?;
                     let count = bind_comparison_operand(prefix, &prefix_integer)?;
                     let mut args =
                         vec![PropertyArg::Expr(target.clone()), PropertyArg::Expr(count)];
-                    match tail {
-                        [] => {}
-                        [Expr::Index(element)] if index_array(&element.expr)? == target => {
-                            args.push(PropertyArg::Expr(integer(&element.index)?));
+                    if let Some(element) = other {
+                        if index_array(&element.expr)? != target {
+                            return Err("expected an element of the same index array".into());
                         }
-                        _ => return Err("expected an element of the same index array".into()),
+                        args.push(PropertyArg::Expr(integer(&element.index)?));
                     }
                     Ok(Property::new_atom(PropertyKind::NonOverlapPrefix, args))
                 }
-                Some(K::Init) => {
-                    let (target, ty, count) = call
-                        .args
-                        .iter()
-                        .collect_tuple()
-                        .ok_or("expected Init(target, type, count)")?;
+                Predicate::Init { target, ty, count } => {
                     let name = identifier(target)?;
                     let id = local(&name)?
                         .ok_or_else(|| format!("cannot resolve Init target `{name}`"))?;
@@ -622,33 +588,12 @@ fn bind<'tcx>(
                         ],
                     ))
                 }
-                _ => Err("expected an integer comparison or Init(target, type, count)".into()),
             }
         })
         .collect()
 }
 
-fn bind_comparison_operand<'tcx>(
-    expr: &Expr,
-    bind_integer: &impl Fn(&Expr) -> Result<ContractExpr<'tcx>, String>,
-) -> Result<ContractExpr<'tcx>, String> {
-    let expr = super::unparen(expr);
-    if let Expr::Binary(binary) = expr
-        && let Some(op) = match binary.op {
-            syn::BinOp::Add(_) => Some(BinOp::Add),
-            syn::BinOp::Sub(_) => Some(BinOp::Sub),
-            _ => None,
-        }
-    {
-        return Ok(ContractExpr::Binary {
-            op,
-            lhs: Box::new(bind_comparison_operand(&binary.left, bind_integer)?),
-            rhs: Box::new(bind_comparison_operand(&binary.right, bind_integer)?),
-        });
-    }
-    bind_integer(expr)
-}
-
+use safety_tags::loops::{bind_comparison_operand, identifier};
 fn matches_array_element<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -684,16 +629,6 @@ fn matches_array_element<'tcx>(
                 && resolve::parse_type(tcx, def_id, expr, "Init") == Some(expected)
         }
     }
-}
-
-fn identifier(expr: &Expr) -> Result<String, String> {
-    if let Expr::Path(path) = super::unparen(expr)
-        && path.qself.is_none()
-        && let Some(name) = path.path.get_ident()
-    {
-        return Ok(name.to_string());
-    }
-    Err("expected a name".into())
 }
 
 /// rustc marks the jump to the loop head with the whole source loop's span.

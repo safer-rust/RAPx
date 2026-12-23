@@ -1,6 +1,7 @@
 //! Compile local numeric promises to induction goals. They never enter the
 //! caller's ordinary (trusted trait/foreign) postcondition lookup.
 use super::Fact;
+use crate::contract::MirBase as _;
 use crate::contract::{
     BinOp, ContractExpr, Property, PropertyArg, PropertyKind, attr::declared_ensures,
 };

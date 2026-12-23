@@ -5,6 +5,7 @@
 use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::MirBase as _;
 use crate::util::mir_utils;
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_hir::def::DefKind;
@@ -12,6 +13,9 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::Local;
 use rustc_middle::ty::{EarlyBinder, Ty, TyCtxt, TyKind};
 use rustc_type_ir::Unnormalized;
+use safety_tags::bind::{parse_named_place, projection_arg};
+use safety_tags::ir::map_property_places;
+pub(crate) use safety_tags::ir::{prefix_property_projection, split_property_place};
 use syn::Expr;
 
 use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
@@ -23,12 +27,7 @@ use super::{
 
 type PlacePath<'tcx> = (usize, Vec<usize>, Ty<'tcx>);
 
-#[derive(Clone)]
-pub(crate) enum CallArgBinding {
-    Local(Local),
-    Literal(u128),
-    Unknown,
-}
+pub(crate) type CallArgBinding = safety_tags::ir::CallArgBinding<Local>;
 
 /// The parts of a value of type `ty`, with the step to each one: the elements
 /// of a tuple or an array of known length, and the fields of a struct or of
@@ -173,93 +172,7 @@ pub(crate) fn bind_call_property<'tcx>(
     args: &[CallArgBinding],
     destination: Local,
 ) -> bool {
-    fn bind_expr<'tcx>(
-        expr: &mut ContractExpr<'tcx>,
-        args: &[CallArgBinding],
-        destination: Local,
-    ) -> bool {
-        match expr {
-            ContractExpr::Place(place) => {
-                let return_arg = CallArgBinding::Local(destination);
-                let arg = match place.base {
-                    PlaceBase::Return | PlaceBase::Local(0) => Some(&return_arg),
-                    PlaceBase::Arg(index) => args.get(index),
-                    PlaceBase::Local(index) => args.get(index - 1),
-                };
-                match arg {
-                    Some(CallArgBinding::Local(local)) => {
-                        place.base = PlaceBase::Local(local.as_usize());
-                        true
-                    }
-                    Some(CallArgBinding::Literal(value)) if place.projections.is_empty() => {
-                        *expr = ContractExpr::Const(*value);
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            ContractExpr::Len(inner, _)
-            | ContractExpr::IsEmpty(inner, _)
-            | ContractExpr::Unary { expr: inner, .. } => bind_expr(inner, args, destination),
-            ContractExpr::StrongRefCount { ptr, .. } | ContractExpr::RcOwnerCount { ptr, .. } => {
-                bind_expr(ptr, args, destination)
-            }
-            ContractExpr::IndexAccess { slice, index }
-            | ContractExpr::Binary {
-                lhs: slice,
-                rhs: index,
-                ..
-            } => bind_expr(slice, args, destination) & bind_expr(index, args, destination),
-            ContractExpr::MethodCall {
-                receiver,
-                args: method_args,
-                ..
-            } => {
-                let mut bound = bind_expr(receiver, args, destination);
-                for arg in method_args {
-                    bound &= bind_expr(arg, args, destination);
-                }
-                bound
-            }
-            ContractExpr::If {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                bind_expr(&mut cond.lhs, args, destination)
-                    & bind_expr(&mut cond.rhs, args, destination)
-                    & bind_expr(then_expr, args, destination)
-                    & bind_expr(else_expr, args, destination)
-            }
-            _ => true,
-        }
-    }
-    match property {
-        Property::Atom(atom) => {
-            let mut bound = true;
-            for arg in &mut atom.args {
-                match arg {
-                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
-                        bound &= bind_expr(expr, args, destination)
-                    }
-                    PropertyArg::Predicates(predicates) => {
-                        for pred in predicates {
-                            bound &= bind_expr(&mut pred.lhs, args, destination);
-                            bound &= bind_expr(&mut pred.rhs, args, destination);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            bound
-        }
-        Property::And(and) => and.conjuncts.iter_mut().fold(true, |bound, part| {
-            bind_call_property(part, args, destination) & bound
-        }),
-        Property::Or(or) => or.disjuncts.iter_mut().fold(true, |bound, part| {
-            bind_call_property(part, args, destination) & bound
-        }),
-    }
+    safety_tags::ir::bind_call(property, args, destination, |local| local.as_usize())
 }
 
 /// Instantiate the types in a callee contract with the generic arguments of a
@@ -271,31 +184,21 @@ pub(crate) fn instantiate_call_property<'tcx>(
     generic_args: GenericArgsRef<'tcx>,
     property: &mut Property<'tcx>,
 ) {
-    match property {
-        Property::Atom(atom) => {
-            for arg in &mut atom.args {
-                if let PropertyArg::Ty(ty) = arg {
-                    let instantiated = EarlyBinder::bind(tcx, *ty)
-                        .instantiate(tcx, generic_args)
-                        .skip_norm_wip();
-                    *ty = tcx
-                        .try_normalize_erasing_regions(
-                            crate::compat::typing_env_post_analysis(tcx, caller),
-                            Unnormalized::dummy(instantiated),
-                        )
-                        .unwrap_or(instantiated);
-                }
+    safety_tags::ir::map_atoms(property, &mut |atom| {
+        for arg in &mut atom.args {
+            if let PropertyArg::Ty(ty) = arg {
+                let instantiated = EarlyBinder::bind(tcx, *ty)
+                    .instantiate(tcx, generic_args)
+                    .skip_norm_wip();
+                *ty = tcx
+                    .try_normalize_erasing_regions(
+                        crate::compat::typing_env_post_analysis(tcx, caller),
+                        Unnormalized::dummy(instantiated),
+                    )
+                    .unwrap_or(instantiated);
             }
         }
-        Property::And(and) => and
-            .conjuncts
-            .iter_mut()
-            .for_each(|part| instantiate_call_property(tcx, caller, generic_args, part)),
-        Property::Or(or) => or
-            .disjuncts
-            .iter_mut()
-            .for_each(|part| instantiate_call_property(tcx, caller, generic_args, part)),
-    }
+    });
 }
 
 /// Rebind a nested struct invariant to a MIR local and its containing fields.
@@ -310,38 +213,6 @@ pub(crate) fn rebind_property_place_at<'tcx>(
     });
 }
 
-/// Move a property's places one step into a containing value, keeping their
-/// base.
-pub(crate) fn prefix_property_projection(
-    property: &mut Property<'_>,
-    projection: &ContractProjection,
-) {
-    map_property_places(property, &mut |place| {
-        place.projections.insert(0, projection.clone());
-    });
-}
-
-/// Split a property about one place into that place and the same property
-/// about the base of the place. `None` if the property is about several places.
-pub(crate) fn split_property_place<'tcx>(
-    property: &Property<'tcx>,
-) -> Option<(ContractPlace, Property<'tcx>)> {
-    let mut property = property.clone();
-    let mut places = Vec::new();
-    map_property_places(&mut property, &mut |place| {
-        let base = ContractPlace {
-            base: place.base,
-            projections: Vec::new(),
-        };
-        places.push(std::mem::replace(place, base));
-    });
-    let place = places.pop()?;
-    places
-        .iter()
-        .all(|other| *other == place)
-        .then_some((place, property))
-}
-
 fn prepend_fields(place: &mut ContractPlace, fields: &[usize]) {
     place.projections.splice(
         0..0,
@@ -350,86 +221,6 @@ fn prepend_fields(place: &mut ContractPlace, fields: &[usize]) {
             .copied()
             .map(|index| ContractProjection::Field { index }),
     );
-}
-
-fn map_property_places<'tcx>(
-    property: &mut Property<'tcx>,
-    map: &mut impl FnMut(&mut ContractPlace),
-) {
-    match property {
-        Property::Atom(atom) => {
-            for arg in &mut atom.args {
-                match arg {
-                    PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
-                        map_expr_places(expr, map)
-                    }
-                    PropertyArg::Predicates(preds) => {
-                        for pred in preds {
-                            map_expr_places(&mut pred.lhs, map);
-                            map_expr_places(&mut pred.rhs, map);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Property::And(and) => {
-            for conjunct in &mut and.conjuncts {
-                map_property_places(conjunct, map)
-            }
-        }
-        Property::Or(or) => {
-            for disjunct in &mut or.disjuncts {
-                map_property_places(disjunct, map)
-            }
-        }
-    }
-}
-
-fn map_expr_places<'tcx>(expr: &mut ContractExpr<'tcx>, map: &mut impl FnMut(&mut ContractPlace)) {
-    match expr {
-        ContractExpr::Place(cp) => map(cp),
-        ContractExpr::Len(inner, _)
-        | ContractExpr::IsEmpty(inner, _)
-        | ContractExpr::Unary { expr: inner, .. } => map_expr_places(inner, map),
-        ContractExpr::IndexAccess { slice, index } => {
-            map_expr_places(slice, map);
-            map_expr_places(index, map);
-        }
-        ContractExpr::Binary { lhs, rhs, .. } => {
-            map_expr_places(lhs, map);
-            map_expr_places(rhs, map);
-        }
-        ContractExpr::MethodCall { receiver, args, .. } => {
-            map_expr_places(receiver, map);
-            for arg in args {
-                map_expr_places(arg, map)
-            }
-        }
-        ContractExpr::If {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            map_expr_places(&mut cond.lhs, map);
-            map_expr_places(&mut cond.rhs, map);
-            map_expr_places(then_expr, map);
-            map_expr_places(else_expr, map);
-        }
-        _ => {}
-    }
-}
-
-/// Projection operators are unqualified unary calls. Dot calls are reserved
-/// for method resolution, even if the method has the same name as a projection.
-fn projection_arg<'a>(expr: &'a Expr, name: &str) -> Option<&'a Expr> {
-    let Expr::Call(call) = expr else { return None };
-    if !matches!(&*call.func, Expr::Path(p) if p.qself.is_none() && p.path.is_ident(name))
-        || call.args.len() != 1
-    {
-        return None;
-    }
-    call.args.first()
 }
 
 pub(crate) fn parse_contract_place<'tcx>(
@@ -588,34 +379,6 @@ fn parse_return_field_place<'tcx>(
     Some(ContractPlace::local(0, field_indices))
 }
 
-fn parse_named_place(expr: &Expr) -> Option<ContractPlace> {
-    // A bare `return` parses as `syn::Expr::Return { expr: None }` (a keyword,
-    // not an `Expr::Path`), so `parse_named_place`'s `Expr::Path` arm below
-    // never sees it.  Resolve it to the return-value place here so it works
-    // inside nested numeric expressions (e.g. the slice invariant's
-    // `Allocated($self, $elem, $self.len())` for the return type, whose `$self`
-    // is substituted with the `return` placeholder).
-    if let Expr::Return(expr_return) = expr
-        && expr_return.expr.is_none()
-    {
-        return Some(ContractPlace {
-            base: PlaceBase::Return,
-            projections: Vec::new(),
-        });
-    }
-    if let Expr::Path(expr_path) = expr
-        && let Some(ident) = expr_path.path.get_ident()
-    {
-        let s = ident.to_string();
-        if let Some(num_str) = s.strip_prefix("Arg_")
-            && let Ok(idx) = num_str.parse::<usize>()
-        {
-            return Some(ContractPlace::arg(idx));
-        }
-    }
-    None
-}
-
 pub(crate) fn parse_expr_into_local_and_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -754,22 +517,6 @@ fn resolve_next_field<'tcx>(
         }
     }
     None
-}
-
-/// Strip a `ForEach` projection from a property argument.
-pub(crate) fn strip_for_each<'tcx>(arg: &mut PropertyArg<'tcx>) -> bool {
-    if let PropertyArg::Expr(ContractExpr::Place(place)) = arg
-        && place
-            .projections
-            .iter()
-            .any(|p| matches!(p, ContractProjection::ForEach))
-    {
-        place
-            .projections
-            .retain(|p| !matches!(p, ContractProjection::ForEach));
-        return true;
-    }
-    false
 }
 
 /// Check if the given expression refers to a function parameter whose type is

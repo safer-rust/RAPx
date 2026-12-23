@@ -3,18 +3,12 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt};
 
-use super::{Property, attr::declared_ensures, place::instantiate_call_property};
+use super::{attr::declared_ensures, place::instantiate_call_property};
 
 /// For `ensures(Q if P)` with an input property P, the caller must prove P
 /// before the call and the implementation may assume P at entry. A boolean
 /// return guard belongs to the exit formula and leaves the entry premise empty.
 pub(crate) type EnsuresClause<'tcx> = super::attr::DeclarationClause<'tcx>;
-
-impl EnsuresClause<'_> {
-    pub(crate) fn has_entry_premise(&self) -> bool {
-        !self.site.premise.is_empty()
-    }
-}
 
 fn trait_method(tcx: TyCtxt<'_>, def_id: DefId) -> Option<(DefId, DefId)> {
     let trait_item_def_id = tcx
@@ -89,75 +83,14 @@ pub(crate) fn get_call_ensures<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<En
     }
 }
 
-/// Mark the promised properties as postconditions, and leave hazards, such as
-/// the `Alias` in `Ptr2Ref`, out of conditional clauses. As for entry facts
-/// (see [`Property::strip_hazards`]), such a hazard is checked where the
-/// pointer is used: it is neither checked as a premise nor added as a fact. A
-/// clause whose premise has nothing else left is dropped, so that it does not
-/// become unconditional.
-fn finish_ensures(clauses: Vec<EnsuresClause<'_>>) -> Vec<EnsuresClause<'_>> {
-    clauses
-        .into_iter()
-        .filter_map(|mut clause| {
-            if clause
-                .site
-                .premise
-                .iter()
-                .chain(&clause.properties)
-                .any(|p| p.contains_kind(super::PropertyKind::Unknown))
-            {
-                return None;
-            }
-            if clause.has_entry_premise() {
-                clause.site.premise = clause
-                    .site
-                    .premise
-                    .iter()
-                    .filter_map(Property::strip_hazards)
-                    .collect();
-                if clause.site.premise.is_empty() {
-                    return None;
-                }
-                clause.properties = clause
-                    .properties
-                    .iter()
-                    .filter_map(Property::strip_hazards)
-                    .collect();
-            }
-            for property in &mut clause.properties {
-                property.set_contract_kind(super::ContractKind::Postcond);
-            }
-            (!clause.properties.is_empty()).then_some(clause)
-        })
-        .collect()
-}
+use safety_tags::ir::finish_ensures;
 
-/// A return guard is an exit implication, never a premise at function entry.
-/// Lower Q if return == b to (return != b) || Q for both callers and impls.
-pub(super) fn guard_return<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    method: DefId,
-    expected: bool,
-    properties: &mut Vec<Property<'tcx>>,
-) -> bool {
-    use super::{ContractExpr, ContractPlace, NumericPredicate, RelOp};
-    if !tcx
-        .fn_sig(method)
+pub(super) fn returns_bool(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    tcx.fn_sig(method)
         .skip_binder()
         .output()
         .skip_binder()
         .is_bool()
-    {
-        return false;
-    }
-    let opposite = Property::from_numeric_predicates(vec![NumericPredicate::new(
-        ContractExpr::Place(ContractPlace::local(0, vec![])),
-        RelOp::Ne,
-        ContractExpr::Const(expected.into()),
-    )]);
-    let conclusion = Property::conjunction(std::mem::take(properties));
-    properties.push(Property::new_or(vec![opposite, conclusion]));
-    true
 }
 
 /// An inherited guarantee belongs to the unsafe subtrait, never to all

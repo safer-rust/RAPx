@@ -1,6 +1,7 @@
 //! Independent induction over supported loops. A proof uses the body and its
 //! incoming edges, yielding facts the checkpoint pass can use.
 
+use crate::contract::MirBase as _;
 mod builder;
 mod cursors;
 mod field_bound;
@@ -81,7 +82,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
             checkpoint_index: 0,
             callee_name: format!("loop contracts({kind} annotation)"),
             path_desc: tcx.sess.source_map().span_to_diagnostic_string(*span),
-            property: Property::new(tcx, target.def_id, "Unknown", &[]),
+            property: Property::new_simple(crate::contract::PropertyKind::Unknown),
             result: unknown(&format!("could not bind loop {kind}: {message}")),
         })
         .collect::<Vec<_>>();

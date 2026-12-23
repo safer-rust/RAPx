@@ -3,6 +3,7 @@
 //! Presentation-only helpers: contract expansion to `(call, meaning)` pairs,
 //! function paths with generic bounds, and grouped result trees with verdicts.
 
+use crate::contract::render::RenderProperty as _;
 mod debug_contracts;
 mod result;
 pub(super) use debug_contracts::print_contracts_debug;

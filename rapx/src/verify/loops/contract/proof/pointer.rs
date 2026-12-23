@@ -1,5 +1,6 @@
 //! Pointer invariant proof from ordinary MIR replay and a checked write footprint.
 
+use crate::contract::MirBase as _;
 mod order;
 
 use rustc_hir::def_id::DefId;

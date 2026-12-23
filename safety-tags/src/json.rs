@@ -183,6 +183,12 @@ pub fn trait_ensures(key: &str) -> Vec<JsonProperty> {
 }
 
 impl JsonProperty {
+    pub fn invariant_args(&self) -> syn::Result<Vec<syn::Expr>> {
+        self.args
+            .iter()
+            .map(|arg| syn::parse_str(&arg.replace("$self", "self").replace("$elem", "__elem")))
+            .collect()
+    }
     /// Resolve named and positional arguments, including lifetime placeholders.
     pub fn parse_args(&self, names: Option<&[String]>) -> syn::Result<Vec<syn::Expr>> {
         self.args
@@ -305,6 +311,154 @@ pub fn inherited_ensures(owner: &str, method: &str) -> &'static [String] {
         .get(owner)
         .and_then(|contracts| contracts.supertrait_methods.get(method))
         .map_or(&[], |entry| &entry.ensures)
+}
+
+use crate::{
+    PropertyKind,
+    ir::{Property, PropertyArg},
+    syntax::{ReceiverSnapshot, ReturnGuard, mentions_return},
+};
+
+pub enum Guard<'a> {
+    Entry(&'a JsonProperty),
+    Return(bool),
+}
+
+/// A named signature may be absent from external metadata.
+pub fn parameter_names(names: &[String]) -> Option<&[String]> {
+    names
+        .first()
+        .is_some_and(|name| !name.chars().all(|c| c.is_ascii_digit()))
+        .then_some(names)
+}
+
+pub fn receiver_snapshot(owner: &str, method: &str) -> syn::Result<bool> {
+    for expr in inherited_ensures(owner, method) {
+        syn::parse_str::<ReceiverSnapshot>(expr)?;
+    }
+    Ok(!inherited_ensures(owner, method).is_empty())
+}
+
+impl JsonProperty {
+    /// Reject invalid guards before lowering the conclusion. An invalid guard
+    /// must never turn a conditional guarantee into an unconditional fact.
+    pub fn guard(&self) -> Result<Option<Guard<'_>>, String> {
+        match &self.condition {
+            None => Ok(None),
+            Some(JsonCondition::Entry(input)) => {
+                if input.condition.is_some()
+                    || input.any.is_some()
+                    || input.args.iter().any(|arg| mentions_return(arg))
+                {
+                    return Err("expected a single entry property".into());
+                }
+                Ok(Some(Guard::Entry(input)))
+            }
+            Some(JsonCondition::Return(text)) => syn::parse_str::<ReturnGuard>(text)
+                .map(|value| Some(Guard::Return(value.0)))
+                .map_err(|_| format!("invalid return guard '{text}'")),
+        }
+    }
+
+    /// Apply kind metadata and assemble all alternatives. A failed member
+    /// invalidates the entry. An empty leaf means a template cannot apply
+    /// to this type, so discard its whole conjunction and keep the other alternatives.
+    pub fn bind<T: Copy, D: Copy, R: Copy>(
+        &self,
+        bind_leaf: impl Fn(&Self) -> Result<Vec<Property<T, D, R>>, String>,
+    ) -> Result<Vec<Property<T, D, R>>, String> {
+        let leaf = |entry: &Self| {
+            let mut props = bind_leaf(entry)?;
+            for prop in &mut props {
+                prop.apply_kind(entry.kind.as_deref());
+            }
+            Ok::<_, String>(props)
+        };
+        let Some(items) = &self.any else {
+            return leaf(self);
+        };
+        if items.len() < 2 {
+            return Err(format!(
+                "JSON any entry requires at least 2 disjuncts, got {}",
+                items.len()
+            ));
+        }
+        let mut alternatives = Vec::new();
+        'alternatives: for item in items {
+            let entries = match item {
+                AnyItem::Single(e) => std::slice::from_ref(e),
+                AnyItem::And(entries) => entries.as_slice(),
+            };
+            let mut group = Vec::new();
+            for entry in entries {
+                if entry.condition.is_some() || entry.any.is_some() {
+                    return Err(
+                        "Nested 'if' or 'any' inside 'any' is not supported in JSON contracts"
+                            .into(),
+                    );
+                }
+                let children = leaf(entry)?;
+                if children.is_empty() {
+                    continue 'alternatives;
+                }
+                group.extend(children);
+            }
+            if group.is_empty() {
+                return Err("empty JSON any alternative".into());
+            }
+            alternatives.push(Property::conjunction(group));
+        }
+        if alternatives.is_empty() {
+            return Err("no applicable JSON alternatives".into());
+        }
+        let mut property = Property::new_or(alternatives);
+        property.apply_kind(self.kind.as_deref());
+        Ok(vec![property])
+    }
+
+    /// Bind a type-level trait template. The host resolves fields used by
+    /// compound properties against the concrete implementing type.
+    pub fn trait_property<T: Copy, D: Copy, R: Copy>(
+        &self,
+        self_ty: T,
+        compound: impl Fn(&Self) -> Option<Vec<Property<T, D, R>>>,
+    ) -> Option<Property<T, D, R>> {
+        let props = self
+            .bind(|entry| {
+                let mut args = vec![PropertyArg::Ty(self_ty)];
+                let kind = match entry.tag.as_str() {
+                    "ContainNoType" => {
+                        args.extend(entry.args.iter().skip(1).map(|s| {
+                            PropertyArg::Ident(s.strip_prefix("ty:").unwrap_or(s).to_owned())
+                        }));
+                        PropertyKind::ContainNoType
+                    }
+                    "NoRawPtr" | "NoInternalMut" | "UniInternalMut" | "AtomicUpdate"
+                    | "RefSend" => {
+                        crate::spec::find_spec(&entry.tag)
+                            .ok_or("unknown type property")?
+                            .kind
+                    }
+                    _ => {
+                        let Some(mut props) = compound(entry).filter(|p| !p.is_empty()) else {
+                            return Ok(Vec::new());
+                        };
+                        let origin = props.first().and_then(Property::origin).cloned();
+                        for p in &mut props {
+                            p.clear_origin();
+                        }
+                        let mut combined = Property::conjunction(props);
+                        if let Some(o) = origin {
+                            combined.set_origin(o.name, o.args, o.meaning);
+                        }
+                        return Ok(vec![combined]);
+                    }
+                };
+                Ok(vec![Property::new_atom(kind, args)])
+            })
+            .ok()?;
+        (!props.is_empty()).then(|| Property::conjunction(props))
+    }
 }
 #[cfg(test)]
 mod tests {

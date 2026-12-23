@@ -15,6 +15,28 @@ type invariants, compound definitions and subsumption rules.
 intervals directly from Rust syntax trees. For example,
 `ValidNum(n, "[min(a, b), limit)")` means `min(a, b) <= n && n < limit`.
 
+## From a declaration to a proof obligation
+
+1. [syntax](src/syntax.rs) and [loops](src/loops.rs) read attributes. JSON
+   entries use the same tags and expression syntax.
+2. [bind](src/bind.rs) matches arguments to signatures and builds conditions.
+   [expand](src/expand.rs) expands compound tags and applies one-way implications
+   such as `Init(p, T, n)` implying `Typed(p, T)`.
+3. [ir](src/ir.rs) represents the resulting places, expressions, properties
+   and clauses. In `Property<T, D, R>`, the host supplies handles for types,
+   definitions and regions. [invariants](src/invariants.rs) applies invariant
+   templates to these handles.
+4. RAPx supplies rustc name resolution, MIR locations, concrete types and
+   lifetimes. Its verifier checks the resulting obligations.
+
+To combine existing tags, add a compound in [assets](assets). For a new
+primitive, define its signatures and semantics in [spec](src/spec.rs).
+If the predicate needs new memory operations or proof rules, implement those
+in RAPx too.
+
+Run `cargo +stable test -p safety-tags -p safety-tags-macros` from the workspace
+root. [The IR tests](tests/ir.rs) use simple handles and need no rustc internals.
+
 ## Tags and value operations
 
 A tag such as `NonNull(p)` is a predicate and can stand alone in a contract.

@@ -39,7 +39,7 @@ annotate-snippets = "0.11.4"
 petgraph = "0.8.1"
 rand = "0.9.3"
 itertools = "0.14.0"
-syn = { version = "2", features = ["extra-traits", "full", "visit-mut"] }
+syn = { version = "2", features = ["extra-traits", "full"] }
 quote = "1"
 proc-macro2 = "1"
 bit-set = "0.8.0"

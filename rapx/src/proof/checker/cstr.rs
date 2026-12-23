@@ -1,5 +1,6 @@
 //! ValidCString property checking for the symbolic VM.
 
+use crate::contract::MirBase as _;
 use rustc_middle::mir::{Local, Operand};
 use safety_tags::{spec::ValidCString, strings::CStrMode};
 use z3::{

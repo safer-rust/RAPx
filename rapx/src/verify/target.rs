@@ -15,6 +15,7 @@ use crate::compat::FxHashMap;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::render::RenderProperty as _;
 use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
@@ -808,7 +809,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                     {
                         requires
                             .properties
-                            .push(Property::new(tcx, callee_def_id, "Unknown", &[]));
+                            .push(Property::new_simple(crate::contract::PropertyKind::Unknown));
                     }
                 }
 

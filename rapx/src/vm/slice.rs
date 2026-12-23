@@ -2,6 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::contract::MirBase as _;
 use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},

@@ -4,7 +4,7 @@ use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{
-    Property, PropertyArg, PropertyKind,
+    Property, PropertyArg,
     attr::{
         AttributeKind, CollectedProperties, collect_properties_with_diagnostics, is_rapx_named_attr,
     },
@@ -147,31 +147,7 @@ pub(crate) fn instantiate_alive_regions<'tcx>(
     });
 }
 
-/// Replace the region argument of each `Alive` for which `map` returns one.
-fn map_alive_regions<'tcx>(
-    property: &mut Property<'tcx>,
-    map: &dyn Fn(&PropertyArg<'tcx>) -> Option<Region<'tcx>>,
-) {
-    match property {
-        Property::Atom(atom) => {
-            if atom.kind == PropertyKind::Alive
-                && let Some(region) = atom.args.get(1).and_then(map)
-            {
-                atom.args[1] = PropertyArg::Region(region);
-            }
-        }
-        Property::And(and) => {
-            for conjunct in &mut and.conjuncts {
-                map_alive_regions(conjunct, map);
-            }
-        }
-        Property::Or(or) => {
-            for disjunct in &mut or.disjuncts {
-                map_alive_regions(disjunct, map);
-            }
-        }
-    }
-}
+use safety_tags::ir::map_alive_regions;
 
 /// Resolve a lifetime name from a contract (e.g. `"a"`, `"static_lifetime"`) to a
 /// concrete `Region`. `name` is the raw ident, without the leading `'`.

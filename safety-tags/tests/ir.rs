@@ -1,0 +1,307 @@
+use safety_tags::{
+    ContractKind, PropertyKind as K,
+    bind::{self, Numbers},
+    expand::{Registry, subsumption_closure},
+    invariants::must_not_overlap,
+    ir::{self, ContractExpr as E, ContractPlace, ContractProjection, PropertyArg as A},
+    json::{self, JsonProperty},
+    loops::{self, LoopAnnotationKind, Predicate},
+    spec,
+};
+use syn::{Expr, parse_quote};
+
+type Prop = ir::Property<&'static str, (), ()>;
+
+#[test]
+fn send_keeps_no_raw_ptr_without_a_tamed_field() {
+    let entries = json::trait_ensures("core::marker::Send");
+    let entry = entries.iter().find(|e| e.any.is_some()).unwrap();
+    let p: Prop = entry.trait_property("RcHolder", |_| None).unwrap();
+    assert_eq!(p.disjuncts().len(), 1);
+    assert_eq!(p.disjuncts()[0].kind(), Some(K::NoRawPtr));
+}
+
+#[test]
+fn unavailable_leaf_removes_its_whole_alternative_but_errors_propagate() {
+    let entry: JsonProperty =
+        serde_json::from_str(r#"{"any":[[{"tag":"NonNull"},{"tag":"Owning"}],{"tag":"Align"}]}"#)
+            .unwrap();
+    let bind = |missing: Result<Vec<Prop>, String>| {
+        entry.bind(|leaf| match leaf.tag.as_str() {
+            "Owning" => missing.clone(),
+            tag => Ok(vec![Prop::new_simple(spec::find_spec(tag).unwrap().kind)]),
+        })
+    };
+    let result = bind(Ok(vec![])).unwrap();
+    assert_eq!(result[0].disjuncts().len(), 1);
+    assert_eq!(result[0].disjuncts()[0].kind(), Some(K::Align));
+    assert_eq!(bind(Err("invalid".into())).unwrap_err(), "invalid");
+}
+
+#[test]
+fn compound_substitutes_nested_operands_and_checks_arity() {
+    let mut registry = Registry::builtins().clone();
+    registry
+        .register("Pair(p: Ptr, n: Expr) { NonNull(p) && ValidNum(n + 1 <= 8) }")
+        .unwrap();
+    let pair = registry.checked("Pair").unwrap().unwrap();
+    let bind = |tag: &str, args: &[Expr]| {
+        let expected: Expr = match tag {
+            "NonNull" => parse_quote!(buf),
+            "ValidNum" => parse_quote!(len + 1 <= 8),
+            _ => panic!("{tag}"),
+        };
+        assert_eq!(args, &[expected]);
+        vec![Prop::new_simple(spec::find_spec(tag).unwrap().kind)]
+    };
+    assert!(pair.expand(&[], bind, |_| unreachable!()).is_err());
+    let result = pair
+        .expand(&[parse_quote!(buf), parse_quote!(len)], bind, |msg| {
+            panic!("{msg}")
+        })
+        .unwrap();
+    assert_eq!(result.len(), 2);
+}
+
+#[test]
+fn registry_detects_cycles_across_declarations() {
+    let mut registry = Registry::builtins().clone();
+    registry.register("A(p: Ptr) { B(p) }").unwrap();
+    registry.register("B(p: Ptr) { A(p) }").unwrap();
+    assert!(registry.checked("A").is_err());
+    assert!(Registry::builtins().lookup("A").is_none());
+}
+
+#[test]
+fn init_implies_typed_in_one_direction() {
+    let args = vec![
+        A::Expr(E::Place(ContractPlace::arg(0))),
+        A::Ty("u8"),
+        A::Expr(E::Const(1)),
+    ];
+    let Prop::Atom(atom) = Prop::new_atom(K::Init, args.clone()) else {
+        unreachable!()
+    };
+    let weaker = subsumption_closure(&atom);
+    assert_eq!(weaker.len(), 1);
+    assert_eq!(weaker[0].kind, K::Typed);
+    assert_eq!(weaker[0].args, args[..2]);
+    assert!(subsumption_closure(&weaker[0]).is_empty());
+}
+
+#[test]
+fn removing_a_hazard_premise_cannot_create_an_unconditional_guarantee() {
+    let mut hazard = Prop::new_simple(K::NonNull);
+    hazard.set_contract_kind(ContractKind::Hazard);
+    let clause = ir::ContractClause {
+        site: ir::Declaration {
+            span: None::<()>,
+            premise: vec![hazard],
+        },
+        properties: vec![Prop::new_simple(K::Owning)],
+    };
+    assert!(ir::finish_ensures(vec![clause]).is_empty());
+}
+
+#[test]
+fn return_guard_keeps_the_conclusion_grouped() {
+    let mut props = vec![Prop::new_simple(K::Owning), Prop::new_simple(K::NonNull)];
+    ir::guard_return(false, &mut props);
+    assert_eq!(props.len(), 1);
+    let alternatives = props[0].disjuncts();
+    assert_eq!(alternatives.len(), 2);
+    assert_eq!(alternatives[1].conjuncts().len(), 2);
+}
+
+struct Scope;
+impl Numbers<&'static str, ()> for Scope {
+    fn place(&self, expr: &Expr) -> Option<E<&'static str, ()>> {
+        bind::parse_named_place(expr).map(E::Place)
+    }
+    fn ty(&self, _: &syn::Ident) -> Option<&'static str> {
+        None
+    }
+    fn limit(&self, _: &syn::Ident, _: &syn::Ident) -> Option<E<&'static str, ()>> {
+        None
+    }
+}
+
+#[test]
+fn unresolved_interval_limits_remain_obligations() {
+    let preds = Scope
+        .predicates(&[parse_quote!(Arg_0), parse_quote!("[Int::MIN, Int::MAX]")])
+        .unwrap();
+    assert_eq!(preds.len(), 2);
+    assert_eq!(preds[0].lhs, E::Unknown);
+    assert_eq!(preds[1].rhs, E::Unknown);
+    assert_eq!(preds[0].rhs, preds[1].lhs);
+}
+
+#[test]
+fn loop_pointer_invariants_check_the_argument_count() {
+    let term = parse_quote!(Allocated(p, T, len));
+    assert!(matches!(
+        loops::predicate(&term, LoopAnnotationKind::Invariant),
+        Ok(Predicate::Pointer {
+            kind: K::Allocated,
+            count: Some(_),
+            ..
+        })
+    ));
+    assert!(loops::predicate(&parse_quote!(Allocated(p)), LoopAnnotationKind::Invariant).is_err());
+}
+
+#[test]
+fn disjointness_depends_on_mutability_and_enum_variant() {
+    let field = |variant_index, field_index| {
+        let mut place = ContractPlace::arg(0);
+        place.projections.push(ContractProjection::Downcast {
+            variant_index,
+            variant_name: format!("V{variant_index}"),
+            field_index,
+        });
+        place
+    };
+    assert!(!must_not_overlap(&field(0, 0), true, &field(1, 0), true));
+    assert!(!must_not_overlap(&field(0, 0), false, &field(0, 1), false));
+    assert!(must_not_overlap(&field(0, 0), false, &field(0, 1), true));
+}
+
+#[test]
+fn call_substitution_visits_owner_counts_and_rejects_projected_literals() {
+    use ir::CallArgBinding::{Literal, Local};
+    let count = |ptr| E::RcOwnerCount {
+        ptr: Box::new(ptr),
+        owner: (),
+    };
+    let mut prop = Prop::new_atom(
+        K::ValidNum,
+        vec![
+            A::Expr(count(E::Place(ContractPlace::arg(0)))),
+            A::Expr(E::Place(ContractPlace::arg(1))),
+            A::Expr(E::Place(ContractPlace::local(0, vec![]))),
+        ],
+    );
+    assert!(ir::bind_call(&mut prop, &[Local(4), Literal(9)], 5, |n| n));
+    assert_eq!(
+        prop.args(),
+        &[
+            A::Expr(count(E::Place(ContractPlace::local(4, vec![])))),
+            A::Expr(E::Const(9)),
+            A::Expr(E::Place(ContractPlace::local(5, vec![]))),
+        ]
+    );
+    let mut projected = Prop::new_atom(
+        K::NonNull,
+        vec![A::Expr(E::Place(ContractPlace::local(1, vec![0])))],
+    );
+    assert!(!ir::bind_call(&mut projected, &[Literal(1)], 2, |n| n));
+}
+
+#[test]
+fn length_substitution_visits_nested_conditions_and_preserves_other_parameters() {
+    let param = |index| E::ConstParam {
+        index,
+        name: format!("N{index}"),
+    };
+    let term = |len| E::If {
+        cond: Box::new(ir::NumericPredicate::new(
+            param(1),
+            ir::RelOp::Ne,
+            E::Const(0),
+        )),
+        then_expr: Box::new(len),
+        else_expr: Box::new(E::Const(0)),
+    };
+    let mut clause = ir::ContractClause {
+        site: (),
+        properties: vec![Prop::new_or(vec![
+            Prop::new_atom(K::ValidNum, vec![A::Expr(term(param(2)))]),
+            Prop::new_simple(K::Owning),
+        ])],
+    };
+    assert!(clause.uses_length(2));
+    clause.bind_length(2, 7);
+    assert!(!clause.uses_length(2));
+    assert!(clause.uses_length(1));
+    assert_eq!(
+        clause.properties[0].disjuncts()[0].args(),
+        &[A::Expr(term(E::Const(7)))]
+    );
+}
+
+#[test]
+fn json_entry_guard_rejects_return_dependent_arguments() {
+    let guarded: JsonProperty =
+        serde_json::from_str(r#"{"tag":"Owning","if":{"tag":"NonNull","args":["mem(return)"]}}"#)
+            .unwrap();
+    assert!(guarded.guard().is_err());
+    let boolean: JsonProperty =
+        serde_json::from_str(r#"{"tag":"Owning","if":"return = false"}"#).unwrap();
+    assert!(matches!(
+        boolean.guard(),
+        Ok(Some(json::Guard::Return(false)))
+    ));
+}
+
+#[test]
+fn declaration_rejects_boolean_guard_on_nonboolean_return() {
+    let attr =
+        safety_tags::syntax::parse_rapx_attr("#[rapx::ensures(NonNull(p) if !return)]", "ensures")
+            .unwrap()
+            .unwrap();
+    let mut errors = vec![];
+    let clause = bind::declaration(
+        &attr,
+        Some(1),
+        true,
+        |_, _| vec![Prop::new_simple(K::NonNull)],
+        || false,
+        |error| errors.push(error),
+    );
+    assert!(clause.is_none());
+    assert_eq!(errors, [bind::DeclarationError::NonBooleanReturn]);
+}
+
+#[test]
+fn unresolved_premise_drops_the_entire_declaration() {
+    let attr = safety_tags::syntax::parse_rapx_attr(
+        "#[rapx::ensures(NonNull(return) if Align(p, T))]",
+        "ensures",
+    )
+    .unwrap()
+    .unwrap();
+    let mut errors = vec![];
+    let clause = bind::declaration(
+        &attr,
+        Some(1),
+        true,
+        |tag, _| {
+            assert_eq!(tag, "Align");
+            vec![Prop::new_simple(K::Unknown)]
+        },
+        || false,
+        |error| errors.push(error),
+    );
+    assert!(clause.is_none());
+    assert_eq!(errors, [bind::DeclarationError::UnresolvedPremise]);
+}
+
+#[test]
+fn rendering_distinguishes_slice_types_and_iteration() {
+    let (call, _) =
+        Prop::new_simple(K::SubsliceTransmute).explain_atom(vec!["u8".into(), "u16".into()]);
+    assert_eq!(call, "SubsliceTransmute([u8], [u16])");
+    let prop = Prop::new_atom(
+        K::InBound,
+        vec![A::ForEach(E::IndexAccess {
+            slice: Box::new(E::Place(ContractPlace::arg(0))),
+            index: Box::new(E::Place(ContractPlace::arg(1))),
+        })],
+    );
+    let (_, meaning) = prop.explain_atom(vec!["values".into(), "indices".into()]);
+    assert_eq!(
+        meaning,
+        "for each index in indices, the selected range is within values"
+    );
+}
