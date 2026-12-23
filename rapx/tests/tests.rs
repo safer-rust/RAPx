@@ -473,29 +473,3 @@ include!("suites/loop_annotations.rs");
 include!("suites/verify_cases.rs");
 include!("suites/perf.rs");
 include!("suites/deslopify.rs");
-
-#[test]
-fn std_contracts_valid() {
-    let json = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/contract/assets/std-api-requires.json"),
-    )
-    .expect("failed to read contracts JSON");
-    let db: std::collections::HashMap<String, Vec<serde_json::Value>> =
-        serde_json::from_str(&json).expect("failed to parse contracts JSON");
-
-    for (key, entries) in &db {
-        for entry in entries {
-            if entry.get("any").is_some() {
-                assert!(
-                    entry["any"].is_array(),
-                    "{key}: any entry missing 'any' array"
-                );
-            } else {
-                assert!(entry["tag"].is_string(), "{key}: missing or invalid tag");
-                assert!(entry["args"].is_array(), "{key}: missing or invalid args");
-            }
-        }
-    }
-    assert!(!db.is_empty(), "contract database is empty");
-}

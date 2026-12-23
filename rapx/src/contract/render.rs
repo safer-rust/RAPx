@@ -251,7 +251,9 @@ impl<'tcx> Property<'tcx> {
         let kind = self.kind().expect("atom property");
         let args = self.report_args(tcx, struct_def_id, fn_def_id);
         let call = match (kind, args.as_slice()) {
-            (PropertyKind::SplitTransmute, [src, dst]) => format!("{kind:?}([{src}], [{dst}])"),
+            (PropertyKind::SubsliceTransmute, [src, dst]) => {
+                format!("{kind:?}([{src}], [{dst}])")
+            }
             (PropertyKind::Alive, [ptr, lt]) => {
                 format!("{kind:?}({ptr}, '{})", lt.trim_start_matches('\''))
             }

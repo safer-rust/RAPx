@@ -517,22 +517,22 @@ impl<'tcx> VmExecutor<'tcx> {
                     }
                 }
             }
-            PropertyKind::SplitTransmute => {
+            PropertyKind::SubsliceTransmute => {
                 // Anchor the license on the slice's data allocation: the
                 // transmute re-interprets *that* allocation's bytes into the
-                // destination element type, so `check_split_transmute` finds the
+                // destination element type, so `check_subslice_transmute` finds the
                 // license through the receiver slice's provenance.
                 let src = property.try_type_arg_at(0);
                 let dst = property.try_type_arg_at(1);
                 if let (Some(src), Some(dst)) = (src, dst) {
-                    // `SplitTransmute([T], [U])` licenses re-interpretation into
+                    // `SubsliceTransmute([T], [U])` licenses re-interpretation into
                     // the *element* type `U` (the `[U]` slice wrapper unwraps).
                     let dst_elem = match dst.kind_ref() {
                         rustc_middle::ty::TyKind::Slice(e) => *e,
                         _ => dst,
                     };
                     // Find the entry parameter whose pointee slice is `src`
-                    // (e.g. `slice: &[T]` for `SplitTransmute([T], [U])`) and
+                    // (e.g. `slice: &[T]` for `SubsliceTransmute([T], [U])`) and
                     // mark its data allocation.
                     let arg_count = self.frame_body().arg_count;
                     for local_idx in 1..=arg_count {
@@ -543,7 +543,7 @@ impl<'tcx> VmExecutor<'tcx> {
                                 _ => false,
                             };
                             if is_match && let Some(prov) = &val.provenance {
-                                self.content_mut(prov.alloc_id).facts.split_transmute_to =
+                                self.content_mut(prov.alloc_id).facts.subslice_transmute_to =
                                     Some(dst_elem);
                             }
                         }

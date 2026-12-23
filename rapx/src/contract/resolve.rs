@@ -1,9 +1,7 @@
 //! Expression / argument resolution: `syn::Expr` → semantic values.
 //!
-//! The numeric-expression layer is parsed by the pest grammar (`pest.rs`);
-//! everything that still needs rustc's type context or `syn` structure lives
-//! here: places (via `place.rs`), const generics, builtin integer bounds, the
-//! length calls, tag argument types/targets, and `ValidNum` predicates.
+//! Bind safety-tags expressions to rustc places, methods and types.
+use safety_tags::expression::{self, BinOp, Term, UnaryOp};
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -101,33 +99,6 @@ pub(crate) fn parse_len_call<'tcx>(
         Box::new(parse_contract_expr(tcx, def_id, receiver, sp)),
         method,
     )
-}
-
-pub(crate) fn parse_is_empty_call<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    receiver_text: &str,
-    sp: &str,
-) -> ContractExpr<'tcx> {
-    let receiver = syn::parse_str::<Expr>(receiver_text).ok();
-    let method = receiver
-        .as_ref()
-        .and_then(|receiver| resolve_method(tcx, def_id, receiver, "is_empty"));
-    let inner = match receiver_text {
-        "return" => ContractExpr::Place(ContractPlace {
-            base: PlaceBase::Return,
-            projections: Vec::new(),
-        }),
-        s if s.starts_with("Arg_") => s[4..]
-            .parse::<usize>()
-            .map(|index| ContractExpr::Place(ContractPlace::arg(index)))
-            .unwrap_or(ContractExpr::Unknown),
-        _ => receiver
-            .as_ref()
-            .map(|receiver| parse_contract_expr(tcx, def_id, receiver, sp))
-            .unwrap_or(ContractExpr::Unknown),
-    };
-    ContractExpr::IsEmpty(Box::new(inner), method)
 }
 
 /// Resolve an inherent method only when the receiver type selects one definition.
@@ -466,15 +437,8 @@ pub(super) fn bind_comparison<'tcx>(
     expr: &Expr,
     bind: impl Fn(&Expr) -> Result<ContractExpr<'tcx>, String>,
 ) -> Result<NumericPredicate<'tcx>, String> {
-    let Expr::Binary(binary) = expr else {
-        return Err("expected an integer comparison".into());
-    };
-    let op = RelOp::from_binary(&binary.op).ok_or("expected a comparison operator")?;
-    Ok(NumericPredicate::new(
-        bind(&binary.left)?,
-        op,
-        bind(&binary.right)?,
-    ))
+    let (lhs, op, rhs) = expression::comparison(expr).ok_or("expected an integer comparison")?;
+    Ok(NumericPredicate::new(bind(lhs)?, op, bind(rhs)?))
 }
 
 fn parse_numeric_predicate<'tcx>(
@@ -482,30 +446,94 @@ fn parse_numeric_predicate<'tcx>(
     def_id: DefId,
     expr: &Expr,
 ) -> Option<NumericPredicate<'tcx>> {
-    if matches!(expr, Expr::Binary(binary) if RelOp::from_binary(&binary.op).is_some()) {
-        return bind_comparison(expr, |operand| {
-            let term = if matches!(operand, Expr::MethodCall(_)) {
-                parse_contract_expr(tcx, def_id, operand, "predicate")
-            } else {
-                expr_to_pest(tcx, def_id, operand)
-            };
-            if matches!(term, ContractExpr::Unknown) {
-                return Err("unknown predicate operand".into());
-            }
-            Ok(term)
-        })
-        .ok();
+    if let Some(receiver) = expression::not_empty(expr) {
+        let inner = try_numeric(tcx, def_id, receiver)?;
+        let method = resolve_method(tcx, def_id, receiver, "is_empty");
+        return Some(NumericPredicate::new(
+            ContractExpr::IsEmpty(Box::new(inner), method),
+            RelOp::Eq,
+            ContractExpr::Const(0),
+        ));
     }
-    super::pest::parse_predicate_pest(tcx, def_id, &expr.to_token_stream().to_string())
+    bind_comparison(expr, |operand| {
+        try_numeric(tcx, def_id, operand).ok_or_else(|| "unknown predicate operand".into())
+    })
+    .ok()
 }
 
-pub(crate) fn expr_to_pest<'tcx>(
+pub(crate) fn bind_numeric<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     expr: &Expr,
 ) -> ContractExpr<'tcx> {
-    let text = expr.to_token_stream().to_string();
-    super::pest::parse_expr_pest(tcx, def_id, &text)
+    try_numeric(tcx, def_id, expr).unwrap_or(ContractExpr::Unknown)
+}
+
+fn try_numeric<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, expr: &Expr) -> Option<ContractExpr<'tcx>> {
+    use ContractExpr as C;
+    let bind = |e: &Expr| try_numeric(tcx, def_id, e).map(Box::new);
+    Some(match expression::term(expr)? {
+        Term::Const(n) => C::Const(n),
+        Term::Place(place) => match parse_contract_expr(tcx, def_id, place, "contract") {
+            C::Unknown => return None,
+            term => term,
+        },
+        Term::Unary(op, e) => C::Unary { op, expr: bind(e)? },
+        Term::Binary(op, l, r) => C::Binary {
+            op,
+            lhs: bind(l)?,
+            rhs: bind(r)?,
+        },
+        Term::If(cond, t, f) => C::If {
+            cond: Box::new(parse_numeric_predicate(tcx, def_id, cond)?),
+            then_expr: bind(t)?,
+            else_expr: bind(f)?,
+        },
+        Term::SizeOf(id) => C::SizeOf(match_ty_with_ident(tcx, def_id, id.to_string())?),
+        Term::AlignOf(id) => C::AlignOf(match_ty_with_ident(tcx, def_id, id.to_string())?),
+        Term::Len(e) => C::Len(bind(e)?, resolve_method(tcx, def_id, e, "len")),
+        Term::StrongRefCount(ptr, field_path) => C::StrongRefCount {
+            ptr: bind(ptr)?,
+            field_path,
+        },
+        Term::RcOwnerCount(ptr, id) => {
+            let name = id.to_string();
+            let ty = get_adt_self_ty(tcx, def_id)
+                .filter(|ty| {
+                    name == "Self"
+                        || ty
+                            .ty_adt_def()
+                            .is_some_and(|adt| tcx.item_name(adt.did()).as_str() == name)
+                })
+                .or_else(|| match_ty_with_ident(tcx, def_id, name))?;
+            C::RcOwnerCount {
+                ptr: bind(ptr)?,
+                owner: ty.ty_adt_def()?.did(),
+            }
+        }
+        Term::Limit(id, which) => {
+            let ty = resolve_type_name(tcx, def_id, &id.to_string())?;
+            if which == "BITS" {
+                C::Binary {
+                    op: BinOp::Mul,
+                    lhs: Box::new(C::SizeOf(ty)),
+                    rhs: Box::new(C::Const(8)),
+                }
+            } else {
+                let (min, max) = int_type_min_max(tcx, ty)?;
+                if which == "MAX" {
+                    C::Const(max)
+                } else if matches!(ty.kind(), TyKind::Int(_)) {
+                    C::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(C::Const(min)),
+                    }
+                } else {
+                    C::Const(min)
+                }
+            }
+        }
+    })
 }
 
 fn parse_interval_predicates<'tcx>(
@@ -514,129 +542,29 @@ fn parse_interval_predicates<'tcx>(
     value: &Expr,
     range: &Expr,
 ) -> Option<Vec<NumericPredicate<'tcx>>> {
-    match range {
-        Expr::Array(array) if array.elems.len() == 2 => {
-            let mut elems = array.elems.iter();
-            let lower = elems.next().unwrap();
-            let upper = elems.next().unwrap();
-            Some(build_interval_predicates(
-                tcx, def_id, value, lower, true, upper, true,
-            ))
-        }
-        Expr::Lit(expr_lit) => match &expr_lit.lit {
-            Lit::Str(range_lit) => parse_string_interval(tcx, def_id, value, &range_lit.value()),
-            Lit::Int(int_lit) => {
-                // A bare integer `ValidNum(v, n)` is shorthand for the singleton
-                // interval `[n, n]`, i.e. `v == n`.
-                let n = int_lit.base10_parse::<u64>().ok()?;
-                let n_expr = syn::parse_str::<Expr>(&n.to_string()).ok()?;
-                Some(build_interval_predicates(
-                    tcx, def_id, value, &n_expr, true, &n_expr, true,
-                ))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn parse_string_interval<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    value: &Expr,
-    raw_range: &str,
-) -> Option<Vec<NumericPredicate<'tcx>>> {
-    let trimmed = raw_range.trim();
-    if trimmed.len() < 3 {
-        return None;
-    }
-
-    let lower_inclusive = trimmed.starts_with('[');
-    let upper_inclusive = trimmed.ends_with(']');
-    if !(lower_inclusive || trimmed.starts_with('('))
-        || !(upper_inclusive || trimmed.ends_with(')'))
-    {
-        return None;
-    }
-
-    let body = &trimmed[1..trimmed.len() - 1];
-    let (lower_raw, upper_raw) = body.split_once(',')?;
-    let lower_raw = lower_raw.trim();
-    let upper_raw = upper_raw.trim();
-
-    // An unbounded side is written as an empty bound, e.g. `[1,)` (no upper
-    // bound) or `(,5]` (no lower bound). Reject an entirely empty interval.
-    if lower_raw.is_empty() && upper_raw.is_empty() {
-        return None;
-    }
-
-    let value_expr = expr_to_pest(tcx, def_id, value);
+    let interval = expression::interval(range)?;
+    // A generic bound such as Int::MIN may be unresolved at this site.
+    // Keep the obligation with an Unknown operand so the caller must still prove it.
+    let value = bind_numeric(tcx, def_id, value);
     let mut predicates = Vec::with_capacity(2);
-
-    if !lower_raw.is_empty() {
-        let lower = syn::parse_str::<Expr>(lower_raw).ok()?;
+    if let Some((lo, op)) = interval.lower {
         predicates.push(NumericPredicate::new(
-            expr_to_pest(tcx, def_id, &lower),
-            if lower_inclusive {
-                RelOp::Le
-            } else {
-                RelOp::Lt
-            },
-            value_expr.clone(),
+            bind_numeric(tcx, def_id, &lo),
+            op,
+            value.clone(),
         ));
     }
-
-    if !upper_raw.is_empty() {
-        let upper = syn::parse_str::<Expr>(upper_raw).ok()?;
+    if let Some((hi, op)) = interval.upper {
         predicates.push(NumericPredicate::new(
-            value_expr,
-            if upper_inclusive {
-                RelOp::Le
-            } else {
-                RelOp::Lt
-            },
-            expr_to_pest(tcx, def_id, &upper),
+            value,
+            op,
+            bind_numeric(tcx, def_id, &hi),
         ));
     }
-
     Some(predicates)
 }
 
-fn build_interval_predicates<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    value: &Expr,
-    lower: &Expr,
-    lower_inclusive: bool,
-    upper: &Expr,
-    upper_inclusive: bool,
-) -> Vec<NumericPredicate<'tcx>> {
-    let value_expr = expr_to_pest(tcx, def_id, value);
-    let lower_expr = expr_to_pest(tcx, def_id, lower);
-    let upper_expr = expr_to_pest(tcx, def_id, upper);
-    vec![
-        NumericPredicate::new(
-            lower_expr,
-            if lower_inclusive {
-                RelOp::Le
-            } else {
-                RelOp::Lt
-            },
-            value_expr.clone(),
-        ),
-        NumericPredicate::new(
-            value_expr,
-            if upper_inclusive {
-                RelOp::Le
-            } else {
-                RelOp::Lt
-            },
-            upper_expr,
-        ),
-    ]
-}
-
-/// Extract the inner type from `[T]` (the `SplitTransmute([T], [U])` notation),
+/// Extract the inner type from `[T]` (the `SubsliceTransmute([T], [U])` notation),
 /// then resolve it via `parse_type`.  The `[T]` argument arrives as either
 /// `Expr::Array` (JSON path, parsed via `syn::parse_str::<Expr>`) or
 /// `Expr::Verbatim` (source annotation path, where `parse_property_arg`'s
@@ -650,9 +578,9 @@ pub(crate) fn unwrap_array_expr<'tcx>(
     if let Expr::Array(arr) = expr
         && arr.elems.len() == 1
     {
-        return parse_type(tcx, def_id, &arr.elems[0], "SplitTransmute");
+        return parse_type(tcx, def_id, &arr.elems[0], "SubsliceTransmute");
     }
-    let ty = parse_type(tcx, def_id, expr, "SplitTransmute")?;
+    let ty = parse_type(tcx, def_id, expr, "SubsliceTransmute")?;
     match ty.kind_ref() {
         TyKind::Slice(elem) => Some(*elem),
         _ => Some(ty),

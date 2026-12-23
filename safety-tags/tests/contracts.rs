@@ -208,7 +208,7 @@ fn c_string_flag_is_optional_and_checked() {
 fn selected_overload_controls_binding() {
     use safety_tags::spec::Binding;
     for (source, expected) in [
-        ("SplitTransmute([u8], [u32])", Binding::SliceElement),
+        ("SubsliceTransmute([u8], [u32])", Binding::SliceElement),
         ("InBound(p)", Binding::Direct),
         ("InBound(p, T)", Binding::Direct),
         ("InBound(s, i)", Binding::SliceIndex),

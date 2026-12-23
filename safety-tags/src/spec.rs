@@ -1037,7 +1037,7 @@ define_properties! {
         "{0} will not be moved";
 
     /// Each destination-sized chunk of the source is a valid destination value.
-    SplitTransmute(From: Ty, To: Ty) [Binding::SliceElement]
+    SubsliceTransmute(From: Ty, To: Ty) [Binding::SliceElement]
     impl {
         /// A matching allocation contract authorizes this destination. Otherwise
         /// preserve element identity or require nonzero layouts and unrestricted bits.

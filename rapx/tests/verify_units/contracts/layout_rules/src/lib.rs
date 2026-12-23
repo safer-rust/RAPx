@@ -81,7 +81,7 @@ struct WithTail<T: ?Sized> {
     tail: T,
 }
 
-#[rapx::requires(SplitTransmute([T], [u8]))]
+#[rapx::requires(SubsliceTransmute([T], [u8]))]
 unsafe fn expect_split<T: ?Sized>() {}
 
 #[rapx::verify]

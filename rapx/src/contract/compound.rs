@@ -38,184 +38,13 @@ use syn::{
 use super::spec::ArgKind;
 use super::{AtomProperty, ContractExpr, ContractKind, Property, PropertyArg, PropertyKind};
 
-/// A single argument in a compound body: a reference to a formal parameter, or a
-/// literal (kept as source text, re-parsed as `syn::Expr` at expansion time).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum CompoundArg {
-    Param(usize),
-    Lit(String),
-}
+use safety_tags::compound::{self, CompoundArg, CompoundBody, CompoundSpec, find_cycle_in};
 
-/// The body of a compound property: a boolean tree over primitive-property
-/// calls (`Call` leaves), freely nested via `And`/`Or`.  The DSL `&&`/`||`
-/// grammar permits arbitrary nesting (an `And` may contain an `Or` and vice
-/// versa), so this is *not* constrained to DNF; `expand_compound_body`
-/// recurses over whatever shape was parsed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CompoundBody {
-    And(Vec<CompoundBody>),
-    Or(Vec<CompoundBody>),
-    Call { tag: String, args: Vec<CompoundArg> },
-}
-
-/// A parsed compound-property declaration.
-#[derive(Debug, Clone)]
-pub(crate) struct CompoundSpec {
-    pub name: String,
-    pub params: Vec<String>,
-    pub param_tys: Vec<String>,
-    /// Number of leading required parameters; the rest are optional.
-    pub required: usize,
-    pub body: CompoundBody,
-    pub doc: Vec<String>,
-}
-
-/// Parse a source fragment containing block-shaped contract definitions
-/// (`Name(params) { body }`) into a list of `CompoundSpec`s.
-///
-/// This is the format produced by the `pred!` macro and used by the bundled
-/// `assets/*-compound-properties.rs` files:
-///
-/// ```text
-/// MySafeRead(p: Ptr, T: Ty, n: Expr) { NonNull(p) && Align(p, T) && Allocated(p, T, n) }
-/// ```
-///
-/// Each compound may be preceded by `///` doc lines (shown as the human-readable
-/// meaning in reports); `//` comments and blank lines are skipped.  The body
-/// supports `&&` (conjunction) and `||` (disjunction) of `Tag(arg, ...)` calls,
-/// plus `( ... )` grouping for a conjunction used as a single disjunct.
-pub(crate) fn parse_compounds(source: &str) -> Vec<CompoundSpec> {
-    let mut compounds = Vec::new();
-    let mut doc: Vec<String> = Vec::new();
-
-    let mut s = source.trim_start();
-    loop {
-        loop {
-            if let Some(r) = s.strip_prefix("///") {
-                let end = r.find('\n').unwrap_or(r.len());
-                doc.push(r[..end].trim().to_string());
-                s = r[end..].trim_start();
-            } else if let Some(r) = s.strip_prefix("//") {
-                let end = r.find('\n').unwrap_or(r.len());
-                s = r[end..].trim_start();
-            } else {
-                break;
-            }
-        }
-        if s.is_empty() {
-            break;
-        }
-
-        let (Some(mut compound), consumed) = parse_one_compound_block(s) else {
-            let preview: String = s.chars().take(80).collect();
-            rap_error!("failed to parse contract compound near: {preview}");
-            break;
-        };
-        compound.doc = std::mem::take(&mut doc);
-        compounds.push(compound);
-        s = s[consumed..].trim_start();
-    }
-
-    compounds
-}
-
-/// Parse a single leading `Name(p: Ptr, T: Ty, ...) { body }` block from `s`.
-/// Returns the `CompoundSpec` (without doc) and the number of bytes consumed through
-/// the closing `}`.
-///
-/// The block is emitted by the `pred!` proc-macro as a single line of
-/// space-separated tokens, so parameter names and role annotations (`Ptr`,
-/// `Ty`, `Expr`, `Ident`) are split on `:` and `,` after trimming whitespace.
-/// The braces delimit the body, so nested `==`/`<=` inside a `ValidNum`
-/// predicate cannot be confused with a definition separator.
-fn parse_one_compound_block(s: &str) -> (Option<CompoundSpec>, usize) {
-    let Some(open) = s.find('(') else {
-        return (None, 0);
-    };
-    let name = s[..open].trim().to_string();
-    if name.is_empty() {
-        return (None, 0);
-    }
-
-    // Params: match the first `)` — parameter annotations are `ident: ident`,
-    // so they never contain nested parens.
-    let Some(rel_close) = s[open + 1..].find(')') else {
-        return (None, 0);
-    };
-    let close = open + 1 + rel_close;
-    let params_str = &s[open + 1..close];
-
-    let after = s[close + 1..].trim_start();
-    if !after.starts_with('{') {
-        return (None, 0);
-    }
-    let brace_open = s.len() - after.len();
-    let body_start = brace_open + 1;
-
-    let bytes = s.as_bytes();
-    let mut depth = 1usize;
-    let mut j = body_start;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    if depth != 0 {
-        return (None, 0);
-    }
-    let body = s[body_start..j].trim();
-
-    let (params, param_tys, required) = parse_equation_params(params_str);
-    let Some(body_ast) = super::pest::parse_compound_body(body, &params) else {
-        return (None, 0);
-    };
-
-    let compound = CompoundSpec {
-        name,
-        params,
-        param_tys,
-        required,
-        body: body_ast,
-        doc: Vec::new(),
-    };
-    (Some(compound), j + 1)
-}
-
-fn parse_equation_params(params_str: &str) -> (Vec<String>, Vec<String>, usize) {
-    let mut params = Vec::new();
-    let mut param_tys = Vec::new();
-    let mut required = 0usize;
-    let mut seen_optional = false;
-    for seg in params_str.split(',') {
-        let seg = seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let (name, ty) = match seg.split_once(':') {
-            Some((p, ty)) => (p.trim().to_string(), ty.trim().to_string()),
-            None => (seg.to_string(), String::new()),
-        };
-        let (ty, optional) = match ty.strip_suffix('?') {
-            Some(stripped) => (stripped.to_string(), true),
-            None => (ty, false),
-        };
-        if optional {
-            seen_optional = true;
-        } else if !seen_optional {
-            required += 1;
-        }
-        params.push(name);
-        param_tys.push(ty);
-    }
-    (params, param_tys, required)
+fn parse_compounds(source: &str) -> Vec<CompoundSpec> {
+    compound::parse_compounds(source).unwrap_or_else(|err| {
+        rap_error!("failed to parse contract compound: {err}");
+        Vec::new()
+    })
 }
 
 /// Render a `syn::Expr` back to source-like text.  `proc_macro2` stringifies
@@ -255,7 +84,7 @@ fn resolve_arg_string<'tcx>(
             .map(|ty| ty.to_string())
             .unwrap_or_else(|| render_expr_src(expr)),
         "Expr" => {
-            let ce = super::resolve::expr_to_pest(tcx, def_id, expr);
+            let ce = super::resolve::bind_numeric(tcx, def_id, expr);
             super::render::display_expr_user_friendly(&ce, tcx, None, Some(def_id))
         }
         _ => render_expr_src(expr),
@@ -409,7 +238,7 @@ fn unknown_property<'tcx>() -> Property<'tcx> {
 fn builtin_subsumptions_map() -> &'static HashMap<String, CompoundSpec> {
     static BUILTIN: OnceLock<HashMap<String, CompoundSpec>> = OnceLock::new();
     BUILTIN.get_or_init(|| {
-        parse_compounds(include_str!("assets/std-subsumption.rs"))
+        parse_compounds(compound::SUBSUMPTION)
             .into_iter()
             .map(|c| (c.name.clone(), c))
             .collect()
@@ -540,10 +369,10 @@ fn user_compounds_map() -> &'static RwLock<HashMap<CrateNum, HashMap<String, Com
 /// (`user-compound-properties.rs`).
 fn builtin_compounds() -> HashMap<String, CompoundSpec> {
     let mut map = HashMap::new();
-    for compound in parse_compounds(include_str!("assets/std-compound-properties.rs")) {
+    for compound in parse_compounds(compound::STD_PROPERTIES) {
         map.insert(compound.name.clone(), compound);
     }
-    for compound in parse_compounds(include_str!("assets/user-compound-properties.rs")) {
+    for compound in parse_compounds(compound::USER_PROPERTIES) {
         map.insert(compound.name.clone(), compound);
     }
     map
@@ -635,56 +464,6 @@ pub(crate) fn find_compound_cycle(krate: CrateNum, start: &str) -> Option<Vec<St
         }
     }
     find_cycle_in(start, &combined)
-}
-
-fn find_cycle_in(start: &str, table: &HashMap<String, CompoundSpec>) -> Option<Vec<String>> {
-    fn dfs(
-        name: &str,
-        table: &HashMap<String, CompoundSpec>,
-        path: &mut Vec<String>,
-        done: &mut HashSet<String>,
-    ) -> Option<Vec<String>> {
-        if let Some(pos) = path.iter().position(|n| n == name) {
-            let mut cycle: Vec<String> = path[pos..].to_vec();
-            cycle.push(name.to_string());
-            return Some(cycle);
-        }
-        if done.contains(name) {
-            return None;
-        }
-        let compound = table.get(name)?;
-        path.push(name.to_string());
-        for tag in compound_refs(&compound.body) {
-            if let Some(cycle) = dfs(&tag, table, path, done) {
-                return Some(cycle);
-            }
-        }
-        path.pop();
-        done.insert(name.to_string());
-        None
-    }
-
-    let mut path = Vec::new();
-    let mut done = HashSet::new();
-    dfs(start, table, &mut path, &mut done)
-}
-
-/// Collect the tag names referenced by a `CompoundBody`, in left-to-right order.
-fn compound_refs(body: &CompoundBody) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_compound_refs(body, &mut out);
-    out
-}
-
-fn collect_compound_refs(body: &CompoundBody, out: &mut Vec<String>) {
-    match body {
-        CompoundBody::And(parts) | CompoundBody::Or(parts) => {
-            for part in parts {
-                collect_compound_refs(part, out);
-            }
-        }
-        CompoundBody::Call { tag, .. } => out.push(tag.clone()),
-    }
 }
 
 // ── Registration of user-defined compounds ─────────────────────────

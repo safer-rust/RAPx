@@ -567,14 +567,7 @@ fn parse_expr<'tcx>(
                     &call.args[0],
                 )?)),
                 "strong_ref_count" if call.args.len() == 2 => {
-                    use quote::ToTokens;
-                    let field_path = call.args[1]
-                        .to_token_stream()
-                        .to_string()
-                        .replace(' ', "")
-                        .split('.')
-                        .map(str::to_owned)
-                        .collect();
+                    let field_path = safety_tags::expression::field_path(&call.args[1])?;
                     Some(ContractExpr::StrongRefCount {
                         ptr: Box::new(parse_expr(tcx, ty, elem_ty, root, &call.args[0])?),
                         field_path,

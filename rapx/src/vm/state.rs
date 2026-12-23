@@ -131,7 +131,7 @@ pub(crate) enum AllocBoundFact<'tcx> {
 
 /// Per-allocation *content* facts: whether the allocation's contents are
 /// readable (initialized), whether they were asserted to be a valid C string /
-/// UTF-8, and whether they were licensed for `SplitTransmute` re-interpretation.
+/// UTF-8, and whether they were licensed for `SubsliceTransmute` re-interpretation.
 /// These describe the stored bytes/values, so they live on [`MemoryContent`]
 /// next to that data, rather than on [`Allocation`].
 #[derive(Clone, Debug, Default)]
@@ -150,8 +150,8 @@ pub(crate) struct ContentFacts<'tcx> {
     pub cstr_trusted: Vec<(Int, safety_tags::strings::CStrInput<Int>)>,
     /// Byte ranges trusted as UTF-8 by `ValidString` contracts.
     pub utf8_trusted: Vec<(Int, Int)>,
-    /// Destination element type licensed by `SplitTransmute`; `None` grants none.
-    pub split_transmute_to: Option<Ty<'tcx>>,
+    /// Destination element type licensed by `SubsliceTransmute`; `None` grants none.
+    pub subslice_transmute_to: Option<Ty<'tcx>>,
     /// Everything stored here was received by the checked function, so every
     /// value read from here is valid by its type.
     pub received: bool,

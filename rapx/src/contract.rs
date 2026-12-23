@@ -2,7 +2,7 @@
 //!
 //! Inline attributes, embedded JSON, and `pred!`-style compound properties
 //! produce the contract IR defined here. Attribute and JSON arguments are parsed
-//! as `syn` expressions; compound bodies use the pest grammar.
+//! as `syn` expressions, as are compound bodies.
 //! The `safety-tags` crate defines the source syntax and primitive property table.
 //!
 //! `type_invariants` synthesizes properties for known types.
@@ -33,15 +33,14 @@ pub(crate) mod compound;
 pub(crate) mod ensures;
 pub(crate) mod json;
 pub(crate) mod loop_annotations;
-pub(crate) mod pest;
 pub(crate) mod place;
 pub(crate) mod registry;
 pub(crate) mod render;
 pub(crate) mod resolve;
 pub(crate) mod type_invariants;
 
+use safety_tags::syntax;
 pub(crate) use safety_tags::{ContractKind, PropertyKind, is_static_lifetime_ident, spec};
-use safety_tags::{STATIC_LIFETIME_IDENT, syntax};
 
 /// A bound group of properties from one attribute or JSON entry. Its site
 /// carries the information needed to apply it (a premise or a loop location).
@@ -153,25 +152,7 @@ impl ContractPlace {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum BinOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    Min,
-    Max,
-    BitAnd,
-    BitOr,
-    BitXor,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum UnaryOp {
-    Not,
-    Neg,
-}
+pub(crate) use safety_tags::expression::{BinOp, UnaryOp};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ContractExpr<'tcx> {

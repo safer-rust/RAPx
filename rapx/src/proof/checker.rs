@@ -67,7 +67,7 @@ fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         ValidString => PropertyChecker::check_valid_string,
         ValidCString => PropertyChecker::check_valid_cstr,
         ValidTransmute => PropertyChecker::check_valid_transmute,
-        SplitTransmute => PropertyChecker::check_split_transmute,
+        SubsliceTransmute => PropertyChecker::check_subslice_transmute,
         Trait => PropertyChecker::check_trait,
         Size => PropertyChecker::check_size,
         NoPadding => PropertyChecker::check_no_padding,

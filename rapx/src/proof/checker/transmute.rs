@@ -72,7 +72,7 @@ impl PropertyChecker {
         ))
     }
 
-    pub(super) fn check_split_transmute<'tcx>(
+    pub(super) fn check_subslice_transmute<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
@@ -82,21 +82,21 @@ impl PropertyChecker {
         let dst = property.try_type_arg_at(1);
         let src = src.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
         let dst = dst.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
-        // A `SplitTransmute([T], [U])` contract declared by the caller licenses
+        // A `SubsliceTransmute([T], [U])` contract declared by the caller licenses
         // the receiver slice's data allocation to be re-interpreted as `U`.  The
-        // license is anchored to that allocation (`split_transmute_to`), so find
+        // license is anchored to that allocation (`subslice_transmute_to`), so find
         // it through the receiver's provenance.
         let licensed = query
             .args
             .first()
             .map(|op| vm_state.value_of_operand(op))
             .and_then(|receiver| receiver.provenance)
-            .and_then(|prov| vm_state.content(prov.alloc_id).facts.split_transmute_to);
+            .and_then(|prov| vm_state.content(prov.alloc_id).facts.subslice_transmute_to);
         let element = |ty: Ty<'tcx>| match ty.kind_ref() {
             TyKind::Slice(elem) => *elem,
             _ => ty,
         };
-        CheckResult::from_evidence(safety_tags::spec::SplitTransmute::check(
+        CheckResult::from_evidence(safety_tags::spec::SubsliceTransmute::check(
             src.map(element),
             dst.map(element),
             licensed,
@@ -121,7 +121,7 @@ impl PropertyChecker {
     /// Returns true for integer and float types that accept all possible bit patterns
     /// as valid values.  Types like bool, char, and enums have restricted validity.
     /// Tuples and arrays are all-bit-patterns-valid iff every component is, so a
-    /// widening `SplitTransmute` such as `[u8] -> [(usize, usize)]` (used by
+    /// widening `SubsliceTransmute` such as `[u8] -> [(usize, usize)]` (used by
     /// `memrchr`) is recognised.
     pub(super) fn all_bit_patterns_valid(ty: Ty<'_>) -> bool {
         match ty.kind_ref() {

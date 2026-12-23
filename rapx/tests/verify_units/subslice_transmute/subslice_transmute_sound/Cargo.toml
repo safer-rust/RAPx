@@ -1,5 +1,5 @@
 [package]
-name = "split_transmute_unsound"
+name = "subslice_transmute_sound"
 version = "0.1.0"
 edition = "2024"
 

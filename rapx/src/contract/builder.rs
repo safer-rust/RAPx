@@ -110,7 +110,7 @@ impl<'tcx> Property<'tcx> {
                 super::resolve::unwrap_array_expr(tcx, def_id, expr).map(PropertyArg::Ty)
             }
             Ty => super::resolve::parse_type(tcx, def_id, expr, spec.tag).map(PropertyArg::Ty),
-            Value => Some(PropertyArg::Expr(super::resolve::expr_to_pest(
+            Value => Some(PropertyArg::Expr(super::resolve::bind_numeric(
                 tcx, def_id, expr,
             ))),
             Ident => Some(PropertyArg::Ident(access_ident_recursive(expr)?.0)),
@@ -139,10 +139,10 @@ impl<'tcx> Property<'tcx> {
         };
         let mut args = vec![
             super::resolve::parse_target_arg(tcx, def_id, indices),
-            PropertyArg::Expr(super::resolve::expr_to_pest(tcx, def_id, length)),
+            PropertyArg::Expr(super::resolve::bind_numeric(tcx, def_id, length)),
         ];
         if let Some(prefix) = prefix {
-            args.push(PropertyArg::Expr(super::resolve::expr_to_pest(
+            args.push(PropertyArg::Expr(super::resolve::bind_numeric(
                 tcx, def_id, prefix,
             )));
         }
@@ -169,8 +169,8 @@ impl<'tcx> Property<'tcx> {
             );
             return Self::new_simple(PropertyKind::Unknown);
         }
-        let slice = super::resolve::expr_to_pest(tcx, def_id, target_expr);
-        let index = super::resolve::expr_to_pest(tcx, def_id, second_expr);
+        let slice = super::resolve::bind_numeric(tcx, def_id, target_expr);
+        let index = super::resolve::bind_numeric(tcx, def_id, second_expr);
         if matches!(slice, ContractExpr::Unknown) || matches!(index, ContractExpr::Unknown) {
             return Self::new_simple(PropertyKind::Unknown);
         }
@@ -199,14 +199,14 @@ impl<'tcx> Property<'tcx> {
             let target = super::resolve::parse_target_arg(tcx, def_id, array);
             let mut args = vec![
                 target.clone(),
-                PropertyArg::Expr(super::resolve::expr_to_pest(tcx, def_id, prefix)),
+                PropertyArg::Expr(super::resolve::bind_numeric(tcx, def_id, prefix)),
             ];
             match tail {
                 [] => {}
                 [Expr::Index(element)]
                     if super::resolve::parse_target_arg(tcx, def_id, &element.expr) == target =>
                 {
-                    args.push(PropertyArg::Expr(super::resolve::expr_to_pest(
+                    args.push(PropertyArg::Expr(super::resolve::bind_numeric(
                         tcx,
                         def_id,
                         &element.index,

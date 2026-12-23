@@ -76,10 +76,10 @@ fn array_padding_depends_on_presence_of_elements() {
 }
 
 #[test]
-fn split_transmute_checks_licenses_and_element_layouts() {
-    use safety_tags::spec::SplitTransmute;
+fn subslice_transmute_checks_licenses_and_element_layouts() {
+    use safety_tags::spec::SubsliceTransmute;
     let check = |src, dst, license| {
-        SplitTransmute::check(
+        SubsliceTransmute::check(
             src,
             dst,
             license,

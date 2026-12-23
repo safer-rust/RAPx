@@ -332,7 +332,7 @@ pub fn mut_is_aligned_to_ext<T>(p: *mut T, align: usize) -> bool {
 
 /// `<[T]>::align_to`: split a slice into (prefix, aligned U-slice, suffix).
 #[rapx::verify]
-#[rapx::requires(SplitTransmute([T], [U]))]
+#[rapx::requires(SubsliceTransmute([T], [U]))]
 pub unsafe fn align_to_ext<T, U>(slice: &[T]) -> (&[T], &[U], &[T]) {
     if std::mem::size_of::<T>() == 0 || std::mem::size_of::<U>() == 0 {
         return (slice, &[], &[]);
@@ -361,7 +361,7 @@ pub unsafe fn align_to_ext<T, U>(slice: &[T]) -> (&[T], &[U], &[T]) {
 
 /// `<[T]>::align_to_mut`: mutable counterpart of `align_to`.
 #[rapx::verify]
-#[rapx::requires(SplitTransmute([T], [U]))]
+#[rapx::requires(SubsliceTransmute([T], [U]))]
 pub unsafe fn align_to_mut_ext<T, U>(slice: &mut [T]) -> (&mut [T], &mut [U], &mut [T]) {
     if std::mem::size_of::<T>() == 0 || std::mem::size_of::<U>() == 0 {
         return (slice, &mut [], &mut []);

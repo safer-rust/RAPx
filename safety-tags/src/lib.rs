@@ -13,7 +13,10 @@
 //! assert_eq!(spec.forms[0].len(), attr.args.len());
 //! ```
 
+pub mod compound;
+pub mod expression;
 pub mod formula;
+pub mod json;
 pub mod layout;
 pub mod loops;
 pub mod numeric;

@@ -40,10 +40,10 @@ pub trait SliceExt<T> {
     #[rapx::requires(ValidNum(self.len() % N == 0))]
     unsafe fn as_chunks_unchecked_mut_ext<const N: usize>(&mut self) -> &mut [[T; N]];
 
-    #[rapx::requires(SplitTransmute([T], [U]))]
+    #[rapx::requires(SubsliceTransmute([T], [U]))]
     unsafe fn align_to_ext<U>(&self) -> (&[T], &[U], &[T]);
 
-    #[rapx::requires(SplitTransmute([T], [U]))]
+    #[rapx::requires(SubsliceTransmute([T], [U]))]
     unsafe fn align_to_mut_ext<U>(&mut self) -> (&mut [T], &mut [U], &mut [T]);
 
     #[rapx::requires(InBound(self, indices))]

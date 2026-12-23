@@ -4,6 +4,17 @@ This crate defines RAPx safety tags and parses Rust tool attributes on stable
 Rust. It re-exports `pred!` from `safety-tags-macros`. RAPx resolves the parsed names against
 Rust types and MIR, then checks proof obligations.
 
+## Contract sources
+
+[src/spec.rs](src/spec.rs) defines the primitive predicates.
+[assets](assets) contains the standard library API requirements, trait contracts,
+type invariants, compound definitions and subsumption rules.
+[src/json.rs](src/json.rs) loads those JSON databases and normalizes arguments.
+[src/compound.rs](src/compound.rs) parses compound declarations and checks cycles.
+[src/expression.rs](src/expression.rs) reads numeric operations, comparisons and
+intervals directly from Rust syntax trees. For example,
+`ValidNum(n, "[min(a, b), limit)")` means `min(a, b) <= n && n < limit`.
+
 ## Tags and value operations
 
 A tag such as `NonNull(p)` is a predicate and can stand alone in a contract.
@@ -166,12 +177,17 @@ end, `index < capacity` becomes `end <= capacity`.
 
 `NoPadding::fields` and `NoPadding::array` check layouts supplied recursively
 by RAPx. [src/layout.rs](src/layout.rs) defines the representation evidence. An empty array contains no padding bytes.
-`ValidTransmute` requires compatible sizes and representations. For example,
+`ValidTransmute(T, U)` requires equal sizes and every valid representation of a
+single `T` to be valid for `U`. For example,
 every valid `bool` fits in a `u8`, while a `u8` can contain an invalid `bool`.
 Unknown layouts and unsupported representations can leave the result
 undecided. Identity conversions need no concrete layout.
 
-`SplitTransmute::check` recognizes a matching allocation contract, equal
+`SubsliceTransmute([T], [U])` checks the validity of chunks of `size_of::<U>()`
+bytes from a source slice. The element sizes may differ. For example,
+`align_to` can group four `u32` elements into a `Simd<u32, 4>` value.
+Alignment and the handling of prefix and suffix elements are separate obligations.
+`SubsliceTransmute::check` recognizes a matching allocation contract, equal
 element types and matching SIMD lanes. Its general rule requires nonzero
 element sizes and a destination that accepts every bit pattern.
 

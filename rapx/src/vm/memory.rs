@@ -647,7 +647,7 @@ impl<'tcx> VmExecutor<'tcx> {
             content.clear_byte_writes();
             content.facts.cstr_trusted.clear();
             content.facts.utf8_trusted.clear();
-            content.facts.split_transmute_to = None;
+            content.facts.subslice_transmute_to = None;
         }
     }
 

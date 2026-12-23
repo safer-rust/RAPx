@@ -228,7 +228,7 @@ fn intrinsic_coverage_01() {
 fn intrinsic_effects_01() {
     let output = run_with_args("verify_units/vm/intrinsic_effects_01", CMD_VERIFY_TARGETED);
     assert_result_counts(&output, [8, 3, 1]);
-    assert_not_contain(&output, "Numeric expression in \"pest\" could not be resolved");
+    assert_not_contain(&output, "Numeric expression in ");
     assert_function_result(&output, "sound_after_array_fill", "SOUND");
     assert_function_result(&output, "unsound_after_array_fill", "UNSOUND");
     let block = extract_block_after(&output, "function: unknown_after_symbolic_write_bytes");

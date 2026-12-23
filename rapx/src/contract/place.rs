@@ -628,7 +628,7 @@ pub(crate) fn parse_expr_into_local_and_ty<'tcx>(
 }
 
 /// Resolve a place given its base identifier and field-name list directly,
-/// without going through a `syn` expression.  Used by the pest converter.
+/// without going through a `syn` expression.
 pub(crate) fn resolve_place_from_ident<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
