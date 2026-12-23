@@ -237,7 +237,7 @@ impl PropertyChecker {
                 let candidate = u64::try_from(*offset).ok()?.checked_add(1)?;
                 solver.push();
                 solver.assert(&alloc_size.eq(&vm_state.int(candidate)).not());
-                let implied = crate::vm::solver::check(solver) == z3::SatResult::Unsat;
+                let implied = crate::solver::check(solver) == z3::SatResult::Unsat;
                 solver.pop(1).expect("solver scope was pushed");
                 implied.then_some(candidate)
             })
@@ -251,7 +251,7 @@ impl PropertyChecker {
                 solver.push();
                 solver.assert(&byte_pairs[0].1.eq(&vm_state.int(0)));
                 solver.assert(&byte_pairs[1].1.eq(&vm_state.int(0)));
-                let r = crate::vm::solver::check(solver);
+                let r = crate::solver::check(solver);
                 solver.pop(1).expect("solver scope was pushed");
                 if r == z3::SatResult::Sat {
                     return Some(CheckResult::Failed);

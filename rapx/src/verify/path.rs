@@ -39,6 +39,7 @@ use crate::contract::{
     PropertyKind,
     loop_annotations::{self, LoopAnnotationKind, LoopAnnotations},
 };
+use crate::solver::with_solver_context;
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
@@ -46,7 +47,6 @@ use crate::verify::{
         LoopPlan, LoopProofMode, LoopProofStatuses, exact_ranges, prove_loop_contracts,
     },
 };
-use crate::vm::solver::with_solver_context;
 
 /// Instantiated MIR bodies for direct generic callees.
 pub(crate) type CalleeBodies<'tcx> = FxHashMap<DefId, &'tcx Body<'tcx>>;

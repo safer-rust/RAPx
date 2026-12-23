@@ -125,7 +125,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let disjoint = Bool::or(&[bytes.eq(&zero), a_end.le(&b_start), b_end.le(&a_start)]);
         solver.push();
         solver.assert(Bool::and(&[within, disjoint]).not());
-        if super::solver::check(&solver) != z3::SatResult::Unsat {
+        if crate::solver::check(&solver) != z3::SatResult::Unsat {
             return Err("Mem exchange could not prove that both chunk ranges fit and are disjoint");
         }
         solver.pop(1).expect("Mem exchange solver scope was pushed");
@@ -166,7 +166,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let proves = |condition: Bool| {
             solver.push();
             solver.assert(condition.not());
-            let proved = super::solver::check(&solver) == z3::SatResult::Unsat;
+            let proved = crate::solver::check(&solver) == z3::SatResult::Unsat;
             solver.pop(1).expect("Mem exchange solver scope was pushed");
             proved
         };

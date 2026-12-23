@@ -5,6 +5,7 @@ pub mod dataflow;
 pub mod heap_ownership;
 pub mod path;
 pub mod points_to;
+pub(crate) mod recursive;
 pub mod safety_flow;
 pub mod scan;
 

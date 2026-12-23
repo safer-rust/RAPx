@@ -14,7 +14,7 @@ use crate::{
     compat::{FxHashSet, GenericArgsRef},
     contract::{
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
-        PropertyArg, PropertyKind, RelOp, UnaryOp,
+        PropertyArg, PropertyKind, UnaryOp,
         annotation::{instantiate_alive_regions, instantiated_invariants},
         ensures::get_call_ensures,
         place::{
@@ -28,7 +28,6 @@ use crate::{
     util::mir_utils,
     vm::{
         ByteOrder,
-        integer::boost_integer_eq,
         liveness::fn_arg_ty,
         state::{
             AllocBoundFact, AllocId, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
@@ -888,7 +887,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Bool> {
         let lhs = self.eval_contract_expr_simple(&pred.lhs)?;
         let rhs = self.eval_contract_expr_simple(&pred.rhs)?;
-        Some(self.contract_relop_bool(pred.op, &lhs, &rhs))
+        Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
     }
 
     /// Set non_null invariant on the target value.
@@ -1192,7 +1191,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Bool> {
         let lhs = self.eval_pointee_expr(alloc_id, view_ty, &pred.lhs)?;
         let rhs = self.eval_pointee_expr(alloc_id, view_ty, &pred.rhs)?;
-        Some(self.contract_relop_bool(pred.op, &lhs, &rhs))
+        Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
     }
 
     /// Evaluate a numeric `ContractExpr` against a pointee allocation.
@@ -1810,9 +1809,6 @@ impl<'tcx> VmExecutor<'tcx> {
     /// use it, so the same expression gives the same term on both sides.
     pub(crate) fn contract_binary_term(&self, op: BinOp, left: &Int, right: &Int) -> Option<Int> {
         match op {
-            BinOp::Add => Some(Int::add(&[left, right])),
-            BinOp::Sub => Some(Int::sub(&[left, right])),
-            BinOp::Mul => Some(Int::mul(&[left, right])),
             BinOp::Div | BinOp::Rem => {
                 if !self.path_implies(&right.eq(&self.int(0)).not()) {
                     return None;
@@ -1823,9 +1819,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 Some(Int::sub(&[left, &Int::mul(&[&quotient, right])]))
             }
-            BinOp::Min => Some(left.le(right).ite(left, right)),
-            BinOp::Max => Some(left.ge(right).ite(left, right)),
-            _ => None,
+            _ => crate::solver::numeric::arithmetic(op, left, right),
         }
     }
 
@@ -1833,17 +1827,6 @@ impl<'tcx> VmExecutor<'tcx> {
         match op {
             UnaryOp::Not => value.eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
             UnaryOp::Neg => Int::sub(&[&self.int(0), value]),
-        }
-    }
-
-    pub(crate) fn contract_relop_bool(&self, op: RelOp, left: &Int, right: &Int) -> Bool {
-        match op {
-            RelOp::Eq => boost_integer_eq(left, right),
-            RelOp::Ne => boost_integer_eq(left, right).not(),
-            RelOp::Le => left.le(right),
-            RelOp::Lt => left.lt(right),
-            RelOp::Ge => left.ge(right),
-            RelOp::Gt => left.gt(right),
         }
     }
 

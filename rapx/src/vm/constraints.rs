@@ -27,6 +27,8 @@ pub(crate) struct Constraints<'tcx> {
     pub(crate) symbolic_disjoint_indices: Vec<Bool>,
     /// Quantified bounds for the elements of symbolic index arrays.
     pub(crate) symbolic_index_bounds: Vec<Bool>,
+    /// Session-wide templates only. Concrete bindings stay on this path.
+    pub(super) recursive: Option<super::recursive::SummaryCache>,
     /// Path-scoped term provenance caches used to keep expressions compact.
     pub(crate) term_caches: TermCaches<'tcx>,
 }
@@ -40,8 +42,6 @@ pub(crate) struct Constraints<'tcx> {
 /// independent — they share only the path-scoped, monotonic lifetime.
 #[derive(Default, Clone)]
 pub(crate) struct TermCaches<'tcx> {
-    /// Proved scalar templates keyed by definition and CTFE vs runtime MIR.
-    pub(super) recursive: FxHashMap<(rustc_hir::def_id::DefId, bool), Vec<super::recursive::Fact>>,
     /// Shared symbolic `sizeof_T` term for each generic type.
     pub(crate) sizes: FxHashMap<Ty<'tcx>, Int>,
     /// Positive size terms already proved on this path. Assertions only accumulate.
@@ -131,7 +131,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if deferred.is_empty() {
             return;
         }
-        let referenced = super::solver::referenced_terms(solver);
+        let referenced = crate::solver::referenced_terms(solver);
         for (alloc, align) in deferred {
             if referenced
                 .as_ref()
@@ -173,7 +173,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     pub(crate) fn path_implies(&self, condition: &Bool) -> bool {
-        self.path_implies_with(condition, super::solver::check)
+        self.path_implies_with(condition, crate::solver::check)
     }
 
     pub(super) fn path_implies_with(

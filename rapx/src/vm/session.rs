@@ -8,7 +8,7 @@ use rustc_middle::{
 
 use crate::{compat::FxHashSet, contract::Property, util::mir_scan};
 
-use super::{VmExecutor, constructor_policy::ConstructorMirMode};
+use super::{VmExecutor, constructor_policy::ConstructorMirMode, recursive::SummaryCache};
 
 /// Whether replay retains the selected unwind cleanup successor of a call.
 #[derive(Clone, Copy)]
@@ -22,6 +22,16 @@ pub(crate) enum CleanupPolicy {
 pub(crate) struct ExecutionPolicy {
     pub constructors: ConstructorMirMode,
     pub memory_events: bool,
+    pub recursive_summaries: bool,
+}
+
+impl ExecutionPolicy {
+    /// Numerical proofs can replace pure recursive calls with proven facts.
+    pub(crate) const PROOF: Self = Self {
+        constructors: ConstructorMirMode::Default,
+        memory_events: false,
+        recursive_summaries: true,
+    };
 }
 
 /// One target and Z3 context. Caches associated with a session must never be
@@ -31,6 +41,7 @@ pub(crate) struct VmSession<'tcx> {
     target: DefId,
     body: Option<&'tcx Body<'tcx>>,
     policy: ExecutionPolicy,
+    recursive: Option<SummaryCache>,
     mutable_statics: FxHashSet<DefId>,
 }
 
@@ -56,6 +67,7 @@ impl<'tcx> VmSession<'tcx> {
             target,
             body,
             policy,
+            recursive: policy.recursive_summaries.then(SummaryCache::default),
             mutable_statics: statics.definitions,
         }
     }
@@ -64,6 +76,7 @@ impl<'tcx> VmSession<'tcx> {
     /// assumption modeling remains visible in the returned state's status.
     pub(crate) fn initial_state(&self, entry_facts: &[Property<'tcx>]) -> VmExecutor<'tcx> {
         let mut state = VmExecutor::new(self.tcx, self.target, self.body, self.policy.constructors);
+        state.path_state.constraints.recursive = self.recursive.clone();
         if self.policy.memory_events {
             state.enable_memory_events();
         }

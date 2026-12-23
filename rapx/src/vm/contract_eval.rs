@@ -40,7 +40,7 @@ impl<'tcx> VmExecutor<'tcx> {
             } => {
                 let left = self.eval_contract_tree(&cond.lhs, query)?;
                 let right = self.eval_contract_tree(&cond.rhs, query)?;
-                let condition = self.contract_relop_bool(cond.op, &left, &right);
+                let condition = crate::solver::numeric::compare(cond.op, &left, &right);
                 match condition.simplify().as_bool() {
                     Some(true) => self.eval_contract_tree(then_expr, query),
                     Some(false) => self.eval_contract_tree(else_expr, query),

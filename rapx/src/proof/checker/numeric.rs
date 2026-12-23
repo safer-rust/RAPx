@@ -57,7 +57,7 @@ impl PropertyChecker {
                 } else {
                     pred.op
                 };
-                conjuncts.push(vm_state.contract_relop_bool(op, &lhs, &rhs));
+                conjuncts.push(crate::solver::numeric::compare(op, &lhs, &rhs));
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.lhs);
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.rhs);
                 self.inject_int_range_axioms(vm_state, &solver, Some(query), &pred.lhs);
@@ -72,7 +72,7 @@ impl PropertyChecker {
         let parts: Vec<_> = disjuncts.iter().collect();
         let condition = Bool::or(&parts);
         solver.assert(&condition.not());
-        Some(match crate::vm::solver::check(&solver) {
+        Some(match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -135,7 +135,7 @@ impl PropertyChecker {
         {
             solver.push();
             solver.assert(&layout.in_range(&value.z3_term).not());
-            let result = match crate::vm::solver::check(&solver) {
+            let result = match crate::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -185,7 +185,7 @@ impl PropertyChecker {
         vm_state.assert_all(&solver);
         let invalid_lanes: Vec<_> = invalid.iter().collect();
         solver.assert(&Bool::or(&invalid_lanes));
-        match crate::vm::solver::check(&solver) {
+        match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -239,7 +239,7 @@ impl PropertyChecker {
         } else {
             pred.op
         };
-        let condition = vm_state.contract_relop_bool(op, &lhs, &rhs).simplify();
+        let condition = crate::solver::numeric::compare(op, &lhs, &rhs).simplify();
         if condition.as_bool() == Some(true) {
             return Some(CheckResult::ProvedByRule);
         }
@@ -256,7 +256,7 @@ impl PropertyChecker {
         self.inject_int_range_axioms(vm_state, solver, query, &pred.lhs);
         self.inject_int_range_axioms(vm_state, solver, query, &pred.rhs);
         solver.assert(&condition.not());
-        let r0 = crate::vm::solver::check(solver);
+        let r0 = crate::solver::check(solver);
         let mut unknown_reason =
             (r0 == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
         let mut r = match r0 {
@@ -276,7 +276,7 @@ impl PropertyChecker {
             self.inject_int_range_axioms(vm_state, &bv_solver, query, &pred.lhs);
             self.inject_int_range_axioms(vm_state, &bv_solver, query, &pred.rhs);
             bv_solver.assert(&condition.not());
-            r = match crate::vm::solver::check_original(&bv_solver) {
+            r = match crate::solver::check_original(&bv_solver) {
                 SatResult::Unsat => Some(CheckResult::ProvedBySmt),
                 SatResult::Sat => Some(CheckResult::Failed),
                 SatResult::Unknown => {

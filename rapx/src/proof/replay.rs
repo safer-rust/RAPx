@@ -11,7 +11,6 @@ use crate::contract::Property;
 use crate::limit::{VM_CACHE_MAX_ENTRIES, VM_PREFIX_STRIDE};
 use crate::vm::{
     VmExecutor,
-    constructor_policy::ConstructorMirMode,
     outcome::ExecutionOutcome,
     prefix_cache::{PrefixItemKey as GoalItemKey, PrefixStateCache, item_keys},
     session::{CleanupPolicy, ExecutionPolicy, VmSession},
@@ -63,15 +62,7 @@ impl<'tcx> CachedGoal<'tcx> {
 impl<'tcx> VmCache<'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, target: DefId, body: Option<&'tcx Body<'tcx>>) -> Self {
         Self {
-            session: VmSession::new(
-                tcx,
-                target,
-                body,
-                ExecutionPolicy {
-                    constructors: ConstructorMirMode::Default,
-                    memory_events: false,
-                },
-            ),
+            session: VmSession::new(tcx, target, body, ExecutionPolicy::PROOF),
             prefixes: PrefixStateCache::new(),
             states: FxHashMap::default(),
         }

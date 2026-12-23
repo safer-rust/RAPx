@@ -2,8 +2,8 @@
 //!
 //! Extract paths, slice retained MIR, and check checkpoints, invariants, and postconditions.
 
+use crate::solver::with_solver_context;
 use crate::verify::replay::VmCache;
-use crate::vm::solver::with_solver_context;
 
 mod proof;
 mod range;

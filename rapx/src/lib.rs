@@ -14,6 +14,7 @@ pub(crate) mod graphs;
 pub(crate) mod limit;
 pub(crate) mod preprocess;
 pub(crate) mod proof;
+pub(crate) mod solver;
 pub mod target_filter;
 pub(crate) mod verify;
 pub(crate) mod vm;

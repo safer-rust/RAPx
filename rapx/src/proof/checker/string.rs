@@ -17,12 +17,10 @@ impl PropertyChecker {
         if let Some(value) = term.simplify().as_u64() {
             return Some(value);
         }
-        let value = crate::vm::solver::model(solver)?
-            .eval(term, true)?
-            .as_u64()?;
+        let value = crate::solver::model(solver)?.eval(term, true)?.as_u64()?;
         solver.push();
         solver.assert(&term.eq(&Int::from_u64(value)).not());
-        let unique = crate::vm::solver::check(solver) == SatResult::Unsat;
+        let unique = crate::solver::check(solver) == SatResult::Unsat;
         solver.pop(1).expect("solver scope was pushed");
         unique.then_some(value)
     }
@@ -57,7 +55,7 @@ impl PropertyChecker {
         };
 
         // Inconsistent VM constraints would make every counterexample query unsatisfiable.
-        match crate::vm::solver::check(solver) {
+        match crate::solver::check(solver) {
             SatResult::Sat => self.smt_check(solver, &valid.not()),
             SatResult::Unsat => CheckResult::Unknown(UnknownReason::Unimplemented),
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),

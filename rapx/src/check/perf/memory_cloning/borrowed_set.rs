@@ -15,12 +15,9 @@ use crate::proof::{
 use crate::{
     compat::MirTerminatorExt as _,
     def_ids::other_api::{self, BorrowedStringSetApi as Api},
+    solver::with_solver_context,
     util::resolve,
-    vm::{
-        constructor_policy::ConstructorMirMode,
-        session::{ExecutionPolicy, VmSession},
-        solver::with_solver_context,
-    },
+    vm::session::{ExecutionPolicy, VmSession},
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -232,16 +229,7 @@ pub(super) fn prove<'tcx>(
     }
 
     with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-        let vm = VmSession::new(
-            tcx,
-            caller,
-            None,
-            ExecutionPolicy {
-                constructors: ConstructorMirMode::Default,
-                memory_events: false,
-            },
-        )
-        .initial_state(&[]);
+        let vm = VmSession::new(tcx, caller, None, ExecutionPolicy::PROOF).initial_state(&[]);
         let checks = PropertyCache::default();
         let source = vm.value_of_operand(&Operand::Copy(Place::from(Local::from_usize(1))));
         // The grammar above never permits mutating this source or handing it

@@ -169,7 +169,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 } else {
                     solver.assert(&bound.not());
                 }
-                if crate::vm::solver::check(&solver) != SatResult::Unsat {
+                if crate::solver::check(&solver) != SatResult::Unsat {
                     return None;
                 }
                 let source = state.local_value(slice)?.provenance.as_ref()?;

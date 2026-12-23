@@ -5,6 +5,7 @@ use crate::analysis::path::default::PathAnalyzer;
 use crate::check::target::{CheckTargetCollector, is_ownership_release_call};
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt};
 use crate::def_ids::{diagnostic_api, type_ids};
+use crate::solver::with_solver_context;
 use crate::target_filter::TargetFilter;
 use crate::util::resolve::resolve_callee_def_id;
 use crate::vm::{
@@ -12,7 +13,6 @@ use crate::vm::{
     constructor_policy::ConstructorMirMode,
     outcome::ExecutionStatus,
     session::{CleanupPolicy, ExecutionPolicy, VmSession},
-    solver::with_solver_context,
     state::AllocId,
 };
 use rustc_hir::def_id::DefId;
@@ -91,6 +91,7 @@ fn analyze_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Vec<Span>> {
             ExecutionPolicy {
                 constructors: ConstructorMirMode::Expand,
                 memory_events: false,
+                recursive_summaries: false,
             },
         )
         .initial_state(&[]);

@@ -227,7 +227,7 @@ impl PropertyChecker {
         } else {
             let reachability = z3::Solver::new();
             vm_state.assert_path_constraints(&reachability);
-            let result = crate::vm::solver::check(&reachability);
+            let result = crate::solver::check(&reachability);
             if result != z3::SatResult::Unknown {
                 cache.reachability.set(Some(result));
             }

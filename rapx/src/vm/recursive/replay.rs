@@ -1,7 +1,8 @@
 //! Replay one invocation with independent symbolic arguments. Inline static
 //! calls until the cycle returns to the root. Only that edge may use induction.
 
-use super::{ReturnPath, VmExecutor, VmValue, solver};
+use super::{ReturnPath, VmExecutor, VmValue};
+use crate::solver;
 use crate::{
     compat::MirTerminatorExt as _,
     limit::{PATH_LIMIT, verify_budget_expired},
@@ -50,13 +51,10 @@ impl<'tcx> Path<'tcx> {
         let vm = &mut self.vm;
         for stmt in &body.basic_blocks[block].statements {
             let StatementKind::Assign(assign) = &stmt.kind else {
-                match stmt.kind {
-                    StatementKind::StorageLive(_)
-                    | StatementKind::StorageDead(_)
-                    | StatementKind::ConstEvalCounter
-                    | StatementKind::Nop => continue,
-                    _ => return None,
+                if super::bookkeeping(stmt) {
+                    continue;
                 }
+                return None;
             };
             let (place, rhs) = &**assign;
             let dest = place.as_local()?;
@@ -65,12 +63,12 @@ impl<'tcx> Path<'tcx> {
                 Rvalue::Use(op, ..) if scalar(op) => {}
                 Rvalue::BinaryOp(op, args) if scalar(&args.0) && scalar(&args.1) => match op {
                     BinOp::Rem | BinOp::Div => {
-                        let divisor = term(vm, &args.1)?;
+                        let divisor = vm.value_of_operand(&args.1).z3_term;
                         if !vm.path_implies_with(&divisor.gt(0), solver::check_range_probe) {
                             return None;
                         }
                         if *op == BinOp::Rem {
-                            rem = Some((term(vm, &args.0)?, divisor));
+                            rem = Some((vm.value_of_operand(&args.0).z3_term, divisor));
                         }
                     }
                     BinOp::Eq
@@ -104,26 +102,13 @@ impl<'tcx> Path<'tcx> {
     }
 }
 
-fn scalar_locals<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
-    let ty = body.return_ty();
-    body.local_decls.iter().all(|d| {
-        d.ty == ty
-            || d.ty == tcx.types.bool
-            || matches!(d.ty.kind(), TyKind::Tuple(fields)
-                if fields.len() == 2 && fields[0] == ty && fields[1] == tcx.types.bool)
-    })
-}
-
 pub(super) fn collect<'tcx>(
     tcx: TyCtxt<'tcx>,
     id: DefId,
     body: &'tcx Body<'tcx>,
-    ctfe: bool,
+    mut body_of: impl FnMut(DefId) -> Option<&'tcx Body<'tcx>>,
 ) -> Option<(Vec<Int>, Vec<ReturnPath>)> {
     let ty = body.return_ty();
-    if !scalar_locals(tcx, body) {
-        return None;
-    }
     let mut vm = VmExecutor::new(tcx, id, Some(body), Default::default());
     let inputs: Vec<_> = body
         .args_iter()
@@ -207,11 +192,8 @@ pub(super) fn collect<'tcx>(
                     {
                         return None;
                     }
-                    let body = super::scalar_body(tcx, callee, ctfe)?;
-                    if body.return_ty() != ty
-                        || body.arg_count != args.len()
-                        || !scalar_locals(tcx, body)
-                    {
+                    let body = body_of(callee)?;
+                    if body.arg_count != args.len() {
                         return None;
                     }
                     let caller = vm.enter_frame(

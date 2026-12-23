@@ -5,8 +5,8 @@ use crate::{
     compat::MirTerminatorExt as _,
     def_ids::other_api,
     proof::query::prove_predicate,
+    solver::with_solver_context,
     util::resolve,
-    vm::solver::with_solver_context,
 };
 use annotate_snippets::Level;
 use rustc_hir::def_id::DefId;

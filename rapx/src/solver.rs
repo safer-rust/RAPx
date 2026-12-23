@@ -1,4 +1,6 @@
-//! Solver strategies for VM and property queries.
+//! Shared Z3 context and solver strategies for analysis and verification.
+
+pub(crate) mod numeric;
 
 use std::cell::Cell;
 
@@ -65,8 +67,8 @@ fn check_original_with_arithmetic(solver: &Solver, limit_gomory_cuts: bool) -> S
     }
 }
 
-/// Bound the optional proof that machine arithmetic cannot wrap.
-pub(super) fn check_range_probe(solver: &Solver) -> SatResult {
+/// Bound optional arithmetic proofs and individual induction queries.
+pub(crate) fn check_range_probe(solver: &Solver) -> SatResult {
     let timeout = verify_smt_timeout_ms()
         .unwrap_or(crate::limit::Z3_RANGE_PROBE_TIMEOUT_MS)
         .min(crate::limit::Z3_RANGE_PROBE_TIMEOUT_MS);
@@ -163,7 +165,7 @@ fn check_with_fallback(solver: &Solver, fallback: impl FnOnce(&Solver) -> SatRes
 }
 
 /// Collect ground applications once. A binder prevents ground-only optimizations.
-pub(super) fn referenced_terms(solver: &Solver) -> Option<FxHashSet<Dynamic>> {
+pub(crate) fn referenced_terms(solver: &Solver) -> Option<FxHashSet<Dynamic>> {
     let mut seen = FxHashSet::default();
     let mut pending: Vec<_> = solver
         .get_assertions()

@@ -258,7 +258,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
             let solver = Solver::new();
             state.assert_path_constraints(&solver);
-            match crate::vm::solver::check(&solver) {
+            match crate::solver::check(&solver) {
                 SatResult::Unsat => continue,
                 SatResult::Unknown => return None,
                 SatResult::Sat => {}

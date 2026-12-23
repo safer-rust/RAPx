@@ -92,7 +92,7 @@ impl PropertyChecker {
             address_wrong
         };
         solver.assert(&wrong);
-        match crate::vm::solver::check(&solver) {
+        match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat
                 if actual.z3_term == base.z3_term
@@ -277,7 +277,7 @@ impl PropertyChecker {
                 solver.assert(&size.gt(&vm_state.int(0)));
             }
             vm_state.assert_query_constraints(&solver);
-            let r = match crate::vm::solver::check(&solver) {
+            let r = match crate::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -310,7 +310,7 @@ impl PropertyChecker {
                 .unwrap_or_else(|| vm_state.int(1));
             solver.assert(&access.le(&field_size).not());
             vm_state.assert_query_constraints(&solver);
-            let r = match crate::vm::solver::check(&solver) {
+            let r = match crate::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -361,7 +361,7 @@ impl PropertyChecker {
 
         solver.assert(&negated);
         vm_state.assert_query_constraints(&solver);
-        let sat_result = crate::vm::solver::check(&solver);
+        let sat_result = crate::solver::check(&solver);
         let r = match sat_result {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat if fallback_for_generic => {
@@ -558,7 +558,7 @@ impl PropertyChecker {
             index_val.z3_term.lt(&len)
         };
         solver.assert(&valid.not());
-        let r = match crate::vm::solver::check(solver) {
+        let r = match crate::solver::check(solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -682,7 +682,7 @@ impl PropertyChecker {
             }
         }
         solver.assert(&overlap);
-        match crate::vm::solver::check(&solver) {
+        match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
@@ -746,7 +746,7 @@ impl PropertyChecker {
         let solver = Solver::new();
         vm_state.assert_overlap_query(&solver);
         solver.assert(&Bool::or(&overlaps.iter().collect::<Vec<_>>()));
-        match crate::vm::solver::check(&solver) {
+        match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
             SatResult::Sat => CheckResult::Failed,
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),

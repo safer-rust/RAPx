@@ -5,6 +5,7 @@ use crate::check::safedrop::bug_records::{BugRecords, BugType, LocalSpot, TyBug}
 use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::def_ids::type_ids;
+use crate::solver::with_solver_context;
 use crate::util::source::{get_filename, get_name};
 use crate::vm::{
     RelevantItem, VmExecutor,
@@ -13,7 +14,6 @@ use crate::vm::{
     outcome::{ExecutionOutcome, ExecutionStatus},
     prefix_cache::{PrefixItemKey, PrefixStateCache},
     session::{CleanupPolicy, ExecutionPolicy, VmSession},
-    solver::with_solver_context,
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::def_id::DefId;
@@ -174,6 +174,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
             ExecutionPolicy {
                 constructors: ConstructorMirMode::InvariantFirst,
                 memory_events: true,
+                recursive_summaries: false,
             },
         );
         let body = tcx.optimized_mir(def_id);

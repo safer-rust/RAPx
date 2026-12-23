@@ -129,7 +129,7 @@ impl<'tcx> FunctionVerifier<'_, 'tcx> {
             for p in &predicates {
                 let lhs = vm.eval_contract_expr_simple(&p.lhs)?;
                 let rhs = vm.eval_contract_expr_simple(&p.rhs)?;
-                vm.push_path_constraint(vm.contract_relop_bool(p.op, &lhs, &rhs));
+                vm.push_path_constraint(crate::solver::numeric::compare(p.op, &lhs, &rhs));
             }
             states.push(vm);
         }
@@ -146,7 +146,7 @@ impl<'tcx> FunctionVerifier<'_, 'tcx> {
         let feasible = outcome.states().iter().any(|vm| {
             let solver = Solver::new();
             vm.assert_query_constraints(&solver);
-            crate::vm::solver::check(&solver) == SatResult::Sat
+            crate::solver::check(&solver) == SatResult::Sat
         });
         feasible.then(|| CachedGoal::new(outcome.into()))
     }

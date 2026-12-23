@@ -73,6 +73,7 @@ fn states_before_block<'tcx>(
             ExecutionPolicy {
                 constructors: ConstructorMirMode::Expand,
                 memory_events: false,
+                recursive_summaries: false,
             },
         )
         .initial_state(&[]);
@@ -145,7 +146,7 @@ fn edge_is_unreachable<'tcx>(
                 }
                 let solver = Solver::new();
                 state.assert_path_constraints(&solver);
-                if crate::vm::solver::check(&solver) != SatResult::Unsat {
+                if crate::solver::check(&solver) != SatResult::Unsat {
                     return false;
                 }
             }
@@ -405,7 +406,7 @@ pub(super) fn report(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
         reached.extend(path.iter().copied());
     }
 
-    crate::vm::solver::with_solver_context(Some(DESLOPIFY_BOGUS_Z3_TIMEOUT_MS), || {
+    crate::solver::with_solver_context(Some(DESLOPIFY_BOGUS_Z3_TIMEOUT_MS), || {
         let mut prefix_cache = FxHashMap::default();
         let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
         let mut impossible_edges = FxHashSet::default();

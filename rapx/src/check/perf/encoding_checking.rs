@@ -6,8 +6,9 @@ use crate::{
     contract::{ContractExpr, ContractPlace, Property, PropertyArg, PropertyKind},
     def_ids::other_api,
     proof::query::prove_property,
+    solver::with_solver_context,
     util::resolve,
-    vm::{query_context::QueryContext, solver::with_solver_context},
+    vm::query_context::QueryContext,
 };
 use annotate_snippets::Level;
 use rustc_hir::def_id::DefId;

@@ -4,6 +4,7 @@
 //! including negative signed values. Bit vectors are local to bitwise operations.
 
 use super::state::VmExecutor;
+use crate::solver::numeric::unsigned_bitvector;
 use crate::util::mir_utils;
 use rustc_abi::VariantIdx;
 use rustc_middle::{
@@ -151,13 +152,6 @@ impl IntLayout {
     }
 }
 
-fn unsigned_bitvector(value: &Int) -> Option<BV> {
-    if value.decl().kind() != DeclKind::Bv2int {
-        return None;
-    }
-    value.nth_child(0)?.as_bv()
-}
-
 /// Recognize nonnegative Z3 integer terms without a solver query.
 /// Covers nonnegative literals, unsigned BV-to-Int conversions, modulo by a
 /// positive literal, and sums, products, or branches built from such terms.
@@ -188,22 +182,6 @@ pub(crate) fn boost_known_nonnegative(value: &Int, depth: usize) -> bool {
             child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))
         }),
         _ => false,
-    }
-}
-
-/// A zero test on an unsigned BV-to-Int conversion is a BV equality. Keeping
-/// it in BV avoids introducing integer arithmetic for a bitwise result.
-pub(crate) fn boost_integer_eq(lhs: &Int, rhs: &Int) -> Bool {
-    let bv = if rhs.as_u64() == Some(0) {
-        unsigned_bitvector(lhs)
-    } else if lhs.as_u64() == Some(0) {
-        unsigned_bitvector(rhs)
-    } else {
-        None
-    };
-    match bv {
-        Some(bits) => bits.eq(&BV::from_u64(0, bits.get_size())),
-        None => lhs.eq(rhs),
     }
 }
 
@@ -326,7 +304,7 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         // Keeping the unwrapped term is optional. If proving its range is
         // expensive, use the exact modular expression.
-        if self.path_implies_with(&layout.in_range(raw), super::solver::check_range_probe) {
+        if self.path_implies_with(&layout.in_range(raw), crate::solver::check_range_probe) {
             return raw.clone();
         }
         layout.wrap(raw)

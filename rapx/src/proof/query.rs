@@ -42,7 +42,7 @@ pub(crate) fn unsupported_reason(diagnostics: &Diagnostics) -> UnknownReason {
 pub(crate) fn check_negated(solver: &Solver, negated: &Bool) -> CheckResult {
     solver.push();
     solver.assert(negated);
-    let result = match crate::vm::solver::check(solver) {
+    let result = match crate::solver::check(solver) {
         SatResult::Unsat => CheckResult::ProvedBySmt,
         SatResult::Sat => CheckResult::Failed,
         SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
@@ -105,7 +105,7 @@ fn reachable_solver(
     let solver = Solver::new();
     state.assert_path_constraints(&solver);
     let reachable = cache.reachability.get().unwrap_or_else(|| {
-        let result = crate::vm::solver::check(&solver);
+        let result = crate::solver::check(&solver);
         if result != SatResult::Unknown {
             cache.reachability.set(Some(result));
         }

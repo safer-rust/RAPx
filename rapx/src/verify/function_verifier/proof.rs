@@ -562,7 +562,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                                 true
                             }),
                     };
-                    match crate::vm::solver::check_inline(&solver) {
+                    match crate::solver::check_inline(&solver) {
                         z3::SatResult::Unsat => {}
                         z3::SatResult::Sat
                             if state.execution_status()

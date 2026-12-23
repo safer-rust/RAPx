@@ -2,7 +2,7 @@
 //! chunk identity, including initialization and provenance. No typed value is
 //! reconstructed from its bytes. Partial writes must not use this model.
 
-use crate::vm::solver;
+use crate::solver;
 use z3::{
     SatResult, Solver, Sort,
     ast::{Array, Bool, Int},

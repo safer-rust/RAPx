@@ -39,7 +39,7 @@ pub trait CallGraphAnalysis: Analysis {
 /// A cycle must traverse at least one edge. A cycle below the root is not enough.
 pub(crate) fn has_static_cycle<'tcx>(
     root: DefId,
-    body_of: impl Fn(DefId) -> Option<&'tcx rustc_middle::mir::Body<'tcx>>,
+    mut body_of: impl FnMut(DefId) -> Option<&'tcx rustc_middle::mir::Body<'tcx>>,
 ) -> bool {
     use crate::compat::{FxHashSet, MirTerminatorExt as _};
     use rustc_middle::mir::TerminatorKind;

@@ -148,7 +148,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         // Reject contradictory annotations without treating the path as dead.
         // Include the typed domains of the havoc values and the entry facts.
-        match super::solver::check(&solver) {
+        match crate::solver::check(&solver) {
             z3::SatResult::Sat => {
                 for condition in conditions {
                     self.push_path_constraint(condition);
@@ -164,7 +164,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             z3::SatResult::Unsat => {
                 // An already infeasible prefix can legitimately be omitted.
-                if solver.pop(1).is_err() || super::solver::check(&solver) != z3::SatResult::Unsat {
+                if solver.pop(1).is_err() || crate::solver::check(&solver) != z3::SatResult::Unsat {
                     self.record_unsupported_effect("inconsistent loop contract");
                 }
             }
@@ -258,7 +258,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 let solver = z3::Solver::new();
                 branch.assert_path_constraints(&solver);
-                if super::solver::check(&solver) == z3::SatResult::Unsat {
+                if crate::solver::check(&solver) == z3::SatResult::Unsat {
                     continue;
                 }
                 for location in &exit.result.statements {

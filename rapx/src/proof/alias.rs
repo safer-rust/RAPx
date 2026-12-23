@@ -357,7 +357,7 @@ fn byte_ranges_may_overlap<'tcx>(
     let solver = z3::Solver::new();
     vm_state.assert_overlap_query(&solver);
     solver.assert(&ranges_overlap(vm_state, a, a_size, b, b_size));
-    match crate::vm::solver::check(&solver) {
+    match crate::solver::check(&solver) {
         z3::SatResult::Unsat => Some(false),
         z3::SatResult::Sat => Some(true),
         z3::SatResult::Unknown => None,

@@ -464,6 +464,7 @@ include!("suites/verify_units/layout.rs");
 include!("suites/verify_units/strings.rs");
 include!("suites/verify_units/mir_and_calls.rs");
 include!("suites/verify_units/loop_repeat.rs");
+include!("suites/verify_units/recursive.rs");
 include!("suites/verify_units/contracts_and_calls.rs");
 include!("suites/verify_units/ensures.rs");
 include!("suites/verify_units/target_selection.rs");

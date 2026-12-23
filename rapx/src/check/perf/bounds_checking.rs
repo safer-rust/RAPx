@@ -17,7 +17,7 @@ use crate::{
     check::perf::{PerfCheck, report::PerfReport},
     compat::MirTerminatorExt as _,
     proof::query::prove_predicate,
-    vm::solver::with_solver_context,
+    solver::with_solver_context,
 };
 
 pub(super) struct BoundsCheck {

@@ -30,7 +30,6 @@ mod recursive;
 mod relevant_item;
 pub(crate) mod session;
 mod slice;
-pub(crate) mod solver;
 pub(crate) mod state;
 mod value;
 pub(crate) use contract::call_arg_binding;

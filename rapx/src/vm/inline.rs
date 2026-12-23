@@ -48,7 +48,7 @@ impl<'tcx> VmExecutor<'tcx> {
             // The shared tactic pipeline creates new solvers with separate budgets.
             solver.check()
         } else {
-            super::solver::check_inline(&solver)
+            crate::solver::check_inline(&solver)
         }
     }
 
@@ -270,7 +270,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let solver = Solver::new();
         self.assert_all(&solver);
         solver.assert(&coverage.not());
-        if super::solver::check(&solver) != SatResult::Unsat {
+        if crate::solver::check(&solver) != SatResult::Unsat {
             return None;
         }
         let mut result = None;
@@ -1000,7 +1000,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 TerminatorKind::Return => {
                     let solver = Solver::new();
                     state.assert_all(&solver);
-                    if super::solver::check(&solver) == SatResult::Sat {
+                    if crate::solver::check(&solver) == SatResult::Sat {
                         for id in candidates {
                             if state.allocation_needs_write(*id) {
                                 found.insert(*id);

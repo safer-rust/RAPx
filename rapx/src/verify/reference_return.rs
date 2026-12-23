@@ -23,6 +23,7 @@ use crate::{
         type_invariants::{has_unmodeled_return_array_invariants, held_references},
     },
     limit::{TargetTimeBudget, Z3_TIMEOUT_MS},
+    solver::with_solver_context,
     util::mir_utils,
     verify::{
         loops::contract::{
@@ -31,10 +32,7 @@ use crate::{
         },
         target::FunctionTarget,
     },
-    vm::{
-        liveness::{fn_arg_ty, fn_return_ty, region_outlives},
-        solver::with_solver_context,
-    },
+    vm::liveness::{fn_arg_ty, fn_return_ty, region_outlives},
 };
 
 pub(super) fn forward_reference_array<'tcx>(

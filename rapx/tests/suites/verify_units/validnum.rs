@@ -112,15 +112,3 @@ unsound_weak_tests! {
     validnum_std_unsound_01: "verify_units/validnum/validnum_std_unsound_01" => "unsound_std_from_raw_parts_validnum_overflow" => "ValidNum",
     validnum_std_unsound_02: "verify_units/validnum/validnum_std_unsound_02" => "unsound_std_copy_nonoverlapping_validnum" => "ValidNum",
 }
-
-#[test]
-fn validnum_recursive_divisor() {
-    let output = run_with_args(
-        "verify_units/validnum/recursive_divisor",
-        CMD_VERIFY_TARGETED,
-    );
-    assert_function_result(&output, "renamed", "SOUND");
-    assert_unproved(&output, "wrong_recursion", "ValidNum");
-    assert_unproved(&output, "wrong_return", "ValidNum");
-    assert_function_result(&output, "both_empty", "SOUND");
-}

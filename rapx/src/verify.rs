@@ -4,8 +4,8 @@
 //! targets and contracts, extract SCC-aware paths, slice them backward, execute
 //! the relevant MIR symbolically, and discharge each property with Z3.
 
+use crate::solver::with_solver_context;
 use crate::verify::replay::VmCache;
-use crate::vm::solver::with_solver_context;
 
 mod checkpoint;
 mod conditional_ensures;
