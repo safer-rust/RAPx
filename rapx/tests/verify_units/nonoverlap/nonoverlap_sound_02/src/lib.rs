@@ -29,13 +29,13 @@ pub fn sound_symbolic_disjoint_copy(data: &mut [u32; 4], n: usize) {
     }
 }
 
-#[rapx::invariant(NonOverlap(first, UnwrapIfSome(second), u16, 1))]
+#[rapx::invariant(NonOverlap(first, unwrap_if_some(second), u16, 1))]
 pub struct PointerPair {
     first: *const u8,
     second: Option<NonNull<u8>>,
 }
 
-#[rapx::requires(NonOverlap(pair.first, UnwrapIfSome(pair.second), u16, bytes / 2))]
+#[rapx::requires(NonOverlap(pair.first, unwrap_if_some(pair.second), u16, bytes / 2))]
 unsafe fn check_ranges(pair: &PointerPair, bytes: usize) {
     let _ = (pair, bytes);
 }

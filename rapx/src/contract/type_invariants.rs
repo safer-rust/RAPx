@@ -21,8 +21,8 @@ use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
 use syn::{Expr, Member};
 
 use crate::contract::{
-    BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase, Property,
-    PropertyArg, PropertyKind, RelOp,
+    BinOp, ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
+    PropertyKind,
     annotation::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
     json::{AnyItem, JsonProperty, get_std_type_invariants},
     place,
@@ -413,45 +413,51 @@ fn instantiate_entry<'tcx>(
     entry: &JsonProperty,
 ) -> Option<Property<'tcx>> {
     let spec = spec::find_spec(&entry.tag)?;
-    let form = spec
-        .forms
-        .iter()
-        .find(|form| form.len() == entry.args.len())?;
     let expressions: Vec<Expr> = entry
         .args
         .iter()
         .map(|arg| syn::parse_str(&arg.replace("$self", "self").replace("$elem", "__elem")).ok())
         .collect::<Option<_>>()?;
-    let args = if spec.kind == PropertyKind::ValidNum {
-        let [Expr::Binary(binary)] = expressions.as_slice() else {
+    let form = spec
+        .select_call(&expressions, |expr, role| match role {
+            ArgKind::Ty => parse_type(tcx, elem_ty, expr).is_some(),
+            ArgKind::Expr => parse_type(tcx, elem_ty, expr).is_none(),
+            ArgKind::Target => true,
+            ArgKind::Lifetime | ArgKind::Ident | ArgKind::Bool(_) => false,
+        })
+        .ok()?;
+    let args = if spec.kind.binding(form) == spec::Binding::SliceIndex {
+        let [slice, index] = expressions.as_slice() else {
             return None;
         };
-        let op = match binary.op {
-            syn::BinOp::Eq(_) => RelOp::Eq,
-            syn::BinOp::Ne(_) => RelOp::Ne,
-            syn::BinOp::Lt(_) => RelOp::Lt,
-            syn::BinOp::Le(_) => RelOp::Le,
-            syn::BinOp::Gt(_) => RelOp::Gt,
-            syn::BinOp::Ge(_) => RelOp::Ge,
-            _ => return None,
-        };
-        vec![PropertyArg::Predicates(vec![NumericPredicate::new(
-            parse_expr(tcx, ty, elem_ty, root, &binary.left)?,
-            op,
-            parse_expr(tcx, ty, elem_ty, root, &binary.right)?,
-        )])]
-    } else {
-        expressions
+        vec![PropertyArg::Expr(ContractExpr::IndexAccess {
+            slice: Box::new(parse_expr(tcx, ty, elem_ty, root, slice)?),
+            index: Box::new(parse_expr(tcx, ty, elem_ty, root, index)?),
+        })]
+    } else if spec.kind == PropertyKind::ValidNum {
+        let predicates = expressions
             .iter()
-            .zip(form.iter())
-            .map(|(expr, kind)| match kind {
-                ArgKind::Target | ArgKind::Expr => {
-                    Some(PropertyArg::Expr(parse_expr(tcx, ty, elem_ty, root, expr)?))
-                }
-                ArgKind::Ty => Some(PropertyArg::Ty(parse_type(tcx, elem_ty, expr)?)),
-                ArgKind::Ident => None,
+            .map(|expr| {
+                super::resolve::bind_comparison(expr, |operand| {
+                    parse_expr(tcx, ty, elem_ty, root, operand)
+                        .ok_or_else(|| "unknown invariant operand".into())
+                })
+                .ok()
             })
-            .collect::<Option<Vec<_>>>()?
+            .collect::<Option<Vec<_>>>()?;
+        vec![PropertyArg::Predicates(predicates)]
+    } else {
+        Property::bind_positional(spec, form, &expressions, |kind, expr| match kind {
+            ArgKind::Target | ArgKind::Expr => {
+                Some(PropertyArg::Expr(parse_expr(tcx, ty, elem_ty, root, expr)?))
+            }
+            ArgKind::Ty => Some(PropertyArg::Ty(parse_type(tcx, elem_ty, expr)?)),
+            ArgKind::Ident if spec.kind == PropertyKind::Size => {
+                let Expr::Path(path) = expr else { return None };
+                Some(PropertyArg::Ident(path.path.get_ident()?.to_string()))
+            }
+            _ => None,
+        })?
     };
     let mut property = Property::new_atom(spec.kind, args);
     property.set_contract_kind(spec.contract_kind);

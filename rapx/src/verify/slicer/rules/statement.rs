@@ -107,7 +107,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
         // A write into a `[u8; N]`/`[u8]` buffer (e.g. `box [a, b, 0]`'s element
         // store `((*_8).1).0 = [a, b, 0]`) must be kept even when it is not
         // *value*-relevant to the property: the forward VM records these stores
-        // as per-byte values, and `ValidCStr`/`ValidString` reason over them.
+        // as per-byte values, and `ValidCString`/`ValidString` reason over them.
         // The backward def-use graph is place-level (it cannot follow the
         // `Box`/`Vec` → buffer indirection), so this structural keep is what
         // preserves the byte-level dataflow.

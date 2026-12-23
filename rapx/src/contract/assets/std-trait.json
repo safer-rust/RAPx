@@ -290,7 +290,7 @@
   "core::slice::GetDisjointMutIndex": {
     "supertrait_methods": {
       "core::clone::Clone::clone": {
-        "ensures": ["return = Mem(self)@fn_entry"]
+        "ensures": ["return = mem(self)@fn_entry"]
       }
     },
     "methods": {

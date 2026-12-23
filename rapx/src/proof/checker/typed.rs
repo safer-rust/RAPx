@@ -7,7 +7,7 @@
 use crate::analysis::dataflow::call_write;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg};
+use crate::contract::{PlaceBase, Property, PropertyArg};
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -15,6 +15,7 @@ use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::ty::{Ty, TyKind};
+use safety_tags::spec::{Allocated, Size, Typed};
 use z3::{SatResult, Solver, ast::Ast};
 
 use super::PropertyChecker;
@@ -46,7 +47,7 @@ impl PropertyChecker {
                 size.as_u64(),
                 access.as_u64(),
             ) {
-                if off.saturating_add(access_val) > size_val {
+                if !Allocated::covers_at(size_val, off, access_val) {
                     return CheckResult::Failed;
                 }
             }
@@ -100,27 +101,19 @@ impl PropertyChecker {
                             elem_ty = resolved;
                         }
                     }
-                    if elem_ty == expected_ty {
-                        return CheckResult::ProvedByRule;
-                    }
-                    if value
-                        .provenance
-                        .as_ref()
-                        .is_some_and(|prov| prov.offset.simplify().as_u64() == Some(0))
-                        && value.facts.init
-                        && vm_state.content(alloc_id).facts.written_pointee_ty == Some(expected_ty)
-                    {
-                        return CheckResult::ProvedByRule;
-                    }
-                    // An allocation of `T` elements is also "typed" when
-                    // accessed through a slice/array pointer `[T]`/`[T; N]`
-                    // (a slice is just N contiguous `T` elements, e.g. a `u8`
-                    // buffer reinterpreted as `[u8]` by `slice_from_raw_parts`).
-                    let expected_elem = match expected_ty.kind_ref() {
-                        TyKind::Slice(e) | TyKind::Array(e, _) => *e,
-                        _ => expected_ty,
+                    let initialized_write = Typed::written_at_base(
+                        value.facts.init,
+                        value
+                            .provenance
+                            .as_ref()
+                            .and_then(|prov| prov.offset.simplify().as_u64()),
+                        vm_state.content(alloc_id).facts.written_pointee_ty,
+                    );
+                    let sequence_element = match expected_ty.kind_ref() {
+                        TyKind::Slice(e) | TyKind::Array(e, _) => Some(*e),
+                        _ => None,
                     };
-                    if elem_ty == expected_elem {
+                    if Typed::direct(elem_ty, expected_ty, sequence_element, initialized_write) {
                         return CheckResult::ProvedByRule;
                     }
                     if let TyKind::Adt(adt_def, substs) = elem_ty.kind()
@@ -280,76 +273,73 @@ impl PropertyChecker {
         let resolved_ty = vm_state.instantiate_callsite_ty(query, ty);
 
         match property.args().last() {
-            Some(PropertyArg::Ident(id)) if id == "sized" => {
-                // A generic `T: Sized` may still be zero-sized; check its instantiated type when available.
-                if self.is_generic_ty(resolved_ty) {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                }
-                match vm_state.known_size_of_ty(resolved_ty) {
-                    Some(0) => CheckResult::Failed,
-                    Some(_) => CheckResult::ProvedByRule,
+            Some(PropertyArg::Ident(id)) => {
+                let bytes = if self.is_generic_ty(resolved_ty) {
+                    None
+                } else {
+                    vm_state.known_size_of_ty(resolved_ty)
+                };
+                let dynamic = matches!(
+                    resolved_ty.kind(),
+                    TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
+                );
+                match Size::keyword(id, bytes, dynamic) {
+                    Some(true) => CheckResult::ProvedByRule,
+                    Some(false) => CheckResult::Failed,
                     None => CheckResult::Unknown(UnknownReason::Unimplemented),
                 }
             }
-            Some(PropertyArg::Ident(id)) if id == "unsized" => match ty.kind() {
-                TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..) => CheckResult::ProvedByRule,
-                _ => CheckResult::Unknown(UnknownReason::Unimplemented),
-            },
-            Some(PropertyArg::Expr(ContractExpr::Const(c)))
-            | Some(PropertyArg::ForEach(ContractExpr::Const(c))) => {
-                let ty = resolved_ty;
-                let known_size = (!self.is_generic_ty(ty))
-                    .then(|| vm_state.known_size_of_ty(ty))
-                    .flatten();
-                if known_size.is_none() {
-                    let Ok(expected) = u64::try_from(*c) else {
-                        return CheckResult::Unknown(UnknownReason::Unimplemented);
-                    };
-                    if let TyKind::Adt(adt, args) = ty.kind_ref()
-                        && adt.is_struct()
-                        && adt.non_enum_variant().fields.iter().any(|field| {
-                            let field_ty = mir_utils::field_ty(vm_state.tcx, field, args);
-                            vm_state
-                                .known_size_of_ty(field_ty)
-                                .is_some_and(|size| size > expected)
-                        })
-                    {
-                        // A struct must hold each of its fields.
-                        return CheckResult::Failed;
-                    }
-                    // A generic type, or an unknown layout such as `[T; N]`,
-                    // is compared through its symbolic size.
-                    let size = if self.is_generic_ty(ty) {
-                        vm_state.cached_size(ty).cloned()
+            Some(arg @ (PropertyArg::Expr(_) | PropertyArg::ForEach(_))) => {
+                let Some(expected) = self.resolve_arg_term(vm_state, query, arg) else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
+                // A cached symbolic layout must still fit every known field.
+                // Rule out impossible sizes before sending a disjunction to SMT.
+                if let TyKind::Adt(adt, args) = resolved_ty.kind_ref()
+                    && adt.is_struct()
+                    && let Some(bytes) = expected.simplify().as_u64()
+                    && vm_state.known_size_of_ty(resolved_ty).is_none()
+                    && !Size::fits_fields(
+                        bytes,
+                        adt.non_enum_variant().fields.iter().map(|field| {
+                            vm_state.known_size_of_ty(mir_utils::field_ty(
+                                vm_state.tcx,
+                                field,
+                                args,
+                            ))
+                        }),
+                    )
+                {
+                    return CheckResult::Failed;
+                }
+                let Some(actual) = vm_state.contract_type_size(resolved_ty) else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
+                let equal = Size::bytes(vm_state, &actual, &expected);
+                if let Some(matches) = equal.simplify().as_bool() {
+                    return if matches {
+                        CheckResult::ProvedByRule
                     } else {
-                        Some(vm_state.size_sym_read(ty))
-                    };
-                    let Some(size) = size else {
-                        return CheckResult::Unknown(UnknownReason::Unimplemented);
-                    };
-                    let equal = size.eq(&vm_state.int(expected));
-                    let solver = Solver::new();
-                    vm_state.assert_all(&solver);
-                    solver.push();
-                    solver.assert(&equal.not());
-                    let proved = crate::solver::check(&solver);
-                    solver.pop(1).expect("solver scope was pushed");
-                    if proved == SatResult::Unsat {
-                        return CheckResult::ProvedBySmt;
-                    }
-                    solver.assert(&equal);
-                    return match crate::solver::check(&solver) {
-                        SatResult::Unsat => CheckResult::Failed,
-                        SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
-                        SatResult::Unknown => {
-                            CheckResult::Unknown(UnknownReason::from_solver(&solver))
-                        }
+                        CheckResult::Failed
                     };
                 }
-                if known_size.is_some_and(|size| size as u128 == *c) {
-                    CheckResult::ProvedByRule
-                } else {
-                    CheckResult::Failed
+
+                // A symbolic size may satisfy both branches. Only a forced
+                // mismatch rules out this alternative of a guarded contract.
+                let solver = Solver::new();
+                vm_state.assert_all(&solver);
+                solver.push();
+                solver.assert(&equal.not());
+                let proved = crate::solver::check(&solver);
+                solver.pop(1).expect("solver scope was pushed");
+                if proved == SatResult::Unsat {
+                    return CheckResult::ProvedBySmt;
+                }
+                solver.assert(&equal);
+                match crate::solver::check(&solver) {
+                    SatResult::Unsat => CheckResult::Failed,
+                    SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
+                    SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
                 }
             }
             _ => CheckResult::Unknown(UnknownReason::Unimplemented),
@@ -391,31 +381,30 @@ impl PropertyChecker {
             | TyKind::Ref(..)
             | TyKind::FnPtr(..)
             | TyKind::Never => Some(true),
-            TyKind::Array(elem, _) => self.type_has_no_padding(vm_state, *elem),
-            TyKind::Tuple(elems) => {
-                let mut sum = 0u64;
-                for elem in *elems {
-                    match self.type_has_no_padding(vm_state, elem) {
-                        Some(true) => sum += vm_state.size_of_ty(elem),
-                        Some(false) => return Some(false),
-                        None => return None,
-                    }
-                }
-                Some(vm_state.size_of_ty(ty) == sum)
+            TyKind::Array(elem, len) => {
+                safety_tags::spec::NoPadding::array(len.try_to_target_usize(tcx), || {
+                    self.type_has_no_padding(vm_state, *elem)
+                })
             }
-            TyKind::Adt(adt_def, substs) if !adt_def.is_enum() && !adt_def.is_union() => {
-                let variant = adt_def.non_enum_variant();
-                let mut sum = 0u64;
-                for field_def in variant.fields.iter() {
-                    let field_ty: Ty<'tcx> = mir_utils::field_ty(tcx, field_def, substs);
-                    match self.type_has_no_padding(vm_state, field_ty) {
-                        Some(true) => sum += vm_state.size_of_ty(field_ty),
-                        Some(false) => return Some(false),
-                        None => return None,
-                    }
-                }
-                Some(vm_state.size_of_ty(ty) == sum)
-            }
+            TyKind::Tuple(elems) => safety_tags::spec::NoPadding::fields(
+                vm_state.known_size_of_ty(ty),
+                elems.iter().map(|elem| {
+                    (
+                        vm_state.known_size_of_ty(elem),
+                        self.type_has_no_padding(vm_state, elem),
+                    )
+                }),
+            ),
+            TyKind::Adt(adt, args) if adt.is_struct() => safety_tags::spec::NoPadding::fields(
+                vm_state.known_size_of_ty(ty),
+                adt.non_enum_variant().fields.iter().map(|field| {
+                    let elem = mir_utils::field_ty(tcx, field, args);
+                    (
+                        vm_state.known_size_of_ty(elem),
+                        self.type_has_no_padding(vm_state, elem),
+                    )
+                }),
+            ),
             _ => None,
         }
     }

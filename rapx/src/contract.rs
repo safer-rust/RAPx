@@ -3,6 +3,7 @@
 //! Inline attributes, embedded JSON, and `pred!`-style compound properties
 //! produce the contract IR defined here. Attribute and JSON arguments are parsed
 //! as `syn` expressions; compound bodies use the pest grammar.
+//! The `safety-tags` crate defines the source syntax and primitive property table.
 //!
 //! `type_invariants` synthesizes properties for known types.
 //!
@@ -37,9 +38,10 @@ pub(crate) mod place;
 pub(crate) mod registry;
 pub(crate) mod render;
 pub(crate) mod resolve;
-pub(crate) mod spec;
-mod syntax;
 pub(crate) mod type_invariants;
+
+pub(crate) use safety_tags::{ContractKind, PropertyKind, is_static_lifetime_ident, spec};
+use safety_tags::{STATIC_LIFETIME_IDENT, syntax};
 
 /// A bound group of properties from one attribute or JSON entry. Its site
 /// carries the information needed to apply it (a premise or a loop location).
@@ -54,16 +56,6 @@ use rustc_middle::{
     mir::Local,
     ty::{Region, Ty},
 };
-
-/// The `Ident` a contract uses for the `'static` lifetime. `'static` is a Rust
-/// keyword, so after the leading `'` is stripped it cannot be a plain ident
-/// token; the attribute and JSON parsers map it to this name.
-pub(crate) const STATIC_LIFETIME_IDENT: &str = "static_lifetime";
-
-/// Whether a contract lifetime ident is the keyword-safe `'static` placeholder.
-pub(crate) fn is_static_lifetime_ident(name: &str) -> bool {
-    name == STATIC_LIFETIME_IDENT
-}
 
 /// The root of a contract place: a function's return value, an argument, or a
 /// raw MIR local.  `Return` ⇔ `Local(0)`; `Arg(n)` ⇔ `Local(n + 1)`.
@@ -89,7 +81,7 @@ impl PlaceBase {
 }
 
 /// A step into a place, from the base down to the value a contract talks
-/// about (written as `x.field`, `Deref(x)`, `UnwrapIfSome(x)`, or `Iter(x)` in the DSL).
+/// about (written as `x.field`, `mem(x)`, `unwrap_if_some(x)`, or `iter(x)` in the DSL).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ContractProjection {
     /// Select a struct/tuple field by index; its type is derived when needed.
@@ -102,7 +94,7 @@ pub(crate) enum ContractProjection {
         variant_name: String,
         field_index: usize,
     },
-    /// Treat `Iter(x)` as a per-element projection.
+    /// Treat `iter(x)` as a per-element projection.
     ForEach,
 }
 
@@ -229,15 +221,7 @@ pub(crate) enum ContractExpr<'tcx> {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RelOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
+pub(crate) use safety_tags::numeric::RelOp;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NumericPredicate<'tcx> {
@@ -250,62 +234,6 @@ impl<'tcx> NumericPredicate<'tcx> {
     pub(crate) fn new(lhs: ContractExpr<'tcx>, op: RelOp, rhs: ContractExpr<'tcx>) -> Self {
         Self { lhs, op, rhs }
     }
-}
-
-/// The vocabulary of safety predicates a contract can assert.
-///
-/// Each kind's meaning and accepted argument shapes are declared in
-/// `spec::SPECS` (the single source of truth); this enum only names the kinds.
-/// A few kinds carry extra semantics: `Null` is the guard branch of
-/// `any(Null(p), …)` (proved when `p` is null), and `Owning` asserts
-/// `ownership(*p) = none` (psp IV.1 in primitive-sp.md).  The kinds `Unwrap`,
-/// `Pinned`, `Opened` and `Unreachable` are declared but not yet verified (the
-/// checker returns `Unknown`), and `NonVolatile` is assumed satisfied (the VM
-/// does not model volatile access).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PropertyKind {
-    Align,
-    Size,
-    NoPadding,
-    NonNull,
-    Allocated,
-    InBound,
-    IndexInBound,
-    IndicesDisjoint,
-    IndicesInBound,
-    SliceOffset,
-    NonOverlap,
-    NonOverlapPrefix,
-    ValidNum,
-    ValidString,
-    ValidCStr,
-    Init,
-    /// Mem(dst, lo..hi) == Mem(src, lo..hi)@loop_entry.
-    /// Only the source memory is frozen. Both bounds use the current loop head.
-    Mem,
-    Unwrap,
-    Typed,
-    Owning,
-    PtrFrom,
-    Alias,
-    /// VM write check synthesized from MIR and call effects, not a contract tag.
-    WriteAccess,
-    Alive,
-    Pinned,
-    NonVolatile,
-    Opened,
-    Null,
-    Trait,
-    Unreachable,
-    ValidTransmute,
-    SplitTransmute,
-    ContainNoType,
-    NoRawPtr,
-    NoInternalMut,
-    UniInternalMut,
-    AtomicUpdate,
-    RefSend,
-    Unknown,
 }
 
 /// One argument of a predicate call — what the property is applied to.
@@ -321,6 +249,8 @@ pub(crate) enum PropertyArg<'tcx> {
     Predicates(Vec<NumericPredicate<'tcx>>),
     /// A name: lifetime, allocator, trait (e.g. `Copy`), or `sized`/`unsized`.
     Ident(String),
+    /// A boolean flag with its declared name for diagnostics.
+    Bool(&'static str, bool),
     /// Resolved lifetime region (e.g. `'a` in `Alive(p, 'a)`).
     Region(Region<'tcx>),
 }
@@ -332,14 +262,6 @@ impl<'tcx> PropertyArg<'tcx> {
             _ => None,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ContractKind {
-    Precond,
-    Hazard,
-    Option_,
-    Postcond,
 }
 
 /// Display metadata for a property expanded from a compound property
@@ -458,6 +380,16 @@ impl<'tcx> Property<'tcx> {
             Property::Atom(a) => &a.args,
             Property::And(_) | Property::Or(_) => &[],
         }
+    }
+
+    pub(crate) fn cstr_input<N>(
+        &self,
+        length: impl FnOnce(&PropertyArg<'tcx>) -> Option<N>,
+    ) -> Option<safety_tags::strings::CStrInput<N>> {
+        safety_tags::spec::ValidCString::input(self.args(), length, |arg| match arg {
+            PropertyArg::Bool("with_nul", flag) => Some(*flag),
+            _ => None,
+        })
     }
 
     pub(crate) fn try_type_arg_at(&self, index: usize) -> Option<Ty<'tcx>> {

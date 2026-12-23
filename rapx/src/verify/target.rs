@@ -1547,7 +1547,7 @@ impl<'tcx> PrepareTargets<'tcx> {
             rap_info!("  ensures (implementor must satisfy):");
             for method in inherited {
                 rap_info!(
-                    "    fn {}: return = Mem(self)@fn_entry",
+                    "    fn {}: return = mem(self)@fn_entry",
                     self.tcx.def_path_str(method)
                 );
             }

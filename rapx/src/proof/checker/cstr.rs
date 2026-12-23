@@ -1,78 +1,35 @@
-//! ValidCStr property checking for the symbolic VM.
+//! ValidCString property checking for the symbolic VM.
 
-use crate::compat::MirTerminatorExt as _;
-use rustc_middle::{
-    mir::{Body, Local, Operand, Rvalue, StatementKind, TerminatorKind},
-    ty::TyCtxt,
-};
+use rustc_middle::mir::{Local, Operand};
+use safety_tags::{spec::ValidCString, strings::CStrMode};
 use z3::{
     Solver,
     ast::{Ast, Bool, Int},
 };
 
-use crate::analysis::dataflow::pointer_flow::return_traces_first_arg;
-use crate::compat::FxHashMap;
-use crate::contract::{ContractExpr, Property, PropertyArg};
+use crate::contract::{ContractExpr, PlaceBase, Property};
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::mir_utils::{self, dep_callee_def_id};
+use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, VmExecutor};
 
 use super::PropertyChecker;
 
-/// The root local of the query's first argument, when it is a plain
-/// `Copy`/`Move` operand with no projection.
-fn first_arg_local<'tcx>(query: &QueryContext<'tcx>) -> Option<Local> {
-    query.args.first().and_then(|op| match op {
+/// Only use MIR bytes from the operand named by the contract.
+fn target_local(query: &QueryContext<'_>, property: &Property<'_>) -> Option<Local> {
+    let index = match property.args().first()?.expr()? {
+        ContractExpr::Const(index) => usize::try_from(*index).ok()?,
+        ContractExpr::Place(place) if place.projections.is_empty() => match place.base {
+            PlaceBase::Arg(index) => index,
+            PlaceBase::Local(_) => return Some(place.base.to_local()),
+            PlaceBase::Return => return query.destination,
+        },
+        _ => return None,
+    };
+    match query.args.get(index)? {
         Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => Some(p.local),
         _ => None,
-    })
-}
-
-/// Build a `local -> source` map for `Use`/`Cast`/`Ref`/`RawPtr`/`CopyForDeref`
-/// assignments and `as_ptr` calls.
-fn body_parents<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> FxHashMap<Local, Local> {
-    let mut parents: FxHashMap<Local, Local> = Default::default();
-    for data in body.basic_blocks.iter() {
-        for statement in &data.statements {
-            let StatementKind::Assign(assign) = &statement.kind else {
-                continue;
-            };
-            let (target, rvalue) = assign.as_ref();
-            let source = match rvalue {
-                Rvalue::Use(Operand::Copy(place) | Operand::Move(place), ..)
-                | Rvalue::Cast(_, Operand::Copy(place) | Operand::Move(place), _)
-                | Rvalue::Ref(_, _, place)
-                | Rvalue::RawPtr(_, place)
-                | Rvalue::CopyForDeref(place) => Some(place.local),
-                _ => None,
-            };
-            if let Some(source) = source {
-                parents.entry(target.local).or_insert(source);
-            }
-        }
-        let terminator = &data.rapx_terminator();
-        let TerminatorKind::Call {
-            func,
-            args,
-            destination,
-            ..
-        } = &terminator.kind
-        else {
-            continue;
-        };
-        if !return_traces_first_arg(tcx, dep_callee_def_id(func)) {
-            continue;
-        }
-        let Some(source) = args.first().and_then(|arg| match &arg.node {
-            Operand::Copy(place) | Operand::Move(place) => Some(place.local),
-            _ => None,
-        }) else {
-            continue;
-        };
-        parents.entry(destination.local).or_insert(source);
     }
-    parents
 }
 
 impl PropertyChecker {
@@ -84,334 +41,166 @@ impl PropertyChecker {
     ) -> CheckResult {
         let solver = Solver::new();
         vm_state.assert_all(&solver);
-        let value = self.target_value(vm_state, query, property).or_else(|| {
-            query
-                .destination
-                .and_then(|d| vm_state.local_value(d).cloned())
-        });
-        let Some(value) = value else {
+        let Some(input) = property.cstr_input(|arg| self.resolve_arg_term(vm_state, query, arg))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-
-        if let Some(alloc_id) = value.provenance_alloc_id() {
-            // A container exposes its byte buffer through a pointer field; use
-            // that allocation rather than the container's own allocation.
-            let alloc_id = vm_state
-                .container_data_alloc(alloc_id, value.ty)
-                .unwrap_or(alloc_id);
+        let mode = input.mode();
+        let requested = input.length();
+        if requested.is_some_and(|n| vm_state.path_implies(&n.eq(vm_state.int(0)))) {
+            return if mode.valid(&[]) {
+                CheckResult::ProvedByRule
+            } else {
+                CheckResult::Failed
+            };
+        }
+        let Some(value) = self.target_value(vm_state, query, property).or_else(|| {
+            vm_state
+                .local_value(target_local(query, property)?)
+                .cloned()
+        }) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let start = value
+            .provenance
+            .as_ref()
+            .map(|p| p.offset.clone())
+            .unwrap_or_else(|| vm_state.int(0));
+        let allocation = value
+            .provenance_alloc_id()
+            .map(|id| vm_state.container_data_alloc(id, value.ty).unwrap_or(id));
+        if let Some(alloc_id) = allocation {
             if vm_state.allocation_is_dead(alloc_id) {
                 return CheckResult::Failed;
             }
-
-            if vm_state.is_cstr_trusted(alloc_id) {
-                return CheckResult::ProvedByRule;
-            }
-
-            let alloc_size = vm_state.allocation_size(alloc_id).clone();
-
-            // The `ValidCStr(p, n)` length argument is the exact byte length of
-            // the nul-terminated buffer.  Prefer it over the allocation size
-            // (which may be larger, e.g. a `Vec` with spare capacity).  A
-            // constant length carries no known terminator position, so use
-            // the tracked allocation instead.
-            let n_term = property.args().get(1).and_then(|a| match a {
-                PropertyArg::Expr(ContractExpr::Const(_))
-                | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
-                a => self.resolve_arg_term(vm_state, query, a),
-            });
-            let buffer_size = n_term.filter(|t| t.as_u64().is_some()).or(Some(alloc_size));
-
-            // Starting offset within the allocation (for pointer arithmetic like .add(2))
-            let start_offset = value
-                .provenance
-                .as_ref()
-                .and_then(|p| p.offset.simplify().as_u64())
-                .map(|v| v as usize);
-
-            if let Some(start_offset) = start_offset {
-                if let Some(r) =
-                    self.check_valid_cstr_from_known_nul(vm_state, alloc_id, start_offset)
+            for (base, known) in &vm_state.content(alloc_id).facts.cstr_trusted {
+                if let Some(valid) =
+                    ValidCString::evidence(vm_state, &start, &input, base, known, |cond| {
+                        vm_state.path_implies(&cond)
+                    })
                 {
-                    return r;
+                    return if valid {
+                        CheckResult::ProvedByRule
+                    } else {
+                        CheckResult::Failed
+                    };
                 }
             }
-
-            if start_offset == Some(0)
-                && let Some(size) = buffer_size
-                && let Some(r) =
-                    self.check_valid_cstr_from_byte_values(vm_state, &solver, alloc_id, &size)
+        }
+        let Some(offset) =
+            Self::path_unique_u64(&solver, &start).and_then(|n| usize::try_from(n).ok())
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if let Some(alloc_id) = allocation {
+            let len = requested
+                .cloned()
+                .unwrap_or_else(|| vm_state.allocation_size(alloc_id) - &start);
+            if let Some(result) =
+                self.check_cstr_bytes(vm_state, &solver, alloc_id, offset, &len, mode)
             {
-                return r;
+                return result;
             }
         }
 
-        if let Some(r) = self.check_valid_cstr_from_mir_constants(vm_state, query) {
-            return r;
+        // MIR constants describe the original buffer. Only inspect the requested range.
+        let valid = |bytes: &[u8]| {
+            let suffix = bytes.get(offset..)?;
+            let selected = match mode {
+                CStrMode::Prefix => suffix,
+                CStrMode::Exact | CStrMode::Payload => {
+                    let n = requested.and_then(|n| Self::path_unique_u64(&solver, n))?;
+                    suffix.get(..usize::try_from(n).ok()?)?
+                }
+            };
+            Some(mode.valid(selected))
+        };
+        if let Some(local) = target_local(query, property) {
+            let body = vm_state.frame_body();
+            let mut sources =
+                mir_utils::collect_all_const_bytes_worklist(vm_state.tcx, body, local);
+            if sources.is_empty()
+                && let Some(bytes) = mir_utils::const_bytes_for_local(vm_state.tcx, body, local)
+            {
+                sources.push(bytes);
+            }
+            if !sources.is_empty() {
+                let mut complete = true;
+                for bytes in sources {
+                    match valid(&bytes) {
+                        Some(false) => return CheckResult::Failed,
+                        None => complete = false,
+                        Some(true) => {}
+                    }
+                }
+                if complete {
+                    return CheckResult::ProvedByRule;
+                }
+            }
         }
-
         CheckResult::Unknown(UnknownReason::Unimplemented)
     }
 
-    /// Fast-path: check NUL termination using per-byte NUL/non-NUL knowledge.
-    /// This handles constant byte strings like `b"hello\0"` and aggregate initializers
-    /// where all element operands are constants.
-    /// `start_offset` is the byte offset within the allocation where the C string begins
-    /// (non-zero when pointer arithmetic like `.add(n)` is used).
-    fn check_valid_cstr_from_known_nul<'tcx>(
+    fn check_cstr_bytes<'tcx>(
         &self,
-        vm_state: &VmExecutor<'tcx>,
-        alloc_id: AllocId,
-        start_offset: usize,
-    ) -> Option<CheckResult> {
-        let nul_offsets_all = vm_state.alloc_nul_offsets(alloc_id);
-        let known_offsets: Vec<usize> = nul_offsets_all
-            .iter()
-            .copied()
-            .chain(vm_state.alloc_non_nul_offsets(alloc_id))
-            .collect();
-
-        if known_offsets.is_empty() {
-            return None; // no byte-level info
-        }
-
-        let max_known = known_offsets.iter().max().copied().unwrap_or(0);
-
-        let nul_offsets: Vec<usize> = nul_offsets_all
-            .into_iter()
-            .filter(|off| *off >= start_offset)
-            .collect();
-
-        if nul_offsets.is_empty() {
-            // No NUL in tracked range — might be in untracked region.
-            let size = vm_state.allocation_size(alloc_id);
-            if let Some(size_val) = size.as_u64()
-                && max_known + 1 < size_val as usize
-            {
-                return None;
-            }
-            return Some(CheckResult::Failed);
-        }
-
-        let min_nul = nul_offsets.iter().min().copied().unwrap_or(0);
-
-        // All offsets between start_offset and min_nul must be known non-NUL
-        for off in start_offset..min_nul {
-            if vm_state.is_byte_nul(alloc_id, off) {
-                return Some(CheckResult::Failed);
-            }
-            if !vm_state.is_byte_non_nul(alloc_id, off) {
-                return None;
-            }
-        }
-
-        // If multiple NUL offsets exist and the first NUL is not at the last
-        // tracked position, there is an interior NUL → invalid C string.
-        if nul_offsets.len() > 1 && min_nul < max_known {
-            return Some(CheckResult::Failed);
-        }
-
-        // All bytes between start_offset and the first NUL are known non-NUL,
-        // and the NUL itself is known. This is a valid C string for the tracked range.
-        Some(CheckResult::ProvedByRule)
-    }
-
-    /// Check NUL termination using per-byte symbolic values tracked in `bytes`.
-    /// Prove that every possible buffer has exactly one NUL at the end.
-    fn check_valid_cstr_from_byte_values<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
+        vm: &VmExecutor<'tcx>,
         solver: &Solver,
-        alloc_id: AllocId,
-        alloc_size: &Int,
+        id: AllocId,
+        start: usize,
+        len: &Int,
+        mode: CStrMode,
     ) -> Option<CheckResult> {
-        let byte_pairs = vm_state.alloc_byte_values(alloc_id);
-        if byte_pairs.is_empty() {
-            return None;
+        let pairs = vm.alloc_byte_values(id);
+        let size = Self::path_unique_u64(solver, len).and_then(|n| usize::try_from(n).ok());
+        if size == Some(0) {
+            return Some(if mode.valid(&[]) {
+                CheckResult::ProvedByRule
+            } else {
+                CheckResult::Failed
+            });
         }
-
-        let size_u64 = alloc_size.as_u64().or_else(|| {
-            // A preceding exact slice comparison can fix a symbolic length on
-            // this path. Only use a concrete length when every alternative is
-            // unsatisfiable; a merely possible length proves nothing.
-            byte_pairs.iter().find_map(|(offset, _)| {
-                let candidate = u64::try_from(*offset).ok()?.checked_add(1)?;
+        let mut nuls = Vec::new();
+        let mut contiguous = true;
+        for (offset, term) in pairs {
+            let Some(i) = offset.checked_sub(start) else {
+                continue;
+            };
+            if size.is_some_and(|n| i >= n) {
+                break;
+            }
+            contiguous &= i == nuls.len();
+            let nul = term.eq(&vm.int(0)).simplify();
+            if mode == CStrMode::Prefix && contiguous && nul.as_bool() == Some(true) {
+                return Some(CheckResult::ProvedByRule);
+            }
+            nuls.push((i, nul));
+        }
+        if !contiguous || Some(nuls.len()) != size {
+            // Partial byte evidence can disprove an exact-length contract.
+            if mode != CStrMode::Prefix && !nuls.is_empty() {
+                let mut violations = Vec::with_capacity(nuls.len());
+                for (i, nul) in nuls {
+                    let end = vm.int(u64::try_from(i).ok()?.checked_add(1)?);
+                    violations.push(ValidCString::violation(vm, mode, &end, len, nul)?);
+                }
+                let invalid = Bool::or(&violations.iter().collect::<Vec<_>>());
                 solver.push();
-                solver.assert(&alloc_size.eq(&vm_state.int(candidate)).not());
-                let implied = crate::solver::check(solver) == z3::SatResult::Unsat;
+                solver.assert(&invalid);
+                let failed = crate::solver::check(solver) == z3::SatResult::Sat;
                 solver.pop(1).expect("solver scope was pushed");
-                implied.then_some(candidate)
-            })
-        });
-
-        if size_u64.is_none() {
-            // Symbolic size: a C string has exactly one NUL (at the end), so two
-            // distinct tracked bytes that can *both* be NUL is a confirmed
-            // interior-NUL violation (a counterexample where two NULs coexist).
-            if byte_pairs.len() >= 2 {
-                solver.push();
-                solver.assert(&byte_pairs[0].1.eq(&vm_state.int(0)));
-                solver.assert(&byte_pairs[1].1.eq(&vm_state.int(0)));
-                let r = crate::solver::check(solver);
-                solver.pop(1).expect("solver scope was pushed");
-                if r == z3::SatResult::Sat {
+                if failed {
                     return Some(CheckResult::Failed);
                 }
             }
-            return None; // symbolic-size allocations need different handling
-        }
-
-        let size = usize::try_from(size_u64?).ok()?;
-        if size == 0 {
-            return Some(CheckResult::Failed);
-        }
-        // The VM may materialize more bytes than the slice contains. Only
-        // inspect offsets in the proven range. A satisfying example of a
-        // valid string is insufficient, so ask whether any byte can violate
-        // its required zero/nonzero condition instead.
-        let violations: Vec<_> = byte_pairs
-            .iter()
-            .take_while(|(offset, _)| *offset < size)
-            .map(|(offset, term)| {
-                let is_nul = term.eq(&vm_state.int(0));
-                if *offset == size - 1 {
-                    is_nul.not()
-                } else {
-                    is_nul
-                }
-            })
-            .collect();
-        let invalid = Bool::or(&violations.iter().collect::<Vec<_>>());
-        let result = self.smt_check(solver, &invalid);
-        // Offsets are unique. Missing bytes can still invalidate the string.
-        if violations.len() < size && result.is_proved() {
             return None;
         }
-        Some(result)
-    }
-
-    /// Prove `ValidCStr` from a unique NUL store in MIR when byte tracking is absent.
-    fn check_valid_cstr_nul_store<'tcx>(
-        vm_state: &VmExecutor<'_>,
-        query: &QueryContext<'tcx>,
-    ) -> Option<CheckResult> {
-        let target_local = first_arg_local(query)?;
-        let body = vm_state.frame_body();
-
-        let parents = body_parents(vm_state.tcx, body);
-        let root = mir_utils::resolve_through_casts(
-            body,
-            mir_utils::follow_parents(&parents, target_local),
-        );
-
-        let mut buffer_locals: rustc_hash::FxHashSet<Local> = rustc_hash::FxHashSet::default();
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut work = vec![root];
-        while let Some(local) = work.pop() {
-            if !seen.insert(local) {
-                continue;
-            }
-            for data in body.basic_blocks.iter() {
-                for stmt in &data.statements {
-                    let StatementKind::Assign(assign) = &stmt.kind else {
-                        continue;
-                    };
-                    let (target, rvalue) = &**assign;
-                    if target.local != local || !target.projection.is_empty() {
-                        continue;
-                    }
-                    if let Rvalue::Ref(_, _, place) = rvalue {
-                        buffer_locals.insert(place.local);
-                    }
-                    if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p), ..) = rvalue {
-                        work.push(p.local);
-                    }
-                    if let Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), _) = rvalue
-                        && p.projection.is_empty()
-                    {
-                        work.push(p.local);
-                    }
-                }
-            }
+        let valid = mode
+            .condition(nuls.into_iter().map(|(_, nul)| nul), Bool::from_bool(false))
+            .simplify();
+        match valid.as_bool() {
+            Some(true) => Some(CheckResult::ProvedByRule),
+            Some(false) => Some(CheckResult::Failed),
+            None => Some(self.smt_check(solver, &valid.not())),
         }
-
-        let mut nul_store_count = 0u32;
-        for data in body.basic_blocks.iter() {
-            for stmt in &data.statements {
-                let StatementKind::Assign(assign) = &stmt.kind else {
-                    continue;
-                };
-                let (target, rvalue) = &**assign;
-                let target_root = mir_utils::follow_parents(&parents, target.local);
-                if target_root != root && !buffer_locals.contains(&target_root) {
-                    continue;
-                }
-                if target.projection.is_empty() {
-                    continue;
-                }
-                let Rvalue::Use(Operand::Constant(c), ..) = rvalue else {
-                    continue;
-                };
-                if c.const_
-                    .try_to_scalar_int()
-                    .is_some_and(|s| s.to_uint(s.size()) == 0)
-                {
-                    nul_store_count += 1;
-                }
-            }
-        }
-
-        if nul_store_count == 1 {
-            Some(CheckResult::ProvedByRule)
-        } else if nul_store_count > 1 {
-            Some(CheckResult::Failed)
-        } else {
-            None
-        }
-    }
-
-    /// Fallback: scan the MIR body for constant byte assignments to the target
-    /// pointer's root local. Uses worklist-based analysis (handles as_ptr chains
-    /// and branches), falling back to simple local chain for Aggregate cases.
-    fn check_valid_cstr_from_mir_constants<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-    ) -> Option<CheckResult> {
-        let target_local = first_arg_local(query)?;
-
-        let body = vm_state.frame_body();
-        let tcx = vm_state.tcx;
-
-        let all_bytes = mir_utils::collect_all_const_bytes_worklist(tcx, body, target_local);
-        if !all_bytes.is_empty() {
-            let any_invalid = all_bytes.iter().any(|bytes| {
-                !(bytes.last() == Some(&0) && !bytes[..bytes.len().saturating_sub(1)].contains(&0))
-            });
-            if any_invalid {
-                return Some(CheckResult::Failed);
-            }
-            let all_valid = all_bytes.iter().all(|bytes| {
-                bytes.last() == Some(&0) && !bytes[..bytes.len().saturating_sub(1)].contains(&0)
-            });
-            if all_valid {
-                return Some(CheckResult::ProvedByRule);
-            }
-        }
-
-        if let Some(bytes) = mir_utils::const_bytes_for_local(tcx, body, target_local) {
-            let valid =
-                bytes.last() == Some(&0) && !bytes[..bytes.len().saturating_sub(1)].contains(&0);
-            return if valid {
-                Some(CheckResult::ProvedByRule)
-            } else {
-                Some(CheckResult::Failed)
-            };
-        }
-
-        if let Some(r) = Self::check_valid_cstr_nul_store(vm_state, query) {
-            return Some(r);
-        }
-
-        None
     }
 }

@@ -5,6 +5,8 @@
 //! here: places (via `place.rs`), const generics, builtin integer bounds, the
 //! length calls, tag argument types/targets, and `ValidNum` predicates.
 
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::util::{
     fn_info::parse_expr_into_number,
     mir_utils,
@@ -327,19 +329,30 @@ pub(crate) fn parse_type<'tcx>(
             };
             return Some(Ty::new_slice(tcx, elem));
         }
-        // An array type `[T; N]` (e.g. `ValidTransmute([MaybeUninit<T>; N], [T; N])`):
-        // resolve the element type; the const length is kept symbolic (0), which
-        // `check_valid_transmute` handles by treating size 0 as "trust".
+        // Preserve the length in the type. An unknown length is not zero.
         if let Some(syn::Type::Array(array)) = &syn_ty {
-            let Some(elem_name) = outermost_type_ident(&array.elem) else {
-                rap_debug!("Incorrect expression for the type of {:?} Tag!", sp);
+            let elem = parse_type(
+                tcx,
+                def_id,
+                &Expr::Verbatim(array.elem.to_token_stream()),
+                sp,
+            )?;
+            if let Expr::Lit(lit) = &array.len
+                && let Lit::Int(n) = &lit.lit
+            {
+                return Some(Ty::new_array(tcx, elem, n.base10_parse().ok()?));
+            }
+            let ContractExpr::ConstParam { index, .. } =
+                parse_const_param(tcx, def_id, &array.len)?
+            else {
                 return None;
             };
-            let Some(elem) = resolve_ty_ident(tcx, def_id, &elem_name) else {
-                rap_debug!("Cannot get type in {:?} Tag!", sp);
-                return None;
-            };
-            return Some(Ty::new_array(tcx, elem, 0));
+            let param = tcx.generics_of(def_id).param_at(index as usize, tcx);
+            let len = rustc_middle::ty::Const::new_param(
+                tcx,
+                rustc_middle::ty::ParamConst::new(index, param.name),
+            );
+            return Some(Ty::new_array_with_const_len(tcx, elem, len));
         }
         let name = syn_ty.and_then(|ty| outermost_type_ident(&ty));
         let Some(name) = name else {
@@ -434,33 +447,17 @@ pub(crate) fn parse_valid_num<'tcx>(
     def_id: DefId,
     exprs: &[Expr],
 ) -> Vec<NumericPredicate<'tcx>> {
-    match exprs {
-        [] => Vec::new(),
-        [expr] => parse_numeric_predicate(tcx, def_id, expr)
-            .into_iter()
-            .collect(),
-        [value, range, ..] => {
-            if let Some(predicates) = parse_interval_predicates(tcx, def_id, value, range) {
-                predicates
-            } else {
-                parse_numeric_predicate(tcx, def_id, value)
-                    .into_iter()
-                    .collect()
-            }
-        }
+    if let [value, range] = exprs
+        && let Some(interval) = parse_interval_predicates(tcx, def_id, value, range)
+    {
+        return interval;
     }
-}
-
-pub(super) fn comparison_op(op: &syn::BinOp) -> Option<RelOp> {
-    Some(match op {
-        syn::BinOp::Le(_) => RelOp::Le,
-        syn::BinOp::Lt(_) => RelOp::Lt,
-        syn::BinOp::Ge(_) => RelOp::Ge,
-        syn::BinOp::Gt(_) => RelOp::Gt,
-        syn::BinOp::Eq(_) => RelOp::Eq,
-        syn::BinOp::Ne(_) => RelOp::Ne,
-        _ => return None,
-    })
+    // Keep the conjunction intact. An unbound comparison invalidates the call.
+    exprs
+        .iter()
+        .map(|expr| parse_numeric_predicate(tcx, def_id, expr))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// The comparison grammar is common. Only operand lookup depends on the
@@ -472,7 +469,7 @@ pub(super) fn bind_comparison<'tcx>(
     let Expr::Binary(binary) = expr else {
         return Err("expected an integer comparison".into());
     };
-    let op = comparison_op(&binary.op).ok_or("expected a comparison operator")?;
+    let op = RelOp::from_binary(&binary.op).ok_or("expected a comparison operator")?;
     Ok(NumericPredicate::new(
         bind(&binary.left)?,
         op,
@@ -485,7 +482,7 @@ fn parse_numeric_predicate<'tcx>(
     def_id: DefId,
     expr: &Expr,
 ) -> Option<NumericPredicate<'tcx>> {
-    if matches!(expr, Expr::Binary(binary) if comparison_op(&binary.op).is_some()) {
+    if matches!(expr, Expr::Binary(binary) if RelOp::from_binary(&binary.op).is_some()) {
         return bind_comparison(expr, |operand| {
             let term = if matches!(operand, Expr::MethodCall(_)) {
                 parse_contract_expr(tcx, def_id, operand, "predicate")
@@ -655,11 +652,9 @@ pub(crate) fn unwrap_array_expr<'tcx>(
     {
         return parse_type(tcx, def_id, &arr.elems[0], "SplitTransmute");
     }
-    if let Expr::Verbatim(ts) = expr
-        && let Ok(syn::Type::Slice(slice)) = syn::parse2::<syn::Type>(ts.clone())
-        && let Some(name) = outermost_type_ident(slice.elem.as_ref())
-    {
-        return resolve_ty_ident(tcx, def_id, &name);
+    let ty = parse_type(tcx, def_id, expr, "SplitTransmute")?;
+    match ty.kind_ref() {
+        TyKind::Slice(elem) => Some(*elem),
+        _ => Some(ty),
     }
-    parse_type(tcx, def_id, expr, "SplitTransmute")
 }

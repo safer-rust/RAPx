@@ -59,7 +59,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         types.into_iter().all(|item| {
                             let ok = prove_snapshot(self.tcx, env, method, item).is_some();
                             rap_debug!(
-                                "{} for {item}: return = Mem(self)@fn_entry proved={ok}",
+                                "{} for {item}: return = mem(self)@fn_entry proved={ok}",
                                 self.tcx.def_path_str(method)
                             );
                             ok

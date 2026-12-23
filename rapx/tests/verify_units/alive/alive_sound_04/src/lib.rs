@@ -24,3 +24,14 @@ pub unsafe fn narrow<'a: 'b, 'b>(ptr: *mut i32) -> &'b mut i32 {
     let r = unsafe { as_ref_mut(ptr) };
     r
 }
+
+// A value parameter and a lifetime can share the same spelling.
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, i32, 1))]
+#[rapx::requires(Align(ptr, i32))]
+#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(Alive(ptr, 'a))]
+#[rapx::requires(Alias(ptr))]
+pub unsafe fn same_spelling<'a: 'b, 'b>(ptr: *mut i32, a: usize) -> &'b mut i32 {
+    unsafe { as_ref_mut(ptr) }
+}

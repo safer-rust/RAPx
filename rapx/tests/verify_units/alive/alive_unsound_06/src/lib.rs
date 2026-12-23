@@ -25,3 +25,26 @@ pub unsafe fn widen<'a, 'b: 'a>(ptr: *mut i32) -> &'b mut i32 {
     let r = unsafe { as_ref_mut(ptr) };
     r
 }
+
+// The lifetime is sufficient, but the caller has not promised exclusivity.
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, i32, 1))]
+#[rapx::requires(Align(ptr, i32))]
+#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(Alive(ptr, 'b))]
+pub unsafe fn missing_alias<'b>(ptr: *mut i32) -> &'b mut i32 {
+    unsafe { as_ref_mut(ptr) }
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(ptr, i32, 1))]
+#[rapx::requires(Align(ptr, i32))]
+#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(Alive(ptr, 'b))]
+#[rapx::requires(Alias(ptr))]
+pub unsafe fn two_views<'b>(ptr: *mut i32) -> &'b mut i32 {
+    let first = unsafe { as_ref_mut(ptr) };
+    let second = unsafe { as_ref_mut(ptr) };
+    *first = 0;
+    second
+}

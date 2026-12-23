@@ -24,22 +24,8 @@ impl<'tcx> Property<'tcx> {
         exprs: &[Expr],
     ) -> Self {
         let mut prop = match spec.kind {
-            PropertyKind::Size => Self::build_size(tcx, def_id, exprs),
-            PropertyKind::Allocated => Self::build_allocated(tcx, def_id, exprs),
-            PropertyKind::InBound => Self::build_inbound(tcx, def_id, exprs),
             PropertyKind::IndicesInBound => Self::build_indices_in_bound(tcx, def_id, exprs),
-            PropertyKind::Init
-            | PropertyKind::Typed
-            | PropertyKind::NonVolatile
-            | PropertyKind::Owning => Self::build_target_ty_count(spec, tcx, def_id, exprs),
-            PropertyKind::NonOverlap => Self::build_nonoverlap(tcx, def_id, exprs),
-            PropertyKind::ValidNum => Self::build_validnum(tcx, def_id, exprs),
-            PropertyKind::Pinned => Self::build_pinned(tcx, def_id, exprs),
-            PropertyKind::SplitTransmute => Self::build_split_transmute(tcx, def_id, exprs),
-            PropertyKind::Alias | PropertyKind::Alive => {
-                Self::build_targets(spec, tcx, def_id, exprs)
-            }
-            PropertyKind::ContainNoType => Self::build_contain_no_type(tcx, def_id, exprs),
+            PropertyKind::NonOverlap => Self::build_nonoverlap(tcx, def_id, spec, exprs),
             PropertyKind::Unknown => Self::new_simple(PropertyKind::Unknown),
             _ => Self::build_uniform(tcx, def_id, spec, exprs),
         };
@@ -49,32 +35,32 @@ impl<'tcx> Property<'tcx> {
         prop
     }
 
-    /// Resolve a single positional argument according to its declared role.
-    ///
-    /// Returns `None` when a `Ty` argument cannot be resolved, so the caller
-    /// degrades the whole property to `Unknown` instead of silently
-    /// substituting the `never` type (which would make `Align`/`Typed` trivially
-    /// provable).
-    fn resolve_arg(
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        tag: &str,
-        arg_kind: spec::ArgKind,
-        expr: &Expr,
-    ) -> Option<PropertyArg<'tcx>> {
-        match arg_kind {
-            spec::ArgKind::Target => Some(super::resolve::parse_target_arg(tcx, def_id, expr)),
-            spec::ArgKind::Ty => {
-                super::resolve::parse_type(tcx, def_id, expr, tag).map(PropertyArg::Ty)
-            }
-            spec::ArgKind::Expr => Some(PropertyArg::Expr(super::resolve::expr_to_pest(
-                tcx, def_id, expr,
-            ))),
-            spec::ArgKind::Ident => {
-                let s = access_ident_recursive(expr).map(|(name, _)| name)?;
-                Some(PropertyArg::Ident(s))
-            }
+    /// Bind the selected signature in either a function or a type invariant.
+    /// The caller resolves names and types in its own scope.
+    pub(super) fn bind_positional(
+        spec: &spec::PropertySpec,
+        form: &'static [spec::ArgKind],
+        exprs: &[Expr],
+        resolve: impl Fn(spec::ArgKind, &Expr) -> Option<PropertyArg<'tcx>>,
+    ) -> Option<Vec<PropertyArg<'tcx>>> {
+        use spec::ArgKind::{Bool, Ident, Lifetime};
+        let binding = spec.kind.binding(form);
+        let mut args = Vec::with_capacity(exprs.len());
+        for (expr, role) in exprs.iter().zip(spec.roles(form, exprs.len())?) {
+            let arg = match (binding, role, expr) {
+                (_, Bool(name), _) => PropertyArg::Bool(name, spec::bool_arg(name, expr)?),
+                (_, Lifetime, Expr::Path(path)) => {
+                    PropertyArg::Ident(path.path.get_ident()?.to_string())
+                }
+                (spec::Binding::DefaultCount(n), Ident, Expr::Assign(assign)) => {
+                    args.push(PropertyArg::Expr(ContractExpr::Const(n.into())));
+                    resolve(role, &assign.right)?
+                }
+                _ => resolve(role, expr)?,
+            };
+            args.push(arg);
         }
+        Some(args)
     }
 
     /// Positional resolution over one of the spec's accepted forms.
@@ -84,22 +70,54 @@ impl<'tcx> Property<'tcx> {
         spec: &spec::PropertySpec,
         exprs: &[Expr],
     ) -> Self {
-        let Some(form) = spec.forms.iter().find(|f| f.len() == exprs.len()) else {
-            let expected: Vec<usize> = spec.forms.iter().map(|f| f.len()).collect();
-            rap_error!(
-                "Wrong args length for {} Tag! expected one of {expected:?}, got {}",
-                spec.tag,
-                exprs.len()
-            );
+        use spec::ArgKind::{Expr as Value, Ident, Target, Ty};
+        let form = spec.select_call(exprs, |expr, role| {
+            let is_type = super::resolve::parse_type(tcx, def_id, expr, spec.tag).is_some();
+            match role {
+                Ty => is_type,
+                Value | Target => {
+                    !is_type
+                        || super::place::parse_expr_into_local_and_ty(tcx, def_id, expr).is_some()
+                }
+                Ident => access_ident_recursive(expr).is_some(),
+                spec::ArgKind::Lifetime | spec::ArgKind::Bool(_) => false,
+            }
+        });
+        let form = match form {
+            Ok(form) => form,
+            Err(error) => {
+                rap_error!(
+                    "Cannot resolve {} with {} arguments ({error:?}), expected one of {:?}",
+                    spec.tag,
+                    exprs.len(),
+                    spec.forms
+                );
+                return Self::new_simple(PropertyKind::Unknown);
+            }
+        };
+        if spec.kind == PropertyKind::ValidNum {
+            return Self::from_numeric_predicates(super::resolve::parse_valid_num(
+                tcx, def_id, exprs,
+            ));
+        }
+        let binding = spec.kind.binding(form);
+        if let (spec::Binding::SliceIndex, [slice, index]) = (binding, exprs) {
+            return Self::build_slice_index(tcx, def_id, slice, index);
+        }
+        let Some(args) = Self::bind_positional(spec, form, exprs, |role, expr| match role {
+            Target => Some(super::resolve::parse_target_arg(tcx, def_id, expr)),
+            Ty if binding == spec::Binding::SliceElement => {
+                super::resolve::unwrap_array_expr(tcx, def_id, expr).map(PropertyArg::Ty)
+            }
+            Ty => super::resolve::parse_type(tcx, def_id, expr, spec.tag).map(PropertyArg::Ty),
+            Value => Some(PropertyArg::Expr(super::resolve::expr_to_pest(
+                tcx, def_id, expr,
+            ))),
+            Ident => Some(PropertyArg::Ident(access_ident_recursive(expr)?.0)),
+            spec::ArgKind::Lifetime | spec::ArgKind::Bool(_) => None,
+        }) else {
             return Self::new_simple(PropertyKind::Unknown);
         };
-        let mut args: Vec<PropertyArg<'tcx>> = Vec::with_capacity(exprs.len());
-        for (expr, &arg_kind) in exprs.iter().zip(form.iter()) {
-            let Some(arg) = Self::resolve_arg(tcx, def_id, spec.tag, arg_kind, expr) else {
-                return Self::new_simple(PropertyKind::Unknown);
-            };
-            args.push(arg);
-        }
         Self::new_atom(spec.kind, args)
     }
 
@@ -107,110 +125,6 @@ impl<'tcx> Property<'tcx> {
         match spec::find_spec(name) {
             Some(spec) => Self::parse_from_spec(tcx, def_id, spec, exprs),
             None => Self::new_simple(PropertyKind::Unknown),
-        }
-    }
-
-    fn build_size(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        match exprs {
-            [ty_expr, const_expr] => {
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "Size") else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                if let Some((ident, _)) = access_ident_recursive(const_expr)
-                    && (ident == "sized" || ident == "unsized")
-                {
-                    return Self::new_atom(
-                        PropertyKind::Size,
-                        vec![PropertyArg::Ty(ty), PropertyArg::Ident(ident)],
-                    );
-                }
-                let c = super::resolve::expr_to_pest(tcx, def_id, const_expr);
-                Self::new_atom(
-                    PropertyKind::Size,
-                    vec![PropertyArg::Ty(ty), PropertyArg::Expr(c)],
-                )
-            }
-            _ => {
-                rap_error!(
-                    "Wrong args length for Size Tag! expected 2, got {}",
-                    exprs.len()
-                );
-                Self::new_simple(PropertyKind::Unknown)
-            }
-        }
-    }
-
-    fn build_allocated(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        match exprs {
-            [target] => Self::new_atom(
-                PropertyKind::Allocated,
-                vec![super::resolve::parse_target_arg(tcx, def_id, target)],
-            ),
-            [target_expr, ty_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "Allocated") else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                Self::new_atom(PropertyKind::Allocated, vec![target, PropertyArg::Ty(ty)])
-            }
-            [target_expr, ty_expr, len_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "Allocated") else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                if let Expr::Assign(assign) = len_expr
-                    && let Some((name, fields)) = access_ident_recursive(&assign.left)
-                    && name == "allocator"
-                    && fields.is_empty()
-                {
-                    let Some((allocator, fields)) = access_ident_recursive(&assign.right) else {
-                        return Self::new_simple(PropertyKind::Unknown);
-                    };
-                    if !fields.is_empty() {
-                        return Self::new_simple(PropertyKind::Unknown);
-                    }
-                    return Self::new_atom(
-                        PropertyKind::Allocated,
-                        vec![
-                            target,
-                            PropertyArg::Ty(ty),
-                            PropertyArg::Expr(ContractExpr::Const(1)),
-                            PropertyArg::Ident(allocator),
-                        ],
-                    );
-                }
-                let length = super::resolve::expr_to_pest(tcx, def_id, len_expr);
-                Self::new_atom(
-                    PropertyKind::Allocated,
-                    vec![target, PropertyArg::Ty(ty), PropertyArg::Expr(length)],
-                )
-            }
-            [target_expr, ty_expr, len_expr, allocator_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "Allocated") else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                let length = super::resolve::expr_to_pest(tcx, def_id, len_expr);
-                let allocator = access_ident_recursive(allocator_expr)
-                    .map(|(name, _)| name)
-                    .unwrap_or_else(|| "Global".to_string());
-                Self::new_atom(
-                    PropertyKind::Allocated,
-                    vec![
-                        target,
-                        PropertyArg::Ty(ty),
-                        PropertyArg::Expr(length),
-                        PropertyArg::Ident(allocator),
-                    ],
-                )
-            }
-            _ => {
-                rap_error!(
-                    "Wrong args length for Allocated Tag! expected 1, 2, 3 or 4, got {}",
-                    exprs.len()
-                );
-                Self::new_simple(PropertyKind::Unknown)
-            }
         }
     }
 
@@ -235,114 +149,50 @@ impl<'tcx> Property<'tcx> {
         Self::new_atom(PropertyKind::IndicesInBound, args)
     }
 
-    fn build_inbound(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        match exprs {
-            [target_expr, ty_expr, len_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "InBound") else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                let length = super::resolve::expr_to_pest(tcx, def_id, len_expr);
-                Self::new_atom(
-                    PropertyKind::InBound,
-                    vec![target, PropertyArg::Ty(ty), PropertyArg::Expr(length)],
-                )
-            }
-            [target_expr, second_expr] => {
-                if let Some(ty) = super::resolve::parse_type(tcx, def_id, second_expr, "InBound") {
-                    let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                    return Self::new_atom(
-                        PropertyKind::InBound,
-                        vec![target, PropertyArg::Ty(ty)],
-                    );
-                }
-                if let Some((_, _, ty)) =
-                    super::place::parse_expr_into_local_and_ty(tcx, def_id, target_expr)
-                    && !matches!(
-                        ty.peel_refs().kind(),
-                        rustc_middle::ty::TyKind::Slice(..) | rustc_middle::ty::TyKind::Array(..)
-                    )
-                    && !matches!(ty.kind(), rustc_middle::ty::TyKind::RawPtr(inner, _)
-                        if matches!(inner.kind(), rustc_middle::ty::TyKind::Slice(_) | rustc_middle::ty::TyKind::Array(..)))
-                {
-                    rap_error!(
-                        "InBound(slice, index): first argument must be a slice or array, got `{ty}`"
-                    );
-                    return Self::new_simple(PropertyKind::Unknown);
-                }
-                let slice = super::resolve::expr_to_pest(tcx, def_id, target_expr);
-                let index = super::resolve::expr_to_pest(tcx, def_id, second_expr);
-                if matches!(slice, ContractExpr::Unknown) || matches!(index, ContractExpr::Unknown)
-                {
-                    return Self::new_simple(PropertyKind::Unknown);
-                }
-                let for_each = super::place::is_array_for_each(tcx, def_id, second_expr);
-                let expr = ContractExpr::IndexAccess {
-                    slice: Box::new(slice),
-                    index: Box::new(index),
-                };
-                let arg = if for_each {
-                    PropertyArg::ForEach(expr)
-                } else {
-                    PropertyArg::Expr(expr)
-                };
-                Self::new_atom(PropertyKind::InBound, vec![arg])
-            }
-            [target_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                Self::new_atom(PropertyKind::InBound, vec![target])
-            }
-            _ => {
-                rap_error!(
-                    "Wrong args length for InBound Tag! expected 1, 2 or 3, got {}",
-                    exprs.len()
-                );
-                Self::new_simple(PropertyKind::Unknown)
-            }
-        }
-    }
-
-    fn build_target_ty_count(
-        spec: &spec::PropertySpec,
+    fn build_slice_index(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        exprs: &[Expr],
+        target_expr: &Expr,
+        second_expr: &Expr,
     ) -> Self {
-        match exprs {
-            [target_expr, ty_expr, count_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, spec.tag) else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                let count = super::resolve::expr_to_pest(tcx, def_id, count_expr);
-                Self::new_atom(
-                    spec.kind,
-                    vec![target, PropertyArg::Ty(ty), PropertyArg::Expr(count)],
-                )
-            }
-            [target_expr, ty_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, spec.tag) else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                Self::new_atom(spec.kind, vec![target, PropertyArg::Ty(ty)])
-            }
-            [target_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, target_expr);
-                Self::new_atom(spec.kind, vec![target])
-            }
-            _ => {
-                rap_error!(
-                    "Wrong args length for {} Tag! expected 1, 2 or 3, got {}",
-                    spec.tag,
-                    exprs.len()
-                );
-                Self::new_simple(PropertyKind::Unknown)
-            }
+        if let Some((_, _, ty)) =
+            super::place::parse_expr_into_local_and_ty(tcx, def_id, target_expr)
+            && !matches!(
+                ty.peel_refs().kind(),
+                rustc_middle::ty::TyKind::Slice(..) | rustc_middle::ty::TyKind::Array(..)
+            )
+            && !matches!(ty.kind(), rustc_middle::ty::TyKind::RawPtr(inner, _)
+                        if matches!(inner.kind(), rustc_middle::ty::TyKind::Slice(_) | rustc_middle::ty::TyKind::Array(..)))
+        {
+            rap_error!(
+                "InBound(slice, index): first argument must be a slice or array, got `{ty}`"
+            );
+            return Self::new_simple(PropertyKind::Unknown);
         }
+        let slice = super::resolve::expr_to_pest(tcx, def_id, target_expr);
+        let index = super::resolve::expr_to_pest(tcx, def_id, second_expr);
+        if matches!(slice, ContractExpr::Unknown) || matches!(index, ContractExpr::Unknown) {
+            return Self::new_simple(PropertyKind::Unknown);
+        }
+        let for_each = super::place::is_array_for_each(tcx, def_id, second_expr);
+        let expr = ContractExpr::IndexAccess {
+            slice: Box::new(slice),
+            index: Box::new(index),
+        };
+        let arg = if for_each {
+            PropertyArg::ForEach(expr)
+        } else {
+            PropertyArg::Expr(expr)
+        };
+        Self::new_atom(PropertyKind::InBound, vec![arg])
     }
 
-    fn build_nonoverlap(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
+    fn build_nonoverlap(
+        tcx: TyCtxt<'tcx>,
+        def_id: DefId,
+        spec: &spec::PropertySpec,
+        exprs: &[Expr],
+    ) -> Self {
         if let [indices, tail @ ..] = exprs
             && let Some((array, Some(prefix))) = index_array_prefix(indices)
         {
@@ -370,35 +220,6 @@ impl<'tcx> Property<'tcx> {
             return Self::new_atom(PropertyKind::NonOverlapPrefix, args);
         }
         match exprs {
-            [indices] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, indices);
-                Self::new_atom(PropertyKind::NonOverlap, vec![target])
-            }
-            [a, b, ty_expr, count_expr] => {
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "NonOverlap")
-                else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                let left = super::resolve::parse_target_arg(tcx, def_id, a);
-                let right = super::resolve::parse_target_arg(tcx, def_id, b);
-                let count = super::resolve::expr_to_pest(tcx, def_id, count_expr);
-                Self::new_atom(
-                    PropertyKind::NonOverlap,
-                    vec![left, right, PropertyArg::Ty(ty), PropertyArg::Expr(count)],
-                )
-            }
-            [a, b, ty_expr] => {
-                let Some(ty) = super::resolve::parse_type(tcx, def_id, ty_expr, "NonOverlap")
-                else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                let left = super::resolve::parse_target_arg(tcx, def_id, a);
-                let right = super::resolve::parse_target_arg(tcx, def_id, b);
-                Self::new_atom(
-                    PropertyKind::NonOverlap,
-                    vec![left, right, PropertyArg::Ty(ty)],
-                )
-            }
             [a, b] => {
                 let left = super::resolve::parse_target_arg(tcx, def_id, a);
                 let right = super::resolve::parse_target_arg(tcx, def_id, b);
@@ -420,18 +241,8 @@ impl<'tcx> Property<'tcx> {
                     _ => Self::new_atom(PropertyKind::NonOverlap, vec![left, right]),
                 }
             }
-            _ => {
-                rap_error!(
-                    "Wrong args length for NonOverlap Tag! expected 1, 2, 3 or 4, got {}",
-                    exprs.len()
-                );
-                Self::new_simple(PropertyKind::Unknown)
-            }
+            _ => Self::build_uniform(tcx, def_id, spec, exprs),
         }
-    }
-
-    fn build_validnum(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        Self::from_numeric_predicates(super::resolve::parse_valid_num(tcx, def_id, exprs))
     }
 
     /// Function and loop contracts resolve names in different scopes, then share this atom.
@@ -444,81 +255,6 @@ impl<'tcx> Property<'tcx> {
                 vec![PropertyArg::Predicates(predicates)],
             )
         }
-    }
-
-    fn build_targets(
-        spec: &spec::PropertySpec,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        exprs: &[Expr],
-    ) -> Self {
-        let args = exprs
-            .iter()
-            .map(|expr| super::resolve::parse_target_arg(tcx, def_id, expr))
-            .collect();
-        Self::new_atom(spec.kind, args)
-    }
-
-    fn build_pinned(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        match exprs {
-            [ptr_expr, lifetime_expr] => {
-                let target = super::resolve::parse_target_arg(tcx, def_id, ptr_expr);
-                let Some((lifetime, _)) = access_ident_recursive(lifetime_expr) else {
-                    return Self::new_simple(PropertyKind::Unknown);
-                };
-                Self::new_atom(
-                    PropertyKind::Pinned,
-                    vec![target, PropertyArg::Ident(lifetime)],
-                )
-            }
-            _ => {
-                rap_error!(
-                    "Wrong args length for Pinned Tag! expected 2, got {}",
-                    exprs.len()
-                );
-                Self::new_simple(PropertyKind::Unknown)
-            }
-        }
-    }
-
-    fn build_split_transmute(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        if exprs.len() != 2 {
-            rap_error!(
-                "Wrong args length for SplitTransmute Tag! expected 2, got {}",
-                exprs.len()
-            );
-            return Self::new_simple(PropertyKind::Unknown);
-        }
-        let src_elem = super::resolve::unwrap_array_expr(tcx, def_id, &exprs[0]);
-        let dst_elem = super::resolve::unwrap_array_expr(tcx, def_id, &exprs[1]);
-        let (Some(src_elem), Some(dst_elem)) = (src_elem, dst_elem) else {
-            return Self::new_simple(PropertyKind::Unknown);
-        };
-        Self::new_atom(
-            PropertyKind::SplitTransmute,
-            vec![PropertyArg::Ty(src_elem), PropertyArg::Ty(dst_elem)],
-        )
-    }
-
-    fn build_contain_no_type(tcx: TyCtxt<'tcx>, def_id: DefId, exprs: &[Expr]) -> Self {
-        if exprs.len() < 2 {
-            rap_error!(
-                "Wrong args length for ContainNoType Tag! expected at least 2 (ty, ident...), got {}",
-                exprs.len()
-            );
-            return Self::new_simple(PropertyKind::Unknown);
-        }
-        let Some(ty) = super::resolve::parse_type(tcx, def_id, &exprs[0], "ContainNoType") else {
-            return Self::new_simple(PropertyKind::Unknown);
-        };
-        let mut args = vec![PropertyArg::Ty(ty)];
-        for expr in &exprs[1..] {
-            let Some((name, _)) = access_ident_recursive(expr) else {
-                return Self::new_simple(PropertyKind::Unknown);
-            };
-            args.push(PropertyArg::Ident(name));
-        }
-        Self::new_atom(PropertyKind::ContainNoType, args)
     }
 
     fn new_simple(kind: PropertyKind) -> Self {
@@ -591,9 +327,7 @@ impl<'tcx> Property<'tcx> {
         let mut disjuncts: Vec<Vec<(String, Vec<Expr>)>> = Vec::with_capacity(exprs.len());
         for expr in exprs {
             let Some(parts) = Self::disjunct_parts(expr) else {
-                rap_error!(
-                    "any(...) disjuncts must be property applications or (P1, P2, ...) groups"
-                );
+                rap_error!("any(...) expects tags, comparisons or (P1, P2, ...) groups");
                 return vec![Self::new_simple(PropertyKind::Unknown)];
             };
             disjuncts.push(parts);
@@ -620,16 +354,8 @@ impl<'tcx> Property<'tcx> {
         }
     }
 
-    /// Split a `Name(arg, ...)` call expression into its name and arguments.
     fn call_parts(expr: &Expr) -> Option<(String, Vec<Expr>)> {
-        let Expr::Call(call) = expr else {
-            return None;
-        };
-        let Expr::Path(path) = call.func.as_ref() else {
-            return None;
-        };
-        let name = path.path.get_ident()?.to_string();
-        Some((name, call.args.iter().cloned().collect()))
+        super::syntax::predicate_parts(expr).ok()
     }
 }
 

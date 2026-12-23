@@ -6,6 +6,7 @@ use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
 };
+use safety_tags::spec::{IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset};
 use z3::{
     FuncDecl, Sort,
     ast::{Ast, Bool, Int, forall_const},
@@ -196,6 +197,20 @@ impl<'tcx> VmExecutor<'tcx> {
         while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind_ref() {
             ty = *inner;
         }
+        // A Vec's initialized length is stored in its header, independently
+        // of the allocation backing its spare capacity.
+        if let TyKind::Adt(adt, _) = ty.kind()
+            && type_ids::is_std_vec(adt.did())
+        {
+            let index = adt
+                .non_enum_variant()
+                .fields
+                .iter()
+                .position(|f| f.name.as_str() == "len")?;
+            return self
+                .load_value(val.provenance_alloc_id()?, ty, &[index])
+                .map(|v| v.z3_term.clone());
+        }
         if matches!(
             ty.kind(),
             TyKind::Slice(..) | TyKind::Str | TyKind::Array(..)
@@ -244,12 +259,12 @@ impl<'tcx> VmExecutor<'tcx> {
             let Some(limit) = limit else {
                 return false;
             };
-            self.push_path_constraint(start.ge(0));
-            if let Some(len) = &output_len {
-                self.push_path_constraint(len.ge(0) & (&start + len).le(&limit));
-            } else {
-                self.push_path_constraint(start.lt(&limit));
-            }
+            self.push_path_constraint(SliceOffset::within(
+                self,
+                &start,
+                output_len.as_ref(),
+                &limit,
+            ));
         }
         let offset = VmValue::new(start, self.tcx.types.usize);
         self.apply_pointer_add(dest, base, &offset, None, base.facts.in_bounds);
@@ -499,8 +514,8 @@ impl<'tcx> VmExecutor<'tcx> {
     // would also burden unrelated bounds and iterator queries.
     fn select_region(&mut self, slot: IndexValue, limit: &Int) -> Option<(Int, Int)> {
         let (start, end) = slot.region(limit)?;
-        let constraints = &mut self.path_state.constraints;
-        for (previous, previous_limit) in &constraints.selected_slots {
+        for i in 0..self.path_state.constraints.selected_slots.len() {
+            let (previous, previous_limit) = &self.path_state.constraints.selected_slots[i];
             if limit != previous_limit {
                 continue;
             }
@@ -508,12 +523,16 @@ impl<'tcx> VmExecutor<'tcx> {
             if left == start && right == end {
                 return Some((start, end));
             }
-            let disjoint = Self::indices_disjoint(previous, &slot)?;
-            constraints
+            let disjoint = self.indices_disjoint(previous, &slot)?;
+            self.path_state
+                .constraints
                 .disjoint_ranges
                 .push(disjoint.implies(&(right.le(&start) | end.le(&left))));
         }
-        constraints.selected_slots.push((slot, limit.clone()));
+        self.path_state
+            .constraints
+            .selected_slots
+            .push((slot, limit.clone()));
         Some((start, end))
     }
 
@@ -569,16 +588,16 @@ impl<'tcx> VmExecutor<'tcx> {
                     .as_bool();
             }
         };
-        let ordered = match ty.kind_ref() {
-            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => start.lt(end),
+        let allow_empty = match ty.kind_ref() {
+            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => false,
             TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
-                mir_utils::RangeKind::Range => start.le(end),
-                mir_utils::RangeKind::RangeInclusive => start.lt(end),
+                mir_utils::RangeKind::Range => true,
+                mir_utils::RangeKind::RangeInclusive => false,
                 _ => return None,
             },
             _ => return None,
         };
-        Some(ordered & end.le(len))
+        Some(IndexInBound::range(self, start, end, len, allow_empty))
     }
 
     pub(crate) fn index_contract_condition(
@@ -605,7 +624,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let (ty, left) = self.referenced_index(left, query)?;
                 let (other, right) = self.referenced_index(right, query)?;
                 (ty == other).then_some(())?;
-                Self::indices_disjoint(&left, &right)
+                self.indices_disjoint(&left, &right)
             }
             PropertyKind::IndicesInBound => self.indices_in_bound_condition(property, query),
             PropertyKind::NonOverlapPrefix => self.non_overlap_prefix_condition(property, query),
@@ -647,7 +666,7 @@ impl<'tcx> VmExecutor<'tcx> {
             [PropertyArg::Expr(prefix)] => eval(prefix)?,
             _ => return None,
         };
-        let prefix_ok = prefix.ge(0) & prefix.le(capacity_term);
+        let prefix_ok = IndicesInBound::prefix(self, &prefix, capacity_term);
         let index_in_bound = |index: &Int| {
             let value = self.contract_index_value(&array, index)?;
             self.index_in_bound(array.index_ty, value, &length)
@@ -665,7 +684,7 @@ impl<'tcx> VmExecutor<'tcx> {
             forall_const(
                 &[&index],
                 &[],
-                &(index.ge(0) & index.lt(&prefix)).implies(&index_in_bound(&index)?),
+                &IndicesInBound::member(self, &index, &prefix).implies(&index_in_bound(&index)?),
             )
         };
         Some(prefix_ok & all_in_bounds)
@@ -686,12 +705,12 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let array = self.contract_index_array(place, query)?;
         let prefix = self.eval_index_contract_term(prefix, query)?;
-        let mut conditions = vec![prefix.ge(0), prefix.le(&array.capacity)];
+        let mut conditions = vec![IndicesInBound::prefix(self, &prefix, &array.capacity)];
         let other = match tail {
             [] => None,
             [PropertyArg::Expr(other)] => {
                 let other = self.eval_index_contract_term(other, query)?;
-                conditions.extend([other.ge(0), other.lt(&array.capacity)]);
+                conditions.push(IndicesInBound::member(self, &other, &array.capacity));
                 Some(other)
             }
             _ => return None,
@@ -709,13 +728,13 @@ impl<'tcx> VmExecutor<'tcx> {
         else {
             let left = Int::fresh_const("left_index");
             let left_range = self.contract_index_value(&array, &left)?;
-            let domain = left.ge(0) & left.lt(&prefix);
+            let domain = IndicesInBound::member(self, &left, &prefix);
             let disjoint = if let Some(other) = other {
                 let right_range = self.contract_index_value(&array, &other)?;
                 forall_const(
                     &[&left],
                     &[],
-                    &domain.implies(&Self::indices_disjoint(&left_range, &right_range)?),
+                    &domain.implies(&self.indices_disjoint(&left_range, &right_range)?),
                 )
             } else {
                 let right = Int::fresh_const("right_index");
@@ -724,7 +743,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 forall_const(
                     &[&left, &right],
                     &[],
-                    &domain.implies(&Self::indices_disjoint(&left_range, &right_range)?),
+                    &domain.implies(&self.indices_disjoint(&left_range, &right_range)?),
                 )
             };
             conditions.push(disjoint);
@@ -746,7 +765,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         let compare =
                             other.eq(self.int(candidate)) & self.int(k as u64).lt(&prefix);
                         conditions
-                            .push(compare.implies(&Self::indices_disjoint(left, &other_range)?));
+                            .push(compare.implies(&self.indices_disjoint(left, &other_range)?));
                     }
                 }
             }
@@ -756,7 +775,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     conditions.push(
                         self.int(j as u64)
                             .lt(&prefix)
-                            .implies(&Self::indices_disjoint(left, right)?),
+                            .implies(&self.indices_disjoint(left, right)?),
                     );
                 }
             }
@@ -877,11 +896,13 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Pairwise disjointness is symmetric. The two orientations share one
     /// uninterpreted relation, with no additional axioms about index values.
-    fn indices_disjoint(left: &IndexValue, right: &IndexValue) -> Option<Bool> {
+    fn indices_disjoint(&self, left: &IndexValue, right: &IndexValue) -> Option<Bool> {
         match (left, right) {
-            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(
-                Self::index_ranges_overlap(&(a.clone(), b.clone()), &(c.clone(), d.clone())).not(),
-            ),
+            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(IndicesDisjoint::ranges(
+                self,
+                (a, b.as_ref()),
+                (c, d.as_ref()),
+            )),
             (
                 IndexValue::Slot {
                     allocation: a,
@@ -897,7 +918,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     FuncDecl::new("index_overlap", &[&int, &int, &int, &int], &Sort::bool());
                 let forward = overlap.apply(&[a, i, b, j]).as_bool()?;
                 let reverse = overlap.apply(&[b, j, a, i]).as_bool()?;
-                Some((forward | reverse).not())
+                Some(IndicesDisjoint::opaque(forward, reverse))
             }
             _ => None,
         }
@@ -941,17 +962,6 @@ impl<'tcx> VmExecutor<'tcx> {
         self.slice_index_range_with(array.index_ty, &field(0)?, field)
     }
 
-    fn index_ranges_overlap(
-        (left_start, left_end): &(Int, Option<Int>),
-        (right_start, right_end): &(Int, Option<Int>),
-    ) -> Bool {
-        let starts_before = |start: &Int, end: &Option<Int>| match end {
-            Some(end) => start.lt(end),
-            None => Bool::from_bool(true),
-        };
-        starts_before(left_start, right_end) & starts_before(right_start, left_end)
-    }
-
     /// For every pair of elements of the index array `local`, the condition
     /// that they overlap, as `GetDisjointMutIndex::is_overlapping` defines it.
     /// `None` when the length is not known or an element has no value.
@@ -969,7 +979,11 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut overlaps = Vec::new();
         for (i, left) in ranges.iter().enumerate() {
             for right in &ranges[i + 1..] {
-                overlaps.push(Self::index_ranges_overlap(left, right));
+                overlaps.push(NonOverlap::index_overlap(
+                    self,
+                    (&left.0, left.1.as_ref()),
+                    (&right.0, right.1.as_ref()),
+                ));
             }
         }
         Some(overlaps)

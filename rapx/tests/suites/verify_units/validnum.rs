@@ -25,7 +25,10 @@ unsound_tests! {
 
 #[test]
 fn validnum_invalid_divisor_unknown() {
-    let output = run_with_args("verify_units/validnum/validnum_unsound_07", CMD_VERIFY_TARGETED);
+    let output = run_with_args(
+        "verify_units/validnum/validnum_unsound_07",
+        CMD_VERIFY_TARGETED,
+    );
     assert_function_result(&output, "invalid_division_unknown", "UNKNOWN");
     assert_function_result(&output, "invalid_remainder_unknown", "UNKNOWN");
 }
@@ -71,7 +74,10 @@ unsound_tests_multi! {
 
 #[test]
 fn call_summary_cases() {
-    let output = run_with_args("verify_units/calls/call_summary_unsound", CMD_VERIFY_TARGETED);
+    let output = run_with_args(
+        "verify_units/calls/call_summary_unsound",
+        CMD_VERIFY_TARGETED,
+    );
     assert_result_counts(&output, [2, 11, 0]);
 }
 
@@ -111,4 +117,13 @@ fn vec_set_len_capacity_raw_parts_control() {
 unsound_weak_tests! {
     validnum_std_unsound_01: "verify_units/validnum/validnum_std_unsound_01" => "unsound_std_from_raw_parts_validnum_overflow" => "ValidNum",
     validnum_std_unsound_02: "verify_units/validnum/validnum_std_unsound_02" => "unsound_std_copy_nonoverlapping_validnum" => "ValidNum",
+}
+
+#[test]
+fn validnum_conjunction() {
+    let output = run_with_args("verify_units/validnum/conjunction", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "inside", "SOUND");
+    assert_function_result(&output, "below", "UNSOUND");
+    assert_function_result(&output, "above", "UNSOUND");
+    assert_function_result(&output, "excluded_by_last_condition", "UNSOUND");
 }

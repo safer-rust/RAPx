@@ -25,7 +25,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
     goals: &[&Property<'tcx>],
 ) -> Result<(BasicBlock, LoopRangeExchange, bool), &'static str> {
     let range =
-        RangeIterator::recognize(graph, header).ok_or("Mem needs a private range iterator")?;
+        RangeIterator::recognize(graph, header).ok_or("mem needs a private range iterator")?;
     let body = graph.cfg.body();
     let tcx = graph.tcx();
     let env = crate::compat::typing_env_post_analysis(tcx, graph.def_id());
@@ -33,7 +33,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
         if value.const_.try_eval_bits(tcx, env) == Some(0));
     let mut pointers = Vec::new();
     let mut pointer = |arg: &PropertyArg<'_>| {
-        let id = argument(body, arg).ok_or("Mem needs stable pointer parameters")?;
+        let id = argument(body, arg).ok_or("mem needs stable pointer parameters")?;
         if let Some(index) = pointers.iter().position(|&p| p == id) {
             return Ok(index);
         }
@@ -52,7 +52,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
         _ => {
             let end = plain_local(arg)
                 .filter(|id| range.end_locals.contains(id))
-                .ok_or("Mem bounds must be zero, the cursor or the range end")?;
+                .ok_or("mem bounds must be zero, the cursor or the range end")?;
             count = Some(end);
             Ok(Bound::End)
         }
@@ -60,7 +60,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
     let mut facts = Vec::new();
     for goal in goals {
         let [dst, src, lo, hi] = goal.args() else {
-            return Err("expected a Mem range equality");
+            return Err("expected a mem range equality");
         };
         facts.push(Equality {
             dst: pointer(dst)?,
@@ -70,7 +70,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
         });
     }
     let [a, b] = pointers[..] else {
-        return Err("Mem induction needs two pointer parameters");
+        return Err("mem induction needs two pointer parameters");
     };
     let count = count
         .or_else(|| {
@@ -80,20 +80,20 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
                 .copied()
                 .find(|id| id.as_usize() <= body.arg_count)
         })
-        .ok_or("Mem needs a stable range end")?;
+        .ok_or("mem needs a stable range end")?;
     if body.local_decls[a].ty != body.local_decls[b].ty {
-        return Err("Mem needs matching pointer types");
+        return Err("mem needs matching pointer types");
     }
     let TyKind::RawPtr(chunk, _) = body.local_decls[a].ty.kind_ref() else {
         return Err("expected a chunk pointer");
     };
     if !zero || !stable_buffer_bindings(body, &[a, b]) {
-        return Err("Mem needs stable pointers and the full zero-based range");
+        return Err("mem needs stable pointers and the full zero-based range");
     }
     if *chunk != tcx.types.u8
         && !local_init_array(*chunk).is_some_and(|(element, _)| element == tcx.types.u8)
     {
-        return Err("Mem currently supports u8 and MaybeUninit byte chunks");
+        return Err("mem currently supports u8 and MaybeUninit byte chunks");
     }
     let mut step = RangeStep::new();
     let exit = iteration(graph, header, &range, [a, b], &mut step)

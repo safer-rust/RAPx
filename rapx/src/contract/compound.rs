@@ -13,12 +13,12 @@
 //! }
 //!
 //! StrOrBytes(s: Ptr, T: Ty, n: Expr) {
-//!     ValidCStr(s, n) || (Allocated(s, T, n) && Init(s, T, n))
+//!     ValidCString(s, n) || (Allocated(s, T, n) && Init(s, T, n))
 //! }
 //! ```
 //!
 //! The DSL only *composes* existing primitives; it cannot invent new primitive
-//! semantics (those live in `property_checker.rs`).  Expansion is a pure
+//! semantics (defined in `safety-tags` and evaluated by RAPx).  Expansion is a pure
 //! front-end that produces ordinary `Property` values consumed by the existing
 //! checker.
 
@@ -264,7 +264,7 @@ fn resolve_arg_string<'tcx>(
 
 /// Substitute compound formal parameters with the concrete call-site arguments inside
 /// a literal expression (e.g. turn `size_of(T) * n` into `size_of(u32) * len`,
-/// or `UnwrapIfSome(p)` into `UnwrapIfSome(head)`).
+/// or `unwrap_if_some(p)` into `unwrap_if_some(head)`).
 ///
 /// Only a bare single-segment path that exactly matches a formal parameter name
 /// is replaced, so builtin function names (`size_of`), method names
@@ -302,7 +302,7 @@ fn compound_param_ty_matches_arg_kind(def_ty: &str, kind: super::spec::ArgKind) 
         ("Ptr", ArgKind::Target)
             | ("Ty", ArgKind::Ty)
             | ("Expr", ArgKind::Expr)
-            | ("Ident", ArgKind::Ident)
+            | ("Ident", ArgKind::Ident | ArgKind::Lifetime)
     )
 }
 
@@ -339,43 +339,22 @@ fn expand_compound_body<'tcx>(
             // declared argument roles (e.g. a `Ptr` param used in a `Ty` slot).
             if let Some(spec) = super::spec::find_spec(tag) {
                 match spec.kind {
-                    PropertyKind::Alias | PropertyKind::Alive => {
-                        for (pos, a) in args.iter().enumerate() {
-                            if let CompoundArg::Param(i) = a
-                                && let Some(def_ty) = param_tys.get(*i)
-                                && !compound_param_ty_matches_arg_kind(
-                                    def_ty,
-                                    super::spec::ArgKind::Target,
-                                )
-                            {
-                                let pname = params.get(*i).map(String::as_str).unwrap_or("?");
-                                rap_warn!(
-                                    "contract compound type mismatch: `{tag}` arg {pos} expects \
-                                     {:?}, but param `{pname}` is annotated `{def_ty}`",
-                                    super::spec::ArgKind::Target
-                                );
-                            }
-                        }
-                    }
                     PropertyKind::Unknown => {}
-                    // Fixed-arity tag: match a form by call arity, then check each
-                    // positional parameter annotation against the declared role.
+                    // Literal roles may remain ambiguous until substitution.
                     _ => {
-                        if let Some(form) = spec.forms.iter().find(|f| f.len() == args.len()) {
-                            for (pos, a) in args.iter().enumerate() {
-                                if let CompoundArg::Param(i) = a
-                                    && let (Some(def_ty), Some(&arg_kind)) =
-                                        (param_tys.get(*i), form.get(pos))
-                                    && !compound_param_ty_matches_arg_kind(def_ty, arg_kind)
-                                {
-                                    let pname = params.get(*i).map(String::as_str).unwrap_or("?");
-                                    rap_warn!(
-                                        "contract compound type mismatch: `{tag}` arg {pos} expects \
-                                         {:?}, but param `{pname}` is annotated `{def_ty}`",
-                                        arg_kind
-                                    );
-                                }
-                            }
+                        let form = spec.select_form(args.len(), |pos, role| match &args[pos] {
+                            CompoundArg::Param(i) => param_tys
+                                .get(*i)
+                                .is_none_or(|ty| compound_param_ty_matches_arg_kind(ty, role)),
+                            CompoundArg::Lit(_) => true,
+                        });
+                        if matches!(form, Err(super::spec::FormError::NoMatch))
+                            && spec.accepts_arity(args.len())
+                        {
+                            rap_warn!(
+                                "contract compound type mismatch: `{tag}` expects one of {:?}, compound parameters {params:?} have types {param_tys:?}",
+                                spec.forms
+                            );
                         }
                     }
                 }
@@ -731,7 +710,7 @@ pub(crate) fn register_compounds_from_source(krate: CrateNum, source: &str) -> u
 // ── Procedural-macro contract definitions ─────────────────────
 
 /// Scan the local crate for `#[rapx::def_property("...")]` tool attributes
-/// (emitted by the `rapx_macros::pred` proc-macro) and register each embedded
+/// (emitted by the `safety_tags::pred` proc-macro) and register each embedded
 /// compound-property string.  Returns the number of compounds registered.
 pub(crate) fn register_compound_properties(tcx: rustc_middle::ty::TyCtxt<'_>) -> usize {
     struct Visitor<'tcx> {

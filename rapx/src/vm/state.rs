@@ -146,8 +146,8 @@ pub(crate) struct ContentFacts<'tcx> {
     pub inner_uninit: bool,
     /// Type of a complete initialized write at offset zero; cleared by invalidating writes.
     pub written_pointee_ty: Option<Ty<'tcx>>,
-    /// Trusted `ValidCStr` contract or invariant evidence.
-    pub cstr_trusted: bool,
+    /// Trusted `ValidCString` contract or invariant evidence.
+    pub cstr_trusted: Vec<(Int, safety_tags::strings::CStrInput<Int>)>,
     /// Byte ranges trusted as UTF-8 by `ValidString` contracts.
     pub utf8_trusted: Vec<(Int, Int)>,
     /// Destination element type licensed by `SplitTransmute`; `None` grants none.
@@ -321,11 +321,13 @@ impl<'tcx> VmExecutor<'tcx> {
             .path_state
             .raw_owner_shares
             .get(value.facts.into_raw_id?)?;
-        (transfer.owner == owner
-            && value
-                .provenance_alloc_id()
-                .is_some_and(|id| self.root_alloc(id) == transfer.alloc_id))
-        .then_some(transfer.remaining_shares)
+        safety_tags::spec::PtrFrom::matching_shares(
+            owner,
+            value.provenance_alloc_id().map(|id| self.root_alloc(id)),
+            transfer.owner,
+            transfer.alloc_id,
+            transfer.remaining_shares,
+        )
     }
 
     pub(crate) fn has_available_transfer(&self, alloc_id: AllocId) -> bool {
@@ -618,12 +620,6 @@ impl<'tcx> VmExecutor<'tcx> {
         &mut self.path_state.mem_units[id.0].content
     }
 
-    /// Whether `id` was asserted a valid C string via a `ValidCStr` contract
-    /// fact / struct invariant.
-    pub(crate) fn is_cstr_trusted(&self, id: AllocId) -> bool {
-        self.content(id).facts.cstr_trusted
-    }
-
     /// Whether a contract established UTF-8 validity for this exact byte range.
     pub(crate) fn is_utf8_trusted(&self, id: AllocId, start: &Int, len: &Int) -> bool {
         self.content(id)
@@ -631,8 +627,13 @@ impl<'tcx> VmExecutor<'tcx> {
             .utf8_trusted
             .iter()
             .any(|(trusted_start, trusted_len)| {
-                self.path_implies(&start.eq(trusted_start))
-                    && self.path_implies(&len.eq(trusted_len))
+                self.path_implies(&safety_tags::spec::ValidString::same_range(
+                    self,
+                    start,
+                    len,
+                    trusted_start,
+                    trusted_len,
+                ))
             })
     }
 

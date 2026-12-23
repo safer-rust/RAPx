@@ -152,7 +152,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "Iter(self)",
+        "iter(self)",
         "[0, 127]"
       ]
     }
@@ -254,7 +254,7 @@
   ],
   "core::ffi::c_str::from_ptr": [
     {
-      "tag": "ValidCStr",
+      "tag": "ValidCString",
       "args": [
         "ptr"
       ]
@@ -290,7 +290,7 @@
   ],
   "core::ffi::c_str::from_bytes_with_nul_unchecked": [
     {
-      "tag": "ValidCStr",
+      "tag": "ValidCString",
       "args": [
         "bytes",
         "bytes.len()"
@@ -4567,7 +4567,7 @@
     {
       "tag": "ValidNum",
       "args": [
-        "Iter(self)",
+        "iter(self)",
         "[0, 127]"
       ]
     }
@@ -5697,10 +5697,11 @@
   ],
   "alloc::ffi::c_str::from_vec_unchecked": [
     {
-      "tag": "ValidCStr",
+      "tag": "ValidCString",
       "args": [
         "v",
-        "v.len()"
+        "v.len()",
+        "with_nul = false"
       ]
     }
   ],
@@ -5728,10 +5729,11 @@
   ],
   "alloc::ffi::c_str::from_vec_with_nul_unchecked": [
     {
-      "tag": "ValidCStr",
+      "tag": "ValidCString",
       "args": [
         "v",
-        "v.len()"
+        "v.len()",
+        "with_nul = true"
       ]
     }
   ],

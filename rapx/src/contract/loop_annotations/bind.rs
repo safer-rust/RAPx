@@ -390,7 +390,7 @@ fn bind<'tcx>(
                 })
                 .ok_or("cannot resolve integer field at the loop head")?;
                 if field.projections.contains(&ContractProjection::Deref) {
-                    return Err("Deref(x) is supported in NonOverlap loop invariants".into());
+                    return Err("mem(x) is supported in NonOverlap loop invariants".into());
                 }
                 return ty
                     .is_integral()
@@ -421,63 +421,46 @@ fn bind<'tcx>(
         })?;
         Ok(Property::from_numeric_predicates(vec![predicate]))
     };
-    let memory_range = |expr: &Expr| {
-        let Expr::Call(call) = super::unparen(expr) else {
-            return Err("expected Mem(pointer, start..end)".to_owned());
-        };
-        let (ptr, range) = call
-            .args
-            .iter()
-            .collect_tuple()
-            .ok_or("expected two Mem arguments")?;
-        let Expr::Range(range) = super::unparen(range) else {
-            return Err("expected a half-open Mem range".into());
-        };
-        let (Some(start), Some(end)) = (&range.start, &range.end) else {
-            return Err("Mem needs both range bounds".into());
-        };
-        if identifier(&call.func)? != "Mem"
-            || !matches!(range.limits, syn::RangeLimits::HalfOpen(_))
-        {
-            return Err("expected Mem(pointer, start..end)".into());
-        }
+    let memory_range = |range: &safety_tags::loops::MemoryRange| {
+        let ptr = &range.pointer;
         let name = identifier(ptr)?;
-        let ptr = local(&name)?.ok_or_else(|| format!("cannot resolve Mem pointer `{name}`"))?;
+        let ptr = local(&name)?.ok_or_else(|| format!("cannot resolve mem pointer `{name}`"))?;
         if !matches!(
             body.local_decls[ptr].ty.kind(),
             TyKind::RawPtr(_, Mutability::Mut)
         ) {
             return Err(format!("expected a mutable raw pointer for `{name}`"));
         }
-        Ok((ptr, integer(start)?, integer(end)?))
+        Ok((ptr, integer(&range.start)?, integer(&range.end)?))
     };
     terms
         .iter()
         .map(|item| {
-            let term = &item.expr;
-            if item.loop_entry {
-                let Expr::Binary(cmp) = super::unparen(term) else {
-                    return Err("expected a Mem equality before @loop_entry".into());
-                };
-                if kind != LoopAnnotationKind::Invariant || !matches!(cmp.op, syn::BinOp::Eq(_)) {
-                    return Err("@loop_entry requires a Mem equality in a loop invariant".into());
+            let term = match item {
+                super::LoopTerm::Predicate(term) => term,
+                super::LoopTerm::EntryEquality { current, entry } => {
+                    let (dst, start, end) = memory_range(current)?;
+                    let (src, lo, hi) = memory_range(entry)?;
+                    if start != lo
+                        || end != hi
+                        || body.local_decls[dst].ty != body.local_decls[src].ty
+                    {
+                        return Err(
+                            "mem equality requires matching ranges and pointer types".into()
+                        );
+                    }
+                    let pointer = |id: Local| {
+                        ContractExpr::Place(ContractPlace::local(id.as_usize(), vec![]))
+                    };
+                    return Ok(Property::new_atom(
+                        PropertyKind::LoopEntryRangeEq,
+                        vec![pointer(dst), pointer(src), start, end]
+                            .into_iter()
+                            .map(PropertyArg::Expr)
+                            .collect(),
+                    ));
                 }
-                let (dst, start, end) = memory_range(&cmp.left)?;
-                let (src, lo, hi) = memory_range(&cmp.right)?;
-                if start != lo || end != hi || body.local_decls[dst].ty != body.local_decls[src].ty
-                {
-                    return Err("Mem equality requires matching ranges and pointer types".into());
-                }
-                let pointer =
-                    |id: Local| ContractExpr::Place(ContractPlace::local(id.as_usize(), vec![]));
-                return Ok(Property::new_atom(
-                    PropertyKind::Mem,
-                    vec![pointer(dst), pointer(src), start, end]
-                        .into_iter()
-                        .map(PropertyArg::Expr)
-                        .collect(),
-                ));
-            }
+            };
             let Expr::Call(call) = super::unparen(term) else {
                 return comparison(term);
             };
@@ -522,7 +505,7 @@ fn bind<'tcx>(
                     if tag_kind != PropertyKind::NonOverlap
                         && target.projections.contains(&ContractProjection::Deref)
                     {
-                        return Err("Deref(x) is supported in NonOverlap loop invariants".into());
+                        return Err("mem(x) is supported in NonOverlap loop invariants".into());
                     }
                     let actual = mir_utils::pointee_ty(ty)
                         .ok_or_else(|| format!("expected a pointer for {tag}"))?;

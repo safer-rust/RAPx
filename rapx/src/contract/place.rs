@@ -437,7 +437,7 @@ pub(crate) fn parse_contract_place<'tcx>(
     def_id: DefId,
     expr: &Expr,
 ) -> Option<ContractPlace> {
-    if let Some(arg) = projection_arg(expr, "Iter") {
+    if let Some(arg) = projection_arg(expr, "iter") {
         let mut place = parse_contract_place(tcx, def_id, arg)?;
         place.projections.push(ContractProjection::ForEach);
         return Some(place);
@@ -478,11 +478,12 @@ fn projected_place<'tcx>(
     expr: &Expr,
     root: impl FnOnce(&Expr) -> Option<(ContractPlace, Ty<'tcx>)>,
 ) -> Option<(ContractPlace, Ty<'tcx>)> {
-    let (mut place, projection, ty) = if let Some(arg) = projection_arg(expr, "UnwrapIfSome") {
+    let (mut place, projection, ty) = if let Some(arg) = projection_arg(expr, "unwrap_if_some") {
         let (place, ty) = projected_place(tcx, arg, root)?;
         let (projection, ty) = option_payload(tcx, ty)?;
         (place, projection, ty)
-    } else if let Some(arg) = projection_arg(expr, "Deref") {
+    } else if let Some(arg) = projection_arg(expr, "mem").or_else(|| projection_arg(expr, "Deref"))
+    {
         let (place, ty) = projected_place(tcx, arg, root)?;
         (place, ContractProjection::Deref, mir_utils::pointee_ty(ty)?)
     } else if let Expr::Field(field) = expr {

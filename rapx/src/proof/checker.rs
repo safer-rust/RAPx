@@ -6,6 +6,7 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::outcome::ExecutionStatus;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
+use safety_tags::predicate::AddressPredicate;
 
 mod alias;
 mod auto_trait;
@@ -20,187 +21,64 @@ mod util;
 
 pub(crate) struct PropertyChecker;
 
-/// Dispatch entry for a [`PropertyKind`].
-pub(crate) struct PropertyRule {
-    pub name: &'static str,
-    pub kind: PropertyKind,
-    pub apply: for<'tcx> fn(
-        &PropertyChecker,
-        &VmExecutor<'tcx>,
-        &QueryContext<'tcx>,
-        &Property<'tcx>,
-    ) -> CheckResult,
-}
+type NativeCheck = for<'tcx> fn(
+    &PropertyChecker,
+    &VmExecutor<'tcx>,
+    &QueryContext<'tcx>,
+    &Property<'tcx>,
+) -> CheckResult;
 
-/// Every property rule, in dispatch order.
-pub(crate) const PROPERTY_RULES: &[PropertyRule] = &[
-    PropertyRule {
-        name: "align",
-        kind: PropertyKind::Align,
-        apply: PropertyChecker::check_align,
-    },
-    PropertyRule {
-        name: "non_null",
-        kind: PropertyKind::NonNull,
-        apply: PropertyChecker::check_non_null,
-    },
-    PropertyRule {
-        name: "null",
-        kind: PropertyKind::Null,
-        apply: PropertyChecker::check_null,
-    },
-    PropertyRule {
-        name: "allocated",
-        kind: PropertyKind::Allocated,
-        apply: PropertyChecker::check_allocated,
-    },
-    PropertyRule {
-        name: "in_bound",
-        kind: PropertyKind::InBound,
-        apply: PropertyChecker::check_in_bound,
-    },
-    PropertyRule {
-        name: "index_in_bound",
-        kind: PropertyKind::IndexInBound,
-        apply: PropertyChecker::check_index_contract,
-    },
-    PropertyRule {
-        name: "indices_disjoint",
-        kind: PropertyKind::IndicesDisjoint,
-        apply: PropertyChecker::check_index_contract,
-    },
-    PropertyRule {
-        name: "indices_in_bound",
-        kind: PropertyKind::IndicesInBound,
-        apply: PropertyChecker::check_index_contract,
-    },
-    PropertyRule {
-        name: "non_overlap_prefix",
-        kind: PropertyKind::NonOverlapPrefix,
-        apply: PropertyChecker::check_index_contract,
-    },
-    PropertyRule {
-        name: "slice_offset",
-        kind: PropertyKind::SliceOffset,
-        apply: PropertyChecker::check_slice_offset,
-    },
-    PropertyRule {
-        name: "init",
-        kind: PropertyKind::Init,
-        apply: PropertyChecker::check_init,
-    },
-    PropertyRule {
-        name: "typed",
-        kind: PropertyKind::Typed,
-        apply: PropertyChecker::check_typed,
-    },
-    PropertyRule {
-        name: "alias",
-        kind: PropertyKind::Alias,
-        apply: PropertyChecker::check_alias,
-    },
-    PropertyRule {
-        name: "write_access",
-        kind: PropertyKind::WriteAccess,
-        apply: PropertyChecker::check_write_access,
-    },
-    PropertyRule {
-        name: "owning",
-        kind: PropertyKind::Owning,
-        apply: PropertyChecker::check_owning,
-    },
-    PropertyRule {
-        name: "ptr_from",
-        kind: PropertyKind::PtrFrom,
-        apply: PropertyChecker::check_ptr_from,
-    },
-    PropertyRule {
-        name: "alive",
-        kind: PropertyKind::Alive,
-        apply: PropertyChecker::check_alive,
-    },
-    PropertyRule {
-        name: "non_overlap",
-        kind: PropertyKind::NonOverlap,
-        apply: PropertyChecker::check_non_overlap,
-    },
-    PropertyRule {
-        name: "non_volatile",
-        kind: PropertyKind::NonVolatile,
-        // Assume analyzed code does not mix volatile and non-volatile access.
-        apply: |_, _, _, _| CheckResult::ProvedByRule,
-    },
-    PropertyRule {
-        name: "valid_num",
-        kind: PropertyKind::ValidNum,
-        apply: PropertyChecker::check_valid_num,
-    },
-    PropertyRule {
-        name: "valid_string",
-        kind: PropertyKind::ValidString,
-        apply: PropertyChecker::check_valid_string,
-    },
-    PropertyRule {
-        name: "valid_cstr",
-        kind: PropertyKind::ValidCStr,
-        apply: PropertyChecker::check_valid_cstr,
-    },
-    PropertyRule {
-        name: "valid_transmute",
-        kind: PropertyKind::ValidTransmute,
-        apply: PropertyChecker::check_valid_transmute,
-    },
-    PropertyRule {
-        name: "split_transmute",
-        kind: PropertyKind::SplitTransmute,
-        apply: PropertyChecker::check_split_transmute,
-    },
-    PropertyRule {
-        name: "trait",
-        kind: PropertyKind::Trait,
-        apply: PropertyChecker::check_trait,
-    },
-    PropertyRule {
-        name: "size",
-        kind: PropertyKind::Size,
-        apply: PropertyChecker::check_size,
-    },
-    PropertyRule {
-        name: "no_padding",
-        kind: PropertyKind::NoPadding,
-        apply: PropertyChecker::check_no_padding,
-    },
-    PropertyRule {
-        name: "contain_no_type",
-        kind: PropertyKind::ContainNoType,
-        apply: PropertyChecker::check_contain_no_type,
-    },
-    PropertyRule {
-        name: "no_raw_ptr",
-        kind: PropertyKind::NoRawPtr,
-        apply: PropertyChecker::check_no_raw_ptr,
-    },
-    PropertyRule {
-        name: "no_internal_mut",
-        kind: PropertyKind::NoInternalMut,
-        apply: PropertyChecker::check_no_internal_mut,
-    },
-    PropertyRule {
-        name: "uni_internal_mut",
-        kind: PropertyKind::UniInternalMut,
-        apply: PropertyChecker::check_uni_internal_mut,
-    },
-    PropertyRule {
-        name: "atomic_update",
-        kind: PropertyKind::AtomicUpdate,
-        apply: PropertyChecker::check_atomic_update,
-    },
-    PropertyRule {
-        name: "ref_send",
-        kind: PropertyKind::RefSend,
-        apply: PropertyChecker::check_ref_send,
-    },
-];
+/// Exhaustive dispatch makes a new property a compile-time decision. Address
+/// predicates are compiled from their declarations. Loop snapshots are
+/// discharged by the loop verifier.
+fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
+    use PropertyKind::*;
+    Some(match kind {
+        NonNull | Null | Align | LoopEntryRangeEq | Unknown => return None,
+        Allocated => PropertyChecker::check_allocated,
+        InBound => PropertyChecker::check_in_bound,
+        IndexInBound | IndicesDisjoint | IndicesInBound | NonOverlapPrefix => {
+            PropertyChecker::check_index_contract
+        }
+        SliceOffset => PropertyChecker::check_slice_offset,
+        Init => PropertyChecker::check_init,
+        Typed => PropertyChecker::check_typed,
+        Alias => PropertyChecker::check_alias,
+        WriteAccess => PropertyChecker::check_write_access,
+        Owning => PropertyChecker::check_owning,
+        PtrFrom => PropertyChecker::check_ptr_from,
+        Alive => PropertyChecker::check_alive,
+        NonOverlap => PropertyChecker::check_non_overlap,
+        NonVolatile => {
+            |_, _, _, _| CheckResult::from_evidence(Some(safety_tags::spec::NonVolatile::ASSUMED))
+        }
+        Opened => PropertyChecker::check_opened,
+        Pinned => PropertyChecker::check_pinned,
+        Unwrap => PropertyChecker::check_unwrap,
+        Unreachable => |checker, vm, _, _| {
+            let solver = z3::Solver::new();
+            vm.assert_all(&solver);
+            checker.smt_check(
+                &solver,
+                &safety_tags::spec::Unreachable::condition(vm).not(),
+            )
+        },
+        ValidNum => PropertyChecker::check_valid_num,
+        ValidString => PropertyChecker::check_valid_string,
+        ValidCString => PropertyChecker::check_valid_cstr,
+        ValidTransmute => PropertyChecker::check_valid_transmute,
+        SplitTransmute => PropertyChecker::check_split_transmute,
+        Trait => PropertyChecker::check_trait,
+        Size => PropertyChecker::check_size,
+        NoPadding => PropertyChecker::check_no_padding,
+        ContainNoType => PropertyChecker::check_contain_no_type,
+        NoRawPtr => PropertyChecker::check_no_raw_ptr,
+        NoInternalMut => PropertyChecker::check_no_internal_mut,
+        UniInternalMut => PropertyChecker::check_uni_internal_mut,
+        AtomicUpdate => PropertyChecker::check_atomic_update,
+        RefSend => PropertyChecker::check_ref_send,
+    })
+}
 
 impl PropertyChecker {
     /// Check one property in one replayed state using the supplied MIR bindings.
@@ -290,7 +168,9 @@ impl PropertyChecker {
                 _ => None,
             });
             let established = match atom.kind {
-                PropertyKind::Align => expected_ty.is_some() && facts.aligned_ty == expected_ty,
+                kind if kind.predicate() == Some(AddressPredicate::ALIGNED) => {
+                    expected_ty.is_some() && facts.aligned_ty == expected_ty
+                }
                 PropertyKind::Allocated => facts
                     .allocated
                     .as_ref()
@@ -354,11 +234,15 @@ impl PropertyChecker {
                 {
                     return CheckResult::Unknown(UnknownReason::IncompleteInline);
                 }
-                let Some(rule) = PROPERTY_RULES.iter().find(|r| r.kind == atom.kind) else {
-                    return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+                let result = if let Some(predicate) = atom.kind.predicate() {
+                    self.check_address_predicate(vm_state, query, property, predicate)
+                } else {
+                    let Some(check) = native_check(atom.kind) else {
+                        return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+                    };
+                    crate::rap_debug!("property rule: {:?}", atom.kind);
+                    check(self, vm_state, query, property)
                 };
-                crate::rap_debug!("property rule: {}", rule.name);
-                let result = (rule.apply)(self, vm_state, query, property);
                 if vm_state.diagnostics().has_incomplete_inline_branch()
                     && result == CheckResult::Failed
                 {
@@ -389,10 +273,20 @@ impl PropertyChecker {
         }
         CheckResult::disjunction_with_guards(property.disjuncts().iter().zip(results).map(
             |(disjunct, result)| {
-                let false_guard = matches!(
-                    disjunct.kind(),
-                    Some(PropertyKind::Size | PropertyKind::Null | PropertyKind::Trait)
-                );
+                // A counterexample to Null need not refute the other branch.
+                // Only discard this guard when it is false on the whole path.
+                let false_guard = match disjunct.kind() {
+                    Some(PropertyKind::Size | PropertyKind::Trait) => true,
+                    Some(PropertyKind::Null) if matches!(result, CheckResult::Failed) => self
+                        .check_address_predicate(
+                            vm_state,
+                            query,
+                            disjunct,
+                            AddressPredicate::NON_ZERO,
+                        )
+                        .is_proved(),
+                    _ => false,
+                };
                 (result, false_guard)
             },
         ))
@@ -413,5 +307,27 @@ impl PropertyChecker {
             overall = overall.and(result);
         }
         overall
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_declared_tag_has_one_verification_entry() {
+        for spec in safety_tags::spec::SPECS {
+            if spec.kind == PropertyKind::Unknown {
+                continue;
+            }
+            let native = usize::from(native_check(spec.kind).is_some());
+            let declarative = usize::from(spec.kind.predicate().is_some());
+            assert_eq!(
+                native + declarative,
+                1,
+                "verification entries for {}",
+                spec.tag
+            );
+        }
     }
 }

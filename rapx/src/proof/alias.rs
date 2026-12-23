@@ -160,6 +160,18 @@ fn origin_alias_hazard_accepted<'tcx>(
         .is_some_and(|alloc_id| vm_state.has_alias_hazard(alloc_id))
 }
 
+/// The pointer must still denote the raw input itself, not a field or subrange.
+fn forwarded_raw_input<'tcx>(vm: &VmExecutor<'tcx>, pointer: &VmValue<'tcx>) -> bool {
+    let Some(source) = vm.source_param(pointer) else {
+        return false;
+    };
+    vm.frame_body().local_decls[source].ty.is_raw_ptr()
+        && vm.local_value(source).is_some_and(|input| {
+            input.provenance_alloc_id() == pointer.provenance_alloc_id()
+                && input.z3_term == pointer.z3_term
+        })
+}
+
 /// Flow-sensitive shared-XOR-mutable check for a view-producing query.
 /// Walks the VM's *current* locals (not a static derivation tree), grouping a
 /// live reference view as conflicting when it names the same allocation, or a
@@ -181,6 +193,7 @@ fn flow_xor_violation<'tcx>(
     let origin_local = origin_place.local;
     let origin_alloc = origin_val.provenance_alloc_id()?;
     let origin_root = vm_state.root_alloc(origin_alloc);
+    let forwarded = forwarded_raw_input(vm_state, origin_val);
     let live = alias_hazard::live_locals_at(
         vm_state.tcx,
         query.caller,
@@ -192,7 +205,9 @@ fn flow_xor_violation<'tcx>(
     let body = vm_state.frame_body();
     let mut undecided = false;
     for (local, val) in &vm_state.all_local_values() {
-        if *local == origin_local {
+        // Statement queries see the just-written reference in the VM.
+        // It cannot be a pre-existing view conflicting with itself.
+        if *local == origin_local || (query.callee.is_none() && query.destination == Some(*local)) {
             continue;
         }
         if !live.contains(local) {
@@ -205,51 +220,51 @@ fn flow_xor_violation<'tcx>(
             rustc_middle::ty::TyKind::Ref(_, _, m) => *m,
             _ => continue,
         };
-        let same_alloc = prov.alloc_id == origin_alloc;
-        let same_root = vm_state.root_alloc(prov.alloc_id) == origin_root;
-        if !same_alloc && !same_root {
-            continue;
-        }
         let view_mut = mutability == rustc_middle::ty::Mutability::Mut;
-        if unique && view_mut {
-            if vm_state.alloc_derives_from(origin_alloc, prov.alloc_id) {
+        let conflict = safety_tags::spec::Alias::conflict(
+            origin_root,
+            vm_state.root_alloc(prov.alloc_id),
+            unique,
+            view_mut,
+            // A raw input predates every local view. Sharing its allocation
+            // does not make the input a reborrow of a later reference.
+            || !forwarded && vm_state.alloc_derives_from(origin_alloc, prov.alloc_id),
+            || {
+                let live_size = reference_byte_size(vm_state, body.local_decls[*local].ty, || {
+                    vm_state.len_from_value(val)
+                });
+                view_size
+                    .as_ref()
+                    .zip(live_size)
+                    .and_then(|(size, live_size)| {
+                        byte_ranges_may_overlap(
+                            vm_state,
+                            &origin_val.z3_term,
+                            size,
+                            &val.z3_term,
+                            &live_size,
+                        )
+                    })
+            },
+        );
+        match conflict {
+            Some(false) => continue,
+            None => {
+                undecided = true;
                 continue;
             }
-            let live_size = reference_byte_size(vm_state, body.local_decls[*local].ty, || {
-                vm_state.len_from_value(val)
-            });
-            let overlap = view_size
-                .as_ref()
-                .zip(live_size)
-                .and_then(|(size, live_size)| {
-                    byte_ranges_may_overlap(
-                        vm_state,
-                        &origin_val.z3_term,
-                        size,
-                        &val.z3_term,
-                        &live_size,
-                    )
-                });
-            match overlap {
-                Some(false) => continue,
-                Some(true) => {
-                    return Some(VmAliasResult::Failed(
-                        "producing &mut while a live &mut overlaps the same data".into(),
-                    ));
-                }
-                None => {
-                    undecided = true;
-                    continue;
-                }
+            Some(true) if unique && view_mut => {
+                return Some(VmAliasResult::Failed(
+                    "producing &mut while a live &mut overlaps the same data".into(),
+                ));
             }
-        }
-        let conflicts = if unique { !view_mut } else { view_mut };
-        if conflicts {
-            let produced = if unique { "&mut" } else { "&" };
-            let live_kind = if view_mut { "&mut" } else { "&" };
-            return Some(VmAliasResult::Failed(format!(
-                "producing {produced} while a live {live_kind} aliases the same data"
-            )));
+            Some(true) => {
+                let produced = if unique { "&mut" } else { "&" };
+                let live_kind = if view_mut { "&mut" } else { "&" };
+                return Some(VmAliasResult::Failed(format!(
+                    "producing {produced} while a live {live_kind} aliases the same data"
+                )));
+            }
         }
     }
     undecided.then_some(VmAliasResult::Unknown)
@@ -336,13 +351,7 @@ fn ranges_overlap<'tcx>(
     b: &Int,
     b_size: &Int,
 ) -> Bool {
-    let zero = vm_state.int(0);
-    Bool::and(&[
-        &a_size.gt(&zero),
-        &b_size.gt(&zero),
-        &a.lt(&Int::add(&[b, b_size])),
-        &b.lt(&Int::add(&[a, a_size])),
-    ])
+    safety_tags::spec::NonOverlap::regions(vm_state, a, a_size, b, b_size).not()
 }
 
 /// Whether `[a, a + a_size)` and `[b, b + b_size)` may share a byte on this
@@ -467,7 +476,8 @@ fn check_alias_exclusivity<'tcx>(
                             || vm_state.len_from_value(&origin_val),
                         )
                     });
-                if !origin_alias_hazard_accepted(vm_state, &origin_val)
+                if (!origin_alias_hazard_accepted(vm_state, &origin_val)
+                    || forwarded_raw_input(vm_state, &origin_val))
                     && let Some(result) = flow_xor_violation(
                         vm_state,
                         query,
@@ -803,7 +813,7 @@ fn check_view_alias<'tcx>(
     // `Owned`/`MutRef`/`SharedRef` fast-paths below, which otherwise prove
     // without checking — e.g. two raw pointers split from one owned `Vec`, then
     // `&` and `&mut` views of each while the first is still live. An
-    // `Alias`/`Ptr2Ref` precondition discharges the obligation.
+    // external alias contract still requires checking local views of a raw input.
     let view_size = destination
         .filter(|_| kind == HazardKind::UniqueView)
         .and_then(|dest| {
@@ -811,7 +821,9 @@ fn check_view_alias<'tcx>(
                 len_arg.map(|op| vm_state.value_of_operand(op).z3_term)
             })
         });
-    if !origin_alias_hazard_accepted(vm_state, &origin_val)
+    let delegated = origin_alias_hazard_accepted(vm_state, &origin_val);
+    let forwarded = delegated && forwarded_raw_input(vm_state, &origin_val);
+    if (!delegated || forwarded)
         && let Some(result) = flow_xor_violation(
             vm_state,
             query,
@@ -962,6 +974,12 @@ fn check_view_alias<'tcx>(
     }
 
     if !dest_escapes {
+        return VmAliasResult::Proved;
+    }
+
+    // Local conflicts were checked above. Only the external exclusivity
+    // obligation can be delegated to the caller.
+    if forwarded {
         return VmAliasResult::Proved;
     }
 

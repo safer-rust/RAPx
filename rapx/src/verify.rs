@@ -754,7 +754,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 rap_info!("  ensures (implementor must satisfy):");
                 for method in inherited {
                     rap_info!(
-                        "    fn {}: return = Mem(self)@fn_entry",
+                        "    fn {}: return = mem(self)@fn_entry",
                         self.tcx.def_path_str(method)
                     );
                     let id = trait_target.impl_def_id;

@@ -73,3 +73,17 @@ pub fn sound_trait_assoc_const_argument<T: ByteCount>(data: &[u32]) {
     let ptr = preserve_ptr(T::BYTES, data.as_ptr());
     unsafe { require_u32_alignment(ptr) }
 }
+
+#[repr(align(8))]
+struct AlignedZst;
+
+// The address must satisfy the type's alignment even when its size is zero.
+#[rapx::verify]
+pub fn misaligned_zst_address() {
+    unsafe { require_align::<AlignedZst>(1usize as *const AlignedZst) }
+}
+
+#[rapx::verify]
+pub fn aligned_zst_address() {
+    unsafe { require_align::<AlignedZst>(8usize as *const AlignedZst) }
+}

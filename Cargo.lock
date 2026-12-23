@@ -693,6 +693,7 @@ dependencies = [
  "quote",
  "rand",
  "rustc-hash",
+ "safety-tags",
  "scoped-tls-hkt",
  "serde",
  "serde_json",
@@ -702,13 +703,6 @@ dependencies = [
  "unicode-width",
  "walkdir",
  "z3",
-]
-
-[[package]]
-name = "rapx-macros"
-version = "0.7.53"
-dependencies = [
- "quote",
 ]
 
 [[package]]
@@ -741,6 +735,22 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "safety-tags"
+version = "0.8.81"
+dependencies = [
+ "quote",
+ "safety-tags-macros",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "safety-tags-macros"
+version = "0.8.81"
+dependencies = [
+ "quote",
+]
 
 [[package]]
 name = "same-file"

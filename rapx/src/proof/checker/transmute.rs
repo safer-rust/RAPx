@@ -3,7 +3,6 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{Property, PropertyArg};
-use crate::util::mir_utils;
 use rustc_middle::ty::{GenericArgKind, Ty, TyKind};
 
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -16,23 +15,25 @@ impl PropertyChecker {
     pub(super) fn check_valid_transmute<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
-        _query: &QueryContext<'tcx>,
+        query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let src = property.try_type_arg_at(0);
-        let dst = property.try_type_arg_at(1);
-        match (src, dst) {
-            (Some(s), Some(d)) => {
-                let ss = vm_state.size_of_ty(s);
-                let ds = vm_state.size_of_ty(d);
-                if ss == 0 || ds == 0 || ss == ds {
-                    CheckResult::ProvedByRule
-                } else {
-                    CheckResult::Failed
-                }
-            }
-            _ => CheckResult::ProvedByRule,
-        }
+        use safety_tags::{layout::Bits, spec::ValidTransmute};
+        let (Some(src), Some(dst)) = (property.try_type_arg_at(0), property.try_type_arg_at(1))
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let src = vm_state.instantiate_callsite_ty(query, src);
+        let dst = vm_state.instantiate_callsite_ty(query, dst);
+        let layout = |ty: Ty<'tcx>| {
+            let bits = match ty.kind_ref() {
+                TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => Bits::Any,
+                TyKind::Bool | TyKind::Char => Bits::Restricted,
+                _ => Bits::Unknown,
+            };
+            (vm_state.known_size_of_ty(ty), bits)
+        };
+        CheckResult::from_evidence(ValidTransmute::check(src == dst, layout(src), layout(dst)))
     }
 
     pub(super) fn check_trait<'tcx>(
@@ -52,48 +53,23 @@ impl PropertyChecker {
 
         let tcx = vm_state.tcx;
 
-        if trait_name == "Copy" {
-            let typing_env = crate::compat::typing_env_post_analysis(tcx, query.caller);
-            if tcx.type_is_copy_modulo_regions(typing_env, ty) {
-                return CheckResult::ProvedByRule;
-            }
-            let resolved = vm_state.instantiate_callsite_ty(query, ty);
-            if resolved != ty && tcx.type_is_copy_modulo_regions(typing_env, resolved) {
-                return CheckResult::ProvedByRule;
-            }
-        }
-
-        if trait_name == "Sized" {
-            if !ty.is_sized(
-                tcx,
-                crate::compat::typing_env_post_analysis(tcx, query.caller),
-            ) {
-                return CheckResult::Failed;
-            }
-            return CheckResult::ProvedByRule;
-        }
-
-        let predicates = tcx.clauses_of(query.caller);
-        let pred_iter = predicates.clauses.iter();
-        for (predicate, _span) in pred_iter {
-            if let rustc_middle::ty::ClauseKind::Trait(trait_ref) = predicate.kind().skip_binder()
-                && trait_ref.self_ty() == ty
-            {
-                let short_name = crate::util::name::short_fn_name(tcx, trait_ref.def_id());
-                if short_name == trait_name {
-                    return CheckResult::ProvedByRule;
+        let env = crate::compat::typing_env_post_analysis(tcx, query.caller);
+        CheckResult::from_evidence(safety_tags::spec::Trait::check(
+            trait_name,
+            || {
+                tcx.type_is_copy_modulo_regions(env, ty) || {
+                    let resolved = vm_state.instantiate_callsite_ty(query, ty);
+                    resolved != ty && tcx.type_is_copy_modulo_regions(env, resolved)
                 }
-            }
-        }
-
-        // A `Copy` obligation that none of the fast-paths discharged is a
-        // confirmed violation: either `ty` is a concrete non-`Copy` type, or it
-        // is a generic parameter without a `Copy` bound (and some instantiation
-        // is non-`Copy`).  An unrecognized trait name stays Unknown.
-        if trait_name == "Copy" {
-            return CheckResult::Failed;
-        }
-        CheckResult::Unknown(UnknownReason::Unimplemented)
+            },
+            || ty.is_sized(tcx, env),
+            || {
+                tcx.clauses_of(query.caller).clauses.iter().any(|(predicate,_)| {
+            matches!(predicate.kind().skip_binder(), rustc_middle::ty::ClauseKind::Trait(bound)
+                if bound.self_ty()==ty && crate::util::name::short_fn_name(tcx,bound.def_id())==trait_name)
+        })
+            },
+        ))
     }
 
     pub(super) fn check_split_transmute<'tcx>(
@@ -116,62 +92,21 @@ impl PropertyChecker {
             .map(|op| vm_state.value_of_operand(op))
             .and_then(|receiver| receiver.provenance)
             .and_then(|prov| vm_state.content(prov.alloc_id).facts.split_transmute_to);
-        if let (Some(licensed), Some(d)) = (licensed, dst) {
-            let d_elem = match d.kind_ref() {
-                TyKind::Slice(e) => *e,
-                _ => d,
-            };
-            if licensed == d_elem {
-                return CheckResult::ProvedByRule;
-            }
-        }
-        match (src, dst) {
-            (Some(mut s), Some(mut d)) => {
-                // If the type is a slice (e.g. `[T]` from contract parsing), unwrap
-                // to the element type.  `unwrap_array_expr` strips the array expr
-                // in the parser, but some paths (e.g. `parse_type` fallback) may
-                // keep the slice wrapper.
-                if let TyKind::Slice(elem) = s.kind_ref() {
-                    s = *elem;
-                }
-                if let TyKind::Slice(elem) = d.kind_ref() {
-                    d = *elem;
-                }
-
-                if s == d {
-                    return CheckResult::ProvedByRule;
-                }
-
-                if Self::is_simd_vector(d)
-                    && let TyKind::Adt(_, args) = d.kind()
-                    && args
-                        .iter()
-                        .any(|a| matches!(a.kind(), GenericArgKind::Type(t) if t == s))
-                {
-                    return CheckResult::ProvedByRule;
-                }
-
-                if !Self::all_bit_patterns_valid(d) {
-                    return CheckResult::Failed;
-                }
-                let (Some(src_sz), Some(dst_sz)) =
-                    (Self::ty_size(vm_state, s), Self::ty_size(vm_state, d))
-                else {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                };
-                if src_sz == 0 || dst_sz == 0 {
-                    return CheckResult::Failed;
-                }
-                // A split transmute is sound whenever the destination element
-                // type accepts all bit patterns (integers, floats, raw pointers):
-                // any contiguous `size_of::<U>()`-byte chunk of the source is
-                // then a valid destination value. This holds for both narrowing
-                // (`[usize]` -> `[u8]`, src_sz >= dst_sz) and widening
-                // (`[u8]` -> `[usize]`, src_sz < dst_sz) transmutes.
-                CheckResult::ProvedByRule
-            }
-            _ => CheckResult::Failed,
-        }
+        let element = |ty: Ty<'tcx>| match ty.kind_ref() {
+            TyKind::Slice(elem) => *elem,
+            _ => ty,
+        };
+        CheckResult::from_evidence(safety_tags::spec::SplitTransmute::check(
+            src.map(element),
+            dst.map(element),
+            licensed,
+            |s, d| {
+                Self::is_simd_vector(*d)
+                    && matches!(d.kind(),TyKind::Adt(_,args) if args.iter().any(|a| matches!(a.kind(),GenericArgKind::Type(t) if t==*s)))
+            },
+            |d| Self::all_bit_patterns_valid(*d),
+            |t| vm_state.known_size_of_ty(*t),
+        ))
     }
 
     /// Return true if `ty` is a SIMD vector (a `#[repr(simd)]` ADT such as
@@ -181,27 +116,6 @@ impl PropertyChecker {
             return adt_def.repr().simd();
         }
         false
-    }
-
-    /// Return an exact type size when its layout is available.
-    fn ty_size<'tcx>(vm_state: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> Option<u64> {
-        let sz = vm_state.size_of_ty(ty);
-        if sz > 0 {
-            return Some(sz);
-        }
-        let typing_env =
-            crate::compat::typing_env_post_analysis(vm_state.tcx, vm_state.current_def_id());
-        mir_utils::catch_panic(|| {
-            vm_state
-                .tcx
-                .layout_of(rustc_middle::ty::PseudoCanonicalInput {
-                    typing_env,
-                    value: ty,
-                })
-        })
-        .ok()
-        .and_then(|r| r.ok())
-        .map(|l| l.size.bytes())
     }
 
     /// Returns true for integer and float types that accept all possible bit patterns

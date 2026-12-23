@@ -89,7 +89,7 @@ impl RangeStep {
             solver::check(&s) == SatResult::Unsat
         };
         if !valid(&[], holds(&self.entry, &zero, &k)) {
-            return Err("Mem equality is not established at loop entry");
+            return Err("mem equality is not established at loop entry");
         }
         // k is arbitrary. Instantiate the head hypothesis at k and at the
         // only position the iteration can access. No quantifier is needed.
@@ -103,7 +103,7 @@ impl RangeStep {
             ],
             holds(&self.after, &(i + Int::from_u64(1)), &k),
         ) {
-            return Err("Mem equality is not preserved on the backedge");
+            return Err("mem equality is not preserved on the backedge");
         }
         Ok(valid(
             &[k.ge(&zero), k.lt(&end), holds(&self.head, &end, &k)],

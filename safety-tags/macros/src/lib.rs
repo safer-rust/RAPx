@@ -4,13 +4,8 @@
 //! `#[rapx::def_property("...")]` tool attribute that the RAPx verifier reads
 //! from the crate's MIR/HIR metadata.
 //!
-//! ```rust
-//! #![feature(register_tool)]
-//! #![register_tool(rapx)]
-//! use rapx_macros::pred;
-//!
-//! pred!(my_safe_read(p: Ptr, T: Ty, n: Expr) { NonNull(p) && Align(p, T) && Allocated(p, T, n) });
-//! ```
+//! Import `pred!` through `safety_tags::pred` in an annotated crate.
+//! Register the `rapx` tool on nightly Rust to use the generated attribute.
 //!
 //! The body is a boolean combination of the primitive safety properties
 //! (`NonNull`, `Align`, `Allocated`, ...) and other compound properties.  The

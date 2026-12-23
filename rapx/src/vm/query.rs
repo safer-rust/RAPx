@@ -14,7 +14,48 @@ use rustc_middle::{
     mir::{Local, Operand},
     ty::{Ty, TyKind},
 };
+use safety_tags::formula;
+use safety_tags::spec::{Allocated, NonOverlap};
 use z3::ast::{Ast, Bool, Int};
+
+impl safety_tags::predicate::AddressLogic for VmExecutor<'_> {
+    fn constant(&self, n: u64) -> Int {
+        self.int(n)
+    }
+    fn remainder(&self, address: &Int, align: &Int) -> Int {
+        address.rem(align)
+    }
+}
+
+impl formula::Logic for VmExecutor<'_> {
+    type Int = Int;
+    type Bool = Bool;
+
+    fn truth(&self) -> Bool {
+        Bool::from_bool(true)
+    }
+    fn zero(&self) -> Int {
+        self.int(0)
+    }
+    fn add(&self, a: &Int, b: &Int) -> Int {
+        a + b
+    }
+    fn sub(&self, a: &Int, b: &Int) -> Int {
+        a - b
+    }
+    fn mul(&self, a: &Int, b: &Int) -> Int {
+        a * b
+    }
+    fn equal(&self, a: &Int, b: &Int) -> Bool {
+        a.eq(b)
+    }
+    fn less(&self, a: &Int, b: &Int) -> Bool {
+        a.lt(b)
+    }
+    fn at_most(&self, a: &Int, b: &Int) -> Bool {
+        a.le(b)
+    }
+}
 
 impl<'tcx> VmExecutor<'tcx> {
     /// Resolve a property's target using the query's call arguments.
@@ -72,6 +113,21 @@ impl<'tcx> VmExecutor<'tcx> {
             .collect()
     }
 
+    /// Exact size of a type, without substituting an element size for a DST
+    /// or a default byte width when layout information is unavailable.
+    pub(crate) fn contract_type_size(&self, ty: Ty<'tcx>) -> Option<Int> {
+        if let Some(bytes) = self.known_size_of_ty(ty) {
+            return Some(self.int(bytes));
+        }
+        match ty.kind_ref() {
+            TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..) => None,
+            TyKind::Array(elem, len) => {
+                Some(self.contract_type_size(*elem)? * self.const_len_term(len))
+            }
+            _ => self.cached_size(ty).cloned(),
+        }
+    }
+
     /// Whether the two resolved pointer ranges of a `NonOverlap` atom overlap.
     pub(crate) fn pointer_ranges_overlap(
         &self,
@@ -93,9 +149,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let elem_size = match property.args().get(2) {
             Some(PropertyArg::Ty(ty)) => {
                 let ty = query.map_or(*ty, |query| self.instantiate_callsite_ty(query, *ty));
-                self.known_size_of_ty(ty)
-                    .map(|size| self.int(size))
-                    .or_else(|| self.cached_size(ty).cloned())?
+                self.contract_type_size(ty)?
             }
             None => {
                 let size = self
@@ -108,12 +162,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             _ => return None,
         };
-        let bytes = Int::mul(&[&elem_size, &count]);
-        Some(Bool::and(&[
-            &bytes.gt(self.int(0)),
-            &first.z3_term.lt(&second.z3_term + &bytes),
-            &second.z3_term.lt(&first.z3_term + &bytes),
-        ]))
+        Some(NonOverlap::elements(self, &first.z3_term, &second.z3_term, &elem_size, &count).not())
     }
 
     /// Resolve a bound place, including its enum payload, at a call site.
@@ -313,7 +362,6 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let solver = z3::Solver::new();
         self.assert_path_constraints(&solver);
-        let end = Int::add(&[address, bytes]);
         ranges.iter().any(|bound| {
             let AllocBoundFact::Bytes {
                 address: start,
@@ -322,13 +370,7 @@ impl<'tcx> VmExecutor<'tcx> {
             else {
                 return false;
             };
-            let limit = Int::add(&[start, size]);
-            let covered = z3::ast::Bool::and(&[
-                &address.ge(start),
-                &address.le(&limit),
-                &end.ge(start),
-                &end.le(&limit),
-            ]);
+            let covered = Allocated::covers(self, start, size, address, bytes);
             solver.push();
             // A recorded byte range has nonnegative length, including when
             // its usize count is no longer a live local in this frame.
@@ -522,10 +564,10 @@ impl<'tcx> VmExecutor<'tcx> {
         if let (Some(elem), Some(count)) =
             (elem_size.simplify().as_u64(), count.simplify().as_u64())
         {
-            if let Some(bytes) = elem.max(1).checked_mul(count.max(1)) {
+            if let Some(bytes) = elem.checked_mul(count) {
                 return self.int(bytes);
             }
         }
-        Int::mul(&[&elem_size, &count])
+        formula::byte_len(self, &count, &elem_size)
     }
 }

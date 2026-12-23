@@ -280,7 +280,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.content_mut(alloc_id).facts.init = true;
         }
         if let Some(elem_size) = slice_elem_size {
-            // Keep a bounded byte prefix for `ValidCStr` and `ValidString` checks.
+            // Keep a bounded byte prefix for `ValidCString` and `ValidString` checks.
             let step = elem_size.max(1) as usize;
             for i in 0..16 {
                 let offset = i * step;

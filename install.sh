@@ -2,7 +2,7 @@
 
 set -e
 
-# Format the whole workspace (rapx + rapx/macros).
+# Format the whole workspace.
 cargo fmt -q
 
 # Install the rapx and cargo-rapx binaries.

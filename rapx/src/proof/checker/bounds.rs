@@ -20,6 +20,7 @@ use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{Ty, TyKind},
 };
+use safety_tags::spec::{InBound, NonOverlap};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Bool, Int},
@@ -77,20 +78,26 @@ impl PropertyChecker {
         }
         let solver = Solver::new();
         state.assert_all(&solver);
-        let address_wrong = actual.z3_term.eq(&expected.z3_term).not();
         let output_is_slice = mir_utils::pointee_ty(actual.ty)
             .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
-        let wrong = if output_is_slice {
+        let lengths = if output_is_slice {
             let (Some(actual_len), Some(expected_len)) = (
                 actual.slice_metadata_len(),
                 vm_state.slice_index_output_len(base, index, *index_local),
             ) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            Bool::or(&[&address_wrong, &actual_len.eq(&expected_len).not()])
+            Some((actual_len, expected_len))
         } else {
-            address_wrong
+            None
         };
+        let wrong = safety_tags::spec::SliceOffset::matches(
+            vm_state,
+            &actual.z3_term,
+            &expected.z3_term,
+            lengths.as_ref().map(|(a, b)| (*a, b)),
+        )
+        .not();
         solver.push();
         solver.assert(&wrong);
         match crate::solver::check(&solver) {
@@ -277,12 +284,10 @@ impl PropertyChecker {
                 Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
             };
-            let covered = Int::add(&[&k, &count_term]);
             solver.push();
-            solver.assert(&z3::ast::Bool::or(&[
-                &covered.gt(&len),
-                &k.lt(&vm_state.int(0)),
-            ]));
+            solver.assert(
+                InBound::within(vm_state, &vm_state.int(0), &len, &k, &count_term, false).not(),
+            );
             // A zero-sized element covers no bytes, like `zst_guard`. Its
             // index can exceed `isize::MAX` and look negative here.
             if let Some(size) = vm_state.generic_elem_size(alloc_id) {
@@ -320,7 +325,7 @@ impl PropertyChecker {
             let field_size = mir_utils::pointee_ty(value.ty)
                 .map(|ty| vm_state.size_sym_read(ty))
                 .unwrap_or_else(|| vm_state.int(1));
-            solver.assert(&access.le(&field_size).not());
+            solver.assert(&InBound::prefix(vm_state, &access, &field_size).not());
             vm_state.assert_query_constraints(&solver);
             let r = match crate::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
@@ -346,18 +351,8 @@ impl PropertyChecker {
             };
         }
 
-        let bound = Int::add(&[&base, &size]);
-        // `sub` walks *backwards*: the accessed range is `[value - access, value)`,
-        // so the lower bound is `value - access >= base` and the upper bound is
-        // `value <= base + size`.  `add` (and everything else) walks forwards.
-        let (above_negated, below_negated) = if pointer_sub {
-            let walked = Int::sub(&[&value.z3_term, &access]);
-            (value.z3_term.gt(&bound), walked.lt(&base))
-        } else {
-            let covered = Int::add(&[&value.z3_term, &access]);
-            (covered.gt(&bound), value.z3_term.lt(&base))
-        };
-        let negated = z3::ast::Bool::or(&[&above_negated, &below_negated]);
+        let negated =
+            InBound::within(vm_state, &base, &size, &value.z3_term, &access, pointer_sub).not();
 
         // Generic element size: discharge by a case split on `S = 0` (ZST) vs
         // `S ≥ 1` (non-ZST) rather than a single nonlinear query.
@@ -575,11 +570,11 @@ impl PropertyChecker {
             index_val.z3_term.clone()
         };
         let valid = if let Some(start) = range_start {
-            Bool::and(&[&start.le(&end), &end.le(&len)])
+            InBound::range(vm_state, &start, &end, &len)
         } else if is_range {
-            end.le(&len)
+            InBound::prefix(vm_state, &end, &len)
         } else {
-            index_val.z3_term.lt(&len)
+            InBound::index(vm_state, &index_val.z3_term, &len)
         };
         solver.assert(&valid.not());
         let r = match crate::solver::check(solver) {
@@ -684,9 +679,10 @@ impl PropertyChecker {
         };
         // The provenance shortcut requires two known root allocations.
         // Distinct views of one allocation can still overlap.
-        if let (Some(a), Some(b)) = (v1.provenance_alloc_id(), v2.provenance_alloc_id())
-            && vm_state.root_alloc(a) != vm_state.root_alloc(b)
-        {
+        if NonOverlap::distinct_roots(
+            v1.provenance_alloc_id().map(|id| vm_state.root_alloc(id)),
+            v2.provenance_alloc_id().map(|id| vm_state.root_alloc(id)),
+        ) {
             return CheckResult::ProvedByRule;
         }
 

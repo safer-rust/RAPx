@@ -54,7 +54,7 @@ pub fn option_not_owner(ptr: Option<std::ptr::NonNull<u8>>) {
     }
 }
 
-#[rapx::invariant(Owning(UnwrapIfSome(owner)))]
+#[rapx::invariant(Owning(unwrap_if_some(owner)))]
 pub struct TwoFields {
     owner: Option<std::ptr::NonNull<u8>>,
     value: u8,
@@ -67,7 +67,7 @@ impl TwoFields {
     }
 }
 
-#[rapx::invariant(Owning(UnwrapIfSome(owner)))]
+#[rapx::invariant(Owning(unwrap_if_some(owner)))]
 pub struct TwoPointers {
     owner: Option<std::ptr::NonNull<u8>>,
     other: std::ptr::NonNull<u8>,

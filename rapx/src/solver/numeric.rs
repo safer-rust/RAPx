@@ -19,14 +19,7 @@ pub(crate) fn arithmetic(op: BinOp, left: &Int, right: &Int) -> Option<Int> {
 }
 
 pub(crate) fn compare(op: RelOp, left: &Int, right: &Int) -> Bool {
-    match op {
-        RelOp::Eq => integer_eq(left, right),
-        RelOp::Ne => integer_eq(left, right).not(),
-        RelOp::Le => left.le(right),
-        RelOp::Lt => left.lt(right),
-        RelOp::Ge => left.ge(right),
-        RelOp::Gt => left.gt(right),
-    }
+    op.compare(left, right, integer_eq, |a, b| a.lt(b), |a, b| a.le(b))
 }
 
 pub(crate) fn unsigned_bitvector(value: &Int) -> Option<BV> {

@@ -4,6 +4,7 @@ use crate::contract::Property;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::{ByteOrder, state::VmExecutor};
+use safety_tags::{spec::ValidString, strings::Utf8Input};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Int},
@@ -13,7 +14,7 @@ use super::PropertyChecker;
 
 impl PropertyChecker {
     /// Use a model value only when every state on this path has the same value.
-    fn path_unique_u64(solver: &Solver, term: &Int) -> Option<u64> {
+    pub(super) fn path_unique_u64(solver: &Solver, term: &Int) -> Option<u64> {
         if let Some(value) = term.simplify().as_u64() {
             return Some(value);
         }
@@ -70,20 +71,21 @@ impl PropertyChecker {
     ) -> CheckResult {
         let solver = Solver::new();
         vm_state.assert_all(&solver);
-        // Empty byte range: trivially valid UTF-8.
-        let count = property
-            .args()
-            .get(2)
-            .and_then(|a| self.resolve_arg_term(vm_state, query, a));
-        if count.as_ref().and_then(|count| count.simplify().as_u64()) == Some(0) {
+        let Some(input) = ValidString::input(property.args(), |arg| {
+            self.resolve_arg_term(vm_state, query, arg)
+        }) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if let Utf8Input::Bytes(count) = &input
+            && vm_state.path_implies(&count.eq(vm_state.int(0)))
+        {
             return CheckResult::ProvedByRule;
         }
-
         let Some(value) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if property.args().len() == 3 {
-            let (Some(prov), Some(count)) = (value.provenance.as_ref(), count.as_ref()) else {
+        if let Utf8Input::Bytes(count) = &input {
+            let Some(prov) = value.provenance.as_ref() else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
             return self.check_utf8_alloc(

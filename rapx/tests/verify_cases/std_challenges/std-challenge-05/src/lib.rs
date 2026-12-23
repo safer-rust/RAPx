@@ -11,16 +11,16 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ptr::NonNull;
 
-#[rapx::invariant(Align(UnwrapIfSome(prev), Node))]
-#[rapx::invariant(Allocated(UnwrapIfSome(prev), Node, 1))]
-#[rapx::invariant(Typed(UnwrapIfSome(prev), Node))]
-#[rapx::invariant(Owning(UnwrapIfSome(prev)))]
-#[rapx::invariant(Alias(UnwrapIfSome(prev)))]
-#[rapx::invariant(Align(UnwrapIfSome(next), Node))]
-#[rapx::invariant(Allocated(UnwrapIfSome(next), Node, 1))]
-#[rapx::invariant(Typed(UnwrapIfSome(next), Node))]
-#[rapx::invariant(Owning(UnwrapIfSome(next)))]
-#[rapx::invariant(Alias(UnwrapIfSome(next)))]
+#[rapx::invariant(Align(unwrap_if_some(prev), Node))]
+#[rapx::invariant(Allocated(unwrap_if_some(prev), Node, 1))]
+#[rapx::invariant(Typed(unwrap_if_some(prev), Node))]
+#[rapx::invariant(Owning(unwrap_if_some(prev)))]
+#[rapx::invariant(Alias(unwrap_if_some(prev)))]
+#[rapx::invariant(Align(unwrap_if_some(next), Node))]
+#[rapx::invariant(Allocated(unwrap_if_some(next), Node, 1))]
+#[rapx::invariant(Typed(unwrap_if_some(next), Node))]
+#[rapx::invariant(Owning(unwrap_if_some(next)))]
+#[rapx::invariant(Alias(unwrap_if_some(next)))]
 struct Node<T> {
     next: Option<NonNull<Node<T>>>,
     prev: Option<NonNull<Node<T>>>,
@@ -226,16 +226,16 @@ where
     }
 }
 
-#[rapx::invariant(Align(UnwrapIfSome(head), Node))]
-#[rapx::invariant(Allocated(UnwrapIfSome(head), Node, 1))]
-#[rapx::invariant(Typed(UnwrapIfSome(head), Node))]
-#[rapx::invariant(Owning(UnwrapIfSome(head)))]
-#[rapx::invariant(Alias(UnwrapIfSome(head)))]
-#[rapx::invariant(Align(UnwrapIfSome(tail), Node))]
-#[rapx::invariant(Allocated(UnwrapIfSome(tail), Node, 1))]
-#[rapx::invariant(Typed(UnwrapIfSome(tail), Node))]
-#[rapx::invariant(Owning(UnwrapIfSome(tail)))]
-#[rapx::invariant(Alias(UnwrapIfSome(tail)))]
+#[rapx::invariant(Align(unwrap_if_some(head), Node))]
+#[rapx::invariant(Allocated(unwrap_if_some(head), Node, 1))]
+#[rapx::invariant(Typed(unwrap_if_some(head), Node))]
+#[rapx::invariant(Owning(unwrap_if_some(head)))]
+#[rapx::invariant(Alias(unwrap_if_some(head)))]
+#[rapx::invariant(Align(unwrap_if_some(tail), Node))]
+#[rapx::invariant(Allocated(unwrap_if_some(tail), Node, 1))]
+#[rapx::invariant(Typed(unwrap_if_some(tail), Node))]
+#[rapx::invariant(Owning(unwrap_if_some(tail)))]
+#[rapx::invariant(Alias(unwrap_if_some(tail)))]
 struct LinkedList<T> {
     head: Option<NonNull<Node<T>>>,
     tail: Option<NonNull<Node<T>>>,
@@ -367,10 +367,10 @@ impl<T> LinkedList<T> {
     }
 
     #[inline]
-    #[rapx::requires(Align(UnwrapIfSome(split_node), Node))]
-    #[rapx::requires(Allocated(UnwrapIfSome(split_node), Node, 1))]
-    #[rapx::requires(Typed(UnwrapIfSome(split_node), Node))]
-    #[rapx::requires(Owning(UnwrapIfSome(split_node)))]
+    #[rapx::requires(Align(unwrap_if_some(split_node), Node))]
+    #[rapx::requires(Allocated(unwrap_if_some(split_node), Node, 1))]
+    #[rapx::requires(Typed(unwrap_if_some(split_node), Node))]
+    #[rapx::requires(Owning(unwrap_if_some(split_node)))]
     #[rapx::requires(ValidNum(at <= self.len))]
     unsafe fn split_off_after_node(
         &mut self,

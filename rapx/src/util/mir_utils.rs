@@ -1450,54 +1450,6 @@ pub fn max_align_of_generic_param<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty
         .unwrap_or(0)
 }
 
-/// Follow a `parents` map (built by `proof::checker::cstr`'s
-/// `body_parents`) from `start` to its root local, guarding against cycles.
-pub fn follow_parents(parents: &FxHashMap<Local, Local>, start: Local) -> Local {
-    let mut current = start;
-    let mut seen = std::collections::HashSet::new();
-    while seen.insert(current) {
-        let Some(next) = parents.get(&current) else {
-            break;
-        };
-        current = *next;
-    }
-    current
-}
-
-/// Resolve a local through `Cast` assignments back to its non-cast source.
-pub fn resolve_through_casts<'tcx>(body: &Body<'tcx>, local: Local) -> Local {
-    let mut current = local;
-    let mut seen = std::collections::HashSet::new();
-    while seen.insert(current) {
-        let found = body.basic_blocks.iter().any(|data| {
-            data.statements.iter().any(|stmt| {
-                let StatementKind::Assign(assign) = &stmt.kind else {
-                    return false;
-                };
-                let (target, rvalue) = assign.as_ref();
-                if target.local != current || !target.projection.is_empty() {
-                    return false;
-                }
-                if let Rvalue::Cast(_, operand, _) = rvalue {
-                    #[allow(unreachable_patterns)]
-                    match operand {
-                        Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
-                            current = p.local;
-                            return true;
-                        }
-                        _ => {}
-                    }
-                }
-                false
-            })
-        });
-        if !found {
-            break;
-        }
-    }
-    current
-}
-
 // ── Constant byte recovery from MIR ─────────────────────────────
 
 fn operand_scalar_int(operand: &Operand<'_>) -> Option<u128> {

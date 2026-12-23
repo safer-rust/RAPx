@@ -10,6 +10,13 @@ env:
   Z3_VERSION: "5.5.0"
 
 jobs:
+  safety-tags:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Test contract syntax on stable Rust
+      run: cargo +stable test --locked -p safety-tags -p safety-tags-macros
+
   latest:
     runs-on: ubuntu-26.04
     steps:

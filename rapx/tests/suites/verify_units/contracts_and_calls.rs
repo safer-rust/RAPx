@@ -6,7 +6,10 @@ sound_tests! {
 // Struct Invariant
 #[test]
 fn struct_invariant() {
-    let output = run_with_args("verify_units/contracts/struct_invariant_01", CMD_VERIFY_TARGETED);
+    let output = run_with_args(
+        "verify_units/contracts/struct_invariant_01",
+        CMD_VERIFY_TARGETED,
+    );
     assert_contain(&output, "function: Wrapper::<T>::new");
     assert_contain(&output, "Align | Proved");
     assert_contain(&output, "InBound | Proved");
@@ -42,7 +45,10 @@ fn call_chain_depth() {
 // downstream `InBound` checks in the caller.
 #[test]
 fn interproc_unsafe_callee() {
-    let output = run_with_args("verify_units/calls/interproc_unsafe_callee", CMD_VERIFY_TARGETED);
+    let output = run_with_args(
+        "verify_units/calls/interproc_unsafe_callee",
+        CMD_VERIFY_TARGETED,
+    );
     // The callee's own body (`*ptr`) is analyzed as a raw-ptr-deref checkpoint.
     assert_function_result(&output, "read_ptr", "SOUND");
     // A null check alone supplies no evidence about the allocation extent.
@@ -73,10 +79,55 @@ fn trait_unsound_prepare() {
 
 #[test]
 fn trait_unsound_verify() {
-    let output = run_with_args("verify_units/trait_resolution/trait_unsound_01", CMD_VERIFY_TARGETED);
+    let output = run_with_args(
+        "verify_units/trait_resolution/trait_unsound_01",
+        CMD_VERIFY_TARGETED,
+    );
     assert_contain(&output, "unsafe trait impl: Buffer");
     assert_contain(&output, "impl for: VecBuf");
     assert_contain(&output, "ensures");
     assert_contain(&output, "NonNull");
     assert_contain(&output, "result: SOUND");
+}
+
+#[test]
+fn contract_overloads() {
+    let output = run_with_args(
+        "verify_units/contracts/overloads",
+        &["verify", "--mode", "targeted", "--debug-contracts"],
+    );
+    assert_contain(&output, "0 <= i < s.len()");
+    assert_contain(&output, "same_alloc([p, p + sizeof(T)*1])");
+    assert_contain(&output, "Allocated(p, u32, 1, Global)");
+    assert_contain(&output, "NonNull(raw)");
+    assert_contain(&output, "Align(raw, u16)");
+    assert_contain(&output, "ValidNum(n <= 42)");
+    assert_contain(&output, "NonNull(mem(slot))");
+    assert_contain(
+        &output,
+        "Cannot resolve InBound with 2 arguments (Ambiguous)",
+    );
+}
+
+#[test]
+fn variant_and_resource_contracts() {
+    let output = run_with_args(
+        "verify_units/contracts/variant_contracts",
+        CMD_VERIFY_TARGETED,
+    );
+    for (name, result, check) in [
+        ("present", "SOUND", "Unwrap | Proved"),
+        ("absent", "UNSOUND", "Unwrap | Failed"),
+        ("reachable", "UNSOUND", "Unreachable | Failed"),
+        ("invalid_fd", "UNSOUND", "Opened | Failed"),
+        ("unknown_fd", "UNKNOWN", "Opened | Unknown"),
+        ("missing_pointee", "UNSOUND", "Pinned | Failed"),
+        ("unknown_pin", "UNKNOWN", "Pinned | Unknown"),
+    ] {
+        assert_function_result(&output, name, result);
+        assert_contain(
+            extract_block_after(&output, &format!("function: {name}")),
+            check,
+        );
+    }
 }

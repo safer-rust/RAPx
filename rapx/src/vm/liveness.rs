@@ -8,7 +8,7 @@ use rustc_data_structures::{fx::FxHashSet, smallvec::SmallVec};
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_infer::infer::outlives::env::OutlivesEnvironment;
 use rustc_middle::ty::{
-    Region, RegionKind, Ty, TyCtxt, TyKind,
+    Region, Ty, TyCtxt, TyKind,
     outlives::{Component, push_outlives_components},
 };
 
@@ -23,19 +23,9 @@ pub(crate) fn region_outlives<'tcx>(
     src: Region<'tcx>,
     ret: Region<'tcx>,
 ) -> bool {
-    match (src.kind(), ret.kind()) {
-        (RegionKind::ReStatic, _) => true,
-        (_, RegionKind::ReStatic) => false,
-        _ => {
-            if src == ret {
-                return true;
-            }
-            if !src.is_free() || !ret.is_free() {
-                return false;
-            }
-            free_region_outlives(tcx, def_id, src, ret)
-        }
-    }
+    safety_tags::spec::Alive::outlives(src, ret, tcx.lifetimes.re_static, || {
+        src.is_free() && ret.is_free() && free_region_outlives(tcx, def_id, src, ret)
+    })
 }
 
 /// Consult the function's declared outlives constraints (where-clauses) via

@@ -1,4 +1,4 @@
-// ValidCStr
+// ValidCString
 #[test]
 fn validcstring_std_sound_05() {
     let output = run_with_args("verify_units/valid_cstr/validcstring_std_sound_05", CMD_VERIFY_TARGETED);
@@ -19,14 +19,14 @@ sound_tests! {
 }
 
 unsound_tests! {
-    validcstring_std_unsound_01: "verify_units/valid_cstr/validcstring_std_unsound_01" => "unsound_bytes_without_nul" => "ValidCStr",
-    validcstring_std_unsound_02: "verify_units/valid_cstr/validcstring_std_unsound_02" => "unsound_bytes_with_interior_nul" => "ValidCStr",
-    validcstring_std_unsound_03: "verify_units/valid_cstr/validcstring_std_unsound_03" => "unsound_static_from_ptr_without_nul" => "ValidCStr",
-    validcstring_std_unsound_04: "verify_units/valid_cstr/validcstring_std_unsound_04" => "unsound_branch_mixes_valid_and_invalid" => "ValidCStr",
-    validcstring_std_unsound_05: "verify_units/valid_cstr/validcstring_std_unsound_05" => "unsound_input_slice_only_checks_last_nul" => "ValidCStr",
-    validcstring_std_unsound_06: "verify_units/valid_cstr/validcstring_std_unsound_06" => "unsound_vec_with_variable_interior_nul" => "ValidCStr",
-    validcstring_std_unsound_08: "verify_units/valid_cstr/validcstring_std_unsound_08" => "unsound_nested_scc_switches_to_invalid" => "ValidCStr",
-    validcstring_std_unsound_10: "verify_units/valid_cstr/validcstring_std_unsound_subslice" => "unsound_subslice_cstr" => "ValidCStr",
+    validcstring_std_unsound_01: "verify_units/valid_cstr/validcstring_std_unsound_01" => "unsound_bytes_without_nul" => "ValidCString",
+    validcstring_std_unsound_02: "verify_units/valid_cstr/validcstring_std_unsound_02" => "unsound_bytes_with_interior_nul" => "ValidCString",
+    validcstring_std_unsound_03: "verify_units/valid_cstr/validcstring_std_unsound_03" => "unsound_static_from_ptr_without_nul" => "ValidCString",
+    validcstring_std_unsound_04: "verify_units/valid_cstr/validcstring_std_unsound_04" => "unsound_branch_mixes_valid_and_invalid" => "ValidCString",
+    validcstring_std_unsound_05: "verify_units/valid_cstr/validcstring_std_unsound_05" => "unsound_input_slice_only_checks_last_nul" => "ValidCString",
+    validcstring_std_unsound_06: "verify_units/valid_cstr/validcstring_std_unsound_06" => "unsound_vec_with_variable_interior_nul" => "ValidCString",
+    validcstring_std_unsound_08: "verify_units/valid_cstr/validcstring_std_unsound_08" => "unsound_nested_scc_switches_to_invalid" => "ValidCString",
+    validcstring_std_unsound_10: "verify_units/valid_cstr/validcstring_std_unsound_subslice" => "unsound_subslice_cstr" => "ValidCString",
 }
 
 #[test]
@@ -36,11 +36,11 @@ fn validcstring_std_unsound_07() {
         "verify_units/valid_cstr/validcstring_std_unsound_07",
         CMD_VERIFY_TARGETED,
     );
-    assert_unproved_exclusive(&output, "unsound_loop_writes_interior_nul", &["ValidCStr"]);
+    assert_unproved_exclusive(&output, "unsound_loop_writes_interior_nul", &["ValidCString"]);
 }
 
 unsound_weak_tests! {
-    validcstring_std_unsound_09: "verify_units/valid_cstr/validcstring_std_unsound_09" => "unsound_from_ptr_suffix_without_nul" => "ValidCStr",
+    validcstring_std_unsound_09: "verify_units/valid_cstr/validcstring_std_unsound_09" => "unsound_from_ptr_suffix_without_nul" => "ValidCString",
 }
 
 // ValidString
@@ -65,4 +65,23 @@ fn validstring_contract_range() {
     assert_function_result(&output, "unproved_utf8_extension", "UNKNOWN");
     assert_property_failed(extract_block_after(&output, "function: unproved_utf8_extension"), "ValidString", "unproved_utf8_extension");
     assert_function_result(&output, "ambiguous_utf8_len", "UNKNOWN");
+}
+
+#[test]
+fn validcstring_ranges() {
+    let output = run_with_args("verify_units/valid_cstr/ranges", CMD_VERIFY_TARGETED);
+    for name in [
+        "first_terminator", "non_utf8", "spare_capacity", "exact_literal", "appends_nul",
+        "no_payload", "before_terminator", "terminated_suffix", "empty_by_branch", "valid_second",
+    ] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in [
+        "interior_only", "terminator_outside", "wrong_literal", "changed_length",
+        "overwritten", "already_terminated", "includes_terminator", "invalid_second",
+    ] {
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "ValidCString | Failed");
+        assert_function_result(&output, name, "UNSOUND");
+    }
 }

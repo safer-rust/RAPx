@@ -11,7 +11,7 @@ use rustc_middle::ty::TyCtxt;
 
 use super::{
     BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase, Property,
-    PropertyArg, PropertyKind, RelOp, UnaryOp,
+    PropertyArg, PropertyKind, UnaryOp,
 };
 
 /// Best-effort source snippet for a MIR local's declaration, if its function
@@ -84,7 +84,7 @@ impl ContractPlace {
         let mut result = base_str;
         for projection in &self.projections {
             match projection {
-                ContractProjection::Deref => result = format!("Deref({result})"),
+                ContractProjection::Deref => result = format!("mem({result})"),
                 ContractProjection::Field { index } => {
                     let field_name =
                         crate::util::name::resolve_field_name(tcx, index, struct_def_id);
@@ -96,13 +96,13 @@ impl ContractPlace {
                 }
                 ContractProjection::Downcast { variant_name, .. } => {
                     if variant_name == "Some" {
-                        result = format!("UnwrapIfSome({result})");
+                        result = format!("unwrap_if_some({result})");
                     } else {
                         result.push_str(&format!(".{variant_name}"));
                     }
                 }
                 ContractProjection::ForEach => {
-                    result = format!("Iter({result})");
+                    result = format!("iter({result})");
                 }
             }
         }
@@ -121,15 +121,7 @@ impl<'tcx> NumericPredicate<'tcx> {
     }
 
     pub(crate) fn display_with(&self, operand: impl Fn(&ContractExpr<'tcx>) -> String) -> String {
-        let op_str = match self.op {
-            RelOp::Eq => "==",
-            RelOp::Ne => "!=",
-            RelOp::Lt => "<",
-            RelOp::Le => "<=",
-            RelOp::Gt => ">",
-            RelOp::Ge => ">=",
-        };
-        format!("{} {op_str} {}", operand(&self.lhs), operand(&self.rhs))
+        format!("{} {} {}", operand(&self.lhs), self.op, operand(&self.rhs))
     }
 }
 
@@ -217,7 +209,7 @@ impl<'tcx> PropertyArg<'tcx> {
                 display_expr_user_friendly(expr, tcx, struct_def_id, fn_def_id)
             }
             PropertyArg::ForEach(expr) => format!(
-                "Iter({})",
+                "iter({})",
                 display_expr_user_friendly(expr, tcx, struct_def_id, fn_def_id)
             ),
             PropertyArg::Predicates(preds) => {
@@ -228,7 +220,8 @@ impl<'tcx> PropertyArg<'tcx> {
                 p.join(" && ")
             }
             PropertyArg::Ident(s) => s.clone(),
-            PropertyArg::Region(r) => format!("'{r}"),
+            PropertyArg::Bool(name, value) => format!("{name} = {value}"),
+            PropertyArg::Region(r) => r.to_string(),
         }
     }
 }
@@ -246,76 +239,105 @@ impl<'tcx> Property<'tcx> {
             return format!("{}({})", origin.name, origin.args.join(", "));
         }
 
-        let kind_str = match self.kind() {
-            Some(k) => format!("{k:?}"),
-            None => {
-                if matches!(self, Property::And(_)) {
-                    "And".to_string()
-                } else {
-                    "Or".to_string()
-                }
+        self.format_call(&self.report_args(tcx, struct_def_id, fn_def_id))
+    }
+
+    pub(crate) fn expanded_atom(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> (String, String) {
+        let kind = self.kind().expect("atom property");
+        let args = self.report_args(tcx, struct_def_id, fn_def_id);
+        let call = match (kind, args.as_slice()) {
+            (PropertyKind::SplitTransmute, [src, dst]) => format!("{kind:?}([{src}], [{dst}])"),
+            (PropertyKind::Alive, [ptr, lt]) => {
+                format!("{kind:?}({ptr}, '{})", lt.trim_start_matches('\''))
             }
+            (_, []) => format!("{kind:?}()"),
+            _ => self.format_call(&args),
         };
+        let meaning = match kind {
+            PropertyKind::ValidCString => self
+                .cstr_input(|_| Some(()))
+                .map(|input| safety_tags::spec::render_template(input.mode().meaning(), &args))
+                .unwrap_or_else(|| "(unresolved contract)".to_string()),
+            PropertyKind::InBound => match (
+                self.args().first().and_then(PropertyArg::expr),
+                args.as_slice(),
+            ) {
+                (Some(ContractExpr::IndexAccess { .. }), [s, i])
+                    if matches!(self.args().first(), Some(PropertyArg::ForEach(_))) =>
+                {
+                    format!("for each index in {i}, the selected range is within {s}")
+                }
+                (Some(ContractExpr::IndexAccess { .. }), [s, i]) => format!("0 <= {i} < {s}.len()"),
+                (Some(ContractExpr::Place(_)), _) => kind.render_meaning(&args),
+                _ => call.clone(),
+            },
+            _ => kind.render_meaning(&args),
+        };
+        (call, meaning)
+    }
 
-        if self.kind() == Some(PropertyKind::NonOverlapPrefix)
-            && let [array, prefix, tail @ ..] = self.args()
-        {
-            let display =
-                |arg: &PropertyArg<'tcx>| arg.display_for_report(tcx, struct_def_id, fn_def_id);
-            let (array, prefix) = (display(array), display(prefix));
-            return match tail {
-                [other] => format!(
-                    "NonOverlap({array}[..{prefix}], {array}[{}])",
-                    display(other)
-                ),
-                _ => format!("NonOverlap({array}[..{prefix}])"),
-            };
-        }
-
-        if self.kind() == Some(PropertyKind::IndicesInBound)
-            && let [array, length, prefix] = self.args()
-        {
-            let display =
-                |arg: &PropertyArg<'tcx>| arg.display_for_report(tcx, struct_def_id, fn_def_id);
-            return format!(
-                "{kind_str}({}[..{}], {})",
-                display(array),
-                display(prefix),
-                display(length)
-            );
-        }
-
-        if matches!(self.kind(), Some(PropertyKind::InBound))
+    /// Render a numeric conjunction once, retaining each comparison for the explanation.
+    fn report_args(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        struct_def_id: Option<DefId>,
+        fn_def_id: Option<DefId>,
+    ) -> Vec<String> {
+        if self.kind() == Some(PropertyKind::InBound)
             && let Some(ContractExpr::IndexAccess { slice, index }) =
                 self.args().first().and_then(PropertyArg::expr)
         {
-            let slice_str = display_expr_user_friendly(slice, tcx, struct_def_id, fn_def_id);
-            let index_str = display_expr_user_friendly(index, tcx, struct_def_id, fn_def_id);
-            return format!("{}({}, {})", kind_str, slice_str, index_str);
+            let s = display_expr_user_friendly(slice, tcx, struct_def_id, fn_def_id);
+            let s = s
+                .strip_prefix("&mut ")
+                .or_else(|| s.strip_prefix('&'))
+                .unwrap_or(&s);
+            return vec![
+                s.to_owned(),
+                display_expr_user_friendly(index, tcx, struct_def_id, fn_def_id),
+            ];
         }
-
-        if matches!(self.kind(), Some(PropertyKind::ValidNum))
-            && let Some(PropertyArg::Predicates(preds)) = self.args().first()
-        {
-            let inner: Vec<String> = preds
+        if let [PropertyArg::Predicates(preds)] = self.args() {
+            return preds
                 .iter()
                 .map(|pred| pred.display_user_friendly(tcx, struct_def_id, fn_def_id))
                 .collect();
-            if inner.is_empty() {
-                return kind_str.to_string();
-            }
-            return format!("{}({})", kind_str, inner.join(", "));
         }
-
-        let args: Vec<String> = self
-            .args()
+        self.args()
             .iter()
             .map(|arg| arg.display_for_report(tcx, struct_def_id, fn_def_id))
-            .collect();
-        if args.is_empty() {
-            kind_str
-        } else {
-            format!("{}({})", kind_str, args.join(", "))
+            .collect()
+    }
+
+    fn format_call(&self, args: &[String]) -> String {
+        let Some(kind) = self.kind() else {
+            return if matches!(self, Property::And(_)) {
+                "And"
+            } else {
+                "Or"
+            }
+            .into();
+        };
+        match (kind, args) {
+            (PropertyKind::LoopEntryRangeEq, [dst, src, start, end]) => {
+                format!("mem({dst}, {start}..{end}) == mem({src}, {start}..{end})@loop_entry")
+            }
+            (PropertyKind::NonOverlapPrefix, [array, prefix, other]) => {
+                format!("NonOverlap({array}[..{prefix}], {array}[{other}])")
+            }
+            (PropertyKind::NonOverlapPrefix, [array, prefix]) => {
+                format!("NonOverlap({array}[..{prefix}])")
+            }
+            (PropertyKind::IndicesInBound, [array, length, prefix]) => {
+                format!("{kind:?}({array}[..{prefix}], {length})")
+            }
+            (_, []) => format!("{kind:?}"),
+            _ => format!("{kind:?}({})", args.join(", ")),
         }
     }
 }

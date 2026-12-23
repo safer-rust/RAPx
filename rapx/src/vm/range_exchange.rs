@@ -36,7 +36,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Result<(), &'static str> {
         let count = self
             .local_value(exchange.count)
-            .ok_or("Mem exchange could not recover the number of chunks")?
+            .ok_or("mem exchange could not recover the number of chunks")?
             .z3_term
             .clone();
         let [left, right] = [exchange.left, exchange.right];
@@ -44,7 +44,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let right = self.local_value(right).cloned();
         let (left, right) = left
             .zip(right)
-            .ok_or("Mem exchange could not recover both pointers")?;
+            .ok_or("mem exchange could not recover both pointers")?;
         self.exchange_range(left, right, count)
     }
 
@@ -56,9 +56,9 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Result<(), &'static str> {
         let width = mir_utils::pointee_ty(left.ty)
             .and_then(|ty| self.known_size_of_ty(ty))
-            .ok_or("Mem exchange could not determine the chunk size")?;
+            .ok_or("mem exchange could not determine the chunk size")?;
         if mir_utils::pointee_ty(left.ty) != mir_utils::pointee_ty(right.ty) {
-            return Err("Mem exchange needs matching pointee types");
+            return Err("mem exchange needs matching pointee types");
         }
         let zero = self.int(0);
         let bytes = &count * self.int(width);
@@ -66,10 +66,10 @@ impl<'tcx> VmExecutor<'tcx> {
             return Ok(());
         }
         if width == 0 {
-            return Err("Mem exchange replay needs a nonzero access width for a nonempty loop");
+            return Err("mem exchange replay needs a nonzero access width for a nonempty loop");
         }
         if self.path_state.memory_events.is_some() {
-            return Err("Mem exchange replay does not model individual memory events");
+            return Err("mem exchange replay does not model individual memory events");
         }
         if !self.path_state.inline.deferred_field_writes.is_empty()
             || self
@@ -78,7 +78,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .iter()
                 .any(|frame| !frame.deferred_writes.is_empty())
         {
-            return Err("Mem exchange replay needs all prior writes to be visible");
+            return Err("mem exchange replay needs all prior writes to be visible");
         }
 
         let backing = |pointer: &VmValue<'tcx>| {
@@ -88,11 +88,11 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let ((a, a_offset), (b, b_offset)) = backing(&left)
             .zip(backing(&right))
-            .ok_or("Mem exchange could not identify both live backing allocations")?;
+            .ok_or("mem exchange could not identify both live backing allocations")?;
         let a_alloc = self.alloc(a);
         let b_alloc = self.alloc(b);
         if a_alloc.has_unbounded_size() || b_alloc.has_unbounded_size() {
-            return Err("Mem exchange needs known backing extents");
+            return Err("mem exchange needs known backing extents");
         }
         let a_start = &a_alloc.base + &a_offset;
         let b_start = &b_alloc.base + &b_offset;
@@ -102,7 +102,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let provenance = pointer
                 .provenance
                 .as_ref()
-                .expect("Mem exchange pointer provenance");
+                .expect("mem exchange pointer provenance");
             let view = self.alloc(provenance.alloc_id);
             Bool::and(&[
                 provenance.offset.ge(&zero),
@@ -126,13 +126,13 @@ impl<'tcx> VmExecutor<'tcx> {
         solver.push();
         solver.assert(Bool::and(&[within, disjoint]).not());
         if crate::solver::check(&solver) != z3::SatResult::Unsat {
-            return Err("Mem exchange could not prove that both chunk ranges fit and are disjoint");
+            return Err("mem exchange could not prove that both chunk ranges fit and are disjoint");
         }
-        solver.pop(1).expect("Mem exchange solver scope was pushed");
+        solver.pop(1).expect("mem exchange solver scope was pushed");
         if [left, right].iter().any(|pointer| {
             self.permits_write(pointer, Some(&count), self.current_def_id()) != Some(true)
         }) {
-            return Err("Mem exchange could not prove that both chunk ranges are writable");
+            return Err("mem exchange could not prove that both chunk ranges are writable");
         }
 
         // The typed layer describes whole values and prefixes. Transfer the
@@ -144,7 +144,7 @@ impl<'tcx> VmExecutor<'tcx> {
             || !matches!(a_alloc.kind, AllocKind::Slice { .. })
             || !matches!(b_alloc.kind, AllocKind::Slice { .. })
         {
-            return Err("Mem exchange replay needs separate slices with the same stored type");
+            return Err("mem exchange replay needs separate slices with the same stored type");
         }
         let views: Vec<_> = (0..self.path_state.mem_units.len())
             .map(AllocId)
@@ -161,19 +161,19 @@ impl<'tcx> VmExecutor<'tcx> {
             .chain(&views)
             .any(|&id| !self.content(id).dropped_values.is_empty())
         {
-            return Err("Mem exchange replay cannot relocate independently stored view data");
+            return Err("mem exchange replay cannot relocate independently stored view data");
         }
         let proves = |condition: Bool| {
             solver.push();
             solver.assert(condition.not());
             let proved = crate::solver::check(&solver) == z3::SatResult::Unsat;
-            solver.pop(1).expect("Mem exchange solver scope was pushed");
+            solver.pop(1).expect("mem exchange solver scope was pushed");
             proved
         };
         let pending = self.path_state.inline.pending_exchange.clone();
         let roots = if let Some(pending) = &pending {
             if pending.roots != [a, b] && pending.roots != [b, a] {
-                return Err("Mem exchange continuation uses different backing allocations");
+                return Err("mem exchange continuation uses different backing allocations");
             }
             pending.roots
         } else {
@@ -181,7 +181,7 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let start = pending.as_ref().map_or(&zero, |pending| &pending.end);
         if !proves(Bool::and(&[a_offset.eq(start), b_offset.eq(start)])) {
-            return Err("Mem exchange continuation must start where the previous exchange ended");
+            return Err("mem exchange continuation must start where the previous exchange ended");
         }
         let end = (start + &bytes).simplify();
         let complete = proves(Bool::and(&[end.eq(&a_alloc.size), end.eq(&b_alloc.size)]));
@@ -194,7 +194,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     .len()
                     .checked_sub(1)
                     .filter(|depth| *depth != 0)
-                    .ok_or("Mem exchange partial exchange needs an enclosing inlined caller")?
+                    .ok_or("mem exchange partial exchange needs an enclosing inlined caller")?
             };
             let disjoint_backing = Bool::or(&[
                 (&a_alloc.base + &a_alloc.size).le(&b_alloc.base),
@@ -218,7 +218,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .any(|id| roots.contains(&self.root_alloc(*id)))
             {
                 return Err(
-                    "Mem exchange partial exchange needs two disjoint, equal-sized slice referents",
+                    "mem exchange partial exchange needs two disjoint, equal-sized slice referents",
                 );
             }
             let snapshots = pending.map_or_else(
@@ -262,7 +262,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return Ok(());
         };
         if !self.path_state.inline.deferred_field_writes.is_empty() {
-            return Err("Mem exchange continuation has unmodeled writes at return");
+            return Err("mem exchange continuation has unmodeled writes at return");
         }
         if pending.owner_depth != depth {
             return Ok(());
@@ -275,7 +275,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 pending.end.eq(&self.alloc(b).size),
             ]))
         {
-            return Err("Mem exchange continuation did not complete the exchange before return");
+            return Err("mem exchange continuation did not complete the exchange before return");
         }
         let pending = self
             .path_state
@@ -417,7 +417,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .local_value(left)
             .cloned()
             .zip(self.local_value(right).cloned())
-            .ok_or("Mem exchange continuation needs both chunk references")?;
+            .ok_or("mem exchange continuation needs both chunk references")?;
         self.exchange_range(left, right, self.int(1))?;
         self.path_state.inline.exchange_leaf_depth = Some(self.path_state.caller_frames.len());
         self.set_local(RETURN_PLACE, VmValue::new(self.int(0), self.tcx.types.unit));

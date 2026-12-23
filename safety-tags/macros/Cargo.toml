@@ -1,10 +1,10 @@
 [package]
-name = "rapx-macros"
-version = "0.7.53"
-edition = "2024"
+name = "safety-tags-macros"
+version.workspace = true
+edition.workspace = true
 description = "Procedural macros for RAPx contract definitions"
-license = "MPL-2.0"
-authors = ["safer-rust <xuh@fudan.edu.cn>"]
+license.workspace = true
+authors.workspace = true
 repository = "https://github.com/safer-rust/RAPx"
 
 [lib]

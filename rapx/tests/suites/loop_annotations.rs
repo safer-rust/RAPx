@@ -113,7 +113,7 @@ fn loop_annotations_by_header() {
     assert_contain(heads[1], "rapx::loops::invariant(i >= 0)");
 
     let exchange = run_loop_case("exact_loop_exit", &args);
-    assert_contain(&exchange, "Mem(x, 0..i) == Mem(y, 0..i)@loop_entry");
+    assert_contain(&exchange, "mem(x, 0..i) == mem(y, 0..i)@loop_entry");
     assert_contain(&exchange, "rapx::loops::exit()");
 
     // Point to the rejected attribute, including on a function without a verify target.
@@ -132,7 +132,7 @@ fn loop_annotations_by_header() {
         let output = run_loop_case(case, &args);
         if case == "invalid_operand" {
             assert_contain(&output, "expected @loop_entry");
-            assert_contain(&output, "Mem equality requires matching ranges");
+            assert_contain(&output, "mem equality requires matching ranges");
             let old = source.find("ensures(Swapped").unwrap();
             let line = source[..old].lines().count();
             assert_contain(
@@ -473,21 +473,21 @@ fn loop_proves_requested_chunk_exchange_from_mir() {
         &["verify", "--mode", "targeted", "--", "--release"],
     );
     let copied = extract_block_after(&output, "function: copied_chunks");
-    assert_contain(copied, "Mem | Proved");
+    assert_contain(copied, "mem equality | Proved");
     let false_entry = extract_block_after(&output, "function: false_entry");
-    assert_contain(false_entry, "Mem equality is not established at loop entry");
-    assert_not_contain(false_entry, "Mem | Proved");
+    assert_contain(false_entry, "mem equality is not established at loop entry");
+    assert_not_contain(false_entry, "mem equality | Proved");
     let exchanged = extract_block_after(&output, "function: exchanged_chunks");
-    assert_contain(exchanged, "Mem | Proved");
+    assert_contain(exchanged, "mem equality | Proved");
     let incomplete = extract_block_after(&output, "function: incomplete_exchange");
-    assert_contain(incomplete, "Mem equality is not preserved on the backedge");
-    assert_not_contain(incomplete, "Mem | Proved");
+    assert_contain(incomplete, "mem equality is not preserved on the backedge");
+    assert_not_contain(incomplete, "mem equality | Proved");
     let overwritten = extract_block_after(&output, "function: overwritten_chunks");
-    assert_contain(overwritten, "Mem equality is not preserved on the backedge");
-    assert_not_contain(overwritten, "Mem | Proved");
+    assert_contain(overwritten, "mem equality is not preserved on the backedge");
+    assert_not_contain(overwritten, "mem equality | Proved");
     let overlap = extract_block_after(&output, "function: potentially_overlapping_chunks");
-    assert_contain(overlap, "Mem needs disjoint chunk ranges");
-    assert_not_contain(overlap, "Mem | Proved");
+    assert_contain(overlap, "mem needs disjoint chunk ranges");
+    assert_not_contain(overlap, "mem equality | Proved");
     let caller = extract_block_after(&output, "function: caller_exchanges_bytes");
     assert_function_result(&output, "caller_exchanges_bytes", "SOUND");
     assert_contain(caller, "proved loop exit");

@@ -6,14 +6,14 @@
 //! Challenge 13: Safety of `CStr` — a faithful, self-contained port of
 //! `core::ffi::c_str`. `CStr` is `#[repr(transparent)]` over `[u8]`; its
 //! safety invariant (the challenge's `Invariant`) is a non-empty,
-//! null-terminated buffer with no interior nul, encoded by `ValidCStr`.
+//! null-terminated buffer with no interior nul, encoded by `ValidCString`.
 
 use std::ops::{Index, RangeFrom};
 use std::slice;
 
 /// `#[repr(transparent)]` over `[u8]`, the target's `c_char` representation.
 #[repr(transparent)]
-#[rapx::invariant(ValidCStr(inner, inner.len()))]
+#[rapx::invariant(ValidCString(inner, inner.len()))]
 pub struct CStr {
     inner: [u8],
 }
@@ -60,10 +60,10 @@ impl CStr {
     ///
     /// `bytes` must be nul-terminated and contain no interior nul bytes.
     #[rapx::verify]
-    #[rapx::requires(ValidCStr(bytes, bytes.len()))]
+    #[rapx::requires(ValidCString(bytes, bytes.len()))]
     pub unsafe fn from_bytes_with_nul_unchecked(bytes: &[u8]) -> &CStr {
         // SAFETY: `CStr` is transparent over `[u8]`; the reborrow preserves the
-        // slice metadata, and `ValidCStr` guarantees the buffer is well-formed.
+        // slice metadata, and `ValidCString` guarantees the buffer is well-formed.
         unsafe { &*(bytes as *const [u8] as *const CStr) }
     }
 
@@ -72,12 +72,12 @@ impl CStr {
     /// `ptr` must be non-null and point to a valid, nul-terminated buffer.
     #[rapx::verify]
     #[rapx::requires(Allocated(ptr, u8, 1, Global))]
-    #[rapx::requires(ValidCStr(ptr, 1))]
+    #[rapx::requires(ValidCString(ptr))]
     #[rapx::requires(NonNull(ptr))]
     #[rapx::requires(Alias(ptr, return))]
     #[rapx::requires(Alive(ptr, 'a))]
     pub unsafe fn from_ptr<'a>(ptr: *const u8) -> &'a CStr {
-        // SAFETY: `ValidCStr` guarantees `ptr` is null-terminated.
+        // SAFETY: `ValidCString` guarantees `ptr` is null-terminated.
         let len = unsafe { strlen(ptr) };
         // SAFETY: `ptr` is valid for `len + 1` bytes (up to and including the nul).
         unsafe { CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(ptr, len + 1)) }
@@ -88,10 +88,10 @@ impl CStr {
 ///
 /// `ptr` must point to a valid, nul-terminated buffer.
 #[rapx::verify]
-#[rapx::requires(ValidCStr(ptr, 1))]
+#[rapx::requires(ValidCString(ptr))]
 unsafe fn strlen(ptr: *const u8) -> usize {
     let mut len = 0;
-    // SAFETY: `ValidCStr` guarantees a nul terminator exists, so the scan terminates.
+    // SAFETY: `ValidCString` guarantees a nul terminator exists, so the scan terminates.
     while unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
@@ -111,7 +111,7 @@ impl CStr {
 
     #[rapx::verify]
     pub fn is_empty(&self) -> bool {
-        // SAFETY: the buffer is non-empty by `ValidCStr`.
+        // SAFETY: the buffer is non-empty by `ValidCString`.
         unsafe { *self.inner.as_ptr() == 0 }
     }
 

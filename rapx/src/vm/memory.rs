@@ -295,6 +295,7 @@ impl<'tcx> VmExecutor<'tcx> {
         count: Option<&Int>,
         caller: DefId,
     ) -> Option<bool> {
+        use safety_tags::spec::WriteAccess;
         let is_zero = |term: &Int| self.path_implies(&term.eq(&self.int(0)));
         if count.is_some_and(is_zero) {
             return Some(true);
@@ -310,42 +311,30 @@ impl<'tcx> VmExecutor<'tcx> {
             TyKind::Str => self.len_from_value(pointer),
             _ => layout_size(ty).map(|size| count.map_or_else(|| size.clone(), |n| n * &size)),
         });
-        if size.as_ref().is_some_and(is_zero) {
-            return Some(true);
-        }
-        if pointer.facts.read_only {
-            return Some(false);
-        }
-        if pointer.facts.interior_mutability_scopes.is_empty() {
-            return Some(true);
-        }
-        let mut permitted = Some(true);
-        for scope in &pointer.facts.interior_mutability_scopes {
-            let Some(ranges) = &scope.ranges else {
-                permitted = None;
-                continue;
-            };
-            let start = (&pointer.z3_term - &scope.base).simplify();
-            let starts_in_writable_byte =
-                |range: &Range<Int>| Bool::and(&[&start.ge(&range.start), &start.lt(&range.end)]);
-            let Some(size) = &size else {
-                permitted = None;
-                continue;
-            };
-            let end = &start + size;
-            let contained = ranges
-                .iter()
-                .map(|range| Bool::and(&[&starts_in_writable_byte(range), &end.le(&range.end)]))
-                .collect::<Vec<_>>();
-            let allowed = Bool::or(&[&size.eq(&self.int(0)), &Bool::or(&contained)]);
-            if !self.path_implies(&allowed) {
-                if self.path_implies(&allowed.not()) {
-                    return Some(false);
+        let scopes = pointer
+            .facts
+            .interior_mutability_scopes
+            .iter()
+            .map(|scope| {
+                let ranges = scope.ranges.as_ref()?;
+                let size = size.as_ref()?;
+                let start = (&pointer.z3_term - &scope.base).simplify();
+                let contained = ranges
+                    .iter()
+                    .map(|range| WriteAccess::within(self, &start, size, range))
+                    .collect::<Vec<_>>();
+                let allowed = size.eq(self.int(0)) | Bool::or(&contained);
+                if self.path_implies(&allowed) {
+                    Some(true)
+                } else {
+                    self.path_implies(&allowed.not()).then_some(false)
                 }
-                permitted = None;
-            }
-        }
-        permitted
+            });
+        WriteAccess::check(
+            size.as_ref().is_some_and(is_zero),
+            pointer.facts.read_only,
+            scopes,
+        )
     }
 
     /// The key of a bounded span. Unsized slices and strings also need their length.
@@ -518,7 +507,6 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return false;
         }
-        let zero = self.int(0);
         let index = if offset.as_u64() == Some(0) {
             self.int(0)
         } else if stride.as_u64() == Some(1) {
@@ -544,19 +532,16 @@ impl<'tcx> VmExecutor<'tcx> {
             if !stride.as_u64().is_some_and(|width| width > 0) {
                 return false;
             }
-            let end = &offset + count * &stride;
-            return self.path_implies(&Bool::and(&[
-                &offset.ge(&zero),
-                &offset.rem(&stride).eq(&zero),
-                &count.ge(&zero),
-                &end.le(len * &stride),
-            ]));
+            return self.path_implies(&safety_tags::spec::Init::at_byte(
+                self,
+                len,
+                &offset,
+                count,
+                &stride,
+                &offset.rem(&stride),
+            ));
         };
-        self.path_implies(&Bool::and(&[
-            &index.ge(&zero),
-            &count.ge(&zero),
-            &(index + count).le(len),
-        ]))
+        self.path_implies(&safety_tags::spec::Init::prefix(self, len, &index, count))
     }
 
     /// Copy a prefix into raw allocator storage without initializing spare capacity.
@@ -660,7 +645,7 @@ impl<'tcx> VmExecutor<'tcx> {
             content.copied_prefix = None;
             content.facts.written_pointee_ty = None;
             content.clear_byte_writes();
-            content.facts.cstr_trusted = false;
+            content.facts.cstr_trusted.clear();
             content.facts.utf8_trusted.clear();
             content.facts.split_transmute_to = None;
         }
@@ -844,6 +829,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .collect();
         for id in aliases {
             self.content_mut(id).facts.moved_out_owner = None;
+            self.content_mut(id).facts.cstr_trusted.clear();
             self.path_state.mem_units[id.0].content.typed_facts.clear();
             self.path_state.mem_units[id.0].content.copied_prefix = None;
             self.path_state.mem_units[id.0]
@@ -2248,22 +2234,6 @@ impl<'tcx> VmExecutor<'tcx> {
         self.path_implies(&v.eq(&self.uninit_byte()).not())
     }
 
-    /// Whether a byte at a concrete offset is known NUL.
-    pub(crate) fn is_byte_nul(&self, alloc_id: AllocId, offset: usize) -> bool {
-        self.byte_read(alloc_id, &self.int(offset as u64))
-            .simplify()
-            .as_u64()
-            == Some(0)
-    }
-
-    /// Whether a byte at a concrete offset is known non-NUL.
-    pub(crate) fn is_byte_non_nul(&self, alloc_id: AllocId, offset: usize) -> bool {
-        self.byte_read(alloc_id, &self.int(offset as u64))
-            .simplify()
-            .as_u64()
-            .is_some_and(|v| v != 0)
-    }
-
     /// Enumerate `(offset, term)` pairs for the *written* bytes of an allocation,
     /// in ascending offset order.
     pub(crate) fn alloc_byte_values(&self, alloc_id: AllocId) -> Vec<(usize, Int)> {
@@ -2287,28 +2257,6 @@ impl<'tcx> VmExecutor<'tcx> {
         offsets
             .into_iter()
             .map(|offset| (offset, self.byte_read(alloc_id, &self.int(offset as u64))))
-            .collect()
-    }
-
-    /// Offsets known to be NUL.
-    pub(crate) fn alloc_nul_offsets(&self, alloc_id: AllocId) -> Vec<usize> {
-        self.alloc_byte_values(alloc_id)
-            .into_iter()
-            .filter_map(|(offset, value)| (value.simplify().as_u64() == Some(0)).then_some(offset))
-            .collect()
-    }
-
-    /// Offsets known to be non-NUL.
-    pub(crate) fn alloc_non_nul_offsets(&self, alloc_id: AllocId) -> Vec<usize> {
-        self.alloc_byte_values(alloc_id)
-            .into_iter()
-            .filter_map(|(offset, value)| {
-                value
-                    .simplify()
-                    .as_u64()
-                    .filter(|value| *value != 0)
-                    .map(|_| offset)
-            })
             .collect()
     }
 
@@ -2384,85 +2332,18 @@ impl<'tcx> VmExecutor<'tcx> {
         if order == ByteOrder::Reverse {
             bytes.reverse();
         }
-        Some(utf8_validity_dfa(&bytes))
+        Some(safety_tags::spec::ValidString::valid(self, &bytes))
     }
 }
 
-/// Build the boolean expression "`bytes` form a valid UTF-8 sequence".
-///
-/// Encodes the UTF-8 DFA over the per-byte Z3 terms: every byte is ASCII, a
-/// continuation byte, or a valid lead byte, and a `k`-byte lead must be
-/// followed by exactly `k-1` continuation bytes.  Value-range refinements
-/// reject overlong encodings, surrogates (U+D800..=U+DFFF), and code points
-/// above U+10FFFF.
-fn utf8_validity_dfa(bytes: &[Int]) -> Bool {
-    let zero = Int::from_u64(0);
-    let one = Int::from_u64(1);
-    let two = Int::from_u64(2);
-    let three = Int::from_u64(3);
-
-    let c_0x80 = Int::from_u64(0x80);
-    let c_0xc0 = Int::from_u64(0xC0);
-    let c_0xc2 = Int::from_u64(0xC2);
-    let c_0xe0 = Int::from_u64(0xE0);
-    let c_0xf0 = Int::from_u64(0xF0);
-    let c_0xf5 = Int::from_u64(0xF5);
-    let c_0xa0 = Int::from_u64(0xA0);
-    let c_0x90 = Int::from_u64(0x90);
-    let c_0xed = Int::from_u64(0xED);
-    let c_0xf4 = Int::from_u64(0xF4);
-
-    let mut valid = Bool::from_bool(true);
-    let mut state = zero.clone();
-    let mut lead = zero.clone();
-
-    for b in bytes {
-        let is_ascii = b.lt(&c_0x80);
-        let is_cont = b.ge(&c_0x80) & b.lt(&c_0xc0);
-        let is_2lead = b.ge(&c_0xc2) & b.lt(&c_0xe0);
-        let is_3lead = b.ge(&c_0xe0) & b.lt(&c_0xf0);
-        let is_4lead = b.ge(&c_0xf0) & b.lt(&c_0xf5);
-
-        let refine_3 =
-            (lead.eq(&c_0xe0).not() | b.ge(&c_0xa0)) & (lead.eq(&c_0xed).not() | b.lt(&c_0xa0));
-        let refine_4 =
-            (lead.eq(&c_0xf0).not() | b.ge(&c_0x90)) & (lead.eq(&c_0xf4).not() | b.lt(&c_0x90));
-
-        let valid_s0 = is_ascii.clone() | is_2lead.clone() | is_3lead.clone() | is_4lead.clone();
-        let valid_s1 = is_cont.clone();
-        let valid_s2 = is_cont.clone() & refine_3;
-        let valid_s3 = is_cont.clone() & refine_4;
-
-        let state0 = state.eq(&zero);
-        let state1 = state.eq(&one);
-        let state2 = state.eq(&two);
-
-        let byte_valid = Bool::ite(
-            &state0,
-            &valid_s0,
-            &Bool::ite(
-                &state1,
-                &valid_s1,
-                &Bool::ite(&state2, &valid_s2, &valid_s3),
-            ),
-        );
-
-        let new_state_s0 = Bool::ite(
-            &is_ascii,
-            &zero,
-            &Bool::ite(&is_2lead, &one, &Bool::ite(&is_3lead, &two, &three)),
-        );
-        let new_state_cont = Bool::ite(&state1, &zero, &Bool::ite(&state2, &one, &two));
-        let new_state = Bool::ite(&state0, &new_state_s0, &new_state_cont);
-
-        valid &= byte_valid;
-        let is_lead34 = is_3lead | is_4lead;
-        lead = Bool::ite(&(state0 & is_lead34), b, &lead);
-        state = new_state;
+impl safety_tags::strings::ByteLogic for VmExecutor<'_> {
+    fn byte(&self, value: u8) -> Int {
+        self.int(u64::from(value))
     }
 
-    valid &= state.eq(&zero);
-    valid
+    fn choose(&self, test: &Bool, yes: &Int, no: &Int) -> Int {
+        test.ite(yes, no)
+    }
 }
 
 /// Peel a slice type `[T]` to its element `T` (other types unchanged).

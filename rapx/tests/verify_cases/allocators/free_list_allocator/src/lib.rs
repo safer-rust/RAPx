@@ -21,7 +21,7 @@ use std::ptr::NonNull;
 // RAPx invariant on `next`: it is either Null, or points to a valid,
 // aligned, allocated, and owned FreeBlock.
 #[repr(C)]
-#[rapx::invariant(any(Null(next), (Align(UnwrapIfSome(next), FreeBlock), Allocated(UnwrapIfSome(next), FreeBlock, 1), Typed(UnwrapIfSome(next), FreeBlock), Owning(UnwrapIfSome(next)), Alias(UnwrapIfSome(next)))))]
+#[rapx::invariant(any(Null(next), (Align(unwrap_if_some(next), FreeBlock), Allocated(unwrap_if_some(next), FreeBlock, 1), Typed(unwrap_if_some(next), FreeBlock), Owning(unwrap_if_some(next)), Alias(unwrap_if_some(next)))))]
 pub struct FreeBlock {
     /// Total size of this free region in bytes (header + usable space).
     size: usize,
@@ -48,11 +48,11 @@ pub struct FreeBlock {
 #[rapx::invariant(InBound(heap, u8, size))]
 #[rapx::invariant(ValidNum(size <= isize::MAX))]
 #[rapx::invariant(ValidNum(words_len <= isize::MAX / size_of::<usize>()))]
-#[rapx::invariant(Align(UnwrapIfSome(head), FreeBlock))]
-#[rapx::invariant(Allocated(UnwrapIfSome(head), FreeBlock, 1))]
-#[rapx::invariant(Typed(UnwrapIfSome(head), FreeBlock))]
-#[rapx::invariant(Owning(UnwrapIfSome(head)))]
-#[rapx::invariant(Alias(UnwrapIfSome(head)))]
+#[rapx::invariant(Align(unwrap_if_some(head), FreeBlock))]
+#[rapx::invariant(Allocated(unwrap_if_some(head), FreeBlock, 1))]
+#[rapx::invariant(Typed(unwrap_if_some(head), FreeBlock))]
+#[rapx::invariant(Owning(unwrap_if_some(head)))]
+#[rapx::invariant(Alias(unwrap_if_some(head)))]
 pub struct FreeListAllocator {
     /// Backing buffer (leaked `Vec<u8>`), aligned to `FreeBlock`.
     heap: NonNull<u8>,

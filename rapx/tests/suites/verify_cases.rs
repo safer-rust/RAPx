@@ -33,7 +33,7 @@ fn linked_list_nonnull() {
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
-    let proof = extract_block_after(report, "Typed(UnwrapIfSome(mut current), Node<T>) at bb1");
+    let proof = extract_block_after(report, "Typed(unwrap_if_some(mut current), Node<T>) at bb1");
     assert_contain(proof, "first entry | Proved");
     assert_contain(proof, "backedge    | Proved");
     assert_contain(report, "loop contract proof: SOUND");
@@ -302,7 +302,7 @@ fn std_challenge_13() {
 
     // Challenge 13 (`core::ffi::CStr`): a faithful, self-contained port of
     // `library/core/src/ffi/c_str.rs` over a local `#[repr(transparent)]`
-    // `CStr { inner: [u8] }` DST. The `ValidCStr` invariant is carried by the
+    // `CStr { inner: [u8] }` DST. The `ValidCString` invariant is carried by the
     // unsafe constructors (`from_ptr`, `from_bytes_with_nul_unchecked`,
     // `strlen`); the nine safe accessors plus `Index<RangeFrom<usize>>` and the
     // `CloneToUninit` impl must all verify SOUND (no UB in their internal

@@ -179,7 +179,7 @@
       ]
     },
     {
-      "tag": "ValidCStr",
+      "tag": "ValidCString",
       "args": [
         "$self.inner.0.pointer",
         "$self.inner.len()"
@@ -200,7 +200,7 @@
       "args": ["$self.inner", "u8", "$self.inner.len()"]
     },
     {
-      "tag": "ValidCStr",
+      "tag": "ValidCString",
       "args": ["$self.inner", "$self.inner.len()"]
     }
   ],

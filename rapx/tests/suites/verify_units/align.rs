@@ -65,6 +65,12 @@ fn align_extended_unsound_cases() {
     assert_function_result(&output, "unsound_wide_call_argument", "UNSOUND");
     assert_function_result(&output, "sound_wide_call_argument", "SOUND");
     assert_function_result(&output, "sound_trait_assoc_const_argument", "SOUND");
+    assert_function_result(&output, "misaligned_zst_address", "UNSOUND");
+    assert_contain(
+        &extract_block_after(&output, "function: misaligned_zst_address"),
+        "Align | Failed",
+    );
+    assert_function_result(&output, "aligned_zst_address", "SOUND");
     assert_contain(&output, "Align | Failed");
 }
 

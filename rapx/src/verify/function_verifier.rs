@@ -336,7 +336,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             match reason {
                 UnknownReason::UnsupportedEffect(messages) => messages
                     .iter()
-                    .any(|message| message.contains("Mem exchange ")),
+                    .any(|message| message.contains("mem exchange ")),
                 UnknownReason::Multiple(reasons) => reasons.iter().any(unsupported),
                 _ => false,
             }

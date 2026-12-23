@@ -532,3 +532,24 @@ fn conv_compound_call(pair: Pair<Rule>, params: &[String]) -> CompoundBody {
     };
     CompoundBody::Call { tag, args }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_spellings() {
+        for expr in ["mem(p)", "iter(xs)", "unwrap_if_some(x)", "Deref(p)"] {
+            assert!(
+                ContractParser::parse(Rule::expr_input, expr).is_ok(),
+                "{expr}"
+            );
+        }
+        for expr in ["Mem(p)", "Iter(xs)", "UnwrapIfSome(x)"] {
+            assert!(
+                ContractParser::parse(Rule::expr_input, expr).is_err(),
+                "{expr}"
+            );
+        }
+    }
+}

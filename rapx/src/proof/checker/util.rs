@@ -14,16 +14,16 @@ use crate::contract::{
 use crate::def_ids::type_ids;
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::def_use::{PlaceBaseKey, PlaceKey};
+use crate::util::def_use::PlaceKey;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{VmExecutor, VmValue};
 use rustc_middle::{
-    mir::{Local, Operand, Rvalue, StatementKind},
+    mir::{Operand, Rvalue, StatementKind},
     ty::{GenericArg, GenericArgKind, Ty, TyKind},
 };
 use z3::{
     SatResult, Solver,
-    ast::{Ast, Bool, Int},
+    ast::{Bool, Int},
 };
 
 use super::PropertyChecker;
@@ -165,61 +165,6 @@ impl PropertyChecker {
                         && get_type_invariants_from_json(tcx, ty, place.base).contains(&invariant)
                 })
         })
-    }
-
-    /// Whether `place` is null, in the vacuity sense of the `Null(p)` guard:
-    /// true when the value provably equals 0, or carries no provenance and is
-    /// not known non-null (e.g. an `Option::None` or an unmodeled value).  The
-    /// implicit counterpart is [`Self::is_vacuous_projected_property`], which
-    /// handles enum payloads and `iter()` projections without an explicit guard.
-    pub(super) fn is_null<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        place: &ContractPlace,
-    ) -> bool {
-        let key = PlaceKey::from_contract_place(place);
-        let local = match key.base {
-            PlaceBaseKey::Local(n) => Local::from_usize(n),
-            PlaceBaseKey::Arg(n) => query
-                .args
-                .get(n)
-                .and_then(|op| match op {
-                    Operand::Copy(place) | Operand::Move(place) => Some(place.local),
-                    _ => None,
-                })
-                .unwrap_or(Local::from_usize(n + 1)),
-            PlaceBaseKey::Return => Local::from_usize(0),
-        };
-        let val = if key.fields.is_empty() {
-            vm_state.local_value(local).cloned()
-        } else {
-            vm_state.field_value(local, &key.fields).cloned()
-        };
-        match val {
-            Some(v) => {
-                // A pointer without a `non_null` fact is possibly null: either it
-                // carries no provenance, or its provenance is an external
-                // placeholder (a raw-pointer field/param), which does not imply
-                // non-nullness.
-                if !v.facts.non_null {
-                    let possibly_null = match &v.provenance {
-                        None => true,
-                        Some(prov) => vm_state.alloc(prov.alloc_id).is_raw_storage(),
-                    };
-                    if possibly_null {
-                        return true;
-                    }
-                }
-                if let Some(term_zero) = v.z3_term.simplify().as_u64()
-                    && term_zero == 0
-                {
-                    return true;
-                }
-                false
-            }
-            None => true,
-        }
     }
 
     pub(super) fn smt_check(&self, solver: &Solver, condition: &Bool) -> CheckResult {

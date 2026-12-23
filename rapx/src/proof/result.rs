@@ -94,6 +94,14 @@ impl Soundness {
 }
 
 impl CheckResult {
+    pub(crate) fn from_evidence(evidence: Option<bool>) -> Self {
+        match evidence {
+            Some(true) => Self::ProvedByRule,
+            Some(false) => Self::Failed,
+            None => Self::Unknown(UnknownReason::Unimplemented),
+        }
+    }
+
     pub(crate) fn soundness(&self) -> Soundness {
         match self {
             Self::ProvedByRule | Self::ProvedBySmt => Soundness::Sound,

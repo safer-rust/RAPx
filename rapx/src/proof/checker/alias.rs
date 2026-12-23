@@ -15,6 +15,9 @@ use rustc_middle::{
     ty::TyKind,
 };
 
+use safety_tags::ownership::{Origin, Ownership, Storage};
+use safety_tags::spec::{Owning, PtrFrom};
+
 use super::PropertyChecker;
 
 impl PropertyChecker {
@@ -32,11 +35,7 @@ impl PropertyChecker {
             .args()
             .get(1)
             .and_then(|arg| self.resolve_arg_term(vm_state, query, arg));
-        match vm_state.permits_write(&value, count.as_ref(), query.caller) {
-            Some(true) => CheckResult::ProvedByRule,
-            Some(false) => CheckResult::Failed,
-            None => CheckResult::Unknown(UnknownReason::Unimplemented),
-        }
+        CheckResult::from_evidence(vm_state.permits_write(&value, count.as_ref(), query.caller))
     }
 
     /// Prove that a raw pointer came from an owner of the declared type on this path.
@@ -66,16 +65,15 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let value = vm_state.resolve_pointer_provenance(value);
-        match vm_state.ownership_share(&value, owner.did()) {
-            Some(0)
-                if query.callee.is_some_and(|did| {
-                    crate::analysis::alias::hazard::reconstructed_owner(vm_state.tcx, did).is_some()
-                }) =>
-            {
-                CheckResult::Failed
-            }
-            Some(_) => CheckResult::ProvedByRule,
-            None => CheckResult::Failed,
+        let shares = vm_state.ownership_share(&value, owner.did());
+        if PtrFrom::check(shares, || {
+            query.callee.is_some_and(|did| {
+                crate::analysis::alias::hazard::reconstructed_owner(vm_state.tcx, did).is_some()
+            })
+        }) {
+            CheckResult::ProvedByRule
+        } else {
+            CheckResult::Failed
         }
     }
 
@@ -175,19 +173,25 @@ impl PropertyChecker {
                         })
                 })
         });
-        let internal_alloc = !vm_state.alloc(alloc_id).is_raw_storage();
-        let local_alloc = vm_state.local_allocations().any(|(_, id)| id == alloc_id);
-        let untrusted_raw_origin = origin.as_ref().is_none_or(|origin| match origin.kind {
-            VmOriginKind::RawPtr | VmOriginKind::SharedRef | VmOriginKind::Unknown => true,
-            VmOriginKind::MutRef => !owns_field_by_invariant,
-            VmOriginKind::Owned(def_id) => {
-                !(type_ids::is_std_box(def_id)
-                    || type_ids::is_std_vec(def_id)
-                    || type_ids::is_std_cstring(def_id)
-                    || owns_field_by_invariant
-                    || (internal_alloc && !local_alloc))
+        let storage = if vm_state.alloc(alloc_id).is_raw_storage() {
+            Storage::Raw
+        } else if vm_state.local_allocations().any(|(_, id)| id == alloc_id) {
+            Storage::Local
+        } else {
+            Storage::Internal
+        };
+        let owner_origin = match origin.as_ref().map(|o| o.kind) {
+            None => Origin::Unresolved,
+            Some(VmOriginKind::RawPtr | VmOriginKind::SharedRef | VmOriginKind::Unknown) => {
+                Origin::RawOrShared
             }
-        });
+            Some(VmOriginKind::MutRef) => Origin::MutableBorrow,
+            Some(VmOriginKind::Owned(def_id)) => Origin::Owner {
+                standard: type_ids::is_std_box(def_id)
+                    || type_ids::is_std_vec(def_id)
+                    || type_ids::is_std_cstring(def_id),
+            },
+        };
         // Owning(p): p is the sole carrier of *p's ownership. A live `needs_drop`
         // owner whose buffer aliases `alloc_id` means a second owner will drop the
         // same allocation — a double free. The reconstructed owner (the call's
@@ -205,27 +209,26 @@ impl PropertyChecker {
             true,
         );
         let typing_env = rustc_middle::ty::TypingEnv::non_body_analysis(vm_state.tcx, query.caller);
-        for (local, _) in vm_state.local_allocations() {
-            if Some(local) == dest_local {
-                continue;
-            }
-            if !live.contains(&local) {
-                continue;
-            }
-            let ty = vm_state.frame_body().local_decls[local].ty;
-            if !ty.needs_drop(vm_state.tcx, typing_env) {
-                continue;
-            }
-            for path in vm_state.field_paths(local) {
-                let Some(val) = vm_state.field_value(local, &path) else {
-                    continue;
-                };
-                if val.provenance_alloc_id() != Some(alloc_id) {
-                    continue;
-                }
-                return CheckResult::Failed;
-            }
-        }
+        let competing_owner = vm_state.local_allocations().any(|(local, _)| {
+            Owning::competing(
+                local,
+                dest_local,
+                live.contains(&local),
+                || {
+                    vm_state.frame_body().local_decls[local]
+                        .ty
+                        .needs_drop(vm_state.tcx, typing_env)
+                },
+                || {
+                    vm_state.field_paths(local).into_iter().any(|path| {
+                        vm_state
+                            .field_value(local, &path)
+                            .and_then(|val| val.provenance_alloc_id())
+                            == Some(alloc_id)
+                    })
+                },
+            )
+        });
         let matches_owning_precondition = vm_state
             .alloc(alloc_id)
             .owning
@@ -237,23 +240,14 @@ impl PropertyChecker {
                 .is_some_and(|local| local.z3_term == value.z3_term)
                 && owning_field_source(vm_state.tcx, query.caller, origin.local)
         });
-        if untrusted_raw_origin && !matches_owning_precondition && !declared_field_owner {
-            let fresh_internal = origin.is_none() && internal_alloc && !local_alloc;
-            let local_manually_drop =
-                crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee)
-                    && internal_alloc
-                    && local_alloc
-                    && origin.as_ref().is_some_and(|origin| {
-                        matches!(origin.kind, VmOriginKind::MutRef | VmOriginKind::Owned(_))
-                    });
-            if fresh_internal || local_manually_drop {
-                CheckResult::ProvedByRule
-            } else {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            }
-        } else {
-            CheckResult::ProvedByRule
-        }
+        let facts = Ownership {
+            storage,
+            origin: owner_origin,
+            field_invariant: owns_field_by_invariant,
+            declared_owner: matches_owning_precondition || declared_field_owner,
+            manually_drop: crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee),
+        };
+        CheckResult::from_evidence(Owning::check(facts, competing_owner))
     }
 }
 

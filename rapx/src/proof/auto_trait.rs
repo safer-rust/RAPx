@@ -38,35 +38,9 @@ use crate::util::{
     mir_utils::{self, dep_callee_def_id},
 };
 
-/// Three-valued structural verdict: a type definitely contains a negative
-/// (`Yes`), definitely does not (`No`), or contains an unresolved generic
-/// parameter so the answer is unknown (`Maybe`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Contains {
-    Yes,
-    No,
-    Maybe,
-}
-
-impl Contains {
-    /// `Yes` dominates; `Maybe` dominates `No` (conservative merge).
-    fn join(self, other: Contains) -> Contains {
-        match (self, other) {
-            (Contains::Yes, _) | (_, Contains::Yes) => Contains::Yes,
-            (Contains::Maybe, _) | (_, Contains::Maybe) => Contains::Maybe,
-            (Contains::No, Contains::No) => Contains::No,
-        }
-    }
-
-    /// Map the three-valued verdict to a [`CheckResult`].
-    fn to_check(self) -> CheckResult {
-        match self {
-            Contains::Yes => CheckResult::Failed,
-            Contains::Maybe => CheckResult::Unknown(UnknownReason::Unimplemented),
-            Contains::No => CheckResult::ProvedByRule,
-        }
-    }
-}
+use safety_tags::spec::{
+    AtomicUpdate, ContainNoType, Contains, NoInternalMut, NoRawPtr, RefSend, UniInternalMut,
+};
 
 /// Type-level `ContainNoType` obligation check (no VM state required): returns
 /// `Failed` if `ty` structurally contains any named negative, `Unknown` if a
@@ -89,7 +63,13 @@ pub(crate) fn contain_no_type_check<'tcx>(
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
     }
-    type_structurally_contains(tcx, ty, &defs, impl_def_id, is_sync).to_check()
+    CheckResult::from_evidence(ContainNoType::check(type_structurally_contains(
+        tcx,
+        ty,
+        &defs,
+        impl_def_id,
+        is_sync,
+    )))
 }
 
 /// Type-level `NoRawPtr` obligation check (no VM state required).
@@ -99,31 +79,28 @@ pub(crate) fn no_raw_ptr_check<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> CheckResult {
-    find_raw_ptr(tcx, ty, impl_def_id, is_sync).to_check()
+    CheckResult::from_evidence(NoRawPtr::check(find_raw_ptr(tcx, ty, impl_def_id, is_sync)))
 }
 
 /// Type-level `NoInternalMut` obligation check (no VM state required): `Failed`
 /// if any inherent method writes through a raw pointer — either a plain
 /// `*ptr = ...` write or an atomic update (`Atomic*` intrinsic).
 pub(crate) fn no_internal_mut_check<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CheckResult {
-    if has_raw_ptr_writes(tcx, ty) || has_atomic_ptr_updates(tcx, ty) {
-        CheckResult::Failed
-    } else {
-        CheckResult::ProvedByRule
-    }
+    CheckResult::from_evidence(Some(NoInternalMut::check(
+        has_raw_ptr_writes(tcx, ty),
+        || has_atomic_ptr_updates(tcx, ty),
+    )))
 }
 
 /// Type-level `UniInternalMut` obligation check (no VM state required): `Proved`
 /// if the type writes through a raw pointer (plain or atomic) but does not
 /// implement `Clone` (which would copy the pointer and alias the pointee).
 pub(crate) fn uni_internal_mut_check<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CheckResult {
-    if (has_raw_ptr_writes(tcx, ty) || has_atomic_ptr_updates(tcx, ty))
-        && !type_implements_clone(tcx, ty)
-    {
-        CheckResult::ProvedByRule
-    } else {
-        CheckResult::Failed
-    }
+    CheckResult::from_evidence(Some(UniInternalMut::check(
+        has_raw_ptr_writes(tcx, ty),
+        || has_atomic_ptr_updates(tcx, ty),
+        || type_implements_clone(tcx, ty),
+    )))
 }
 
 /// Type-level `AtomicUpdate` obligation check (no VM state required): `Proved`
@@ -141,19 +118,11 @@ pub(crate) fn atomic_update_check<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> CheckResult {
-    match find_unsynchronized_mutation(tcx, ty, impl_def_id, is_sync) {
-        Contains::No => CheckResult::ProvedByRule,
-        Contains::Maybe => CheckResult::Unknown(UnknownReason::Unimplemented),
-        Contains::Yes => {
-            // An atomic call elsewhere in the type does not make a plain raw
-            // pointer write safe to share across threads.
-            if has_atomic_ptr_updates(tcx, ty) && !has_raw_ptr_writes(tcx, ty) {
-                CheckResult::ProvedByRule
-            } else {
-                CheckResult::Failed
-            }
-        }
-    }
+    CheckResult::from_evidence(AtomicUpdate::check(
+        find_unsynchronized_mutation(tcx, ty, impl_def_id, is_sync),
+        || has_atomic_ptr_updates(tcx, ty),
+        || has_raw_ptr_writes(tcx, ty),
+    ))
 }
 
 /// Type-level `Allocated(ptr, T, n)` / `Owning(ptr)` obligation check (no VM
@@ -196,7 +165,12 @@ pub(crate) fn ref_send_check<'tcx>(
     impl_def_id: DefId,
     is_sync: bool,
 ) -> CheckResult {
-    find_unsynchronized_mutation(tcx, ty, impl_def_id, is_sync).to_check()
+    CheckResult::from_evidence(RefSend::check(find_unsynchronized_mutation(
+        tcx,
+        ty,
+        impl_def_id,
+        is_sync,
+    )))
 }
 
 /// Whether `ty` implements `Clone` (which copies any raw-pointer field, aliasing

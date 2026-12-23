@@ -26,8 +26,18 @@ fn alive_sound_03() {
 #[test]
 fn alive_sound_04() {
     let output = run_with_args("verify_units/alive/alive_sound_04", CMD_VERIFY_TARGETED);
-    assert_contain(&output, "function: narrow");
-    assert_contain(&output, "Alive | Proved");
+    for name in ["as_ref_mut", "narrow", "same_spelling"] {
+        assert_function_result(&output, name, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "Alive | Proved");
+    }
+
+    let output = run_with_args(
+        "verify_units/alive/alive_sound_04",
+        &["verify", "--mode", "targeted", "--debug-contracts"],
+    );
+    assert_contain(&output, "Alive(ptr, 'a)");
+    assert_contain(&output, "*ptr outlives 'a");
 }
 
 unsound_weak_tests! {
@@ -49,7 +59,21 @@ unsound_weak_tests! {
 // use-after-free (the memory is never freed).
 unsound_weak_tests! {
     alive_unsound_05: "verify_units/alive/alive_unsound_05" => "widen" => "Alive",
-    alive_unsound_06: "verify_units/alive/alive_unsound_06" => "widen" => "Alive",
+}
+
+#[test]
+fn alive_unsound_06() {
+    let output = run_with_args("verify_units/alive/alive_unsound_06", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "as_ref_mut", "SOUND");
+    for (name, failed) in [
+        ("widen", "Alive"),
+        ("missing_alias", "Alias"),
+        ("two_views", "Alias"),
+    ] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, &format!("{failed} | Failed"));
+    }
 }
 
 #[test]

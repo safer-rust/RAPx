@@ -5,7 +5,7 @@
 //! contract expressions. Machine-integer relations come from the VM itself.
 
 use crate::analysis::dataflow::call_summary;
-use crate::contract::{BinOp, ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp};
+use crate::contract::{BinOp, ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
 use crate::def_ids::intrinsic_api;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
@@ -19,6 +19,24 @@ use z3::{
 use super::PropertyChecker;
 
 impl PropertyChecker {
+    /// Resolve variant names and discriminants through rustc, including explicit repr values.
+    pub(super) fn check_unwrap<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> CheckResult {
+        let Some(matches) = self
+            .target_value(vm, query, property)
+            .and_then(|v| vm.unwrap_condition(&v, property))
+        else {
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        };
+        let solver = Solver::new();
+        vm.assert_all(&solver);
+        self.smt_check(&solver, &matches.not())
+    }
+
     /// A boolean return guard and its conclusion must hold on the same model.
     /// Checking the alternatives separately can lose their correlation.
     pub(super) fn check_numeric_disjunction<'tcx>(
@@ -60,22 +78,14 @@ impl PropertyChecker {
                     ),
                 };
                 let rhs = self.eval_contract_expr(vm_state, Some(query), &pred.rhs)?;
-                let op = if is_range && matches!(pred.op, RelOp::Lt) {
-                    RelOp::Le
-                } else {
-                    pred.op
-                };
+                let op = pred.op.for_lhs(is_range);
                 conjuncts.push(crate::solver::numeric::compare(op, &lhs, &rhs));
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.lhs);
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.rhs);
                 self.inject_int_range_axioms(vm_state, &solver, Some(query), &pred.lhs);
                 self.inject_int_range_axioms(vm_state, &solver, Some(query), &pred.rhs);
             }
-            if conjuncts.is_empty() {
-                return None;
-            }
-            let parts: Vec<_> = conjuncts.iter().collect();
-            disjuncts.push(Bool::and(&parts));
+            disjuncts.push(safety_tags::spec::ValidNum::all(conjuncts)?);
         }
         let parts: Vec<_> = disjuncts.iter().collect();
         let condition = Bool::or(&parts);
@@ -242,11 +252,7 @@ impl PropertyChecker {
             None => (self.eval_contract_expr(vm_state, query, &pred.lhs)?, false),
         };
         let rhs = self.eval_contract_expr(vm_state, query, &pred.rhs)?;
-        let op = if is_range && matches!(pred.op, RelOp::Lt) {
-            RelOp::Le
-        } else {
-            pred.op
-        };
+        let op = pred.op.for_lhs(is_range);
         let condition = crate::solver::numeric::compare(op, &lhs, &rhs).simplify();
         if condition.as_bool() == Some(true) {
             return Some(CheckResult::ProvedByRule);

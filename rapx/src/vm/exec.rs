@@ -96,7 +96,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if self.path_state.inline.pending_exchange.is_some() {
             self.record_unsupported_effect(
-                "Mem exchange continuation crosses another loop summary",
+                "mem exchange continuation crosses another loop summary",
             );
             return;
         }
@@ -327,7 +327,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     )
                 {
                     self.record_unsupported_effect(
-                        "Mem exchange continuation may access memory outside a proved exchange",
+                        "mem exchange continuation may access memory outside a proved exchange",
                     );
                 }
                 true

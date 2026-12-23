@@ -28,3 +28,41 @@ unsound_tests_multi! {
         "align_to_nonzero_u8" => "SplitTransmute",
     ],
 }
+
+#[test]
+fn size_contract_layout() {
+    let output = run_with_args("verify_units/size/layout", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "exact_size", "SOUND");
+    assert_function_result(&output, "wrong_size", "UNSOUND");
+    assert_function_result(&output, "guarded_size", "SOUND");
+    assert_function_result(&output, "missing_metadata", "UNKNOWN");
+    assert_function_result(&output, "nullable_does_not_imply_nonnull", "UNSOUND");
+    for name in ["assumed_size", "known_null", "assumed_null", "guarded_null", "nullable_aligned"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in ["known_non_null", "unconstrained_ptr"] {
+        assert_function_result(&output, name, "UNSOUND");
+        assert_contain(extract_block_after(&output, &format!("function: {name}")), "Null | Failed");
+    }
+}
+
+#[test]
+fn contract_layout_rules() {
+    let output = run_with_args("verify_units/contracts/layout_rules", CMD_VERIFY_TARGETED);
+    for name in ["same_width", "empty_array", "literal_array_size", "generic_array_size"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in [
+        "wrong_width",
+        "from_zst",
+        "invalid_bits",
+        "nested_padding",
+        "wrong_array_size",
+        "wrong_generic_array_size",
+    ] {
+        assert_function_result(&output, name, "UNSOUND");
+    }
+    assert_function_result(&output, "unknown_width", "UNKNOWN");
+    assert_function_result(&output, "unsized_tail", "UNKNOWN");
+    assert_function_result(&output, "sized_tail", "SOUND");
+}

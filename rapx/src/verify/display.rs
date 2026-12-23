@@ -12,10 +12,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, ClauseKind, TyCtxt};
 
 use crate::compat::FxHashMap;
-use crate::contract::{
-    ContractExpr, ContractKind, Property, PropertyArg, PropertyKind,
-    render::display_expr_user_friendly,
-};
+use crate::contract::{ContractKind, Property, PropertyKind};
 
 use super::{
     checkpoint::CheckpointLocation,
@@ -189,136 +186,11 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
             meanings.join(" && "),
         );
     }
-    let kind = property.kind().expect("atom property");
-    let args: Vec<String> = property
-        .args()
-        .iter()
-        .map(|a| a.display_for_report(tcx, struct_def_id, fn_def_id))
-        .collect();
-    let tag = format!("{}{kind:?}", contract_kind_prefix(property.contract_kind()));
-    let call = match kind {
-        PropertyKind::IndicesInBound | PropertyKind::NonOverlapPrefix => format!(
-            "{}{}",
-            contract_kind_prefix(property.contract_kind()),
-            property.display_for_report(tcx, struct_def_id, fn_def_id)
-        ),
-        PropertyKind::SplitTransmute => {
-            let wrapped: Vec<_> = args.iter().map(|a| format!("[{a}]")).collect();
-            format!("{tag}({})", wrapped.join(", "))
-        }
-        PropertyKind::InBound => match property.args().first().and_then(PropertyArg::expr) {
-            Some(ContractExpr::IndexAccess { slice, index }) => {
-                let (s, i) = fmt_index_access(slice, index, tcx, struct_def_id, fn_def_id);
-                format!("{tag}({s}, {i})")
-            }
-            _ => format!("{tag}({})", args.join(", ")),
-        },
-        PropertyKind::Alive if args.len() >= 2 => format!("{tag}({}, '{})", args[0], args[1]),
-        PropertyKind::ValidNum => match property.args().first() {
-            Some(PropertyArg::Predicates(preds)) => {
-                let inner = preds
-                    .iter()
-                    .map(|p| p.display_user_friendly(tcx, struct_def_id, fn_def_id))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{tag}({inner})")
-            }
-            _ => format!("{tag}({})", args.join(", ")),
-        },
-        _ => format!("{tag}({})", args.join(", ")),
-    };
-    let meaning = match kind {
-        PropertyKind::InBound => {
-            let placeholder = format!("InBound({})", args.join(", "));
-            match property.args().first().and_then(PropertyArg::expr) {
-                Some(ContractExpr::IndexAccess { slice, index }) => {
-                    let (s, i) = fmt_index_access(slice, index, tcx, struct_def_id, fn_def_id);
-                    if matches!(property.args().first(), Some(PropertyArg::ForEach(_))) {
-                        format!("for each index in {i}, the selected range is within {s}")
-                    } else {
-                        format!("0 <= {i} < {s}.len()")
-                    }
-                }
-                Some(ContractExpr::Place(place)) => {
-                    let ptr = place.display_user_friendly(tcx, struct_def_id, fn_def_id);
-                    let ty = property
-                        .args()
-                        .get(1)
-                        .and_then(|a| match a {
-                            PropertyArg::Ty(ty) => Some(ty.to_string()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "?".to_string());
-                    let cnt = property
-                        .args()
-                        .get(2)
-                        .map(|a| a.display_for_report(tcx, struct_def_id, fn_def_id))
-                        .unwrap_or_else(|| "1".to_string());
-                    format!("same_alloc([{ptr}, {ptr} + sizeof({ty})*{cnt}])")
-                }
-                _ => placeholder,
-            }
-        }
-        PropertyKind::Size => {
-            let ty = args.first().map(|s| s.as_str()).unwrap_or("T");
-            let sz = args.get(1).map(|s| s.as_str()).unwrap_or("1");
-            match sz {
-                "sized" => format!("{ty} is Sized (non-ZST)"),
-                "unsized" => format!("{ty} is !Sized"),
-                n => format!("sizeof({ty}) = {n}"),
-            }
-        }
-        PropertyKind::ValidNum => args.join(" && "),
-        PropertyKind::Alive => {
-            let ptr = args.first().map(|s| s.as_str()).unwrap_or("ptr");
-            if let Some(lt) = args.get(1) {
-                format!("*{ptr} outlives '{lt}")
-            } else {
-                format!("*{ptr} outlives return")
-            }
-        }
-        PropertyKind::Allocated => {
-            let ptr = args.first().map(|s| s.as_str()).unwrap_or("ptr");
-            match args.len() {
-                n if n >= 3 => format!(
-                    "{ptr} points to a live allocation of size: size_of({}) * {}",
-                    args[1], args[2]
-                ),
-                2 => format!(
-                    "{ptr} points to a live allocation of size: size_of({})",
-                    args[1]
-                ),
-                _ => format!("{ptr} points to a live allocation"),
-            }
-        }
-        PropertyKind::NonOverlap => {
-            format!("[{}] are pairwise disjoint memory ranges", args.join(", "))
-        }
-        PropertyKind::Alias => {
-            let p1 = args.first().map(|s| s.as_str()).unwrap_or("p1");
-            match args.get(1) {
-                Some(p2) => format!("{p1} and {p2} alias each other (hazard)"),
-                None => format!("{p1} aliases another live place (hazard)"),
-            }
-        }
-        PropertyKind::WriteAccess => format!(
-            "{} cannot be written through this pointer",
-            args.first().map(String::as_str).unwrap_or("pointer")
-        ),
-        _ => fmt_meaning_template(crate::contract::spec::kind_meaning(kind), &args),
-    };
-    (call, meaning)
-}
-
-/// Substitute `{0}`, `{1}`, `{2}` placeholders in a meaning template with the
-/// rendered positional arguments.  Missing arguments fall back to `"_"`.
-fn fmt_meaning_template(template: &str, args: &[String]) -> String {
-    let mut out = template.to_string();
-    for i in 0..3 {
-        let value = args.get(i).map(|s| s.as_str()).unwrap_or("_");
-        out = out.replace(&format!("{{{i}}}"), value);
-    }
-    out
+    let (call, meaning) = property.expanded_atom(tcx, struct_def_id, fn_def_id);
+    (
+        format!("{}{call}", contract_kind_prefix(property.contract_kind())),
+        meaning,
+    )
 }
 
 /// Render an `ensures` clause as `Q`, or `Q if P` when it is conditional,
@@ -742,6 +614,7 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
                 }
             } else {
                 match kind {
+                    Some(PropertyKind::LoopEntryRangeEq) => "mem equality".to_string(),
                     Some(PropertyKind::NonOverlapPrefix) => "NonOverlap".to_string(),
                     Some(k) => format!("{k:?}"),
                     None => "Or".to_string(),
@@ -765,20 +638,4 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
             }
         }
     }
-}
-
-/// Render an `IndexAccess { slice, index }` into `(slice_str, index_str)`,
-/// stripping leading `&mut `/`&` from the slice display.
-fn fmt_index_access<'tcx>(
-    slice: &ContractExpr<'tcx>,
-    index: &ContractExpr<'tcx>,
-    tcx: TyCtxt<'tcx>,
-    struct_def_id: Option<DefId>,
-    fn_def_id: Option<DefId>,
-) -> (String, String) {
-    let mut s = display_expr_user_friendly(slice, tcx, struct_def_id, fn_def_id);
-    s = s.strip_prefix("&mut ").unwrap_or(&s).to_string();
-    s = s.strip_prefix("&").unwrap_or(&s).to_string();
-    let i = display_expr_user_friendly(index, tcx, struct_def_id, fn_def_id);
-    (s, i)
 }

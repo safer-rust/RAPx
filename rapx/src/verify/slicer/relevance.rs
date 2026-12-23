@@ -152,7 +152,10 @@ impl RelevantPlaces {
                     self.collect_numeric_predicate(predicate);
                 }
             }
-            PropertyArg::Ty(_) | PropertyArg::Ident(_) | PropertyArg::Region(_) => {}
+            PropertyArg::Ty(_)
+            | PropertyArg::Ident(_)
+            | PropertyArg::Bool(..)
+            | PropertyArg::Region(_) => {}
         }
     }
 

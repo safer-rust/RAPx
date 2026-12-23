@@ -227,7 +227,7 @@ fn prove_with_return<'tcx>(
         let memory: Vec<_> = clauses
             .iter()
             .flat_map(|clause| &clause.properties)
-            .filter(|goal| goal.kind() == Some(PropertyKind::Mem))
+            .filter(|goal| goal.kind() == Some(PropertyKind::LoopEntryRangeEq))
             .collect();
         if !memory.is_empty() {
             let result = match range::prove_memory(graph, header, &memory) {
@@ -240,7 +240,7 @@ fn prove_with_return<'tcx>(
                     if proved {
                         CheckResult::ProvedByRule
                     } else {
-                        unknown("Mem needs disjoint chunk ranges at loop entry")
+                        unknown("mem needs disjoint chunk ranges at loop entry")
                     }
                 }
                 Err(reason) => unknown(reason),
@@ -377,7 +377,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .iter()
             .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
             .flat_map(|clause| &clause.properties)
-            .filter(|goal| goal.kind() != Some(PropertyKind::Mem))
+            .filter(|goal| goal.kind() != Some(PropertyKind::LoopEntryRangeEq))
             .cloned()
             .partition(|fact| {
                 matches!(

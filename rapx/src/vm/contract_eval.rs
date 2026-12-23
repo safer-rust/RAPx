@@ -60,7 +60,7 @@ impl<'tcx> VmExecutor<'tcx> {
         query: &QueryContext<'tcx>,
         ty: Ty<'tcx>,
     ) -> Ty<'tcx> {
-        let TyKind::Param(param) = ty.kind() else {
+        if !matches!(ty.kind(), TyKind::Param(_) | TyKind::Array(..)) {
             return ty;
         };
         if query.callee.is_none() {
@@ -75,10 +75,29 @@ impl<'tcx> VmExecutor<'tcx> {
         let Operand::Constant(func_constant) = func else {
             return ty;
         };
-        let TyKind::FnDef(_, args) = func_constant.const_.ty().kind_ref() else {
+        let TyKind::FnDef(callee, args) = func_constant.const_.ty().kind_ref() else {
             return ty;
         };
-        let Some(arg) = args.skip_binder().get(param.index as usize) else {
+        let args = args.skip_binder();
+        // Only bind array operands on a direct call to the declaring function.
+        // A missing or differently typed argument leaves the parameter symbolic.
+        if let TyKind::Array(elem, len) = ty.kind_ref()
+            && query.callee == Some(*callee)
+        {
+            let elem = self.instantiate_callsite_ty(query, *elem);
+            let len = match len.kind() {
+                rustc_middle::ty::ConstKind::Param(param) => args
+                    .get(param.index as usize)
+                    .and_then(|arg| arg.as_const())
+                    .unwrap_or(*len),
+                _ => *len,
+            };
+            return Ty::new_array_with_const_len(self.tcx, elem, len);
+        }
+        let TyKind::Param(param) = ty.kind() else {
+            return ty;
+        };
+        let Some(arg) = args.get(param.index as usize) else {
             return ty;
         };
         match arg.kind() {

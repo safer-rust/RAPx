@@ -9,8 +9,8 @@ use crate::analysis::dataflow::call_write;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{
-    ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, is_static_lifetime_ident,
-    place::projected_ty, type_invariants::has_owner_ptr_invariant,
+    PlaceBase, Property, PropertyArg, PropertyKind, is_static_lifetime_ident, place::projected_ty,
+    type_invariants::has_owner_ptr_invariant,
 };
 use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -25,6 +25,8 @@ use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{Region, TyKind},
 };
+use safety_tags::predicate::AddressPredicate;
+use safety_tags::spec::{Alive, Allocated, Init};
 use z3::{
     DeclKind, SatResult, Solver,
     ast::{Ast, Int},
@@ -127,24 +129,77 @@ mod tests {
 }
 
 impl PropertyChecker {
-    pub(super) fn check_align<'tcx>(
+    // The VM has no descriptor table or temporal pin history. Only reject
+    // provably invalid operands, retaining Unknown for missing evidence.
+    pub(super) fn check_opened<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> CheckResult {
+        let evidence = self
+            .target_value(vm, query, property)
+            .filter(|fd| matches!(fd.ty.kind(), TyKind::Int(_)))
+            .and_then(|fd| {
+                safety_tags::spec::Opened::check(vm.path_implies(&fd.z3_term.lt(0)), None)
+            });
+        evidence.map_or(
+            CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+            |ok| CheckResult::from_evidence(Some(ok)),
+        )
+    }
+
+    pub(super) fn check_pinned<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> CheckResult {
+        let evidence = self
+            .target_value(vm, query, property)
+            .filter(|ptr| ptr.ty.is_raw_ptr())
+            .and_then(|ptr| {
+                safety_tags::spec::Pinned::check(vm.path_implies(&ptr.z3_term.eq(vm.int(0))), None)
+            });
+        evidence.map_or(
+            CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+            |ok| CheckResult::from_evidence(Some(ok)),
+        )
+    }
+
+    pub(super) fn check_address_predicate<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
+        predicate: AddressPredicate,
     ) -> CheckResult {
         let Some(value) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
+        if predicate == AddressPredicate::NON_ZERO
+            && (value.facts.non_null
+                || value.facts.in_bounds
+                || value
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|prov| !vm_state.alloc(prov.alloc_id).is_raw_storage()))
+        {
+            return CheckResult::ProvedByRule;
+        }
+        if matches!(predicate, AddressPredicate::Address(_)) {
+            // A reference produced by this dereference can share the pointer's
+            // term. Asserting derived facts from it would prove its own premise.
+            let local = Solver::new();
+            vm_state.assert_path_constraints(&local);
+            let condition = predicate
+                .evaluate(vm_state, &value.z3_term, None)
+                .expect("address comparisons need no layout");
+            return self.smt_check(&local, &condition.not());
+        }
 
-        if self.zst_guard(vm_state, query, property) {
-            return CheckResult::ProvedByRule;
-        }
-        if self.is_concrete_zst(vm_state, value.ty) {
-            return CheckResult::ProvedByRule;
-        }
-        let ty_arg = property.try_type_arg_at(1);
-        let align = match ty_arg {
+        // Even a zero-sized type can require alignment greater than one.
+        let align = match property.try_type_arg_at(1) {
             Some(ty) => {
                 let mut resolved = vm_state.instantiate_callsite_ty(query, ty);
                 // Generic MIR can name the pointee as a projection such as
@@ -158,7 +213,10 @@ impl PropertyChecker {
                 // that names it, such as a callee `ensures`, aligns the value.
                 if matches!(resolved.kind(), TyKind::Alias(..)) {
                     return match (vm_state.cached_align(resolved), &value.facts.align_n) {
-                        (Some(align), Some(known)) if vm_state.path_implies(&known.ge(align)) => {
+                        (Some(align), Some(known))
+                            if predicate == AddressPredicate::ALIGNED
+                                && vm_state.path_implies(&known.ge(align)) =>
+                        {
                             CheckResult::ProvedBySmt
                         }
                         _ => CheckResult::Unknown(UnknownReason::Unimplemented),
@@ -166,8 +224,11 @@ impl PropertyChecker {
                 }
                 vm_state.align_sym_read(resolved)
             }
-            None => vm_state.int(1),
+            None => return CheckResult::Unknown(UnknownReason::Unimplemented),
         };
+        if predicate != AddressPredicate::ALIGNED {
+            return self.check_remainder(vm_state, &value, &align, predicate);
+        }
         if align.simplify().as_u64() == Some(1) {
             return CheckResult::ProvedByRule;
         }
@@ -303,7 +364,16 @@ impl PropertyChecker {
                 return CheckResult::Failed;
             }
         }
-        let align_term = align;
+        self.check_remainder(vm_state, &value, &align, predicate)
+    }
+
+    fn check_remainder<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        value: &VmValue<'tcx>,
+        align_term: &Int,
+        predicate: AddressPredicate,
+    ) -> CheckResult {
         let local = Solver::new();
         local.push();
         if let Some(ref prov) = value.provenance {
@@ -338,8 +408,10 @@ impl PropertyChecker {
             }
             _ => value.z3_term.clone(),
         };
-        let negated = operand.rem(&align_term).eq(&vm_state.int(0)).not();
-        local.assert(&negated);
+        let condition = predicate
+            .evaluate(vm_state, &operand, Some(align_term))
+            .expect("remainder has a resolved alignment");
+        local.assert(condition.not());
         let r = match crate::solver::check(&local) {
             z3::SatResult::Sat
                 if value.provenance.is_none()
@@ -403,57 +475,6 @@ impl PropertyChecker {
         let r = crate::solver::check(&solver) == SatResult::Unsat;
         solver.pop(1).expect("solver scope was pushed");
         r
-    }
-
-    pub(super) fn check_non_null<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        property: &Property<'tcx>,
-    ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        if value.facts.non_null || value.facts.in_bounds {
-            return CheckResult::ProvedByRule;
-        }
-        if let Some(ref prov) = value.provenance
-            && !vm_state.alloc(prov.alloc_id).is_raw_storage()
-        {
-            return CheckResult::ProvedByRule;
-        }
-        // For an external pointer, check nullability against the *path
-        // conditions* only.  `assert_all` also asserts every live value's
-        // derived `non_null` flag, but the `&T` produced by this very deref
-        // shares the source pointer's term and is marked non-null — using it
-        // would circularly "prove" `NonNull` on the pointer being dereferenced.
-        let local = Solver::new();
-        vm_state.assert_path_constraints(&local);
-        self.smt_check(&local, &value.z3_term.eq(&vm_state.int(0)))
-    }
-
-    pub(super) fn check_null<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        property: &Property<'tcx>,
-    ) -> CheckResult {
-        // `Null(p)` is the guard branch of `any(Null(p), ...)`.  It is Proved
-        // when `p` is null (or carries no allocation, i.e. not known non-null),
-        // making the guarded obligation vacuous; otherwise Failed, so the other
-        // disjunct decides the outcome.
-        let Some(place) = (match property.args().first() {
-            Some(PropertyArg::Expr(ContractExpr::Place(p)))
-            | Some(PropertyArg::ForEach(ContractExpr::Place(p))) => Some(p),
-            _ => None,
-        }) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        if self.is_null(vm_state, query, place) {
-            CheckResult::ProvedByRule
-        } else {
-            CheckResult::Failed
-        }
     }
 
     pub(super) fn check_allocated<'tcx>(
@@ -674,7 +695,16 @@ impl PropertyChecker {
             let solver = Solver::new();
             solver.push();
             vm_state.assert_all(&solver);
-            solver.assert(&access.le(&field_size).not());
+            solver.assert(
+                &Allocated::covers(
+                    vm_state,
+                    &vm_state.int(0),
+                    &field_size,
+                    &vm_state.int(0),
+                    &access,
+                )
+                .not(),
+            );
             let r = match crate::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
                 SatResult::Sat => CheckResult::Failed,
@@ -702,7 +732,7 @@ impl PropertyChecker {
             size.as_u64(),
             access.as_u64(),
         ) {
-            if off.saturating_add(access_val) > size_val {
+            if !Allocated::covers_at(size_val, off, access_val) {
                 return CheckResult::Failed;
             }
             return CheckResult::ProvedByRule;
@@ -759,9 +789,7 @@ impl PropertyChecker {
         on_sat: CheckResult,
         elem_size: Option<&Int>,
     ) -> CheckResult {
-        let bound = Int::add(&[base, size]);
-        let covered = Int::add(&[&value.z3_term, access]);
-        let negated = covered.le(&bound).not();
+        let negated = Allocated::covers(vm_state, base, size, &value.z3_term, access).not();
 
         if let Some(s) = elem_size {
             return Self::smt_check_size_split(vm_state, s, &negated, on_sat);
@@ -981,11 +1009,14 @@ impl PropertyChecker {
                 && let Some(size) = vm_state.allocation_size(id).as_u64()
             {
                 let checked_prefix = size.min(4096);
-                let end = Int::add(&[&prov.offset, &access]);
                 if checked_prefix > 0
                     && (0..checked_prefix as usize).all(|off| vm_state.is_byte_init(id, off))
-                    && vm_state.path_implies(&prov.offset.ge(&vm_state.int(0)))
-                    && vm_state.path_implies(&end.le(&vm_state.int(checked_prefix)))
+                    && vm_state.path_implies(&Init::prefix(
+                        vm_state,
+                        &vm_state.int(checked_prefix),
+                        &prov.offset,
+                        &access,
+                    ))
                 {
                     return CheckResult::ProvedByRule;
                 }
@@ -1155,11 +1186,7 @@ impl PropertyChecker {
                                 vm_state.frame_body().local_decls[local].ty,
                             ) == Some(root_id)
                     });
-                    return if owned_here {
-                        CheckResult::Failed
-                    } else {
-                        CheckResult::Unknown(UnknownReason::Unimplemented)
-                    };
+                    return CheckResult::from_evidence(Alive::static_heap(owned_here));
                 }
                 if value.facts.non_null
                     && value
@@ -1174,23 +1201,12 @@ impl PropertyChecker {
                 vm_state.assert_path_constraints(&solver);
                 return self.smt_check(&solver, &vm_state.alloc(root_id).base.eq(&vm_state.int(0)));
             }
-            // Being live now does not prove an explicit Alive(ptr, 'a).
-            if !root.dead
-                && let Some(src_region) = &root.liveness
-            {
-                if let Some(r) = check_region {
-                    if !outlives(*src_region, r) {
-                        return CheckResult::Failed;
-                    }
-                }
-                return CheckResult::ProvedByRule;
-            }
-            if !root.is_raw_storage() && !root.dead {
-                return if check_region.is_some() {
-                    CheckResult::Unknown(UnknownReason::Unimplemented)
-                } else {
-                    CheckResult::ProvedByRule
-                };
+            if !root.dead && (root.liveness.is_some() || !root.is_raw_storage()) {
+                return CheckResult::from_evidence(Alive::covers(
+                    root.liveness,
+                    check_region,
+                    outlives,
+                ));
             }
             // A raw pointer derived from a live reference or owner is alive.
             let body = vm_state.frame_body();
@@ -1211,14 +1227,11 @@ impl PropertyChecker {
                         && vm_state.container_data_alloc(header, body.local_decls[local].ty)
                             == Some(root_id)
                 });
-            if matches_live_reference || matches_live_owner {
-                return CheckResult::ProvedByRule;
-            }
-            // An unresolved external origin supplies no liveness evidence.
-            if vm_state.resolve_origin(&value).is_none() {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            }
-            return CheckResult::Failed;
+            return CheckResult::from_evidence(Alive::external(
+                matches_live_reference,
+                matches_live_owner,
+                || vm_state.resolve_origin(&value).is_some(),
+            ));
         }
 
         // A returned reference is used after the function returns, so its memory

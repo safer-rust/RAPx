@@ -53,7 +53,7 @@ fn replace_wrapper_inner(wrapper: &mut ScalarWrapper, value: u8) {
     };
 }
 
-#[rapx::invariant(Allocated(Iter(slots), u32, 1))]
+#[rapx::invariant(Allocated(iter(slots), u32, 1))]
 struct InvalidBucket {
     slots: Box<[*mut u32; 1]>,
 }

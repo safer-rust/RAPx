@@ -12,7 +12,7 @@
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
 //! locally during symbolic replay. Supported loops can assume numeric facts and
 //! initialized prefixes at an arbitrary iteration or on a summarized exit.
-//! `Mem(x, lo..hi) == Mem(y, lo..hi)@loop_entry` compares current chunks
+//! `mem(x, lo..hi) == mem(y, lo..hi)@loop_entry` compares current chunks
 //! with memory before the first iteration of this loop. Bounds are evaluated
 //! at the current head. For `0..n`, bounds may be zero, the cursor or n.
 //! The proof replays whole-chunk transfers between two disjoint ranges.
@@ -51,31 +51,12 @@ use crate::compat::FxHashMap;
 use rustc_middle::mir::BasicBlock;
 use rustc_span::Span;
 
-use syn::{Attribute, Expr, Lit, MacroDelimiter, Meta, Token, punctuated::Punctuated};
+pub(crate) use safety_tags::loops::LoopAnnotationKind;
+use safety_tags::loops::{LoopTerm, read_clause};
+use syn::{Expr, Lit};
 
 /// Local to one MIR body. All clauses at a head share the same binding context.
 pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation<'tcx>>>;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum LoopAnnotationKind {
-    RemovedRequires,
-    Invariant,
-    Exit,
-    BreakExit,
-    Unsupported,
-}
-
-impl std::fmt::Display for LoopAnnotationKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::RemovedRequires => "requires",
-            Self::Invariant => "invariant",
-            Self::Exit => "loop exit",
-            Self::BreakExit => "exit",
-            Self::Unsupported => "unsupported loop annotation",
-        })
-    }
-}
 
 /// One source attribute. Its kind determines when its properties apply.
 /// These properties never enter the function's caller requirements.
@@ -171,79 +152,4 @@ fn integer_literal<'tcx>(expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
     } else {
         value
     })
-}
-
-fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<LoopTerm>>)> {
-    let (name, attr) = super::syntax::scoped_attribute(text, &["loops"]).ok()??;
-    let name = match name.as_str() {
-        "requires" => {
-            return Some((
-                LoopAnnotationKind::RemovedRequires,
-                Err(syn::Error::new_spanned(
-                    attr,
-                    "loop requires was removed; invariant applies at every visit to the loop head",
-                )),
-            ));
-        }
-        "invariant" => LoopAnnotationKind::Invariant,
-        "ensures" => LoopAnnotationKind::Exit,
-        "exit" => LoopAnnotationKind::BreakExit,
-        _ => {
-            return Some((
-                LoopAnnotationKind::Unsupported,
-                Err(syn::Error::new_spanned(
-                    attr,
-                    "expected rapx::loops::invariant, rapx::loops::ensures or rapx::loops::exit",
-                )),
-            ));
-        }
-    };
-    Some((
-        name,
-        parse_predicates(
-            &attr,
-            matches!(
-                name,
-                LoopAnnotationKind::Invariant | LoopAnnotationKind::BreakExit
-            ),
-        ),
-    ))
-}
-
-struct LoopTerm {
-    expr: Expr,
-    loop_entry: bool,
-}
-
-impl syn::parse::Parse for LoopTerm {
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-        let expr = input.parse()?;
-        let loop_entry = input.peek(Token![@]);
-        if loop_entry {
-            input.parse::<Token![@]>()?;
-            let label: syn::Ident = input.parse()?;
-            if label != "loop_entry" {
-                return Err(syn::Error::new(label.span(), "expected @loop_entry"));
-            }
-        }
-        Ok(Self { expr, loop_entry })
-    }
-}
-
-fn parse_predicates(attr: &Attribute, allow_empty: bool) -> syn::Result<Vec<LoopTerm>> {
-    if !matches!(&attr.meta, Meta::List(list) if matches!(list.delimiter, MacroDelimiter::Paren(_)))
-    {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "expected a parenthesized list of loop predicates",
-        ));
-    }
-    let terms = attr.parse_args_with(Punctuated::<LoopTerm, Token![,]>::parse_terminated)?;
-    if terms.is_empty() && !allow_empty {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "expected at least one loop predicate",
-        ));
-    }
-    Ok(terms.into_iter().collect())
 }

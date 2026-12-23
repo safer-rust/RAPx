@@ -8,6 +8,10 @@ use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
 };
+use safety_tags::formula;
+use safety_tags::predicate::AddressPredicate;
+use safety_tags::spec::{InBound, Init, Size, ValidString};
+use safety_tags::strings::{CStrInput, Utf8Input};
 use z3::ast::{Ast, Bool, Int};
 
 use crate::{
@@ -87,6 +91,12 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             Property::Or(or) => {
+                // A nullable pointer does not imply the non-null branch.
+                // Keep the whole disjunction whenever every arm has a formula.
+                if let Some(formula) = self.contract_formula(property) {
+                    self.push_path_constraint(formula);
+                    return;
+                }
                 // Two guard patterns are materialized by asserting the
                 // *non-guard* disjuncts (the guard is vacuous for the case the
                 // deref actually runs in):
@@ -109,10 +119,49 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    pub(crate) fn unwrap_condition(
+        &self,
+        value: &VmValue<'tcx>,
+        property: &Property<'tcx>,
+    ) -> Option<Bool> {
+        let [_, PropertyArg::Ident(name)] = property.args() else {
+            return None;
+        };
+        let def = value.ty.ty_adt_def().filter(|def| def.is_enum())?;
+        let (index, _) = def
+            .variants()
+            .iter_enumerated()
+            .find(|(_, v)| v.name.as_str() == name.as_str())?;
+        let expected = self.variant_discriminant_term(value.ty, index)?;
+        Some(safety_tags::spec::Unwrap::matches(
+            self,
+            value.discriminant()?,
+            &expected,
+        ))
+    }
+
     /// Translate a logical fact without applying either branch as a side effect.
     /// An unsupported disjunct makes the whole assumption unavailable.
-    fn postcondition_formula(&self, property: &Property<'tcx>) -> Option<Bool> {
+    fn contract_formula(&self, property: &Property<'tcx>) -> Option<Bool> {
         match property {
+            Property::Atom(atom)
+                if atom.kind.predicate().is_some() && property.for_each().is_none() =>
+            {
+                let value = self.contract_target_value(property)?;
+                let alignment = property
+                    .try_type_arg_at(1)
+                    .map(|ty| self.align_sym_read(ty));
+                atom.kind
+                    .predicate()?
+                    .evaluate(self, &value.z3_term, alignment.as_ref())
+            }
+            Property::Atom(atom) if atom.kind == PropertyKind::Unreachable => {
+                Some(safety_tags::spec::Unreachable::condition(self))
+            }
+            Property::Atom(atom) if atom.kind == PropertyKind::Unwrap => {
+                let value = self.contract_target_value(property)?;
+                self.unwrap_condition(&value, property)
+            }
             Property::Atom(atom) if atom.kind == PropertyKind::ValidNum => {
                 let [PropertyArg::Predicates(predicates)] = atom.args.as_slice() else {
                     return None;
@@ -121,14 +170,22 @@ impl<'tcx> VmExecutor<'tcx> {
                     .iter()
                     .map(|p| self.eval_predicate_as_bool(p))
                     .collect::<Option<Vec<_>>>()?;
-                Some(Bool::and(&terms))
+                safety_tags::spec::ValidNum::all(terms)
+            }
+            Property::Atom(atom) if atom.kind == PropertyKind::Size => {
+                let [PropertyArg::Ty(ty), PropertyArg::Expr(expr)] = atom.args.as_slice() else {
+                    return None;
+                };
+                let actual = self.contract_type_size(*ty)?;
+                let expected = self.eval_contract_expr_simple(expr)?;
+                Some(Size::bytes(self, &actual, &expected))
             }
             Property::Atom(_) => self.index_contract_condition(property, None),
             Property::And(and) => {
                 let terms = and
                     .conjuncts
                     .iter()
-                    .map(|p| self.postcondition_formula(p))
+                    .map(|p| self.contract_formula(p))
                     .collect::<Option<Vec<_>>>()?;
                 Some(Bool::and(&terms))
             }
@@ -136,7 +193,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let terms = or
                     .disjuncts
                     .iter()
-                    .map(|p| self.postcondition_formula(p))
+                    .map(|p| self.contract_formula(p))
                     .collect::<Option<Vec<_>>>()?;
                 Some(Bool::or(&terms))
             }
@@ -163,7 +220,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 if or.disjuncts.first().and_then(Property::kind)
                     == Some(PropertyKind::ValidNum) =>
             {
-                if let Some(formula) = self.postcondition_formula(property) {
+                if let Some(formula) = self.contract_formula(property) {
                     self.push_path_constraint(formula);
                 }
             }
@@ -229,12 +286,10 @@ impl<'tcx> VmExecutor<'tcx> {
         if offset.as_u64() != Some(0) {
             return false;
         }
-        let bytes = &count * self.size_sym_read(ty);
-        if !self.path_implies(&Bool::and(&[
-            &count.ge(self.int(0)),
-            &count.le(&length),
-            &bytes.le(self.allocation_size(root)),
-        ])) {
+        let bytes = formula::byte_len(self, &count, &self.size_sym_read(ty));
+        if !self.path_implies(
+            &(Init::prefix_len(self, &length, &count) & bytes.le(self.allocation_size(root))),
+        ) {
             return false;
         }
         let content = self.content_mut(root);
@@ -260,14 +315,13 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let len = self.len_from_value(&value)?;
-        let zero = self.int(0);
-        let covered = self
+        let prefix = self
             .content(root)
             .copied_prefix
             .as_ref()
             .filter(|(elem, _)| *elem == ty)
-            .map_or_else(|| count.eq(&zero), |(_, prefix)| count.le(prefix));
-        Some(Bool::and(&[count.ge(&zero), count.le(&len), covered]))
+            .map(|(_, prefix)| prefix);
+        Some(Init::established(self, &len, &count, prefix))
     }
 
     fn collect_alias_hazard_allocs(&self, property: &Property<'tcx>, out: &mut FxHashSet<AllocId>) {
@@ -322,6 +376,10 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         };
         let kind = atom.kind;
+        if let Some(predicate) = kind.predicate() {
+            self.assert_address_predicate(property, predicate);
+            return;
+        }
         match kind {
             PropertyKind::SliceOffset => {
                 let offset = slice_offset_locals(property)
@@ -361,19 +419,6 @@ impl<'tcx> VmExecutor<'tcx> {
                         self.record_unsupported("SliceOffset index");
                     }
                 }
-            }
-            PropertyKind::NonNull => {
-                if let Some(val) = self.contract_target_value(property) {
-                    self.set_non_null_for_value(property, val);
-                }
-            }
-            PropertyKind::Align => {
-                if property.for_each().is_none()
-                    && let Some(val) = self.contract_target_value(property)
-                {
-                    self.set_align_for_value(property, val);
-                }
-                self.record_for_each_align(property);
             }
             PropertyKind::Init => {
                 if let Some(val) = self.contract_target_value(property) {
@@ -505,26 +550,37 @@ impl<'tcx> VmExecutor<'tcx> {
                     }
                 }
             }
-            PropertyKind::ValidCStr => {
-                self.assert_valid_cstr_fact(property);
+            PropertyKind::ValidCString => {
+                if let Some(input) = property.cstr_input(|arg| self.resolve_contract_count(arg)) {
+                    self.assert_valid_cstr_fact(property, input);
+                }
             }
             PropertyKind::ValidString => {
-                let range = if property.args().len() == 3 {
-                    self.contract_target_value(property).and_then(|value| {
-                        let prov = value.provenance?;
-                        let len = self.resolve_contract_count(&property.args()[2])?;
-                        Some((prov.alloc_id, prov.offset, len))
-                    })
-                } else {
-                    self.contract_target_local(property)
+                let range = match ValidString::input(property.args(), |arg| {
+                    self.resolve_contract_count(arg)
+                }) {
+                    Some(Utf8Input::Bytes(len)) => {
+                        self.contract_target_value(property).and_then(|value| {
+                            let prov = value.provenance?;
+                            Some((prov.alloc_id, prov.offset, len))
+                        })
+                    }
+                    Some(Utf8Input::Iterator) => self
+                        .contract_target_local(property)
                         .and_then(|local| self.local_value(local))
                         .and_then(|value| self.iter_byte_range(value))
                         .and_then(|(id, start, len, order)| {
                             (order == ByteOrder::Forward).then_some((id, start, len))
-                        })
+                        }),
+                    None => None,
                 };
                 if let Some((id, start, len)) = range {
                     self.content_mut(id).facts.utf8_trusted.push((start, len));
+                }
+            }
+            PropertyKind::Size | PropertyKind::Unwrap | PropertyKind::Unreachable => {
+                if let Some(condition) = self.contract_formula(property) {
+                    self.push_path_constraint(condition);
                 }
             }
             PropertyKind::ValidNum => {
@@ -556,7 +612,21 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(cp.base.to_local())
     }
 
-    fn assert_valid_cstr_fact(&mut self, property: &Property<'tcx>) {
+    fn assert_valid_cstr_fact(&mut self, property: &Property<'tcx>, input: CStrInput<Int>) {
+        if matches!(input, CStrInput::Payload(_)) {
+            if let Some(value) = self.contract_target_value(property)
+                && let Some(prov) = value.provenance
+            {
+                let id = self
+                    .container_data_alloc(prov.alloc_id, value.ty)
+                    .unwrap_or(prov.alloc_id);
+                self.content_mut(id)
+                    .facts
+                    .cstr_trusted
+                    .push((prov.offset, input));
+            }
+            return;
+        }
         let id = self.contract_alloc_id_field_aware(property).or_else(|| {
             let local = self.contract_target_local(property)?;
             self.local_value(local)?.provenance_alloc_id()
@@ -584,20 +654,19 @@ impl<'tcx> VmExecutor<'tcx> {
             self.alloc_mut(id).liveness = Some(region);
         }
         self.content_mut(id).facts.init = true;
-        self.content_mut(id).facts.cstr_trusted = true;
-        // A valid C string includes at least its terminating byte, even when
-        // the explicit length expression could not be resolved.
-        self.push_path_constraint(self.alloc(id).size.ge(&self.int(1)));
-        if let Some(n) = property.args().get(1).and_then(|a| match a {
-            PropertyArg::Expr(ContractExpr::Const(_))
-            | PropertyArg::ForEach(ContractExpr::Const(_)) => None,
-            a => self.resolve_contract_count(a),
-        }) {
-            self.push_path_constraint(n.ge(&self.int(1)));
-            self.push_path_constraint(self.alloc(id).size.ge(&n));
-            let terminal = Int::sub(&[&n, &self.int(1)]);
-            self.byte_write(id, &terminal, &self.int(0));
+        let start = self
+            .contract_target_value(property)
+            .and_then(|v| v.provenance)
+            .map_or_else(|| self.int(0), |p| p.offset);
+        let len = input.length();
+        let one = self.int(1);
+        let end = &start + len.unwrap_or(&one);
+        self.push_path_constraint(self.alloc(id).size.ge(&end));
+        if let Some(n) = len {
+            self.push_path_constraint(n.ge(&one));
+            self.byte_write(id, &(&end - &one), &self.int(0));
         }
+        self.content_mut(id).facts.cstr_trusted.push((start, input));
     }
 
     /// Materialize a fresh external allocation for an `Allocated` contract
@@ -644,7 +713,7 @@ impl<'tcx> VmExecutor<'tcx> {
         } else {
             let elem_sz = self.int(elem_sz_raw);
             let count = count_term.unwrap_or_else(|| self.int(1));
-            let total = Int::mul(&[&count, &elem_sz]);
+            let total = formula::byte_len(self, &count, &elem_sz);
             self.allocate_with_kind(
                 total,
                 heap_align,
@@ -736,7 +805,8 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         // Preserve only the range supplied by the contract. It does not
         // establish the size of the entire allocation.
-        let bytes = Int::mul(&[&count, &self.size_sym(elem_ty)]);
+        let stride = self.size_sym(elem_ty);
+        let bytes = formula::byte_len(self, &count, &stride);
         // The range lies in one allocation, which is at most `isize::MAX` bytes.
         self.push_path_constraint(bytes.le(&self.isize_max()));
         let range = AllocBoundFact::Bytes {
@@ -882,7 +952,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return true;
         };
         let address = &value.z3_term;
-        let init_bytes = Int::mul(&[&count, &self.size_sym_read(elem)]);
+        let init_bytes = formula::byte_len(self, &count, &self.size_sym_read(elem));
         self.alloc(id).bounds.iter().any(|bound| match bound {
             AllocBoundFact::Bytes {
                 address: base,
@@ -935,10 +1005,29 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
     }
 
-    /// Set non_null invariant on the target value.
-    fn set_non_null_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
-        val.facts.non_null = true;
-        self.set_contract_target_value(property, val);
+    fn assert_address_predicate(&mut self, property: &Property<'tcx>, predicate: AddressPredicate) {
+        if property.for_each().is_some() && predicate == AddressPredicate::ALIGNED {
+            self.record_for_each_align(property);
+            return;
+        }
+        let Some(mut val) = self.contract_target_value(property) else {
+            return;
+        };
+        match predicate {
+            AddressPredicate::NON_ZERO => {
+                val.facts.non_null = true;
+                self.set_contract_target_value(property, val);
+            }
+            AddressPredicate::ALIGNED => self.set_align_for_value(property, val),
+            _ if property.for_each().is_none() => {
+                let alignment = property.try_type_arg_at(1).map(|ty| self.align_sym(ty));
+                if let Some(condition) = predicate.evaluate(self, &val.z3_term, alignment.as_ref())
+                {
+                    self.push_path_constraint(condition);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn set_in_bounds_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
@@ -1009,7 +1098,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 continue;
             };
             if elem_ty.is_usize() {
-                self.push_path_constraint(start.lt(&slice_len));
+                self.push_path_constraint(InBound::index(self, &start, &slice_len));
                 continue;
             }
             let Some(range_len) =
@@ -1017,8 +1106,8 @@ impl<'tcx> VmExecutor<'tcx> {
             else {
                 continue;
             };
-            self.push_path_constraint(range_len.ge(&self.int(0)));
-            self.push_path_constraint(Int::add(&[&start, &range_len]).le(&slice_len));
+            let end = Int::add(&[&start, &range_len]);
+            self.push_path_constraint(InBound::range(self, &start, &end, &slice_len));
         }
     }
 
@@ -1113,7 +1202,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(index_term) = self.eval_contract_expr_simple(index) else {
             return;
         };
-        self.push_path_constraint(index_term.lt(&len));
+        self.push_path_constraint(InBound::index(self, &index_term, &len));
     }
 
     /// Record that a range index lies in its slice: its length is not
@@ -1139,8 +1228,8 @@ impl<'tcx> VmExecutor<'tcx> {
         ) else {
             return;
         };
-        self.push_path_constraint(range_len.ge(&self.int(0)));
-        self.push_path_constraint(Int::add(&[&start, &range_len]).le(&len));
+        let end = Int::add(&[&start, &range_len]);
+        self.push_path_constraint(InBound::range(self, &start, &end, &len));
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
@@ -1305,8 +1394,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 // prove `p % align == 0`.  (A symbolic `align_T` is skipped — the
                 // non-linear `% align_T` is not decidable, so `align_n` alone is
                 // used for that case.)
-                if align_u64.is_some() {
-                    self.push_path_constraint(val.z3_term.rem(&align).eq(&self.int(0)));
+                if align_u64.is_some()
+                    && let Some(condition) =
+                        AddressPredicate::ALIGNED.evaluate(self, &val.z3_term, Some(&align))
+                {
+                    self.push_path_constraint(condition);
                 }
             }
         }

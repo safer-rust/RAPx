@@ -22,9 +22,9 @@ use quote::ToTokens;
 
 /// The raw syntactic form of a property call `tag(arg0, arg1, ...)` parsed
 /// from an attribute — the *unevaluated* stage, before semantic resolution
-/// into a [`super::Property`].
+/// into a bound property.
 #[derive(Debug, Clone)]
-pub(crate) struct AttrProperty {
+pub struct AttrProperty {
     /// The property name extracted from the call target.
     pub tag: String,
     /// The positional arguments passed to the property call.
@@ -36,13 +36,13 @@ pub(crate) struct AttrProperty {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum Condition {
+pub enum Condition {
     Entry(Box<AttrProperty>),
     Return(bool),
 }
 
 /// Both JSON and attribute guards accept the same boolean return expressions.
-pub(super) struct ReturnGuard(pub bool);
+pub struct ReturnGuard(pub bool);
 
 impl Parse for ReturnGuard {
     fn parse(input: ParseStream<'_>) -> SynResult<Self> {
@@ -114,7 +114,7 @@ impl Parse for AttrProperty {
     }
 }
 
-pub(crate) fn parse_outer_attr(input: ParseStream<'_>) -> SynResult<syn::Attribute> {
+pub fn parse_outer_attr(input: ParseStream<'_>) -> SynResult<syn::Attribute> {
     input
         .call(syn::Attribute::parse_outer)?
         .into_iter()
@@ -123,14 +123,11 @@ pub(crate) fn parse_outer_attr(input: ParseStream<'_>) -> SynResult<syn::Attribu
 }
 
 /// Parse the common tool path before binding operands in the function or loop scope.
-pub(super) fn scoped_attribute(
-    text: &str,
-    scope: &[&str],
-) -> SynResult<Option<(String, syn::Attribute)>> {
+pub fn scoped_attribute(text: &str, scope: &[&str]) -> SynResult<Option<(String, syn::Attribute)>> {
     let attr = syn::parse::Parser::parse_str(parse_outer_attr, text)?;
     let mut segments = attr.path().segments.iter();
     for expected in std::iter::once("rapx").chain(scope.iter().copied()) {
-        if !segments.next().is_some_and(|s| s.ident == expected) {
+        if segments.next().is_none_or(|s| s.ident != expected) {
             return Ok(None);
         }
     }
@@ -141,10 +138,7 @@ pub(super) fn scoped_attribute(
 }
 
 /// Both function and trait declarations use the same property grammar.
-pub(crate) fn parse_rapx_attr(
-    attr_str: &str,
-    expected_name: &str,
-) -> SynResult<Option<AttrProperty>> {
+pub fn parse_rapx_attr(attr_str: &str, expected_name: &str) -> SynResult<Option<AttrProperty>> {
     let Some((name, attr)) = scoped_attribute(&strip_lifetime_ticks(attr_str), &[])? else {
         return Ok(None);
     };
@@ -154,6 +148,144 @@ pub(crate) fn parse_rapx_attr(
     attr.parse_args::<AttrProperty>().map(Some)
 }
 
+pub(crate) fn unparen(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(p) = expr {
+        expr = &p.expr;
+    }
+    expr
+}
+
+fn call(expr: &Expr) -> Option<(&syn::Ident, &syn::ExprCall)> {
+    let Expr::Call(c) = unparen(expr) else {
+        return None;
+    };
+    let Expr::Path(path) = unparen(&c.func) else {
+        return None;
+    };
+    if path.qself.is_some() {
+        return None;
+    }
+    Some((path.path.get_ident()?, c))
+}
+
+pub(crate) fn memory_args(expr: &Expr) -> Option<Vec<&Expr>> {
+    let (name, c) = call(expr)?;
+    (name == "mem").then(|| c.args.iter().collect())
+}
+
+pub(crate) fn reject_bare_operation(expr: &Expr) -> SynResult<()> {
+    if let Some((name, _)) = call(expr)
+        && matches!(
+            name.to_string().as_str(),
+            "mem" | "addr" | "align_of" | "size_of" | "len" | "iter" | "unwrap_if_some" | "deref"
+        )
+    {
+        return Err(syn::Error::new(
+            name.span(),
+            "expected a predicate, found a value operation",
+        ));
+    }
+    Ok(())
+}
+
+/// Match inline comparisons to registered address predicates. Numeric comparisons
+/// use the same operand binder as an explicit ValidNum call.
+fn inline_comparison(expr: &Expr) -> SynResult<Option<AttrProperty>> {
+    use crate::predicate::{AddressPredicate, Comparison};
+    let expr = unparen(expr);
+    let Expr::Binary(binary) = expr else {
+        return Ok(None);
+    };
+    if crate::numeric::RelOp::from_binary(&binary.op).is_none() {
+        return Ok(None);
+    }
+    let property = |tag: &str, args| {
+        Some(AttrProperty {
+            tag: tag.to_owned(),
+            args,
+            kind: None,
+            condition: None,
+        })
+    };
+    if matches!(binary.op, syn::BinOp::Eq(_))
+        && let Some((name, size)) = call(&binary.left)
+        && name == "size_of"
+    {
+        if size.args.len() != 1 {
+            return Err(syn::Error::new_spanned(size, "expected size_of(T)"));
+        }
+        // Parentheses keep an expression named `sized` distinct from the keyword.
+        let rhs = &binary.right;
+        let bytes = if matches!(unparen(rhs), Expr::Path(p) if p.path.is_ident("sized")) {
+            syn::parse_quote!((#rhs))
+        } else {
+            *rhs.clone()
+        };
+        return Ok(property("Size", vec![size.args[0].clone(), bytes]));
+    }
+    let (address, alignment) = match unparen(&binary.left) {
+        Expr::Binary(rem) if matches!(rem.op, syn::BinOp::Rem(_)) => {
+            (&*rem.left, Some(&*rem.right))
+        }
+        left => (left, None),
+    };
+    let Some((name, addr)) = call(address).filter(|(name, _)| *name == "addr") else {
+        if memory_args(&binary.left).is_some() || memory_args(&binary.right).is_some() {
+            return Err(syn::Error::new_spanned(
+                expr,
+                "expected a supported memory snapshot equality",
+            ));
+        }
+        return Ok(property("ValidNum", vec![expr.clone()]));
+    };
+    let unsupported = || syn::Error::new(name.span(), "no matching address predicate");
+    let Expr::Lit(syn::ExprLit {
+        lit: Lit::Int(n), ..
+    }) = unparen(&binary.right)
+    else {
+        return Err(unsupported());
+    };
+    let n = n.base10_parse()?;
+    let cmp = match binary.op {
+        syn::BinOp::Eq(_) => Comparison::Eq(n),
+        syn::BinOp::Ne(_) => Comparison::Ne(n),
+        _ => return Err(unsupported()),
+    };
+    if addr.args.len() != 1 {
+        return Err(unsupported());
+    }
+    let mut args = vec![addr.args[0].clone()];
+    let predicate = if let Some(rhs) = alignment {
+        let (_, align) = call(rhs)
+            .filter(|(id, a)| *id == "align_of" && a.args.len() == 1)
+            .ok_or_else(unsupported)?;
+        args.push(align.args[0].clone());
+        AddressPredicate::Remainder(cmp)
+    } else {
+        AddressPredicate::Address(cmp)
+    };
+    let mut specs = crate::spec::SPECS
+        .iter()
+        .filter(|s| s.kind.predicate() == Some(predicate));
+    let spec = specs.next().ok_or_else(unsupported)?;
+    if specs.next().is_some() {
+        return Err(syn::Error::new(name.span(), "ambiguous inline predicate"));
+    }
+    Ok(property(spec.tag, args))
+}
+
+/// Resolve a predicate inside an expression group such as `any(...)`.
+/// Type arguments of a top-level tag are handled by the type-aware parser.
+pub fn predicate_parts(expr: &Expr) -> SynResult<(String, Vec<Expr>)> {
+    reject_bare_operation(expr)?;
+    if let Some(property) = inline_comparison(expr)? {
+        return Ok((property.tag, property.args));
+    }
+    let (name, call) =
+        call(expr).ok_or_else(|| syn::Error::new_spanned(expr, "expected a tag or comparison"))?;
+    Ok((name.to_string(), call.args.iter().cloned().collect()))
+}
+
 /// Parse a property call head `tag(arg0, arg1, ...)`.
 ///
 /// The argument list is parsed position-by-position rather than as a single
@@ -161,6 +293,16 @@ pub(crate) fn parse_rapx_attr(
 /// `ValidTransmute(T, Option<NonZero<T>>)`) that `syn` cannot parse as value
 /// expressions.
 fn parse_property_head(input: ParseStream<'_>) -> SynResult<AttrProperty> {
+    // Keep the type-aware call parser for ordinary tags with generic type arguments.
+    let fork = input.fork();
+    if let Ok(expr) = fork.parse::<Expr>() {
+        reject_bare_operation(&expr)?;
+        if let Some(property) = inline_comparison(&expr)? {
+            use syn::parse::discouraged::Speculative;
+            input.advance_to(&fork);
+            return Ok(property);
+        }
+    }
     let path: syn::Path = input.parse()?;
     let tag = path
         .segments
@@ -275,7 +417,7 @@ fn strip_lifetime_ticks(s: &str) -> String {
                         .get(i + 1 + "static".len())
                         .is_none_or(|&c| !c.is_ascii_alphanumeric() && c != '_')
                 {
-                    out.push_str(super::STATIC_LIFETIME_IDENT);
+                    out.push_str(crate::STATIC_LIFETIME_IDENT);
                     i += 1 + "static".len();
                     continue;
                 }
@@ -301,21 +443,16 @@ fn strip_lifetime_ticks(s: &str) -> String {
 }
 
 /// A typed snapshot of the shared receiver, taken before the call.
-pub(super) struct ReceiverSnapshot;
+pub struct ReceiverSnapshot;
 
 impl Parse for ReceiverSnapshot {
     fn parse(input: ParseStream<'_>) -> SynResult<Self> {
         input.parse::<Token![return]>()?;
         input.parse::<Token![=]>()?;
-        let name = input.parse::<syn::Ident>()?;
-        if name != "Mem" {
-            return Err(syn::Error::new(name.span(), "expected Mem"));
-        }
-        let args;
-        syn::parenthesized!(args in input);
-        args.parse::<Token![self]>()?;
-        if !args.is_empty() {
-            return Err(args.error("expected only self"));
+        let read: Expr = input.parse()?;
+        if !matches!(memory_args(&read).as_deref(), Some([Expr::Path(p)]) if p.qself.is_none() && p.path.is_ident("self"))
+        {
+            return Err(syn::Error::new_spanned(read, "expected mem(self)"));
         }
         input.parse::<Token![@]>()?;
         let snapshot = input.parse::<syn::Ident>()?;
@@ -326,7 +463,7 @@ impl Parse for ReceiverSnapshot {
     }
 }
 
-pub(super) struct InheritedEnsures(pub syn::Path);
+pub struct InheritedEnsures(pub syn::Path);
 
 impl Parse for InheritedEnsures {
     fn parse(input: ParseStream<'_>) -> SynResult<Self> {

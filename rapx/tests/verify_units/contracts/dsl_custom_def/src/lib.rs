@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-use rapx_macros::pred;
+use safety_tags::pred;
 
 // A named contract: `p` points to `n` live, `T`-aligned, initialized elements —
 // the precondition for reading a byte slice through a raw pointer.
