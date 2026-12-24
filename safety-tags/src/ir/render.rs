@@ -34,48 +34,6 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         }
     }
 
-    fn atom_call(&self, args: &[String], ordinary: impl FnOnce() -> String) -> String {
-        let kind = self.kind().expect("atom property");
-        match (kind, args) {
-            (PropertyKind::SubsliceTransmute, [src, dst]) => format!("{kind:?}([{src}], [{dst}])"),
-            (PropertyKind::Alive, [ptr, lt]) => {
-                format!("{kind:?}({ptr}, '{})", lt.trim_start_matches('\''))
-            }
-            (_, []) => format!("{kind:?}()"),
-            _ => ordinary(),
-        }
-    }
-
-    pub fn explain_atom(&self, args: Vec<String>) -> (String, String) {
-        let kind = self.kind().expect("atom property");
-        let call = self.atom_call(&args, || self.format_call(&args));
-        let args = args.as_slice();
-        let meaning = match kind {
-            PropertyKind::LoopEntryRangeEq => call.clone(),
-            PropertyKind::ValidCString => self
-                .cstr_input(|_| Some(()))
-                .map(|input| crate::spec::render_template(input.mode().meaning(), args))
-                .unwrap_or_else(|| "(unresolved contract)".to_string()),
-            PropertyKind::InBound => {
-                match (self.args().first().and_then(PropertyArg::expr), args) {
-                    (Some(ContractExpr::IndexAccess { .. }), [s, i])
-                        if matches!(self.args().first(), Some(PropertyArg::ForEach(_))) =>
-                    {
-                        format!("forall index in {i}: index_in_bounds(index, {s}.len())")
-                    }
-                    (Some(ContractExpr::IndexAccess { .. }), [s, i]) => {
-                        format!("index_in_bounds({i}, {s}.len())")
-                    }
-                    (Some(ContractExpr::Place(_)), _) => kind.render_meaning(args),
-                    _ => call.clone(),
-                }
-            }
-            _ => kind.render_meaning(args),
-        };
-        (call, meaning)
-    }
-
-    /// Render a numeric conjunction once, retaining each comparison for the explanation.
     pub fn report_args(
         &self,
         expr: impl Fn(&ContractExpr<T, D>) -> String,
@@ -264,77 +222,39 @@ impl<T: Copy + Display, D: Copy, R: Copy + Display> Property<T, D, R> {
         }
         self.format_call(&self.rendered_args(names))
     }
-    /// Keep contract roles on the call. Show only one level of boolean structure.
-    pub fn expanded(&self, names: &impl Names<D>) -> (String, String) {
-        self.report(names, false)
-    }
-
-    fn report(&self, names: &impl Names<D>, nested: bool) -> (String, String) {
+    /// Include contract roles and preserve nested boolean calls.
+    pub fn contract_call(&self, names: &impl Names<D>) -> String {
         let prefix = match self.contract_kind() {
             ContractKind::Precond => "",
             ContractKind::Hazard => "[hazard] ",
             ContractKind::Option_ => "[option] ",
             ContractKind::Postcond => "[postcond] ",
         };
-        if let Some(origin) = self.origin() {
-            let call = self.display_for_report(names);
-            let meaning = if nested {
-                call.clone()
-            } else {
-                origin.meaning.clone().unwrap_or_default()
-            };
-            return (format!("{prefix}{call}"), meaning);
+        if self.origin().is_some() {
+            return format!("{prefix}{}", self.display_for_report(names));
         }
-        let (tag, op, parts) = match self {
-            Self::Atom(_) => {
-                let (call, meaning) = if nested {
-                    let args = self.rendered_args(names);
-                    let term = self.format_call(&args);
-                    (self.atom_call(&args, || term.clone()), term)
-                } else {
-                    self.expanded_atom(names)
+        let (tag, parts) = match self {
+            Self::Atom(atom) => {
+                let args = self.rendered_args(names);
+                let call = match (atom.kind, args.as_slice()) {
+                    (PropertyKind::SubsliceTransmute, [src, dst]) => {
+                        format!("SubsliceTransmute([{src}], [{dst}])")
+                    }
+                    (PropertyKind::Alive, [ptr, lt]) => {
+                        format!("Alive({ptr}, '{})", lt.trim_start_matches('\''))
+                    }
+                    (kind, []) => format!("{kind:?}()"),
+                    _ => self.format_call(&args),
                 };
-                return (format!("{prefix}{call}"), meaning);
+                return format!("{prefix}{call}");
             }
-            Self::And(a) => ("And", " && ", &a.conjuncts),
-            Self::Or(o) => ("Or", " || ", &o.disjuncts),
+            Self::And(a) => ("And", &a.conjuncts),
+            Self::Or(o) => ("Or", &o.disjuncts),
         };
-        let (calls, terms): (Vec<_>, Vec<_>) =
-            parts.iter().map(|child| child.report(names, true)).unzip();
-        let body = terms.join(op);
-        (
-            format!("{tag}({})", calls.join(", ")),
-            if nested { format!("({body})") } else { body },
-        )
+        let calls = parts
+            .iter()
+            .map(|child| child.contract_call(names))
+            .collect::<Vec<_>>();
+        format!("{tag}({})", calls.join(", "))
     }
-
-    pub fn expanded_atom(&self, names: &impl Names<D>) -> (String, String) {
-        self.explain_atom(self.rendered_args(names))
-    }
-}
-
-/// Use the source terms for loop reports so the iterator and its projections
-/// keep their source names. Inline comparisons and snapshots already show the
-/// formula. Empty exit annotations have no predicate to expand.
-pub fn loop_explanation(source: &str) -> Option<String> {
-    use crate::{
-        compound::render_expr_src,
-        loops::{LoopTerm, read_clause},
-        syntax::{predicate_parts, unparen},
-    };
-    let (_, terms) = read_clause(source)?;
-    let mut formulas = Vec::new();
-    for term in terms.ok()? {
-        let LoopTerm::Predicate(expr) = term else {
-            continue;
-        };
-        if !matches!(unparen(&expr), syn::Expr::Call(_)) {
-            continue;
-        }
-        let (tag, args) = predicate_parts(unparen(&expr)).ok()?;
-        let spec = crate::spec::find_spec(&tag)?;
-        let args = args.iter().map(render_expr_src).collect::<Vec<_>>();
-        formulas.push(spec.kind.render_meaning(&args));
-    }
-    (!formulas.is_empty()).then(|| formulas.join("\n"))
 }

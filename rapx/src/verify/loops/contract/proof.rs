@@ -45,7 +45,7 @@ use crate::{
     },
     verify::{
         checkpoint::CheckpointLocation,
-        display::fmt_contract_expanded,
+        display::fmt_contract_call,
         replay::VmCache,
         report::{CheckResult, PropertyCheckResult, UnknownReason},
         target::FunctionTarget,
@@ -1601,8 +1601,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         result: CheckResult,
     ) {
         let callee_name = if self.report_results {
-            let (clause, _) =
-                fmt_contract_expanded(self.graph.tcx(), property, None, Some(target.def_id));
+            let clause = fmt_contract_call(self.graph.tcx(), property, None, Some(target.def_id));
             if phase.is_empty() {
                 // Group compact results by contract. The row label carries the phase.
                 format!("loop contracts({:?}) {clause}", target.header)

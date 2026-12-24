@@ -1,6 +1,6 @@
 //! Rendering of contracts, function signatures, and verification results.
 //!
-//! Presentation-only helpers: contract expansion to `(call, meaning)` pairs,
+//! Presentation-only helpers: contract calls,
 //! function paths with generic bounds, and grouped result trees with verdicts.
 
 use crate::contract::resolve::ReportNames;
@@ -98,42 +98,35 @@ fn insert_bounds_into_path(path: &str, param_bounds: &FxHashMap<String, Vec<Stri
     result
 }
 
-/// Render a property as a contract call and its human-readable meaning.
-pub(crate) fn fmt_contract_expanded<'tcx>(
+pub(crate) fn fmt_contract_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     property: &Property<'tcx>,
     struct_def_id: Option<DefId>,
     fn_def_id: Option<DefId>,
-) -> (String, String) {
-    property.expanded(&ReportNames(tcx, struct_def_id, fn_def_id))
+) -> String {
+    property.contract_call(&ReportNames(tcx, struct_def_id, fn_def_id))
 }
 
-/// Render an `ensures` clause as `Q`, or `Q if P` when it is conditional,
-/// with the meaning of each part.
+/// Render an `ensures` clause as `Q`, or `Q if P` when it is conditional.
 pub(crate) fn fmt_ensures_clause<'tcx>(
     tcx: TyCtxt<'tcx>,
     clause: &crate::contract::registry::EnsuresClause<'tcx>,
     struct_def_id: Option<DefId>,
     fn_def_id: Option<DefId>,
-) -> (String, String) {
+) -> String {
     let render = |properties: &[Property<'tcx>]| {
-        let (calls, meanings): (Vec<_>, Vec<_>) = dedup_compound_props(properties.iter())
+        dedup_compound_props(properties.iter())
             .into_iter()
-            .map(|property| fmt_contract_expanded(tcx, property, struct_def_id, fn_def_id))
-            .unzip();
-        (calls.join(" && "), meanings.join("\n"))
+            .map(|property| fmt_contract_call(tcx, property, struct_def_id, fn_def_id))
+            .collect::<Vec<_>>()
+            .join(" && ")
     };
-    let (call, meaning) = render(&clause.properties);
-    if !clause.has_entry_premise() {
-        return (call, meaning);
+    let call = render(&clause.properties);
+    if clause.has_entry_premise() {
+        format!("{call} if {}", render(&clause.site.premise))
+    } else {
+        call
     }
-    let (premise, premise_meaning) = render(&clause.site.premise);
-    let meaning = [meaning, format!("if {premise_meaning}")]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    (format!("{call} if {premise}"), meaning)
 }
 
 /// Drop consecutive duplicate compound-`def` entries: a `def` expands to several

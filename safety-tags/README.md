@@ -9,7 +9,6 @@ Rust types and MIR, then checks proof obligations.
 [src/spec.rs](src/spec.rs) declares tag signatures, binding rules, symbolic formulas
 and evidence methods. [declare.rs](src/spec/declare.rs) generates the registry
 and methods. [signature.rs](src/spec/signature.rs) resolves overloaded calls.
-[render.rs](src/spec/render.rs) formats diagnostics.
 [src/spec/compound.rs](src/spec/compound.rs) declares the built-in
 compound tags. The [spec modules](src/spec) provide supporting Rust algorithms
 for bounds, layout, ownership, memory and string checks. The [logic modules](src/logic) supply operations and evidence
@@ -96,8 +95,8 @@ Align(p: Target, T: Ty) -> bool { addr(p) % align_of(T) == 0 } => Precond;
 ```
 
 A function can then use `#[rapx::requires(Align(ptr, u32))]`. The declaration
-generates a `PropertyKind`, its argument forms, a logical predicate and a
-report template. RAPx binds the arguments and checks the predicate using VM
+generates a `PropertyKind`, its argument forms and a logical predicate.
+RAPx binds the arguments and checks the predicate using VM
 facts and SMT. No runtime call is inserted.
 
 The short address predicate body accepts `addr(p)` or `addr(p) % align_of(T)` compared
@@ -263,10 +262,11 @@ arrays or quantifies the element checks. `IndicesDisjoint::ranges` uses the
 same index overlap rule as `NonOverlap`. For opaque indices, both
 orientations of the overlap relation must be false.
 
-[`SliceOffset::within` and `SliceOffset::matches`](src/spec.rs) distinguish
-one element from a slice, including a zero-length slice. For a four-element
-input, `start = 4` is valid with `Some(0)` and invalid with `None`, which
-selects one element. All offsets here count elements, even for zero-sized types.
+[`SliceOffset::within`](src/spec.rs) checks that a selection fits in the input
+slice. It measures `offset`, `count` and `slice_len` in elements, even for
+zero-sized types. At `offset = slice_len = 4`, `count = Some(0)` selects a
+valid empty slice. The same offset is invalid for `count = None`, which
+selects one element.
 
 `SliceOffset::matches` compares addresses and, for a slice result, lengths.
 RAPx supplies `Some((actual_len, expected_len))` for a slice. If either
@@ -387,7 +387,7 @@ assigns to the named variant. `Unreachable()` requires an infeasible path.
 [src/spec.rs](src/spec.rs) defines the input forms and range comparisons.
 [String predicates](src/spec/strings.rs) select the evidence to reuse. [src/logic/strings.rs](src/logic/strings.rs) implements
 UTF-8 decoding and C string termination for concrete bytes and symbolic terms.
-The checker, VM and report use `ValidCString::input` for the default flag.
+The checker and VM use `ValidCString::input` for the default flag.
 An unresolved length leaves the obligation open.
 
 | Contract | Required bytes |
@@ -489,9 +489,9 @@ ValidPtr(p: Ptr, T: Ty?, n: Expr = 1) -> bool {
 The macro builds the boolean tree and records positional parameter references
 at compile time. The registry loads those definitions directly. Expressions
 inside arguments, such as `layout.size()`, are parsed and bound when the
-compound expands. RAPx uses `spec.expand(args, bind, warn, display)` to bind each leaf
-and render its definition from the same operands. An omitted default appears
-in the definition while the displayed call keeps its original arguments.
+compound expands. RAPx uses `spec.expand(args, bind, warn, display)` to bind
+the leaves and retain the original call for reporting. Default arguments
+are inserted during binding and omitted from the displayed call.
 The public `compound::STD_PROPERTIES` constant exposes the
 generated source text for tooling.
 
@@ -499,7 +499,10 @@ Both the macro and the runtime parser store the resolved declaration in
 `CompoundSpec(Declaration<String>)`. Field reads such as `spec.params` and
 calls to `spec.expand` work directly on the wrapper. Callers upgrading from
 0.8.82 pass a fourth argument, `display(role, expr)`, to format each supplied
-operand. The returned properties already carry their origin. If you previously
+operand. The returned properties already carry their origin.
+Use `property.contract_call(names)` for the call with contract roles.
+Reports no longer generate separate explanations or store them in
+`PropertySpec` or `ContractOrigin`. If you previously
 constructed or destructured `CompoundSpec { ... }`, use
 `CompoundSpec(Declaration { ... })` with both names imported from
 `safety_tags::compound`. Set `defaults: vec![]` for declarations

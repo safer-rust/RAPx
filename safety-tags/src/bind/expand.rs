@@ -63,11 +63,6 @@ fn compound_param_ty_matches_arg_kind(def_ty: &str, kind: ArgKind) -> bool {
     )
 }
 
-struct Expansion<P> {
-    properties: Vec<P>,
-    meaning: Option<String>,
-}
-
 impl CompoundSpec {
     fn with_defaults<'a>(&self, args: &'a [Expr]) -> Cow<'a, [Expr]> {
         // An omitted '?' before the defaults leaves a positional gap.
@@ -83,7 +78,6 @@ impl CompoundSpec {
         Cow::Owned(filled)
     }
 
-    // Reporting and binding must elide the same optional leaves and operands.
     fn resolve_args(
         &self,
         args: &[CompoundArg],
@@ -127,7 +121,7 @@ impl CompoundSpec {
         Ok(Some(resolved))
     }
 
-    /// Bind each leaf and record the outer call and its one-level definition.
+    /// Bind each leaf and retain the outer call for grouping in reports.
     /// Check the registry for cycles before resolving nested compounds.
     pub fn expand<T: Copy, D: Copy, R: Copy>(
         &self,
@@ -137,25 +131,18 @@ impl CompoundSpec {
         display: impl Fn(&str, &Expr) -> String,
     ) -> Result<Vec<Property<T, D, R>>, String> {
         self.check_arguments(args.len())?;
-        let filled = self.with_defaults(args);
-        let mut names: Vec<_> = self
+        let mut properties =
+            self.expand_body(&self.body, &self.with_defaults(args), &bind, &warn)?;
+        let names: Vec<_> = self
             .param_tys
             .iter()
             .zip(args)
             .map(|(role, arg)| display(role, arg))
             .collect();
-        // Defaults appear in the definition, not in the caller's argument list.
-        names.extend(
-            filled[args.len()..]
-                .iter()
-                .map(crate::compound::render_expr_src),
-        );
-        let mut result = self.expand_body(&self.body, &filled, &names, false, &bind, &warn)?;
-        names.truncate(args.len());
-        for prop in &mut result.properties {
-            prop.set_origin(self.name.clone(), names.clone(), result.meaning.clone());
+        for prop in &mut properties {
+            prop.set_origin(self.name.clone(), names.clone());
         }
-        Ok(result.properties)
+        Ok(properties)
     }
 
     fn check_arguments(&self, arity: usize) -> Result<(), String> {
@@ -188,37 +175,26 @@ impl CompoundSpec {
         &self,
         body: &CompoundBody,
         exprs: &[Expr],
-        names: &[String],
-        in_and: bool,
         bind: &impl Fn(&str, &[Expr]) -> Vec<Property<T, D, R>>,
         warn: &impl Fn(String),
-    ) -> Result<Expansion<Property<T, D, R>>, String> {
-        let mut properties = Vec::new();
-        let meaning = match body {
+    ) -> Result<Vec<Property<T, D, R>>, String> {
+        match body {
             CompoundBody::And(parts) | CompoundBody::Or(parts) => {
                 let and = matches!(body, CompoundBody::And(_));
-                let mut terms = Vec::new();
+                let mut properties = Vec::new();
                 for part in parts {
-                    let child = self.expand_body(part, exprs, names, and, bind, warn)?;
+                    let child = self.expand_body(part, exprs, bind, warn)?;
                     if and {
-                        properties.extend(child.properties);
-                    } else if !child.properties.is_empty() {
-                        properties.push(Property::conjunction(child.properties));
+                        properties.extend(child);
+                    } else if !child.is_empty() {
+                        properties.push(Property::conjunction(child));
                     }
-                    terms.extend(child.meaning);
                 }
-                // A group with only omitted leaves disappears from both outputs.
+                // All optional branches may be omitted. An empty Or would fail verification.
                 if !and && !properties.is_empty() {
-                    properties = vec![Property::new_or(properties)];
+                    return Ok(vec![Property::new_or(properties)]);
                 }
-                (!terms.is_empty()).then(|| {
-                    let text = terms.join(if and { " && " } else { " || " });
-                    if in_and && !and && terms.len() > 1 {
-                        format!("({text})")
-                    } else {
-                        text
-                    }
-                })
+                Ok(properties)
             }
             CompoundBody::Call { tag, args } => {
                 if let Some(spec) = spec::find_spec(tag)
@@ -239,30 +215,15 @@ impl CompoundSpec {
                     }
                 }
                 let Some(resolved) = self.resolve_args(args, exprs)? else {
-                    return Ok(Expansion {
-                        properties,
-                        meaning: None,
-                    });
+                    return Ok(Vec::new());
                 };
-                properties = bind(tag, &resolved);
+                let properties = bind(tag, &resolved);
                 if properties.is_empty() {
                     return Err(format!("compound `{}` could not bind `{tag}`", self.name));
                 }
-                let operands = args
-                    .iter()
-                    .zip(&resolved)
-                    .map(|(arg, expr)| match arg {
-                        CompoundArg::Param(i) => names[*i].clone(),
-                        CompoundArg::Lit(_) => crate::compound::render_expr_src(expr),
-                    })
-                    .collect::<Vec<_>>();
-                Some(format!("{tag}({})", operands.join(", ")))
+                Ok(properties)
             }
-        };
-        Ok(Expansion {
-            properties,
-            meaning,
-        })
+        }
     }
 }
 

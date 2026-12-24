@@ -1,5 +1,4 @@
-//! Built-in safety predicates, their positional arguments and meaning templates.
-//! Each declaration groups call forms, verification rules and report notation.
+//! Built-in safety predicates, their call forms and verification rules.
 //! `Pinned` and `Opened` require evidence beyond the numeric pointer or descriptor.
 //! The VM assumes `NonVolatile` because it does not model volatile access.
 
@@ -13,7 +12,6 @@ mod declare;
 mod layout;
 mod memory;
 mod ownership;
-mod render;
 mod signature;
 mod strings;
 mod values;
@@ -21,7 +19,6 @@ pub use crate::logic::Contains;
 pub use bounds::SliceSelection;
 use declare::define_properties;
 pub use memory::WriteAccess;
-pub use render::render_template;
 pub use signature::{
     ArgKind, Binding, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
@@ -34,11 +31,11 @@ define_properties! {
 
     /// The result starts at the selected offset in the slice and preserves the selected length for slice results.
     SliceOffset(result: Target, slice: Target, index: Target)
-        // Element counts, including for zero-sized elements. None selects one element.
-        fn within(start, len: Option<Int>, limit) -> bool {
-            match len {
-                Some(n) => 0 <= start && (0 <= n && start + n <= limit),
-                None => 0 <= start && start < limit,
+        // Offsets and counts use elements, even for ZSTs. None selects one element.
+        fn within(offset, count: Option<Int>, slice_len) -> bool {
+            match count {
+                Some(n) => 0 <= offset && (0 <= n && offset + n <= slice_len),
+                None => 0 <= offset && offset < slice_len,
             }
         }
         // Slice results require both lengths. Only thin pointers omit metadata.
@@ -48,8 +45,7 @@ define_properties! {
                 None => true,
             }
         }
-        => Postcond,
-        "matches_slice_offset({0}, {1}, {2})";
+        => Postcond;
 
     /// The address of `p` is zero.
     Null(p: Target) -> bool { addr(p) == 0 } => Precond;
@@ -68,8 +64,7 @@ define_properties! {
                 (facts.declared_owner || facts.trusted_origin()).then_some(true)
             }
         }
-        => Precond,
-        "!has_other_live_owner({0})";
+        => Precond;
 
     /// The pointer came from [a matching transfer](PtrFrom::check) via `T::into_raw` on this path.
     PtrFrom(p: Target, T: Ty)
@@ -80,16 +75,13 @@ define_properties! {
                 shares.is_some_and(|n| n > 0 || !reconstructs_owner())
             }
         }
-        => Precond,
-        "origin({0}) == {1}::into_raw";
+        => Precond;
 
     /// The descriptor is open. Nonnegative numbers alone do not establish this.
-    Opened(fd: Target) => Precond,
-        "is_open({0})";
+    Opened(fd: Target) => Precond;
 
     /// Execution cannot reach this point.
-    Unreachable() => Precond,
-        "false";
+    Unreachable() => Precond;
 
     /// The address of `p` is a multiple of the alignment of `T`.
     Align(p: Target, T: Ty) -> bool { addr(p) % align_of(T) == 0 } => Precond;
@@ -127,8 +119,7 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "forall i in 0..{2}: type_invariant(mem({0}, i), {1})";
+        => Precond;
 
     /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::prefix).
     Init(p: Target)
@@ -162,22 +153,19 @@ define_properties! {
                 initialized && !maybe_uninit && !needs_fields
             }
         }
-        => Precond,
-        "initialized({0}, {1}, {2}) && Typed({0}, {1}, {2})";
+        => Precond;
 
     /// The selected bytes form [valid UTF-8](crate::strings::valid_utf8).
     ValidString(p: Target, T: Ty, n: Expr)
         | (p: Target)
         // A subrange can cut through a multibyte character.
         fn same_range(start, len, base, size) -> bool { start == base && len == size }
-        => Precond,
-        "valid_utf8({0}, {1}, {2})";
+        => Precond;
 
     /// The memory is nonvolatile. RAPx currently assumes this condition.
     NonVolatile(p: Target)
         | (p: Target, T: Ty)
-        | (p: Target, T: Ty, n: Expr) => Precond,
-        "!volatile({0})";
+        | (p: Target, T: Ty, n: Expr) => Precond;
 
     /// Every valid source representation is [valid for the destination](ValidTransmute::check).
     ValidTransmute(From: Ty, To: Ty)
@@ -202,8 +190,7 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "size_of({0}) == size_of({1}) && valid_bits({0}) ⊆ valid_bits({1})";
+        => Precond;
 
     /// The type implements the named trait.
     Trait(T: Ty, bound: Ident)
@@ -223,8 +210,7 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "{0}: {1}";
+        => Precond;
 
     /// The type structurally excludes the named types. More than one exclusion is allowed.
     ContainNoType(T: Ty, excluded: Ident) [Binding::RepeatLast]
@@ -237,8 +223,7 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "!contains_type({0}, {1})";
+        => Precond;
 
     /// Shared mutations through `&T` are synchronized.
     RefSend(T: Ty)
@@ -247,8 +232,7 @@ define_properties! {
                 ContainNoType::check(unsynchronized)
             }
         }
-        => Precond,
-        "synchronized_shared_mutation({0})";
+        => Precond;
 
     /// The type contains no raw pointers.
     NoRawPtr(T: Ty)
@@ -257,8 +241,7 @@ define_properties! {
                 ContainNoType::check(raw_pointer)
             }
         }
-        => Precond,
-        "!contains_raw_ptr({0})";
+        => Precond;
 
     /// The type contains no interior mutability.
     NoInternalMut(T: Ty)
@@ -267,8 +250,7 @@ define_properties! {
                 !plain_write && !atomic_update()
             }
         }
-        => Precond,
-        "!interior_mutation({0})";
+        => Precond;
 
     /// Interior mutation is exclusive to a unique owner.
     UniInternalMut(T: Ty)
@@ -281,8 +263,7 @@ define_properties! {
                 !NoInternalMut::check(plain_write, atomic_update) && !clonable()
             }
         }
-        => Precond,
-        "unique_interior_mutation({0})";
+        => Precond;
 
     /// Raw pointer updates are synchronized or atomic.
     AtomicUpdate(T: Ty)
@@ -299,12 +280,10 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "atomic_or_synchronized_updates({0})";
+        => Precond;
 
     /// The type has [no internal or trailing padding](NoPadding::fields).
-    NoPadding(T: Ty) => Precond,
-        "padding_bytes({0}) == 0";
+    NoPadding(T: Ty) => Precond;
 
     /// Scan to the first NUL, or check a [bounded string](crate::strings::CStrMode).
     /// With a length, `with_nul` defaults to true.
@@ -315,21 +294,18 @@ define_properties! {
         fn suffix(base, start, end) -> bool { base <= start && start < end }
         fn exact_end(start, n, end) -> bool { start + n == end }
         fn payload_before_nul(start, n, end) -> bool { 0 <= n && start + n < end }
-        => Precond,
-        "nul_terminated({0})";
+        => Precond;
 
     /// The discriminant equals that of the requested variant.
     Unwrap(value: Target, variant: Ident)
         fn matches(actual, expected) -> bool { actual == expected }
-        => Precond,
-        "variant({0}) == {1}";
+        => Precond;
 
     /// The type has the specified [size in bytes](Size::bytes) or the indicated sizedness.
     Size(T: Ty, sizedness: Ident)
         | (T: Ty, bytes: Expr)
         fn bytes(actual, expected) -> bool { actual == expected }
-        => Precond,
-        "size_of({0}) == {1}";
+        => Precond;
 
     /// A [live allocation](Allocated::check) covers the requested elements at `p`. A named allocator can be specified with `allocator = name`.
     Allocated(p: Target)
@@ -345,23 +321,19 @@ define_properties! {
         fn covers(base, size, p, bytes) -> bool {
             0 <= bytes && InBound::forward(base, base + size, p, bytes)
         }
-        => Precond,
-        "allocated({0}, size_of({1}) * {2})";
+        => Precond;
 
     /// The index selects a valid element or range for a slice of this length.
-    IndexInBound(index: Target, len: Expr) => Precond,
-        "index_in_bounds({0}, {1})";
+    IndexInBound(index: Target, len: Expr) => Precond;
 
     /// The two indices select disjoint elements.
-    IndicesDisjoint(left: Target, right: Target) => Precond,
-        "!index_overlap({0}, {1})";
+    IndicesDisjoint(left: Target, right: Target) => Precond;
 
     /// Every index selects a valid element or range for this length.
     IndicesInBound(indices: Target, len: Expr)
         fn prefix(n, capacity) -> bool { InBound::range(0, n, capacity) }
         fn member(index, n) -> bool { 0 <= index && InBound::index(index, n) }
-        => Precond,
-        "forall i in {0}: index_in_bounds(i, {1})";
+        => Precond;
 
     /// A [pointer movement](InBound::within) stays within its allocation,
     /// or a slice [index](InBound::index) or [range](InBound::range) fits.
@@ -377,8 +349,7 @@ define_properties! {
         // Direction is resolved by the caller. The limit is the exclusive endpoint.
         fn forward(base, limit, p, extent) -> bool { base <= p && p + extent <= limit }
         fn backward(base, limit, p, extent) -> bool { base <= p - extent && p <= limit }
-        => Precond,
-        "within_allocation({0}, size_of({1}) * {2})";
+        => Precond;
 
     /// The selected [memory ranges](NonOverlap::elements) or
     /// [index ranges](NonOverlap::index_overlap) are pairwise disjoint.
@@ -390,12 +361,10 @@ define_properties! {
             left_bytes <= 0 || right_bytes <= 0
                 || left + left_bytes <= right || right + right_bytes <= left
         }
-        => Precond,
-        "disjoint({0})";
+        => Precond;
 
     /// All supplied [numeric comparisons](crate::numeric::RelOp) hold, for example `ValidNum(i <= n)`.
-    ValidNum(condition: Expr) [Binding::RepeatLast] => Precond,
-        "{0}";
+    ValidNum(condition: Expr) [Binding::RepeatLast] => Precond;
 
     /// Aliasing with another live place or a named second target. See [live reference conflicts](Alias::conflict).
     Alias(p: Target)
@@ -423,8 +392,7 @@ define_properties! {
                 }
             }
         }
-        => Hazard,
-        "aliases({0}, {1})";
+        => Hazard;
 
     /// The pointee [outlives the specified lifetime](Alive::covers).
     Alive(p: Target)
@@ -474,8 +442,7 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "outlives({0}, {1})";
+        => Precond;
 
     /// The pointee stays at its address for the required lifetime.
     Pinned(p: Target, lifetime: Lifetime)
@@ -490,8 +457,7 @@ define_properties! {
                 }
             }
         }
-        => Precond,
-        "pinned({0}, {1})";
+        => Precond;
 
     /// Each destination-sized chunk of the source is a valid destination value.
     SubsliceTransmute(From: Ty, To: Ty) [Binding::SliceElement]
@@ -525,10 +491,8 @@ define_properties! {
                 Some(widths.0 != 0 && widths.1 != 0)
             }
         }
-        => Precond,
-        "forall w in windows(bytes([{0}]), size_of({1})): valid_bits(w, {1})";
+        => Precond;
 
     /// Placeholder for an unresolved contract.
-    Unknown as "TobeSpecified" => Precond,
-        "unresolved";
+    Unknown as "TobeSpecified" => Precond;
 }

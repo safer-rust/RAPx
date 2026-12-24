@@ -3,7 +3,7 @@ use crate::{ContractKind, PropertyKind};
 
 mod clause;
 mod render;
-pub use render::{Names, loop_explanation};
+pub use render::Names;
 mod visit;
 pub use clause::{ContractClause, Declaration, DeclarationClause, finish_ensures, guard_return};
 pub use visit::{
@@ -209,14 +209,11 @@ impl<T, D, R> PropertyArg<T, D, R> {
     }
 }
 
-/// Display metadata for a property expanded from a compound property
-/// (`pred!`-style macro).  Purely presentational: it lets reports render a
-/// macro-expanded contract as a single `name(args)` entry and its one-level definition.
+/// Original compound call retained for grouping and displaying expanded properties.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ContractOrigin {
     pub name: String,
     pub args: Vec<String>,
-    pub meaning: Option<String>,
 }
 
 /// A safety property: a boolean formula over atomic predicates.
@@ -562,14 +559,9 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         }
     }
 
-    /// Tag a property (atom, `And`, or `Or`) with the display name, full
-    /// call-site arguments, and meaning of the compound property it expanded from.
-    pub fn set_origin(&mut self, name: String, args: Vec<String>, meaning: Option<String>) {
-        let origin = ContractOrigin {
-            name,
-            args,
-            meaning,
-        };
+    /// Record the original call without inserting default arguments.
+    pub fn set_origin(&mut self, name: String, args: Vec<String>) {
+        let origin = ContractOrigin { name, args };
         match self {
             Property::Atom(a) => a.origin = Some(origin),
             Property::And(a) => a.origin = Some(origin),

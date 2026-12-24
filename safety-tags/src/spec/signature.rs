@@ -58,8 +58,6 @@ pub struct PropertySpec {
     pub forms: &'static [&'static [ArgKind]],
     /// Default contract kind (`Precond` / `Hazard` / `Option_`).
     pub contract_kind: ContractKind,
-    /// Explanation template with `{0}`, `{1}`, `{2}` placeholders.
-    pub meaning: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

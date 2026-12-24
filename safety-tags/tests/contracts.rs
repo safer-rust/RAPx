@@ -96,23 +96,14 @@ fn loop_scopes_and_snapshots() {
 }
 
 #[test]
-fn address_definitions_drive_checks_and_reports() {
+fn address_definitions_drive_checks() {
     use safety_tags::predicate::{AddressPredicate, Comparison};
-    for (tag, predicate, template) in [
-        (
-            "NonNull",
-            AddressPredicate::Address(Comparison::Ne(0)),
-            "addr({0}) != 0",
-        ),
-        (
-            "Align",
-            AddressPredicate::Remainder(Comparison::Eq(0)),
-            "addr({0}) % align_of({1}) == 0",
-        ),
+    for (tag, predicate) in [
+        ("NonNull", AddressPredicate::Address(Comparison::Ne(0))),
+        ("Align", AddressPredicate::Remainder(Comparison::Eq(0))),
     ] {
         let spec = find_spec(tag).unwrap();
         assert_eq!(spec.kind.predicate(), Some(predicate));
-        assert_eq!(spec.meaning, template);
     }
     assert_eq!(PropertyKind::Allocated.predicate(), None);
 }
@@ -377,49 +368,6 @@ fn ownership_forms_validate_arity_and_lifetime_names() {
 }
 
 #[test]
-fn reports_use_declared_templates_and_overload_defaults() {
-    let meaning = |kind: PropertyKind, args: &[&str]| {
-        kind.render_meaning(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    };
-    assert_eq!(
-        meaning(PropertyKind::InBound, &["p", "T"]),
-        "within_allocation(p, size_of(T) * 1)"
-    );
-    assert_eq!(meaning(PropertyKind::Allocated, &["p"]), "allocated(p)");
-    assert_eq!(
-        meaning(PropertyKind::Allocated, &["p", "T", "n"]),
-        "allocated(p, size_of(T) * n)"
-    );
-    assert_eq!(
-        meaning(PropertyKind::Alive, &["p", "'a"]),
-        "outlives(p, 'a)"
-    );
-    assert_eq!(meaning(PropertyKind::Alive, &["p", "a"]), "outlives(p, 'a)");
-    assert_eq!(meaning(PropertyKind::Alive, &["p"]), "outlives(p, return)");
-    assert_eq!(
-        meaning(PropertyKind::Alias, &["p"]),
-        "aliases_live_place(p)"
-    );
-    assert_eq!(meaning(PropertyKind::Alias, &["p", "q"]), "aliases(p, q)");
-    assert_eq!(
-        meaning(PropertyKind::NonOverlap, &["a", "b"]),
-        "disjoint(a, b)"
-    );
-    assert_eq!(
-        meaning(PropertyKind::Size, &["T", "sized"]),
-        "size_of(T) != 0"
-    );
-    assert_eq!(
-        meaning(PropertyKind::ValidNum, &["i < n", "n <= k"]),
-        "i < n && n <= k"
-    );
-    assert_eq!(
-        safety_tags::spec::render_template("{0} {1} {2}", &["{1}".into(), "x".into()]),
-        "{1} x _"
-    );
-}
-
-#[test]
 fn variadic_forms_require_the_first_operand_and_check_the_last() {
     use safety_tags::ArgKind::Ident;
     use safety_tags::spec::FormError::NoMatch;
@@ -445,11 +393,6 @@ fn variadic_forms_require_the_first_operand_and_check_the_last() {
     let spec = find_spec("Unreachable").unwrap();
     assert!(spec.accepts_arity(0));
     assert!(!spec.accepts_arity(1));
-    let args = ["T", "Rc", "Cell", "Ref"].map(str::to_owned);
-    assert_eq!(
-        PropertyKind::ContainNoType.render_meaning(&args),
-        "!contains_type(T, Rc) && !contains_type(T, Cell) && !contains_type(T, Ref)"
-    );
 }
 
 #[test]

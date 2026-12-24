@@ -777,7 +777,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     instantiate_trait_ensures(self.tcx, item.def_id, &mut clauses);
                     rap_info!("    fn {}:", item.name());
                     for clause in &clauses {
-                        let (call, _) = fmt_ensures_clause(
+                        let call = fmt_ensures_clause(
                             self.tcx,
                             clause,
                             trait_target.self_ty_def_id,
@@ -825,7 +825,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     }
                     rap_info!("    fn {method_name}:");
                     for clause in clauses {
-                        let (call, _) =
+                        let call =
                             fmt_ensures_clause(self.tcx, clause, trait_target.self_ty_def_id, None);
                         rap_info!("      - {call}");
                     }

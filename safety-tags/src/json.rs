@@ -414,7 +414,7 @@ impl JsonProperty {
                         }
                         let mut combined = Property::conjunction(props);
                         if let Some(o) = origin {
-                            combined.set_origin(o.name, o.args, o.meaning);
+                            combined.set_origin(o.name, o.args);
                         }
                         return Ok(vec![combined]);
                     }

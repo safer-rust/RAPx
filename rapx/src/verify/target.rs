@@ -1567,7 +1567,7 @@ impl<'tcx> PrepareTargets<'tcx> {
             for (method_name, clauses) in ensures {
                 rap_info!("    fn {}:", method_name);
                 for clause in clauses {
-                    let (call, _meaning) = crate::verify::display::fmt_ensures_clause(
+                    let call = crate::verify::display::fmt_ensures_clause(
                         self.tcx,
                         clause,
                         trait_target.self_ty_def_id,
@@ -1592,7 +1592,7 @@ impl<'tcx> PrepareTargets<'tcx> {
         } else {
             rap_info!("  obligations:");
             for property in obligations {
-                let (call, _meaning) = crate::verify::display::fmt_contract_expanded(
+                let call = crate::verify::display::fmt_contract_call(
                     self.tcx,
                     property,
                     trait_target.self_ty_def_id,

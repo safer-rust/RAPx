@@ -328,21 +328,15 @@ fn unresolved_premise_drops_the_entire_declaration() {
 }
 
 #[test]
-fn rendering_distinguishes_slice_types_and_iteration() {
-    let (call, _) =
-        Prop::new_simple(K::SubsliceTransmute).explain_atom(vec!["u8".into(), "u16".into()]);
-    assert_eq!(call, "SubsliceTransmute([u8], [u16])");
-    let prop = Prop::new_atom(
-        K::InBound,
-        vec![A::ForEach(E::IndexAccess {
-            slice: Box::new(E::Place(ContractPlace::arg(0))),
-            index: Box::new(E::Place(ContractPlace::arg(1))),
-        })],
-    );
-    let (_, meaning) = prop.explain_atom(vec!["values".into(), "indices".into()]);
+fn contract_calls_preserve_slice_types_and_nested_roles() {
+    type Call = ir::Property<&'static str, (), &'static str>;
+    let cast = Call::new_atom(K::SubsliceTransmute, vec![A::Ty("u8"), A::Ty("u16")]);
+    let mut alive = Call::new_atom(K::Alive, vec![A::Ident("ptr".into()), A::Region("a")]);
+    alive.apply_kind(Some("postcond"));
+    let alternatives = Call::new_or(vec![cast, alive]);
     assert_eq!(
-        meaning,
-        "forall index in indices: index_in_bounds(index, values.len())"
+        alternatives.contract_call(&Scope),
+        "Or(SubsliceTransmute([u8], [u16]), [postcond] Alive(ptr, 'a))"
     );
 }
 
@@ -535,31 +529,39 @@ fn memory_access_defaults_only_an_omitted_count() {
 }
 
 #[test]
-fn compound_reports_expand_one_level_and_skip_omitted_leaves() {
-    let mut tags = Registry::builtins().clone();
-    tags.register("/// Documentation only.\nPair(p: Ptr, n: Expr) { NonNull(p) && (ValidNum(n + 1 <= 8) || Null(p)) }").unwrap();
-    let report = |tag: &str, args: &[Expr]| {
-        let spec = tags.lookup(tag).unwrap();
-        let display = |_: &str, expr: &Expr| safety_tags::compound::render_expr_src(expr);
-        let bind = |_: &str, _: &[Expr]| vec![Prop::new_simple(K::NonNull)];
+fn compound_reports_keep_supplied_arguments_on_each_property() {
+    let spec = Registry::builtins().lookup("ValidPtr").unwrap();
+    for args in [
+        vec![parse_quote!(p)],
+        vec![parse_quote!(p), parse_quote!(T)],
+    ] {
         let props = spec
-            .expand(args, bind, |msg| panic!("{msg}"), display)
+            .expand(
+                &args,
+                |tag, operands| match tag {
+                    "Deref" => {
+                        assert_eq!(operands.len(), if args.len() == 1 { 1 } else { 3 });
+                        vec![Prop::new_simple(K::Allocated), Prop::new_simple(K::InBound)]
+                    }
+                    _ => vec![Prop::new_simple(spec::find_spec(tag).unwrap().kind)],
+                },
+                |msg| panic!("{msg}"),
+                |_, expr| safety_tags::compound::render_expr_src(expr),
+            )
             .unwrap();
-        assert_eq!(props[0].origin().unwrap().args.len(), args.len());
-        props[0].origin().unwrap().meaning.clone().unwrap()
-    };
-    assert_eq!(
-        report("ValidPtr", &[parse_quote!(p)]),
-        "NonNull(p) && Deref(p)"
-    );
-    assert_eq!(
-        report("ValidPtr", &[parse_quote!(src), parse_quote!(T)]),
-        "NonNull(src) && (Size(T, 0) || Deref(src, T, 1))"
-    );
-    assert_eq!(
-        report("Pair", &[parse_quote!(slot), parse_quote!(len)]),
-        "NonNull(slot) && (ValidNum(len + 1 <= 8) || Null(slot))"
-    );
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[1].disjuncts().len(), args.len());
+        for prop in props {
+            let origin = prop.origin().unwrap();
+            assert_eq!(origin.name, "ValidPtr");
+            assert_eq!(
+                origin.args,
+                args.iter()
+                    .map(safety_tags::compound::render_expr_src)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
 
 #[test]
@@ -575,11 +577,6 @@ fn compound_omits_only_absent_branches() {
     let short = case.expand(&args, bind, warn, display).unwrap();
     assert_eq!(short.len(), 1);
     assert_eq!(short[0].kind(), Some(K::NonNull));
-    assert_eq!(
-        short[0].origin().unwrap().meaning.as_deref(),
-        Some("NonNull(ptr)")
-    );
-
     let full = case
         .expand(&[parse_quote!(ptr), parse_quote!(u8)], bind, warn, display)
         .unwrap();
@@ -602,37 +599,4 @@ fn compound_rejects_inconsistent_parameter_metadata_before_binding() {
         |_, _| unreachable!(),
     );
     assert!(result.is_err());
-}
-
-#[test]
-fn loop_reports_keep_source_names_and_skip_inline_formulas() {
-    assert_eq!(
-        ir::loop_explanation(
-            "#[rapx::loops::invariant(Typed(unwrap_if_some(current), Node), i <= n)]"
-        )
-        .as_deref(),
-        Some("type_invariant(mem(unwrap_if_some(current)), Node)")
-    );
-    assert_eq!(
-        ir::loop_explanation("#[rapx::loops::invariant(i <= n)]"),
-        None
-    );
-    assert_eq!(ir::loop_explanation("#[rapx::loops::exit()]"), None);
-}
-
-#[test]
-fn memory_reports_apply_defaults_and_preserve_grouping() {
-    let args = ["src".to_owned(), "T".to_owned()];
-    assert_eq!(
-        K::Init.render_meaning(&args),
-        "initialized(src, T, 1) && Typed(src, T, 1)"
-    );
-    assert_eq!(
-        K::Typed.render_meaning(&args),
-        "type_invariant(mem(src), T)"
-    );
-    assert_eq!(
-        K::Allocated.render_meaning(&["src".into(), "T".into(), "n + 1".into()]),
-        "allocated(src, size_of(T) * (n + 1))"
-    );
 }

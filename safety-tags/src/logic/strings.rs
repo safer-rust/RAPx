@@ -63,14 +63,6 @@ pub enum CStrMode {
 }
 
 impl CStrMode {
-    pub fn meaning(self) -> &'static str {
-        match self {
-            Self::Prefix => "nul_terminated({0})",
-            Self::Exact => "first_nul({0}, {1}) == Some({1} - 1)",
-            Self::Payload => "first_nul({0}, {1}) == None",
-        }
-    }
-
     /// Evaluate NUL tests in address order, using the host's boolean algebra.
     pub fn condition<B>(self, mut nuls: impl DoubleEndedIterator<Item = B>, false_term: B) -> B
     where

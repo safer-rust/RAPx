@@ -53,22 +53,16 @@ impl AddressPredicate {
 // Validate the body against its formal parameters at compile time. Matching
 // the actual names prevents a typo from silently selecting an argument.
 macro_rules! definition {
-    ([$($forms:tt)*] $meaning:literal) => { (None, $meaning) };
+    ([$($forms:tt)*]) => { None };
     ([($p:ident: Target)] { addr($value:ident) $op:tt $n:literal }) => {{
         macro_rules! bind { ($p) => { AddressPredicate::Address }; }
-        (
-            Some(bind!($value)(definition!(@cmp $op $n))),
-            concat!("addr({0}) ", stringify!($op), " ", stringify!($n)),
-        )
+        Some(bind!($value)(definition!(@cmp $op $n)))
     }};
     ([($p:ident: Target, $t:ident: Ty)] {
         addr($value:ident) % align_of($ty:ident) $op:tt $n:literal
     }) => {{
         macro_rules! bind { ($p, $t) => { AddressPredicate::Remainder }; }
-        (
-            Some(bind!($value, $ty)(definition!(@cmp $op $n))),
-            concat!("addr({0}) % align_of({1}) ", stringify!($op), " ", stringify!($n)),
-        )
+        Some(bind!($value, $ty)(definition!(@cmp $op $n)))
     }};
     (@cmp == $n:literal) => { $crate::predicate::Comparison::Eq($n) };
     (@cmp != $n:literal) => { $crate::predicate::Comparison::Ne($n) };

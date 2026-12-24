@@ -10,7 +10,7 @@ macro_rules! define_properties {
         $(-> bool $body:tt)?
         $(fn $rule:ident $inputs:tt -> bool $formula:tt)*
         $(evidence { $($method:item)* })?
-        => $role:ident $(, $meaning:literal)?;
+        => $role:ident;
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,14 +44,9 @@ macro_rules! define_properties {
 
             /// The compiled address predicate, if the tag declares one.
             pub const fn predicate(self) -> Option<AddressPredicate> {
-                self.definition().0
-            }
-
-            // Generate the solver predicate and its report template together.
-            const fn definition(self) -> (Option<AddressPredicate>, &'static str) {
                 match self {
-                    $(Self::$kind => definition!([$(($($param: $arg),*))*] $($body)? $($meaning)?),)*
-                    Self::LoopEntryRangeEq | Self::NonOverlapPrefix | Self::WriteAccess => (None, "(unresolved contract)"),
+                    $(Self::$kind => definition!([$(($($param: $arg),*))*] $($body)?),)*
+                    Self::LoopEntryRangeEq | Self::NonOverlapPrefix | Self::WriteAccess => None,
                 }
             }
         }
@@ -70,7 +65,6 @@ macro_rules! define_properties {
                 kind: PropertyKind::$kind,
                 forms: &[$(&[$(define_properties!(@arg $param $arg)),*]),*],
                 contract_kind: ContractKind::$role,
-                meaning: PropertyKind::$kind.definition().1,
             }),*
         ];
     };
