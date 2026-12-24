@@ -408,9 +408,6 @@ impl<'tcx> VerifyDriver<'tcx> {
                 }
                 _ => String::new(),
             };
-            rap_info!(
-                "[rapx::verify] [{progress}/{target_count}] Verifying {target_path}{instance}"
-            );
             let mut proved = false;
             let contract_first = matches!(kind, FunctionAttemptKind::ContractFirst);
             // Try all index types and lengths together before specializing either.
@@ -574,7 +571,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 }
             }
             rap_info!(
-                "[rapx::verify] [{progress}/{target_count}] Finished {target_path}{instance} ({:.2}s)",
+                "[rapx::verify] [{progress}/{target_count}] Verifying {target_path}{instance} ({:.2}s)",
                 budget.elapsed().as_secs_f64()
             );
             if proved {
@@ -617,7 +614,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     /// add deeper paths.
     pub(crate) fn run_with_jobs(&mut self, jobs: usize) {
         let dashboard = Dashboard::start("verify", self.tcx);
-        rap_info!("[rapx::verify] Collecting verification targets");
+        rap_debug!("[rapx::verify] Collecting verification targets");
         let mut collector = VerifyProgress::run("target collection", None, |_| {
             VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config))
         });

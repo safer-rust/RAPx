@@ -286,13 +286,14 @@ fn loop_disjoint_indices_symbolic_return() {
     assert_contain(&output, "initialized array prefix");
     assert_contain(&output, "NonOverlap | Proved");
     assert_contain(&output, "Assumed or unproved loop contracts: none");
-    assert_eq!(
-        output
-            .matches("Verifying get_disjoint_unchecked_mut")
-            .count(),
-        1,
-        "{output}"
-    );
+    let lines: Vec<_> = output.lines()
+        .filter(|line| line.contains("[rapx::verify] [") && line.contains("get_disjoint_unchecked_mut"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{output}");
+    let (_, duration) = lines[0].split_once("Verifying get_disjoint_unchecked_mut (").unwrap();
+    let (seconds, _) = duration.split_once("s)").unwrap();
+    assert!(seconds.parse::<f64>().unwrap() >= 0.0);
+    assert_not_contain(&output, "Still working on");
 }
 
 #[test]
@@ -582,12 +583,17 @@ fn loop_nested_scalar_induction() {
     assert_not_contain(changed, "scalar induction");
 }
 
+fn loop_path_diagnostics() -> String {
+    run_with_log(
+        &loop_fixture("exact_loop_exit"),
+        &["verify", "--mode", "targeted", "--", "--release"],
+        Some("verify::path:DEBUG"),
+    )
+}
+
 #[test]
 fn loop_callee_bounds_require_all_call_paths() {
-    let output = run_loop_case(
-        "exact_loop_exit",
-        &["verify", "--mode", "targeted", "--", "--release"],
-    );
+    let output = loop_path_diagnostics();
     assert_contain(&output, "split_at_checked_sum -> split_cursors (entry ");
     assert_not_contain(&output, "split_at_unknown_sum -> split_cursors (entry ");
     assert_function_result(&output, "split_at_unknown_sum", "UNSOUND");
@@ -601,10 +607,7 @@ fn loop_callee_bounds_require_all_call_paths() {
 
 #[test]
 fn loop_caller_context_preserves_only_stable_relations() {
-    let output = run_loop_case(
-        "exact_loop_exit",
-        &["verify", "--mode", "targeted", "--", "--release"],
-    );
+    let output = loop_path_diagnostics();
     assert_contain(&output, " ordered_arguments -> advance_between (entry ");
     assert_not_contain(&output, "unordered_arguments -> advance_between (entry ");
     assert_contain(&output, "bounded_count -> countdown (entry ");
@@ -613,10 +616,7 @@ fn loop_caller_context_preserves_only_stable_relations() {
 
 #[test]
 fn loop_range_permutation_requires_disjoint_subranges() {
-    let output = run_loop_case(
-        "exact_loop_exit",
-        &["verify", "--mode", "targeted", "--", "--release"],
-    );
+    let output = loop_path_diagnostics();
     // The helpers deliberately lack safety contracts. Verify the effect
     // at the following checkpoint independently of the unsafe call itself.
     for name in ["blocks", "whole_words"] {
@@ -658,10 +658,7 @@ fn loop_element_transfer_restores_the_original_slot() {
 
 #[test]
 fn loop_unreachable_entry_requires_every_prefix_to_be_refuted() {
-    let output = run_loop_case(
-        "exact_loop_exit",
-        &["verify", "--mode", "targeted", "--", "--release"],
-    );
+    let output = loop_path_diagnostics();
     assert_contain(&output, "excluded_countdown refuted every incoming path to countdown");
     assert_function_result(&output, "excluded_countdown", "SOUND");
     assert_not_contain(&output, "mixed_countdown refuted every incoming path");

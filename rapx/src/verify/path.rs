@@ -503,7 +503,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         if local_paths.is_loop_bounded() {
             self.loop_bounded = true;
             let tcx = index.tcx();
-            rap_info!(
+            rap_debug!(
                 "[rapx::verify] {} bounded loop expansion in {} at entry {entry}",
                 tcx.def_path_str(index.blocks()[0].0),
                 tcx.def_path_str(callee),
@@ -529,7 +529,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 false,
             ));
             if result.len() > self.limit {
-                rap_info!(
+                rap_debug!(
                     "[rapx::verify] {} reached path limit {} composing returns from {} at entry {entry}",
                     index.tcx().def_path_str(index.blocks()[0].0),
                     self.limit,
@@ -725,7 +725,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             };
             if incoming.is_empty() {
                 self.refuted_entries.insert(entry);
-                rap_info!(
+                rap_debug!(
                     "[rapx::verify] {} refuted every incoming path to {} at entry {entry}",
                     tcx.def_path_str(self.call_index.blocks()[0].0),
                     tcx.def_path_str(def_id)
@@ -736,7 +736,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 && let Some(contextual) =
                     prove_in_context(graph, &annotations.by_header, &incoming, self.limit, budget)
             {
-                rap_info!(
+                rap_debug!(
                     "[rapx::verify] {} -> {} (entry {entry}): proved numeric loop invariants in caller context",
                     tcx.def_path_str(self.call_index.blocks()[0].0),
                     tcx.def_path_str(def_id),
@@ -766,7 +766,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
             (proofs, plan)
         });
         if let Some((cfg, plan)) = permutation {
-            rap_info!(
+            rap_debug!(
                 "[rapx::verify] {} -> {} (entry {entry}): proved range permutation on all normal exits",
                 tcx.def_path_str(self.call_index.blocks()[0].0),
                 tcx.def_path_str(def_id)

@@ -64,11 +64,18 @@ fn hash_path(path: &Path) -> u64 {
 
 #[inline(always)]
 fn run_with_args(dir: &str, args: &[&str]) -> String {
+    run_with_log(dir, args, None)
+}
+
+fn run_with_log(dir: &str, args: &[&str], log: Option<&str>) -> String {
     let project_path = project_path(dir);
     let _lock = LockGuard::new(project_path.join(".rapx-test.lock"));
 
     let mut command = cargo_rapx_command();
     command.env("CARGO_TERM_COLOR", "never");
+    if let Some(level) = log {
+        command.env("RAPX_LOG", level);
+    }
     if args.first() == Some(&"verify") && !args.contains(&"--path-limit") {
         if let Ok(limit) = std::env::var("VERIFY_PATH_LIMIT") {
             let separator = args

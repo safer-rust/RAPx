@@ -1,4 +1,4 @@
-//! Periodic verification progress while the compiler thread is busy.
+//! Live dashboard phases and optional debug heartbeats.
 
 use std::{
     sync::{Mutex, mpsc},
@@ -10,19 +10,20 @@ use crate::limit::VERIFY_PROGRESS_INTERVAL_SECS;
 use crate::util::dashboard::Task;
 
 pub(super) struct VerifyProgress<'a> {
-    phase: Mutex<String>,
+    phase: Option<Mutex<String>>,
     task: Option<&'a Task>,
 }
 
 impl<'a> VerifyProgress<'a> {
     pub(super) fn run<T>(label: &str, task: Option<&'a Task>, work: impl FnOnce(&Self) -> T) -> T {
         let progress = Self {
-            phase: Mutex::new("preparing".to_owned()),
+            phase: (task.is_none() && log::log_enabled!(log::Level::Debug))
+                .then(|| Mutex::new("preparing".to_owned())),
             task,
         };
-        if task.is_some() {
+        let Some(phase) = &progress.phase else {
             return work(&progress);
-        }
+        };
         let (done, finished) = mpsc::channel::<()>();
         let started = Instant::now();
         let interval = Duration::from_secs(VERIFY_PROGRESS_INTERVAL_SECS);
@@ -30,8 +31,8 @@ impl<'a> VerifyProgress<'a> {
             let progress = &progress;
             scope.spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(interval) {
-                    let phase = progress.phase.lock().unwrap().clone();
-                    rap_info!(
+                    let phase = phase.lock().unwrap().clone();
+                    rap_debug!(
                         "[rapx::verify] Still working on {label} ({phase}, {:.1}s elapsed)",
                         started.elapsed().as_secs_f64(),
                     );
@@ -46,11 +47,10 @@ impl<'a> VerifyProgress<'a> {
     }
 
     pub(super) fn set_phase(&self, phase: impl Into<String>) {
-        let phase = phase.into();
         if let Some(task) = self.task {
-            task.set_phase(&phase);
-        } else {
-            *self.phase.lock().unwrap() = phase;
+            task.set_phase(&phase.into());
+        } else if let Some(current) = &self.phase {
+            *current.lock().unwrap() = phase.into();
         }
     }
 }
