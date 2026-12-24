@@ -1,12 +1,7 @@
 //! Compiler bindings for the contract IR defined by safety-tags.
 //! The host resolves source names and instantiates types, definitions and regions.
 
-pub(crate) mod annotation;
 pub(crate) mod attr;
-pub(crate) mod builder;
-pub(crate) mod compound;
-pub(crate) mod ensures;
-pub(crate) mod json;
 pub(crate) mod loop_annotations;
 pub(crate) mod place;
 pub(crate) mod registry;
@@ -14,7 +9,6 @@ pub(crate) mod render;
 pub(crate) mod resolve;
 pub(crate) mod type_invariants;
 
-use safety_tags::syntax;
 pub(crate) use safety_tags::{ContractKind, PropertyKind, is_static_lifetime_ident, spec};
 
 use rustc_hir::def_id::DefId;

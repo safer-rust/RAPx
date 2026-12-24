@@ -1,13 +1,33 @@
-//! Bind declaration attributes in the signature or ADT that uses them.
-use super::ContractClause;
-use super::syntax::{AttrProperty, parse_rapx_attr};
-use rustc_attr_ir::Attribute;
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
-use rustc_span::{Span, Symbol};
-use safety_tags::bind::DeclarationError;
+//! Collect and bind source attributes on functions, structs and crate-local predicates.
 
-use super::Property;
+use super::{ContractClause, Property, PropertyArg, is_static_lifetime_ident, resolve::parse_list};
+use crate::compat::GenericArgsRef;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
+use crate::util::fn_info::{get_adt_def_id_by_adt_method, self_adt_args};
+use crate::util::mir_utils::has_rapx_attr;
+use rustc_attr_ir::Attribute;
+use rustc_hir::{
+    ItemKind,
+    def::DefKind,
+    def_id::{CrateNum, DefId, LOCAL_CRATE},
+};
+use rustc_middle::ty::{
+    self, EarlyParamRegion, GenericParamDefKind, Region, RegionKind, Ty, TyCtxt,
+};
+use rustc_span::{Span, Symbol};
+use safety_tags::{
+    bind::DeclarationError,
+    compound::{CompoundSpec, extract_def_property_string},
+    expand::Registry,
+    ir::map_alive_regions,
+    syntax::{AttrProperty, parse_rapx_attr},
+};
+use std::{
+    collections::HashMap,
+    sync::{OnceLock, RwLock},
+};
+use syn::Expr;
 
 /// Use HIR for local declarations and metadata for external declarations.
 pub(super) fn declaration_attrs(tcx: TyCtxt<'_>, source: DefId) -> &[Attribute] {
@@ -81,7 +101,7 @@ fn parse_named_attrs<'tcx>(
 pub(crate) type Declaration<'tcx> = safety_tags::ir::Declaration<Property<'tcx>, Span>;
 pub(crate) type DeclarationClause<'tcx> = ContractClause<'tcx, Declaration<'tcx>>;
 
-pub(super) enum AttributeKind {
+enum AttributeKind {
     Requires,
     Invariant,
     Ensures(&'static str),
@@ -116,8 +136,8 @@ fn bind_declarations<'tcx>(
             &property,
             span,
             matches!(kind, AttributeKind::Ensures(_)),
-            |tag, args| super::builder::parse_list(tcx, context, tag, args),
-            || super::ensures::returns_bool(tcx, context),
+            |tag, args| parse_list(tcx, context, tag, args),
+            || super::resolve::returns_bool(tcx, context),
             |err| {
                 use DeclarationError::*;
                 let message = match err {
@@ -143,7 +163,7 @@ fn bind_declarations<'tcx>(
     clauses
 }
 
-pub(super) fn collect_properties_with_diagnostics<'tcx>(
+fn collect_properties_with_diagnostics<'tcx>(
     tcx: TyCtxt<'tcx>,
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
     context: DefId,
@@ -177,4 +197,255 @@ pub(crate) fn declared_ensures<'tcx>(
         rap_error!("{}", error.display(tcx));
     }
     clauses
+}
+
+/// Check whether a local struct declares a RAPx invariant without parsing it.
+pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -> bool {
+    if tcx.def_kind(struct_def_id) != DefKind::Struct {
+        return false;
+    }
+    let Some(local_def_id) = struct_def_id.as_local() else {
+        return false;
+    };
+    has_rapx_attr(tcx, local_def_id, Symbol::intern("invariant"))
+}
+
+/// Check whether a function's owning struct declares a RAPx invariant.
+pub(crate) fn function_has_rapx_struct_invariant(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    get_adt_def_id_by_adt_method(tcx, def_id)
+        .is_some_and(|struct_def_id| has_rapx_struct_invariant(tcx, struct_def_id))
+}
+
+/// Trait calls use the declaration's requirements; other calls use their own.
+pub(crate) fn get_call_requires_from_annotation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+) -> CollectedProperties<'tcx> {
+    let source = super::trait_method_or_self(tcx, callee);
+    let attrs = declaration_attrs(tcx, source);
+    collect_properties_with_diagnostics(tcx, attrs, callee, AttributeKind::Requires)
+}
+
+/// Resolve source invariants against the actual ADT arguments at the use site.
+pub(crate) fn instantiated_invariants<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    ty: Ty<'tcx>,
+) -> Vec<Property<'tcx>> {
+    let ty::TyKind::Adt(adt, args) = *ty.kind_ref() else {
+        return Vec::new();
+    };
+    let mut facts = get_struct_invariants_from_annotation(tcx, adt.did());
+    for fact in &mut facts {
+        super::place::instantiate_call_property(tcx, caller, args, fact);
+    }
+    facts
+}
+
+/// Read a struct's invariants for the struct or one of its associated functions.
+pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> Vec<Property<'tcx>> {
+    let struct_def_id = if tcx.def_kind(def_id) == DefKind::Struct {
+        def_id
+    } else if let Some(struct_def_id) = get_adt_def_id_by_adt_method(tcx, def_id) {
+        struct_def_id
+    } else {
+        return Vec::new();
+    };
+    let Some(local_def_id) = struct_def_id.as_local() else {
+        return Vec::new();
+    };
+
+    let item = tcx.hir_expect_item(local_def_id);
+    if !matches!(item.kind, ItemKind::Struct(..)) {
+        return Vec::new();
+    }
+
+    let collected = collect_properties_with_diagnostics(
+        tcx,
+        crate::compat::get_all_attrs(tcx, struct_def_id),
+        def_id,
+        AttributeKind::Invariant,
+    );
+    for diagnostic in &collected.diagnostics {
+        rap_error!("{}", diagnostic.display(tcx));
+    }
+    let mut invariants = collected.properties;
+    // A lifetime in a struct invariant names the struct's generics, even when
+    // the parsing context is an associated function without that lifetime. The
+    // function knows it as the lifetime that its impl gives to the struct.
+    let self_args = self_adt_args(tcx, def_id);
+    for inv in &mut invariants {
+        bind_alive_regions(tcx, struct_def_id, inv);
+        if let Some(args) = self_args {
+            instantiate_alive_regions(inv, args);
+        }
+    }
+    invariants
+}
+
+/// Bind `Alive(p, 'a)` region idents in a contract to `Region`s, resolving `'a`
+/// against `def_id` (the item that declares `'a`: the struct for its
+/// invariants, the function for its `requires`).
+pub(crate) fn bind_alive_regions<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    property: &mut Property<'tcx>,
+) {
+    map_alive_regions(property, &|arg| match arg {
+        PropertyArg::Ident(name) => resolve_region_name(tcx, def_id, name),
+        _ => None,
+    });
+}
+
+/// Replace the lifetime parameters of a struct in its invariant by the ones of
+/// a struct type with `args`, such as `'a` by `'x` for `Iter<'x>`.
+pub(crate) fn instantiate_alive_regions<'tcx>(
+    property: &mut Property<'tcx>,
+    args: GenericArgsRef<'tcx>,
+) {
+    map_alive_regions(property, &|arg| match arg {
+        PropertyArg::Region(region) => match region.kind() {
+            RegionKind::ReEarlyParam(param) => args.get(param.index as usize)?.as_region(),
+            _ => None,
+        },
+        _ => None,
+    });
+}
+
+/// Resolve a lifetime name from a contract (e.g. `"a"`, `"static_lifetime"`) to a
+/// concrete `Region`. `name` is the raw ident, without the leading `'`.
+pub(crate) fn resolve_region_name<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    name: &str,
+) -> Option<Region<'tcx>> {
+    if is_static_lifetime_ident(name) {
+        return Some(tcx.lifetimes.re_static);
+    }
+    let ticked = format!("'{name}");
+    let generics = tcx.generics_of(def_id);
+    for param in &generics.own_params {
+        if matches!(param.kind, GenericParamDefKind::Lifetime)
+            && param.name.as_str() == ticked.as_str()
+        {
+            return Some(Region::new_early_param(
+                tcx,
+                EarlyParamRegion {
+                    index: param.index,
+                    name: param.name,
+                },
+            ));
+        }
+    }
+    None
+}
+
+/// Per-crate user compounds, registered from `#[rapx::def_property]` attributes.
+///
+/// Keyed by `CrateNum` so that compounds defined in one crate cannot leak into (or
+/// collide with) another crate analyzed in the same process.  A crate's own
+/// compounds shadow builtin compounds of the same name.
+fn user_compounds_map() -> &'static RwLock<HashMap<CrateNum, Registry>> {
+    static USER: OnceLock<RwLock<HashMap<CrateNum, Registry>>> = OnceLock::new();
+    USER.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+// Release the registry read lock before binding nested compounds.
+fn lookup(krate: CrateNum, name: &str, check_cycle: bool) -> Option<CompoundSpec> {
+    let table = user_compounds_map()
+        .read()
+        .expect("compound table poisoned");
+    let registry = table.get(&krate).unwrap_or(Registry::builtins());
+    if check_cycle {
+        registry
+            .checked(name)
+            .unwrap_or_else(|error| {
+                rap_error!("{error}");
+                None
+            })
+            .cloned()
+    } else {
+        registry.lookup(name).cloned()
+    }
+}
+pub(crate) fn find_compound(krate: CrateNum, name: &str) -> Option<CompoundSpec> {
+    lookup(krate, name, false)
+}
+
+/// Expand a named compound against concrete argument expressions.
+pub(crate) fn expand_compound<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    name: &str,
+    exprs: &[Expr],
+) -> Option<Vec<Property<'tcx>>> {
+    let compound = lookup(def_id.krate, name, true)?;
+    let mut props = compound
+        .expand(
+            exprs,
+            |tag, args| parse_list(tcx, def_id, tag, args),
+            |message| {
+                rap_warn!("{message}");
+            },
+        )
+        .map_err(|err| {
+            rap_warn!("{err}");
+        })
+        .ok()?;
+    compound.attach_origin(&mut props, exprs, |role, e| {
+        super::render::compound_arg(tcx, def_id, role, e)
+    });
+    Some(props)
+}
+
+fn register_compounds_from_source(krate: CrateNum, source: &str) -> usize {
+    user_compounds_map()
+        .write()
+        .expect("compound table poisoned")
+        .entry(krate)
+        .or_insert_with(|| Registry::builtins().clone())
+        .register(source)
+        .unwrap_or_else(|err| {
+            rap_error!("failed to parse contract compound: {err}");
+            0
+        })
+}
+
+/// Scan the local crate for `#[rapx::def_property("...")]` tool attributes
+/// (emitted by the `safety_tags::pred` proc-macro) and register each embedded
+/// compound-property string.  Returns the number of compounds registered.
+pub(crate) fn register_compound_properties(tcx: TyCtxt<'_>) -> usize {
+    struct Visitor<'tcx> {
+        tcx: TyCtxt<'tcx>,
+        count: usize,
+    }
+
+    impl<'tcx> rustc_hir::intravisit::Visitor<'tcx> for Visitor<'tcx> {
+        fn visit_item(&mut self, item: &'tcx rustc_hir::Item<'tcx>) {
+            let attrs = self.tcx.hir_attrs(item.hir_id());
+            for attr in attrs {
+                if !is_rapx_named_attr(attr, "def_property") {
+                    continue;
+                }
+                let attr_str = crate::compat::attribute_to_string(attr);
+                if let Some(def_str) = extract_def_property_string(&attr_str) {
+                    let n = register_compounds_from_source(LOCAL_CRATE, &def_str);
+                    if n > 0 {
+                        rap_info!(
+                            "rapx: registered {n} contract compound(s) from #[rapx::def_property]"
+                        );
+                    }
+                    self.count += n;
+                }
+            }
+            rustc_hir::intravisit::walk_item(self, item);
+        }
+    }
+
+    let mut v = Visitor { tcx, count: 0 };
+    tcx.hir_visit_all_item_likes_in_crate(&mut v);
+    v.count
 }

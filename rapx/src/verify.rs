@@ -53,8 +53,8 @@ use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
-    PropertyArg, PropertyKind, compound::register_compound_properties,
-    ensures::instantiate_trait_ensures, loop_annotations::LoopAnnotationKind,
+    PropertyArg, PropertyKind, attr::register_compound_properties,
+    loop_annotations::LoopAnnotationKind, registry::instantiate_trait_ensures,
 };
 use crate::util::dashboard::{Dashboard, Task};
 use crate::util::mir_scan::get_fn_safety;
@@ -747,7 +747,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 );
             }
             let inherited =
-                crate::contract::ensures::inherited_snapshots(self.tcx, trait_target.def_id);
+                crate::contract::registry::inherited_snapshots(self.tcx, trait_target.def_id);
             if ensures.is_empty() && inherited.is_empty() {
                 rap_info!("  ensures: <none>");
             } else {

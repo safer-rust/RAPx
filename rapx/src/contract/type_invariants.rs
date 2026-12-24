@@ -18,14 +18,17 @@ use rustc_abi::FieldIdx;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::mir::{Body, Local};
 use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
-use safety_tags::{bind::Numbers, invariants};
+use safety_tags::{
+    bind::Numbers,
+    invariants,
+    json::{JsonProperty, get_std_type_invariants},
+};
 use syn::{Expr, Member};
 
 use crate::contract::{
     ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
     PropertyKind,
-    annotation::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
-    json::{JsonProperty, get_std_type_invariants},
+    attr::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
     place,
 };
 

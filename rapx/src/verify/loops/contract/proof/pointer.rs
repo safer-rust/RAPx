@@ -21,7 +21,7 @@ use crate::{
     contract::{
         ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind,
-        annotation::{get_struct_invariants_from_annotation, instantiated_invariants},
+        attr::{get_struct_invariants_from_annotation, instantiated_invariants},
     },
     def_ids::{
         diagnostic_api,

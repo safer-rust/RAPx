@@ -21,8 +21,8 @@ use crate::{
     compat::{FxHashMap, GenericArgsRef, MirTerminatorExt as _},
     contract::{
         Property,
-        ensures::{EnsuresClause, get_call_ensures},
         place::CallArgBinding,
+        registry::{EnsuresClause, get_call_ensures},
     },
     vm::{RelevantItem, VmExecutor, call_arg_binding},
 };

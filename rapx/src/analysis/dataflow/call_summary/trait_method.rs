@@ -4,7 +4,7 @@ use rustc_middle::ty::TyCtxt;
 
 use crate::contract::{
     PropertyKind,
-    ensures::{EnsuresClause, trusted_trait_ensures},
+    registry::{EnsuresClause, trusted_trait_ensures},
 };
 
 /// An open safe trait imposes no safety obligations on its implementors.

@@ -5,11 +5,10 @@ use rustc_middle::ty::{Ty, TyCtxt};
 
 use crate::contract::{
     Property, PropertyKind,
-    annotation::get_struct_invariants_from_annotation,
-    compound::{expand_compound, find_compound},
-    ensures::EnsuresClause,
-    json::{self, JsonProperty},
+    attr::{expand_compound, find_compound, get_struct_invariants_from_annotation},
+    registry::{EnsuresClause, query_trait_ensures},
 };
+use safety_tags::json::JsonProperty;
 
 /// Obligations from an unsafe trait implementation.
 ///
@@ -75,7 +74,7 @@ pub(super) fn build_marker_trait_obligations<'tcx>(
         return Vec::new();
     };
 
-    json::query_trait_ensures(tcx, trait_def_id)
+    query_trait_ensures(tcx, trait_def_id)
         .iter()
         .filter_map(|entry| build_type_atom(tcx, self_ty_def_id, entry, self_ty))
         .collect()

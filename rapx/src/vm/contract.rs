@@ -20,12 +20,12 @@ use crate::{
     contract::{
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind, UnaryOp,
-        annotation::{instantiate_alive_regions, instantiated_invariants},
-        ensures::get_call_ensures,
+        attr::{instantiate_alive_regions, instantiated_invariants},
         place::{
             CallArgBinding, bind_call_property, index_access_locals, instantiate_call_property,
             rebind_property_place_at, slice_offset_literal, slice_offset_locals,
         },
+        registry::get_call_ensures,
         type_invariants::get_type_invariants_from_json,
     },
     def_ids::{lang_api, type_ids},
@@ -92,7 +92,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     return;
                 }
                 self.assert_atom_direct(property);
-                for sub in crate::contract::compound::subsumption_closure(atom) {
+                for sub in safety_tags::expand::subsumption_closure(atom) {
                     self.assert_atom_direct(&Property::Atom(sub));
                 }
             }
@@ -218,7 +218,7 @@ impl<'tcx> VmExecutor<'tcx> {
         match property {
             Property::Atom(atom) if atom.kind == PropertyKind::Init => {
                 self.assert_init_postcondition(property);
-                for sub in crate::contract::compound::subsumption_closure(atom) {
+                for sub in safety_tags::expand::subsumption_closure(atom) {
                     self.assert_postcondition_fact(&Property::Atom(sub));
                 }
             }

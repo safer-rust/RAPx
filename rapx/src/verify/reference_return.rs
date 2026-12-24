@@ -18,7 +18,7 @@ use crate::{
     compat::{FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{
         ContractProjection, PlaceBase,
-        annotation::get_call_requires_from_annotation,
+        attr::get_call_requires_from_annotation,
         loop_annotations,
         type_invariants::{has_unmodeled_return_array_invariants, held_references},
     },

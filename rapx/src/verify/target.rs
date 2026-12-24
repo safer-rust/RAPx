@@ -67,10 +67,10 @@ use crate::util::mir_utils::{
 };
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, collect_unsafe_callsites};
 
-use crate::contract::annotation::{
-    bind_alive_regions, function_has_rapx_struct_invariant, get_struct_invariants_from_annotation,
+use crate::contract::attr::{
+    CollectedProperties, bind_alive_regions, function_has_rapx_struct_invariant,
+    get_struct_invariants_from_annotation,
 };
-use crate::contract::attr::CollectedProperties;
 
 /// Preconditions associated with a function or unsafe callee.
 pub(crate) type FnContracts<'tcx> = Vec<Property<'tcx>>;
@@ -491,7 +491,7 @@ fn resolve_chain_contracts<'tcx>(
             let mut reqs = declared.requires(sub_def_id).clone();
 
             if reqs.is_empty() && is_std_crate_def_id(tcx, sub_def_id) {
-                reqs.properties = crate::contract::json::query_json_contracts(tcx, sub_def_id);
+                reqs.properties = crate::contract::registry::query_json_contracts(tcx, sub_def_id);
             }
 
             if reqs.is_empty() {
@@ -750,7 +750,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
 
                 if requires.is_empty() && is_std {
                     requires.properties =
-                        crate::contract::json::query_json_contracts(tcx, callee_def_id);
+                        crate::contract::registry::query_json_contracts(tcx, callee_def_id);
                 }
 
                 if requires.is_empty() && follow_chain {
@@ -761,7 +761,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         let is_intrinsic =
                             crate::def_ids::intrinsic_api::is_intrinsic(tcx, callee_def_id);
                         let has_json_entry = is_std
-                            && crate::contract::json::get_std_contracts_from_json(
+                            && crate::contract::registry::get_std_contracts_from_json(
                                 tcx,
                                 callee_def_id,
                             )
@@ -791,8 +791,11 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 if requires.is_empty() {
                     // An empty JSON contract or a verified body without obligations needs no requirements.
                     let has_json_entry = is_std
-                        && crate::contract::json::get_std_contracts_from_json(tcx, callee_def_id)
-                            .is_some();
+                        && crate::contract::registry::get_std_contracts_from_json(
+                            tcx,
+                            callee_def_id,
+                        )
+                        .is_some();
                     let is_verify_target = callee_def_id
                         .as_local()
                         .is_some_and(|id| has_rapx_verify_attr(tcx, id));
@@ -920,7 +923,9 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 NonDivergingIntrinsic::CopyNonOverlapping(_) => checkpoint.callee,
             };
             checkpoint.requires = signature_def_id
-                .map(|did| crate::contract::json::query_json_contracts_at_path(self.tcx, did, path))
+                .map(|did| {
+                    crate::contract::registry::query_json_contracts_at_path(self.tcx, did, path)
+                })
                 .filter(|requires| !requires.is_empty())
                 .unwrap_or_else(|| vec![Property::new_atom(PropertyKind::Unknown, Vec::new())]);
         }
@@ -1541,7 +1546,7 @@ impl<'tcx> PrepareTargets<'tcx> {
             return;
         };
         let inherited =
-            crate::contract::ensures::inherited_snapshots(self.tcx, trait_target.def_id);
+            crate::contract::registry::inherited_snapshots(self.tcx, trait_target.def_id);
         if ensures.is_empty() && inherited.is_empty() {
             rap_info!("  ensures: <none>");
         } else {

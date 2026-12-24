@@ -10,7 +10,7 @@ use crate::compat::TyKindRef as _;
 use crate::{
     analysis::dataflow::mir_effects,
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
-    contract::ensures,
+    contract::registry,
     util::mir_utils,
 };
 use rustc_hir::{Mutability, def_id::DefId};
@@ -53,7 +53,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let owner = bound.def_id();
             let key = (caller, owner, method);
             let proved = *cache.borrow_mut().entry(key).or_insert_with(|| {
-                ensures::receiver_snapshot(self.tcx, owner, method)
+                registry::receiver_snapshot(self.tcx, owner, method)
                     && mir_utils::closed_trait_types(self.tcx, owner).is_some_and(|types| {
                         let env = typing_env_post_analysis(self.tcx, caller);
                         types.into_iter().all(|item| {

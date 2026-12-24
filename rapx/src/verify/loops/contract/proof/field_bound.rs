@@ -19,7 +19,7 @@ use crate::{
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{
         ContractExpr, ContractPlace, Property, PropertyArg, PropertyKind, RelOp,
-        annotation::instantiated_invariants, place::projected_ty,
+        attr::instantiated_invariants, place::projected_ty,
     },
     def_ids::{diagnostic_api, other_api, type_ids},
     limit::TargetTimeBudget,

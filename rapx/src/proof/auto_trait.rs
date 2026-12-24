@@ -26,7 +26,7 @@ use rustc_middle::{
 };
 
 use crate::analysis::dataflow::pointer_flow::trace_source_arg;
-use crate::contract::{PropertyKind, annotation::get_struct_invariants_from_annotation};
+use crate::contract::{PropertyKind, attr::get_struct_invariants_from_annotation};
 use crate::def_ids::{
     intrinsic_api,
     lang_api::{self, LangItem},

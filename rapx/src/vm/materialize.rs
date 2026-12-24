@@ -131,7 +131,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return false;
         };
         if !adt.is_struct()
-            || !(crate::contract::annotation::has_rapx_struct_invariant(self.tcx, adt.did())
+            || !(crate::contract::attr::has_rapx_struct_invariant(self.tcx, adt.did())
                 || has_json_type_invariants(self.tcx, ty))
         {
             return false;
@@ -436,7 +436,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         // Pointer wrappers alone do not establish the validity of their
         // pointees. Materialize annotated pointees after Typed is established.
-        if !matches!(pointee.kind(), TyKind::Adt(adt, _) if crate::contract::annotation::has_rapx_struct_invariant(self.tcx, adt.did()))
+        if !matches!(pointee.kind(), TyKind::Adt(adt, _) if crate::contract::attr::has_rapx_struct_invariant(self.tcx, adt.did()))
         {
             self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
             self.assert_alloc_pointee_invariants(alloc_id, pointee);

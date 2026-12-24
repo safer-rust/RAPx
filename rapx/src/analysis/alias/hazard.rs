@@ -14,9 +14,7 @@ use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::type_invariants::get_type_invariants_from_json;
-use crate::contract::{
-    ContractKind, MirBase as _, PropertyKind, annotation::instantiated_invariants,
-};
+use crate::contract::{ContractKind, MirBase as _, PropertyKind, attr::instantiated_invariants};
 use crate::def_ids::{diagnostic_api, lang_api, other_api, type_ids};
 use crate::util::mir_utils;
 use std::collections::{HashMap, HashSet};
@@ -206,7 +204,7 @@ fn opaque_ownership_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> 
     if raw_args.next().is_some() {
         return None;
     }
-    let contracts = crate::contract::json::query_json_contracts(tcx, callee);
+    let contracts = crate::contract::registry::query_json_contracts(tcx, callee);
     let on_source = |kind| {
         contracts.iter().find(|property| {
             property.kind() == Some(kind)

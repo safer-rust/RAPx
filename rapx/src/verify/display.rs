@@ -198,7 +198,7 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
 /// with the meaning of each part.
 pub(crate) fn fmt_ensures_clause<'tcx>(
     tcx: TyCtxt<'tcx>,
-    clause: &crate::contract::ensures::EnsuresClause<'tcx>,
+    clause: &crate::contract::registry::EnsuresClause<'tcx>,
     struct_def_id: Option<DefId>,
     fn_def_id: Option<DefId>,
 ) -> (String, String) {

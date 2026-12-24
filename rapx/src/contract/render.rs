@@ -4,6 +4,8 @@
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
+use safety_tags::compound::render_expr_src;
+use syn::Expr;
 
 use super::{
     BinOp, ContractExpr, ContractPlace, ContractProjection, NumericPredicate, PlaceBase, Property,
@@ -263,5 +265,32 @@ impl<'tcx> RenderProperty<'tcx> for Property<'tcx> {
             |e| display_expr_user_friendly(e, tcx, struct_def_id, fn_def_id),
             |a| a.display_for_report(tcx, struct_def_id, fn_def_id),
         ))
+    }
+}
+
+/// Resolve a call-site argument expression to its display form, following the
+/// compound parameter's declared role so internal placeholders (e.g. `Arg_0` from a
+/// JSON contract) render as the actual parameter name.
+pub(super) fn compound_arg(tcx: TyCtxt<'_>, def_id: DefId, param_ty: &str, expr: &Expr) -> String {
+    match param_ty {
+        "Ptr" => {
+            let arg = super::resolve::parse_target_arg(tcx, def_id, expr);
+            // For a resolved field place, show the field name (e.g. `ptr` in
+            // `self.ptr`) rather than the internal `arg1.0` form.
+            if let Some(ContractExpr::Place(place)) = arg.expr()
+                && let Some(name) = super::place::field_name_from_place(tcx, def_id, place)
+            {
+                return name;
+            }
+            arg.display_for_report(tcx, None, Some(def_id))
+        }
+        "Ty" => super::resolve::parse_type(tcx, def_id, expr, "compound")
+            .map(|ty| ty.to_string())
+            .unwrap_or_else(|| render_expr_src(expr)),
+        "Expr" => {
+            let ce = super::resolve::bind_numeric(tcx, def_id, expr);
+            display_expr_user_friendly(&ce, tcx, None, Some(def_id))
+        }
+        _ => render_expr_src(expr),
     }
 }

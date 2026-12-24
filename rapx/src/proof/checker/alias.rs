@@ -155,7 +155,7 @@ impl PropertyChecker {
             Some((adt.did(), field))
         });
         let owns_field_by_invariant = owning_invariant_field.is_some_and(|(adt_id, field)| {
-            crate::contract::annotation::get_struct_invariants_from_annotation(vm_state.tcx, adt_id)
+            crate::contract::attr::get_struct_invariants_from_annotation(vm_state.tcx, adt_id)
                 .iter()
                 .any(|p| {
                     p.kind() == Some(crate::contract::PropertyKind::Owning)
@@ -310,8 +310,7 @@ fn owning_field_source(
     if written_fields.contains(&(adt_id, field)) {
         return false;
     }
-    let invariants =
-        crate::contract::annotation::get_struct_invariants_from_annotation(tcx, adt_id);
+    let invariants = crate::contract::attr::get_struct_invariants_from_annotation(tcx, adt_id);
     [
         crate::contract::PropertyKind::Allocated,
         crate::contract::PropertyKind::Typed,
