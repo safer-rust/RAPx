@@ -2,6 +2,7 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt};
+use safety_tags::ir::finish_ensures;
 
 use super::{attr::declared_ensures, place::instantiate_call_property};
 
@@ -9,15 +10,6 @@ use super::{attr::declared_ensures, place::instantiate_call_property};
 /// before the call and the implementation may assume P at entry. A boolean
 /// return guard belongs to the exit formula and leaves the entry premise empty.
 pub(crate) type EnsuresClause<'tcx> = super::attr::DeclarationClause<'tcx>;
-
-fn trait_method(tcx: TyCtxt<'_>, def_id: DefId) -> Option<(DefId, DefId)> {
-    let trait_item_def_id = tcx
-        .opt_associated_item(def_id)
-        .and_then(|item| item.trait_item_def_id())
-        .unwrap_or(def_id);
-    tcx.trait_of_assoc(trait_item_def_id)
-        .map(|owner| (owner, trait_item_def_id))
-}
 
 /// Read obligations in the declaring trait's signature. Reading a promise
 /// here does not grant permission to assume it at a call site.
@@ -62,7 +54,8 @@ pub(crate) fn trusted_trait_ensures<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
 ) -> Vec<EnsuresClause<'tcx>> {
-    let Some((owner, item)) = trait_method(tcx, def_id) else {
+    let item = super::trait_method_or_self(tcx, def_id);
+    let Some(owner) = tcx.trait_of_assoc(item) else {
         return Vec::new();
     };
     if !tcx.trait_def(owner).safety.is_unsafe() {
@@ -82,8 +75,6 @@ pub(crate) fn get_call_ensures<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<En
         trusted_trait_ensures(tcx, def_id)
     }
 }
-
-use safety_tags::ir::finish_ensures;
 
 pub(super) fn returns_bool(tcx: TyCtxt<'_>, method: DefId) -> bool {
     tcx.fn_sig(method)

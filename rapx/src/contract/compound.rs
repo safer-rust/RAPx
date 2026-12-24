@@ -6,9 +6,7 @@ use std::{
 };
 
 use super::{ContractExpr, Property};
-use rustc_attr_ir::Attribute;
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
-use rustc_span::Symbol;
 pub(crate) use safety_tags::expand::subsumption_closure;
 use safety_tags::{
     compound::{CompoundSpec, extract_def_property_string, render_expr_src},
@@ -132,7 +130,7 @@ pub(crate) fn register_compound_properties(tcx: rustc_middle::ty::TyCtxt<'_>) ->
         fn visit_item(&mut self, item: &'tcx rustc_hir::Item<'tcx>) {
             let attrs = self.tcx.hir_attrs(item.hir_id());
             for attr in attrs {
-                if !is_def_property_attr(attr) {
+                if !super::attr::is_rapx_named_attr(attr, "def_property") {
                     continue;
                 }
                 let attr_str = crate::compat::attribute_to_string(attr);
@@ -153,12 +151,4 @@ pub(crate) fn register_compound_properties(tcx: rustc_middle::ty::TyCtxt<'_>) ->
     let mut v = Visitor { tcx, count: 0 };
     tcx.hir_visit_all_item_likes_in_crate(&mut v);
     v.count
-}
-
-/// Whether an attribute path is `rapx::def_property` (or the bare form with the
-/// tool prefix stripped).
-fn is_def_property_attr(attr: &Attribute) -> bool {
-    let name = Symbol::intern("def_property");
-    crate::compat::attribute_path_matches(attr, &[Symbol::intern("rapx"), name])
-        || crate::compat::attribute_path_matches(attr, &[name])
 }

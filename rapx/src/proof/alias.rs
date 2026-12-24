@@ -1265,7 +1265,7 @@ fn check_read_memory_alias<'tcx>(
     let origin_val = vm_state.value_of_operand(origin_arg);
 
     // If the enclosing function accepted the structural-alias hazard for *this*
-    // origin's allocation (via `Alias(self, ret)` in its contract), the read is
+    // origin's allocation (via `Alias(self, return)` in its contract), the read is
     // the accepted hazard rather than a violation.
     if let Some(alloc_id) = origin_val.provenance_alloc_id()
         && vm_state.has_alias_hazard(alloc_id)

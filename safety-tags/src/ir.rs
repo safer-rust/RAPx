@@ -283,18 +283,20 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         }
     }
 
-    /// Whether any atom in this property tree has the requested kind.
+    /// Visit all atoms, including alternatives inside disjunctions.
+    pub fn visit_atoms(&self, visit: &mut impl FnMut(&AtomProperty<T, D, R>)) {
+        match self {
+            Property::Atom(atom) => visit(atom),
+            Property::And(and) => and.conjuncts.iter().for_each(|p| p.visit_atoms(visit)),
+            Property::Or(or) => or.disjuncts.iter().for_each(|p| p.visit_atoms(visit)),
+        }
+    }
+
     pub fn contains_kind(&self, kind: PropertyKind) -> bool {
         match self {
             Property::Atom(atom) => atom.kind == kind,
-            Property::And(and) => and
-                .conjuncts
-                .iter()
-                .any(|property| property.contains_kind(kind)),
-            Property::Or(or) => or
-                .disjuncts
-                .iter()
-                .any(|property| property.contains_kind(kind)),
+            Property::And(and) => and.conjuncts.iter().any(|p| p.contains_kind(kind)),
+            Property::Or(or) => or.disjuncts.iter().any(|p| p.contains_kind(kind)),
         }
     }
 
@@ -512,17 +514,7 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
 
     /// Override the contract kind (e.g. `Alias` → `Hazard`).
     pub fn set_contract_kind(&mut self, k: ContractKind) {
-        match self {
-            Property::Atom(a) => a.contract_kind = k,
-            Property::And(and) => and
-                .conjuncts
-                .iter_mut()
-                .for_each(|child| child.set_contract_kind(k)),
-            Property::Or(or) => or
-                .disjuncts
-                .iter_mut()
-                .for_each(|child| child.set_contract_kind(k)),
-        }
+        map_atoms(self, &mut |atom| atom.contract_kind = k);
     }
     /// Function and loop contracts resolve names in different scopes, then share this atom.
     pub fn from_numeric_predicates(predicates: Vec<NumericPredicate<T, D>>) -> Self {

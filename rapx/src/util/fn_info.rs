@@ -6,7 +6,6 @@ use rustc_middle::ty::{self, AssocKind, Mutability, Ty, TyCtxt, TyKind};
 use rustc_public::{CrateDef, rustc_internal};
 use rustc_span::Symbol;
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
-use syn::Expr;
 
 pub use super::mir_scan::get_fn_safety;
 
@@ -188,16 +187,6 @@ fn public_field_indices(tcx: TyCtxt<'_>, adt_def: ty::AdtDef<'_>) -> HashSet<usi
         .enumerate()
         .filter_map(|(index, field_def)| tcx.visibility(field_def.did).is_public().then_some(index))
         .collect()
-}
-
-/// parse expr into number.
-pub fn parse_expr_into_number(expr: &Expr) -> Option<usize> {
-    if let Expr::Lit(expr_lit) = expr
-        && let syn::Lit::Int(lit_int) = &expr_lit.lit
-    {
-        return lit_int.base10_parse::<usize>().ok();
-    }
-    None
 }
 
 pub fn get_all_std_fns_by_rustc_public(tcx: TyCtxt) -> Vec<DefId> {

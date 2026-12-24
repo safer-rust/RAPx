@@ -70,12 +70,22 @@ impl<'tcx> VmExecutor<'tcx> {
         if property.contract_kind() == ContractKind::Postcond {
             return;
         }
-        // Record the allocations named by every `Alias` atom (hazard like
-        // `Alias(self, ret)`, or a `Ptr2Ref` precondition like `Alias(self.0)`),
-        // so the alias checker discharges only those — not every alias.
-        let mut allocs = FxHashSet::default();
-        self.collect_alias_hazard_allocs(property, &mut allocs);
-        self.path_state.alias_hazard_allocs.extend(allocs);
+        // Also record Alias atoms inside disjunctions whose formula is asserted as a whole.
+        property.visit_atoms(&mut |atom| {
+            if atom.kind == PropertyKind::Alias
+                && let Some(ContractExpr::Place(cp)) = atom.args.first().and_then(PropertyArg::expr)
+                && let Some(id) = self.place_root_alloc(cp)
+            {
+                self.path_state.alias_hazard_allocs.insert(id);
+            }
+        });
+        self.assert_fact_inner(property);
+    }
+
+    fn assert_fact_inner(&mut self, property: &Property<'tcx>) {
+        if property.contract_kind() == ContractKind::Postcond {
+            return;
+        }
         match property {
             Property::Atom(atom) => {
                 if atom.contract_kind == ContractKind::Hazard {
@@ -88,7 +98,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             Property::And(and) => {
                 for conj in &and.conjuncts {
-                    self.assert_contract_fact(conj);
+                    self.assert_fact_inner(conj);
                 }
             }
             Property::Or(or) => {
@@ -114,7 +124,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     if is_guard(disj) {
                         continue;
                     }
-                    self.assert_contract_fact(disj);
+                    self.assert_fact_inner(disj);
                 }
             }
         }
@@ -325,42 +335,9 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(Init::established(self, &len, &count, prefix))
     }
 
-    fn collect_alias_hazard_allocs(&self, property: &Property<'tcx>, out: &mut FxHashSet<AllocId>) {
-        match property {
-            Property::Atom(atom) => {
-                if atom.kind != PropertyKind::Alias {
-                    return;
-                }
-                let Some(ContractExpr::Place(cp)) = atom.args.first().and_then(PropertyArg::expr)
-                else {
-                    return;
-                };
-                if let Some(alloc_id) = self.place_root_alloc(cp) {
-                    out.insert(alloc_id);
-                }
-            }
-            Property::And(and) => {
-                for conj in &and.conjuncts {
-                    self.collect_alias_hazard_allocs(conj, out);
-                }
-            }
-            Property::Or(or) => {
-                for disj in &or.disjuncts {
-                    self.collect_alias_hazard_allocs(disj, out);
-                }
-            }
-        }
-    }
-
     fn place_root_alloc(&self, cp: &ContractPlace) -> Option<AllocId> {
         let local = cp.base.to_local();
-        let mut field_path: Vec<usize> = Vec::new();
-        for proj in &cp.projections {
-            match proj {
-                ContractProjection::Field { index } => field_path.push(*index),
-                _ => return None,
-            }
-        }
+        let field_path = cp.plain_field_path()?;
         let val = if field_path.is_empty() {
             self.local_value(local).cloned()
         } else {

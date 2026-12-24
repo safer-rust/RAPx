@@ -23,7 +23,7 @@ use rustc_middle::{
     ty::{Mutability, TyCtxt, TyKind},
 };
 use rustc_span::{DesugaringKind, Span, Symbol};
-use safety_tags::loops::Predicate;
+use safety_tags::loops::{Predicate, bind_comparison_operand, identifier};
 use syn::Expr;
 
 /// Per-function collector cache. Only the bound properties are cloned into targets.
@@ -417,7 +417,7 @@ fn bind<'tcx>(
             }
             prefix_integer(expr)
         };
-        let predicate = resolve::bind_comparison(super::unparen(term), |expr| {
+        let predicate = safety_tags::bind::bind_comparison(super::unparen(term), |expr| {
             bind_comparison_operand(expr, &operand)
         })?;
         Ok(Property::from_numeric_predicates(vec![predicate]))
@@ -593,7 +593,6 @@ fn bind<'tcx>(
         .collect()
 }
 
-use safety_tags::loops::{bind_comparison_operand, identifier};
 fn matches_array_element<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,

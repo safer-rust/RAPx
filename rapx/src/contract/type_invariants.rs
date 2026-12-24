@@ -167,26 +167,10 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(
         return false;
     };
     let invariants = get_struct_invariants_from_annotation(tcx, adt.did());
-    let annotated = invariants.iter().any(|property| {
-        property.kind() == Some(kind)
-            && (kind != PropertyKind::Allocated
-                || property.args().get(2).is_none_or(
-                    |arg| matches!(arg.expr(), Some(ContractExpr::Const(count)) if *count > 0),
-                ))
-            && property.target_place().is_some_and(|place| {
-                place
-                    .projections
-                    .iter()
-                    .map(|projection| match projection {
-                        ContractProjection::Field { index } => Some(*index),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .as_deref()
-                    == Some(path)
-            })
-    });
-    if annotated {
+    if invariants
+        .iter()
+        .any(|p| invariants::owner_fact(p, kind, path))
+    {
         return true;
     }
     let key = public_def_path(tcx, adt.did());

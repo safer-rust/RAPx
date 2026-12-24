@@ -1,4 +1,10 @@
 //! Bundled standard library contracts and path lookup.
+use crate::{
+    PropertyKind,
+    ir::{Property, PropertyArg},
+    syntax::{ReceiverSnapshot, ReturnGuard, mentions_return},
+};
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -313,16 +319,7 @@ pub fn inherited_ensures(owner: &str, method: &str) -> &'static [String] {
         .map_or(&[], |entry| &entry.ensures)
 }
 
-use crate::{
-    PropertyKind,
-    ir::{Property, PropertyArg},
-    syntax::{ReceiverSnapshot, ReturnGuard, mentions_return},
-};
-
-pub enum Guard<'a> {
-    Entry(&'a JsonProperty),
-    Return(bool),
-}
+pub type Guard<'a> = crate::syntax::Condition<&'a JsonProperty>;
 
 /// A named signature may be absent from external metadata.
 pub fn parameter_names(names: &[String]) -> Option<&[String]> {

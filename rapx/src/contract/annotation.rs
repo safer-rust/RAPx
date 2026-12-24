@@ -5,11 +5,8 @@ use crate::compat::GenericArgsRef;
 use crate::compat::TyKindRef as _;
 use crate::contract::{
     Property, PropertyArg,
-    attr::{
-        AttributeKind, CollectedProperties, collect_properties_with_diagnostics, is_rapx_named_attr,
-    },
+    attr::{AttributeKind, CollectedProperties, collect_properties_with_diagnostics},
     is_static_lifetime_ident,
-    syntax::parse_rapx_attr,
 };
 use crate::util::fn_info::{get_adt_def_id_by_adt_method, self_adt_args};
 use crate::util::mir_utils::has_rapx_attr;
@@ -18,6 +15,7 @@ use rustc_middle::ty::{
     self, EarlyParamRegion, GenericParamDefKind, Region, RegionKind, Ty, TyCtxt,
 };
 use rustc_span::Symbol;
+use safety_tags::ir::map_alive_regions;
 
 /// Check whether a local struct declares a RAPx invariant without parsing it.
 pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -> bool {
@@ -41,19 +39,7 @@ pub(crate) fn get_call_requires_from_annotation<'tcx>(
     tcx: TyCtxt<'tcx>,
     callee: DefId,
 ) -> CollectedProperties<'tcx> {
-    let source = tcx
-        .opt_associated_item(callee)
-        .and_then(|item| item.trait_item_def_id())
-        .unwrap_or(callee);
-    get_contract_from_annotation(tcx, source, callee)
-}
-
-/// Parse attributes from `source` using the callee's signature.
-fn get_contract_from_annotation<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    source: DefId,
-    callee: DefId,
-) -> CollectedProperties<'tcx> {
+    let source = super::trait_method_or_self(tcx, callee);
     let attrs = super::attr::declaration_attrs(tcx, source);
     collect_properties_with_diagnostics(tcx, attrs, callee, AttributeKind::Requires)
 }
@@ -147,8 +133,6 @@ pub(crate) fn instantiate_alive_regions<'tcx>(
     });
 }
 
-use safety_tags::ir::map_alive_regions;
-
 /// Resolve a lifetime name from a contract (e.g. `"a"`, `"static_lifetime"`) to a
 /// concrete `Region`. `name` is the raw ident, without the leading `'`.
 pub(crate) fn resolve_region_name<'tcx>(
@@ -175,59 +159,4 @@ pub(crate) fn resolve_region_name<'tcx>(
         }
     }
     None
-}
-
-/// Resolve `Owning(self.field...)` invariants on a local returned struct to
-/// field-index paths, without requiring a method `self` binding.
-pub(crate) fn owning_field_paths_from_annotation<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    output: Ty<'tcx>,
-) -> Vec<Vec<usize>> {
-    let ty::Adt(adt, _) = output.kind() else {
-        return Vec::new();
-    };
-    if !adt.did().is_local() || !adt.is_struct() {
-        return Vec::new();
-    }
-    crate::compat::get_all_attrs(tcx, adt.did())
-        .into_iter()
-        .filter(|attr| is_rapx_named_attr(attr, "invariant"))
-        .filter_map(|attr| {
-            let text = crate::compat::attribute_to_string(attr);
-            parse_rapx_attr(&text, "invariant").ok().flatten()
-        })
-        .filter(|property| property.tag == "Owning")
-        .filter_map(|property| {
-            let mut members = Vec::new();
-            let mut expr = property.args.first()?;
-            while let syn::Expr::Field(field) = expr {
-                members.push(&field.member);
-                expr = &field.base;
-            }
-            let syn::Expr::Path(root) = expr else {
-                return None;
-            };
-            if !root.path.is_ident("self") {
-                return None;
-            }
-            let mut ty = output;
-            let mut path = Vec::new();
-            for member in members.into_iter().rev() {
-                let ty::Adt(adt, args) = ty.kind() else {
-                    return None;
-                };
-                let fields = &adt.non_enum_variant().fields;
-                let index = match member {
-                    syn::Member::Named(name) => fields
-                        .iter()
-                        .position(|field| field.name.as_str() == name.to_string())?,
-                    syn::Member::Unnamed(index) => index.index as usize,
-                };
-                let field = fields.iter().nth(index)?;
-                path.push(index);
-                ty = crate::util::mir_utils::field_ty(tcx, field, args);
-            }
-            Some(path)
-        })
-        .collect()
 }

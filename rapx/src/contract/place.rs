@@ -235,7 +235,6 @@ pub(crate) fn parse_contract_place<'tcx>(
     }
     typed_contract_place(tcx, def_id, expr)
         .map(|(place, _)| place)
-        .or_else(|| parse_return_field_place(tcx, def_id, expr))
         .or_else(|| parse_named_place(expr))
 }
 
@@ -245,6 +244,19 @@ pub(super) fn typed_contract_place<'tcx>(
     expr: &Expr,
 ) -> Option<(ContractPlace, Ty<'tcx>)> {
     projected_place(tcx, expr, |root| {
+        // Resolve the signature root once. All field and pointer projections
+        // then follow the same path as a named parameter.
+        if let Some(place) = parse_named_place(root)
+            && matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
+        {
+            let sig = tcx.fn_sig(def_id).skip_binder();
+            let ty = match place.base {
+                PlaceBase::Return => sig.output().skip_binder(),
+                PlaceBase::Arg(index) => *sig.inputs().skip_binder().get(index)?,
+                PlaceBase::Local(_) => return None,
+            };
+            return Some((place, ty));
+        }
         let (base, fields, ty) = parse_expr_into_local_and_ty(tcx, def_id, root)?;
         Some((resolved_contract_place(tcx, def_id, base, fields), ty))
     })
@@ -347,38 +359,6 @@ fn resolved_contract_place(
     place
 }
 
-/// Resolve a place rooted at the function's return value with field projections
-/// (`return.0`, `return.pointer`). `parse_named_place` only handles a *bare*
-/// `return` (no projections); this walks the field chain against the return type.
-fn parse_return_field_place<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    expr: &Expr,
-) -> Option<ContractPlace> {
-    let mut field_names: Vec<String> = Vec::new();
-    let mut cur = expr;
-    loop {
-        match cur {
-            Expr::Return(expr_return) if expr_return.expr.is_none() => break,
-            Expr::Field(expr_field) => {
-                field_names.push(match &expr_field.member {
-                    syn::Member::Named(ident) => ident.to_string(),
-                    syn::Member::Unnamed(index) => index.index.to_string(),
-                });
-                cur = &expr_field.base;
-            }
-            _ => return None,
-        }
-    }
-    if field_names.is_empty() {
-        return None;
-    }
-    field_names.reverse();
-    let ret_ty = tcx.fn_sig(def_id).skip_binder().output().skip_binder();
-    let (field_indices, _) = walk_fields(tcx, ret_ty, Vec::new(), &field_names)?;
-    Some(ContractPlace::local(0, field_indices))
-}
-
 pub(crate) fn parse_expr_into_local_and_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -420,6 +400,9 @@ pub(crate) fn resolve_place_from_ident<'tcx>(
     }
 
     if let Some(struct_ty) = get_adt_self_ty(tcx, def_id) {
+        if base_ident == "self" && tcx.def_kind(def_id) == DefKind::Struct {
+            return resolve_projection_from_base_ident(tcx, fields.to_vec(), 1, struct_ty);
+        }
         return resolve_projection_from_struct_ident(
             tcx,
             def_id,
@@ -522,6 +505,9 @@ fn resolve_next_field<'tcx>(
 /// Check if the given expression refers to a function parameter whose type is
 /// an array whose elements should be checked individually.
 pub(crate) fn is_array_for_each<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, expr: &Expr) -> bool {
+    if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+        return false;
+    }
     let Some(place) = parse_contract_place(tcx, def_id, expr) else {
         return false;
     };

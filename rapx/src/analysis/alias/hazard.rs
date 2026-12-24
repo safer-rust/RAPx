@@ -13,8 +13,10 @@ use crate::analysis::dataflow::{call_read, call_write, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::PropertyKind;
 use crate::contract::type_invariants::get_type_invariants_from_json;
+use crate::contract::{
+    ContractKind, MirBase as _, PropertyKind, annotation::instantiated_invariants,
+};
 use crate::def_ids::{diagnostic_api, lang_api, other_api, type_ids};
 use crate::util::mir_utils;
 use std::collections::{HashMap, HashSet};
@@ -155,36 +157,34 @@ fn ownership_transfer_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize
     let ty::Adt(adt, _) = output.kind() else {
         return None;
     };
-    let invariants = get_type_invariants_from_json(tcx, output, crate::contract::PlaceBase::Return);
+    let mut invariants =
+        get_type_invariants_from_json(tcx, output, crate::contract::PlaceBase::Return);
+    invariants.extend(instantiated_invariants(tcx, callee, output));
     let mut paths: Vec<_> = invariants
         .iter()
         .filter(|invariant| invariant.kind() == Some(PropertyKind::Owning))
         .filter_map(|invariant| invariant.target_place()?.plain_field_path())
         .collect();
-    paths.extend(crate::contract::annotation::owning_field_paths_from_annotation(tcx, output));
     if type_ids::is_std_rc(adt.did()) || type_ids::is_std_arc(adt.did()) {
         paths.push(vec![0]);
     }
-    let opaque_source = if tcx.is_mir_available(callee) {
-        None
-    } else {
-        opaque_ownership_source_arg(tcx, callee)
-    };
+    if paths.is_empty() {
+        return None;
+    }
+    if !tcx.is_mir_available(callee) {
+        return opaque_ownership_source_arg(tcx, callee);
+    }
+    let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
     let mut source = None;
     for path in &paths {
-        let candidate = if tcx.is_mir_available(callee) {
-            trace_owned_field(
-                tcx,
-                tcx.optimized_mir(callee),
-                rustc_middle::mir::RETURN_PLACE,
-                path,
-                &mut HashSet::new(),
-                5,
-            )?
-        } else {
-            opaque_source?
-        };
-        let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
+        let candidate = trace_owned_field(
+            tcx,
+            tcx.optimized_mir(callee),
+            rustc_middle::mir::RETURN_PLACE,
+            path,
+            &mut HashSet::new(),
+            5,
+        )?;
         if !matches!(inputs.get(candidate)?.kind(), ty::RawPtr(..)) {
             return None;
         }
@@ -197,26 +197,28 @@ fn ownership_transfer_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize
 }
 
 fn opaque_ownership_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> {
-    let contracts = crate::contract::json::get_std_contracts_from_json(tcx, callee)?;
-    let has_transfer_hazard = contracts.iter().any(|alias| {
-        alias.tag == "Alias"
-            && alias.kind.as_deref() == Some("hazard")
-            && alias.args.first().is_some_and(|source| {
-                contracts
-                    .iter()
-                    .any(|owning| owning.tag == "Owning" && owning.args.first() == Some(source))
-            })
-    });
-    if !has_transfer_hazard {
-        return None;
-    }
     let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
     let mut raw_args = inputs
         .iter()
         .enumerate()
         .filter_map(|(index, ty)| matches!(ty.kind(), ty::RawPtr(..)).then_some(index));
     let source_arg = raw_args.next()?;
-    raw_args.next().is_none().then_some(source_arg)
+    if raw_args.next().is_some() {
+        return None;
+    }
+    let contracts = crate::contract::json::query_json_contracts(tcx, callee);
+    let on_source = |kind| {
+        contracts.iter().find(|property| {
+            property.kind() == Some(kind)
+                && property.target_place().is_some_and(|place| {
+                    place.projections.is_empty()
+                        && place.base.to_local().as_usize() == source_arg + 1
+                })
+        })
+    };
+    let alias = on_source(PropertyKind::Alias)?;
+    on_source(PropertyKind::Owning)?;
+    (alias.contract_kind() == ContractKind::Hazard).then_some(source_arg)
 }
 
 fn trace_owned_field<'tcx>(

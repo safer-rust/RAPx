@@ -2,7 +2,7 @@
 use crate::{
     PropertyKind,
     expression::{self, Term},
-    ir::{ContractExpr, NumericPredicate, Property, PropertyArg},
+    ir::{ContractExpr, ContractPlace, NumericPredicate, PlaceBase, Property, PropertyArg},
     numeric::RelOp,
     spec, syntax,
 };
@@ -172,9 +172,17 @@ pub fn primitive<T: Copy, D: Copy, R: Copy>(
         bind_positional(spec, form, exprs, |role, expr| resolve(binding, role, expr))
             .ok_or(spec::FormError::NoMatch)?
     };
-    let mut property = Property::new_atom(spec.kind, args);
+    Ok(tagged_atom(spec, spec.kind, args))
+}
+
+fn tagged_atom<T: Copy, D: Copy, R: Copy>(
+    spec: &spec::PropertySpec,
+    kind: PropertyKind,
+    args: Vec<PropertyArg<T, D, R>>,
+) -> Property<T, D, R> {
+    let mut property = Property::new_atom(kind, args);
     property.set_contract_kind(spec.contract_kind);
-    Ok(property)
+    property
 }
 
 /// Each argument of any(...) is an alternative. Tuples group conjunctions.
@@ -213,7 +221,6 @@ pub fn any<T: Copy, D: Copy, R: Copy>(
     Ok(Property::new_or(groups))
 }
 
-use crate::ir::{ContractPlace, PlaceBase};
 /// Projection operators are unqualified unary calls. Dot calls are reserved
 /// for method resolution, even if the method has the same name as a projection.
 pub fn projection_arg<'a>(expr: &'a Expr, name: &str) -> Option<&'a Expr> {
@@ -282,7 +289,6 @@ pub trait Signature<T: Copy + Eq, D: Copy + Eq, R: Copy + Eq>: Numbers<T, D> {
             return Ok(vec![Property::new_simple(PropertyKind::Unknown)]);
         };
         let mut property = self.atom(spec, exprs)?;
-        property.set_contract_kind(spec.contract_kind);
         crate::ir::normalize_iteration(std::slice::from_mut(&mut property));
         Ok(vec![property])
     }
@@ -296,7 +302,7 @@ pub trait Signature<T: Copy + Eq, D: Copy + Eq, R: Copy + Eq>: Numbers<T, D> {
                     .ok_or("expected an index array or a half-open prefix")?;
                 let mut args = vec![self.target(array), number(len)];
                 args.extend(prefix.map(number));
-                return Ok(Property::new_atom(spec.kind, args));
+                return Ok(tagged_atom(spec, spec.kind, args));
             }
             (PropertyKind::IndicesInBound, _) => {
                 return Err("expected IndicesInBound(indices, len)".into());
@@ -312,7 +318,7 @@ pub trait Signature<T: Copy + Eq, D: Copy + Eq, R: Copy + Eq>: Numbers<T, D> {
                         }
                         _ => return Err("expected an element of the same index array".into()),
                     }
-                    return Ok(Property::new_atom(PropertyKind::NonOverlapPrefix, args));
+                    return Ok(tagged_atom(spec, PropertyKind::NonOverlapPrefix, args));
                 }
                 if let [other] = tail {
                     let mut args = vec![self.target(indices), self.target(other)];
@@ -322,7 +328,7 @@ pub trait Signature<T: Copy + Eq, D: Copy + Eq, R: Copy + Eq>: Numbers<T, D> {
                         }
                         args.push(PropertyArg::Ty(a));
                     }
-                    return Ok(Property::new_atom(spec.kind, args));
+                    return Ok(tagged_atom(spec, spec.kind, args));
                 }
             }
             _ => {}
@@ -375,44 +381,76 @@ pub fn declaration<T: Copy, D: Copy, R: Copy, S>(
         }
         props
     };
-    let unresolved = |props: &[Property<T, D, R>]| {
-        props.is_empty() || props.iter().any(|p| p.contains_kind(PropertyKind::Unknown))
-    };
-    if !ensures && property.condition.is_some() {
-        report(ConditionalRequirement);
-        return None;
-    }
-    let mut premise = Vec::new();
-    if let Some(Condition::Entry(input)) = &property.condition {
-        if input
-            .args
-            .iter()
-            .any(|arg| syntax::mentions_return(&arg.to_token_stream().to_string()))
-        {
-            report(ReturnInPremise);
+    if !ensures {
+        if property.condition.is_some() {
+            report(ConditionalRequirement);
             return None;
         }
+        let properties = bind(property);
+        if properties.is_empty() || (property.tag != "Unknown" && unresolved(&properties)) {
+            report(UnresolvedProperty);
+        }
+        return Some(crate::ir::ContractClause {
+            site: crate::ir::Declaration {
+                span,
+                premise: vec![],
+            },
+            properties,
+        });
+    }
+    let condition = match &property.condition {
+        Some(Condition::Entry(input)) => {
+            if input
+                .args
+                .iter()
+                .any(|arg| syntax::mentions_return(&arg.to_token_stream().to_string()))
+            {
+                report(ReturnInPremise);
+                return None;
+            }
+            Some(Condition::Entry(input.as_ref()))
+        }
+        Some(Condition::Return(value)) => Some(Condition::Return(*value)),
+        None => None,
+    };
+    bind_ensures(property, condition, span, bind, returns_bool)
+        .map_err(report)
+        .ok()
+}
+
+fn unresolved<T: Copy, D: Copy, R: Copy>(props: &[Property<T, D, R>]) -> bool {
+    props.is_empty() || props.iter().any(|p| p.contains_kind(PropertyKind::Unknown))
+}
+
+/// Bind a conditional promise from either source attributes or JSON.
+/// Check the premise first so a failed condition can never become a fact.
+pub fn bind_ensures<P, T: Copy, D: Copy, R: Copy, S>(
+    property: &P,
+    condition: Option<syntax::Condition<&P>>,
+    span: Option<S>,
+    bind: impl Fn(&P) -> Vec<Property<T, D, R>>,
+    returns_bool: impl FnOnce() -> bool,
+) -> Result<crate::ir::DeclarationClause<T, D, R, S>, DeclarationError> {
+    use DeclarationError::*;
+    use syntax::Condition;
+    let mut premise = Vec::new();
+    if let Some(Condition::Entry(input)) = condition {
         premise = bind(input);
         if unresolved(&premise) {
-            report(UnresolvedPremise);
-            return None;
+            return Err(UnresolvedPremise);
         }
     }
     let mut properties = bind(property);
-    if unresolved(&properties) && (property.tag != "Unknown" || properties.is_empty()) {
-        report(UnresolvedProperty);
-        if ensures {
-            return None;
-        }
+    if unresolved(&properties) {
+        return Err(UnresolvedProperty);
     }
-    if let Some(Condition::Return(expected)) = property.condition {
+    if let Some(Condition::Return(expected)) = condition {
         if !returns_bool() {
-            report(NonBooleanReturn);
-            return None;
+            return Err(NonBooleanReturn);
         }
         crate::ir::guard_return(expected, &mut properties);
     }
-    Some(crate::ir::ContractClause {
+    Ok(crate::ir::ContractClause {
         site: crate::ir::Declaration { span, premise },
         properties,
     })

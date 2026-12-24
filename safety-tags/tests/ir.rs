@@ -305,3 +305,71 @@ fn rendering_distinguishes_slice_types_and_iteration() {
         "for each index in indices, the selected range is within values"
     );
 }
+
+#[test]
+fn std_alias_binds_the_call_destination() {
+    let entries = json::requirements("alloc::vec::from_raw_parts").unwrap();
+    let alias = entries.iter().find(|p| p.tag == "Alias").unwrap();
+    let args = alias.parse_args(Some(&["ptr".into()])).unwrap();
+    let mut prop: Prop = bind::primitive(
+        spec::find_spec("Alias").unwrap(),
+        &args,
+        &Scope,
+        |_, _| true,
+        |_, _, e| Scope.place(e).map(A::Expr),
+        |_, _| None,
+    )
+    .unwrap();
+    assert_eq!(prop.contract_kind(), ContractKind::Hazard);
+    assert!(ir::bind_call(
+        &mut prop,
+        &[ir::CallArgBinding::Local(4)],
+        7,
+        |n| n
+    ));
+    assert_eq!(
+        prop.args()[1].expr(),
+        Some(&E::Place(ContractPlace::local(7, vec![])))
+    );
+}
+
+#[test]
+fn allocation_fact_needs_a_positive_count_on_the_same_field() {
+    use safety_tags::invariants::owner_fact;
+    let fact = |n| {
+        Prop::new_atom(
+            K::Allocated,
+            vec![
+                A::Expr(E::Place(ContractPlace::local(1, vec![2, 0]))),
+                A::Ty("u8"),
+                A::Expr(E::Const(n)),
+            ],
+        )
+    };
+    assert!(owner_fact(&fact(1), K::Allocated, &[2, 0]));
+    assert!(!owner_fact(&fact(0), K::Allocated, &[2, 0]));
+    assert!(!owner_fact(&fact(1), K::Allocated, &[2]));
+}
+
+#[test]
+fn json_guard_rejects_an_unknown_in_a_nested_alternative() {
+    let entry: JsonProperty =
+        serde_json::from_str(r#"{"tag":"Owning","if":{"tag":"NonNull","args":["ptr"]}}"#).unwrap();
+    let result = bind::bind_ensures(
+        &entry,
+        entry.guard().unwrap(),
+        None::<()>,
+        |p| {
+            assert_eq!(p.tag, "NonNull");
+            vec![Prop::new_or(vec![
+                Prop::new_simple(K::NonNull),
+                Prop::new_simple(K::Unknown),
+            ])]
+        },
+        || false,
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        bind::DeclarationError::UnresolvedPremise
+    );
+}

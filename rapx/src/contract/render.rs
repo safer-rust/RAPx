@@ -53,39 +53,17 @@ impl RenderPlace for ContractPlace {
         struct_def_id: Option<DefId>,
         fn_def_id: Option<DefId>,
     ) -> String {
-        let has_projections = !self.projections.is_empty();
-
-        let base_str = match self.base {
-            PlaceBase::Return => {
-                if has_projections {
-                    String::new()
-                } else {
-                    "return".to_string()
-                }
-            }
+        let base = match self.base {
+            PlaceBase::Return | PlaceBase::Local(0) => "return".to_string(),
             PlaceBase::Arg(idx) => local_snippet(tcx, fn_def_id, idx + 1)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("arg{}", idx)),
             PlaceBase::Local(n) => {
-                if n == 0 {
-                    "return".to_string()
-                } else {
-                    local_snippet(tcx, fn_def_id, n).unwrap_or_else(|| format!("arg{}", n))
-                }
+                local_snippet(tcx, fn_def_id, n).unwrap_or_else(|| format!("arg{n}"))
             }
         };
-
-        let base_str = base_str
-            .strip_prefix("&mut ")
-            .unwrap_or(&base_str)
-            .to_string();
-        let base_str = base_str.strip_prefix("&").unwrap_or(&base_str).to_string();
-
-        if self.projections.is_empty() {
-            return base_str;
-        }
-
-        let mut result = base_str;
+        let base = base.strip_prefix("&mut ").unwrap_or(&base);
+        let mut result = base.strip_prefix('&').unwrap_or(base).to_owned();
         for projection in &self.projections {
             match projection {
                 ContractProjection::Deref => result = format!("mem({result})"),

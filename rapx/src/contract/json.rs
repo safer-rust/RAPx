@@ -6,27 +6,16 @@ use crate::util::name::public_def_path;
 
 use super::{Property, PropertyKind, ensures::EnsuresClause};
 
-use safety_tags::json::{self, Guard, get_std_trait_method, load_std_contracts_json};
+use safety_tags::json::{self, get_std_trait_method, load_std_contracts_json};
 pub(crate) use safety_tags::json::{JsonProperty, get_std_type_invariants};
 
 pub(crate) fn get_std_contracts_from_json(
     tcx: TyCtxt<'_>,
     def_id: DefId,
 ) -> Option<&'static [JsonProperty]> {
-    let lookup_def_id = resolve_trait_method(tcx, def_id);
+    let lookup_def_id = super::trait_method_or_self(tcx, def_id);
     let cleaned_path_name = public_def_path(tcx, lookup_def_id);
     json::requirements(&cleaned_path_name)
-}
-
-/// If `def_id` is a trait-method implementation, returns the corresponding
-/// trait method's [`DefId`]; otherwise returns `def_id` unchanged.
-fn resolve_trait_method(tcx: TyCtxt<'_>, def_id: DefId) -> DefId {
-    if let Some(assoc_item) = tcx.opt_associated_item(def_id)
-        && let Some(trait_def_id) = assoc_item.trait_item_def_id()
-    {
-        return trait_def_id;
-    }
-    def_id
 }
 
 /// The `ensures` clauses of a standard-library trait method. An entry with
@@ -35,7 +24,7 @@ pub(crate) fn query_trait_method_ensures<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
 ) -> Vec<EnsuresClause<'tcx>> {
-    let path = public_def_path(tcx, resolve_trait_method(tcx, def_id));
+    let path = public_def_path(tcx, super::trait_method_or_self(tcx, def_id));
     let Some(method) = get_std_trait_method(&path) else {
         return Vec::new();
     };
@@ -50,35 +39,21 @@ pub(crate) fn query_trait_method_ensures<'tcx>(
                 continue;
             }
         };
-        let mut properties = entry_to_property(tcx, def_id, entry, names);
-        if properties.is_empty() {
-            continue;
+        match safety_tags::bind::bind_ensures(
+            entry,
+            condition,
+            None,
+            |leaf| entry_to_property(tcx, def_id, leaf, names),
+            || super::ensures::returns_bool(tcx, def_id),
+        ) {
+            Ok(clause) => clauses.push(clause),
+            Err(safety_tags::bind::DeclarationError::NonBooleanReturn) => {
+                rap_error!("std trait contract {path}: expected a bool return type");
+            }
+            Err(error) => {
+                rap_error!("std trait contract {path} ({}): {error:?}", entry.tag);
+            }
         }
-        let premise = match condition {
-            None => Vec::new(),
-            Some(Guard::Entry(input)) => {
-                let premise = entry_to_property(tcx, def_id, input, names);
-                if premise.is_empty() {
-                    continue;
-                }
-                premise
-            }
-            Some(Guard::Return(value)) => {
-                if !super::ensures::returns_bool(tcx, def_id) {
-                    rap_error!("std trait contract {path}: expected a bool return type");
-                    continue;
-                }
-                safety_tags::ir::guard_return(value, &mut properties);
-                Vec::new()
-            }
-        };
-        clauses.push(EnsuresClause {
-            site: super::attr::Declaration {
-                span: None,
-                premise,
-            },
-            properties,
-        });
     }
     clauses
 }
@@ -101,7 +76,7 @@ fn entry_to_property<'tcx>(
             let props = super::builder::parse_list(tcx, def_id, &leaf.tag, &exprs);
             if props
                 .iter()
-                .any(|prop| prop.kind() == Some(PropertyKind::Unknown))
+                .any(|prop| prop.contains_kind(PropertyKind::Unknown))
             {
                 return Err(format!(
                     "unsupported std safety contract tag '{}'",

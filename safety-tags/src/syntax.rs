@@ -36,8 +36,8 @@ pub struct AttrProperty {
 }
 
 #[derive(Debug, Clone)]
-pub enum Condition {
-    Entry(Box<AttrProperty>),
+pub enum Condition<P = Box<AttrProperty>> {
+    Entry(P),
     Return(bool),
 }
 

@@ -9,7 +9,6 @@ use safety_tags::{
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::{
-    fn_info::parse_expr_into_number,
     mir_utils,
     name::{access_ident_recursive, get_adt_self_ty, match_ty_with_ident},
 };
@@ -21,14 +20,9 @@ use rustc_middle::ty::{
 use syn::{Expr, Lit};
 
 use super::place;
-use super::{ContractExpr, ContractPlace, PlaceBase, PropertyArg};
+use super::{ContractExpr, PropertyArg};
 
-pub(crate) fn parse_contract_expr<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    expr: &Expr,
-    sp: &str,
-) -> ContractExpr<'tcx> {
+fn resolve_operand<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, expr: &Expr) -> ContractExpr<'tcx> {
     if let Expr::MethodCall(expr_method) = expr
         && let Some(method) = resolve_method(
             tcx,
@@ -49,12 +43,12 @@ pub(crate) fn parse_contract_expr<'tcx>(
             })
     {
         return ContractExpr::MethodCall {
-            receiver: Box::new(parse_contract_expr(tcx, def_id, &expr_method.receiver, sp)),
+            receiver: Box::new(bind_numeric(tcx, def_id, &expr_method.receiver)),
             method,
             args: expr_method
                 .args
                 .iter()
-                .map(|arg| parse_contract_expr(tcx, def_id, arg, sp))
+                .map(|arg| bind_numeric(tcx, def_id, arg))
                 .collect(),
         };
     }
@@ -62,7 +56,11 @@ pub(crate) fn parse_contract_expr<'tcx>(
         && expr_method.method == "len"
         && expr_method.args.is_empty()
     {
-        return parse_len_call(tcx, def_id, &expr_method.receiver, sp);
+        let receiver = &expr_method.receiver;
+        return ContractExpr::Len(
+            Box::new(bind_numeric(tcx, def_id, receiver)),
+            resolve_method(tcx, def_id, receiver, "len"),
+        );
     }
 
     // A place (fields, projections) or a const generic.
@@ -72,9 +70,6 @@ pub(crate) fn parse_contract_expr<'tcx>(
     if let Some(e) = parse_const_param(tcx, def_id, expr) {
         return e;
     }
-    if let Some(value) = parse_expr_into_number(expr) {
-        return ContractExpr::Const(value as u128);
-    }
     // A `const` item (e.g. `CAPACITY` in `ValidNum(len <= CAPACITY)`).
     if let Expr::Path(expr_path) = expr
         && let Some(ident) = expr_path.path.get_ident()
@@ -83,28 +78,13 @@ pub(crate) fn parse_contract_expr<'tcx>(
         return ContractExpr::Const(value);
     }
     rap_warn!(
-        "Numeric expression in {:?} could not be resolved: {:?} (in {})",
-        sp,
+        "Contract expression could not be resolved: {:?} (in {})",
         expr,
         tcx.def_path_str(def_id)
     );
     ContractExpr::Unknown
 }
 
-pub(crate) fn parse_len_call<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    receiver: &Expr,
-    sp: &str,
-) -> ContractExpr<'tcx> {
-    let method = resolve_method(tcx, def_id, receiver, "len");
-    ContractExpr::Len(
-        Box::new(parse_contract_expr(tcx, def_id, receiver, sp)),
-        method,
-    )
-}
-
-/// Resolve an inherent method only when the receiver type selects one definition.
 fn resolve_method(tcx: TyCtxt<'_>, def_id: DefId, receiver: &Expr, name: &str) -> Option<DefId> {
     if matches!(receiver, Expr::Path(path) if path.path.is_ident("self")) {
         let impl_id = tcx.opt_associated_item(def_id)?.impl_container(tcx)?;
@@ -118,21 +98,7 @@ fn resolve_method(tcx: TyCtxt<'_>, def_id: DefId, receiver: &Expr, name: &str) -
         // A type can split its inherent methods across several impl blocks.
         return resolve_inherent_method(tcx, tcx.type_of(impl_id).skip_binder(), name);
     }
-    let receiver_ty = if let Expr::Path(path) = receiver
-        && let Some(index) = path
-            .path
-            .get_ident()
-            .and_then(|name| name.to_string().strip_prefix("Arg_")?.parse::<usize>().ok())
-        && matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
-    {
-        *tcx.fn_sig(def_id)
-            .skip_binder()
-            .inputs()
-            .skip_binder()
-            .get(index)?
-    } else {
-        place::typed_contract_place(tcx, def_id, receiver)?.1
-    };
+    let (_, receiver_ty) = place::typed_contract_place(tcx, def_id, receiver)?;
     resolve_inherent_method(tcx, receiver_ty, name)
 }
 
@@ -389,34 +355,19 @@ pub(crate) fn parse_target_arg<'tcx>(
     def_id: DefId,
     expr: &Expr,
 ) -> PropertyArg<'tcx> {
-    // `return` parses as `syn::Expr::Return { expr: None }` (a bare `return`),
-    // which the place parser below does not recognise — handle it directly.
-    if matches!(expr, Expr::Return(_)) {
-        return PropertyArg::Expr(ContractExpr::Place(ContractPlace {
-            base: PlaceBase::Return,
-            projections: Vec::new(),
-        }));
+    if let Some(place) = safety_tags::bind::parse_named_place(expr) {
+        return PropertyArg::Expr(ContractExpr::Place(place));
     }
-    // For simple identifiers that aren't local variables (e.g., lifetime param
-    // 'a parsed as ident `a`), store as Ident rather than Expr (which would
-    // become Unknown).
-    if let Expr::Path(expr_path) = expr
-        && let Some(ident) = expr_path.path.get_ident()
+    // Keep unresolved names for contracts whose operands are symbolic identifiers.
+    if let Expr::Path(path) = expr
+        && let Some(name) = path.path.get_ident()
+        && place::parse_expr_into_local_and_ty(tcx, def_id, expr).is_none()
     {
-        let s = ident.to_string();
-        if s != "return"
-            && !s.starts_with("Arg_")
-            && place::parse_expr_into_local_and_ty(tcx, def_id, expr).is_none()
-        {
-            return PropertyArg::Ident(s);
-        }
+        return PropertyArg::Ident(name.to_string());
     }
-    place::parse_contract_place(tcx, def_id, expr)
-        .map(|p| PropertyArg::Expr(ContractExpr::Place(p)))
-        .unwrap_or_else(|| PropertyArg::Expr(parse_contract_expr(tcx, def_id, expr, "target")))
+    PropertyArg::Expr(bind_numeric(tcx, def_id, expr))
 }
 
-pub(super) use safety_tags::bind::bind_comparison;
 pub(super) struct Signature<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub def_id: DefId,
@@ -424,7 +375,7 @@ pub(super) struct Signature<'tcx> {
 
 impl<'tcx> Numbers<Ty<'tcx>, DefId> for Signature<'tcx> {
     fn place(&self, expr: &Expr) -> Option<ContractExpr<'tcx>> {
-        match parse_contract_expr(self.tcx, self.def_id, expr, "contract") {
+        match resolve_operand(self.tcx, self.def_id, expr) {
             ContractExpr::Unknown => None,
             term => Some(term),
         }
