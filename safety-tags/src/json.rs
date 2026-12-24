@@ -200,7 +200,7 @@ impl JsonProperty {
         self.args
             .iter()
             .map(|arg| {
-                let resolved = names.map(|names| resolve_json_param_name(arg, names));
+                let resolved = names.and_then(|names| resolve_json_param_name(arg, names));
                 let normalized = normalize_json_contract_arg(resolved.as_deref().unwrap_or(arg));
                 let value = match normalized.strip_prefix('\'') {
                     Some("static") => crate::STATIC_LIFETIME_IDENT,
@@ -224,23 +224,20 @@ impl JsonProperty {
 /// the `arg:N` positional form.  Complex expressions (containing function
 /// calls, field access, etc.) are left unchanged — they are handled later by
 /// the expression parser which already knows how to resolve named parameters.
-fn resolve_json_param_name(arg: &str, param_names: &[String]) -> String {
-    if arg.starts_with("arg:")
-        || arg.starts_with("const:")
-        || arg.starts_with("ty:")
-        || arg.contains('(')
-        || arg.contains('.')
+fn resolve_json_param_name(arg: &str, param_names: &[String]) -> Option<String> {
+    if ["arg:", "const:", "ty:"]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix))
+        || arg.contains(['(', '.', ' '])
         || arg.contains("::")
-        || arg.contains(' ')
         || arg.starts_with('\'')
     {
-        return arg.to_string();
+        return None;
     }
-    if let Some(pos) = param_names.iter().position(|n| n == arg) {
-        format!("arg:{pos}")
-    } else {
-        arg.to_string()
-    }
+    param_names
+        .iter()
+        .position(|n| n == arg)
+        .map(|pos| format!("arg:{pos}"))
 }
 
 /// Convert explicit JSON contract tokens into the expression syntax accepted by
@@ -255,57 +252,28 @@ fn resolve_json_param_name(arg: &str, param_names: &[String]) -> String {
 /// such as `"0"`, `"T"`, and `"1"`.
 pub fn normalize_json_contract_arg(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len());
-    let mut i = 0;
-
-    while i < arg.len() {
-        if arg[i..].starts_with("arg:") {
-            let start = i + "arg:".len();
-            let end = scan_while(arg, start, |ch| ch.is_ascii_digit());
-            if end > start {
-                out.push_str("Arg_");
-                out.push_str(&arg[start..end]);
-                i = end;
-                continue;
-            }
+    let mut rest = arg;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(value) = rest.strip_prefix("arg:")
+            && value.starts_with(|c: char| c.is_ascii_digit())
+        {
+            out.push_str("Arg_");
+            rest = value;
+        } else if let Some(value) = rest
+            .strip_prefix("const:")
+            .or_else(|| rest.strip_prefix("ty:"))
+            && value.starts_with(is_contract_token_char)
+        {
+            // Copy the entire token so a path segment cannot become a new prefix.
+            let tail = value.trim_start_matches(is_contract_token_char);
+            out.push_str(&value[..value.len() - tail.len()]);
+            rest = tail;
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
-
-        if arg[i..].starts_with("const:") {
-            let start = i + "const:".len();
-            let end = scan_while(arg, start, is_contract_token_char);
-            if end > start {
-                out.push_str(&arg[start..end]);
-                i = end;
-                continue;
-            }
-        }
-
-        if arg[i..].starts_with("ty:") {
-            let start = i + "ty:".len();
-            let end = scan_while(arg, start, is_contract_token_char);
-            if end > start {
-                out.push_str(&arg[start..end]);
-                i = end;
-                continue;
-            }
-        }
-
-        let ch = arg[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-
     out
-}
-
-fn scan_while(arg: &str, mut index: usize, predicate: impl Fn(char) -> bool) -> usize {
-    while index < arg.len() {
-        let ch = arg[index..].chars().next().unwrap();
-        if !predicate(ch) {
-            break;
-        }
-        index += ch.len_utf8();
-    }
-    index
 }
 
 fn is_contract_token_char(ch: char) -> bool {

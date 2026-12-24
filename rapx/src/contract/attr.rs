@@ -383,22 +383,19 @@ pub(crate) fn expand_compound<'tcx>(
     exprs: &[Expr],
 ) -> Option<Vec<Property<'tcx>>> {
     let compound = lookup(def_id.krate, name, true)?;
-    let mut props = compound
+    compound
         .expand(
             exprs,
             |tag, args| parse_list(tcx, def_id, tag, args),
             |message| {
                 rap_warn!("{message}");
             },
+            |role, e| super::resolve::compound_arg(tcx, def_id, role, e),
         )
         .map_err(|err| {
             rap_warn!("{err}");
         })
-        .ok()?;
-    compound.attach_origin(&mut props, exprs, |role, e| {
-        super::resolve::compound_arg(tcx, def_id, role, e)
-    });
-    Some(props)
+        .ok()
 }
 
 fn register_compounds_from_source(krate: CrateNum, source: &str) -> usize {

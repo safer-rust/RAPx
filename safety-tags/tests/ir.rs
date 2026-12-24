@@ -54,11 +54,15 @@ fn compound_substitutes_nested_operands_and_checks_arity() {
         assert_eq!(args, &[expected]);
         vec![Prop::new_simple(spec::find_spec(tag).unwrap().kind)]
     };
-    assert!(pair.expand(&[], bind, |_| unreachable!()).is_err());
+    let display = |_: &str, expr: &Expr| safety_tags::compound::render_expr_src(expr);
+    assert!(pair.expand(&[], bind, |_| unreachable!(), display).is_err());
     let result = pair
-        .expand(&[parse_quote!(buf), parse_quote!(len)], bind, |msg| {
-            panic!("{msg}")
-        })
+        .expand(
+            &[parse_quote!(buf), parse_quote!(len)],
+            bind,
+            |msg| panic!("{msg}"),
+            display,
+        )
         .unwrap();
     assert_eq!(result.len(), 2);
 
@@ -92,6 +96,7 @@ fn compound_substitutes_nested_operands_and_checks_arity() {
                     vec![Prop::new_simple(K::ValidNum)]
                 },
                 |_| unreachable!(),
+                display,
             )
             .unwrap();
         assert_eq!(result.len(), 1);
@@ -534,12 +539,13 @@ fn compound_reports_expand_one_level_and_skip_omitted_leaves() {
     let mut tags = Registry::builtins().clone();
     tags.register("/// Documentation only.\nPair(p: Ptr, n: Expr) { NonNull(p) && (ValidNum(n + 1 <= 8) || Null(p)) }").unwrap();
     let report = |tag: &str, args: &[Expr]| {
-        let mut props = [Prop::new_simple(K::NonNull)];
-        tags.lookup(tag)
-            .unwrap()
-            .attach_origin(&mut props, args, |_, expr| {
-                safety_tags::compound::render_expr_src(expr)
-            });
+        let spec = tags.lookup(tag).unwrap();
+        let display = |_: &str, expr: &Expr| safety_tags::compound::render_expr_src(expr);
+        let bind = |_: &str, _: &[Expr]| vec![Prop::new_simple(K::NonNull)];
+        let props = spec
+            .expand(args, bind, |msg| panic!("{msg}"), display)
+            .unwrap();
+        assert_eq!(props[0].origin().unwrap().args.len(), args.len());
         props[0].origin().unwrap().meaning.clone().unwrap()
     };
     assert_eq!(
@@ -554,6 +560,48 @@ fn compound_reports_expand_one_level_and_skip_omitted_leaves() {
         report("Pair", &[parse_quote!(slot), parse_quote!(len)]),
         "NonNull(slot) && (ValidNum(len + 1 <= 8) || Null(slot))"
     );
+}
+
+#[test]
+fn compound_omits_only_absent_branches() {
+    let mut tags = Registry::builtins().clone();
+    tags.register("Case(p: Ptr, T: Ty?) { NonNull(p) && (Size(T, 0) || Size(T, 1)) }")
+        .unwrap();
+    let case = tags.lookup("Case").unwrap();
+    let display = |_: &str, expr: &Expr| safety_tags::compound::render_expr_src(expr);
+    let bind = |tag: &str, _: &[Expr]| vec![Prop::new_simple(spec::find_spec(tag).unwrap().kind)];
+    let warn = |msg: String| panic!("{msg}");
+    let args = [parse_quote!(ptr)];
+    let short = case.expand(&args, bind, warn, display).unwrap();
+    assert_eq!(short.len(), 1);
+    assert_eq!(short[0].kind(), Some(K::NonNull));
+    assert_eq!(
+        short[0].origin().unwrap().meaning.as_deref(),
+        Some("NonNull(ptr)")
+    );
+
+    let full = case
+        .expand(&[parse_quote!(ptr), parse_quote!(u8)], bind, warn, display)
+        .unwrap();
+    assert_eq!(full.len(), 2);
+    assert_eq!(full[1].disjuncts().len(), 2);
+    assert!(
+        case.expand(&args, |_, _| Vec::<Prop>::new(), warn, display)
+            .is_err()
+    );
+}
+
+#[test]
+fn compound_rejects_inconsistent_parameter_metadata_before_binding() {
+    let mut case = Registry::builtins().lookup("ValidPtr").unwrap().clone();
+    case.0.param_tys.clear();
+    let result = case.expand(
+        &[parse_quote!(ptr)],
+        |_, _| -> Vec<Prop> { unreachable!() },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+    );
+    assert!(result.is_err());
 }
 
 #[test]

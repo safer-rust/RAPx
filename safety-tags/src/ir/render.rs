@@ -33,48 +33,48 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
             _ => format!("{kind:?}({})", args.join(", ")),
         }
     }
-}
 
-impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
-    pub fn explain_atom(&self, args: Vec<String>) -> (String, String) {
+    fn atom_call(&self, args: &[String], ordinary: impl FnOnce() -> String) -> String {
         let kind = self.kind().expect("atom property");
-        let call = match (kind, args.as_slice()) {
-            (PropertyKind::SubsliceTransmute, [src, dst]) => {
-                format!("{kind:?}([{src}], [{dst}])")
-            }
+        match (kind, args) {
+            (PropertyKind::SubsliceTransmute, [src, dst]) => format!("{kind:?}([{src}], [{dst}])"),
             (PropertyKind::Alive, [ptr, lt]) => {
                 format!("{kind:?}({ptr}, '{})", lt.trim_start_matches('\''))
             }
             (_, []) => format!("{kind:?}()"),
-            _ => self.format_call(&args),
-        };
+            _ => ordinary(),
+        }
+    }
+
+    pub fn explain_atom(&self, args: Vec<String>) -> (String, String) {
+        let kind = self.kind().expect("atom property");
+        let call = self.atom_call(&args, || self.format_call(&args));
+        let args = args.as_slice();
         let meaning = match kind {
             PropertyKind::LoopEntryRangeEq => call.clone(),
             PropertyKind::ValidCString => self
                 .cstr_input(|_| Some(()))
-                .map(|input| crate::spec::render_template(input.mode().meaning(), &args))
+                .map(|input| crate::spec::render_template(input.mode().meaning(), args))
                 .unwrap_or_else(|| "(unresolved contract)".to_string()),
-            PropertyKind::InBound => match (
-                self.args().first().and_then(PropertyArg::expr),
-                args.as_slice(),
-            ) {
-                (Some(ContractExpr::IndexAccess { .. }), [s, i])
-                    if matches!(self.args().first(), Some(PropertyArg::ForEach(_))) =>
-                {
-                    format!("forall index in {i}: index_in_bounds(index, {s}.len())")
+            PropertyKind::InBound => {
+                match (self.args().first().and_then(PropertyArg::expr), args) {
+                    (Some(ContractExpr::IndexAccess { .. }), [s, i])
+                        if matches!(self.args().first(), Some(PropertyArg::ForEach(_))) =>
+                    {
+                        format!("forall index in {i}: index_in_bounds(index, {s}.len())")
+                    }
+                    (Some(ContractExpr::IndexAccess { .. }), [s, i]) => {
+                        format!("index_in_bounds({i}, {s}.len())")
+                    }
+                    (Some(ContractExpr::Place(_)), _) => kind.render_meaning(args),
+                    _ => call.clone(),
                 }
-                (Some(ContractExpr::IndexAccess { .. }), [s, i]) => {
-                    format!("index_in_bounds({i}, {s}.len())")
-                }
-                (Some(ContractExpr::Place(_)), _) => kind.render_meaning(&args),
-                _ => call.clone(),
-            },
-            _ => kind.render_meaning(&args),
+            }
+            _ => kind.render_meaning(args),
         };
         (call, meaning)
     }
-}
-impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
+
     /// Render a numeric conjunction once, retaining each comparison for the explanation.
     pub fn report_args(
         &self,
@@ -266,6 +266,10 @@ impl<T: Copy + Display, D: Copy, R: Copy + Display> Property<T, D, R> {
     }
     /// Keep contract roles on the call. Show only one level of boolean structure.
     pub fn expanded(&self, names: &impl Names<D>) -> (String, String) {
+        self.report(names, false)
+    }
+
+    fn report(&self, names: &impl Names<D>, nested: bool) -> (String, String) {
         let prefix = match self.contract_kind() {
             ContractKind::Precond => "",
             ContractKind::Hazard => "[hazard] ",
@@ -273,32 +277,35 @@ impl<T: Copy + Display, D: Copy, R: Copy + Display> Property<T, D, R> {
             ContractKind::Postcond => "[postcond] ",
         };
         if let Some(origin) = self.origin() {
-            return (
-                format!("{prefix}{}", self.display_for_report(names)),
-                origin.meaning.clone().unwrap_or_default(),
-            );
+            let call = self.display_for_report(names);
+            let meaning = if nested {
+                call.clone()
+            } else {
+                origin.meaning.clone().unwrap_or_default()
+            };
+            return (format!("{prefix}{call}"), meaning);
         }
         let (tag, op, parts) = match self {
             Self::Atom(_) => {
-                let (call, meaning) = self.expanded_atom(names);
+                let (call, meaning) = if nested {
+                    let args = self.rendered_args(names);
+                    let term = self.format_call(&args);
+                    (self.atom_call(&args, || term.clone()), term)
+                } else {
+                    self.expanded_atom(names)
+                };
                 return (format!("{prefix}{call}"), meaning);
             }
             Self::And(a) => ("And", " && ", &a.conjuncts),
             Self::Or(o) => ("Or", " || ", &o.disjuncts),
         };
-        let (calls, terms): (Vec<_>, Vec<_>) = parts
-            .iter()
-            .map(|child| {
-                let (call, body) = child.expanded(names);
-                let term = if child.origin().is_some() || matches!(child, Self::Atom(_)) {
-                    child.display_for_report(names)
-                } else {
-                    format!("({body})")
-                };
-                (call, term)
-            })
-            .unzip();
-        (format!("{tag}({})", calls.join(", ")), terms.join(op))
+        let (calls, terms): (Vec<_>, Vec<_>) =
+            parts.iter().map(|child| child.report(names, true)).unzip();
+        let body = terms.join(op);
+        (
+            format!("{tag}({})", calls.join(", ")),
+            if nested { format!("({body})") } else { body },
+        )
     }
 
     pub fn expanded_atom(&self, names: &impl Names<D>) -> (String, String) {

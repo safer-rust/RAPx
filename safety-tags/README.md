@@ -463,6 +463,9 @@ precede optional ones. The return type is always boolean. You may omit
 Use `?` to omit an argument from nested calls, or `= 1` to supply a value.
 Only trailing `Expr` parameters accept defaults, which must be unsuffixed
 nonnegative integer literals. An explicit zero overrides the default.
+If every leaf in a group is omitted, the group disappears from both the
+obligations and the report. A leaf that reaches the binder must produce at
+least one property. An empty binding returns an error.
 
 A body may start with immutable `let` bindings followed by one boolean
 expression. Each binding can use parameters and earlier bindings. Names
@@ -486,12 +489,17 @@ ValidPtr(p: Ptr, T: Ty?, n: Expr = 1) -> bool {
 The macro builds the boolean tree and records positional parameter references
 at compile time. The registry loads those definitions directly. Expressions
 inside arguments, such as `layout.size()`, are parsed and bound when the
-compound expands. The public `compound::STD_PROPERTIES` constant exposes the
+compound expands. RAPx uses `spec.expand(args, bind, warn, display)` to bind each leaf
+and render its definition from the same operands. An omitted default appears
+in the definition while the displayed call keeps its original arguments.
+The public `compound::STD_PROPERTIES` constant exposes the
 generated source text for tooling.
 
 Both the macro and the runtime parser store the resolved declaration in
 `CompoundSpec(Declaration<String>)`. Field reads such as `spec.params` and
-calls such as `spec.expand(...)` work directly on the wrapper. If you previously
+calls to `spec.expand` work directly on the wrapper. Callers upgrading from
+0.8.82 pass a fourth argument, `display(role, expr)`, to format each supplied
+operand. The returned properties already carry their origin. If you previously
 constructed or destructured `CompoundSpec { ... }`, use
 `CompoundSpec(Declaration { ... })` with both names imported from
 `safety_tags::compound`. Set `defaults: vec![]` for declarations
