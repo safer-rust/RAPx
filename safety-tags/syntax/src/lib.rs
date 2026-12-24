@@ -1,6 +1,7 @@
 //! Grammar shared by the procedural macros and the runtime contract loader.
 //! The host resolves address comparisons against its own predicate catalog.
 use quote::ToTokens;
+use syn::visit_mut::{self, VisitMut};
 use syn::{Expr, Ident, Lit, Token, ext::IdentExt, parse::ParseStream};
 
 pub enum Head {
@@ -58,6 +59,8 @@ pub struct Declaration<T> {
     pub param_tys: Vec<String>,
     /// Number of leading required parameters; the rest are optional.
     pub required: usize,
+    /// Unsuffixed integer defaults for the final Expr parameters, in order.
+    pub defaults: Vec<u128>,
     pub body: CompoundBody<T>,
     pub doc: Vec<String>,
 }
@@ -91,6 +94,7 @@ pub fn parse<T>(
         let mut params = Vec::new();
         let mut param_tys = Vec::new();
         let mut required = 0;
+        let mut defaults = Vec::new();
         while !args.is_empty() {
             let param = args.call(Ident::parse_any)?;
             if params.contains(&param.to_string()) {
@@ -108,7 +112,29 @@ pub fn parse<T>(
             } else {
                 String::new()
             };
-            if args.parse::<Option<Token![?]>>()?.is_none() {
+            if args.parse::<Option<Token![=]>>()?.is_some() {
+                if ty != "Expr" {
+                    return Err(syn::Error::new(
+                        param.span(),
+                        "only Expr parameters accept integer defaults",
+                    ));
+                }
+                let value = args.parse::<syn::LitInt>()?;
+                if !value.suffix().is_empty() {
+                    return Err(syn::Error::new(
+                        value.span(),
+                        "expected an unsuffixed integer default",
+                    ));
+                }
+                defaults.push(value.base10_parse()?);
+            } else if args.parse::<Option<Token![?]>>()?.is_some() {
+                if !defaults.is_empty() {
+                    return Err(syn::Error::new(
+                        param.span(),
+                        "default parameters must come last",
+                    ));
+                }
+            } else {
                 if required != params.len() {
                     return Err(syn::Error::new(
                         param.span(),
@@ -123,9 +149,16 @@ pub fn parse<T>(
                 args.parse::<Token![,]>()?;
             }
         }
+        if input.parse::<Option<Token![->]>>()?.is_some() {
+            let output = input.parse::<Ident>()?;
+            if output != "bool" {
+                return Err(syn::Error::new(output.span(), "expected bool return type"));
+            }
+        }
         let block;
         syn::braced!(block in input);
-        let body = parse_body(&block.parse::<Expr>()?, &params, &resolve)?;
+        let expr = parse_block(&block, &params)?;
+        let body = parse_body(&expr, &params, &resolve)?;
         if !block.is_empty() {
             return Err(block.error("expected a single predicate"));
         }
@@ -134,11 +167,90 @@ pub fn parse<T>(
             params,
             param_tys,
             required,
+            defaults,
             body,
             doc,
         });
     }
     Ok(specs)
+}
+
+/// Expand local bindings in declaration order, before splitting the Boolean tree.
+pub fn parse_block(input: ParseStream, params: &[String]) -> syn::Result<Expr> {
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    while input.peek(Token![let]) {
+        input.parse::<Token![let]>()?;
+        let id = input.parse::<Ident>()?;
+        let name = id.to_string();
+        if params.contains(&name) || names.contains(&name) {
+            return Err(syn::Error::new(id.span(), "duplicate predicate binding"));
+        }
+        input.parse::<Token![=]>()?;
+        names.push(name);
+        values.push(input.parse::<Expr>()?);
+        input.parse::<Token![;]>()?;
+    }
+    let mut result = input.parse::<Expr>()?;
+    if !names.is_empty() {
+        for i in 0..values.len() {
+            let (prior, current) = values.split_at_mut(i);
+            substitute(&mut current[0], &names, prior)?;
+        }
+        substitute(&mut result, &names, &values)?;
+    }
+    Ok(result)
+}
+
+/// Replace only operand names. A replacement belongs to the enclosing scope,
+/// so never visit it again or rewrite the names of called functions.
+pub fn substitute(expr: &mut Expr, names: &[String], values: &[Expr]) -> syn::Result<()> {
+    struct Subst<'a> {
+        names: &'a [String],
+        values: &'a [Expr],
+        error: Option<syn::Error>,
+    }
+    impl VisitMut for Subst<'_> {
+        fn visit_expr_mut(&mut self, node: &mut Expr) {
+            if let Expr::Path(path) = node
+                && let Some(id) = path.path.get_ident()
+                && let Some(i) = self.names.iter().position(|n| id == n)
+            {
+                match self.values.get(i) {
+                    Some(value) => {
+                        // Compound arguments make a token round trip before binding.
+                        *node = match value {
+                            Expr::Binary(_) | Expr::Unary(_) | Expr::If(_) | Expr::Cast(_) => {
+                                syn::parse_quote!((#value))
+                            }
+                            _ => value.clone(),
+                        };
+                    }
+                    None => {
+                        self.error = Some(syn::Error::new(
+                            id.span(),
+                            format!("unbound predicate operand `{id}`"),
+                        ))
+                    }
+                }
+                return;
+            }
+            if let Expr::Call(call) = node {
+                for arg in &mut call.args {
+                    self.visit_expr_mut(arg);
+                }
+                return;
+            }
+            visit_mut::visit_expr_mut(self, node);
+        }
+    }
+    let mut subst = Subst {
+        names,
+        values,
+        error: None,
+    };
+    subst.visit_expr_mut(expr);
+    subst.error.map_or(Ok(()), Err)
 }
 
 fn parse_body<T>(
@@ -196,6 +308,41 @@ fn call(expr: &Expr) -> Option<(&syn::Ident, &syn::ExprCall)> {
     Some((path.path.get_ident()?, c))
 }
 
+/// A memory query retains its pointer operand through binding and rebinding.
+/// Allocation identifiers never become integer terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryOp {
+    Addr,
+    Alive,
+    Base,
+    Size,
+    End,
+}
+
+impl MemoryOp {
+    pub fn parse(expr: &Expr) -> Option<(Self, &Expr)> {
+        let (name, outer) = call(expr)?;
+        if outer.args.len() != 1 {
+            return None;
+        }
+        if name == "addr" {
+            return Some((Self::Addr, &outer.args[0]));
+        }
+        let (allocation, inner) = call(&outer.args[0])?;
+        if allocation != "allocation" || inner.args.len() != 1 {
+            return None;
+        }
+        let op = match name.to_string().as_str() {
+            "alive" => Self::Alive,
+            "base" => Self::Base,
+            "size" => Self::Size,
+            "end" => Self::End,
+            _ => return None,
+        };
+        Some((op, &inner.args[0]))
+    }
+}
+
 pub fn memory_args(expr: &Expr) -> Option<Vec<&Expr>> {
     let (name, c) = call(expr)?;
     (name == "mem").then(|| c.args.iter().collect())
@@ -205,7 +352,18 @@ pub fn reject_bare_operation(expr: &Expr) -> syn::Result<()> {
     if let Some((name, _)) = call(expr)
         && matches!(
             name.to_string().as_str(),
-            "mem" | "addr" | "align_of" | "size_of" | "len" | "iter" | "unwrap_if_some" | "deref"
+            "mem"
+                | "addr"
+                | "allocation"
+                | "base"
+                | "size"
+                | "end"
+                | "align_of"
+                | "size_of"
+                | "len"
+                | "iter"
+                | "unwrap_if_some"
+                | "deref"
         )
     {
         return Err(syn::Error::new(
@@ -220,6 +378,20 @@ pub fn reject_bare_operation(expr: &Expr) -> syn::Result<()> {
 /// use the same operand binder as an explicit ValidNum call.
 pub fn inline_comparison(expr: &Expr) -> syn::Result<Option<(Head, Vec<Expr>)>> {
     let expr = unparen(expr);
+    if let Some((name, _)) = call(expr)
+        && name == "alive"
+    {
+        if MemoryOp::parse(expr).is_none() {
+            return Err(syn::Error::new_spanned(
+                expr,
+                "expected alive(allocation(p))",
+            ));
+        }
+        return Ok(Some((
+            Head::Tag("ValidNum".into()),
+            vec![syn::parse_quote!(#expr == 1)],
+        )));
+    }
     let Expr::Binary(binary) = expr else {
         return Ok(None);
     };
@@ -266,6 +438,15 @@ pub fn inline_comparison(expr: &Expr) -> syn::Result<Option<(Head, Vec<Expr>)>> 
         }
         return Ok(property("ValidNum", vec![expr.clone()]));
     };
+    if alignment.is_none()
+        && addr.args.len() == 1
+        && (matches!(
+            binary.op,
+            syn::BinOp::Lt(_) | syn::BinOp::Le(_) | syn::BinOp::Gt(_) | syn::BinOp::Ge(_)
+        ) || MemoryOp::parse(&binary.right).is_some())
+    {
+        return Ok(property("ValidNum", vec![expr.clone()]));
+    }
     let unsupported = || syn::Error::new(name.span(), "no matching address predicate");
     let Expr::Lit(syn::ExprLit {
         lit: Lit::Int(n), ..

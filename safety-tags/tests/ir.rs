@@ -61,6 +61,41 @@ fn compound_substitutes_nested_operands_and_checks_arity() {
         })
         .unwrap();
     assert_eq!(result.len(), 2);
+
+    registry
+        .register(
+            "Span(n: Expr, extra: Expr = 1, width: Expr = 4) -> bool {
+                let count = n + extra;
+                let bytes = count * width;
+                bytes <= 32
+            }",
+        )
+        .unwrap();
+    let span = registry.checked("Span").unwrap().unwrap();
+    for (args, expected) in [
+        (vec![parse_quote!(len)], parse_quote!(((len + 1) * 4) <= 32)),
+        (
+            vec![parse_quote!(len), parse_quote!(0)],
+            parse_quote!(((len + 0) * 4) <= 32),
+        ),
+        (
+            vec![parse_quote!(len), parse_quote!(2), parse_quote!(8)],
+            parse_quote!(((len + 2) * 8) <= 32),
+        ),
+    ] {
+        let result = span
+            .expand(
+                &args,
+                |tag, operands| {
+                    assert_eq!(tag, "ValidNum");
+                    assert_eq!(operands, std::slice::from_ref(&expected));
+                    vec![Prop::new_simple(K::ValidNum)]
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(result.len(), 1);
+    }
 }
 
 #[test]
@@ -513,7 +548,7 @@ fn compound_reports_expand_one_level_and_skip_omitted_leaves() {
     );
     assert_eq!(
         report("ValidPtr", &[parse_quote!(src), parse_quote!(T)]),
-        "NonNull(src) && (Size(T, 0) || Deref(src, T))"
+        "NonNull(src) && (Size(T, 0) || Deref(src, T, 1))"
     );
     assert_eq!(
         report("Pair", &[parse_quote!(slot), parse_quote!(len)]),

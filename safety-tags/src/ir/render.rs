@@ -204,6 +204,17 @@ impl<T: Display, D> ContractExpr<T, D> {
                 show(then_expr),
                 show(else_expr)
             ),
+            Memory { op, ptr } => {
+                use crate::expression::MemoryOp::*;
+                let p = show(ptr);
+                match op {
+                    Addr => format!("addr({p})"),
+                    Alive => format!("alive(allocation({p}))"),
+                    Base => format!("base(allocation({p}))"),
+                    Size => format!("size(allocation({p}))"),
+                    End => format!("end(allocation({p}))"),
+                }
+            }
             StrongRefCount { ptr, field_path } => {
                 format!("strong_ref_count({}, {})", show(ptr), field_path.join("."))
             }

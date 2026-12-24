@@ -25,6 +25,7 @@ use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{Region, TyKind},
 };
+use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
 use safety_tags::spec::{Alive, Allocated, Init};
 use z3::{
@@ -494,7 +495,8 @@ impl PropertyChecker {
             value
         };
 
-        if value.provenance_alloc_id().is_some_and(|id| {
+        let allocation = vm_state.allocation(&value);
+        if allocation.is_some_and(|id| {
             let root = vm_state.root_alloc(id);
             vm_state.alloc(root).drop_may_free
                 && !vm_state.has_available_transfer(root)
@@ -531,7 +533,7 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        let Some(alloc_id) = value.provenance_alloc_id() else {
+        let Some(alloc_id) = allocation else {
             if value.facts.dangling {
                 return CheckResult::Failed;
             }
@@ -553,7 +555,8 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
-        if vm_state.allocation_is_dead(alloc_id) {
+        let storage_live = vm_state.alive(alloc_id);
+        if !storage_live {
             if !vm_state.is_maybe_uninit_ptr(&value, alloc_id) {
                 let is_param_ref = vm_state.resolve_origin(&value).is_some_and(|origin| {
                     origin.local.as_usize() <= vm_state.frame_body().arg_count
@@ -652,54 +655,14 @@ impl PropertyChecker {
             }
         }
 
-        let base = vm_state.allocation_base(alloc_id).clone();
-        let size = vm_state.allocation_size(alloc_id).clone();
-
         let access = vm_state.access_bytes(&value, required_ty, count);
 
-        // A field-offset pointer (`byte_add(offset_of!())`) is allocated within
-        // the *field* it addresses: the accessed range must fit in the field's
-        // own size.  "The field lies inside its container" is a layout
-        // invariant that needs no proof here (and the container's generic
-        // layout may be unknown, e.g. `Option<T>`).
-        if value
-            .provenance
-            .as_ref()
-            .is_some_and(|prov| matches!(prov.offset_kind, Some(OffsetKind::Field)))
-        {
-            let field_size = mir_utils::pointee_ty(value.ty)
-                .map(|ty| vm_state.size_sym_read(ty))
-                .unwrap_or_else(|| vm_state.int(1));
+        if let Some(size) = Self::field_size(vm_state, &value) {
             let solver = Solver::new();
-            solver.push();
             vm_state.assert_all(&solver);
-            solver.assert(
-                &Allocated::covers(
-                    vm_state,
-                    &vm_state.int(0),
-                    &field_size,
-                    &vm_state.int(0),
-                    &access,
-                )
-                .not(),
-            );
-            let r = match crate::solver::check(&solver) {
-                SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => CheckResult::Failed,
-                _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-            };
-            solver.pop(1).expect("solver scope was pushed");
-            return r;
-        }
-
-        // Unknown extent cannot establish coverage of the requested range.
-        // Falling through with the sentinel as a numeric bound is also unsound.
-        if vm_state.alloc(alloc_id).has_unbounded_size() {
-            return if vm_state.has_bounded_range(alloc_id, &value.z3_term, &access) {
-                CheckResult::ProvedBySmt
-            } else {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            };
+            let zero = vm_state.int(0);
+            let covered = Allocated::covers(vm_state, &zero, &size, &zero, &access);
+            return self.smt_check(&solver, &covered.not());
         }
 
         if let (Some(off), Some(size_val), Some(access_val)) = (
@@ -707,7 +670,7 @@ impl PropertyChecker {
                 .provenance
                 .as_ref()
                 .and_then(|p| p.offset.simplify().as_u64()),
-            size.as_u64(),
+            vm_state.size(alloc_id).and_then(Int::as_u64),
             access.as_u64(),
         ) {
             if !Allocated::covers_at(size_val, off, access_val) {
@@ -716,74 +679,29 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        // Generic element type: both size and access use max(1) fallback,
-        // making the check about element counts. When the pointer's offset
-        // cannot be determined concretely, the byte-level inequality
-        // "offset + count <= total_len" relies on facts (split_at, etc.)
-        // that may not be in path conditions. Fall back to Unknown rather
-        // than Failed for generic-element allocations.
-        let alloc_elem_is_generic = vm_state
-            .alloc(alloc_id)
-            .element_ty
-            .as_ty()
-            .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)));
-        let elem_size = vm_state.generic_elem_size(alloc_id);
-        if alloc_elem_is_generic && !size.as_u64().is_some() && !access.as_u64().is_some() {
-            return Self::allocation_covers_access(
-                vm_state,
-                &value,
-                &access,
-                &base,
-                &size,
-                CheckResult::Unknown(UnknownReason::Unimplemented),
-                elem_size.as_ref(),
-            );
-        }
-
-        Self::allocation_covers_access(
-            vm_state,
-            &value,
-            &access,
-            &base,
-            &size,
-            CheckResult::Failed,
-            elem_size.as_ref(),
-        )
-    }
-
-    /// Prove that `value + access` fits within `[base, base + size)`.
-    ///
-    /// `on_sat` is the result when the overflow is satisfiable: `Failed` for
-    /// concrete sizes, `Unknown` for generic-element allocations whose byte
-    /// layout cannot be resolved.  `elem_size`, when present, is the *generic*
-    /// element-size term: the check is then discharged by a case split on `S = 0`
-    /// (ZST) vs `S ≥ 1` (non-ZST) rather than a single nonlinear query.
-    fn allocation_covers_access<'tcx>(
-        vm_state: &VmExecutor<'tcx>,
-        value: &VmValue<'tcx>,
-        access: &Int,
-        base: &Int,
-        size: &Int,
-        on_sat: CheckResult,
-        elem_size: Option<&Int>,
-    ) -> CheckResult {
-        let negated = Allocated::covers(vm_state, base, size, &value.z3_term, access).not();
-
-        if let Some(s) = elem_size {
-            return Self::smt_check_size_split(vm_state, s, &negated, on_sat);
-        }
-
-        let solver = Solver::new();
-        solver.push();
-        vm_state.assert_all(&solver);
-        solver.assert(&negated);
-        let r = match crate::solver::check(&solver) {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => on_sat,
-            _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
+        // Unknown extent cannot establish coverage of the requested range.
+        // Falling through with the sentinel as a numeric bound is also unsound.
+        let coverage = if storage_live {
+            Allocated::check(vm_state, &value, &access)
+        } else {
+            // The MaybeUninit and parameter exceptions above establish the
+            // lifetime separately. They still require a spatial proof.
+            Allocated::range(vm_state, &value, &access)
         };
-        solver.pop(1).expect("solver scope was pushed");
-        r
+        let Some(covered) = coverage else {
+            return if vm_state.has_bounded_range(alloc_id, &value.z3_term, &access) {
+                CheckResult::ProvedBySmt
+            } else {
+                CheckResult::Unknown(UnknownReason::Unimplemented)
+            };
+        };
+
+        let negated = covered.not();
+        Self::check_byte_range(vm_state, alloc_id, &access, &negated, || {
+            let solver = Solver::new();
+            vm_state.assert_all(&solver);
+            solver
+        })
     }
 
     pub(super) fn check_init<'tcx>(
@@ -868,14 +786,14 @@ impl PropertyChecker {
         {
             return CheckResult::Failed;
         }
-        if let Some(id) = value.provenance_alloc_id() {
+        if let Some(id) = vm_state.allocation(&value) {
             rap_debug!(
                 "check_init: alloc={} init_set={} access={:?}",
                 id.0,
                 vm_state.content(id).facts.init,
                 access.as_u64()
             );
-            if vm_state.allocation_is_dead(id) {
+            if !vm_state.alive(id) {
                 // `assume_init_drop` (and other MaybeUninit drop/read ops)
                 // legitimately consume an initialized element from storage that
                 // may be going out of scope; the `Init` requirement concerns
@@ -894,10 +812,8 @@ impl PropertyChecker {
                     if prov.offset.simplify().as_u64() == Some(0)
                         && let Some((ty, len)) = &vm_state.content(id).copied_prefix
                         && *ty == vm_state.tcx.types.u8
-                        && vm_state.path_implies(&z3::ast::Bool::and(&[
-                            &count.ge(&vm_state.int(0)),
-                            &access.le(len),
-                        ]))
+                        && vm_state
+                            .path_implies(&Init::copied_bytes(vm_state, &count, &access, len))
                     {
                         return CheckResult::ProvedByRule;
                     }
@@ -910,14 +826,14 @@ impl PropertyChecker {
                 .is_some_and(Self::ty_is_maybe_uninit);
             if backing_maybe_uninit
                 && let Some(prov) = &value.provenance
-                && prov.offset.simplify().as_u64() == Some(0)
-                && vm_state.content(id).facts.written_pointee_ty.is_some()
-                && vm_state.content(id).facts.written_pointee_ty
-                    == requested_ty.or_else(|| mir_utils::pointee_ty(value.ty))
+                && Init::written_object(
+                    prov.offset.simplify().as_u64(),
+                    vm_state.content(id).facts.written_pointee_ty,
+                    requested_ty.or_else(|| mir_utils::pointee_ty(value.ty)),
+                )
+                && vm_state.path_implies(&count.le(&vm_state.int(1)))
             {
-                if vm_state.path_implies(&count.le(&vm_state.int(1))) {
-                    return CheckResult::ProvedByRule;
-                }
+                return CheckResult::ProvedByRule;
             }
             let requires_field_evidence = vm_state.init_requires_field_evidence(id, requested_ty);
             if let Some(access_val) = access.as_u64()
@@ -941,8 +857,11 @@ impl PropertyChecker {
                     return CheckResult::ProvedByRule;
                 }
             }
-            if vm_state.content(id).facts.init && !backing_maybe_uninit && !requires_field_evidence
-            {
+            if Init::whole(
+                vm_state.content(id).facts.init,
+                backing_maybe_uninit,
+                requires_field_evidence,
+            ) {
                 let size = vm_state.allocation_size(id);
                 if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
                     // `size_val == 0` means the element type is generic
@@ -1104,11 +1023,11 @@ impl PropertyChecker {
             return CheckResult::Failed;
         }
         // Non-nullness and initialization do not establish a live allocation.
-        let Some(id) = value.provenance_alloc_id() else {
+        let Some(id) = vm_state.allocation(&value) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
-        if vm_state.allocation_is_dead(id) {
+        if !vm_state.alive(id) {
             if let Some(origin) = vm_state.resolve_origin(&value) {
                 let is_param = origin.local.as_usize() <= vm_state.frame_body().arg_count
                     && origin.local != Local::from_usize(0);

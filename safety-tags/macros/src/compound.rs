@@ -19,6 +19,7 @@ pub fn catalog(source: TokenStream) -> Result<TokenStream> {
             params,
             param_tys,
             required,
+            defaults,
             doc,
             body,
         } = d;
@@ -29,6 +30,7 @@ pub fn catalog(source: TokenStream) -> Result<TokenStream> {
                 params: vec![#(#params.into()),*],
                 param_tys: vec![#(#param_tys.into()),*],
                 required: #required,
+                defaults: vec![#(#defaults),*],
                 doc: vec![#(#doc.into()),*],
                 body: #body,
             })

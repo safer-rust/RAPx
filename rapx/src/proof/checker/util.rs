@@ -14,9 +14,9 @@ use crate::contract::{
 use crate::def_ids::type_ids;
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::def_use::PlaceKey;
+use crate::util::{def_use::PlaceKey, mir_utils};
 use crate::vm::query_context::QueryContext;
-use crate::vm::state::{VmExecutor, VmValue};
+use crate::vm::state::{AllocId, OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{
     mir::{Operand, Rvalue, StatementKind},
     ty::{GenericArg, GenericArgKind, Ty, TyKind},
@@ -70,6 +70,7 @@ fn expr_has_absent_variant<'tcx>(
         ContractExpr::Len(inner, _)
         | ContractExpr::IsEmpty(inner, _)
         | ContractExpr::Unary { expr: inner, .. }
+        | ContractExpr::Memory { ptr: inner, .. }
         | ContractExpr::StrongRefCount { ptr: inner, .. }
         | ContractExpr::RcOwnerCount { ptr: inner, .. } => {
             expr_has_absent_variant(vm, query, inner, cache)
@@ -169,6 +170,54 @@ impl PropertyChecker {
 
     pub(super) fn smt_check(&self, solver: &Solver, condition: &Bool) -> CheckResult {
         crate::proof::query::check_negated(solver, condition)
+    }
+
+    /// A field is contained in its enclosing layout even when the container
+    /// size is unknown. Check the access against the field's own extent.
+    pub(super) fn field_size<'tcx>(vm: &VmExecutor<'tcx>, value: &VmValue<'tcx>) -> Option<Int> {
+        if !matches!(
+            value.provenance.as_ref()?.offset_kind,
+            Some(OffsetKind::Field)
+        ) {
+            return None;
+        }
+        Some(
+            mir_utils::pointee_ty(value.ty)
+                .map(|ty| vm.size_sym_read(ty))
+                .unwrap_or_else(|| vm.int(1)),
+        )
+    }
+
+    /// Both Allocated and InBound use the same layout case split. The caller
+    /// supplies the ordinary solver so index-specific constraints stay local.
+    pub(super) fn check_byte_range(
+        vm: &VmExecutor<'_>,
+        id: AllocId,
+        access: &Int,
+        negated: &Bool,
+        ordinary_solver: impl FnOnce() -> Solver,
+    ) -> CheckResult {
+        let alloc = vm.alloc(id);
+        // Missing layout facts can make a generic byte inequality satisfiable
+        // without establishing a concrete counterexample.
+        let on_sat = if alloc
+            .element_ty
+            .as_ty()
+            .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)))
+            && alloc.size.as_u64().is_none()
+            && access.as_u64().is_none()
+        {
+            CheckResult::Unknown(UnknownReason::Unimplemented)
+        } else {
+            CheckResult::Failed
+        };
+        if let Some(width) = vm.generic_elem_size(id) {
+            return Self::smt_check_size_split(vm, &width, negated, on_sat);
+        }
+        match crate::proof::query::check_negated(&ordinary_solver(), negated) {
+            CheckResult::Failed => on_sat,
+            result => result,
+        }
     }
 
     /// Prove `goal_negated` is unsatisfiable under a case split on a *generic*

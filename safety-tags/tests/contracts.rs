@@ -257,6 +257,10 @@ fn operations_are_operands_and_only_comparisons_are_predicates() {
     for op in [
         "mem(x)",
         "addr(p)",
+        "allocation(p)",
+        "base(allocation(p))",
+        "size(allocation(p))",
+        "end(allocation(p))",
         "iter(items)",
         "unwrap_if_some(p)",
         "align_of(T)",

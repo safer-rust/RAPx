@@ -1,4 +1,4 @@
-use super::{Opened, Unreachable, Unwrap, ValidNum};
+use super::{Opened, Unreachable, ValidNum};
 use crate::formula::Logic;
 
 impl ValidNum {
@@ -22,11 +22,5 @@ impl Unreachable {
         D::Bool: std::ops::Not<Output = D::Bool>,
     {
         !d.truth()
-    }
-}
-
-impl Unwrap {
-    pub fn matches<D: Logic>(d: &D, actual: &D::Int, expected: &D::Int) -> D::Bool {
-        d.equal(actual, expected)
     }
 }

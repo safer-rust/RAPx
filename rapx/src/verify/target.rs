@@ -380,7 +380,9 @@ fn rebind_expr<'tcx>(
             let b = rebind_expr(rhs, args, callee_args, body);
             a && b
         }
-        ContractExpr::Unary { expr, .. } => rebind_expr(expr, args, callee_args, body),
+        ContractExpr::Memory { ptr: expr, .. } | ContractExpr::Unary { expr, .. } => {
+            rebind_expr(expr, args, callee_args, body)
+        }
         ContractExpr::If {
             cond,
             then_expr,

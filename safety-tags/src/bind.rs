@@ -88,6 +88,10 @@ pub trait Numbers<T: Copy, D: Copy> {
             Term::SizeOf(id) => C::SizeOf(self.ty(id)?),
             Term::AlignOf(id) => C::AlignOf(self.ty(id)?),
             Term::Len(e) => C::Len(bind(e)?, self.method(e, "len")),
+            Term::Memory(op, ptr) => C::Memory {
+                op,
+                ptr: Box::new(self.place(ptr)?),
+            },
             Term::StrongRefCount(ptr, field_path) => C::StrongRefCount {
                 ptr: bind(ptr)?,
                 field_path,

@@ -1,5 +1,6 @@
-use super::{InBound, IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset};
-use crate::formula::{Logic, byte_len};
+use super::{InBound, IndexInBound, IndicesDisjoint, NonOverlap};
+use crate::formula::{Logic, MemoryLogic, byte_len};
+use safety_tags_macros::formula;
 
 /// A resolved slice index. Bounds are unsigned and ends are exclusive.
 /// An omitted end denotes the slice length, including for a full slice.
@@ -22,26 +23,6 @@ impl InBound {
         }
     }
 
-    /// `InBound(slice, index)` for one usize index.
-    pub fn index<D: Logic>(d: &D, index: &D::Int, len: &D::Int) -> D::Bool {
-        d.less(index, len)
-    }
-
-    /// `InBound(slice, start..end)` permits an empty range at the end.
-    pub fn range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
-        d.at_most(start, end) & Self::prefix(d, end, len)
-    }
-
-    /// A range with an implicit start, or an access beginning at a field base.
-    pub fn prefix<D: Logic>(d: &D, end: &D::Int, len: &D::Int) -> D::Bool {
-        d.at_most(end, len)
-    }
-
-    /// Inclusive ranges and single elements normalized to nonempty half-open spans.
-    pub fn nonempty_range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
-        d.less(start, end) & Self::prefix(d, end, len)
-    }
-
     /// The full interval traversed by a pointer must fit inside [base, base + size].
     /// The caller resolves the direction and the extent in bytes or elements.
     pub fn within<D: Logic>(
@@ -52,38 +33,40 @@ impl InBound {
         extent: &D::Int,
         backward: bool,
     ) -> D::Bool {
-        let limit = d.add(base, size);
-        if backward {
-            d.at_most(base, &d.sub(pointer, extent)) & d.at_most(pointer, &limit)
-        } else {
-            d.at_most(base, pointer) & d.at_most(&d.add(pointer, extent), &limit)
-        }
+        Self::between(d, base, &d.add(base, size), pointer, extent, backward)
     }
-}
 
-impl SliceOffset {
-    /// Constrain abstract selections in elements, including zero-sized elements.
-    pub fn within<D: Logic>(
+    /// Spatial check only. A missing endpoint requires independent range evidence.
+    pub fn movement<D: MemoryLogic>(
         d: &D,
-        start: &D::Int,
-        len: Option<&D::Int>,
-        limit: &D::Int,
-    ) -> D::Bool {
-        let zero = d.zero();
-        d.at_most(&zero, start)
-            & match len {
-                Some(n) => d.at_most(&zero, n) & d.at_most(&d.add(start, n), limit),
-                None => d.less(start, limit),
-            }
+        p: &D::Ptr,
+        extent: &D::Int,
+        backward: bool,
+    ) -> Option<D::Bool> {
+        let a = d.allocation(p)?;
+        Some(Self::between(
+            d,
+            d.base(a),
+            &d.end(a)?,
+            d.addr(p),
+            extent,
+            backward,
+        ))
     }
-    /// Slice results must preserve metadata as well as the selected address.
-    pub fn matches<D: Logic>(
+
+    fn between<D: Logic>(
         d: &D,
-        actual: &D::Int,
-        expected: &D::Int,
-        lengths: Option<(&D::Int, &D::Int)>,
+        base: &D::Int,
+        end: &D::Int,
+        pointer: &D::Int,
+        extent: &D::Int,
+        backward: bool,
     ) -> D::Bool {
-        d.equal(actual, expected) & lengths.map_or_else(|| d.truth(), |(a, b)| d.equal(a, b))
+        if backward {
+            Self::backward(d, base, end, pointer, extent)
+        } else {
+            Self::forward(d, base, end, pointer, extent)
+        }
     }
 }
 
@@ -124,36 +107,11 @@ impl IndicesDisjoint {
     }
 }
 
-impl IndicesInBound {
-    /// The host expands or quantifies the element checks over this prefix.
-    pub fn prefix<D: Logic>(d: &D, n: &D::Int, capacity: &D::Int) -> D::Bool {
-        d.at_most(&d.zero(), n) & d.at_most(n, capacity)
-    }
-    pub fn member<D: Logic>(d: &D, index: &D::Int, n: &D::Int) -> D::Bool {
-        d.at_most(&d.zero(), index) & d.less(index, n)
-    }
-}
-
 impl NonOverlap {
     /// Different known root allocations are disjoint. An unknown root or two
     /// views of the same root require a range proof.
     pub fn distinct_roots<T: Eq>(left: Option<T>, right: Option<T>) -> bool {
         matches!((left, right), (Some(a), Some(b)) if a != b)
-    }
-
-    /// `NonOverlap` for two memory regions. Empty and adjacent regions are disjoint.
-    pub fn regions<D: Logic>(
-        d: &D,
-        left: &D::Int,
-        left_bytes: &D::Int,
-        right: &D::Int,
-        right_bytes: &D::Int,
-    ) -> D::Bool {
-        let zero = d.zero();
-        d.at_most(left_bytes, &zero)
-            | d.at_most(right_bytes, &zero)
-            | d.at_most(&d.add(left, left_bytes), right)
-            | d.at_most(&d.add(right, right_bytes), left)
     }
 
     /// `NonOverlap(a, b, T, count)` uses the same extent for both pointers.
@@ -177,9 +135,9 @@ impl NonOverlap {
         right: (&D::Int, Option<&D::Int>),
     ) -> D::Bool {
         match (left.1, right.1) {
-            (Some(b), Some(e)) => d.less(left.0, e) & d.less(right.0, b),
-            (Some(b), None) => d.less(right.0, b),
-            (None, Some(e)) => d.less(left.0, e),
+            (Some(b), Some(e)) => formula!(d, left.0 < e && right.0 < b),
+            (Some(b), None) => formula!(d, right.0 < b),
+            (None, Some(e)) => formula!(d, left.0 < e),
             (None, None) => d.truth(),
         }
     }

@@ -76,3 +76,40 @@ unsafe impl Different for u8 {
         &0
     }
 }
+
+pub unsafe trait Short<T> {
+    #[rapx::requires(InBound(slice, self))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
+    unsafe fn short(self, slice: &[T]) -> *const [T];
+}
+#[rapx::verify]
+unsafe impl<T> Short<T> for Range<usize> {
+    unsafe fn short(self, slice: &[T]) -> *const [T] {
+        unsafe { ptr::slice_from_raw_parts(slice.as_ptr().add(self.start), 0) }
+    }
+}
+pub unsafe trait Shift<T> {
+    #[rapx::requires(InBound(slice, self))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
+    unsafe fn shifted(self, slice: &[T]) -> *const [T];
+}
+#[rapx::verify]
+unsafe impl<T> Shift<T> for Range<usize> {
+    unsafe fn shifted(self, slice: &[T]) -> *const [T] {
+        ptr::slice_from_raw_parts(slice.as_ptr(), self.end - self.start)
+    }
+}
+unsafe extern "Rust" {
+    fn unknown_length() -> usize;
+}
+pub unsafe trait Opaque<T> {
+    #[rapx::requires(InBound(slice, self))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
+    unsafe fn opaque(self, slice: &[T]) -> *const [T];
+}
+#[rapx::verify]
+unsafe impl<T> Opaque<T> for Range<usize> {
+    unsafe fn opaque(self, slice: &[T]) -> *const [T] {
+        unsafe { ptr::slice_from_raw_parts(slice.as_ptr().add(self.start), unknown_length()) }
+    }
+}

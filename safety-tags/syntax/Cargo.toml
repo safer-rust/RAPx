@@ -8,5 +8,5 @@ description = "Shared compound predicate grammar for safety-tags and its procedu
 repository = "https://github.com/safer-rust/RAPx"
 
 [dependencies]
-syn = { version = "2", features = ["full"] }
+syn = { version = "2", features = ["full", "visit-mut"] }
 quote = "1"

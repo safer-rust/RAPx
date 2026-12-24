@@ -11,6 +11,7 @@ use rustc_middle::{
     mir::{Local, Operand, Place, TerminatorKind},
     ty::{GenericArgKind, Ty, TyKind},
 };
+use safety_tags::formula::MemoryLogic;
 use z3::ast::{Ast, Int};
 
 use crate::vm::state::{VmExecutor, VmValue};
@@ -201,6 +202,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 } else {
                     Some(self.int(0))
                 }
+            }
+            ContractExpr::Memory { op, ptr } => {
+                let pointer = self.eval_contract_expr_to_value(query, ptr)?;
+                self.memory_operand(*op, &pointer)
             }
             ContractExpr::StrongRefCount { ptr, field_path } => {
                 let query = query?;

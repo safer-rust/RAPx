@@ -4,8 +4,13 @@ fn dsl_custom_def() {
         "verify_units/contracts/dsl_custom_def",
         &["verify", "--mode", "targeted", "--prepare-targets"],
     );
-    assert_contain(&output, "Readable(ptr, u8, len)");
-    verify_sound!("verify_units/contracts/dsl_custom_def", "sound_read");
+    assert_contain(&output, "Readable(ptr, u8)");
+    let output = run_with_args("verify_units/contracts/dsl_custom_def", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "sound_read", "SOUND");
+    assert_function_result(&output, "covered_byte", "SOUND");
+    assert_function_result(&output, "short_buffer", "UNSOUND");
+    assert_function_result(&output, "expired_storage", "UNSOUND");
+    assert_function_result(&output, "unknown_extent", "UNKNOWN");
 }
 
 // Struct Invariant

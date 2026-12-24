@@ -174,6 +174,7 @@ impl RelevantPlaces {
                 self.collect_contract_expr(rhs);
             }
             ContractExpr::Unary { expr, .. }
+            | ContractExpr::Memory { ptr: expr, .. }
             | ContractExpr::StrongRefCount { ptr: expr, .. }
             | ContractExpr::RcOwnerCount { ptr: expr, .. } => self.collect_contract_expr(expr),
             ContractExpr::MethodCall { receiver, args, .. } => {

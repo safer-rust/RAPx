@@ -6,13 +6,11 @@ use crate::{
     spec,
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::OnceLock,
 };
-use syn::{
-    Expr,
-    visit_mut::{self, VisitMut},
-};
+use syn::Expr;
 
 /// A namespace with optional per-crate overrides. Registration parses the
 /// entire source before updating the table. Cycle checks include builtins.
@@ -53,38 +51,6 @@ impl Registry {
         Ok(Some(spec))
     }
 }
-/// Substitute compound formal parameters with the concrete call-site arguments inside
-/// a literal expression (e.g. turn `size_of(T) * n` into `size_of(u32) * len`,
-/// or `unwrap_if_some(p)` into `unwrap_if_some(head)`).
-///
-/// Only a bare single-segment path that exactly matches a formal parameter name
-/// is replaced, so builtin function names (`size_of`), method names
-/// (`len`) and field names are never rewritten.
-struct Subst<'a> {
-    params: &'a [String],
-    args: &'a [Expr],
-}
-
-impl VisitMut for Subst<'_> {
-    fn visit_expr_mut(&mut self, node: &mut Expr) {
-        if let Expr::Path(path) = node
-            && path.qself.is_none()
-            && path.path.leading_colon.is_none()
-            && path.path.segments.len() == 1
-        {
-            let ident = path.path.segments[0].ident.to_string();
-            if let Some(i) = self.params.iter().position(|n| *n == ident)
-                && let Some(arg) = self.args.get(i)
-            {
-                // The substituted argument comes from the call site and
-                // never refers to this compound's formals, so stop recursing.
-                *node = arg.clone();
-                return;
-            }
-        }
-        visit_mut::visit_expr_mut(self, node);
-    }
-}
 
 /// Whether a compound parameter annotation matches a primitive argument role.
 fn compound_param_ty_matches_arg_kind(def_ty: &str, kind: ArgKind) -> bool {
@@ -98,6 +64,20 @@ fn compound_param_ty_matches_arg_kind(def_ty: &str, kind: ArgKind) -> bool {
 }
 
 impl CompoundSpec {
+    fn with_defaults<'a>(&self, args: &'a [Expr]) -> Cow<'a, [Expr]> {
+        // An omitted '?' before the defaults leaves a positional gap.
+        // Preserve the shorter overload instead of shifting a count into it.
+        let start = self.params.len().saturating_sub(self.defaults.len());
+        if args.len() < start || args.len() >= self.params.len() {
+            return Cow::Borrowed(args);
+        }
+        let mut filled = args.to_vec();
+        for value in &self.defaults[args.len() - start..] {
+            filled.push(syn::parse_str(&value.to_string()).expect("u128 is an integer literal"));
+        }
+        Cow::Owned(filled)
+    }
+
     // Reporting and binding must elide the same optional leaves and operands.
     fn resolve_args(
         &self,
@@ -124,11 +104,8 @@ impl CompoundSpec {
                 CompoundArg::Lit(text) => {
                     let mut value = syn::parse_str(text)
                         .map_err(|err| format!("invalid compound argument {text}: {err}"))?;
-                    Subst {
-                        params: &self.params,
-                        args: exprs,
-                    }
-                    .visit_expr_mut(&mut value);
+                    safety_tags_syntax::substitute(&mut value, &self.params, exprs)
+                        .map_err(|err| err.to_string())?;
                     resolved.push(value);
                 }
             }
@@ -186,7 +163,14 @@ impl CompoundSpec {
             .zip(args)
             .map(|(role, arg)| display(role, arg))
             .collect();
-        let meaning = self.render_body(&self.body, args, &names, false);
+        let filled = self.with_defaults(args);
+        let mut operands = names.clone();
+        operands.extend(
+            filled[args.len()..]
+                .iter()
+                .map(crate::compound::render_expr_src),
+        );
+        let meaning = self.render_body(&self.body, &filled, &operands, false);
         for prop in props {
             prop.set_origin(self.name.clone(), names.clone(), meaning.clone());
         }
@@ -212,7 +196,7 @@ impl CompoundSpec {
                 exprs.len()
             ));
         }
-        self.expand_body(&self.body, exprs, &bind, &warn)
+        self.expand_body(&self.body, &self.with_defaults(exprs), &bind, &warn)
     }
 
     fn expand_body<T: Copy, D: Copy, R: Copy>(

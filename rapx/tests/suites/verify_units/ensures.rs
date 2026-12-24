@@ -21,6 +21,13 @@ fn slice_postcond_verify() {
     assert_contain(&sub_long, "InBound | Failed");
     assert_contain(&sub_long, "SliceOffset | Failed");
     assert_contain(&sub_long, "result: UNSOUND");
+    // These match empty selections or selections starting at zero, respectively.
+    for name in ["Short", "Shift"] {
+        let mismatch = block(name);
+        assert_contain(&mismatch, "SliceOffset | Failed");
+        assert_contain(&mismatch, "result: UNSOUND");
+    }
+    assert_contain(&block("Opaque"), "result: UNKNOWN");
     // `Self::Output` comes from the trait, however the impl spells its return type.
     let at = block("At");
     assert_contain(&at, "InBound(return, T)");

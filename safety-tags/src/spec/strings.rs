@@ -1,6 +1,7 @@
 use super::{Allocated, ValidCString, ValidString};
 use crate::formula::Logic;
 use crate::strings::{ByteLogic, CStrInput, CStrMode, Utf8Input};
+use safety_tags_macros::formula;
 
 impl ValidString {
     pub fn input<A, N>(args: &[A], length: impl FnOnce(&A) -> Option<N>) -> Option<Utf8Input<N>> {
@@ -9,17 +10,6 @@ impl ValidString {
             [_, _, n] => Some(Utf8Input::Bytes(length(n)?)),
             _ => None,
         }
-    }
-
-    /// A subrange can cut through a multibyte character.
-    pub fn same_range<D: Logic>(
-        d: &D,
-        start: &D::Int,
-        len: &D::Int,
-        base: &D::Int,
-        size: &D::Int,
-    ) -> D::Bool {
-        d.equal(start, base) & d.equal(len, size)
     }
 
     pub fn valid<D: ByteLogic>(d: &D, bytes: &[D::Int]) -> D::Bool
@@ -63,8 +53,10 @@ impl ValidCString {
     {
         match mode {
             CStrMode::Prefix => None,
-            CStrMode::Payload => Some(d.at_most(end, len) & nul),
-            CStrMode::Exact => Some((d.less(end, len) & nul.clone()) | (d.equal(end, len) & !nul)),
+            CStrMode::Payload => Some(formula!(d, end <= len) & nul),
+            CStrMode::Exact => {
+                Some((formula!(d, end < len) & nul.clone()) | (formula!(d, end == len) & !nul))
+            }
         }
     }
 
@@ -84,7 +76,7 @@ impl ValidCString {
         use CStrInput::{Exact, Payload, Prefix};
         match known {
             Prefix => {
-                (matches!(requested, Prefix) && implies(d.equal(start, base))).then_some(true)
+                (matches!(requested, Prefix) && implies(formula!(d, start == base))).then_some(true)
             }
             Payload(size) => {
                 let n = requested.length()?;
@@ -93,13 +85,13 @@ impl ValidCString {
             }
             Exact(size) => {
                 let end = d.add(base, size);
-                if !implies(d.at_most(base, start) & d.less(start, &end)) {
+                if !implies(Self::suffix(d, base, start, &end)) {
                     return None;
                 }
                 let condition = match requested {
                     Prefix => return Some(true),
-                    Exact(n) => d.equal(&d.add(start, n), &end),
-                    Payload(n) => d.at_most(&d.zero(), n) & d.less(&d.add(start, n), &end),
+                    Exact(n) => Self::exact_end(d, start, n, &end),
+                    Payload(n) => Self::payload_before_nul(d, start, n, &end),
                 };
                 if implies(condition.clone()) {
                     Some(true)

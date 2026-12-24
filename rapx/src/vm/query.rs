@@ -57,6 +57,32 @@ impl formula::Logic for VmExecutor<'_> {
     }
 }
 
+impl<'tcx> formula::MemoryLogic for VmExecutor<'tcx> {
+    type Ptr = VmValue<'tcx>;
+    type Allocation = AllocId;
+
+    fn allocation(&self, p: &Self::Ptr) -> Option<AllocId> {
+        p.provenance_alloc_id()
+    }
+
+    fn addr<'p>(&self, p: &'p Self::Ptr) -> &'p Int {
+        &p.z3_term
+    }
+
+    fn alive(&self, id: AllocId) -> bool {
+        !self.allocation_is_dead(id)
+    }
+
+    fn base(&self, id: AllocId) -> &Int {
+        self.allocation_base(id)
+    }
+
+    fn size(&self, id: AllocId) -> Option<&Int> {
+        let alloc = self.alloc(id);
+        (!alloc.has_unbounded_size()).then_some(&alloc.size)
+    }
+}
+
 impl<'tcx> VmExecutor<'tcx> {
     /// Resolve a property's target using the query's call arguments.
     pub(crate) fn callsite_contract_target_value(

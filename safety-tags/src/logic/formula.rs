@@ -25,3 +25,41 @@ pub trait Logic {
 pub fn byte_len<D: Logic>(d: &D, count: &D::Int, stride: &D::Int) -> D::Int {
     d.mul(count, stride)
 }
+
+/// Read-only operations on a pointer in one execution state. Allocation identity
+/// comes from provenance. An unknown extent still permits a known base and
+/// separately recorded subranges.
+pub trait MemoryLogic: Logic {
+    type Ptr;
+    type Allocation: Copy;
+
+    fn allocation(&self, p: &Self::Ptr) -> Option<Self::Allocation>;
+    fn addr<'p>(&self, p: &'p Self::Ptr) -> &'p Self::Int;
+    /// Storage liveness, including enclosing allocations. Borrow regions and
+    /// ownership obligations are checked separately.
+    fn alive(&self, a: Self::Allocation) -> bool;
+    fn base(&self, a: Self::Allocation) -> &Self::Int;
+    fn size(&self, a: Self::Allocation) -> Option<&Self::Int>;
+
+    /// Interpret a source operand in the same state for assumptions and checks.
+    /// Only the address is independent of allocation identity.
+    fn memory_operand(&self, op: crate::expression::MemoryOp, p: &Self::Ptr) -> Option<Self::Int>
+    where
+        Self: crate::predicate::AddressLogic,
+        Self::Int: Clone,
+    {
+        use crate::expression::MemoryOp::*;
+        match op {
+            Addr => Some(self.addr(p).clone()),
+            Alive => Some(self.constant(u64::from(self.alive(self.allocation(p)?)))),
+            Base => Some(self.base(self.allocation(p)?).clone()),
+            Size => self.size(self.allocation(p)?).cloned(),
+            End => self.end(self.allocation(p)?),
+        }
+    }
+
+    /// Exclusive byte endpoint. Unknown sizes never become numeric bounds.
+    fn end(&self, a: Self::Allocation) -> Option<Self::Int> {
+        Some(self.add(self.base(a), self.size(a)?))
+    }
+}

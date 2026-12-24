@@ -86,6 +86,7 @@ pub(super) fn map_expressions<T, D, R>(
 fn walk_expr<T, D>(expr: &mut ContractExpr<T, D>, map: &mut impl FnMut(&mut ContractExpr<T, D>)) {
     match expr {
         ContractExpr::Len(inner, _)
+        | ContractExpr::Memory { ptr: inner, .. }
         | ContractExpr::StrongRefCount { ptr: inner, .. }
         | ContractExpr::RcOwnerCount { ptr: inner, .. }
         | ContractExpr::IsEmpty(inner, _)

@@ -116,6 +116,10 @@ pub enum ContractExpr<T, D> {
     SizeOf(T),
     AlignOf(T),
     Len(Box<ContractExpr<T, D>>, Option<D>),
+    Memory {
+        op: crate::expression::MemoryOp,
+        ptr: Box<ContractExpr<T, D>>,
+    },
     /// Strong count at a field path in the allocation containing the pointer.
     StrongRefCount {
         ptr: Box<ContractExpr<T, D>>,

@@ -21,13 +21,39 @@ use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
     ty::{Ty, TyKind},
 };
-use safety_tags::spec::{InBound, NonOverlap};
+use safety_tags::formula::MemoryLogic;
+use safety_tags::spec::{InBound, NonOverlap, SliceOffset};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Bool, Int},
 };
 
 use super::{PropertyChecker, util::variant_conditions};
+
+/// A mismatch is conclusive if a feasible input admits no matching output.
+/// The caller owns the scope for the fixed input constraints.
+fn forced_mismatch<'a>(
+    solver: &Solver,
+    wrong: &Bool,
+    inputs: impl Iterator<Item = &'a Int>,
+) -> bool {
+    solver.push();
+    solver.assert(wrong);
+    let model = crate::solver::model(solver);
+    solver.pop(1).expect("witness scope was pushed");
+    let Some(model) = model else { return false };
+    for input in inputs {
+        let Some(value) = model.eval(input, true).and_then(|v| v.as_u64()) else {
+            return false;
+        };
+        solver.assert(&input.eq(value));
+    }
+    if crate::solver::check(solver) != SatResult::Sat {
+        return false;
+    }
+    solver.assert(&wrong.not());
+    crate::solver::check(solver) == SatResult::Unsat
+}
 
 impl PropertyChecker {
     pub(super) fn check_slice_offset<'tcx>(
@@ -50,7 +76,9 @@ impl PropertyChecker {
         ) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let exact_start = vm_state.slice_index_start(index, index_local).is_some();
+        let Some(start) = vm_state.slice_index_start(index, index_local) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
         let mut state = vm_state.clone();
         if !state.apply_slice_offset(dest, base, index, index_local) {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
@@ -64,9 +92,6 @@ impl PropertyChecker {
             }
             (Some(_), Some(_)) => {}
             _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-        }
-        if !exact_start {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
         let solver = Solver::new();
         state.assert_all(&solver);
@@ -83,7 +108,7 @@ impl PropertyChecker {
         } else {
             None
         };
-        let wrong = safety_tags::spec::SliceOffset::matches(
+        let wrong = SliceOffset::matches(
             vm_state,
             &actual.z3_term,
             &expected.z3_term,
@@ -104,9 +129,23 @@ impl PropertyChecker {
                 CheckResult::Failed
             }
             SatResult::Sat if output_is_slice => {
-                // A possible mismatch may come from an opaque value. Report
-                // failure only if no matching result exists on this path.
+                // Only freeze input coordinates. An opaque result must remain
+                // free to match the contract for the very same selection.
                 solver.pop(1).expect("solver scope was pushed");
+                if let Some((_, len)) = &lengths
+                    && let Some(limit) = vm_state.len_from_value(base)
+                {
+                    solver.push();
+                    solver.assert(&SliceOffset::within(vm_state, &start, Some(len), &limit));
+                    let stride = base
+                        .provenance_alloc_id()
+                        .and_then(|id| state.generic_elem_size(id));
+                    let inputs = [&start, len, &limit].into_iter().chain(stride.as_ref());
+                    if forced_mismatch(&solver, &wrong, inputs) {
+                        return CheckResult::Failed;
+                    }
+                    solver.pop(1).expect("selection scope was pushed");
+                }
                 solver.assert(&wrong.not());
                 match crate::solver::check(&solver) {
                     SatResult::Unsat => CheckResult::Failed,
@@ -178,7 +217,7 @@ impl PropertyChecker {
             } else {
                 *ty
             };
-            if let Some(alloc_id) = value.provenance_alloc_id()
+            if let Some(alloc_id) = vm_state.allocation(&value)
                 && vm_state.has_bounded_object_span(alloc_id, &value, concrete_ty)
             {
                 return CheckResult::ProvedByRule;
@@ -213,12 +252,9 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
         let access = vm_state.access_bytes(&value, required_ty, count_term.clone());
-        let Some(alloc_id) = value.provenance_alloc_id() else {
+        let Some(alloc_id) = vm_state.allocation(&value) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let base = vm_state.allocation_base(alloc_id).clone();
-        let size = vm_state.allocation_size(alloc_id).clone();
-
         let pointer_sub =
             query.callee.and_then(|callee| {
                 crate::analysis::dataflow::pointer_offset::pointer_offset_direction(
@@ -260,61 +296,22 @@ impl PropertyChecker {
                 Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
             };
-            solver.push();
-            solver.assert(
-                InBound::within(vm_state, &vm_state.int(0), &len, &k, &count_term, false).not(),
-            );
+            let valid = InBound::within(vm_state, &vm_state.int(0), &len, &k, &count_term, false);
             // A zero-sized element covers no bytes, like `zst_guard`. Its
             // index can exceed `isize::MAX` and look negative here.
             if let Some(size) = vm_state.generic_elem_size(alloc_id) {
                 solver.assert(&size.gt(&vm_state.int(0)));
             }
             vm_state.assert_query_constraints(&solver);
-            let r = match crate::solver::check(&solver) {
-                SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => CheckResult::Failed,
-                _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-            };
-            solver.pop(1).expect("solver scope was pushed");
-            return r;
+            return self.smt_check(&solver, &valid.not());
         }
 
-        let alloc_elem_is_generic = vm_state
-            .alloc(alloc_id)
-            .element_ty
-            .as_ty()
-            .is_some_and(|ty| matches!(ty.kind(), TyKind::Param(_)));
-        let fallback_for_generic =
-            alloc_elem_is_generic && !size.as_u64().is_some() && !access.as_u64().is_some();
-
-        solver.push();
-        // A field-offset pointer (`byte_add(offset_of!())`) is valid within the
-        // *field* it addresses: the accessed range must fit in the field's own
-        // size.  "The field lies inside its container" is a layout invariant
-        // that needs no proof here, so skip the container-coverage check below
-        // (whose container layout may be unknown, e.g. `Option<T>`).
-        if value
-            .provenance
-            .as_ref()
-            .is_some_and(|prov| matches!(prov.offset_kind, Some(OffsetKind::Field)))
-        {
-            let field_size = mir_utils::pointee_ty(value.ty)
-                .map(|ty| vm_state.size_sym_read(ty))
-                .unwrap_or_else(|| vm_state.int(1));
-            solver.assert(&InBound::prefix(vm_state, &access, &field_size).not());
+        if let Some(size) = Self::field_size(vm_state, &value) {
             vm_state.assert_query_constraints(&solver);
-            let r = match crate::solver::check(&solver) {
-                SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => CheckResult::Failed,
-                _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-            };
-            solver.pop(1).expect("solver scope was pushed");
-            return r;
+            return self.smt_check(&solver, &InBound::prefix(vm_state, &access, &size).not());
         }
 
-        // The legacy unbounded sentinel is not a real allocation size. Do
-        // not use it either as a proof or as the bound in the SMT query.
-        if alloc.has_unbounded_size() {
+        let Some(valid) = InBound::movement(vm_state, &value, &access, pointer_sub) else {
             let start = if pointer_sub {
                 Int::sub(&[&value.z3_term, &access])
             } else {
@@ -325,36 +322,13 @@ impl PropertyChecker {
             } else {
                 CheckResult::Unknown(UnknownReason::Unimplemented)
             };
-        }
-
-        let negated =
-            InBound::within(vm_state, &base, &size, &value.z3_term, &access, pointer_sub).not();
-
-        // Generic element size: discharge by a case split on `S = 0` (ZST) vs
-        // `S ≥ 1` (non-ZST) rather than a single nonlinear query.
-        if let Some(s) = vm_state.generic_elem_size(alloc_id) {
-            solver.pop(1).expect("solver scope was pushed");
-            let on_sat = if fallback_for_generic {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            } else {
-                CheckResult::Failed
-            };
-            return Self::smt_check_size_split(vm_state, &s, &negated, on_sat);
-        }
-
-        solver.assert(&negated);
-        vm_state.assert_query_constraints(&solver);
-        let sat_result = crate::solver::check(&solver);
-        let r = match sat_result {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat if fallback_for_generic => {
-                CheckResult::Unknown(UnknownReason::Unimplemented)
-            }
-            SatResult::Sat => CheckResult::Failed,
-            _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         };
-        solver.pop(1).expect("solver scope was pushed");
-        r
+
+        let negated = valid.not();
+        Self::check_byte_range(vm_state, alloc_id, &access, &negated, || {
+            vm_state.assert_query_constraints(&solver);
+            solver
+        })
     }
 
     pub(super) fn count_is_offset_of<'tcx>(

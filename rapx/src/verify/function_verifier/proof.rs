@@ -1094,6 +1094,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 Box::new(Self::rebind_contract_expr(inner, checkpoint)),
                 *method,
             ),
+            contract::ContractExpr::Memory { op, ptr } => contract::ContractExpr::Memory {
+                op: *op,
+                ptr: Box::new(Self::rebind_contract_expr(ptr, checkpoint)),
+            },
             contract::ContractExpr::StrongRefCount { ptr, field_path } => {
                 contract::ContractExpr::StrongRefCount {
                     ptr: Box::new(Self::rebind_contract_expr(ptr, checkpoint)),

@@ -6,10 +6,13 @@ Rust types and MIR, then checks proof obligations.
 
 ## Contract sources
 
-[src/spec.rs](src/spec.rs) declares tag signatures, binding rules and address
-predicates. [src/spec/compound.rs](src/spec/compound.rs) declares the built-in
-compound tags. The [spec modules](src/spec) implement the other tags as ordinary
-Rust methods. The [logic modules](src/logic) supply operations and evidence
+[src/spec.rs](src/spec.rs) declares tag signatures, binding rules, symbolic formulas
+and evidence methods. [declare.rs](src/spec/declare.rs) generates the registry
+and methods. [signature.rs](src/spec/signature.rs) resolves overloaded calls.
+[render.rs](src/spec/render.rs) formats diagnostics.
+[src/spec/compound.rs](src/spec/compound.rs) declares the built-in
+compound tags. The [spec modules](src/spec) provide supporting Rust algorithms
+for bounds, layout, ownership, memory and string checks. The [logic modules](src/logic) supply operations and evidence
 types that these methods can use with concrete values or symbolic terms.
 [assets](assets) contains the standard library API requirements, trait contracts,
 type invariants and subsumption rules.
@@ -42,8 +45,9 @@ intervals directly from Rust syntax trees. For example,
 To combine existing tags, see [Defining a compound predicate](#defining-a-compound-predicate). For a new
 primitive, start with a signature in [spec](src/spec.rs). An address predicate
 using the supported syntax below works with the existing evaluator. For other
-primitives, implement the rule in [spec](src/spec) and connect the verifier's
-operands in RAPx through `native_check`.
+primitives, add symbolic rules or [evidence methods](#evidence-methods)
+beside the signature and connect the verifier's operands through `native_check`.
+Keep supporting algorithms in [spec](src/spec).
 
 Run `cargo +stable test -p safety-tags -p safety-tags-macros -p safety-tags-syntax` from the workspace
 root. [The IR tests](tests/ir.rs) use simple handles and need no rustc internals.
@@ -56,8 +60,9 @@ inside a predicate, for example `NonNull(mem(slot))`. Other projections
 include `unwrap_if_some(x)` and `iter(xs)`. The compound tag `Deref(p, T)`
 asserts allocation and bounds.
 
-Function attributes accept these equivalent forms. Inline address comparisons
-must match a declared predicate. Numeric comparisons use the `ValidNum` binder.
+Function attributes accept these equivalent forms. Address checks against
+zero use the declared predicates. Ordered comparisons of addresses and
+allocation bounds use the `ValidNum` binder.
 
 | Tag | Inline predicate |
 | --- | --- |
@@ -76,8 +81,8 @@ Snapshot comparisons have specific scopes. An inherited method can promise
 `return = mem(self)@fn_entry`. A loop invariant can compare a current range
 with its entry contents using `mem(x, 0..i) == mem(y, 0..i)@loop_entry`.
 The range bounds and pointer types must match.
-Native Rust methods in a tag's `impl` block are
-called by the verifier and are not general expressions in attribute syntax.
+The verifier calls native Rust methods internally. Attributes can use
+the public tag names and supported expression operators.
 
 ## Where to add a tag
 
@@ -95,7 +100,7 @@ generates a `PropertyKind`, its argument forms, a logical predicate and a
 report template. RAPx binds the arguments and checks the predicate using VM
 facts and SMT. No runtime call is inserted.
 
-The short `-> bool` body accepts `addr(p)` or `addr(p) % align_of(T)` compared
+The short address predicate body accepts `addr(p)` or `addr(p) % align_of(T)` compared
 with a nonnegative integer literal using `==` or `!=`. Parameter names must
 match the signature. Rebuild RAPx after changing built-in declarations.
 
@@ -134,9 +139,11 @@ iterate over the actual arguments, including the repeated ones.
 
 ## Bounds and allocation
 
-[bounds](src/spec/bounds.rs) implements `InBound` and [memory](src/spec/memory.rs)
-implements `Allocated`. [PropertyKind::binding](src/spec.rs) describes how to
-bind a selected form. For instance, `InBound(slice, i)` uses `Binding::SliceIndex`
+[src/spec.rs](src/spec.rs) lists the public signatures and the formulas for
+`InBound` and `Allocated`. [bounds.rs](src/spec/bounds.rs) selects a rule for
+each index shape and pointer direction. [memory.rs](src/spec/memory.rs)
+handles concrete offsets and calls the declared coverage rule for subranges. `PropertyKind::binding` describes
+how to bind a selected form. For instance, `InBound(slice, i)` uses `Binding::SliceIndex`
 and `Allocated(p, T, allocator = A)` inserts a count of one before `A`.
 
 [Property::memory_access](src/ir.rs) binds the element type and count for
@@ -158,7 +165,8 @@ to exclusive ends before the check. An exhausted inclusive iterator selects
 | Half-open range | `InBound::range` | `start <= end && end <= len` |
 | Nonempty span with exclusive end | `InBound::nonempty_range` | `start < end && end <= len` |
 | Prefix | `InBound::prefix` | `end <= len` |
-| Pointer movement | `InBound::within` | The entire forward or backward movement fits in one allocation. |
+| Forward movement | `InBound::forward` | `base <= p && p + extent <= limit` |
+| Backward movement | `InBound::backward` | `base <= p - extent && p <= limit` |
 | Live allocation or recorded subrange | `Allocated::covers` | A nonnegative byte extent fits forward from the pointer. |
 | Concrete unsigned offset | `Allocated::covers_at` | Adding the extent to the offset succeeds and the end fits. |
 
@@ -166,6 +174,84 @@ RAPx supplies the direction, element layout, pointer provenance and allocation
 liveness. It handles zero-sized accesses and missing allocation facts before
 requesting a coverage proof. Both the checker and the VM use the shared
 methods for symbolic bounds.
+
+### Querying the host memory model
+
+The [`MemoryLogic` trait](src/logic/formula.rs) extends `Logic` with the
+operations used by built-in predicates. RAPx implements it on `VmExecutor`.
+The host resolves a pointer once it has selected the relevant MIR value.
+
+| Operation | Result |
+| --- | --- |
+| `d.allocation(p)` | An allocation identifier from pointer provenance, if available. |
+| `d.addr(p)` | The address term, even when provenance is missing. |
+| `d.alive(a)` | Whether the storage and its enclosing allocations are still live in the VM. |
+| `d.base(a)` | The allocation's first byte address. |
+| `d.size(a)` | Its byte extent, or `None` when unknown. |
+| `d.end(a)` | The exclusive endpoint `base + size`, or `None` when unknown. |
+
+`Allocated::check` combines storage liveness and spatial coverage.
+`Allocated::range` checks only the spatial part when the host has separate
+lifetime evidence. `InBound::movement` checks forward or backward movement
+independently of storage lifetime. The separate `Alive` tag also checks
+lifetime requirements such as outliving a return value.
+
+Source contracts and [crate-local predicates](#crate-local-predicates) can
+query the same facts. For example, `#[rapx::requires(size(allocation(ptr)) >= 2)]`
+requires a total allocation size of at least two bytes. The remaining space
+at an interior pointer can be smaller.
+
+### Reading a built-in formula
+
+The `Allocated` declaration in [src/spec.rs](src/spec.rs) lists the public
+call forms and defines the general rule for a resolved byte range.
+
+```rust,ignore
+fn check(p: Ptr, bytes: Expr) -> bool {
+    let a = allocation(p);
+    alive(a) && (0 <= bytes && InBound::forward(base(a), end(a), addr(p), bytes))
+}
+```
+
+`InBound::forward` checks that the pointer and the end of the access fit
+inside the allocation. This clause generates `Allocated::check`. RAPx resolves the type, count and
+slice metadata before passing the byte extent to the rule. For example,
+three `u32` elements require twelve bytes. The public contract remains
+`Allocated(p, u32, 3)`. A rule starting with a `Ptr` operand can query
+memory. Its remaining operands are resolved integer expressions.
+
+The verifier handles zero-sized accesses, concrete offsets, typed storage
+and recorded subranges separately. A known dead allocation fails the rule
+even if its size is unknown. A live allocation with an unknown extent
+needs independent evidence of coverage.
+
+A single tag can declare several numeric rules. Their untyped operands
+are already bound integers. The following rules belong to `InBound`.
+
+```rust,ignore
+fn index(i, len) -> bool { i < len }
+fn range(start, end, len) -> bool { start <= end && end <= len }
+fn forward(base, limit, p, extent) -> bool { base <= p && p + extent <= limit }
+fn backward(base, limit, p, extent) -> bool { base <= p - extent && p <= limit }
+```
+
+For `InBound(slice, i)`, both the caller and callee pass a `SliceSelection`
+to `InBound::slice`. It dispatches to `index`, `range` or `prefix`. For
+pointer movement, `InBound::within` and `InBound::movement` use the same
+directional rules. The limit is the exclusive allocation endpoint.
+
+The internal [`formula!` macro](macros/src/formula.rs) translates each
+comparison into a [`Logic`](src/logic/formula.rs)
+operation. Symbolic operands combine into a solver expression. A concrete
+`alive(a)` guard can decide the result before the endpoint is queried.
+
+`Allocated::covers` requires a nonnegative byte count and reuses
+`InBound::forward`. Together they check
+`0 <= bytes && base <= p && p + bytes <= base + size`.
+When the allocation size is unknown, RAPx looks for a recorded subrange.
+Without sufficient evidence, the range check returns `UNKNOWN`.
+For a crate-local predicate, use `pred!` and call `Allocated` or `InBound`
+to obtain the corresponding checks.
 
 ## Slice index contracts
 
@@ -177,14 +263,65 @@ arrays or quantifies the element checks. `IndicesDisjoint::ranges` uses the
 same index overlap rule as `NonOverlap`. For opaque indices, both
 orientations of the overlap relation must be false.
 
-`SliceOffset::within` describes an abstract result in elements.
-`SliceOffset::matches` compares the actual address and, for a slice, the
-actual length to the expected selection. The verifier needs independent
-evidence for the returned metadata to prove an implementation.
+[`SliceOffset::within` and `SliceOffset::matches`](src/spec.rs) distinguish
+one element from a slice, including a zero-length slice. For a four-element
+input, `start = 4` is valid with `Some(0)` and invalid with `None`, which
+selects one element. All offsets here count elements, even for zero-sized types.
+
+`SliceOffset::matches` compares addresses and, for a slice result, lengths.
+RAPx supplies `Some((actual_len, expected_len))` for a slice. If either
+length is unavailable, the check remains unresolved. Only a thin pointer
+uses the address-only branch.
+
+A result of length zero matches an empty range but fails for `1..3`.
+To check such a counterexample, RAPx fixes the selected start, selected
+length, input length and available generic element size. It checks that
+the input is feasible and asks whether any matching result remains possible
+on this path. The returned address and length stay free of model bindings.
+An unresolved result can therefore remain `UNKNOWN`.
+
+## Evidence methods
+
+A built-in tag can combine symbolic formulas with an `evidence` block.
+Its methods are ordinary Rust compiled on the tag type. For example,
+`Owning` receives facts about the allocation and any competing owner.
+
+```rust,ignore
+evidence {
+    pub fn check(facts: Ownership, competing_owner: bool) -> Option<bool> {
+        if competing_owner {
+            return Some(false);
+        }
+        (facts.declared_owner || facts.trusted_origin()).then_some(true)
+    }
+}
+```
+
+Here `Some(false)` records a competing owner. With no competing owner
+and no evidence of ownership, `None` leaves the decision open. RAPx
+collects the facts and invokes the compiled method. Contract authors
+write `Owning(p)`. The internal `evidence` syntax is only for built-ins.
 
 ## Initialization, type evidence and disjointness
 
-The [memory](src/spec/memory.rs) and [bounds](src/spec/bounds.rs) modules also implement these checks.
+Built-in rules in [src/spec.rs](src/spec.rs) can call a rule on the same
+tag with `Self::` or on another tag with its name. A `match` selects a
+formula based on the evidence available to the verifier.
+
+```rust,ignore
+fn established(len, count, prefix: Option<Int>) -> bool {
+    Self::prefix_len(len, count) && match prefix {
+        Some(initialized) => count <= initialized,
+        None => count == 0,
+    }
+}
+```
+
+Here the presence of a prefix is known at verification time. Its length
+can be symbolic. For example, a buffer of length eight with three elements
+known initialized permits a request for three elements. With no prefix
+evidence, this rule can prove only a request for zero elements. The
+`match` syntax shown here is internal to built-in rules.
 
 - `Init::prefix` checks that the requested elements fit in an initialized
   prefix. `Init::at_byte` also requires a whole-element offset. Loop
@@ -206,7 +343,7 @@ interface and conversion from elements to bytes.
 
 ## Numeric and layout rules
 
-[Size::bytes](src/spec/layout.rs) compares an exact layout with the requested byte count.
+[Size::bytes](src/spec.rs) compares an exact layout with the requested byte count.
 `Size::fits_fields` rejects counts smaller than any known field.
 The historical `Size(T, sized)` spelling requires a known nonzero size.
 A zero-sized type can implement Rust's `Sized` trait. Missing layout information
@@ -234,7 +371,7 @@ element sizes and a destination that accepts every bit pattern.
 
 ## Types and control flow
 
-[Trait::check](src/spec/traits.rs) uses compiler evidence for `Copy`, `Sized` and declared bounds.
+[Trait::check](src/spec.rs) uses compiler evidence for `Copy`, `Sized` and declared bounds.
 `ContainNoType`, `NoRawPtr` and `RefSend` use three possible structural
 findings. An unresolved generic component keeps the result unknown unless
 a forbidden component has already been found. `NoInternalMut`,
@@ -247,8 +384,8 @@ assigns to the named variant. `Unreachable()` requires an infeasible path.
 
 ## Byte strings
 
-[src/spec.rs](src/spec.rs) defines the input forms. [String predicates](src/spec/strings.rs) determine when a previously
-proved range can be reused. [src/logic/strings.rs](src/logic/strings.rs) implements
+[src/spec.rs](src/spec.rs) defines the input forms and range comparisons.
+[String predicates](src/spec/strings.rs) select the evidence to reuse. [src/logic/strings.rs](src/logic/strings.rs) implements
 UTF-8 decoding and C string termination for concrete bytes and symbolic terms.
 The checker, VM and report use `ValidCString::input` for the default flag.
 An unresolved length leaves the obligation open.
@@ -281,7 +418,9 @@ evidence only for the same forward byte range.
 
 ## Lifetime and ownership rules
 
-[src/spec/ownership.rs](src/spec/ownership.rs) implements the ownership rules.
+[src/spec.rs](src/spec.rs) declares the ownership decisions.
+[src/spec/ownership.rs](src/spec/ownership.rs) identifies competing owners
+and matches transfer records.
 [src/logic/ownership.rs](src/logic/ownership.rs) defines the evidence types.
 
 - `Alive(p)` checks liveness. `Alive(p, 'a)` also requires the source lifetime
@@ -318,17 +457,28 @@ nested `&&` and `||` expressions. For example, the predicate catalog maps
 `addr(p) != 0` to `NonNull(p)` and `addr(p) % align_of(T) == 0` to `Align(p, T)`.
 Parameter roles are optional. When specified, use `Ptr`, `Ty`, `Expr` or `Ident`.
 Within one block, tag names must be unique and required parameters must
-precede optional ones.
+precede optional ones. The return type is always boolean. You may omit
+`-> bool` for compatibility with earlier declarations.
+
+Use `?` to omit an argument from nested calls, or `= 1` to supply a value.
+Only trailing `Expr` parameters accept defaults, which must be unsuffixed
+nonnegative integer literals. An explicit zero overrides the default.
+
+A body may start with immutable `let` bindings followed by one boolean
+expression. Each binding can use parameters and earlier bindings. Names
+cannot be reused. The parser substitutes these expressions before expanding
+tags, so only operations supported by the contract language are available.
 
 ### Built-in tags
 
 Add a declaration to `define_compounds!` in
-[src/spec/compound.rs](src/spec/compound.rs). A trailing `?` marks an optional
-parameter. For example, `ValidPtr(src, T)` omits `n` and expands to
-`NonNull(src) && (Size(T, 0) || Deref(src, T))`.
+[src/spec/compound.rs](src/spec/compound.rs). For example, `ValidPtr(src, T)`
+expands to `NonNull(src) && (Size(T, 0) || Deref(src, T, 1))`.
+With `ValidPtr(src)`, the omitted type leaves a gap before the count.
+Expansion keeps the shorter form `NonNull(src) && Deref(src)`.
 
 ```rust,ignore
-ValidPtr(p: Ptr, T: Ty?, n: Expr?) {
+ValidPtr(p: Ptr, T: Ty?, n: Expr = 1) -> bool {
     NonNull(p) && (Size(T, 0) || Deref(p, T, n))
 }
 ```
@@ -344,7 +494,8 @@ Both the macro and the runtime parser store the resolved declaration in
 calls such as `spec.expand(...)` work directly on the wrapper. If you previously
 constructed or destructured `CompoundSpec { ... }`, use
 `CompoundSpec(Declaration { ... })` with both names imported from
-`safety_tags::compound`. Use `spec.0` to mutate or move declaration fields.
+`safety_tags::compound`. Set `defaults: vec![]` for declarations
+without defaults. Use `spec.0` to mutate or move declaration fields.
 
 ### Crate-local predicates
 
@@ -357,14 +508,37 @@ in an annotated crate requires nightly Rust to register the `rapx` tool.
 
 use safety_tags::pred;
 
-pred!(Readable(p: Ptr, T: Ty, n: Expr) {
-    addr(p) != 0 && addr(p) % align_of(T) == 0 && Allocated(p, T, n) && Init(p, T, n)
+pred!(Readable(p: Ptr, T: Ty, n: Expr = 1) -> bool {
+    let a = addr(p);
+    a != 0 && a % align_of(T) == 0 && Allocated(p, T, n) && Init(p, T, n)
 });
 ```
 
-Use `#[rapx::requires(Readable(ptr, u8, len))]` on a function to apply it.
+Use `#[rapx::requires(Readable(ptr, u8))]` for one byte or
+`#[rapx::requires(Readable(ptr, u8, len))]` for an explicit count.
 The macro checks the declaration syntax at compile time. RAPx resolves the
 predicate names and expands the definition during analysis.
+
+For a sized element type and an unsigned count, a predicate can query
+allocation metadata directly.
+
+```rust,ignore
+pred!(Covered(p: Ptr, T: Ty, n: Expr = 1) -> bool {
+    let a = allocation(p);
+    alive(a) && base(a) <= addr(p) && addr(p) + size_of(T) * n <= end(a)
+});
+```
+
+`Covered(ptr, u8, 3)` checks whether three bytes starting at `ptr` fit in
+live storage. The exclusive end is `base(a) + size(a)`. RAPx obtains the
+allocation from pointer provenance. Missing provenance or an unknown
+endpoint can leave the obligation `UNKNOWN`. The boolean query `alive(a)`
+checks storage liveness at this point. The tag `Alive` supports additional
+lifetime requirements.
+
+This example requires a live allocation even for zero bytes. Use the
+built-in `Allocated` tag for its zero-size rules, dynamically sized objects,
+allocator selection and recorded subrange evidence.
 
 ## Parsing attributes
 

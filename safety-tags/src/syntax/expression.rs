@@ -60,6 +60,8 @@ pub fn index_array_prefix(indices: &Expr) -> Option<(&Expr, Option<&Expr>)> {
     }
 }
 
+pub use safety_tags_syntax::MemoryOp;
+
 pub enum Term<'a> {
     Const(u128),
     Place(&'a Expr),
@@ -70,6 +72,7 @@ pub enum Term<'a> {
     SizeOf(&'a Ident),
     AlignOf(&'a Ident),
     Len(&'a Expr),
+    Memory(MemoryOp, &'a Expr),
     StrongRefCount(&'a Expr, Vec<String>),
     RcOwnerCount(&'a Expr, &'a Ident),
 }
@@ -146,6 +149,9 @@ pub fn term(expr: &Expr) -> Option<Term<'_>> {
 }
 
 fn call_term<'a>(expr: &'a Expr, call: &'a syn::ExprCall) -> Option<Term<'a>> {
+    if let Some((op, ptr)) = MemoryOp::parse(expr) {
+        return Some(Term::Memory(op, ptr));
+    }
     let Expr::Path(p) = call.func.as_ref() else {
         return None;
     };

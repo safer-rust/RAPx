@@ -10,6 +10,7 @@ use rustc_middle::{
     ty::{Ty, TyKind},
 };
 use safety_tags::formula;
+use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
 use safety_tags::spec::{InBound, Init, Size, ValidString};
 use safety_tags::strings::{CStrInput, Utf8Input};
@@ -1713,6 +1714,13 @@ impl<'tcx> VmExecutor<'tcx> {
 
     fn eval_contract_expr_simple_leaf(&self, expr: &ContractExpr<'tcx>) -> Option<Int> {
         match expr {
+            ContractExpr::Memory { op, ptr } => {
+                let ContractExpr::Place(place) = ptr.as_ref() else {
+                    return None;
+                };
+                let pointer = self.bound_contract_place_value(place)?;
+                self.memory_operand(*op, &pointer)
+            }
             ContractExpr::StrongRefCount { ptr, field_path } => {
                 let ContractExpr::Place(place) = ptr.as_ref() else {
                     return None;
