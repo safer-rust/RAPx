@@ -466,3 +466,24 @@ fn variadic_calls_preserve_interval_and_conjunction_syntax() {
         );
     }
 }
+
+#[test]
+fn bundled_contracts_load() {
+    use safety_tags::json::{get_std_type_invariants, load_std_contracts_json, receiver_snapshot};
+
+    let contracts = load_std_contracts_json();
+    assert!(!contracts.is_empty());
+    for (path, entries) in contracts {
+        for entry in entries {
+            assert!(entry.any.is_some() || !entry.tag.is_empty(), "{path}");
+        }
+    }
+    assert!(!get_std_type_invariants().is_empty());
+    assert!(
+        receiver_snapshot(
+            "core::slice::GetDisjointMutIndex",
+            "core::clone::Clone::clone"
+        )
+        .unwrap()
+    );
+}

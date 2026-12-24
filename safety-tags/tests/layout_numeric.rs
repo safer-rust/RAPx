@@ -1,4 +1,5 @@
 use safety_tags::{
+    expression::{interval, term},
     layout::Bits::*,
     numeric::RelOp::*,
     spec::{NoPadding, ValidTransmute},
@@ -122,4 +123,43 @@ fn type_obligations_preserve_incomplete_evidence() {
     assert_eq!(AtomicUpdate::check(Maybe, unused, unused), None);
     assert_eq!(AtomicUpdate::check(Yes, || true, || true), Some(false));
     assert_eq!(AtomicUpdate::check(Yes, || true, || false), Some(true));
+}
+
+#[test]
+fn numeric_forms() {
+    for text in [
+        "size_of(T)",
+        "size_of::<T>()",
+        "core::mem::size_of::<T>()",
+        "std::mem::align_of::<T>()",
+        "if !x.is_empty() { x.len() } else { 0 }",
+        "strong_ref_count(x,strong.inner)",
+        "i32::MIN",
+        "T::BITS",
+    ] {
+        assert!(term(&syn::parse_str(text).unwrap()).is_some(), "{text}");
+    }
+    for text in [
+        "other::size_of::<T>()",
+        "size_of(T,U)",
+        "size_of::<T>(x)",
+        "if x<2 { 0 }",
+        "if x<2 { f(); 0 } else { 1 }",
+        "340282366920938463463374607431768211456",
+    ] {
+        assert!(term(&syn::parse_str(text).unwrap()).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn interval_limits_and_missing_bounds() {
+    let string_interval = |text: &str| interval(&syn::parse_quote!(#text));
+    let i = string_interval("[min(a,b), max(c,d))").unwrap();
+    assert!(matches!(i.lower, Some((_, Le))));
+    assert!(matches!(i.upper, Some((_, Lt))));
+    assert!(string_interval("[1,)").unwrap().upper.is_none());
+    assert!(string_interval("(,5]").unwrap().lower.is_none());
+    for text in ["(,)", "[1,2,3]", "[1]", "[1,2"] {
+        assert!(string_interval(text).is_none());
+    }
 }
