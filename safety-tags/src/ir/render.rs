@@ -49,6 +49,7 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
             _ => self.format_call(&args),
         };
         let meaning = match kind {
+            PropertyKind::LoopEntryRangeEq => call.clone(),
             PropertyKind::ValidCString => self
                 .cstr_input(|_| Some(()))
                 .map(|input| crate::spec::render_template(input.mode().meaning(), &args))
@@ -60,9 +61,11 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
                 (Some(ContractExpr::IndexAccess { .. }), [s, i])
                     if matches!(self.args().first(), Some(PropertyArg::ForEach(_))) =>
                 {
-                    format!("for each index in {i}, the selected range is within {s}")
+                    format!("forall index in {i}: index_in_bounds(index, {s}.len())")
                 }
-                (Some(ContractExpr::IndexAccess { .. }), [s, i]) => format!("0 <= {i} < {s}.len()"),
+                (Some(ContractExpr::IndexAccess { .. }), [s, i]) => {
+                    format!("index_in_bounds({i}, {s}.len())")
+                }
                 (Some(ContractExpr::Place(_)), _) => kind.render_meaning(&args),
                 _ => call.clone(),
             },
@@ -250,7 +253,70 @@ impl<T: Copy + Display, D: Copy, R: Copy + Display> Property<T, D, R> {
         }
         self.format_call(&self.rendered_args(names))
     }
+    /// Keep contract roles on the call. Show only one level of boolean structure.
+    pub fn expanded(&self, names: &impl Names<D>) -> (String, String) {
+        let prefix = match self.contract_kind() {
+            ContractKind::Precond => "",
+            ContractKind::Hazard => "[hazard] ",
+            ContractKind::Option_ => "[option] ",
+            ContractKind::Postcond => "[postcond] ",
+        };
+        if let Some(origin) = self.origin() {
+            return (
+                format!("{prefix}{}", self.display_for_report(names)),
+                origin.meaning.clone().unwrap_or_default(),
+            );
+        }
+        let (tag, op, parts) = match self {
+            Self::Atom(_) => {
+                let (call, meaning) = self.expanded_atom(names);
+                return (format!("{prefix}{call}"), meaning);
+            }
+            Self::And(a) => ("And", " && ", &a.conjuncts),
+            Self::Or(o) => ("Or", " || ", &o.disjuncts),
+        };
+        let (calls, terms): (Vec<_>, Vec<_>) = parts
+            .iter()
+            .map(|child| {
+                let (call, body) = child.expanded(names);
+                let term = if child.origin().is_some() || matches!(child, Self::Atom(_)) {
+                    child.display_for_report(names)
+                } else {
+                    format!("({body})")
+                };
+                (call, term)
+            })
+            .unzip();
+        (format!("{tag}({})", calls.join(", ")), terms.join(op))
+    }
+
     pub fn expanded_atom(&self, names: &impl Names<D>) -> (String, String) {
         self.explain_atom(self.rendered_args(names))
     }
+}
+
+/// Use the source terms for loop reports so the iterator and its projections
+/// keep their source names. Inline comparisons and snapshots already show the
+/// formula. Empty exit annotations have no predicate to expand.
+pub fn loop_explanation(source: &str) -> Option<String> {
+    use crate::{
+        compound::render_expr_src,
+        loops::{LoopTerm, read_clause},
+        syntax::{predicate_parts, unparen},
+    };
+    let (_, terms) = read_clause(source)?;
+    let mut formulas = Vec::new();
+    for term in terms.ok()? {
+        let LoopTerm::Predicate(expr) = term else {
+            continue;
+        };
+        if !matches!(unparen(&expr), syn::Expr::Call(_)) {
+            continue;
+        }
+        let (tag, args) = predicate_parts(unparen(&expr)).ok()?;
+        let spec = crate::spec::find_spec(&tag)?;
+        let args = args.iter().map(render_expr_src).collect::<Vec<_>>();
+        formulas.push(spec.kind.render_meaning(&args));
+    }
+    (!formulas.is_empty()).then(|| formulas.join("\n"))
 }

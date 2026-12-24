@@ -1,7 +1,27 @@
 use super::{InBound, IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset};
 use crate::formula::{Logic, byte_len};
 
+/// A resolved slice index. Bounds are unsigned and ends are exclusive.
+/// An omitted end denotes the slice length, including for a full slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SliceSelection<I> {
+    Element(I),
+    Range { start: I, end: Option<I> },
+}
+
 impl InBound {
+    /// Shared by callers proving an access and callees assuming its contract.
+    pub fn slice<D: Logic>(d: &D, selection: &SliceSelection<D::Int>, len: &D::Int) -> D::Bool {
+        match selection {
+            SliceSelection::Element(i) => Self::index(d, i, len),
+            SliceSelection::Range {
+                start,
+                end: Some(end),
+            } => Self::range(d, start, end, len),
+            SliceSelection::Range { start, end: None } => Self::prefix(d, start, len),
+        }
+    }
+
     /// `InBound(slice, index)` for one usize index.
     pub fn index<D: Logic>(d: &D, index: &D::Int, len: &D::Int) -> D::Bool {
         d.less(index, len)

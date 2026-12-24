@@ -524,7 +524,10 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        if self.count_is_zero(vm_state, query, property, 2) {
+        let Some((required_ty, count)) = self.memory_access(vm_state, query, property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if count.as_u64() == Some(0) {
             return CheckResult::ProvedByRule;
         }
 
@@ -562,29 +565,13 @@ impl PropertyChecker {
             }
         }
 
-        let required_ty = property
-            .args()
-            .get(1)
-            .and_then(|a| {
-                if let PropertyArg::Ty(ty) = a {
-                    Some(*ty)
-                } else {
-                    None
-                }
-            })
-            .map(|ty| vm_state.instantiate_callsite_ty(query, ty));
-
         if let Some(required_ty) = required_ty.map(|ty| {
             if matches!(ty.kind(), TyKind::Alias(..)) {
                 mir_utils::pointee_ty(value.ty).unwrap_or(ty)
             } else {
                 ty
             }
-        }) && property
-            .args()
-            .get(2)
-            .and_then(|arg| self.resolve_arg_term(vm_state, query, arg))
-            .is_none_or(|count| count.simplify().as_u64() == Some(1))
+        }) && count.simplify().as_u64() == Some(1)
             && vm_state.has_bounded_object_span(alloc_id, &value, required_ty)
         {
             return CheckResult::ProvedByRule;
@@ -597,17 +584,8 @@ impl PropertyChecker {
         if let Some((t, n)) = &vm_state.content(alloc_id).element_facts.allocated {
             let resolved_t = vm_state.instantiate_callsite_ty(query, *t);
             if Some(resolved_t) == required_ty {
-                let req_count = property
-                    .args()
-                    .get(2)
-                    .and_then(|a| self.resolve_arg_term(vm_state, query, a));
-                let count_ok = match (
-                    n.simplify().as_u64(),
-                    req_count.as_ref().and_then(|c| c.simplify().as_u64()),
-                ) {
-                    (Some(fact_n), Some(req_n)) => fact_n >= req_n,
-                    _ => false,
-                };
+                let count_ok = matches!((n.simplify().as_u64(), count.simplify().as_u64()),
+                    (Some(available), Some(requested)) if available >= requested);
                 if count_ok {
                     return CheckResult::ProvedByRule;
                 }
@@ -677,7 +655,7 @@ impl PropertyChecker {
         let base = vm_state.allocation_base(alloc_id).clone();
         let size = vm_state.allocation_size(alloc_id).clone();
 
-        let access = self.access_bytes(vm_state, property, 1, 2, query, &value);
+        let access = vm_state.access_bytes(&value, required_ty, count);
 
         // A field-offset pointer (`byte_add(offset_of!())`) is allocated within
         // the *field* it addresses: the accessed range must fit in the field's
@@ -824,13 +802,13 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        if self.count_is_zero(vm_state, query, property, 2) {
+        let Some((contract_ty, count)) = self.memory_access(vm_state, query, property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if count.as_u64() == Some(0) {
             return CheckResult::ProvedByRule;
         }
 
-        let contract_ty = property
-            .try_type_arg_at(1)
-            .map(|ty| vm_state.instantiate_callsite_ty(query, ty));
         if let Some(mut payload_ty) = contract_ty {
             // MaybeUninit accepts uninitialized contents. Arrays and slices
             // of it do too, while reading a pointer still needs a valid value.
@@ -842,7 +820,7 @@ impl PropertyChecker {
             }
         }
 
-        let access = self.access_bytes(vm_state, property, 1, 2, query, &value);
+        let access = vm_state.access_bytes(&value, contract_ty, count.clone());
         let requested_ty = contract_ty.and_then(|ty| {
             if !matches!(ty.kind(), TyKind::Param(_)) {
                 return Some(ty);
@@ -908,11 +886,7 @@ impl PropertyChecker {
                 }
             }
             if let Some(prov) = &value.provenance {
-                let count = property.args().get(2).map_or_else(
-                    || Some(vm_state.int(1)),
-                    |arg| self.resolve_arg_term(vm_state, query, arg),
-                );
-                if let Some((ty, count)) = requested_ty.zip(count) {
+                if let Some(ty) = requested_ty {
                     if vm_state.initialized_prefix_covers(prov, ty, &count) {
                         return CheckResult::ProvedByRule;
                     }
@@ -941,11 +915,6 @@ impl PropertyChecker {
                 && vm_state.content(id).facts.written_pointee_ty
                     == requested_ty.or_else(|| mir_utils::pointee_ty(value.ty))
             {
-                let count = property
-                    .args()
-                    .get(2)
-                    .and_then(|arg| self.resolve_arg_term(vm_state, query, arg))
-                    .unwrap_or_else(|| vm_state.int(1));
                 if vm_state.path_implies(&count.le(&vm_state.int(1))) {
                     return CheckResult::ProvedByRule;
                 }

@@ -3,7 +3,7 @@ use crate::{ContractKind, PropertyKind};
 
 mod clause;
 mod render;
-pub use render::Names;
+pub use render::{Names, loop_explanation};
 mod visit;
 pub use clause::{ContractClause, Declaration, DeclarationClause, finish_ensures, guard_return};
 pub use visit::{
@@ -191,8 +191,7 @@ impl<T, D, R> PropertyArg<T, D, R> {
 
 /// Display metadata for a property expanded from a compound property
 /// (`pred!`-style macro).  Purely presentational: it lets reports render a
-/// macro-expanded contract as a single `name(args)` entry with its doc-derived
-/// meaning, instead of the underlying primitives it expanded into.
+/// macro-expanded contract as a single `name(args)` entry and its one-level definition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ContractOrigin {
     pub name: String,
@@ -319,6 +318,29 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         })
     }
 
+    /// Resolve the element type and count of a memory access. Only an omitted
+    /// count denotes one element. An unresolved explicit count stays unknown.
+    pub fn memory_access<N>(
+        &self,
+        resolve: impl FnOnce(&PropertyArg<T, D, R>) -> Option<N>,
+    ) -> Option<(Option<T>, N)> {
+        use PropertyArg::{Expr, Ty};
+        use PropertyKind::{Allocated, InBound, Init, Typed};
+        let kind = self.kind()?;
+        if !matches!(kind, Allocated | InBound | Init | Typed) {
+            return None;
+        }
+        let one = Expr(ContractExpr::Const(crate::spec::DEFAULT_COUNT.into()));
+        let (ty, count) = match self.args() {
+            [target] if !matches!(target.expr()?, ContractExpr::IndexAccess { .. }) => (None, &one),
+            [_, Ty(ty)] => (Some(*ty), &one),
+            [_, Ty(ty), n] => (Some(*ty), n),
+            [_, Ty(ty), n, PropertyArg::Ident(_)] if kind == Allocated => (Some(*ty), n),
+            _ => return None,
+        };
+        Some((ty, resolve(count)?))
+    }
+
     pub fn try_type_arg_at(&self, index: usize) -> Option<T> {
         match self.args().get(index) {
             Some(PropertyArg::Ty(ty)) => Some(*ty),
@@ -420,6 +442,24 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
                 }
             }
         }
+    }
+
+    /// A direct access has two whole operands. Projected fields cannot be
+    /// replaced by their containing locals, and arrays use index_array_bound.
+    pub fn index_access_bases(&self) -> Option<(PlaceBase, PlaceBase)> {
+        if self.kind() != Some(PropertyKind::InBound) {
+            return None;
+        }
+        let [PropertyArg::Expr(ContractExpr::IndexAccess { slice, index })] = self.args() else {
+            return None;
+        };
+        let (ContractExpr::Place(slice), ContractExpr::Place(index)) =
+            (slice.as_ref(), index.as_ref())
+        else {
+            return None;
+        };
+        (slice.projections.is_empty() && index.projections.is_empty())
+            .then_some((slice.base, index.base))
     }
 
     pub fn index_array_bound(&self) -> Option<Self> {

@@ -410,9 +410,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     .unwrap_or(Local::from_usize(index)),
                 PlaceBase::Return => Local::from_usize(0),
             };
-            return self
-                .field_value(local, &fields)
-                .map(|value| value.z3_term.clone());
+            return self.contract_field_term(local, &fields);
         }
         match place.base {
             PlaceBase::Arg(index) => query

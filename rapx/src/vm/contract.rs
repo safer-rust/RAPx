@@ -267,16 +267,11 @@ impl<'tcx> VmExecutor<'tcx> {
         &self,
         property: &Property<'tcx>,
     ) -> Option<(VmValue<'tcx>, Ty<'tcx>, Int)> {
-        let ty = property.try_type_arg_at(1)?;
+        let (ty, count) = self.typed_memory_access(property)?;
         if crate::def_ids::strips_to_maybe_uninit(ty) {
             return None;
         }
         let value = self.contract_target_value(property)?;
-        let count = if let Some(arg) = property.args().get(2) {
-            self.resolve_contract_count(arg)?
-        } else {
-            self.int(1)
-        };
         let count = self.contract_elem_count(&value, ty, &count)?;
         Some((value, ty, count))
     }
@@ -670,7 +665,7 @@ impl<'tcx> VmExecutor<'tcx> {
     fn materialize_external_alloc(
         &mut self,
         elem_ty: Ty<'tcx>,
-        count_term: Option<Int>,
+        count: &Int,
         val_ty: Ty<'tcx>,
         huge: bool,
     ) -> VmValue<'tcx> {
@@ -690,8 +685,7 @@ impl<'tcx> VmExecutor<'tcx> {
             )
         } else {
             let elem_sz = self.int(elem_sz_raw);
-            let count = count_term.unwrap_or_else(|| self.int(1));
-            let total = formula::byte_len(self, &count, &elem_sz);
+            let total = formula::byte_len(self, count, &elem_sz);
             self.allocate_with_kind(
                 total,
                 heap_align,
@@ -741,21 +735,15 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return;
         }
-        self.materialize_allocated_fact(property);
+        let Some((elem_ty, count)) = self.typed_memory_access(property) else {
+            return;
+        };
+        self.materialize_allocated_fact(property, elem_ty, &count);
         let Some(value) = self.contract_target_value(property) else {
             return;
         };
-        let (Some(alloc_id), Some(elem_ty)) =
-            (value.provenance_alloc_id(), property.try_type_arg_at(1))
-        else {
+        let Some(alloc_id) = value.provenance_alloc_id() else {
             return;
-        };
-        let count = match property.args().get(2) {
-            Some(arg) => match self.resolve_contract_count(arg) {
-                Some(count) => count,
-                None => return,
-            },
-            None => self.int(1),
         };
         // One `[E]` object covers as many elements as its length.
         let Some(count) = self.contract_elem_count(&value, elem_ty, &count) else {
@@ -794,14 +782,12 @@ impl<'tcx> VmExecutor<'tcx> {
         self.alloc_mut(alloc_id).record_bound(range);
     }
 
-    fn materialize_allocated_fact(&mut self, property: &Property<'tcx>) {
-        let elem_ty = property.try_type_arg_at(1);
-        let count_term = property
-            .args()
-            .get(2)
-            .and_then(|a| self.resolve_contract_count(a));
-        let Some(elem_ty) = elem_ty else { return };
-
+    fn materialize_allocated_fact(
+        &mut self,
+        property: &Property<'tcx>,
+        elem_ty: Ty<'tcx>,
+        count_term: &Int,
+    ) {
         let has_nonfield = property
             .target_place()
             .map(|cp| {
@@ -964,6 +950,11 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Resolve a contract count argument to a Z3 term by looking up
     /// the corresponding function parameter in the VM state.
+    fn typed_memory_access(&self, property: &Property<'tcx>) -> Option<(Ty<'tcx>, Int)> {
+        let (ty, count) = property.memory_access(|arg| self.resolve_contract_count(arg))?;
+        Some((ty?, count))
+    }
+
     fn resolve_contract_count(&self, arg: &PropertyArg<'tcx>) -> Option<Int> {
         match arg {
             PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
@@ -1014,8 +1005,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// `InBound(slice, indices)` over an array of indices (`[I; N]`): record
-    /// for each element what [`Self::assert_in_bound_single`] and
-    /// [`Self::assert_range_in_bound`] record for one index.
+    /// for each element what [`Self::assert_in_bound_single`] records for one index.
     fn assert_in_bound_for_each(&mut self, property: &Property<'tcx>, fe_base: &PlaceBase) {
         if matches!(fe_base, PlaceBase::Return) {
             return;
@@ -1072,20 +1062,9 @@ impl<'tcx> VmExecutor<'tcx> {
             let Some(element) = self.field_value(fe_local, &path).map(|v| v.z3_term.clone()) else {
                 continue;
             };
-            let Some(start) = self.slice_index_start_at(elem_ty, &element, fe_local, &path) else {
-                continue;
-            };
-            if elem_ty.is_usize() {
-                self.push_path_constraint(InBound::index(self, &start, &slice_len));
-                continue;
+            if let Some(selection) = self.slice_selection_at(elem_ty, &element, fe_local, &path) {
+                self.push_path_constraint(InBound::slice(self, &selection, &slice_len));
             }
-            let Some(range_len) =
-                self.slice_index_output_len_at(&slice, elem_ty, &element, fe_local, &path)
-            else {
-                continue;
-            };
-            let end = Int::add(&[&start, &range_len]);
-            self.push_path_constraint(InBound::range(self, &start, &end, &slice_len));
         }
     }
 
@@ -1141,73 +1120,23 @@ impl<'tcx> VmExecutor<'tcx> {
             .extend(overlaps.iter().map(Bool::not));
     }
 
-    /// Record the numeric `index < len` bound for a single-index
-    /// `InBound(slice, index)`, so a derived index (e.g. `index - 1` guarded by
-    /// `index >= 1`) can be discharged by SMT rather than only via the coarse
-    /// `in_bounds` flag. A range index records that it lies in the slice.
+    /// Assume the same slice predicate that the caller must prove.
     fn assert_in_bound_single(&mut self, property: &Property<'tcx>) {
-        let Some(ContractExpr::IndexAccess { slice, index }) =
-            property.args().first().and_then(PropertyArg::expr)
-        else {
+        let Some((slice, index)) = index_access_locals(property) else {
             return;
         };
-        let ContractExpr::Place(index_place) = index.as_ref() else {
-            return;
-        };
-        let index_local = index_place.base.to_local();
-        if !matches!(
-            self.frame_body().local_decls[index_local].ty.kind(),
-            rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::Usize)
-        ) {
-            self.assert_range_in_bound(slice, index_local);
+        if slice == rustc_middle::mir::RETURN_PLACE {
             return;
         }
-        let slice_local = match slice.as_ref() {
-            ContractExpr::Place(cp) if !matches!(cp.base, PlaceBase::Return) => {
-                Some(cp.base.to_local())
-            }
-            _ => None,
-        };
-        let Some(slice_local) = slice_local else {
+        let Some(len) = self.local_value(slice).and_then(|v| self.len_from_value(v)) else {
             return;
         };
-        let Some(len) = self
-            .local_value(slice_local)
-            .and_then(|val| self.len_from_value(val))
-        else {
+        let Some(value) = self.local_value(index) else {
             return;
         };
-        let Some(index_term) = self.eval_contract_expr_simple(index) else {
-            return;
-        };
-        self.push_path_constraint(InBound::index(self, &index_term, &len));
-    }
-
-    /// Record that a range index lies in its slice: its length is not
-    /// negative and it ends at or before the slice's length. This is what the
-    /// checker requires of `InBound(slice, range)`.
-    fn assert_range_in_bound(&mut self, slice: &ContractExpr<'tcx>, index_local: Local) {
-        let ContractExpr::Place(place) = slice else {
-            return;
-        };
-        if matches!(place.base, PlaceBase::Return) || !place.projections.is_empty() {
-            return;
+        if let Some(selection) = self.slice_selection_at(value.ty, &value.z3_term, index, &[]) {
+            self.push_path_constraint(InBound::slice(self, &selection, &len));
         }
-        let (Some(slice), Some(index)) = (
-            self.local_value(place.base.to_local()).cloned(),
-            self.local_value(index_local).cloned(),
-        ) else {
-            return;
-        };
-        let (Some(len), Some(start), Some(range_len)) = (
-            self.len_from_value(&slice),
-            self.slice_index_start(&index, index_local),
-            self.slice_index_output_len(&slice, &index, index_local),
-        ) else {
-            return;
-        };
-        let end = Int::add(&[&start, &range_len]);
-        self.push_path_constraint(InBound::range(self, &start, &end, &len));
     }
 
     fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
@@ -1388,20 +1317,15 @@ impl<'tcx> VmExecutor<'tcx> {
         // `Init(p, MaybeUninit<T>, n)` reduces to `Typed(p, MaybeUninit<T>)`: the
         // content carries no validity invariant, so there is nothing to mark
         // initialized — the `Init ⇒ Typed` subsumption records the element type.
-        let is_maybe_uninit = property
-            .try_type_arg_at(1)
-            .map(crate::def_ids::strips_to_maybe_uninit)
-            .unwrap_or(false);
-        if is_maybe_uninit {
+        let Some((ty, count)) = property.memory_access(|arg| self.resolve_contract_count(arg))
+        else {
+            return;
+        };
+        if ty.is_some_and(crate::def_ids::strips_to_maybe_uninit) {
             return;
         }
         let field = self.contract_field_path(property);
-        let prefix = property.try_type_arg_at(1).zip(
-            property
-                .args()
-                .get(2)
-                .and_then(|arg| self.resolve_contract_count(arg)),
-        );
+        let prefix = ty.map(|ty| (ty, count));
         if let Some(prov) = &val.provenance {
             let partial = prefix.as_ref().is_some_and(|(elem, count)| {
                 self.has_partial_init_bound(prov.alloc_id, &val, *elem, count)
@@ -1475,14 +1399,9 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Record the allocation capacity guaranteed for every pointer element.
     fn record_for_each_allocated(&mut self, property: &Property<'tcx>) {
-        let Some(ty) = property.try_type_arg_at(1) else {
+        let Some((ty, count)) = self.typed_memory_access(property) else {
             return;
         };
-        let count = property
-            .args()
-            .get(2)
-            .and_then(|a| self.resolve_contract_count(a))
-            .unwrap_or_else(|| self.int(1));
         let Some(alloc_id) = self.for_each_target_alloc(property) else {
             return;
         };

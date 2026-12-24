@@ -81,6 +81,8 @@ fn init_std_unsound_11() {
     assert_unproved(&output, "unsound_nested_initialized_prefix_with_one_byte_hole", "Init");
     assert_function_result(&output, "sound_initialized_prefix_before_hole", "SOUND");
     assert_function_result(&output, "sound_fully_initialized_large_array", "SOUND");
+    assert_function_result(&output, "sound_default_prefix", "SOUND");
+    assert_unproved(&output, "unsound_default_prefix_as_capacity", "Init");
 }
 
 #[test]

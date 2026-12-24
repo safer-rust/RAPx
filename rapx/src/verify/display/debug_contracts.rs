@@ -383,7 +383,8 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
                 } else {
                     "|-"
                 };
-                rap_info!("{cont}  {indent}{child} {detail}");
+                let meaning = safety_tags::ir::loop_explanation(detail).unwrap_or_default();
+                self.print_contract_lines(&format!("{cont}  {indent}"), child, detail, &meaning);
             }
         }
     }
@@ -434,9 +435,21 @@ impl<'tcx> ContractDebugPrinter<'tcx> {
         if let Some((length, exclusive)) = returned {
             rap_info!("{cont}  [Return Invariants]:");
             let branch = if exclusive { "|-" } else { "`-" };
-            rap_info!("{cont}  {branch} Alive(return[i]) for i in 0..{length}");
+            let prefix = format!("{cont}  ");
+            let alive = PropertyKind::Alive.render_meaning(&["return[i]".into()]);
+            self.print_contract_lines(
+                &prefix,
+                branch,
+                &format!("Alive(return[i]) for i in 0..{length}"),
+                &format!("forall i in 0..{length}: {alive}"),
+            );
             if exclusive {
-                rap_info!("{cont}  `- NonOverlap(return)");
+                self.print_contract_lines(
+                    &prefix,
+                    "`-",
+                    "NonOverlap(return)",
+                    &PropertyKind::NonOverlap.render_meaning(&["return".into()]),
+                );
             }
         }
 

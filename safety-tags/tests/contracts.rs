@@ -102,12 +102,12 @@ fn address_definitions_drive_checks_and_reports() {
         (
             "NonNull",
             AddressPredicate::Address(Comparison::Ne(0)),
-            "{0} as usize != 0",
+            "addr({0}) != 0",
         ),
         (
             "Align",
             AddressPredicate::Remainder(Comparison::Eq(0)),
-            "({0} as usize) % align_of::<{1}>() == 0",
+            "addr({0}) % align_of({1}) == 0",
         ),
     ] {
         let spec = find_spec(tag).unwrap();
@@ -379,34 +379,31 @@ fn reports_use_declared_templates_and_overload_defaults() {
     };
     assert_eq!(
         meaning(PropertyKind::InBound, &["p", "T"]),
-        "same_alloc([p, p + sizeof(T)*1])"
+        "within_allocation(p, size_of(T) * 1)"
     );
-    assert_eq!(
-        meaning(PropertyKind::Allocated, &["p"]),
-        "p points to a live allocation"
-    );
+    assert_eq!(meaning(PropertyKind::Allocated, &["p"]), "allocated(p)");
     assert_eq!(
         meaning(PropertyKind::Allocated, &["p", "T", "n"]),
-        "p points to a live allocation of size: size_of(T) * n"
+        "allocated(p, size_of(T) * n)"
     );
-    assert_eq!(meaning(PropertyKind::Alive, &["p", "'a"]), "*p outlives 'a");
-    assert_eq!(meaning(PropertyKind::Alive, &["p", "a"]), "*p outlives 'a");
-    assert_eq!(meaning(PropertyKind::Alive, &["p"]), "*p outlives return");
+    assert_eq!(
+        meaning(PropertyKind::Alive, &["p", "'a"]),
+        "outlives(p, 'a)"
+    );
+    assert_eq!(meaning(PropertyKind::Alive, &["p", "a"]), "outlives(p, 'a)");
+    assert_eq!(meaning(PropertyKind::Alive, &["p"]), "outlives(p, return)");
     assert_eq!(
         meaning(PropertyKind::Alias, &["p"]),
-        "p aliases another live place (hazard)"
+        "aliases_live_place(p)"
     );
-    assert_eq!(
-        meaning(PropertyKind::Alias, &["p", "q"]),
-        "p and q alias each other (hazard)"
-    );
+    assert_eq!(meaning(PropertyKind::Alias, &["p", "q"]), "aliases(p, q)");
     assert_eq!(
         meaning(PropertyKind::NonOverlap, &["a", "b"]),
-        "[a, b] are pairwise disjoint memory ranges"
+        "disjoint(a, b)"
     );
     assert_eq!(
         meaning(PropertyKind::Size, &["T", "sized"]),
-        "T is Sized (non-ZST)"
+        "size_of(T) != 0"
     );
     assert_eq!(
         meaning(PropertyKind::ValidNum, &["i < n", "n <= k"]),
@@ -447,7 +444,7 @@ fn variadic_forms_require_the_first_operand_and_check_the_last() {
     let args = ["T", "Rc", "Cell", "Ref"].map(str::to_owned);
     assert_eq!(
         PropertyKind::ContainNoType.render_meaning(&args),
-        "T does not structurally contain Rc, Cell, Ref"
+        "!contains_type(T, Rc) && !contains_type(T, Cell) && !contains_type(T, Ref)"
     );
 }
 

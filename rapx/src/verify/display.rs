@@ -126,16 +126,6 @@ fn insert_bounds_into_path(path: &str, param_bounds: &FxHashMap<String, Vec<Stri
     result
 }
 
-/// Prefix a rendered contract according to its role.
-fn contract_kind_prefix(kind: ContractKind) -> &'static str {
-    match kind {
-        ContractKind::Precond => "",
-        ContractKind::Hazard => "[hazard] ",
-        ContractKind::Option_ => "[option] ",
-        ContractKind::Postcond => "[postcond] ",
-    }
-}
-
 /// Render a property as a contract call and its human-readable meaning.
 pub(crate) fn fmt_contract_expanded<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -143,55 +133,7 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
     struct_def_id: Option<DefId>,
     fn_def_id: Option<DefId>,
 ) -> (String, String) {
-    // Compound `def` (e.g. `Ptr2Ref`, `Deref`, user `pred!`): show it
-    // as a single `name(args)` entry with its doc-derived meaning, instead of
-    // the underlying primitives it expanded into.
-    if let Some(origin) = property.origin() {
-        let meaning = origin.meaning.as_deref().unwrap_or("");
-        return (
-            format!(
-                "{}{}({})",
-                contract_kind_prefix(property.contract_kind()),
-                origin.name,
-                origin.args.join(", ")
-            ),
-            meaning.to_string(),
-        );
-    }
-    if let Property::Or(or) = property {
-        let disjunct_count = or.disjuncts.len();
-        let mut call_parts = Vec::new();
-        let mut meaning = format!("any of {disjunct_count} alternative(s):\n");
-        for (gi, disjunct) in or.disjuncts.iter().enumerate() {
-            let is_last = gi + 1 == disjunct_count;
-            let branch = if is_last { "`-" } else { "|-" };
-            let (call, m) = fmt_contract_expanded(tcx, disjunct, struct_def_id, fn_def_id);
-            call_parts.push(call);
-            meaning.push_str(&format!("{branch} {}\n", m));
-        }
-        return (
-            format!("Or({})", call_parts.join(", ")),
-            meaning.trim_end().to_string(),
-        );
-    }
-    if let Property::And(and) = property {
-        let mut call_parts = Vec::new();
-        let mut meanings = Vec::new();
-        for conjunct in and.conjuncts.iter() {
-            let (call, m) = fmt_contract_expanded(tcx, conjunct, struct_def_id, fn_def_id);
-            call_parts.push(call);
-            meanings.push(m);
-        }
-        return (
-            format!("And({})", call_parts.join(", ")),
-            meanings.join(" && "),
-        );
-    }
-    let (call, meaning) = property.expanded_atom(&ReportNames(tcx, struct_def_id, fn_def_id));
-    (
-        format!("{}{call}", contract_kind_prefix(property.contract_kind())),
-        meaning,
-    )
+    property.expanded(&ReportNames(tcx, struct_def_id, fn_def_id))
 }
 
 /// Render an `ensures` clause as `Q`, or `Q if P` when it is conditional,
@@ -214,7 +156,7 @@ pub(crate) fn fmt_ensures_clause<'tcx>(
         return (call, meaning);
     }
     let (premise, premise_meaning) = render(&clause.site.premise);
-    let meaning = [meaning, format!("if: {premise_meaning}")]
+    let meaning = [meaning, format!("if {premise_meaning}")]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()

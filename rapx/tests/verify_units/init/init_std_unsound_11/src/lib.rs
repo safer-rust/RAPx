@@ -57,3 +57,21 @@ pub fn sound_fully_initialized_large_array() -> u8 {
     let slice = unsafe { core::slice::from_raw_parts(data.as_ptr(), 4097) };
     slice[4096]
 }
+
+// Allocation capacity and the initialized prefix are independent.
+#[rapx::requires(Init(_p, u32, _n))]
+unsafe fn require_prefix(_p: *const u32, _n: usize) {}
+
+#[rapx::verify]
+#[rapx::requires(Allocated(p, u32, 2))]
+#[rapx::requires(Init(p, u32))]
+pub unsafe fn sound_default_prefix(p: *const u32) {
+    unsafe { require_prefix(p, 1) }
+}
+
+#[rapx::verify]
+#[rapx::requires(Allocated(p, u32, 2))]
+#[rapx::requires(Init(p, u32))]
+pub unsafe fn unsound_default_prefix_as_capacity(p: *const u32) {
+    unsafe { require_prefix(p, 2) }
+}

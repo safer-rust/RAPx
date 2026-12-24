@@ -100,22 +100,97 @@ fn compound_param_ty_matches_arg_kind(def_ty: &str, kind: ArgKind) -> bool {
 }
 
 impl CompoundSpec {
-    /// Preserve the outermost call for reports, including its source documentation.
+    // Reporting and binding must elide the same optional leaves and operands.
+    fn resolve_args(
+        &self,
+        args: &[CompoundArg],
+        exprs: &[Expr],
+    ) -> Result<Option<Vec<Expr>>, String> {
+        let mut resolved = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            match arg {
+                CompoundArg::Param(i) => {
+                    let Some(value) = exprs.get(*i) else {
+                        // Omit a leaf like Size(T, 0) when T is omitted.
+                        // Truncate only a trailing sequence of omitted parameters.
+                        if args[idx..]
+                            .iter()
+                            .any(|a| !matches!(a,CompoundArg::Param(j) if *j>=exprs.len()))
+                        {
+                            return Ok(None);
+                        }
+                        break;
+                    };
+                    resolved.push(value.clone());
+                }
+                CompoundArg::Lit(text) => {
+                    let mut value = syn::parse_str(text)
+                        .map_err(|err| format!("invalid compound argument {text}: {err}"))?;
+                    Subst {
+                        params: &self.params,
+                        args: exprs,
+                    }
+                    .visit_expr_mut(&mut value);
+                    resolved.push(value);
+                }
+            }
+        }
+        Ok(Some(resolved))
+    }
+
+    fn render_body(
+        &self,
+        body: &CompoundBody,
+        exprs: &[Expr],
+        names: &[String],
+        in_and: bool,
+    ) -> Option<String> {
+        match body {
+            CompoundBody::Call { tag, args } => {
+                let resolved = self.resolve_args(args, exprs).ok()??;
+                let operands = args
+                    .iter()
+                    .zip(&resolved)
+                    .map(|(arg, expr)| match arg {
+                        CompoundArg::Param(i) => names[*i].clone(),
+                        CompoundArg::Lit(_) => crate::compound::render_expr_src(expr),
+                    })
+                    .collect::<Vec<_>>();
+                Some(format!("{tag}({})", operands.join(", ")))
+            }
+            CompoundBody::And(parts) | CompoundBody::Or(parts) => {
+                let and = matches!(body, CompoundBody::And(_));
+                let terms = parts
+                    .iter()
+                    .filter_map(|part| self.render_body(part, exprs, names, and))
+                    .collect::<Vec<_>>();
+                let text = terms.join(if and { " && " } else { " || " });
+                match terms.len() {
+                    0 => None,
+                    1 => Some(text),
+                    _ if in_and && !and => Some(format!("({text})")),
+                    _ => Some(text),
+                }
+            }
+        }
+    }
+
+    /// Preserve the outermost call and its instantiated one-level definition.
     pub fn attach_origin<T: Copy, D: Copy, R: Copy>(
         &self,
         props: &mut [Property<T, D, R>],
         args: &[Expr],
         display: impl Fn(&str, &Expr) -> String,
     ) {
-        let args: Vec<_> = self
+        let names: Vec<_> = self
             .param_tys
             .iter()
             .zip(args)
             .map(|(role, arg)| display(role, arg))
             .collect();
-        let meaning = (!self.doc.is_empty()).then(|| self.doc.join(" "));
+        let meaning = self.render_body(&self.body, args, &names, false);
         for prop in props {
-            prop.set_origin(self.name.clone(), args.clone(), meaning.clone());
+            prop.set_origin(self.name.clone(), names.clone(), meaning.clone());
         }
     }
 
@@ -184,36 +259,9 @@ impl CompoundSpec {
                         ));
                     }
                 }
-                let mut resolved = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    match arg {
-                        CompoundArg::Param(i) => {
-                            let Some(value) = exprs.get(*i) else {
-                                // Omit a leaf like Size(T, 0) when T is omitted.
-                                // Truncate only a trailing sequence of omitted parameters.
-                                if args[idx..]
-                                    .iter()
-                                    .any(|a| !matches!(a,CompoundArg::Param(j) if *j>=exprs.len()))
-                                {
-                                    return Ok(Vec::new());
-                                }
-                                break;
-                            };
-                            resolved.push(value.clone());
-                        }
-                        CompoundArg::Lit(text) => {
-                            let mut value = syn::parse_str(text).map_err(|err| {
-                                format!("invalid compound argument {text}: {err}")
-                            })?;
-                            Subst {
-                                params: &self.params,
-                                args: exprs,
-                            }
-                            .visit_expr_mut(&mut value);
-                            resolved.push(value);
-                        }
-                    }
-                }
+                let Some(resolved) = self.resolve_args(args, exprs)? else {
+                    return Ok(Vec::new());
+                };
                 Ok(bind(tag, &resolved))
             }
         }

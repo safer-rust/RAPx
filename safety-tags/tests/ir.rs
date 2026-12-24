@@ -302,7 +302,7 @@ fn rendering_distinguishes_slice_types_and_iteration() {
     let (_, meaning) = prop.explain_atom(vec!["values".into(), "indices".into()]);
     assert_eq!(
         meaning,
-        "for each index in indices, the selected range is within values"
+        "forall index in indices: index_in_bounds(index, values.len())"
     );
 }
 
@@ -429,5 +429,127 @@ fn return_disjointness_targets_the_whole_return_value() {
     assert_eq!(
         property.args(),
         &[A::Expr(E::Place(ContractPlace::local(0, vec![])))]
+    );
+}
+
+#[test]
+fn direct_slice_access_preserves_argument_order_and_rejects_projections() {
+    use ir::PlaceBase::Arg;
+    let access = |slice| E::IndexAccess {
+        slice: Box::new(E::Place(slice)),
+        index: Box::new(E::Place(ContractPlace::arg(0))),
+    };
+    let bound = |arg| Prop::new_atom(K::InBound, vec![arg]);
+    let direct = access(ContractPlace::arg(2));
+    assert_eq!(
+        bound(A::Expr(direct.clone())).index_access_bases(),
+        Some((Arg(2), Arg(0)))
+    );
+    let array = bound(A::ForEach(direct));
+    assert!(array.index_access_bases().is_none());
+    assert!(array.index_array_bound().is_some());
+    let mut projected = ContractPlace::arg(2);
+    projected
+        .projections
+        .push(ContractProjection::Field { index: 1 });
+    assert!(
+        bound(A::Expr(access(projected)))
+            .index_access_bases()
+            .is_none()
+    );
+}
+
+#[test]
+fn memory_access_defaults_only_an_omitted_count() {
+    let resolve = |arg: &A<&str, (), ()>| match arg.expr()? {
+        E::Const(n) => Some(*n),
+        _ => None,
+    };
+    let ptr = A::Expr(E::Place(ContractPlace::arg(0)));
+    let ty = A::Ty("u8");
+    for kind in [K::Allocated, K::Init, K::Typed, K::InBound] {
+        let access = |args| Prop::new_atom(kind, args).memory_access(resolve);
+        assert_eq!(access(vec![ptr.clone()]), Some((None, 1)));
+        assert_eq!(access(vec![ptr.clone(), ty.clone()]), Some((Some("u8"), 1)));
+        for n in [0, 1, 7] {
+            assert_eq!(
+                access(vec![ptr.clone(), ty.clone(), A::Expr(E::Const(n))]),
+                Some((Some("u8"), n))
+            );
+        }
+        assert_eq!(
+            access(vec![ptr.clone(), ty.clone(), A::Expr(E::Unknown)]),
+            None
+        );
+        let with_allocator = access(vec![
+            ptr.clone(),
+            ty.clone(),
+            A::Expr(E::Const(3)),
+            A::Ident("A".into()),
+        ]);
+        assert_eq!(
+            with_allocator,
+            (kind == K::Allocated).then_some((Some("u8"), 3))
+        );
+    }
+}
+
+#[test]
+fn compound_reports_expand_one_level_and_skip_omitted_leaves() {
+    let mut tags = Registry::builtins().clone();
+    tags.register("/// Documentation only.\nPair(p: Ptr, n: Expr) { NonNull(p) && (ValidNum(n + 1 <= 8) || Null(p)) }").unwrap();
+    let report = |tag: &str, args: &[Expr]| {
+        let mut props = [Prop::new_simple(K::NonNull)];
+        tags.lookup(tag)
+            .unwrap()
+            .attach_origin(&mut props, args, |_, expr| {
+                safety_tags::compound::render_expr_src(expr)
+            });
+        props[0].origin().unwrap().meaning.clone().unwrap()
+    };
+    assert_eq!(
+        report("ValidPtr", &[parse_quote!(p)]),
+        "NonNull(p) && Deref(p)"
+    );
+    assert_eq!(
+        report("ValidPtr", &[parse_quote!(src), parse_quote!(T)]),
+        "NonNull(src) && (Size(T, 0) || Deref(src, T))"
+    );
+    assert_eq!(
+        report("Pair", &[parse_quote!(slot), parse_quote!(len)]),
+        "NonNull(slot) && (ValidNum(len + 1 <= 8) || Null(slot))"
+    );
+}
+
+#[test]
+fn loop_reports_keep_source_names_and_skip_inline_formulas() {
+    assert_eq!(
+        ir::loop_explanation(
+            "#[rapx::loops::invariant(Typed(unwrap_if_some(current), Node), i <= n)]"
+        )
+        .as_deref(),
+        Some("type_invariant(mem(unwrap_if_some(current)), Node)")
+    );
+    assert_eq!(
+        ir::loop_explanation("#[rapx::loops::invariant(i <= n)]"),
+        None
+    );
+    assert_eq!(ir::loop_explanation("#[rapx::loops::exit()]"), None);
+}
+
+#[test]
+fn memory_reports_apply_defaults_and_preserve_grouping() {
+    let args = ["src".to_owned(), "T".to_owned()];
+    assert_eq!(
+        K::Init.render_meaning(&args),
+        "initialized(src, T, 1) && Typed(src, T, 1)"
+    );
+    assert_eq!(
+        K::Typed.render_meaning(&args),
+        "type_invariant(mem(src), T)"
+    );
+    assert_eq!(
+        K::Allocated.render_meaning(&["src".into(), "T".into(), "n + 1".into()]),
+        "allocated(src, size_of(T) * (n + 1))"
     );
 }

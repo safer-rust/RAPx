@@ -76,6 +76,22 @@ The range bounds and pointer types must match.
 Native Rust methods in a tag's `impl` block are
 called by the verifier and are not general expressions in attribute syntax.
 
+## Reading `--debug-contracts`
+
+The first line shows the contract call and its role. The next line explains
+one level of the predicate. For example, `ValidPtr(src, T)` expands to
+`NonNull(src) && (Size(T, 0) || Deref(src, T))`. The renderer substitutes
+the actual arguments into the compound body and omits missing optional
+operands using the same rules as the binder. Documentation comments stay
+in the source.
+
+Address predicates generate their displayed comparisons from the declaration.
+Native checks use compact report notation. For example, `initialized(src, T, 1)`
+denotes the initialization requirement on one element. These descriptions
+are for reading the report. Only expressions supported by the attribute
+parser can be used as contracts. An inline loop comparison or snapshot
+already shows the formula, so the report prints it once.
+
 ## Where to add a tag
 
 Edit the `define_properties!` invocation in [src/spec.rs](src/spec.rs).
@@ -136,8 +152,21 @@ implements `Allocated`. [PropertyKind::binding](src/spec.rs) describes how to
 bind a selected form. For instance, `InBound(slice, i)` uses `Binding::SliceIndex`
 and `Allocated(p, T, allocator = A)` inserts a count of one before `A`.
 
+[Property::memory_access](src/ir.rs) binds the element type and count for
+`Allocated`, `Init`, `Typed` and pointer forms of `InBound`. Omitting the count
+means one element. An explicit zero stays zero. If a supplied count cannot be
+resolved, the access has no known extent. The caller and callee supply their
+own operand resolution.
+
+RAPx reads a scalar or range from MIR and supplies a `SliceSelection` to
+`InBound::slice`. An element at `len` is out of bounds. A range starting at
+`len` with no explicit end selects an empty slice. Inclusive ends are converted
+to exclusive ends before the check. An exhausted inclusive iterator selects
+`end + 1..end + 1`.
+
 | Bound operands | Method | Condition |
 | --- | --- | --- |
+| Slice access | `InBound::slice` | Apply the same rule to a caller obligation and a callee assumption. |
 | Unsigned index | `InBound::index` | `i < len` |
 | Half-open range | `InBound::range` | `start <= end && end <= len` |
 | Nonempty span with exclusive end | `InBound::nonempty_range` | `start < end && end <= len` |

@@ -58,7 +58,7 @@ macro_rules! definition {
         macro_rules! bind { ($p) => { AddressPredicate::Address }; }
         (
             Some(bind!($value)(definition!(@cmp $op $n))),
-            concat!("{0} as usize ", stringify!($op), " ", stringify!($n)),
+            concat!("addr({0}) ", stringify!($op), " ", stringify!($n)),
         )
     }};
     ([($p:ident: Target, $t:ident: Ty)] {
@@ -67,7 +67,7 @@ macro_rules! definition {
         macro_rules! bind { ($p, $t) => { AddressPredicate::Remainder }; }
         (
             Some(bind!($value, $ty)(definition!(@cmp $op $n))),
-            concat!("({0} as usize) % align_of::<{1}>() ", stringify!($op), " ", stringify!($n)),
+            concat!("addr({0}) % align_of({1}) ", stringify!($op), " ", stringify!($n)),
         )
     }};
     (@cmp == $n:literal) => { $crate::predicate::Comparison::Eq($n) };
@@ -86,14 +86,14 @@ mod tests {
             definition!([(ptr: Target)] { addr(ptr) == 8 }),
             (
                 Some(AddressPredicate::Address(Comparison::Eq(8))),
-                "{0} as usize == 8"
+                "addr({0}) == 8"
             )
         );
         assert_eq!(
             definition!([(ptr: Target, U: Ty)] { addr(ptr) % align_of(U) != 1 }),
             (
                 Some(AddressPredicate::Remainder(Comparison::Ne(1))),
-                "({0} as usize) % align_of::<{1}>() != 1"
+                "addr({0}) % align_of({1}) != 1"
             )
         );
     }

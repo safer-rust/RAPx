@@ -65,9 +65,9 @@ pub enum CStrMode {
 impl CStrMode {
     pub fn meaning(self) -> &'static str {
         match self {
-            Self::Prefix => "{0} reaches a NUL terminator",
-            Self::Exact => "the {1} bytes at {0} contain exactly one NUL at the end",
-            Self::Payload => "the {1} bytes at {0} contain no NUL",
+            Self::Prefix => "nul_terminated({0})",
+            Self::Exact => "first_nul({0}, {1}) == Some({1} - 1)",
+            Self::Payload => "first_nul({0}, {1}) == None",
         }
     }
 

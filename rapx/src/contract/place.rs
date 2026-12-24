@@ -99,23 +99,8 @@ pub(crate) fn projected_ty<'tcx>(
 
 /// Extract the bound slice and index locals from an `InBound` property.
 pub(crate) fn index_access_locals(property: &Property<'_>) -> Option<(Local, Local)> {
-    let Property::Atom(atom) = property else {
-        return None;
-    };
-    if atom.kind != PropertyKind::InBound {
-        return None;
-    }
-    let Some(ContractExpr::IndexAccess { slice, index }) =
-        atom.args.first().and_then(PropertyArg::expr)
-    else {
-        return None;
-    };
-    let (ContractExpr::Place(slice), ContractExpr::Place(index)) = (slice.as_ref(), index.as_ref())
-    else {
-        return None;
-    };
-    (slice.projections.is_empty() && index.projections.is_empty())
-        .then(|| (slice.base.to_local(), index.base.to_local()))
+    let (slice, index) = property.index_access_bases()?;
+    Some((slice.to_local(), index.to_local()))
 }
 
 /// Extract the bound result, base, and index locals from a `SliceOffset` property.

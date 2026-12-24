@@ -40,6 +40,10 @@ sound_tests_multi! {
         "sound_inclusive_range_array",
         "sound_copy_range_array",
         "sound_copy_inclusive_range_array",
+        "sound_inclusive_prefix",
+        "sound_suffix_at_end",
+        "sound_full_range",
+        "sound_prefix_from_suffix",
     ],
     // `assume_init` keeps the elements written into a `MaybeUninit` array.
     inbound_sound_15: "verify_units/inbound/inbound_sound_15" => [

@@ -205,13 +205,40 @@ fn partial_cstr_evidence_only_constrains_selected_bytes() {
 
 #[test]
 fn normalized_slice_bounds_agree_with_rust() {
+    use safety_tags::spec::SliceSelection::{Element, Range};
     let d = &Concrete;
     for len in 0..=5 {
         let data = vec![(); len];
         let n = len as i128;
+        let accepts = |selection| InBound::slice(d, &selection, &n);
+        assert!(accepts(Range {
+            start: 0,
+            end: None
+        }));
         for start in 0..=6 {
             let i = start as i128;
-            assert_eq!(InBound::index(d, &i, &n), data.get(start).is_some());
+            assert_eq!(accepts(Element(i)), data.get(start).is_some());
+            assert_eq!(
+                accepts(Range {
+                    start: i,
+                    end: None
+                }),
+                data.get(start..).is_some()
+            );
+            assert_eq!(
+                accepts(Range {
+                    start: 0,
+                    end: Some(i)
+                }),
+                data.get(..start).is_some()
+            );
+            assert_eq!(
+                accepts(Range {
+                    start: 0,
+                    end: Some(i + 1)
+                }),
+                data.get(..=start).is_some()
+            );
             assert_eq!(InBound::prefix(d, &i, &n), data.get(..start).is_some());
             assert_eq!(
                 InBound::nonempty_range(d, &i, &(i + 1), &n),
@@ -220,13 +247,34 @@ fn normalized_slice_bounds_agree_with_rust() {
             for end in 0..=6 {
                 let j = end as i128;
                 assert_eq!(
-                    InBound::range(d, &i, &j, &n),
+                    accepts(Range {
+                        start: i,
+                        end: Some(j)
+                    }),
                     data.get(start..end).is_some()
                 );
                 assert_eq!(
                     InBound::nonempty_range(d, &i, &j, &n),
                     start < end && data.get(start..end).is_some()
                 );
+                assert_eq!(
+                    accepts(Range {
+                        start: i,
+                        end: Some(j + 1)
+                    }),
+                    data.get(start..=end).is_some()
+                );
+                if start <= end {
+                    let mut exhausted = start..=end;
+                    while exhausted.next().is_some() {}
+                    assert_eq!(
+                        accepts(Range {
+                            start: j + 1,
+                            end: Some(j + 1)
+                        }),
+                        data.get(exhausted).is_some()
+                    );
+                }
             }
         }
     }

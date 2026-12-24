@@ -113,3 +113,26 @@ pub unsafe fn sound_copy_inclusive_range_array(
     let p: *mut [u32] = s;
     unsafe { &mut *p.get_unchecked_mut(a[1].clone()) }
 }
+
+#[rapx::verify]
+#[rapx::requires(InBound(s, i))]
+pub unsafe fn sound_inclusive_prefix(s: &[u32], i: usize) -> &[u32] {
+    unsafe { s.get_unchecked(..=i) }
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(s, r))]
+pub unsafe fn sound_suffix_at_end(s: &[u32], r: Range<usize>) -> &[u32] {
+    unsafe { s.get_unchecked(r.end..) }
+}
+
+#[rapx::verify]
+pub fn sound_full_range(s: &[u32]) -> &[u32] {
+    unsafe { s.get_unchecked(..) }
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(s, r))]
+pub unsafe fn sound_prefix_from_suffix(s: &[u32], r: std::ops::RangeFrom<usize>) -> &[u32] {
+    unsafe { s.get_unchecked(..r.start) }
+}

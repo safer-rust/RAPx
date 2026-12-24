@@ -12,6 +12,7 @@ mod ownership;
 mod strings;
 mod traits;
 mod values;
+pub use bounds::SliceSelection;
 pub use memory::WriteAccess;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -265,13 +266,15 @@ impl Contains {
     }
 }
 
+pub(crate) const DEFAULT_COUNT: u64 = 1;
+
 define_properties! {
     /// The address of `p` is nonzero.
     NonNull(p: Target) -> bool { addr(p) != 0 } => Precond;
 
     /// The result starts at the selected offset in the slice and preserves the selected length for slice results.
     SliceOffset(result: Target, slice: Target, index: Target) => Postcond,
-        "{0} points into {1} at the start of {2} and preserves the selected length for slice results";
+        "matches_slice_offset({0}, {1}, {2})";
 
     /// The address of `p` is zero.
     Null(p: Target) -> bool { addr(p) == 0 } => Precond;
@@ -280,19 +283,19 @@ define_properties! {
     Owning(p: Target)
         | (p: Target, T: Ty)
         | (p: Target, T: Ty, n: Expr) => Precond,
-        "ownership(*{0}) = none: no other live owner points to the pointee";
+        "!has_other_live_owner({0})";
 
     /// The pointer came from [a matching transfer](PtrFrom::check) via `T::into_raw` on this path.
     PtrFrom(p: Target, T: Ty) => Precond,
-        "{0} originates from an into_raw call on {1} in this path";
+        "origin({0}) == {1}::into_raw";
 
     /// The descriptor is open. Nonnegative numbers alone do not establish this.
     Opened(fd: Target) => Precond,
-        "{0} is a valid open file descriptor";
+        "is_open({0})";
 
     /// Execution cannot reach this point.
     Unreachable() => Precond,
-        "this branch is unreachable";
+        "false";
 
     /// The address of `p` is a multiple of the alignment of `T`.
     Align(p: Target, T: Ty) -> bool { addr(p) % align_of(T) == 0 } => Precond;
@@ -301,96 +304,96 @@ define_properties! {
     Typed(p: Target)
         | (p: Target, T: Ty)
         | (p: Target, T: Ty, n: Expr) => Precond,
-        "*{0} holds TypeInvariant({1})";
+        "forall i in 0..{2}: type_invariant(mem({0}, i), {1})";
 
     /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::prefix).
     Init(p: Target)
         | (p: Target, T: Ty)
         | (p: Target, T: Ty, n: Expr) => Precond,
-        "forall i in 0..{2}: *({0} + i*sizeof({1})) |= type_invariant({1}), and the {2} value(s) are initialized";
+        "initialized({0}, {1}, {2}) && Typed({0}, {1}, {2})";
 
     /// The selected bytes form [valid UTF-8](crate::strings::valid_utf8).
     ValidString(p: Target, T: Ty, n: Expr)
         | (p: Target) => Precond,
-        "{0} is valid UTF-8";
+        "valid_utf8({0}, {1}, {2})";
 
     /// The memory is nonvolatile. RAPx currently assumes this condition.
     NonVolatile(p: Target)
         | (p: Target, T: Ty)
         | (p: Target, T: Ty, n: Expr) => Precond,
-        "{0} does not reference volatile memory";
+        "!volatile({0})";
 
     /// Every valid source representation is [valid for the destination](ValidTransmute::check).
     ValidTransmute(From: Ty, To: Ty) => Precond,
-        "bytes_of({1}) within bytes_of({0})";
+        "size_of({0}) == size_of({1}) && valid_bits({0}) ⊆ valid_bits({1})";
 
     /// The type implements the named trait.
     Trait(T: Ty, bound: Ident) => Precond,
-        "{0} satisfies the trait bound {1}";
+        "{0}: {1}";
 
     /// The type structurally excludes the named types. More than one exclusion is allowed.
     ContainNoType(T: Ty, excluded: Ident) [Binding::RepeatLast] => Precond,
-        "{0} does not structurally contain {1}";
+        "!contains_type({0}, {1})";
 
     /// Shared mutations through `&T` are synchronized.
     RefSend(T: Ty) => Precond,
-        "&{0} is Send: all shared mutations of {0} go through a synchronization primitive";
+        "synchronized_shared_mutation({0})";
 
     /// The type contains no raw pointers.
     NoRawPtr(T: Ty) => Precond,
-        "{0} has no raw pointers";
+        "!contains_raw_ptr({0})";
 
     /// The type contains no interior mutability.
     NoInternalMut(T: Ty) => Precond,
-        "{0} has no interior mutation through raw pointers";
+        "!interior_mutation({0})";
 
     /// Interior mutation is exclusive to a unique owner.
     UniInternalMut(T: Ty) => Precond,
-        "{0} has unique interior mutation (exclusive owner, no aliasing Clone)";
+        "unique_interior_mutation({0})";
 
     /// Raw pointer updates are synchronized or atomic.
     AtomicUpdate(T: Ty) => Precond,
-        "{0} updates its raw pointers under synchronization or atomically";
+        "atomic_or_synchronized_updates({0})";
 
     /// The type has [no internal or trailing padding](NoPadding::fields).
     NoPadding(T: Ty) => Precond,
-        "{0} has no padding bytes between fields";
+        "padding_bytes({0}) == 0";
 
     /// Scan to the first NUL, or check a [bounded string](crate::strings::CStrMode).
     /// With a length, `with_nul` defaults to true.
     ValidCString(p: Target)
         | (p: Target, n: Expr)
         | (p: Target, n: Expr, with_nul: Bool) => Precond,
-        "{0} is a NUL-terminated C string";
+        "nul_terminated({0})";
 
     /// The discriminant equals that of the requested variant.
     Unwrap(value: Target, variant: Ident) => Precond,
-        "unwrap({0}) = {1}";
+        "variant({0}) == {1}";
 
     /// The type has the specified [size in bytes](Size::bytes) or the indicated sizedness.
     Size(T: Ty, sizedness: Ident)
         | (T: Ty, bytes: Expr) => Precond,
-        "sizeof({0}) = {1}";
+        "size_of({0}) == {1}";
 
     /// A live allocation [covers](Allocated::covers) the requested elements at `p`. A named allocator can be specified with `allocator = name`.
     Allocated(p: Target)
         | (p: Target, T: Ty)
         | (p: Target, T: Ty, n: Expr)
-        | (p: Target, T: Ty, allocator: Ident) [Binding::DefaultCount(1)]
+        | (p: Target, T: Ty, allocator: Ident) [Binding::DefaultCount(DEFAULT_COUNT)]
         | (p: Target, T: Ty, n: Expr, allocator: Ident) => Precond,
-        "{0} points to a live allocation of size: size_of({1}) * {2}";
+        "allocated({0}, size_of({1}) * {2})";
 
     /// The index selects a valid element or range for a slice of this length.
     IndexInBound(index: Target, len: Expr) => Precond,
-        "Index {0} is valid for a slice of length {1}";
+        "index_in_bounds({0}, {1})";
 
     /// The two indices select disjoint elements.
     IndicesDisjoint(left: Target, right: Target) => Precond,
-        "Indices {0} and {1} select disjoint elements";
+        "!index_overlap({0}, {1})";
 
     /// Every index selects a valid element or range for this length.
     IndicesInBound(indices: Target, len: Expr) => Precond,
-        "Each index in {0} is valid for a slice of length {1}";
+        "forall i in {0}: index_in_bounds(i, {1})";
 
     /// A [pointer movement](InBound::within) stays within its allocation,
     /// or a slice [index](InBound::index) or [range](InBound::range) fits.
@@ -398,7 +401,7 @@ define_properties! {
         | (p: Target, T: Ty)
         | (slice: Target, index: Expr) [Binding::SliceIndex]
         | (p: Target, T: Ty, count: Expr) => Precond,
-        "same_alloc([{0}, {0} + sizeof({1})*{2}])";
+        "within_allocation({0}, size_of({1}) * {2})";
 
     /// The selected [memory ranges](NonOverlap::elements) or
     /// [index ranges](NonOverlap::index_overlap) are pairwise disjoint.
@@ -406,7 +409,7 @@ define_properties! {
         | (left: Target, right: Target)
         | (left: Target, right: Target, T: Ty)
         | (left: Target, right: Target, T: Ty, n: Expr) => Precond,
-        "[{0}] are pairwise disjoint memory ranges";
+        "disjoint({0})";
 
     /// All supplied [numeric comparisons](crate::numeric::RelOp) hold, for example `ValidNum(i <= n)`.
     ValidNum(condition: Expr) [Binding::RepeatLast] => Precond,
@@ -415,24 +418,24 @@ define_properties! {
     /// Aliasing with another live place or a named second target. See [live reference conflicts](Alias::conflict).
     Alias(p: Target)
         | (left: Target, right: Target) => Hazard,
-        "{0} and {1} alias each other (hazard)";
+        "aliases({0}, {1})";
 
     /// The pointee [outlives the specified lifetime](Alive::covers).
     Alive(p: Target)
         | (p: Target, lifetime: Lifetime) => Precond,
-        "*{0} outlives '{1}";
+        "outlives({0}, {1})";
 
     /// The pointee stays at its address for the required lifetime.
     Pinned(p: Target, lifetime: Lifetime) => Precond,
-        "{0} will not be moved";
+        "pinned({0}, {1})";
 
     /// Each destination-sized chunk of the source is a valid destination value.
     SubsliceTransmute(From: Ty, To: Ty) [Binding::SliceElement] => Precond,
-        "[{0}] as [{1}]: every size_of({1})-byte contiguous chunk of [{0}] is a valid bit-pattern of {1} (type_invariant satisfied, alignment not required)\nforall w subset bytes([{0}]), |w| == |{1}|: reinterpret_as_{1}(w) |= type_invariant({1})";
+        "forall w in windows(bytes([{0}]), size_of({1})): valid_bits(w, {1})";
 
     /// Placeholder for an unresolved contract.
     Unknown as "TobeSpecified" => Precond,
-        "(unresolved contract)";
+        "unresolved";
 }
 
 pub fn find_spec(name: &str) -> Option<&'static PropertySpec> {
@@ -465,30 +468,56 @@ pub fn render_template(template: &str, args: &[String]) -> String {
 }
 
 impl PropertyKind {
-    /// Select the explanation for a bound call, including omitted operands.
+    /// Format report notation for native checks and compiled address predicates.
     pub fn render_meaning(self, args: &[String]) -> String {
         let template = match (self, args) {
-            (Self::Size, [_, keyword]) if keyword == "sized" => "{0} is Sized (non-ZST)",
-            (Self::Size, [_, keyword]) if keyword == "unsized" => "{0} is !Sized",
-            (Self::Alive, [_]) => "*{0} outlives return",
-            (Self::Alive, [ptr, lt]) => {
-                return format!("*{ptr} outlives '{}", lt.trim_start_matches('\''));
+            (Self::Size, [_, keyword]) if keyword == "sized" => "size_of({0}) != 0",
+            (Self::Size, [_, keyword]) if keyword == "unsized" => "dynamically_sized({0})",
+            (Self::Alive, [_]) => "outlives({0}, return)",
+            (Self::Alive | Self::Pinned, [ptr, lt]) => {
+                return render_template(
+                    self.definition().1,
+                    &[ptr.clone(), format!("'{}", lt.trim_start_matches('\''))],
+                );
             }
-            (Self::Allocated, [_]) => "{0} points to a live allocation",
-            (Self::Allocated, [_, _]) => "{0} points to a live allocation of size: size_of({1})",
-            (Self::Alias, [_]) => "{0} aliases another live place (hazard)",
-            (Self::InBound, [ptr, tail @ ..]) if tail.len() < 2 => {
-                let ty = tail.first().map(String::as_str).unwrap_or("?");
-                return render_template(self.definition().1, &[ptr.clone(), ty.into(), "1".into()]);
+            (Self::Allocated | Self::InBound, [ptr, ty, count, ..])
+                if count.contains(" + ") || count.contains(" - ") || count.starts_with("if ") =>
+            {
+                return render_template(
+                    self.definition().1,
+                    &[ptr.clone(), ty.clone(), format!("({count})")],
+                );
             }
+            (Self::Allocated, [_]) => "allocated({0})",
+            (Self::Allocated, [_, _]) => "allocated({0}, size_of({1}))",
+            (Self::ValidString, [_]) => "valid_utf8({0})",
+            (Self::Alias, [_]) => "aliases_live_place({0})",
+            (Self::InBound, [_]) => "in_bounds({0})",
+            (Self::Typed, [_]) => "type_invariant(mem({0}))",
+            (Self::Typed, [_, _]) => "type_invariant(mem({0}), {1})",
+            (Self::Init, [_]) => "initialized({0}) && Typed({0})",
+            (Self::Init | Self::InBound, [ptr, ty]) => {
+                return render_template(
+                    self.definition().1,
+                    &[ptr.clone(), ty.clone(), DEFAULT_COUNT.to_string()],
+                );
+            }
+            (Self::NonOverlap, [_]) => "pairwise_disjoint({0})",
             (Self::NonOverlap, _) => {
                 return render_template(self.definition().1, &[args.join(", ")]);
             }
             (Self::ValidNum, _) => return args.join(" && "),
             (Self::ContainNoType, [ty, excluded @ ..]) => {
-                return render_template(self.definition().1, &[ty.clone(), excluded.join(", ")]);
+                return excluded
+                    .iter()
+                    .map(|item| format!("!contains_type({ty}, {item})"))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
             }
-            (Self::WriteAccess, _) => "{0} cannot be written through this pointer",
+            (Self::WriteAccess, _) => "!writable({0})",
+            (Self::NonOverlapPrefix, [_, _]) => "pairwise_disjoint({0}[..{1}])",
+            (Self::NonOverlapPrefix, [_, _, _]) => "disjoint({0}[..{1}], {0}[{2}])",
+            (Self::IndicesInBound, [_, _, _]) => "forall i in {0}[..{2}]: index_in_bounds(i, {1})",
             _ => self.definition().1,
         };
         render_template(template, args)

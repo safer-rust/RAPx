@@ -358,16 +358,22 @@ impl<'tcx> VmExecutor<'tcx> {
         if field_path.is_empty() {
             self.local_value(local).map(|v| v.z3_term.clone())
         } else {
-            self.field_value(local, &field_path)
-                .map(|v| v.z3_term.clone())
-                .or_else(|| {
-                    let alloc = self.local_alloc_id(local)?;
-                    let ty = self.frame_body().local_decls[local].ty;
-                    let field_ty = mir_utils::projected_field_ty(self.tcx, ty, &field_path)?;
-                    self.load_transparent_field(alloc, ty, &field_path, field_ty)
-                        .map(|value| value.z3_term)
-                })
+            self.contract_field_term(local, &field_path)
         }
+    }
+
+    /// A field inside a transparent wrapper can be stored at the wrapper's
+    /// path. Numeric expressions and memory counts must read the same term.
+    pub(super) fn contract_field_term(&self, local: Local, path: &[usize]) -> Option<Int> {
+        self.field_value(local, path)
+            .map(|v| v.z3_term.clone())
+            .or_else(|| {
+                let alloc = self.local_alloc_id(local)?;
+                let ty = self.frame_body().local_decls[local].ty;
+                let field_ty = mir_utils::projected_field_ty(self.tcx, ty, path)?;
+                self.load_transparent_field(alloc, ty, path, field_ty)
+                    .map(|value| value.z3_term)
+            })
     }
 
     fn eval_contract_operand(&self, op: &Operand<'tcx>) -> Option<Int> {

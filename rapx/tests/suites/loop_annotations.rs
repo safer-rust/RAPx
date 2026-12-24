@@ -348,6 +348,8 @@ fn loop_invariant_disjoint_indices() {
         for line in [
             "method: get_disjoint_unchecked_mut",
             "Alive(return[i]) for i in 0..N",
+            "forall i in 0..N: outlives(return[i], return)",
+            "pairwise_disjoint(return)",
             "NonOverlap(return)",
             "[Unsafe Callees]",
             "[Loop Annotations]",

@@ -203,19 +203,6 @@ impl PropertyChecker {
         }
         // A slice access covers its whole length, not one element.
         let slice_len = vm_state.unsized_slice_len(&value, property.try_type_arg_at(1));
-        // `in_bounds` records "points at a valid element" (established by a
-        // single-element deref/contract), so it only discharges a single-element
-        // InBound.  A `count > 1` check still needs the byte-range proof below.
-        if value.facts.in_bounds && slice_len.is_none() {
-            let count_one = property
-                .args()
-                .get(2)
-                .and_then(|a| self.resolve_arg_term(vm_state, query, a))
-                .is_none_or(|c| c.simplify().as_u64() == Some(1));
-            if count_one {
-                return CheckResult::ProvedByRule;
-            }
-        }
         // `byte_add(offset_of!(Container, field))` always keeps the pointer
         // within the container allocation, because the byte offset of a field
         // never exceeds `size_of::<Container>()`.  This covers patterns such
@@ -223,10 +210,18 @@ impl PropertyChecker {
         if self.count_is_offset_of(vm_state, query, property, &value) {
             return CheckResult::ProvedByRule;
         }
-        if self.count_is_zero(vm_state, query, property, 2) {
+        let Some((required_ty, count_term)) = self.memory_access(vm_state, query, property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        // A single-element fact does not cover a larger access or an entire slice.
+        if count_term.as_u64() == Some(0)
+            || (value.facts.in_bounds
+                && slice_len.is_none()
+                && count_term.simplify().as_u64() == Some(1))
+        {
             return CheckResult::ProvedByRule;
         }
-        let access = self.access_bytes(vm_state, property, 1, 2, query, &value);
+        let access = vm_state.access_bytes(&value, required_ty, count_term.clone());
         let Some(alloc_id) = value.provenance_alloc_id() else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -251,13 +246,7 @@ impl PropertyChecker {
         // byte-range proof below handles that direction.
         // A `[E]` access is counted in `E` elements: its count is scaled by
         // its length below.
-        let matching_element_ty = property
-            .args()
-            .get(1)
-            .and_then(|arg| match arg {
-                PropertyArg::Ty(ty) => Some(vm_state.instantiate_callsite_ty(query, *ty)),
-                _ => None,
-            })
+        let matching_element_ty = required_ty
             .map(|ty| match ty.kind_ref() {
                 TyKind::Slice(elem) => *elem,
                 _ => ty,
@@ -276,11 +265,6 @@ impl PropertyChecker {
                     }),
             )
         {
-            let count_term = property
-                .args()
-                .get(2)
-                .and_then(|a| self.resolve_arg_term(vm_state, query, a))
-                .unwrap_or_else(|| vm_state.int(1));
             let count_term = match &slice_len {
                 Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
@@ -420,131 +404,36 @@ impl PropertyChecker {
         mir_utils::pointee_ty(value.ty).is_some_and(|pointee| pointee == container)
     }
 
-    pub(super) fn resolve_index_access_args(
-        property: &Property<'_>,
-    ) -> (Option<usize>, Option<usize>) {
-        if let Some(ContractExpr::IndexAccess { slice, index }) =
-            property.args().first().and_then(PropertyArg::expr)
-        {
-            let slice_idx = Self::extract_place_arg_index(slice);
-            let index_idx = Self::extract_place_arg_index(index);
-            (slice_idx, index_idx)
-        } else {
-            (Some(0), Some(1))
-        }
-    }
-
-    pub(super) fn extract_place_arg_index(expr: &ContractExpr<'_>) -> Option<usize> {
-        match expr {
-            ContractExpr::Place(cp) => match cp.base {
-                PlaceBase::Arg(n) => Some(n),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(super) fn check_in_bound_slice<'tcx>(
+    fn check_in_bound_slice<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         solver: &Solver,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let (slice_arg_idx, index_arg_idx) = Self::resolve_index_access_args(property);
-
-        let slice_val = match slice_arg_idx.and_then(|idx| query.args.get(idx)) {
-            Some(op) => vm_state.value_of_operand(op),
-            None => return CheckResult::Unknown(UnknownReason::Unimplemented),
+        let Some((PlaceBase::Arg(slice), PlaceBase::Arg(index))) = property.index_access_bases()
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if let Some(index_op) = index_arg_idx.and_then(|idx| query.args.get(idx)) {
-            let index_val = vm_state.value_of_operand(index_op);
-            if let Some(bound) = vm_state.snapshot_index_bound(&slice_val, &index_val) {
-                return crate::proof::query::check_negated(solver, &bound.not());
-            }
-            if vm_state.has_matching_index_access_fact(&slice_val, &index_val) {
-                return CheckResult::ProvedByRule;
-            }
+        let (Some(slice_op), Some(index_op)) = (query.args.get(slice), query.args.get(index))
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let slice_val = vm_state.value_of_operand(slice_op);
+        let index_val = vm_state.value_of_operand(index_op);
+        if let Some(bound) = vm_state.snapshot_index_bound(&slice_val, &index_val) {
+            return crate::proof::query::check_negated(solver, &bound.not());
         }
-        let (index_val, range_start, is_range, inclusive) = match index_arg_idx
-            .and_then(|idx| query.args.get(idx))
-        {
-            Some(op) => {
-                if let Some(end_val) = self.extract_range_end(vm_state, op) {
-                    let index = vm_state.value_of_operand(op);
-                    let (needs_start, inclusive) = match index.ty.kind() {
-                        TyKind::Adt(def, _) => {
-                            let kind = mir_utils::range_kind(vm_state.tcx, def.did());
-                            (
-                                matches!(
-                                    kind,
-                                    mir_utils::RangeKind::Range
-                                        | mir_utils::RangeKind::RangeInclusive
-                                ) || type_ids::is_index_range(def.did()),
-                                matches!(kind, mir_utils::RangeKind::RangeInclusive),
-                            )
-                        }
-                        _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-                    };
-                    let start = if needs_start {
-                        // An exhausted RangeInclusive starts at its exclusive end.
-                        // Use the same offset as the slice pointer and length model.
-                        let start = op
-                            .place()
-                            .and_then(|place| place.as_local())
-                            .and_then(|local| vm_state.slice_index_start(&index, local))
-                            .or_else(|| {
-                                self.extract_range_field(vm_state, op, 0).map(|v| v.z3_term)
-                            });
-                        match start {
-                            Some(start) => Some(start),
-                            None => return CheckResult::Unknown(UnknownReason::Unimplemented),
-                        }
-                    } else {
-                        None
-                    };
-                    (end_val, start, true, inclusive)
-                } else {
-                    let value = vm_state.value_of_operand(op);
-                    match value.ty.kind() {
-                        TyKind::Uint(rustc_middle::ty::UintTy::Usize) => {
-                            (value, None, false, false)
-                        }
-                        TyKind::Adt(def, _) => {
-                            let did = def.did();
-                            let kind = mir_utils::range_kind(vm_state.tcx, did);
-                            if matches!(kind, mir_utils::RangeKind::RangeFrom)
-                                || crate::def_ids::lang_api::matches(
-                                    vm_state.tcx,
-                                    did,
-                                    crate::def_ids::lang_api::LangItem::RangeToInclusive,
-                                )
-                            {
-                                let Some(field) = self.extract_range_field(vm_state, op, 0) else {
-                                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                                };
-                                let inclusive = !matches!(kind, mir_utils::RangeKind::RangeFrom);
-                                (field, None, true, inclusive)
-                            } else if crate::def_ids::lang_api::matches(
-                                vm_state.tcx,
-                                did,
-                                crate::def_ids::lang_api::LangItem::RangeFull,
-                            ) {
-                                (
-                                    VmValue::new(vm_state.int(0), vm_state.tcx.types.usize),
-                                    None,
-                                    true,
-                                    false,
-                                )
-                            } else {
-                                return CheckResult::Unknown(UnknownReason::Unimplemented);
-                            }
-                        }
-                        _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-                    }
-                }
-            }
-            None => return CheckResult::Unknown(UnknownReason::Unimplemented),
+        if vm_state.has_matching_index_access_fact(&slice_val, &index_val) {
+            return CheckResult::ProvedByRule;
+        }
+        let Some(selection) =
+            vm_state.slice_selection_with(index_val.ty, &index_val.z3_term, |i| {
+                self.extract_range_field(vm_state, index_op, i)
+                    .map(|v| v.z3_term)
+            })
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
         let data_alloc_id = slice_val.provenance_alloc_id();
@@ -563,28 +452,8 @@ impl PropertyChecker {
             size.div(&elem_sz)
         });
 
-        solver.push();
-        // As in `into_slice_range`, an inclusive end `end` is the exclusive end `end + 1`.
-        let end = if is_range && inclusive {
-            index_val.z3_term.clone() + &vm_state.int(1)
-        } else {
-            index_val.z3_term.clone()
-        };
-        let valid = if let Some(start) = range_start {
-            InBound::range(vm_state, &start, &end, &len)
-        } else if is_range {
-            InBound::prefix(vm_state, &end, &len)
-        } else {
-            InBound::index(vm_state, &index_val.z3_term, &len)
-        };
-        solver.assert(&valid.not());
-        let r = match crate::solver::check(solver) {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => CheckResult::Failed,
-            _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-        };
-        solver.pop(1).expect("solver scope was pushed");
-        r
+        let valid = InBound::slice(vm_state, &selection, &len);
+        crate::proof::query::check_negated(solver, &valid.not())
     }
 
     pub(super) fn extract_range_end<'tcx>(

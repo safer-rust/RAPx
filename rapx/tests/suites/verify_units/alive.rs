@@ -37,7 +37,7 @@ fn alive_sound_04() {
         &["verify", "--mode", "targeted", "--debug-contracts"],
     );
     assert_contain(&output, "Alive(ptr, 'a)");
-    assert_contain(&output, "*ptr outlives 'a");
+    assert_contain(&output, "outlives(ptr, 'a)");
 }
 
 unsound_weak_tests! {

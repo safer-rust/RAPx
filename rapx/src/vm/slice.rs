@@ -7,7 +7,9 @@ use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
 };
-use safety_tags::spec::{IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset};
+use safety_tags::spec::{
+    IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset, SliceSelection,
+};
 use z3::{
     FuncDecl, Sort,
     ast::{Ast, Bool, Int, forall_const},
@@ -283,20 +285,17 @@ impl<'tcx> VmExecutor<'tcx> {
         index: &VmValue<'tcx>,
         index_local: Local,
     ) -> Option<Int> {
-        self.slice_index_start_at(index.ty, &index.z3_term, index_local, &[])
+        self.slice_access_start(index.ty, &index.z3_term, |i| {
+            self.index_field(index_local, &[], i)
+        })
     }
 
-    /// [`Self::slice_index_start`] for an index of type `ty` and value `term`
-    /// stored at field `path` of `index_local`, such as one element of an
-    /// array of indices. An empty `path` is the whole local.
-    pub(crate) fn slice_index_start_at(
+    fn slice_access_start(
         &self,
         ty: Ty<'tcx>,
         term: &Int,
-        index_local: Local,
-        path: &[usize],
+        field: impl Fn(usize) -> Option<Int>,
     ) -> Option<Int> {
-        let field = |i| self.index_field(index_local, path, i);
         // ops::RangeInclusive::into_slice_range maps an exhausted iterator
         // to end+1..end+1. The Copy range has no iterator state.
         if let TyKind::Adt(def, _) = ty.kind()
@@ -340,34 +339,26 @@ impl<'tcx> VmExecutor<'tcx> {
         index: &VmValue<'tcx>,
         index_local: Local,
     ) -> Option<Int> {
-        self.slice_index_output_len_at(base, index.ty, &index.z3_term, index_local, &[])
+        let SliceSelection::Range { start, end } =
+            self.slice_selection_at(index.ty, &index.z3_term, index_local, &[])?
+        else {
+            return None;
+        };
+        Some(end.or_else(|| self.len_from_value(base))? - start)
     }
 
-    /// [`Self::slice_index_output_len`] for an index stored at field `path` of
-    /// `index_local`, as in [`Self::slice_index_start_at`].
-    pub(crate) fn slice_index_output_len_at(
+    pub(super) fn slice_selection_at(
         &self,
-        base: &VmValue<'tcx>,
         ty: Ty<'tcx>,
         term: &Int,
-        index_local: Local,
+        local: Local,
         path: &[usize],
-    ) -> Option<Int> {
-        if !ty.is_adt() {
-            return None;
-        }
-        let start = self.slice_index_start_at(ty, term, index_local, path)?;
-        let (_, end) = self.slice_index_range_at(ty, term, index_local, path)?;
-        let end = match end {
-            Some(end) => end,
-            None => self.len_from_value(base)?,
-        };
-        Some(end - &start)
+    ) -> Option<SliceSelection<Int>> {
+        self.slice_selection_with(ty, term, |i| self.index_field(local, path, i))
     }
 
-    /// The positions an index selects, as in [`Self::slice_index_start_at`]:
-    /// the first one, and the one after the last, which is `None` when the
-    /// index runs to the end of the slice.
+    /// Stored index endpoints for disjointness checks, with an open end
+    /// represented by `None`.
     fn slice_index_range_at(
         &self,
         ty: Ty<'tcx>,
@@ -384,10 +375,37 @@ impl<'tcx> VmExecutor<'tcx> {
         term: &Int,
         field: impl Fn(usize) -> Option<Int>,
     ) -> Option<(Int, Option<Int>)> {
+        // Disjoint-index trait methods compare the stored endpoints.
         let start = self.slice_index_start_with(ty, term, || field(0))?;
-        let TyKind::Adt(def, _) = ty.kind() else {
+        if ty.is_usize() {
             let end = &start + &self.int(1);
             return Some((start, Some(end)));
+        }
+        Some((start, self.slice_range_end(ty, field)?))
+    }
+
+    /// Read the selected elements, including an exhausted iterator's empty tail.
+    pub(crate) fn slice_selection_with(
+        &self,
+        ty: Ty<'tcx>,
+        term: &Int,
+        field: impl Fn(usize) -> Option<Int>,
+    ) -> Option<SliceSelection<Int>> {
+        if ty.is_usize() {
+            return Some(SliceSelection::Element(term.clone()));
+        }
+        let start = self.slice_access_start(ty, term, &field)?;
+        let end = self.slice_range_end(ty, field)?;
+        Some(SliceSelection::Range { start, end })
+    }
+
+    fn slice_range_end(
+        &self,
+        ty: Ty<'tcx>,
+        field: impl Fn(usize) -> Option<Int>,
+    ) -> Option<Option<Int>> {
+        let TyKind::Adt(def, _) = ty.kind() else {
+            return None;
         };
         let end = match mir_utils::range_kind(self.tcx, def.did()) {
             mir_utils::RangeKind::Range => Some(field(1)?),
@@ -405,7 +423,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
         };
-        Some((start, end))
+        Some(end)
     }
 
     fn index_contract_local(

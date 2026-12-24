@@ -37,7 +37,10 @@ impl PropertyChecker {
         // Checker-level count: the accessed range `size_of(T) * count` must lie
         // within the allocation (a missing `count` defaults to `1`).
         if let Some(alloc_id) = value.provenance_alloc_id() {
-            let access = self.access_bytes(vm_state, property, 1, 2, query, &value);
+            let Some((ty, count)) = self.memory_access(vm_state, query, property) else {
+                return CheckResult::Unknown(UnknownReason::Unimplemented);
+            };
+            let access = vm_state.access_bytes(&value, ty, count);
             let size = vm_state.allocation_size(alloc_id);
             if let (Some(off), Some(size_val), Some(access_val)) = (
                 value

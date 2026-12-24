@@ -96,8 +96,8 @@ fn contract_overloads() {
         "verify_units/contracts/overloads",
         &["verify", "--mode", "targeted", "--debug-contracts"],
     );
-    assert_contain(&output, "0 <= i < s.len()");
-    assert_contain(&output, "same_alloc([p, p + sizeof(T)*1])");
+    assert_contain(&output, "index_in_bounds(i, s.len())");
+    assert_contain(&output, "within_allocation(p, size_of(T) * 1)");
     assert_contain(&output, "Allocated(p, u32, 1, Global)");
     assert_contain(&output, "NonNull(raw)");
     assert_contain(&output, "Align(raw, u16)");

@@ -239,43 +239,14 @@ impl PropertyChecker {
         }
     }
 
-    /// Whether the element-count argument (defaulting to `args[2]`, the
-    /// `[Target, Ty, Expr]` layout) evaluates to the constant `0`, making any
-    /// InBound/Allocated byte-range check trivially satisfied.  `count_arg`
-    /// overrides the index for two-argument forms like `Init(self, n)`.
-    pub(super) fn count_is_zero<'tcx>(
+    pub(super) fn memory_access<'tcx>(
         &self,
-        vm_state: &VmExecutor<'tcx>,
+        vm: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-        count_arg: usize,
-    ) -> bool {
-        property
-            .args()
-            .get(count_arg)
-            .and_then(|a| self.resolve_arg_term(vm_state, query, a))
-            .and_then(|ct| ct.as_u64())
-            == Some(0)
-    }
-
-    pub(super) fn access_bytes<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        property: &Property<'tcx>,
-        ty_arg: usize,
-        count_arg: usize,
-        query: &QueryContext<'tcx>,
-        value: &VmValue<'tcx>,
-    ) -> Int {
-        let required_ty = property
-            .try_type_arg_at(ty_arg)
-            .map(|ty| vm_state.instantiate_callsite_ty(query, ty));
-        let count = property
-            .args()
-            .get(count_arg)
-            .and_then(|arg| self.resolve_arg_term(vm_state, query, arg))
-            .unwrap_or_else(|| vm_state.int(1));
-        vm_state.access_bytes(value, required_ty, count)
+    ) -> Option<(Option<Ty<'tcx>>, Int)> {
+        let (ty, count) = property.memory_access(|arg| self.resolve_arg_term(vm, query, arg))?;
+        Some((ty.map(|t| vm.instantiate_callsite_ty(query, t)), count))
     }
 
     pub(super) fn zst_guard<'tcx>(
