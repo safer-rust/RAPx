@@ -101,7 +101,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
     let exchanged = step.prove(&facts)?;
     Ok((
         exit,
-        LoopRangeExchange {
+        LoopRangeExchange::Chunks {
             left: a,
             right: b,
             count,
@@ -117,11 +117,14 @@ pub(in crate::verify::loops::contract::proof) fn exchange_has_entry_fact<'tcx>(
 ) -> bool {
     let body = graph.cfg.body();
     let tcx = graph.tcx();
-    let LoopRangeExchange {
+    let LoopRangeExchange::Chunks {
         left: a,
         right: b,
         count,
-    } = *exchange;
+    } = *exchange
+    else {
+        return false;
+    };
     let TyKind::RawPtr(chunk, _) = body.local_decls[a].ty.kind_ref() else {
         return false;
     };

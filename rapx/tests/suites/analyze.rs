@@ -287,7 +287,21 @@ fn path_7() {
         &output,
         "Path [0, 1, 3, 4, 6, 7, 8, 4, 5, 9, 1, 3, 4, 5, 9, 1, 2]",
     );
-    assert_eq!(path_count_for(&output, "walk"), 4);
+    // Both orders of the empty and nonempty row segments are candidates.
+    // The default bound emits the empty prefix, two single rows, two
+    // mixed pairs, and four exits at the first repeated segment.
+    assert_contain(
+        &output,
+        "Path [0, 1, 3, 4, 5, 9, 1, 3, 4, 6, 7, 8, 4, 5, 9, 1, 2]",
+    );
+    assert_eq!(path_count_for(&output, "walk"), 9);
+
+    // For shrinking_rows(2, 1) this mixed pair is concretely reachable.
+    let shrinking = extract_block_after(&output, "Function: \"shrinking_rows\":");
+    assert_contain(
+        shrinking,
+        "Path [0, 1, 2, 3, 4, 5, 6, 7, 3, 4, 8, 9, 1, 2, 3, 4, 8, 9, 1, 10]",
+    );
 }
 
 #[test]

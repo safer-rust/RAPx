@@ -422,3 +422,24 @@ pub(crate) fn borrowed_string_set_api(tcx: TyCtxt<'_>, did: DefId) -> Option<Bor
         _ => None,
     }
 }
+
+/// The inherent slice method returning two disjoint mutable subslices.
+pub(crate) fn is_slice_split_at_mut(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    is_slice_method(tcx, id, "split_at_mut")
+}
+
+pub(crate) fn is_slice_method(tcx: TyCtxt<'_>, id: DefId, method: &str) -> bool {
+    tcx.crate_name(id.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|name| name.as_str() == method)
+        && tcx.inherent_impl_of_assoc(id).is_some_and(|imp| {
+            matches!(
+                tcx.type_of(imp)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    .kind(),
+                TyKind::Slice(_)
+            )
+        })
+}

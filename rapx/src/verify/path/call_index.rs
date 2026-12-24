@@ -33,7 +33,7 @@ pub(crate) struct CallSiteIndex<'tcx> {
     bodies: FxHashMap<usize, (Body<'tcx>, DefId)>,
     instances: FxHashMap<usize, Instance<'tcx>>,
     callee_bodies: CalleeBodies<'tcx>,
-    bindings: FxHashMap<usize, CallBinding>,
+    pub(super) bindings: FxHashMap<usize, CallBinding>,
     pub(crate) entries: FxHashMap<usize, Vec<usize>>,
     limited_trait_calls: FxHashSet<usize>,
 }

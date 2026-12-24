@@ -2,10 +2,14 @@
 
 mod proof;
 mod slice_bounds;
+mod slice_origins;
+mod slice_walk;
 mod valued_exits;
 pub(in crate::verify) use proof::scalar::replay as replay_scalar_checkpoint;
 pub(crate) use proof::{LoopProofMode, prove_loop_contracts};
-pub(in crate::verify) use proof::{preserves_source_storage, verify_loop_contracts};
+pub(in crate::verify) use proof::{
+    preserves_source_storage, prove_in_context, verify_loop_contracts,
+};
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -39,6 +43,8 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct LoopProofStatus {
     pub(in crate::verify) invariant: bool,
+    /// Typed slice access with no loop-carried pointers or element reads.
+    slice_walk: bool,
     /// Indices of candidate facts proved on every normal exit.
     exit_facts: Vec<usize>,
     cursor_exits: Option<CursorExits>,
@@ -481,6 +487,17 @@ impl<'tcx> LoopPlan<'tcx> {
             let Some((blocks, exits)) = normal else {
                 continue;
             };
+            // Replacing the loop with normal exits must not discard an
+            // unwind path. Cleanup needs its own proof before that is safe.
+            if blocks.iter().any(|&block| {
+                graph
+                    .cfg_block(block)
+                    .next
+                    .iter()
+                    .any(|&next| graph.cfg.body().basic_blocks[BasicBlock::from(next)].is_cleanup)
+            }) {
+                continue;
+            }
             if checkpoint.is_some_and(|checkpoint| blocks.contains(&checkpoint)) {
                 continue;
             }
@@ -615,7 +632,11 @@ impl LoopRegion {
     ) -> Option<(FxHashSet<usize>, FxHashSet<usize>)> {
         let body = graph.cfg.body();
         let header = BasicBlock::from(self.header);
-        let result = loop_result_slot(body, header, span)?;
+        let slot = loop_result_slot(body, header, span);
+        if let Some(exit) = self.unit_return_exit(graph, span, slot) {
+            return Some((self.blocks.clone(), [exit].into_iter().collect()));
+        }
+        let result = slot?;
 
         let mut blocks = FxHashSet::default();
         let mut exits = FxHashSet::default();
@@ -627,7 +648,8 @@ impl LoopRegion {
             }
             let data = &body.basic_blocks[BasicBlock::from(block)];
             if data.is_cleanup {
-                return None;
+                // Unwinding does not complete a normal loop result.
+                continue;
             }
             if matches!(data.rapx_terminator().kind, TerminatorKind::Unreachable) {
                 continue;
@@ -660,6 +682,61 @@ impl LoopRegion {
             return None;
         }
         Some((blocks, exits))
+    }
+
+    /// A tail loop can write () directly into the return place. With a
+    /// trailing semicolon rustc can instead write the loop temporary and
+    /// then assign () to the return place at the enclosing function's span.
+    /// Only cut the unique edge from the header to a pure return block.
+    fn unit_return_exit(
+        &self,
+        graph: &PathGraph<'_>,
+        span: Span,
+        slot: Option<Local>,
+    ) -> Option<usize> {
+        use rustc_middle::mir::RETURN_PLACE;
+
+        let body = graph.cfg.body();
+        if !body.return_ty().is_unit() || span.is_dummy() {
+            return None;
+        }
+        let mut exits = self.blocks.iter().flat_map(|&from| {
+            graph
+                .cfg_block(from)
+                .next
+                .iter()
+                .filter(|to| !self.blocks.contains(*to))
+                .map(move |&to| (from, to))
+        });
+        let (from, exit) = exits.next()?;
+        if from != self.header || exits.next().is_some() {
+            return None;
+        }
+        let data = &body.basic_blocks[BasicBlock::from(exit)];
+        if data.is_cleanup || !matches!(data.rapx_terminator().kind, TerminatorKind::Return) {
+            return None;
+        }
+        let mut effects = data.statements.iter().filter(|s| {
+            !matches!(
+                s.kind,
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop
+            )
+        });
+        let result = effects.next()?;
+        let location = result.source_info.span;
+        if location.lo() != span.lo()
+            || location.hi() != span.hi()
+            || !writes_loop_result(result, slot.unwrap_or(RETURN_PLACE), span)
+        {
+            return None;
+        }
+        if slot.is_some() {
+            let ret = effects.next()?;
+            if !writes_loop_result(ret, RETURN_PLACE, body.span) {
+                return None;
+            }
+        }
+        effects.next().is_none().then_some(exit)
     }
 
     /// Keep paths that reach the checkpoint before revisiting the header.
@@ -765,9 +842,27 @@ fn loop_result_slot(body: &Body<'_>, header: BasicBlock, span: Span) -> Option<L
                 return None;
             };
             let location = statement.source_info.span;
-            (location.lo() == span.lo()
-                && location.hi() == span.hi()
-                && body.local_decls[local].ty.is_unit())
+            if !body.local_decls[local].ty.is_unit() || !location.contains(span) {
+                return None;
+            }
+            // For a loop at the end of a block (including an unsafe block),
+            // StorageLive can cover the enclosing block. Require the exact
+            // loop span on the result write at the header's exit instead.
+            let exact = location.lo() == span.lo() && location.hi() == span.hi();
+            (exact
+                || body.basic_blocks[header]
+                    .rapx_terminator()
+                    .successors()
+                    .any(|next| {
+                        let data = &body.basic_blocks[next];
+                        !data.is_cleanup
+                            && data.statements.iter().any(|s| {
+                                let site = s.source_info.span;
+                                site.lo() == span.lo()
+                                    && site.hi() == span.hi()
+                                    && writes_loop_result(s, local, span)
+                            })
+                    }))
             .then_some(local)
         });
     let slot = slots.next()?;

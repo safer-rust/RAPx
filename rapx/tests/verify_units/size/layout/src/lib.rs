@@ -70,7 +70,7 @@ pub fn guarded_null(p: *const u8) {
     }
 }
 
-#[rapx::requires(any(addr(p) == 0, addr(p) % align_of(u32) == 0))]
+#[rapx::requires::any(addr(p) == 0, addr(p) % align_of(u32) == 0)]
 unsafe fn null_or_aligned(p: *const u32) {
     let _ = p;
 }
@@ -92,4 +92,9 @@ unsafe fn expect_nonnull(p: *const u8) {
 #[rapx::requires(any(addr(p) == 0, NonNull(p)))]
 pub unsafe fn nullable_does_not_imply_nonnull(p: *const u8) {
     unsafe { expect_nonnull(p) }
+}
+
+#[rapx::verify]
+pub fn neither_null_nor_aligned() {
+    unsafe { null_or_aligned(1usize as *const u32) }
 }

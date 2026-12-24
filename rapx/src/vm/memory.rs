@@ -1,6 +1,7 @@
 //! Symbolic memory model for the VM.
 
 pub(crate) mod range;
+mod whole_copy;
 
 fn array_read(array: &Array, index: &Int) -> Int {
     array
@@ -365,6 +366,12 @@ impl<'tcx> VmExecutor<'tcx> {
     ) {
         let concrete_count = count.z3_term.simplify().as_u64();
         if concrete_count == Some(0) {
+            return;
+        }
+        if self
+            .copy_whole_elements(source, target, &count.z3_term)
+            .is_some()
+        {
             return;
         }
         let received = self.track_copy(source, target);

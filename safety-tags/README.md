@@ -72,7 +72,7 @@ allocation bounds use the `ValidNum` binder.
 | `ValidNum(n <= len)` | `n <= len` |
 
 Tags and inline comparisons can also be mixed in a disjunction, for example
-`#[rapx::requires(any(addr(p) == 0, Align(p, u32)))]`. An unconstrained
+`#[rapx::requires::any(addr(p) == 0, Align(p, u32))]`. An unconstrained
 pointer alone does not prove `Null(p)`. The address must equal zero on
 every path reaching the check.
 
@@ -110,14 +110,14 @@ For example, the following contract requires a successful alias check
 when the verifier cannot prove that `T` implements `Copy`.
 
 ```rust,ignore
-#[rapx::requires(any(Alias(src, return): Hazard, Trait(T, Copy): Option))]
+#[rapx::requires::any(Alias(src, return): Hazard, Trait(T, Copy): Option)]
 ```
 
 In JSON, put `"kind": "option"` on the corresponding branch of `"any"`.
 Both forms reject standalone options. All alternatives may be optional.
 
 ```rust,ignore
-#[rapx::requires(any(Size(T, 0): Option, Trait(T, Copy): Option))]
+#[rapx::requires::any(Size(T, 0): Option, Trait(T, Copy): Option)]
 ```
 
 Either property suffices. If neither can be proved, the group yields

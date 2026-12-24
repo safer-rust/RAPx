@@ -16,8 +16,6 @@ use rustc_middle::{
     ty::{TyCtxt, TyKind},
 };
 use rustc_span::def_id::DefId;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::limit::{
@@ -732,16 +730,13 @@ impl<'tcx> PathGraph<'tcx> {
                 // `i = (_add).0` canonicalizes to `(_add, 0)`).
                 cs.bounds.remove(local);
                 cs.bounds.remove(&self.canonical_field(*local));
-                if let Some(&src) = info.origin.get(local).and_then(LocalOrigin::as_copy) {
-                    if let Some(val) = self.resolve_local_value(src, cs) {
-                        cs.consts.insert(*local, val);
-                        continue;
-                    }
-                    if let Some(&dst_val) = cs.consts.get(local) {
-                        cs.consts.insert(src, dst_val);
-                        cs.consts.insert(*local, dst_val);
-                        continue;
-                    }
+                // A copy overwrites its destination. An old destination fact
+                // may come from an earlier iteration and says nothing about src.
+                if let Some(&src) = info.origin.get(local).and_then(LocalOrigin::as_copy)
+                    && let Some(val) = self.resolve_local_value(src, cs)
+                {
+                    cs.consts.insert(*local, val);
+                    continue;
                 }
                 if let Some(&val) = info.origin.get(local).and_then(LocalOrigin::as_const) {
                     cs.consts.insert(*local, val);
@@ -1712,70 +1707,12 @@ impl<'tcx> PathGraph<'tcx> {
     }
 }
 
-/// Hash of the constraint state accumulated along a path prefix.
-///
-/// Computed by walking the prefix, collecting `(local → constant_value)`
-/// bindings from each block's [`BlockFacts`], sorting them, and
-/// hashing the result. Used by `PathEnumerator::visited_sccs` to
-/// skip redundant re-entries into the same SCC with the same state.
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Default)]
-pub struct ConstraintHash(u64);
-
-impl ConstraintHash {
-    fn from_path(path: &[usize], graph: &PathGraph<'_>) -> Self {
-        let mut hasher = DefaultHasher::new();
-        let mut constraints: ConstraintSet = ConstraintSet::default();
-
-        for &block in path.iter() {
-            if let Some(info) = graph.facts.block_info.get(block) {
-                for local in &info.assigned_locals {
-                    if let Some(&src) = info.origin.get(local).and_then(LocalOrigin::as_copy) {
-                        if let Some(&src_val) = constraints.consts.get(&src) {
-                            constraints.consts.insert(*local, src_val);
-                            continue;
-                        }
-                        if let Some(&dst_val) = constraints.consts.get(local) {
-                            constraints.consts.insert(src, dst_val);
-                            constraints.consts.insert(*local, dst_val);
-                            continue;
-                        }
-                    }
-                    if let Some(&val) = info.origin.get(local).and_then(LocalOrigin::as_const) {
-                        constraints.consts.insert(*local, val);
-                        continue;
-                    }
-                    constraints.consts.remove(local);
-                }
-            }
-        }
-
-        let mut entries: Vec<(usize, usize)> = constraints.consts.into_iter().collect();
-        entries.sort();
-        entries.hash(&mut hasher);
-        ConstraintHash(hasher.finish())
-    }
-}
-
 /// Builds a [`PathTree`] by depth-first path enumeration.
 /// A selected checkpoint may terminate a path before the CFG exit.
 ///
 /// The enumerator holds a `&PathGraph` (which must have `find_scc()` called
-/// beforehand) and two caches:
-///
-/// The **constraint hash** used by `visited_sccs` is a
-/// [`ConstraintHash`]: it walks the current path prefix, accumulates
-/// `(local → constant_value)` bindings from each block's
-/// [`BlockFacts`], sorts them, and hashes the result.  Different
-/// constraint states (e.g. a loop variable changing from `true` to
-/// `false`) produce different hashes.
-///
-/// 1. `scc_paths` — maps `(entry, repeat)` to bounded paths through
-///    that SCC.  Reused across repeated enumerations of the same function
-///    with different repeat counts.
-///
-/// 2. `visited_sccs` — set of `(entry, constraint)` entries already explored.
-///    When the same SCC is reached with the same constraint state, its
-///    sub-paths are identical, so the re-entry is skipped.
+/// beforehand). It caches bounded child paths by SCC entry and repeat
+/// count, then replays them against each incoming path's constraints.
 ///
 /// Enumeration filters single-function paths with
 /// `PathGraph::check_transition`. The symbolic VM checks feasibility after
@@ -1791,7 +1728,6 @@ pub struct PathEnumerator<'g, 'tcx> {
     exact_ranges: FxHashMap<usize, ExactRange>,
     backedge_bounds: FxHashMap<usize, usize>,
     loop_bounded: bool,
-    visited_sccs: FxHashSet<(usize, ConstraintHash)>,
     coverage_targets: FxHashSet<usize>,
     /// Checkpoint where this enumeration may stop without an Alias suffix.
     terminal_target: Option<usize>,
@@ -1811,7 +1747,6 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             exact_ranges: FxHashMap::default(),
             backedge_bounds: FxHashMap::default(),
             loop_bounded: false,
-            visited_sccs: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
             terminal_target: None,
             covered_prefixes: FxHashSet::default(),
@@ -1958,20 +1893,28 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         let mut out = Vec::new();
         let mut seen: FxHashSet<Vec<usize>> = FxHashSet::default();
         let mut path = vec![start];
-        let mut segment_counts = FxHashMap::default();
-
         let previous_loop_bound = std::mem::take(&mut self.loop_bounded);
-        self.dfs_scc_tree(
-            scc,
-            start,
-            &mut path,
-            &mut segment_counts,
-            &ConstraintSet::default(),
-            postfix_repeat,
-            &mut out,
-            &mut seen,
-            0,
-        );
+        // Visit short nested witnesses before deeper combinations of the
+        // first child path exhaust the SCC budget. Both passes share the
+        // same deduplication set and the same overall path ceiling.
+        let nested = !scc.child_sccs.is_empty() && scc.exits.iter().any(|e| e.exit == start);
+        for first_iteration in [true, false] {
+            if first_iteration && !nested {
+                continue;
+            }
+            self.dfs_scc_tree(
+                scc,
+                start,
+                &mut path,
+                &mut FxHashMap::default(),
+                &ConstraintSet::default(),
+                postfix_repeat,
+                first_iteration,
+                &mut out,
+                &mut seen,
+                0,
+            );
+        }
         out.sort_by_key(|path| path.blocks.len());
 
         if self.scc_paths.len() >= SCC_PATH_CACHE_LIMIT {
@@ -2004,6 +1947,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         segment_counts: &mut FxHashMap<Vec<usize>, usize>,
         constraints: &ConstraintSet,
         postfix_repeat: usize,
+        first_iteration: bool,
         out: &mut Vec<SccPath>,
         seen_paths: &mut FxHashSet<Vec<usize>>,
         depth: usize,
@@ -2055,14 +1999,16 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             self.record_unique_path(path, scc, out, seen_paths);
         }
 
+        if first_iteration && cur == scc.enter && path.len() > 1 {
+            return;
+        }
+
         let is_child = scc.child_sccs.contains(&cur);
 
         if is_child {
-            let ctx = self.constraint_context(path);
-            if !self.visited_sccs.insert((cur, ctx)) {
-                return;
-            }
-
+            // Equal known constants do not imply equal prefixes: a symbolic
+            // outer cursor may have advanced. Reuse the child paths, but
+            // let the parent's segment budget bound repeated visits.
             let child_scc = self.graph.cfg_block(cur).scc.clone();
             let child_paths = self.find_scc_paths_repeat(cur, &child_scc, postfix_repeat);
 
@@ -2086,8 +2032,8 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                     path.extend(&child_path.blocks[1..]);
                 }
 
-                let mut branch_counts = segment_counts.clone();
                 for &next in &child_path.exit_successors {
+                    let mut branch_counts = segment_counts.clone();
                     // A labeled break can leave both loops. End the parent
                     // segment at the exit source so its caller follows the edge.
                     if next != scc.enter && !scc.nodes.contains(&next) {
@@ -2106,6 +2052,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                         &mut branch_counts,
                         &next_constraints,
                         postfix_repeat,
+                        first_iteration,
                         out,
                         seen_paths,
                         depth + 1,
@@ -2143,6 +2090,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 &mut branch_counts,
                 &next_constraints,
                 postfix_repeat,
+                first_iteration,
                 out,
                 seen_paths,
                 depth + 1,
@@ -2165,11 +2113,6 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         } else {
             range.none
         }
-    }
-
-    /// Build a [`ConstraintHash`] from the constraint state along `path`.
-    fn constraint_context(&self, path: &[usize]) -> ConstraintHash {
-        ConstraintHash::from_path(path, self.graph)
     }
 
     fn collect_whole_cfg_paths(

@@ -4,7 +4,12 @@
 use crate::contract::MirBase as _;
 mod builder;
 mod cursors;
+mod element_cycle;
 mod field_bound;
+mod nested;
+pub(in crate::verify) use nested::prove_in_context;
+mod permutation;
+mod window;
 mod pointer;
 mod range;
 pub(in crate::verify) use range::preserves_source_storage;
@@ -122,6 +127,14 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
         status.invariant = true;
         Some(exit)
     });
+    if target.loop_annotations.len() == 1
+        && annotation_errors.is_empty()
+        && let Some((&header, status)) = statuses.iter_mut().next()
+        && status.invariant
+        && !status.refuted
+    {
+        status.slice_walk = super::slice_walk::prove_accesses(&graph, target, header).is_some();
+    }
     (results, statuses, exit)
 }
 
@@ -225,6 +238,19 @@ fn prove_with_return<'tcx>(
         }
         let candidates = exit_candidates(clauses, graph);
         let mut status = verifier.verify(header, clauses, &candidates, mode, &mut returned);
+        if matches!(mode, LoopProofMode::CalleeExits)
+            && status.invariant
+            && clauses.iter().all(|clause| {
+                clause.site.name == LoopAnnotationKind::Invariant
+                    && !clause.properties.is_empty()
+                    && clause
+                        .properties
+                        .iter()
+                        .all(|fact| numeric_fact(graph, fact))
+            })
+        {
+            status.exchange = permutation::prove(graph, header, clauses[0].site.loop_span);
+        }
         let memory: Vec<_> = clauses
             .iter()
             .flat_map(|clause| &clause.properties)
@@ -313,6 +339,9 @@ fn prove_with_return<'tcx>(
         ) {
             verifier.results.drain(..induction_results);
             statuses = reachable_statuses;
+        } else if let Some(nested) = verifier.prove_nested_scalars(annotations) {
+            verifier.results.drain(..induction_results);
+            statuses = nested;
         } else if matches!(mode, LoopProofMode::Reachable) {
             verifier.prove_numeric_cursor_obligations(annotations);
         }

@@ -309,6 +309,19 @@ impl PropertyChecker {
         }
         if let Some(ref prov) = value.provenance {
             let alloc = vm_state.alloc(prov.alloc_id);
+            // Slice element alignments are powers of two. A symbolic
+            // lower bound on the base alignment suffices when the byte
+            // displacement is a multiple of the concrete requirement.
+            if matches!(alloc.kind, AllocKind::Slice { .. })
+                && alloc.parent.is_none()
+                && alloc.align.simplify().as_u64().is_none()
+                && let Some(required) = align.simplify().as_u64()
+                && required.is_power_of_two()
+                && vm_state
+                    .path_implies(&(alloc.align.ge(&align) & prov.offset.modulo(&align).eq(0)))
+            {
+                return CheckResult::ProvedByRule;
+            }
             // `MaybeUninit<T>` and T share alignment; an array has its
             // element's alignment. A live stack local carries that guarantee
             // even when the full generic layout is symbolic.

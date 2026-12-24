@@ -63,7 +63,18 @@ impl RelevantPlaces {
             self.insert_local(local);
         }
         if let Some(exchange) = &step.exchange {
-            for local in [exchange.left, exchange.right, exchange.count] {
+            use crate::vm::LoopRangeExchange;
+            let inputs: &[_] = match exchange {
+                LoopRangeExchange::Chunks { left, right, count } => &[*left, *right, *count],
+                LoopRangeExchange::SlicePermutation(inputs)
+                | LoopRangeExchange::RestoredElements { inputs, .. } => inputs,
+                LoopRangeExchange::ShrinkingWindow {
+                    cursor,
+                    before,
+                    after,
+                } => &[*cursor, *before, *after],
+            };
+            for &local in inputs {
                 self.insert_local(local);
             }
         }

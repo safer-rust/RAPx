@@ -6,7 +6,7 @@
 //! Reclaiming a cursor requires proof that later targets survive the release.
 //! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
 //! `rapx::loops::exit` replaces that obligation at an annotated break.
-//! Numeric comparisons also allow sums of names and unsuffixed integer literals.
+//! Numeric comparisons allow sums of names, integer literals and integer type limits.
 //! At the head, `i` in `for i in lo..hi` denotes `Range.start`; `i` in
 //! `for (i, x) in xs.iter().enumerate()` denotes `Enumerate.count`. The body
 //! receives a separate local on `Some`. Numeric range invariants can be assumed
@@ -403,6 +403,16 @@ impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
         let term = unparen(term);
         if !matches!(term, Expr::Path(_)) {
             return integer_literal(term);
+        }
+        // Use the same target-width integer limits as function contracts.
+        // Keep bare names in the loop's lexical scope, including shadowing.
+        if let Expr::Path(path) = term
+            && path.qself.is_none()
+            && path.path.segments.len() == 2
+            && let limit @ (ContractExpr::Const(_) | ContractExpr::Unary { .. }) =
+                resolve::bind_numeric(tcx, def_id, term)
+        {
+            return Ok(limit);
         }
         let name = identifier(term)?;
         if kind != LoopAnnotationKind::BreakExit

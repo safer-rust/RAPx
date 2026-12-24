@@ -75,6 +75,10 @@ impl CollectedProperties<'_> {
 }
 
 pub(crate) fn requirement_name(attr: &Attribute) -> Option<&'static str> {
+    if crate::compat::attribute_path_matches(attr, &["rapx", "requires", "any"].map(Symbol::intern))
+    {
+        return Some("requires");
+    }
     ["requires", "hazard", "option"]
         .into_iter()
         .find(|name| is_rapx_named_attr(attr, name))

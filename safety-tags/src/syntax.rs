@@ -129,27 +129,39 @@ pub fn parse_outer_attr(input: ParseStream<'_>) -> SynResult<syn::Attribute> {
 /// Parse the common tool path before binding operands in the function or loop scope.
 pub fn scoped_attribute(text: &str, scope: &[&str]) -> SynResult<Option<(String, syn::Attribute)>> {
     let attr = syn::parse::Parser::parse_str(parse_outer_attr, text)?;
+    Ok(scoped_name(&attr, scope).map(|name| (name, attr)))
+}
+
+fn scoped_name(attr: &syn::Attribute, scope: &[&str]) -> Option<String> {
     let mut segments = attr.path().segments.iter();
     for expected in std::iter::once("rapx").chain(scope.iter().copied()) {
         if segments.next().is_none_or(|s| s.ident != expected) {
-            return Ok(None);
+            return None;
         }
     }
     match (segments.next(), segments.next()) {
-        (Some(name), None) => Ok(Some((name.ident.to_string(), attr))),
-        _ => Ok(None),
+        (Some(name), None) => Some(name.ident.to_string()),
+        _ => None,
     }
 }
 
 /// Both function and trait declarations use the same property grammar.
 pub fn parse_rapx_attr(attr_str: &str, expected_name: &str) -> SynResult<Option<AttrProperty>> {
-    let Some((name, attr)) = scoped_attribute(&strip_lifetime_ticks(attr_str), &[])? else {
+    let attr = syn::parse::Parser::parse_str(parse_outer_attr, &strip_lifetime_ticks(attr_str))?;
+    let syn::Meta::List(list) = &attr.meta else {
         return Ok(None);
     };
-    if name != expected_name || !matches!(attr.meta, syn::Meta::List(_)) {
+    let mut property = if scoped_name(&attr, &[]).as_deref() == Some(expected_name) {
+        attr.parse_args::<AttrProperty>()?
+    } else if expected_name == "requires"
+        && scoped_name(&attr, &["requires"]).as_deref() == Some("any")
+    {
+        // Share the full alternative grammar, including per-arm contract kinds.
+        let args = &list.tokens;
+        syn::parse2(quote::quote!(any(#args)))?
+    } else {
         return Ok(None);
-    }
-    let mut property = attr.parse_args::<AttrProperty>()?;
+    };
     if expected_name == "option" || property.kind.as_deref() == Some("option") {
         return Err(syn::Error::new_spanned(
             &attr,

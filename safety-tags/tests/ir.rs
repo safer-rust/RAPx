@@ -609,6 +609,11 @@ fn option_requires_another_alternative() {
         let call = parse_rapx_attr(&format!("#[rapx::requires(any({body}))]"), "requires")
             .unwrap()
             .unwrap();
+        let scoped = parse_rapx_attr(&format!("#[rapx::requires::any({body})]"), "requires")
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.tag, call.tag);
+        assert_eq!(scoped.args, call.args);
         bind::any(&call.args, |tag, _| Ok(atom(tag)))
     };
     let json = |text: &str| {

@@ -17,7 +17,7 @@ use crate::util::mir_utils;
 
 use super::{
     LoopRangeExchange, VmExecutor,
-    state::{AllocId, AllocKind, MemoryContent, VmValue},
+    state::{AllocId, AllocKind, MemoryContent, OffsetKind, VmValue},
 };
 
 #[derive(Clone)]
@@ -30,22 +30,226 @@ pub(super) struct PendingExchange<'tcx> {
 
 impl<'tcx> VmExecutor<'tcx> {
     /// Apply a proved exchange after checking the instantiated storage ranges.
-    pub(super) fn apply_range_exchange(
+    pub(crate) fn apply_range_exchange(
         &mut self,
         exchange: &LoopRangeExchange,
     ) -> Result<(), &'static str> {
+        let (left, right, count) = match *exchange {
+            LoopRangeExchange::Chunks { left, right, count } => (left, right, count),
+            LoopRangeExchange::RestoredElements { cursor, .. } => {
+                self.typed_slice_cursor(cursor)
+                    .ok_or("missing typed slice for restored elements")?;
+                let element = self
+                    .local_value(cursor)
+                    .and_then(|v| mir_utils::pointee_ty(v.ty));
+                return self.permute_slices(&[cursor], element);
+            }
+            LoopRangeExchange::SlicePermutation(ref inputs) => {
+                return self.permute_slices(inputs, None);
+            }
+            LoopRangeExchange::ShrinkingWindow {
+                cursor,
+                before,
+                after,
+            } => return self.shrink_window(cursor, before, after),
+        };
         let count = self
-            .local_value(exchange.count)
+            .local_value(count)
             .ok_or("mem exchange could not recover the number of chunks")?
             .z3_term
             .clone();
-        let [left, right] = [exchange.left, exchange.right];
         let left = self.local_value(left).cloned();
         let right = self.local_value(right).cloned();
         let (left, right) = left
             .zip(right)
             .ok_or("mem exchange could not recover both pointers")?;
         self.exchange_range(left, right, count)
+    }
+
+    fn slice_cursor(
+        &self,
+        base: &VmValue<'tcx>,
+    ) -> Result<(Int, &Int, rustc_middle::ty::Ty<'tcx>), &'static str> {
+        let prov = base.provenance.as_ref().ok_or("missing range provenance")?;
+        let alloc = self.alloc(prov.alloc_id);
+        let AllocKind::Slice { len } = &alloc.kind else {
+            return Err("missing backing slice");
+        };
+        let backing = alloc
+            .element_ty
+            .as_ty()
+            .ok_or("missing slice element type")?;
+        if alloc.parent.is_some() || base.facts.read_only {
+            return Err("expected writable slice storage");
+        }
+        let index = match &prov.offset_kind {
+            Some(OffsetKind::Element { index, stride })
+                if Some(stride) == self.cached_size(backing)
+                    || self
+                        .known_size_of_ty(backing)
+                        .is_some_and(|n| stride.as_u64() == Some(n)) =>
+            {
+                index.clone()
+            }
+            _ if prov.offset.simplify().as_u64() == Some(0) => self.int(0),
+            _ if self.known_size_of_ty(backing) == Some(1) => prov.offset.clone(),
+            _ => return Err("missing element offset for range cursor"),
+        };
+        Ok((index, len, backing))
+    }
+
+    /// Unlike word exchanges, individual reads must have exactly the
+    /// element type of the initialized backing storage.
+    pub(crate) fn typed_slice_cursor(&self, cursor: Local) -> Option<(Int, Int)> {
+        let base = self.local_value(cursor)?;
+        let TyKind::RawPtr(element, Mutability::Mut) = base.ty.kind_ref() else {
+            return None;
+        };
+        let (index, len, backing) = self.slice_cursor(base).ok()?;
+        (*element == backing).then(|| (index, len.clone()))
+    }
+
+    /// Express the interval in units of the backing slice. A view through
+    /// MaybeUninit words must exchange whole original elements: every
+    /// offset and count accepted by the proof is a copy or difference of
+    /// the two input counts, so a common factor is preserved throughout.
+    fn shrink_window(
+        &mut self,
+        cursor: Local,
+        before: Local,
+        after: Local,
+    ) -> Result<(), &'static str> {
+        let base = self
+            .local_value(cursor)
+            .ok_or("missing range cursor")?
+            .clone();
+        let TyKind::RawPtr(element, Mutability::Mut) = base.ty.kind_ref() else {
+            return Err("expected mutable range cursor");
+        };
+        let (index, len, backing) = self.slice_cursor(&base)?;
+        let alloc = self.alloc(
+            base.provenance_alloc_id()
+                .ok_or("missing range provenance")?,
+        );
+        let get = |l| {
+            self.local_value(l)
+                .map(|v| &v.z3_term)
+                .ok_or("missing range count")
+        };
+        let (a, b) = (get(before)?, get(after)?);
+        let stride = self.known_size_of_ty(*element);
+        let (start, end, factor) = if *element == backing {
+            let start = &index - a;
+            let end = &index + b;
+            if !self.path_implies(&(start.ge(0) & end.le(len))) {
+                return Err("unproved input bounds for range permutation");
+            }
+            (start, end, self.int(1))
+        } else {
+            let TyKind::Adt(def, args) = element.kind_ref() else {
+                return Err("unsupported range view");
+            };
+            if !crate::def_ids::type_ids::is_maybe_uninit_type(def.did())
+                || !matches!(args.type_at(0).kind_ref(), TyKind::Uint(_))
+            {
+                return Err("expected uninitialized unsigned word view");
+            }
+            let word = self.int(stride.filter(|n| *n > 0).ok_or("unknown range word size")?);
+            let size = self
+                .cached_size(backing)
+                .cloned()
+                .or_else(|| self.known_size_of_ty(backing).map(|n| self.int(n)))
+                .ok_or("unknown backing element size")?;
+            let factor = size.div(&word);
+            let valid = size.gt(0)
+                & size.modulo(&word).eq(0)
+                & alloc.align.ge(self.int(self.align_of_ty(*element)))
+                & a.eq(&index * &factor)
+                & b.eq((len - &index) * &factor);
+            if !self.path_implies(&valid) {
+                return Err("unproved whole-element range view");
+            }
+            (self.int(0), len.clone(), factor)
+        };
+        self.permute_slices(&[cursor], Some(backing))?;
+        // Overapproximate every exit while retaining the containment relation.
+        let ty = self.tcx.types.usize;
+        let position = self.fresh_integer_input("window_position", ty);
+        let left = self.fresh_integer_input("window_before", ty);
+        let right = self.fresh_integer_input("window_after", ty);
+        self.push_path_constraint((&position - &left).ge(&start) & (&position + &right).le(&end));
+        self.set_local(before, VmValue::new(left * &factor, ty));
+        self.set_local(after, VmValue::new(right * &factor, ty));
+        let delta = VmValue::new((&position - &index) * factor, self.tcx.types.isize);
+        self.apply_pointer_add(cursor, &base, &delta, stride, false);
+        Ok(())
+    }
+
+    fn permute_slices(
+        &mut self,
+        inputs: &[Local],
+        raw_window: Option<rustc_middle::ty::Ty<'tcx>>,
+    ) -> Result<(), &'static str> {
+        if self.path_state.memory_events.is_some()
+            || self.path_state.inline.pending_exchange.is_some()
+            || !self.path_state.inline.deferred_field_writes.is_empty()
+            || self
+                .path_state
+                .caller_frames
+                .iter()
+                .any(|frame| !frame.deferred_writes.is_empty())
+        {
+            return Err("slice permutation requires all writes to be visible");
+        }
+        let mut roots = crate::compat::FxHashSet::default();
+        for &input in inputs {
+            let value = self
+                .local_value(input)
+                .ok_or("missing slice permutation argument")?;
+            let id = value
+                .provenance_alloc_id()
+                .ok_or("missing slice permutation storage")?;
+            let root = self.root_alloc(id);
+            let content = self.content(root);
+            let alloc = self.alloc(root);
+            let element = match value.ty.kind_ref() {
+                TyKind::Ref(_, slice, Mutability::Mut) => {
+                    let TyKind::Slice(element) = slice.kind_ref() else {
+                        return Err("slice permutation requires a slice");
+                    };
+                    element
+                }
+                TyKind::RawPtr(_, Mutability::Mut) => {
+                    raw_window.as_ref().ok_or("unproved raw range")?
+                }
+                _ => return Err("slice permutation requires mutable storage"),
+            };
+            if alloc.element_ty.as_ty() != Some(*element) || !content.facts.received {
+                return Err("slice permutation requires matching typed input storage");
+            }
+            if value.facts.dangling
+                || self.allocation_is_dead(root)
+                || !matches!(alloc.kind, AllocKind::Slice { .. })
+                || !content.facts.init
+                || content.facts.may_be_uninit
+                || content.facts.inner_uninit
+            {
+                return Err("slice permutation needs initialized live slices");
+            }
+            roots.insert(root);
+        }
+        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
+            if roots.contains(&self.root_alloc(id)) {
+                let content = self.content(id);
+                if !content.dropped_values.is_empty() || content.facts.moved_out_owner.is_some() {
+                    return Err("slice permutation cannot move tracked owners");
+                }
+            }
+        }
+        for root in roots {
+            self.forget_memory_values(root);
+        }
+        Ok(())
     }
 
     pub(super) fn exchange_range(

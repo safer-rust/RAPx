@@ -355,12 +355,19 @@ fn loop_exit_effect_with_deeper_repeat() {
 #[test]
 fn callee_loop_exit_is_summarized() {
     let output = run_loop_case("exact_loop_exit", LOOP_VERIFY_TARGETED);
-    for function in ["callee_loop_exit", "callee_loop_initializes_buffer"] {
+    for function in [
+        "callee_loop_exit",
+        "callee_loop_initializes_buffer",
+        "callee_tail_count",
+    ] {
         assert_function_result(&output, function, "SOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "proved loop exit");
         assert_not_contain(proof, "loop bound");
     }
+    let early = extract_block_after(&output, "function: callee_early_return");
+    assert_contain(early, "with loop bound");
+    assert_not_contain(early, "proved loop exit");
 }
 
 #[test]
@@ -483,4 +490,196 @@ fn loop_exit_effect_with_auto_repeat() {
     let effect_before_check = extract_block_after(&output, "function: loop_effect_before_check");
     assert_not_contain(effect_before_check, "assumed invariant");
     assert_contain(effect_before_check, "ValidNum | Failed");
+}
+
+#[test]
+fn loop_slice_permutation_preserves_initialization_only() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    for name in ["permute_prefixes", "permute_three"] {
+        assert_function_result(&output, name, "SOUND");
+        let proof = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(proof, "proved loop exit");
+        assert_contain(proof, "Init | Proved");
+    }
+    let extra = extract_block_after(&output, "function: permutation_extra_store");
+    assert_contain(extra, "with loop bound");
+    assert_not_contain(extra, "proved loop exit");
+    for name in ["permutation_invalidates_values", "third_input_changes"] {
+        let changed = extract_block_after(&output, &format!("function: {name}"));
+        assert_not_contain(changed, "result: SOUND");
+        assert_contain(changed, "ValidNum | Failed");
+    }
+}
+
+#[test]
+fn loop_cursor_copy_and_enclosing_block() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    // The cursors start equal. The checkpoint becomes reachable only after
+    // a backedge, when the old temporary must no longer constrain read.
+    let cursor = extract_block_after(&output, "function: cursor_after_backedge");
+    assert_contain(cursor, "require_at_most");
+    assert_contain(cursor, "ValidNum | Proved");
+    let enclosed = extract_block_after(&output, "function: enclosed_loop_exit");
+    assert_contain(enclosed, "loop contract proof: SOUND");
+    assert_contain(enclosed, "proved loop exit");
+    assert_function_result(&output, "enclosed_loop_exit", "SOUND");
+}
+
+#[test]
+fn mutable_slice_iteration_checks_all_borrows() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    assert_function_result(&output, "compact_by", "SOUND");
+    let proof = extract_block_after(&output, "function: compact_by");
+    assert_eq!(proof.matches("unsafe checkpoint:").count(), 7, "{proof}");
+    assert_eq!(proof.matches("proved invariant at").count(), 7, "{proof}");
+    assert_contain(proof, "loop contract proof: SOUND");
+    assert_contain(proof, "[hazard] Alias | Proved");
+    for (name, count) in [("visit_if", 2), ("swap_matching", 4)] {
+        assert_function_result(&output, name, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_eq!(
+            block.matches("unsafe checkpoint:").count(),
+            count,
+            "{block}"
+        );
+        assert_eq!(
+            block.matches("proved invariant at").count(),
+            count,
+            "{block}"
+        );
+    }
+    for name in [
+        "cursor_with_element_store",
+        "carried_pointer",
+        "mixed_callback_origins",
+    ] {
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_not_contain(block, "proved invariant at");
+        assert_contain(block, "with loop bound");
+    }
+}
+
+#[test]
+fn loop_nested_scalar_induction() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    let valid = extract_block_after(&output, "function: nested_scalar_bounds");
+    assert_contain(valid, "scalar induction");
+    assert_function_result(&output, "nested_scalar_bounds", "SOUND");
+    let changed = extract_block_after(&output, "function: nested_scalar_changed");
+    assert_function_result(&output, "nested_scalar_changed", "UNKNOWN");
+    assert_not_contain(changed, "scalar induction");
+}
+
+#[test]
+fn loop_callee_bounds_require_all_call_paths() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    assert_contain(&output, "split_at_checked_sum -> split_cursors (entry ");
+    assert_not_contain(&output, "split_at_unknown_sum -> split_cursors (entry ");
+    assert_function_result(&output, "split_at_unknown_sum", "UNSOUND");
+    // One caller, two distinct calls to the same forwarding function.
+    assert_eq!(
+        output.matches("split_at_distinct_sites -> split_cursors (entry ").count(),
+        1
+    );
+    assert_function_result(&output, "split_at_distinct_sites", "UNSOUND");
+}
+
+#[test]
+fn loop_caller_context_preserves_only_stable_relations() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    assert_contain(&output, " ordered_arguments -> advance_between (entry ");
+    assert_not_contain(&output, "unordered_arguments -> advance_between (entry ");
+    assert_contain(&output, "bounded_count -> countdown (entry ");
+    assert_not_contain(&output, "invalidated_bound -> growing_count (entry ");
+}
+
+#[test]
+fn loop_range_permutation_requires_disjoint_subranges() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    // The helpers deliberately lack safety contracts. Verify the effect
+    // at the following checkpoint independently of the unsafe call itself.
+    for name in ["blocks", "whole_words"] {
+        let valid = extract_block_after(&output, &format!("function: check_{name}"));
+        assert_contain(valid, "proved loop exit");
+        assert_contain(valid, "Init | Proved");
+        assert_contain(valid, "missing safety contract: exchange_blocks");
+    }
+    for name in ["overlap", "expanding", "partial_words"] {
+        let invalid = extract_block_after(&output, &format!("function: check_{name}"));
+        assert_contain(invalid, "require_at_most");
+        assert_not_contain(invalid, "proved loop exit");
+        let caller = format!("check_{name} -> ");
+        assert!(!output.lines().any(|line| {
+            line.contains(&caller) && line.contains("proved range permutation")
+        }));
+    }
+}
+
+#[test]
+fn loop_element_transfer_restores_the_original_slot() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    for name in ["restore", "nested"] {
+        assert_function_result(&output, &format!("check_cycle_{name}"), "SOUND");
+        let valid = extract_block_after(&output, &format!("function: check_cycle_{name}"));
+        assert_contain(valid, "proved loop exit");
+        assert_contain(valid, "Init | Proved");
+    }
+    for name in ["empty_replace", "wrong_slot", "unfilled"] {
+        let invalid = extract_block_after(&output, &format!("function: check_cycle_{name}"));
+        assert_contain(invalid, "require_at_most");
+        assert_not_contain(invalid, "proved loop exit");
+        assert_not_contain(invalid, "result: SOUND");
+    }
+}
+
+#[test]
+fn loop_unreachable_entry_requires_every_prefix_to_be_refuted() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    assert_contain(&output, "excluded_countdown refuted every incoming path to countdown");
+    assert_function_result(&output, "excluded_countdown", "SOUND");
+    assert_not_contain(&output, "mixed_countdown refuted every incoming path");
+    assert_function_result(&output, "mixed_countdown", "UNSOUND");
+}
+
+#[test]
+fn loop_word_copy_requires_whole_elements() {
+    let output = run_loop_case(
+        "exact_loop_exit",
+        &["verify", "--mode", "targeted", "--", "--release"],
+    );
+    assert_function_result(&output, "copy_whole_words", "SOUND");
+    assert_function_result(&output, "copy_generic_words", "SOUND");
+    assert_function_result(&output, "copy_words_via_scratch", "SOUND");
+    for name in ["copy_shifted_words", "copy_partial_words"] {
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "CopyMemory target unavailable");
+        assert_function_result(&output, name, "UNKNOWN");
+    }
 }

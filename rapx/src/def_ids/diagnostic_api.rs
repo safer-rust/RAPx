@@ -68,3 +68,13 @@ pub fn is_drop_in_place(tcx: TyCtxt<'_>, did: DefId) -> bool {
 pub(crate) fn is_slice_from_raw_parts_mut(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.is_diagnostic_item(Symbol::intern("slice_from_raw_parts_mut"), did)
 }
+
+/// Whether the definition is the standard typed swap.
+pub(crate) fn is_mem_swap(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("mem_swap"), did)
+}
+
+/// Whether this is the typed exchange of two disjoint pointer ranges.
+pub(crate) fn is_ptr_swap_nonoverlapping(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("ptr_swap_nonoverlapping"), did)
+}

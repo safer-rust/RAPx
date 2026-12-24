@@ -37,6 +37,7 @@ fn size_contract_layout() {
     assert_function_result(&output, "guarded_size", "SOUND");
     assert_function_result(&output, "missing_metadata", "UNKNOWN");
     assert_function_result(&output, "nullable_does_not_imply_nonnull", "UNSOUND");
+    assert_function_result(&output, "neither_null_nor_aligned", "UNSOUND");
     for name in ["assumed_size", "known_null", "assumed_null", "guarded_null", "nullable_aligned"] {
         assert_function_result(&output, name, "SOUND");
     }

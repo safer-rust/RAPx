@@ -14,6 +14,7 @@
 //! The tree is marked truncated when the budget is exhausted.
 
 mod call_index;
+mod entry_facts;
 
 pub(crate) use call_index::EntryBodies;
 
@@ -44,7 +45,8 @@ use crate::verify::{
     checkpoint::{Checkpoint, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
     loops::contract::{
-        LoopPlan, LoopProofMode, LoopProofStatuses, exact_ranges, prove_loop_contracts,
+        LoopPlan, LoopProofMode, LoopProofStatuses, exact_ranges, prove_in_context,
+        prove_loop_contracts,
     },
 };
 
@@ -152,25 +154,26 @@ impl<'tcx> PathInliner<'tcx> {
                 )
             })
             .map(|(checkpoint, _)| checkpoint.block.as_usize());
-        let (graph, mut plan) = terminal_target
-            .or(borrow_target)
-            .filter(|_| matches!(self.config.postfix_repeat, PostfixRepeat::Auto))
-            .and_then(|target| {
-                LoopPlan::prepare(
-                    &self.caller_graph,
-                    annotations,
-                    proofs,
-                    target,
-                    loop_checkpoint,
-                )
+        let automatic = matches!(self.config.postfix_repeat, PostfixRepeat::Auto);
+        let (graph, mut plan) = automatic
+            .then(|| {
+                LoopPlan::slice_iteration(&self.caller_graph, annotations, proofs).or_else(|| {
+                    LoopPlan::prepare(
+                        &self.caller_graph,
+                        annotations,
+                        proofs,
+                        terminal_target.or(borrow_target)?,
+                        loop_checkpoint,
+                    )
+                })
             })
+            .flatten()
             .map_or_else(
                 || (None, LoopPlan::default()),
                 |(graph, plan)| (Some(graph), plan),
             );
         let terminal_target = terminal_target.or(borrow_target.filter(|_| graph.is_some()));
-        let summarize_callees = matches!(self.config.postfix_repeat, PostfixRepeat::Auto);
-        if summarize_callees {
+        if automatic {
             plan.exact_ranges.extend(exact_ranges(proofs));
             // These bounds were proved from the original function entry.
             if graph.is_none() {
@@ -185,9 +188,9 @@ impl<'tcx> PathInliner<'tcx> {
             terminal_target,
             graph.as_ref(),
             &plan,
-            summarize_callees,
+            automatic,
         );
-        if summarize_callees {
+        if automatic {
             for callee in self.callee_paths.values() {
                 plan.exits.extend(callee.loop_plan.exits.clone());
             }
@@ -254,6 +257,7 @@ impl<'tcx> PathInliner<'tcx> {
         }
         let mut tree = PathComposer::new(
             &self.call_index,
+            &self.entry_bodies,
             self.allow_repeat,
             self.config.path_limit(),
             &mut self.callee_paths,
@@ -270,9 +274,15 @@ impl<'tcx> PathInliner<'tcx> {
 
 struct PathComposer<'g, 'tcx> {
     call_index: &'g CallSiteIndex<'tcx>,
+    entry_bodies: &'g EntryBodies<'tcx>,
     allow_repeat: usize,
     limit: usize,
     cache: &'g mut CalleePathCache<'tcx>,
+    // Other instances of the same annotated function can sit behind a
+    // branch whose bounded path expansion is deferred or truncated.
+    pending_plans: FxHashMap<usize, (Option<PathGraph<'tcx>>, LoopPlan<'tcx>)>,
+    planned: FxHashSet<DefId>,
+    refuted_entries: FxHashSet<usize>,
     truncated: bool,
     loop_bounded: bool,
     trait_impl_limited: bool,
@@ -283,6 +293,7 @@ struct PathComposer<'g, 'tcx> {
 impl<'g, 'tcx> PathComposer<'g, 'tcx> {
     fn new(
         call_index: &'g CallSiteIndex<'tcx>,
+        entry_bodies: &'g EntryBodies<'tcx>,
         allow_repeat: usize,
         path_limit: usize,
         cache: &'g mut CalleePathCache<'tcx>,
@@ -291,9 +302,13 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
     ) -> Self {
         Self {
             call_index,
+            entry_bodies,
             allow_repeat,
             limit: path_limit,
             cache,
+            pending_plans: FxHashMap::default(),
+            planned: FxHashSet::default(),
+            refuted_entries: FxHashSet::default(),
             truncated: false,
             loop_bounded: false,
             trait_impl_limited: false,
@@ -450,7 +465,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         };
         local_graph.find_scc();
         let (abstract_graph, mut loop_plan) = if self.summarize_callees {
-            self.prove_callee_exits(entry, &local_graph, true)
+            self.pending_plans
+                .remove(&entry)
+                .or_else(|| self.prove_callee_exits(entry, &local_graph, true))
         } else {
             None
         }
@@ -463,21 +480,35 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 ((entry + from, entry + to), step)
             })
             .collect();
-        let local_paths = PathEnumerator::new(
-            abstract_graph.as_ref().unwrap_or(&local_graph),
-            abstract_graph.is_some(),
-        )
-        .with_path_limit(self.limit)
-        .with_time_budget(self.budget)
-        .with_exact_ranges(
-            loop_plan
-                .exact_ranges
-                .iter()
-                .map(|(&header, &range)| (header, range)),
-        )
-        .enumerate_paths_repeat(self.allow_repeat);
+        let local_paths = if self.refuted_entries.contains(&entry) {
+            // The call site itself remains in the caller CFG. There is
+            // no feasible execution of this particular callee instance.
+            PathTree::new()
+        } else {
+            PathEnumerator::new(
+                abstract_graph.as_ref().unwrap_or(&local_graph),
+                abstract_graph.is_some(),
+            )
+            .with_path_limit(self.limit)
+            .with_time_budget(self.budget)
+            .with_exact_ranges(
+                loop_plan
+                    .exact_ranges
+                    .iter()
+                    .map(|(&header, &range)| (header, range)),
+            )
+            .enumerate_paths_repeat(self.allow_repeat)
+        };
         self.truncated |= local_paths.is_truncated();
-        self.loop_bounded |= local_paths.is_loop_bounded();
+        if local_paths.is_loop_bounded() {
+            self.loop_bounded = true;
+            let tcx = index.tcx();
+            rap_info!(
+                "[rapx::verify] {} bounded loop expansion in {} at entry {entry}",
+                tcx.def_path_str(index.blocks()[0].0),
+                tcx.def_path_str(callee),
+            );
+        }
         let mut result = Vec::new();
         for path in local_paths.to_vecs() {
             if self.budget.is_some_and(TargetTimeBudget::expired) {
@@ -498,6 +529,12 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 false,
             ));
             if result.len() > self.limit {
+                rap_info!(
+                    "[rapx::verify] {} reached path limit {} composing returns from {} at entry {entry}",
+                    index.tcx().def_path_str(index.blocks()[0].0),
+                    self.limit,
+                    index.tcx().def_path_str(callee),
+                );
                 result.truncate(self.limit);
                 self.truncated = true;
                 break;
@@ -521,7 +558,7 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
     }
 
     fn prove_callee_exits(
-        &self,
+        &mut self,
         entry: usize,
         graph: &PathGraph<'tcx>,
         generalize_cursor_lengths: bool,
@@ -644,9 +681,21 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         } else {
             None
         };
-        // These summaries must hold independently of the caller's assumptions.
-        let proofs = with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-            prove_loop_contracts(
+        let numeric = proof_graph.is_none()
+            && annotations.by_header.values().flatten().all(|clause| {
+                clause.site.name == LoopAnnotationKind::Invariant
+                    && clause
+                        .properties
+                        .iter()
+                        .all(|p| p.kind() == Some(PropertyKind::ValidNum))
+            });
+        if numeric && self.planned.insert(def_id) {
+            self.plan_other_entries(entry, def_id, budget);
+        }
+        // Facts are proved over every incoming path for this particular
+        // call entry. Never share them across entries for the same DefId.
+        let (proofs, permutation) = with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+            let proofs = prove_loop_contracts(
                 proof_graph.as_ref().unwrap_or(graph),
                 body,
                 &annotations.by_header,
@@ -654,8 +703,76 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 self.limit,
                 budget,
                 LoopProofMode::CalleeExits,
-            )
+            );
+            if !numeric || budget.expired() {
+                return (proofs, None);
+            }
+            let missing = annotations
+                .by_header
+                .keys()
+                .any(|h| !proofs.get(h).is_some_and(|s| s.invariant && !s.refuted));
+            if !missing
+                && !graph
+                    .cfg
+                    .body()
+                    .args_iter()
+                    .any(|arg| graph.cfg.body().local_decls[arg].ty.is_raw_ptr())
+            {
+                return (proofs, None);
+            }
+            let Some(incoming) = self.incoming_states(entry, budget) else {
+                return (proofs, None);
+            };
+            if incoming.is_empty() {
+                self.refuted_entries.insert(entry);
+                rap_info!(
+                    "[rapx::verify] {} refuted every incoming path to {} at entry {entry}",
+                    tcx.def_path_str(self.call_index.blocks()[0].0),
+                    tcx.def_path_str(def_id)
+                );
+                return (proofs, None);
+            }
+            let proofs = if missing
+                && let Some(contextual) =
+                    prove_in_context(graph, &annotations.by_header, &incoming, self.limit, budget)
+            {
+                rap_info!(
+                    "[rapx::verify] {} -> {} (entry {entry}): proved numeric loop invariants in caller context",
+                    tcx.def_path_str(self.call_index.blocks()[0].0),
+                    tcx.def_path_str(def_id),
+                );
+                contextual
+            } else {
+                proofs
+            };
+            let window = LoopPlan::window_exits(
+                graph,
+                &annotations.by_header,
+                &proofs,
+                &incoming,
+                self.limit,
+                budget,
+            );
+            let plan = window.or_else(|| {
+                LoopPlan::element_cycle_exits(
+                    graph,
+                    &annotations.by_header,
+                    &proofs,
+                    &incoming,
+                    self.limit,
+                    budget,
+                )
+            });
+            (proofs, plan)
         });
+        if let Some((cfg, plan)) = permutation {
+            rap_info!(
+                "[rapx::verify] {} -> {} (entry {entry}): proved range permutation on all normal exits",
+                tcx.def_path_str(self.call_index.blocks()[0].0),
+                tcx.def_path_str(def_id)
+            );
+            return Some((Some(cfg), plan));
+        }
         let (abstract_graph, mut plan) =
             LoopPlan::prepare_exits(graph, &annotations.by_header, &proofs, None).map_or_else(
                 || (None, LoopPlan::default()),

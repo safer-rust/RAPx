@@ -19,10 +19,22 @@ pub(crate) struct LoopProofTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LoopRangeExchange {
-    pub(crate) left: Local,
-    pub(crate) right: Local,
-    pub(crate) count: Local,
+pub(crate) enum LoopRangeExchange {
+    Chunks {
+        left: Local,
+        right: Local,
+        count: Local,
+    },
+    /// Only initialization survives an arbitrary sequence of typed swaps.
+    SlicePermutation(Vec<Local>),
+    /// All temporarily removed elements have been restored at normal return.
+    RestoredElements { cursor: Local, inputs: Vec<Local> },
+    /// A permutation with a remaining subrange [cursor - before, cursor + after).
+    ShrinkingWindow {
+        cursor: Local,
+        before: Local,
+        after: Local,
+    },
 }
 
 /// MIR that reconstructs an exit's scalar or Option result.
