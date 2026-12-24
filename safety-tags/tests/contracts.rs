@@ -114,7 +114,8 @@ fn overloads_require_a_unique_match() {
     let spec = find_spec("InBound").unwrap();
     for role in [Ty, Expr] {
         let args = [Target, role];
-        assert_eq!(spec.select_form(2, |i, k| args[i] == k), Ok(&args[..]));
+        let form = spec.select_form(2, |i, k| args[i] == k).unwrap();
+        assert!(spec.roles(form, 2).unwrap().eq(args));
     }
     assert_eq!(spec.select_form(2, |_, _| true), Err(Ambiguous));
     assert_eq!(spec.select_form(2, |_, k| k == Target), Err(NoMatch));
@@ -140,12 +141,45 @@ fn keywords_and_named_arguments_disambiguate_same_arity_calls() {
     );
     assert_eq!(
         select("Allocated", syn::parse_quote!(p, T, allocator = A)),
-        Ok(&[Target, Ty, Ident][..])
+        Ok(&[Target, Ty, Expr, Ident][..])
     );
     assert_eq!(
         select("Allocated", syn::parse_quote!(p, T, typo = A)),
         Err(NoMatch)
     );
+    assert_eq!(
+        select("Allocated", syn::parse_quote!(p, T, 0, typo = A)),
+        Err(NoMatch)
+    );
+}
+
+#[test]
+fn named_allocator_preserves_explicit_zero() {
+    use safety_tags::{
+        ArgKind::Ident,
+        bind::bind_positional,
+        ir::{ContractExpr, PropertyArg},
+    };
+    let spec = find_spec("Allocated").unwrap();
+    for (source, count) in [("p, T, allocator = A", 1), ("p, T, 0, allocator = A", 0)] {
+        let call: syn::ExprCall = syn::parse_str(&format!("Allocated({source})")).unwrap();
+        let args: Vec<_> = call.args.into_iter().collect();
+        let form = spec.select_call(&args, |_, _| unreachable!()).unwrap();
+        let bound =
+            bind_positional::<(), (), ()>(spec, form, &args, |role, arg| match (role, arg) {
+                (Target, _) => Some(PropertyArg::Expr(ContractExpr::Unknown)),
+                (Ty, _) => Some(PropertyArg::Ty(())),
+                (Expr, syn::Expr::Lit(_)) => Some(PropertyArg::Expr(ContractExpr::Const(0))),
+                (Ident, syn::Expr::Path(p)) => {
+                    Some(PropertyArg::Ident(p.path.get_ident()?.to_string()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            matches!(&bound[..], [_, _, PropertyArg::Expr(ContractExpr::Const(n)), PropertyArg::Ident(name)] if *n == count && name == "A")
+        );
+    }
 }
 
 #[test]
@@ -207,7 +241,7 @@ fn selected_overload_controls_binding() {
         ("Allocated(p)", Binding::Direct),
         ("Allocated(p, T)", Binding::Direct),
         ("Allocated(p, T, n)", Binding::Direct),
-        ("Allocated(p, T, allocator = A)", Binding::DefaultCount(1)),
+        ("Allocated(p, T, allocator = A)", Binding::Direct),
         ("Allocated(p, T, n, allocator = A)", Binding::Direct),
     ] {
         let call = parse_rapx_attr(&format!("#[rapx::requires({source})]"), "requires")

@@ -341,18 +341,18 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         &self,
         resolve: impl FnOnce(&PropertyArg<T, D, R>) -> Option<N>,
     ) -> Option<(Option<T>, N)> {
+        use crate::spec::ArgKind;
         use PropertyArg::{Expr, Ty};
-        use PropertyKind::{Allocated, InBound, Init, Typed};
         let kind = self.kind()?;
-        if !matches!(kind, Allocated | InBound | Init | Typed) {
-            return None;
-        }
-        let one = Expr(ContractExpr::Const(crate::spec::DEFAULT_COUNT.into()));
+        let (_, default) = kind.default_expr(&[ArgKind::Target, ArgKind::Ty, ArgKind::Expr])?;
+        let one = Expr(ContractExpr::Const(default.into()));
         let (ty, count) = match self.args() {
             [target] if !matches!(target.expr()?, ContractExpr::IndexAccess { .. }) => (None, &one),
             [_, Ty(ty)] => (Some(*ty), &one),
             [_, Ty(ty), n] => (Some(*ty), n),
-            [_, Ty(ty), n, PropertyArg::Ident(_)] if kind == Allocated => (Some(*ty), n),
+            [_, Ty(ty), n, PropertyArg::Ident(_)] if kind == PropertyKind::Allocated => {
+                (Some(*ty), n)
+            }
             _ => return None,
         };
         Some((ty, resolve(count)?))

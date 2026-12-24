@@ -23,21 +23,22 @@ pub fn bind_positional<T, D, R>(
     resolve: impl Fn(spec::ArgKind, &Expr) -> Option<PropertyArg<T, D, R>>,
 ) -> Option<Vec<PropertyArg<T, D, R>>> {
     use spec::ArgKind::{Bool, Ident, Lifetime};
-    let binding = spec.kind.binding(form);
-    let mut args = Vec::with_capacity(exprs.len());
+    let mut args = Vec::with_capacity(form.len().max(exprs.len()));
     for (expr, role) in exprs.iter().zip(spec.roles(form, exprs.len())?) {
-        let arg = match (binding, role, expr) {
-            (_, Bool(name), _) => PropertyArg::Bool(name, spec::bool_arg(name, expr)?),
-            (_, Lifetime, Expr::Path(path)) => {
-                PropertyArg::Ident(path.path.get_ident()?.to_string())
-            }
-            (spec::Binding::DefaultCount(n), Ident, Expr::Assign(assign)) => {
-                args.push(PropertyArg::Expr(ContractExpr::Const(n.into())));
-                resolve(role, &assign.right)?
-            }
+        let arg = match (role, expr) {
+            (Bool(name), _) => PropertyArg::Bool(name, spec::bool_arg(name, expr)?),
+            (Lifetime, Expr::Path(path)) => PropertyArg::Ident(path.path.get_ident()?.to_string()),
+            (Ident, Expr::Assign(assign)) => resolve(role, &assign.right)?,
             _ => resolve(role, expr)?,
         };
         args.push(arg);
+    }
+    // Keep trailing defaults implicit in the IR. Fill gaps before named arguments.
+    if args.len() < form.len() {
+        let (index, value) = spec.kind.default_expr(form)?;
+        if index < args.len() {
+            args.insert(index, PropertyArg::Expr(ContractExpr::Const(value.into())));
+        }
     }
     Some(args)
 }

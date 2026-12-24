@@ -89,10 +89,15 @@ Edit the `define_properties!` invocation in [src/spec.rs](src/spec.rs).
 For example, these declarations define the address checks used by RAPx.
 
 ```rust,ignore
-Null(p: Target) -> bool { addr(p) == 0 } => Precond;
-NonNull(p: Target) -> bool { addr(p) != 0 } => Precond;
-Align(p: Target, T: Ty) -> bool { addr(p) % align_of(T) == 0 } => Precond;
+Null(p: Target): Precond { addr(p) == 0 }
+NonNull(p: Target): Precond { addr(p) != 0 }
+Align(p: Target, T: Ty): Precond { addr(p) % align_of(T) == 0 }
 ```
+
+The role after the signature applies to every overload. Use `Precond` for a
+caller obligation, `Postcond` for a guarantee on return, or `Hazard` for
+a potential hazard. Braces enclose a predicate, named rules, or an
+`evidence` block. A declaration without a body ends with a semicolon.
 
 A function can then use `#[rapx::requires(Align(ptr, u32))]`. The declaration
 generates a `PropertyKind`, its argument forms and a logical predicate.
@@ -110,9 +115,11 @@ the VM lacks evidence.
 
 ## Overloading a tag
 
-Declare the accepted signatures together in `spec.rs`. For example, the
-two-argument forms of `InBound` are `(p: Target, T: Ty)` and
-`(slice: Target, index: Expr)`.
+Declare the accepted signatures together in `spec.rs`. For example,
+`InBound` accepts both `(p: Target, T: Ty, count: Expr = 1)` and
+`(slice: Target, index: Expr)`. Omitting the pointer count selects one
+element. An explicit zero remains zero. A signature can declare one integer
+default, including before a named allocator in `Allocated`.
 
 | Call | Selected interpretation |
 | --- | --- |
