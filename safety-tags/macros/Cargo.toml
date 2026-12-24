@@ -11,7 +11,7 @@ repository = "https://github.com/safer-rust/RAPx"
 proc-macro = true
 
 [dependencies]
-safety-tags-syntax = { path = "../syntax", version = "=0.8.82" }
+safety-tags-syntax = { path = "../syntax", version = "=0.8.83" }
 quote = "1"
 proc-macro2 = "1"
 syn = { version = "2", features = ["full"] }
