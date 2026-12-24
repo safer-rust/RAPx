@@ -6,33 +6,41 @@ Rust types and MIR, then checks proof obligations.
 
 ## Contract sources
 
-[src/spec.rs](src/spec.rs) defines the primitive predicates.
+[src/spec.rs](src/spec.rs) declares tag signatures, binding rules and address
+predicates. The [spec modules](src/spec) implement the other tags as ordinary
+Rust methods. The [logic modules](src/logic) supply operations and evidence
+types that these methods can use with concrete values or symbolic terms.
 [assets](assets) contains the standard library API requirements, trait contracts,
 type invariants, compound definitions and subsumption rules.
 [src/json.rs](src/json.rs) loads those JSON databases and normalizes arguments.
-[src/compound.rs](src/compound.rs) parses compound declarations and checks cycles.
-[src/expression.rs](src/expression.rs) reads numeric operations, comparisons and
+[src/syntax/compound.rs](src/syntax/compound.rs) parses compound declarations and checks cycles.
+[src/syntax/expression.rs](src/syntax/expression.rs) reads numeric operations, comparisons and
 intervals directly from Rust syntax trees. For example,
 `ValidNum(n, "[min(a, b), limit)")` means `min(a, b) <= n && n < limit`.
 
 ## From a declaration to a proof obligation
 
-1. [syntax](src/syntax.rs) and [loops](src/loops.rs) read attributes. JSON
+1. [syntax](src/syntax.rs) and [loops](src/syntax/loops.rs) read attributes. JSON
    entries use the same tags and expression syntax.
 2. [bind](src/bind.rs) matches arguments to signatures and builds conditions.
-   [expand](src/expand.rs) expands compound tags and applies one-way implications
+   [expand](src/bind/expand.rs) expands compound tags and applies one-way implications
    such as `Init(p, T, n)` implying `Typed(p, T)`.
 3. [ir](src/ir.rs) represents the resulting places, expressions, properties
    and clauses. In `Property<T, D, R>`, the host supplies handles for types,
-   definitions and regions. [invariants](src/invariants.rs) applies invariant
+   definitions and regions. [invariants](src/bind/invariants.rs) applies invariant
    templates to these handles.
 4. RAPx supplies rustc name resolution, MIR locations, concrete types and
-   lifetimes. Its verifier checks the resulting obligations.
+   lifetimes. For example, RAPx locates a loop and resolves its locals.
+   [BindLoop](src/bind/loops.rs) turns the resolved operands into properties.
+   The verifier obtains memory facts from the VM and checks the obligations.
+5. The [report renderer](src/ir/render.rs) formats these properties. RAPx
+   implements `ir::Names` to supply local, field and method names.
 
 To combine existing tags, add a compound in [assets](assets). For a new
-primitive, define its signatures and semantics in [spec](src/spec.rs).
-If the predicate needs new memory operations or proof rules, implement those
-in RAPx too.
+primitive, start with a signature in [spec](src/spec.rs). An address predicate
+using the supported syntax below works with the existing evaluator. For other
+primitives, implement the rule in [spec](src/spec) and connect the verifier's
+operands in RAPx through `native_check`.
 
 Run `cargo +stable test -p safety-tags -p safety-tags-macros` from the workspace
 root. [The IR tests](tests/ir.rs) use simple handles and need no rustc internals.
@@ -87,16 +95,11 @@ facts and SMT. No runtime call is inserted.
 The short `-> bool` body accepts `addr(p)` or `addr(p) % align_of(T)` compared
 with a nonnegative integer literal using `==` or `!=`. Parameter names must
 match the signature. Rebuild RAPx after changing built-in declarations.
-For predicates that need bound memory or slice operands, an `impl` block
-beside the signatures defines Rust methods on the tag. The methods use
-`Logic` so the same code can evaluate concrete values and build solver terms.
-RAPx calls these methods explicitly. Adding a new method also requires
-connecting its operands in the verifier. RAPx uses an exhaustive match in `native_check` for compiler-dependent checks.
-The RAPx unit test
-`every_declared_tag_has_one_verification_entry` checks that each public
-predicate has one verification entry. The unresolved placeholder
-`TobeSpecified` is excluded. An entry can return `Unknown` when a proof
-requires information the VM lacks.
+
+RAPx checks at compile time that each declared tag has exactly one verification
+path, either a generated address predicate or a native checker. The unresolved
+placeholder `TobeSpecified` is excluded. A checker can return `Unknown` when
+the VM lacks evidence.
 
 ## Overloading a tag
 
@@ -128,9 +131,9 @@ iterate over the actual arguments, including the repeated ones.
 
 ## Bounds and allocation
 
-[src/spec.rs](src/spec.rs) defines the binding rules and executable methods
-next to the signatures. `PropertyKind::binding` describes how to bind a
-selected form. For instance, `InBound(slice, i)` uses `Binding::SliceIndex`
+[bounds](src/spec/bounds.rs) implements `InBound` and [memory](src/spec/memory.rs)
+implements `Allocated`. [PropertyKind::binding](src/spec.rs) describes how to
+bind a selected form. For instance, `InBound(slice, i)` uses `Binding::SliceIndex`
 and `Allocated(p, T, allocator = A)` inserts a count of one before `A`.
 
 | Bound operands | Method | Condition |
@@ -165,7 +168,7 @@ evidence for the returned metadata to prove an implementation.
 
 ## Initialization, type evidence and disjointness
 
-The same [declarations](src/spec.rs) include the following methods.
+The [memory](src/spec/memory.rs) and [bounds](src/spec/bounds.rs) modules also implement these checks.
 
 - `Init::prefix` checks that the requested elements fit in an initialized
   prefix. `Init::at_byte` also requires a whole-element offset. Loop
@@ -182,23 +185,23 @@ The same [declarations](src/spec.rs) include the following methods.
   range as an intersection.
 
 RAPx tracks writes, resolves types and projections, and constructs the pairs
-to check. [src/formula.rs](src/formula.rs) supplies the shared arithmetic
+to check. [src/logic/formula.rs](src/logic/formula.rs) supplies the shared arithmetic
 interface and conversion from elements to bytes.
 
 ## Numeric and layout rules
 
-`Size::bytes` compares an exact layout with the requested byte count.
+[Size::bytes](src/spec/layout.rs) compares an exact layout with the requested byte count.
 `Size::fits_fields` rejects counts smaller than any known field.
 The historical `Size(T, sized)` spelling requires a known nonzero size.
 A zero-sized type can implement Rust's `Sized` trait. Missing layout information
 does not establish either zero size or dynamic sizing.
 
-[src/numeric.rs](src/numeric.rs) defines the six `ValidNum` relations and
+[ValidNum](src/spec/values.rs) uses [numeric](src/logic/numeric.rs), which defines the six `ValidNum` relations and
 their spelling. When the left operand is a range represented by its exclusive
 end, `index < capacity` becomes `end <= capacity`.
 
 `NoPadding::fields` and `NoPadding::array` check layouts supplied recursively
-by RAPx. [src/layout.rs](src/layout.rs) defines the representation evidence. An empty array contains no padding bytes.
+by RAPx. [src/logic/layout.rs](src/logic/layout.rs) defines the representation evidence. An empty array contains no padding bytes.
 `ValidTransmute(T, U)` requires equal sizes and every valid representation of a
 single `T` to be valid for `U`. For example,
 every valid `bool` fits in a `u8`, while a `u8` can contain an invalid `bool`.
@@ -215,7 +218,7 @@ element sizes and a destination that accepts every bit pattern.
 
 ## Types and control flow
 
-`Trait::check` uses compiler evidence for `Copy`, `Sized` and declared bounds.
+[Trait::check](src/spec/traits.rs) uses compiler evidence for `Copy`, `Sized` and declared bounds.
 `ContainNoType`, `NoRawPtr` and `RefSend` use three possible structural
 findings. An unresolved generic component keeps the result unknown unless
 a forbidden component has already been found. `NoInternalMut`,
@@ -228,8 +231,8 @@ assigns to the named variant. `Unreachable()` requires an infeasible path.
 
 ## Byte strings
 
-[src/spec.rs](src/spec.rs) defines the input forms and when a previously
-proved range can be reused. [src/strings.rs](src/strings.rs) implements
+[src/spec.rs](src/spec.rs) defines the input forms. [String predicates](src/spec/strings.rs) determine when a previously
+proved range can be reused. [src/logic/strings.rs](src/logic/strings.rs) implements
 UTF-8 decoding and C string termination for concrete bytes and symbolic terms.
 The checker, VM and report use `ValidCString::input` for the default flag.
 An unresolved length leaves the obligation open.
@@ -262,8 +265,8 @@ evidence only for the same forward byte range.
 
 ## Lifetime and ownership rules
 
-The rules live beside their declarations in [src/spec.rs](src/spec.rs).
-[src/ownership.rs](src/ownership.rs) defines the evidence types.
+[src/spec/ownership.rs](src/spec/ownership.rs) implements the ownership rules.
+[src/logic/ownership.rs](src/logic/ownership.rs) defines the evidence types.
 
 - `Alive(p)` checks liveness. `Alive(p, 'a)` also requires the source lifetime
   to cover `'a`. The lifetime is independent of a value parameter named `a`.
@@ -315,7 +318,7 @@ RAPx expands the definition when analyzing the annotated crate.
 
 - [src/syntax.rs](src/syntax.rs) parses property calls, conditional postconditions
   and inherited method snapshots.
-- [src/loops.rs](src/loops.rs) parses loop clauses and `@loop_entry` snapshots.
+- [src/syntax/loops.rs](src/syntax/loops.rs) parses loop clauses and `@loop_entry` snapshots.
 
 From the workspace root, run `cargo +stable test -p safety-tags` to exercise
 the public API or `cargo +stable doc -p safety-tags --no-deps` to build its reference.

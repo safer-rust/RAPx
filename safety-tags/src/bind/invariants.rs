@@ -29,6 +29,30 @@ pub fn must_not_overlap(
     )
 }
 
+/// All returned references coexist. Require disjointness if any pair can
+/// select the same variant and at least one reference is mutable.
+pub fn return_disjointness<T: Copy, D: Copy, R: Copy>(
+    references: &[(ContractPlace, T)],
+    mutable: impl Fn(T) -> bool,
+) -> Option<Property<T, D, R>> {
+    references
+        .iter()
+        .enumerate()
+        .any(|(i, (left, a))| {
+            references[i + 1..]
+                .iter()
+                .any(|(right, b)| must_not_overlap(left, mutable(*a), right, mutable(*b)))
+        })
+        .then(|| {
+            Property::new_atom(
+                PropertyKind::NonOverlap,
+                vec![PropertyArg::Expr(ContractExpr::Place(
+                    ContractPlace::local(0, Vec::new()),
+                ))],
+            )
+        })
+}
+
 /// Check whether an owning pointer has a positive allocation or ownership fact.
 pub fn owner_fact<T: Copy, D: Copy, R: Copy>(
     property: &Property<T, D, R>,
@@ -85,6 +109,31 @@ pub fn templates(
 
 fn is_vec_capacity_bound(entry: &JsonProperty) -> bool {
     entry.tag == "ValidNum" && entry.args == ["$self.len <= $self.buf.inner.cap.0"]
+}
+
+/// Instantiate all applicable rules. Reference obligations and the
+/// type-specific templates can have different element scopes.
+pub fn bind_templates<T: Copy, D: Copy, R: Copy, S: Numbers<T, D>>(
+    key: &str,
+    returned_reference: bool,
+    zst_vec: bool,
+    scope: impl Fn(bool) -> S,
+    transparent_path: impl Fn(&[usize]) -> Option<Vec<usize>>,
+    mut diagnostic: impl FnMut(String),
+) -> Vec<Property<T, D, R>> {
+    let mut result = Vec::new();
+    for (entry, use_element) in templates(key, returned_reference, zst_vec) {
+        let scope = scope(use_element);
+        match entry.bind(|leaf| {
+            instantiate(leaf, &scope, &transparent_path)
+                .map(|p| vec![p])
+                .ok_or_else(|| format!("unresolved invariant {}", leaf.tag))
+        }) {
+            Ok(properties) => result.extend(properties),
+            Err(error) => diagnostic(error),
+        }
+    }
+    result
 }
 
 /// Project through transparent pointer wrappers for memory obligations.

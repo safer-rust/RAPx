@@ -15,7 +15,7 @@ use crate::compat::FxHashMap;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::render::RenderProperty as _;
+use crate::contract::resolve::ReportNames;
 use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
     PropertyArg, PropertyKind, RelOp, UnaryOp,
@@ -1527,7 +1527,11 @@ impl<'tcx> PrepareTargets<'tcx> {
             {
                 rap_info!(
                     "    - {}",
-                    property.display_for_report(self.tcx, Some(struct_target.def_id), None,)
+                    property.display_for_report(&ReportNames(
+                        self.tcx,
+                        Some(struct_target.def_id),
+                        None,
+                    ))
                 );
             }
         }
@@ -1659,11 +1663,11 @@ impl<'tcx> PrepareTargets<'tcx> {
                     for property in crate::verify::display::dedup_compound_props(requires.iter()) {
                         rap_info!(
                             "          - {}",
-                            property.display_for_report(
+                            property.display_for_report(&ReportNames(
                                 self.tcx,
                                 target.owner_struct_def_id,
                                 Some(unsafe_callee_def_id),
-                            )
+                            ))
                         );
                     }
                 }

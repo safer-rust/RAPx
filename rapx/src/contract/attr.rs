@@ -396,7 +396,7 @@ pub(crate) fn expand_compound<'tcx>(
         })
         .ok()?;
     compound.attach_origin(&mut props, exprs, |role, e| {
-        super::render::compound_arg(tcx, def_id, role, e)
+        super::resolve::compound_arg(tcx, def_id, role, e)
     });
     Some(props)
 }

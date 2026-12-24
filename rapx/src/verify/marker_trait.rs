@@ -1,6 +1,6 @@
 //! Verify and report obligations of unsafe `Send`/`Sync` implementations.
 
-use crate::contract::render::RenderProperty as _;
+use crate::contract::resolve::ReportNames;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 
@@ -61,7 +61,8 @@ impl<'tcx> MarkerTraitVerifier<'tcx> {
                 };
                 let result =
                     self.check_type_obligation(property, unit.impl_def_id, self_ty, is_sync);
-                let label = property.display_for_report(self.tcx, unit.self_ty_def_id, None);
+                let label =
+                    property.display_for_report(&ReportNames(self.tcx, unit.self_ty_def_id, None));
                 let verdict = match result {
                     CheckResult::ProvedByRule | CheckResult::ProvedBySmt => "PROVED",
                     CheckResult::Failed => "FAILED",

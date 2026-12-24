@@ -3,7 +3,7 @@
 //! Presentation-only helpers: contract expansion to `(call, meaning)` pairs,
 //! function paths with generic bounds, and grouped result trees with verdicts.
 
-use crate::contract::render::RenderProperty as _;
+use crate::contract::resolve::ReportNames;
 mod debug_contracts;
 mod result;
 pub(super) use debug_contracts::print_contracts_debug;
@@ -187,7 +187,7 @@ pub(crate) fn fmt_contract_expanded<'tcx>(
             meanings.join(" && "),
         );
     }
-    let (call, meaning) = property.expanded_atom(tcx, struct_def_id, fn_def_id);
+    let (call, meaning) = property.expanded_atom(&ReportNames(tcx, struct_def_id, fn_def_id));
     (
         format!("{}{call}", contract_kind_prefix(property.contract_kind())),
         meaning,

@@ -95,3 +95,162 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         self.args().iter().map(arg).collect()
     }
 }
+
+/// Host names used by contract reports. The projection index identifies the
+/// containing field even when a place crosses several nested types.
+pub trait Names<D> {
+    fn local(&self, local: usize) -> Option<String>;
+    fn field(&self, place: &ContractPlace, step: usize, index: usize) -> String;
+    fn definition(&self, id: &D) -> String;
+}
+
+impl ContractPlace {
+    pub fn render<D>(&self, names: &impl Names<D>) -> String {
+        let base = match self.base {
+            PlaceBase::Return | PlaceBase::Local(0) => "return".to_string(),
+            PlaceBase::Arg(idx) => names
+                .local(idx + 1)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("arg{}", idx)),
+            PlaceBase::Local(n) => names.local(n).unwrap_or_else(|| format!("arg{n}")),
+        };
+        let base = base.strip_prefix("&mut ").unwrap_or(&base);
+        let mut result = base.strip_prefix('&').unwrap_or(base).to_owned();
+        for (step, projection) in self.projections.iter().enumerate() {
+            match projection {
+                ContractProjection::Deref => result = format!("mem({result})"),
+                ContractProjection::Field { index } => {
+                    let field_name = names.field(self, step, *index);
+                    if result.is_empty() {
+                        result = field_name;
+                    } else {
+                        result.push_str(&format!(".{}", field_name));
+                    }
+                }
+                ContractProjection::Downcast { variant_name, .. } => {
+                    if variant_name == "Some" {
+                        result = format!("unwrap_if_some({result})");
+                    } else {
+                        result.push_str(&format!(".{variant_name}"));
+                    }
+                }
+                ContractProjection::ForEach => {
+                    result = format!("iter({result})");
+                }
+            }
+        }
+        result
+    }
+}
+
+use std::fmt::Display;
+
+impl<T: Display, D> ContractExpr<T, D> {
+    pub fn render(&self, names: &impl Names<D>) -> String {
+        use ContractExpr::*;
+        let show = |value: &Self| value.render(names);
+        let operand = |value: &Self| match value {
+            Binary {
+                op: BinOp::Min | BinOp::Max,
+                ..
+            } => show(value),
+            Binary { .. } | If { .. } => format!("({})", show(value)),
+            _ => show(value),
+        };
+        match self {
+            Const(n) => n.to_string(),
+            ConstParam { name, .. } => name.clone(),
+            Place(p) => p.render(names),
+            SizeOf(ty) => format!("size_of({ty})"),
+            AlignOf(ty) => format!("align_of({ty})"),
+            Len(e, _) => format!("{}.len()", operand(e)),
+            IsEmpty(e, _) => format!("{}.is_empty()", operand(e)),
+            IndexAccess { slice, index } => format!("{}[{}]", operand(slice), show(index)),
+            Binary { op, lhs, rhs } => {
+                let left = operand(lhs);
+                let right = operand(rhs);
+                let op_str = match op {
+                    BinOp::Min => return format!("min({left}, {right})"),
+                    BinOp::Max => return format!("max({left}, {right})"),
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Rem => "%",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                };
+
+                format!("{left} {op_str} {right}")
+            }
+            Unary { op, expr } => {
+                let symbol = match op {
+                    UnaryOp::Not => "!",
+                    UnaryOp::Neg => "-",
+                };
+                format!("{symbol}{}", operand(expr))
+            }
+            If {
+                cond,
+                then_expr,
+                else_expr,
+            } => format!(
+                "if {} {{ {} }} else {{ {} }}",
+                cond.display_with(show),
+                show(then_expr),
+                show(else_expr)
+            ),
+            StrongRefCount { ptr, field_path } => {
+                format!("strong_ref_count({}, {})", show(ptr), field_path.join("."))
+            }
+            RcOwnerCount { ptr, owner } => {
+                format!("rc_owner_count({}, {})", show(ptr), names.definition(owner))
+            }
+            MethodCall {
+                receiver,
+                method,
+                args,
+            } => format!(
+                "{}.{}({})",
+                operand(receiver),
+                names.definition(method),
+                args.iter().map(show).collect::<Vec<_>>().join(", ")
+            ),
+            Unknown => "Unknown".into(),
+        }
+    }
+}
+
+impl<T: Display, D, R: Display> PropertyArg<T, D, R> {
+    pub fn render(&self, names: &impl Names<D>) -> String {
+        match self {
+            Self::Ty(t) => t.to_string(),
+            Self::Expr(e) => e.render(names),
+            Self::ForEach(e) => format!("iter({})", e.render(names)),
+            Self::Predicates(preds) => preds
+                .iter()
+                .map(|p| p.display_with(|e| e.render(names)))
+                .collect::<Vec<_>>()
+                .join(" && "),
+            Self::Ident(s) => s.clone(),
+            Self::Bool(name, value) => format!("{name} = {value}"),
+            Self::Region(r) => r.to_string(),
+        }
+    }
+}
+
+impl<T: Copy + Display, D: Copy, R: Copy + Display> Property<T, D, R> {
+    fn rendered_args(&self, names: &impl Names<D>) -> Vec<String> {
+        self.report_args(|e| e.render(names), |a| a.render(names))
+    }
+    pub fn display_for_report(&self, names: &impl Names<D>) -> String {
+        if let Some(origin) = self.origin() {
+            return format!("{}({})", origin.name, origin.args.join(", "));
+        }
+        self.format_call(&self.rendered_args(names))
+    }
+    pub fn expanded_atom(&self, names: &impl Names<D>) -> (String, String) {
+        self.explain_atom(self.rendered_args(names))
+    }
+}

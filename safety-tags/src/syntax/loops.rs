@@ -25,7 +25,7 @@ impl std::fmt::Display for LoopAnnotationKind {
 
 /// Return `None` for unrelated attributes and a diagnostic for an invalid loop clause.
 pub fn read_clause(text: &str) -> Option<(LoopAnnotationKind, syn::Result<Vec<LoopTerm>>)> {
-    let (name, attr) = super::syntax::scoped_attribute(text, &["loops"]).ok()??;
+    let (name, attr) = super::scoped_attribute(text, &["loops"]).ok()??;
     let name = match name.as_str() {
         "requires" => {
             return Some((
@@ -161,55 +161,6 @@ fn parse_predicates(attr: &Attribute, kind: LoopAnnotationKind) -> syn::Result<V
     Ok(terms.into_iter().collect())
 }
 
-use crate::ir::ContractExpr;
-use syn::Lit;
-pub fn integer_literal<T, D>(expr: &Expr) -> Result<ContractExpr<T, D>, String> {
-    let (literal, negative) = match expr {
-        Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => (unparen(&u.expr), true),
-        _ => (expr, false),
-    };
-    let Expr::Lit(syn::ExprLit {
-        lit: Lit::Int(n), ..
-    }) = literal
-    else {
-        return Err("expected a name or an unsuffixed integer literal".into());
-    };
-    if !n.suffix().is_empty() {
-        return Err("expected an unsuffixed integer literal".into());
-    }
-    let value = ContractExpr::Const(n.base10_parse().map_err(|e| e.to_string())?);
-    Ok(if negative {
-        ContractExpr::Unary {
-            op: crate::expression::UnaryOp::Neg,
-            expr: Box::new(value),
-        }
-    } else {
-        value
-    })
-}
-
-use crate::expression::BinOp;
-pub fn bind_comparison_operand<T, D>(
-    expr: &Expr,
-    bind_integer: &impl Fn(&Expr) -> Result<ContractExpr<T, D>, String>,
-) -> Result<ContractExpr<T, D>, String> {
-    let expr = unparen(expr);
-    if let Expr::Binary(binary) = expr
-        && let Some(op) = match binary.op {
-            syn::BinOp::Add(_) => Some(BinOp::Add),
-            syn::BinOp::Sub(_) => Some(BinOp::Sub),
-            _ => None,
-        }
-    {
-        return Ok(ContractExpr::Binary {
-            op,
-            lhs: Box::new(bind_comparison_operand(&binary.left, bind_integer)?),
-            rhs: Box::new(bind_comparison_operand(&binary.right, bind_integer)?),
-        });
-    }
-    bind_integer(expr)
-}
-
 pub fn identifier(expr: &Expr) -> Result<String, String> {
     if let Expr::Path(path) = unparen(expr)
         && path.qself.is_none()
@@ -287,7 +238,7 @@ pub fn predicate(term: &Expr, site: LoopAnnotationKind) -> Result<Predicate<'_>,
             let [array, length] = args else {
                 return Err("expected IndicesInBound(indices, len)".into());
             };
-            let (array, prefix) = crate::bind::index_array_prefix(array)
+            let (array, prefix) = super::expression::index_array_prefix(array)
                 .ok_or("expected an index array or a half-open prefix")?;
             Ok(Predicate::Indices {
                 array,
@@ -299,7 +250,7 @@ pub fn predicate(term: &Expr, site: LoopAnnotationKind) -> Result<Predicate<'_>,
             let [first, tail @ ..] = args else {
                 return Err("expected NonOverlap(indices[..count])".into());
             };
-            let Some((array, Some(count))) = crate::bind::index_array_prefix(first) else {
+            let Some((array, Some(count))) = super::expression::index_array_prefix(first) else {
                 return Err("expected an index array prefix in NonOverlap".into());
             };
             let other = match tail {

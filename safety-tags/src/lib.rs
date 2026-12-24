@@ -15,21 +15,22 @@
 //! ```
 
 pub mod bind;
-pub mod compound;
-pub mod expand;
-pub mod expression;
-pub mod formula;
-pub mod invariants;
 pub mod ir;
 pub mod json;
-pub mod layout;
-pub mod loops;
-pub mod numeric;
-pub mod ownership;
-pub mod predicate;
+pub mod logic;
 pub mod spec;
-pub mod strings;
 pub mod syntax;
+
+// Preserve the public imports used by contract authors and verifier backends.
+pub use bind::{expand, invariants};
+pub use logic::{formula, layout, numeric, ownership, predicate, strings};
+pub use syntax::{compound, expression};
+
+/// Loop source forms and their binding operations.
+pub mod loops {
+    pub use crate::bind::loops::*;
+    pub use crate::syntax::loops::*;
+}
 
 pub use safety_tags_macros::pred;
 pub use spec::{ArgKind, ContractKind, PropertyKind, PropertySpec};

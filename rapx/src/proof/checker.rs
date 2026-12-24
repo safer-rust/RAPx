@@ -28,13 +28,26 @@ type NativeCheck = for<'tcx> fn(
     &Property<'tcx>,
 ) -> CheckResult;
 
-/// Exhaustive dispatch makes a new property a compile-time decision. Address
-/// predicates are compiled from their declarations. Loop snapshots are
-/// discharged by the loop verifier.
-fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
+// Every declared tag except the unresolved placeholder must have exactly
+// one proof path. A new address predicate needs no native dispatch arm.
+const _: () = {
+    let specs = safety_tags::spec::SPECS;
+    let mut i = 0;
+    while i < specs.len() {
+        let kind = specs[i].kind;
+        if !matches!(kind, PropertyKind::Unknown) {
+            assert!(
+                kind.predicate().is_some() != native_check(kind).is_some(),
+                "tag needs exactly one declarative predicate or native checker"
+            );
+        }
+        i += 1;
+    }
+};
+
+const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
     use PropertyKind::*;
     Some(match kind {
-        NonNull | Null | Align | LoopEntryRangeEq | Unknown => return None,
         Allocated => PropertyChecker::check_allocated,
         InBound => PropertyChecker::check_in_bound,
         IndexInBound | IndicesDisjoint | IndicesInBound | NonOverlapPrefix => {
@@ -77,6 +90,8 @@ fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         UniInternalMut => PropertyChecker::check_uni_internal_mut,
         AtomicUpdate => PropertyChecker::check_atomic_update,
         RefSend => PropertyChecker::check_ref_send,
+        // Declarative predicates, loop-entry snapshots and unresolved tags.
+        _ => return None,
     })
 }
 

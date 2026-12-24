@@ -17,6 +17,7 @@ use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::ty::{
     GenericParamDefKind, IntTy, Region, Ty, TyCtxt, TyKind, UintTy, fast_reject::SimplifiedType,
 };
+use safety_tags::compound::render_expr_src;
 use syn::{Expr, Lit};
 
 use super::{ContractExpr, Property, PropertyArg, PropertyKind, place, spec};
@@ -548,4 +549,73 @@ pub(super) fn parse_list<'tcx>(
             rap_error!("{err}");
             vec![Property::new_simple(PropertyKind::Unknown)]
         })
+}
+
+/// Resolve the names used by the shared contract renderer.
+pub(crate) struct ReportNames<'tcx>(pub TyCtxt<'tcx>, pub Option<DefId>, pub Option<DefId>);
+impl safety_tags::ir::Names<DefId> for ReportNames<'_> {
+    fn local(&self, local: usize) -> Option<String> {
+        local_snippet(self.0, self.2, local)
+    }
+    fn field(&self, _: &super::ContractPlace, _: usize, index: usize) -> String {
+        crate::util::name::resolve_field_name(self.0, &index, self.1)
+    }
+    fn definition(&self, id: &DefId) -> String {
+        self.0.item_name(*id).to_string()
+    }
+}
+
+/// Best-effort source snippet for a MIR local's declaration, if its function
+/// MIR is available and the local index is in range.
+fn local_snippet<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    fn_def_id: Option<DefId>,
+    mir_local: usize,
+) -> Option<String> {
+    let fn_def_id = fn_def_id?;
+    if !tcx.is_mir_available(fn_def_id) {
+        // A required trait method has no MIR, but its parameters have names.
+        if !matches!(tcx.def_kind(fn_def_id), DefKind::Fn | DefKind::AssocFn) {
+            return None;
+        }
+        let ident = tcx
+            .fn_arg_idents(fn_def_id)
+            .get(mir_local.checked_sub(1)?)?
+            .as_ref()?;
+        return Some(ident.name.to_string());
+    }
+    let body = tcx.optimized_mir(fn_def_id);
+    if mir_local >= body.local_decls.len() {
+        return None;
+    }
+    let local = rustc_middle::mir::Local::from_usize(mir_local);
+    let span = body.local_decls[local].source_info.span;
+    tcx.sess.source_map().span_to_snippet(span).ok()
+}
+
+/// Resolve a call-site argument expression to its display form, following the
+/// compound parameter's declared role so internal placeholders (e.g. `Arg_0` from a
+/// JSON contract) render as the actual parameter name.
+pub(super) fn compound_arg(tcx: TyCtxt<'_>, def_id: DefId, param_ty: &str, expr: &Expr) -> String {
+    match param_ty {
+        "Ptr" => {
+            let arg = parse_target_arg(tcx, def_id, expr);
+            // For a resolved field place, show the field name (e.g. `ptr` in
+            // `self.ptr`) rather than the internal `arg1.0` form.
+            if let Some(ContractExpr::Place(place)) = arg.expr()
+                && let Some(name) = super::place::field_name_from_place(tcx, def_id, place)
+            {
+                return name;
+            }
+            arg.render(&ReportNames(tcx, None, Some(def_id)))
+        }
+        "Ty" => parse_type(tcx, def_id, expr, "compound")
+            .map(|ty| ty.to_string())
+            .unwrap_or_else(|| render_expr_src(expr)),
+        "Expr" => {
+            let ce = bind_numeric(tcx, def_id, expr);
+            ce.render(&ReportNames(tcx, None, Some(def_id)))
+        }
+        _ => render_expr_src(expr),
+    }
 }

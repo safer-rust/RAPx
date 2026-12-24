@@ -26,10 +26,7 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _, attribute_to_string, tool_attribute_span};
-use crate::contract::{
-    ContractExpr, ContractPlace, ContractProjection, Property, PropertyArg, PropertyKind, place,
-    resolve,
-};
+use crate::contract::{ContractExpr, ContractPlace, ContractProjection, Property, place, resolve};
 use crate::def_ids::{
     diagnostic_api,
     lang_api::{self, LangItem},
@@ -42,14 +39,12 @@ use rustc_hir::{
 };
 use rustc_middle::{
     mir::{BasicBlock, Body, Local, SourceScope, TerminatorKind, VarDebugInfoContents},
-    ty::{Mutability, TyCtxt, TyKind},
+    ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 use rustc_span::{DesugaringKind, Span, Symbol};
 pub(crate) use safety_tags::loops::LoopAnnotationKind;
 use safety_tags::{
-    loops::{
-        LoopTerm, Predicate, bind_comparison_operand, identifier, integer_literal, read_clause,
-    },
+    loops::{BindLoop, LoopTerm, identifier, integer_literal, read_clause},
     syntax::unparen,
 };
 use syn::Expr;
@@ -353,7 +348,35 @@ fn bind<'tcx>(
     kind: LoopAnnotationKind,
     terms: &[LoopTerm],
 ) -> Result<Vec<Property<'tcx>>, String> {
-    let local = |name: &str| {
+    LoopScope {
+        tcx,
+        def_id,
+        body,
+        head,
+        scope,
+        kind,
+    }
+    .bind(kind, terms)
+}
+
+struct LoopScope<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    body: &'a Body<'tcx>,
+    head: &'a LoopHead<'a>,
+    scope: SourceScope,
+    kind: LoopAnnotationKind,
+}
+
+impl LoopScope<'_, '_> {
+    fn local(&self, name: &str) -> Result<Option<Local>, String> {
+        let Self {
+            body,
+            head,
+            scope,
+            kind,
+            ..
+        } = *self;
         // A body-only item must not silently resolve to a shadowed outer local.
         if kind != LoopAnnotationKind::BreakExit
             && let Some(pat) = head.pattern
@@ -367,8 +390,19 @@ fn bind<'tcx>(
             }
         }
         visible_local(body, scope, name)
-    };
-    let integer = |term: &Expr| -> Result<ContractExpr<'tcx>, String> {
+    }
+}
+
+impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
+    fn integer(&self, term: &Expr) -> Result<ContractExpr<'tcx>, String> {
+        let Self {
+            tcx,
+            def_id,
+            body,
+            head,
+            kind,
+            ..
+        } = *self;
         let term = unparen(term);
         if !matches!(term, Expr::Path(_)) {
             return integer_literal(term);
@@ -383,7 +417,7 @@ fn bind<'tcx>(
                 vec![index.field],
             )));
         }
-        if let Some(id) = local(&name)? {
+        if let Some(id) = self.local(&name)? {
             if !body.local_decls[id].ty.is_integral() {
                 return Err(format!("expected an integer local for `{name}`"));
             }
@@ -404,8 +438,11 @@ fn bind<'tcx>(
             }
         }
         Err(format!("cannot resolve integer `{name}` at the loop head"))
-    };
-    let prefix_integer = |term: &Expr| {
+    }
+    fn prefix_integer(&self, term: &Expr) -> Result<ContractExpr<'tcx>, String> {
+        let Self {
+            body, head, kind, ..
+        } = *self;
         if let Expr::Call(call) = unparen(term)
             && identifier(&call.func).is_ok_and(|name| name == "remaining")
             && call.args.is_empty()
@@ -426,11 +463,14 @@ fn bind<'tcx>(
                 None,
             ));
         }
-        integer(term)
-    };
-    let index_array = |array: &Expr| {
+        self.integer(term)
+    }
+    fn index_array(&self, array: &Expr) -> Result<ContractExpr<'tcx>, String> {
+        let body = self.body;
         let name = identifier(array)?;
-        let id = local(&name)?.ok_or_else(|| format!("cannot resolve index array `{name}`"))?;
+        let id = self
+            .local(&name)?
+            .ok_or_else(|| format!("cannot resolve index array `{name}`"))?;
         if !matches!(
             body.local_decls[id].ty.peel_refs().kind(),
             TyKind::Array(..)
@@ -441,216 +481,119 @@ fn bind<'tcx>(
             id.as_usize(),
             vec![],
         )))
-    };
-    let comparison = |term: &Expr| {
-        let operand = |expr: &Expr| {
-            if matches!(expr, Expr::Field(_)) {
-                let (field, ty) = place::parse_local_place(tcx, expr, |name| {
-                    let id = local(name).ok().flatten()?;
-                    Some((id, body.local_decls[id].ty))
-                })
-                .ok_or("cannot resolve integer field at the loop head")?;
-                if field.projections.contains(&ContractProjection::Deref) {
-                    return Err("mem(x) is supported in NonOverlap loop invariants".into());
-                }
-                return ty
-                    .is_integral()
-                    .then_some(ContractExpr::Place(field))
-                    .ok_or_else(|| "expected an integer field at the loop head".into());
+    }
+    fn operand(&self, expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
+        let Self { tcx, body, .. } = *self;
+        if matches!(expr, Expr::Field(_)) {
+            let (field, ty) = place::parse_local_place(tcx, expr, |name| {
+                let id = self.local(name).ok().flatten()?;
+                Some((id, body.local_decls[id].ty))
+            })
+            .ok_or("cannot resolve integer field at the loop head")?;
+            if field.projections.contains(&ContractProjection::Deref) {
+                return Err("mem(x) is supported in NonOverlap loop invariants".into());
             }
-            if let Expr::MethodCall(call) = expr
-                && call.method == "len"
-                && call.args.is_empty()
-                && call.turbofish.is_none()
-                && let Some(id) = local(&identifier(&call.receiver)?)?
-                && let ty = body.local_decls[id].ty
-                && matches!(ty.kind(), TyKind::Ref(_, ty, Mutability::Not)
+            return ty
+                .is_integral()
+                .then_some(ContractExpr::Place(field))
+                .ok_or_else(|| "expected an integer field at the loop head".into());
+        }
+        if let Expr::MethodCall(call) = expr
+            && call.method == "len"
+            && call.args.is_empty()
+            && call.turbofish.is_none()
+            && let Some(id) = self.local(&identifier(&call.receiver)?)?
+            && let ty = body.local_decls[id].ty
+            && matches!(ty.kind(), TyKind::Ref(_, ty, Mutability::Not)
                     if matches!(ty.kind(), TyKind::Slice(_)))
-            {
-                let method = resolve::resolve_inherent_method(tcx, ty, "len")
-                    .ok_or("cannot resolve the slice length method at the loop head")?;
-                let place = ContractPlace::local(id.as_usize(), vec![]);
-                return Ok(ContractExpr::Len(
-                    Box::new(ContractExpr::Place(place)),
-                    Some(method),
-                ));
-            }
-            prefix_integer(expr)
-        };
-        let predicate = safety_tags::bind::bind_comparison(unparen(term), |expr| {
-            bind_comparison_operand(expr, &operand)
-        })?;
-        Ok(Property::from_numeric_predicates(vec![predicate]))
-    };
-    let memory_range = |range: &safety_tags::loops::MemoryRange| {
-        let ptr = &range.pointer;
+        {
+            let method = resolve::resolve_inherent_method(tcx, ty, "len")
+                .ok_or("cannot resolve the slice length method at the loop head")?;
+            let place = ContractPlace::local(id.as_usize(), vec![]);
+            return Ok(ContractExpr::Len(
+                Box::new(ContractExpr::Place(place)),
+                Some(method),
+            ));
+        }
+        self.prefix_integer(expr)
+    }
+    fn memory_pointer(&self, ptr: &Expr) -> Result<(ContractPlace, Ty<'tcx>), String> {
+        let body = self.body;
         let name = identifier(ptr)?;
-        let ptr = local(&name)?.ok_or_else(|| format!("cannot resolve mem pointer `{name}`"))?;
+        let ptr = self
+            .local(&name)?
+            .ok_or_else(|| format!("cannot resolve mem pointer `{name}`"))?;
         if !matches!(
             body.local_decls[ptr].ty.kind(),
             TyKind::RawPtr(_, Mutability::Mut)
         ) {
             return Err(format!("expected a mutable raw pointer for `{name}`"));
         }
-        Ok((ptr, integer(&range.start)?, integer(&range.end)?))
-    };
-    terms
-        .iter()
-        .map(|item| {
-            let term = match item {
-                LoopTerm::Predicate(term) => term,
-                LoopTerm::EntryEquality { current, entry } => {
-                    let (dst, start, end) = memory_range(current)?;
-                    let (src, lo, hi) = memory_range(entry)?;
-                    if start != lo
-                        || end != hi
-                        || body.local_decls[dst].ty != body.local_decls[src].ty
-                    {
-                        return Err(
-                            "mem equality requires matching ranges and pointer types".into()
-                        );
-                    }
-                    let pointer = |id: Local| {
-                        ContractExpr::Place(ContractPlace::local(id.as_usize(), vec![]))
-                    };
-                    return Ok(Property::new_atom(
-                        PropertyKind::LoopEntryRangeEq,
-                        vec![pointer(dst), pointer(src), start, end]
-                            .into_iter()
-                            .map(PropertyArg::Expr)
-                            .collect(),
-                    ));
-                }
-            };
-            match safety_tags::loops::predicate(term, kind)? {
-                Predicate::Comparison(term) => comparison(term),
-                Predicate::Pointer {
-                    kind: tag_kind,
-                    target,
-                    other,
-                    pointee,
-                    count,
-                } => {
-                    let tag = format!("{tag_kind:?}");
-                    let resolve_place = |expr| {
-                        place::parse_local_place(tcx, expr, |name| {
-                            let id = local(name).ok().flatten()?;
-                            Some((id, body.local_decls[id].ty))
-                        })
-                        .ok_or_else(|| format!("cannot resolve {tag} target at the loop head"))
-                    };
-                    let (target, ty) = resolve_place(target)?;
-                    if tag_kind != PropertyKind::NonOverlap
-                        && target.projections.contains(&ContractProjection::Deref)
-                    {
-                        return Err("mem(x) is supported in NonOverlap loop invariants".into());
-                    }
-                    let actual = mir_utils::pointee_ty(ty)
-                        .ok_or_else(|| format!("expected a pointer for {tag}"))?;
-                    let mut args = vec![PropertyArg::Expr(ContractExpr::Place(target))];
-                    if let Some(other) = other {
-                        let (other, ty) = resolve_place(other)?;
-                        if mir_utils::pointee_ty(ty).is_none() {
-                            return Err(format!("expected a second pointer for {tag}"));
-                        }
-                        args.push(PropertyArg::Expr(ContractExpr::Place(other)));
-                    }
-                    if let Some(ty) = pointee {
-                        let name = identifier(ty)?;
-                        let actual_named = actual
-                            .ty_adt_def()
-                            .and_then(|adt| tcx.opt_item_name(adt.did()))
-                            .is_some_and(|item| item.as_str() == name);
-                        let ty = if actual_named {
-                            actual
-                        } else {
-                            resolve::parse_type(tcx, def_id, ty, &tag)
-                                .ok_or_else(|| format!("cannot resolve {tag} type `{name}`"))?
-                        };
-                        args.push(PropertyArg::Ty(ty));
-                    }
-                    if let Some(count) = count {
-                        args.push(PropertyArg::Expr(integer(count)?));
-                    }
-                    Ok(Property::new_atom(tag_kind, args))
-                }
-                Predicate::Indices {
-                    array,
-                    prefix,
-                    length,
-                } => {
-                    let mut args = vec![
-                        PropertyArg::Expr(index_array(array)?),
-                        PropertyArg::Expr(integer(length)?),
-                    ];
-                    if let Some(prefix) = prefix {
-                        args.push(PropertyArg::Expr(integer(prefix)?));
-                    }
-                    Ok(Property::new_atom(PropertyKind::IndicesInBound, args))
-                }
-                Predicate::Prefix {
-                    array,
-                    count: prefix,
-                    other,
-                } => {
-                    let target = index_array(array)?;
-                    let count = bind_comparison_operand(prefix, &prefix_integer)?;
-                    let mut args =
-                        vec![PropertyArg::Expr(target.clone()), PropertyArg::Expr(count)];
-                    if let Some(element) = other {
-                        if index_array(&element.expr)? != target {
-                            return Err("expected an element of the same index array".into());
-                        }
-                        args.push(PropertyArg::Expr(integer(&element.index)?));
-                    }
-                    Ok(Property::new_atom(PropertyKind::NonOverlapPrefix, args))
-                }
-                Predicate::Init { target, ty, count } => {
-                    let name = identifier(target)?;
-                    let id = local(&name)?
-                        .ok_or_else(|| format!("cannot resolve Init target `{name}`"))?;
-                    let array_element =
-                        local_init_array(body.local_decls[id].ty).map(|(element, _)| element);
-                    if array_element.is_none()
-                        && !matches!(
-                            body.local_decls[id].ty.kind(),
-                            TyKind::Ref(..) | TyKind::RawPtr(..)
-                        )
-                    {
-                        return Err(format!("expected a reference or pointer for `{name}`"));
-                    }
-                    let ty = unparen(ty);
-                    let ty = if let Some(element) = array_element {
-                        if !matches_array_element(tcx, def_id, ty, element) {
-                            return Err("Init element type does not match the local array".into());
-                        }
-                        element
-                    } else {
-                        if identifier(ty).is_err()
-                            || resolve::parse_const_param(tcx, def_id, ty).is_some()
-                        {
-                            return Err("expected an element type in Init".into());
-                        }
-                        resolve::parse_type(tcx, def_id, ty, "Init")
-                            .ok_or("unknown Init element type")?
-                    };
-                    let count = integer(count)?;
-                    if matches!(count, ContractExpr::Unary { .. }) {
-                        return Err("Init count must be nonnegative".into());
-                    }
-                    let target = ContractExpr::Place(ContractPlace::local(id.as_usize(), vec![]));
-                    Ok(Property::new_atom(
-                        PropertyKind::Init,
-                        vec![
-                            PropertyArg::Expr(target),
-                            PropertyArg::Ty(ty),
-                            PropertyArg::Expr(count),
-                        ],
-                    ))
-                }
-            }
+
+        Ok((
+            ContractPlace::local(ptr.as_usize(), vec![]),
+            body.local_decls[ptr].ty,
+        ))
+    }
+    fn pointer(&self, expr: &Expr, tag: &str) -> Result<(ContractPlace, Ty<'tcx>), String> {
+        let Self { tcx, body, .. } = *self;
+        let (place, ty) = place::parse_local_place(tcx, expr, |name| {
+            let id = self.local(name).ok().flatten()?;
+            Some((id, body.local_decls[id].ty))
         })
-        .collect()
+        .ok_or_else(|| format!("cannot resolve {tag} target at the loop head"))?;
+        let actual =
+            mir_utils::pointee_ty(ty).ok_or_else(|| format!("expected a pointer for {tag}"))?;
+        Ok((place, actual))
+    }
+    fn pointee(&self, ty: &Expr, actual: Ty<'tcx>, tag: &str) -> Result<Ty<'tcx>, String> {
+        let Self { tcx, def_id, .. } = *self;
+        let name = identifier(ty)?;
+        let actual_named = actual
+            .ty_adt_def()
+            .and_then(|adt| tcx.opt_item_name(adt.did()))
+            .is_some_and(|item| item.as_str() == name);
+        let ty = if actual_named {
+            actual
+        } else {
+            resolve::parse_type(tcx, def_id, ty, tag)
+                .ok_or_else(|| format!("cannot resolve {tag} type `{name}`"))?
+        };
+
+        Ok(ty)
+    }
+    fn init_target(&self, target: &Expr, ty: &Expr) -> Result<(ContractPlace, Ty<'tcx>), String> {
+        let Self {
+            tcx, def_id, body, ..
+        } = *self;
+        let name = identifier(target)?;
+        let id = self
+            .local(&name)?
+            .ok_or_else(|| format!("cannot resolve Init target `{name}`"))?;
+        let array_element = local_init_array(body.local_decls[id].ty).map(|(element, _)| element);
+        if array_element.is_none()
+            && !matches!(
+                body.local_decls[id].ty.kind(),
+                TyKind::Ref(..) | TyKind::RawPtr(..)
+            )
+        {
+            return Err(format!("expected a reference or pointer for `{name}`"));
+        }
+        let ty = unparen(ty);
+        let ty = if let Some(element) = array_element {
+            if !matches_array_element(tcx, def_id, ty, element) {
+                return Err("Init element type does not match the local array".into());
+            }
+            element
+        } else {
+            if identifier(ty).is_err() || resolve::parse_const_param(tcx, def_id, ty).is_some() {
+                return Err("expected an element type in Init".into());
+            }
+            resolve::parse_type(tcx, def_id, ty, "Init").ok_or("unknown Init element type")?
+        };
+
+        Ok((ContractPlace::local(id.as_usize(), vec![]), ty))
+    }
 }
 
 fn matches_array_element<'tcx>(

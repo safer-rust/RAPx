@@ -3,6 +3,7 @@ use crate::{ContractKind, PropertyKind};
 
 mod clause;
 mod render;
+pub use render::Names;
 mod visit;
 pub use clause::{ContractClause, Declaration, DeclarationClause, finish_ensures, guard_return};
 pub use visit::{

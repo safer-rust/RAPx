@@ -373,3 +373,61 @@ fn json_guard_rejects_an_unknown_in_a_nested_alternative() {
         bind::DeclarationError::UnresolvedPremise
     );
 }
+
+impl ir::Names<()> for Scope {
+    fn local(&self, n: usize) -> Option<String> {
+        (n == 1).then(|| "&mut xs".into())
+    }
+    fn field(&self, _: &ContractPlace, _: usize, index: usize) -> String {
+        index.to_string()
+    }
+    fn definition(&self, _: &()) -> String {
+        "get".into()
+    }
+}
+
+#[test]
+fn reports_keep_grouping_and_resolve_names_through_the_host() {
+    use safety_tags::expression::BinOp;
+    let sum = E::Binary {
+        op: BinOp::Add,
+        lhs: Box::new(E::Const(1)),
+        rhs: Box::new(E::Const(2)),
+    };
+    let index = E::Binary {
+        op: BinOp::Mul,
+        lhs: Box::new(sum),
+        rhs: Box::new(E::Const(3)),
+    };
+    let call = E::MethodCall {
+        receiver: Box::new(E::Place(ContractPlace::arg(0))),
+        method: (),
+        args: vec![index],
+    };
+    let property = ir::Property::<&str, (), &str>::new_atom(K::NonNull, vec![A::Expr(call)]);
+    assert_eq!(
+        property.display_for_report(&Scope),
+        "NonNull(xs.get((1 + 2) * 3))"
+    );
+    assert_eq!(ContractPlace::local(0, vec![0]).render(&Scope), "return.0");
+}
+
+#[test]
+fn return_disjointness_targets_the_whole_return_value() {
+    let obligation = |mutable| -> Option<ir::Property<bool, (), ()>> {
+        safety_tags::invariants::return_disjointness(
+            &[
+                (ContractPlace::local(0, vec![0]), false),
+                (ContractPlace::local(0, vec![1]), mutable),
+            ],
+            |m| m,
+        )
+    };
+    assert!(obligation(false).is_none());
+    let property = obligation(true).unwrap();
+    assert_eq!(property.kind(), Some(K::NonOverlap));
+    assert_eq!(
+        property.args(),
+        &[A::Expr(E::Place(ContractPlace::local(0, vec![])))]
+    );
+}

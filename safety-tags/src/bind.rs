@@ -1,4 +1,8 @@
 //! Bind expressions and calls with type and name resolution supplied by a host.
+pub mod expand;
+pub mod invariants;
+pub mod loops;
+
 use crate::{
     PropertyKind,
     expression::{self, Term},
@@ -8,23 +12,8 @@ use crate::{
 };
 use syn::Expr;
 
-pub fn index_array_prefix(indices: &Expr) -> Option<(&Expr, Option<&Expr>)> {
-    match indices {
-        Expr::Index(index) => {
-            if let Expr::Range(range) = index.index.as_ref()
-                && range.start.is_none()
-                && matches!(range.limits, syn::RangeLimits::HalfOpen(_))
-                && let Some(end) = &range.end
-            {
-                Some((index.expr.as_ref(), Some(end.as_ref())))
-            } else {
-                None
-            }
-        }
-        Expr::Path(_) => Some((indices, None)),
-        _ => None,
-    }
-}
+pub use crate::expression::index_array_prefix;
+
 /// Bind the selected signature in either a function or a type invariant.
 /// The caller resolves names and types in its own scope.
 pub fn bind_positional<T, D, R>(

@@ -14,20 +14,14 @@
 use crate::compat::TyKindRef as _;
 use crate::def_ids::{lang_api, type_ids};
 use crate::util::{fn_info, mir_utils, name::public_def_path};
-use rustc_abi::FieldIdx;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::mir::{Body, Local};
 use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind};
-use safety_tags::{
-    bind::Numbers,
-    invariants,
-    json::{JsonProperty, get_std_type_invariants},
-};
-use syn::{Expr, Member};
+use safety_tags::{bind::Numbers, invariants, json::get_std_type_invariants};
+use syn::Expr;
 
 use crate::contract::{
-    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
-    PropertyKind,
+    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyKind,
     attr::{get_struct_invariants_from_annotation, has_rapx_struct_invariant},
     place,
 };
@@ -61,19 +55,9 @@ pub(crate) fn build_type_invariants_for_fn_params<'tcx>(
     // The caller holds all returned references at once, so no other one may
     // overlap a returned `&mut`.
     let references = held_references(tcx, output, PlaceBase::Return);
-    let has_exclusive_pair = references.iter().enumerate().any(|(i, left)| {
-        references[i + 1..]
-            .iter()
-            .any(|right| must_not_overlap(left, right))
-    });
-    if has_exclusive_pair {
-        results.push(Property::new_atom(
-            PropertyKind::NonOverlap,
-            vec![PropertyArg::Expr(ContractExpr::Place(
-                ContractPlace::local(0, Vec::new()),
-            ))],
-        ));
-    }
+    results.extend(invariants::return_disjointness(&references, |ty| {
+        ty.is_mutable_ptr()
+    }));
     results
 }
 
@@ -246,7 +230,6 @@ fn collect_type_invariants<'tcx>(
         return Vec::new();
     }
     let (type_path, elem_ty) = type_path_key(tcx, ty);
-    let mut results = Vec::new();
     let zst_vec = ty
         .peel_refs()
         .ty_adt_def()
@@ -258,20 +241,24 @@ fn collect_type_invariants<'tcx>(
                     .and_then(|adt| mir_utils::layout_of_ty(tcx, adt.did(), elem))
             })
             .is_some_and(|layout| layout.size.bytes() == 0);
-    for (entry, use_element) in invariants::templates(
+    invariants::bind_templates(
         &type_path,
         root == PlaceBase::Return && ty.is_ref(),
         zst_vec,
-    ) {
-        results.extend(instantiate(
+        |use_element| InvariantScope {
             tcx,
             ty,
-            if use_element { elem_ty } else { None },
             root,
-            entry,
-        ));
-    }
-    results
+            elem_ty: if use_element { elem_ty } else { None },
+        },
+        |path| {
+            let field_ty = mir_utils::projected_field_ty(tcx, ty, path)?;
+            transparent_nonnull_path(tcx, field_ty, 5)
+        },
+        |error| {
+            rap_debug!("{error} for {ty}");
+        },
+    )
 }
 
 /// The parts whose invariants a type without an entry of its own has, or `None`
@@ -329,37 +316,6 @@ fn transparent_nonnull_path<'tcx>(
     path
 }
 
-fn instantiate<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    elem_ty: Option<Ty<'tcx>>,
-    root: PlaceBase,
-    entry: &JsonProperty,
-) -> Vec<Property<'tcx>> {
-    entry
-        .bind(|leaf| {
-            invariants::instantiate(
-                leaf,
-                &InvariantScope {
-                    tcx,
-                    ty,
-                    elem_ty,
-                    root,
-                },
-                |path| {
-                    let field_ty = mir_utils::projected_field_ty(tcx, ty, path)?;
-                    transparent_nonnull_path(tcx, field_ty, 5)
-                },
-            )
-            .map(|property| vec![property])
-            .ok_or_else(|| format!("unresolved invariant {}", leaf.tag))
-        })
-        .unwrap_or_else(|error| {
-            rap_debug!("{error} for {ty}");
-            Vec::new()
-        })
-}
-
 fn invariant_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     elem_ty: Option<Ty<'tcx>>,
@@ -368,44 +324,6 @@ fn invariant_ty<'tcx>(
     match id.to_string().as_str() {
         "__elem" => elem_ty,
         "u8" => Some(tcx.types.u8),
-        _ => None,
-    }
-}
-
-fn parse_place<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    root: PlaceBase,
-    expr: &Expr,
-) -> Option<(ContractPlace, Ty<'tcx>)> {
-    match expr {
-        Expr::Path(path) if path.path.is_ident("self") => Some((
-            ContractPlace {
-                base: root,
-                projections: Vec::new(),
-            },
-            ty,
-        )),
-        Expr::Field(field) => {
-            let (mut place, parent_ty) = parse_place(tcx, ty, root, &field.base)?;
-            let TyKind::Adt(adt, args) = parent_ty.peel_refs().kind() else {
-                return None;
-            };
-            if !adt.is_struct() && !adt.is_union() {
-                return None;
-            }
-            let fields = &adt.non_enum_variant().fields;
-            let index = match &field.member {
-                Member::Unnamed(index) => index.index as usize,
-                Member::Named(name) => fields
-                    .iter()
-                    .position(|field| field.ident(tcx).name.as_str() == name.to_string())?,
-            };
-            let field = fields.get(FieldIdx::from_usize(index))?;
-            place.projections.push(ContractProjection::Field { index });
-            Some((place, mir_utils::field_ty(tcx, field, args)))
-        }
-        Expr::Paren(paren) => parse_place(tcx, ty, root, &paren.expr),
         _ => None,
     }
 }
@@ -427,7 +345,17 @@ impl<'tcx> Numbers<Ty<'tcx>, DefId> for InvariantScope<'tcx> {
                 None,
             ));
         }
-        let (place, _) = parse_place(self.tcx, self.ty, self.root, expr)?;
+        let (place, _) = place::projected_place(self.tcx, expr, |root| {
+            matches!(root,Expr::Path(path) if path.path.is_ident("self")).then(|| {
+                (
+                    ContractPlace {
+                        base: self.root,
+                        projections: Vec::new(),
+                    },
+                    self.ty,
+                )
+            })
+        })?;
         Some(ContractExpr::Place(place))
     }
     fn ty(&self, id: &syn::Ident) -> Option<Ty<'tcx>> {

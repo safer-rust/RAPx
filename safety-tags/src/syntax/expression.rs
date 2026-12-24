@@ -42,6 +42,24 @@ impl BinOp {
     }
 }
 
+pub fn index_array_prefix(indices: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    match indices {
+        Expr::Index(index) => {
+            if let Expr::Range(range) = index.index.as_ref()
+                && range.start.is_none()
+                && matches!(range.limits, syn::RangeLimits::HalfOpen(_))
+                && let Some(end) = &range.end
+            {
+                Some((index.expr.as_ref(), Some(end.as_ref())))
+            } else {
+                None
+            }
+        }
+        Expr::Path(_) => Some((indices, None)),
+        _ => None,
+    }
+}
+
 pub enum Term<'a> {
     Const(u128),
     Place(&'a Expr),

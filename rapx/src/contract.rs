@@ -5,7 +5,6 @@ pub(crate) mod attr;
 pub(crate) mod loop_annotations;
 pub(crate) mod place;
 pub(crate) mod registry;
-pub(crate) mod render;
 pub(crate) mod resolve;
 pub(crate) mod type_invariants;
 

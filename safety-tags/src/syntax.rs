@@ -13,6 +13,10 @@
 //! attribute. `if ...` is only valid in `ensures`: the property is promised
 //! if an entry property holds or a boolean return value matches.
 
+pub mod compound;
+pub mod expression;
+pub mod loops;
+
 use syn::{
     Expr, Lit, Result as SynResult, Token, Type,
     parse::{Parse, ParseStream},

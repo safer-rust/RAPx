@@ -276,7 +276,7 @@ pub(super) fn parse_local_place<'tcx>(
     })
 }
 
-fn projected_place<'tcx>(
+pub(super) fn projected_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     expr: &Expr,
     root: impl FnOnce(&Expr) -> Option<(ContractPlace, Ty<'tcx>)>,

@@ -3,7 +3,7 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::loop_annotations;
-use crate::contract::render::RenderProperty as _;
+use crate::contract::resolve::ReportNames;
 use crate::contract::{PlaceBase, Property, PropertyKind};
 use crate::target_filter::TargetFilter;
 use itertools::Itertools;
@@ -109,7 +109,7 @@ fn collect_loop_annotations<'tcx>(
                         let args = annotation
                             .properties
                             .iter()
-                            .map(|p| p.display_for_report(tcx, None, Some(def_id)))
+                            .map(|p| p.display_for_report(&ReportNames(tcx, None, Some(def_id))))
                             .join(", ");
                         format!("#[rapx::loops::{name}({args})]")
                     });

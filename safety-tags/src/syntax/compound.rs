@@ -8,9 +8,9 @@ use syn::{
     parse::{ParseStream, Parser},
 };
 
-pub const STD_PROPERTIES: &str = include_str!("../assets/std-compound-properties.rs");
-pub const USER_PROPERTIES: &str = include_str!("../assets/user-compound-properties.rs");
-pub const SUBSUMPTION: &str = include_str!("../assets/std-subsumption.rs");
+pub const STD_PROPERTIES: &str = include_str!("../../assets/std-compound-properties.rs");
+pub const USER_PROPERTIES: &str = include_str!("../../assets/user-compound-properties.rs");
+pub const SUBSUMPTION: &str = include_str!("../../assets/std-subsumption.rs");
 
 /// A single argument in a compound body: a reference to a formal parameter, or a
 /// literal (kept as source text, re-parsed as `syn::Expr` at expansion time).
@@ -206,7 +206,7 @@ pub fn render_expr_src(e: &Expr) -> String {
 }
 
 pub fn extract_def_property_string(attr_str: &str) -> Option<String> {
-    let attr = syn::parse::Parser::parse_str(super::syntax::parse_outer_attr, attr_str).ok()?;
+    let attr = syn::parse::Parser::parse_str(super::parse_outer_attr, attr_str).ok()?;
     let syn::Meta::List(list) = attr.meta else {
         return None;
     };
