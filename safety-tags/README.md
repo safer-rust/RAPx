@@ -12,7 +12,7 @@ compound tags. The [spec modules](src/spec) implement the other tags as ordinary
 Rust methods. The [logic modules](src/logic) supply operations and evidence
 types that these methods can use with concrete values or symbolic terms.
 [assets](assets) contains the standard library API requirements, trait contracts,
-type invariants, user extensions and subsumption rules.
+type invariants and subsumption rules.
 [src/json.rs](src/json.rs) loads those JSON databases and normalizes arguments.
 [safety-tags-syntax](syntax/src/lib.rs) provides the grammar shared by the
 macros and the runtime loader. [src/syntax/compound.rs](src/syntax/compound.rs)
@@ -362,11 +362,7 @@ constructed or destructured `CompoundSpec { ... }`, use
 `CompoundSpec(Declaration { ... })` with both names imported from
 `safety_tags::compound`. Use `spec.0` to mutate or move declaration fields.
 
-### User extensions
-
-[assets/user-compound-properties.rs](assets/user-compound-properties.rs)
-provides deployment-wide definitions after a rebuild. RAPx registers them
-after the built-ins, so a name can override a built-in compound.
+### Crate-local predicates
 
 For a definition local to a crate, depend on `safety-tags` alone. The parser builds on stable Rust. Using `pred!`
 in an annotated crate requires nightly Rust to register the `rapx` tool.

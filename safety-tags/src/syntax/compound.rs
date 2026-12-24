@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use syn::{Expr, parse::Parser};
 
 pub use crate::spec::compound::STD_PROPERTIES;
-pub const USER_PROPERTIES: &str = include_str!("../../assets/user-compound-properties.rs");
 pub const SUBSUMPTION: &str = include_str!("../../assets/std-subsumption.rs");
 
 /// A declaration with resolved predicate names and host-side binding methods.

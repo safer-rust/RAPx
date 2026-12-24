@@ -1,9 +1,7 @@
 //! Expand compound tags and derive one-way consequences from bundled rules.
 use crate::{
     ArgKind, ContractKind, PropertyKind,
-    compound::{
-        CompoundArg, CompoundBody, CompoundSpec, SUBSUMPTION, USER_PROPERTIES, parse_compounds,
-    },
+    compound::{CompoundArg, CompoundBody, CompoundSpec, SUBSUMPTION, parse_compounds},
     ir::{AtomProperty, Property, PropertyArg},
     spec,
 };
@@ -26,9 +24,6 @@ impl Registry {
         TABLE.get_or_init(|| {
             let mut registry = Self(HashMap::new());
             registry.insert_all(spec::compound::definitions());
-            registry
-                .register(USER_PROPERTIES)
-                .expect("invalid user compound");
             registry
         })
     }
