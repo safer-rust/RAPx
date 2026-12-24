@@ -355,6 +355,13 @@ inside arguments, such as `layout.size()`, are parsed and bound when the
 compound expands. The public `compound::STD_PROPERTIES` constant exposes the
 generated source text for tooling.
 
+Both the macro and the runtime parser store the resolved declaration in
+`CompoundSpec(Declaration<String>)`. Field reads such as `spec.params` and
+calls such as `spec.expand(...)` work directly on the wrapper. If you previously
+constructed or destructured `CompoundSpec { ... }`, use
+`CompoundSpec(Declaration { ... })` with both names imported from
+`safety_tags::compound`. Use `spec.0` to mutate or move declaration fields.
+
 ### User extensions
 
 [assets/user-compound-properties.rs](assets/user-compound-properties.rs)

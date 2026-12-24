@@ -1,5 +1,5 @@
 //! Compound property definitions shared by built-in and user predicates.
-pub use safety_tags_syntax::{CompoundArg, CompoundBody};
+pub use safety_tags_syntax::{CompoundArg, CompoundBody, Declaration};
 use std::collections::{HashMap, HashSet};
 use syn::{Expr, parse::Parser};
 
@@ -7,33 +7,23 @@ pub use crate::spec::compound::STD_PROPERTIES;
 pub const USER_PROPERTIES: &str = include_str!("../../assets/user-compound-properties.rs");
 pub const SUBSUMPTION: &str = include_str!("../../assets/std-subsumption.rs");
 
-/// A parsed compound-property declaration.
+/// A declaration with resolved predicate names and host-side binding methods.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompoundSpec {
-    pub name: String,
-    pub params: Vec<String>,
-    pub param_tys: Vec<String>,
-    /// Number of leading required parameters; the rest are optional.
-    pub required: usize,
-    pub body: CompoundBody,
-    pub doc: Vec<String>,
+pub struct CompoundSpec(pub Declaration<String>);
+
+impl std::ops::Deref for CompoundSpec {
+    type Target = Declaration<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 pub fn parse_compounds(source: &str) -> syn::Result<Vec<CompoundSpec>> {
     let parsed =
         (|input: syn::parse::ParseStream| safety_tags_syntax::parse(input, super::resolve_head))
             .parse_str(source)?;
-    Ok(parsed
-        .into_iter()
-        .map(|d| CompoundSpec {
-            name: d.name,
-            params: d.params,
-            param_tys: d.param_tys,
-            required: d.required,
-            body: d.body,
-            doc: d.doc,
-        })
-        .collect())
+    Ok(parsed.into_iter().map(CompoundSpec).collect())
 }
 
 pub fn find_cycle_in(start: &str, table: &HashMap<String, CompoundSpec>) -> Option<Vec<String>> {

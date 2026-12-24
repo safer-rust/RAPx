@@ -24,21 +24,21 @@ pub fn catalog(source: TokenStream) -> Result<TokenStream> {
         } = d;
         let body = emit(body);
         quote! {
-            CompoundSpec {
+            CompoundSpec(Declaration {
                 name: #name.into(),
                 params: vec![#(#params.into()),*],
                 param_tys: vec![#(#param_tys.into()),*],
                 required: #required,
                 doc: vec![#(#doc.into()),*],
                 body: #body,
-            }
+            })
         }
     });
     Ok(quote! {
         /// Built-in source for tools that inspect the contract language.
         pub const STD_PROPERTIES: &str = #text;
         pub(crate) fn definitions() -> Vec<crate::compound::CompoundSpec> {
-            use crate::compound::{CompoundSpec, CompoundBody, CompoundArg};
+            use crate::compound::{CompoundSpec, CompoundBody, CompoundArg, Declaration};
             vec![#(#specs),*]
         }
     })
