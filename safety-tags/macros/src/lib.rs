@@ -15,12 +15,15 @@
 use proc_macro::TokenStream;
 use quote::quote;
 
-/// Serialize a `Name(params) { body }` contract block into a
+/// Check the syntax and serialize a `Name(params) { body }` contract block into a
 /// `#[rapx::def_property]` tool attribute carrying the block's source text.
 /// The RAPx verifier parses this text at analysis time.
 #[proc_macro]
 pub fn pred(input: TokenStream) -> TokenStream {
     let def_str = input.to_string();
+    if let Err(error) = compound::declarations(input.into()) {
+        return error.into_compile_error().into();
+    }
     quote! {
         #[rapx::def_property(#def_str)]
         const _: () = ();

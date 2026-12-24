@@ -152,142 +152,62 @@ pub fn parse_rapx_attr(attr_str: &str, expected_name: &str) -> SynResult<Option<
     attr.parse_args::<AttrProperty>().map(Some)
 }
 
-pub fn unparen(mut expr: &Expr) -> &Expr {
-    while let Expr::Paren(p) = expr {
-        expr = &p.expr;
+use safety_tags_syntax::Head;
+pub use safety_tags_syntax::unparen;
+pub(crate) use safety_tags_syntax::{memory_args, reject_bare_operation};
+
+/// Resolve against the address predicates declared by this build, including
+/// built-in compounds compiled by the procedural macro.
+pub(crate) fn resolve_head(head: Head) -> SynResult<String> {
+    match head {
+        Head::Tag(tag) => Ok(tag),
+        Head::Address {
+            name,
+            aligned,
+            equal,
+            value,
+        } => address_tag(aligned, equal, value)
+            .map(str::to_owned)
+            .map_err(|error| syn::Error::new(name.span(), error)),
     }
-    expr
 }
 
-fn call(expr: &Expr) -> Option<(&syn::Ident, &syn::ExprCall)> {
-    let Expr::Call(c) = unparen(expr) else {
-        return None;
-    };
-    let Expr::Path(path) = unparen(&c.func) else {
-        return None;
-    };
-    if path.qself.is_some() {
-        return None;
-    }
-    Some((path.path.get_ident()?, c))
-}
-
-pub(crate) fn memory_args(expr: &Expr) -> Option<Vec<&Expr>> {
-    let (name, c) = call(expr)?;
-    (name == "mem").then(|| c.args.iter().collect())
-}
-
-pub(crate) fn reject_bare_operation(expr: &Expr) -> SynResult<()> {
-    if let Some((name, _)) = call(expr)
-        && matches!(
-            name.to_string().as_str(),
-            "mem" | "addr" | "align_of" | "size_of" | "len" | "iter" | "unwrap_if_some" | "deref"
-        )
-    {
-        return Err(syn::Error::new(
-            name.span(),
-            "expected a predicate, found a value operation",
-        ));
-    }
-    Ok(())
-}
-
-/// Match inline comparisons to registered address predicates. Numeric comparisons
-/// use the same operand binder as an explicit ValidNum call.
-fn inline_comparison(expr: &Expr) -> SynResult<Option<AttrProperty>> {
+pub(crate) const fn address_tag(
+    aligned: bool,
+    equal: bool,
+    value: u64,
+) -> Result<&'static str, &'static str> {
     use crate::predicate::{AddressPredicate, Comparison};
-    let expr = unparen(expr);
-    let Expr::Binary(binary) = expr else {
-        return Ok(None);
-    };
-    if crate::numeric::RelOp::from_binary(&binary.op).is_none() {
-        return Ok(None);
-    }
-    let property = |tag: &str, args| {
-        Some(AttrProperty {
-            tag: tag.to_owned(),
-            args,
-            kind: None,
-            condition: None,
-        })
-    };
-    if matches!(binary.op, syn::BinOp::Eq(_))
-        && let Some((name, size)) = call(&binary.left)
-        && name == "size_of"
-    {
-        if size.args.len() != 1 {
-            return Err(syn::Error::new_spanned(size, "expected size_of(T)"));
-        }
-        // Parentheses keep an expression named `sized` distinct from the keyword.
-        let rhs = &binary.right;
-        let bytes = if matches!(unparen(rhs), Expr::Path(p) if p.path.is_ident("sized")) {
-            syn::parse_quote!((#rhs))
-        } else {
-            *rhs.clone()
+    let mut found = None;
+    let mut i = 0;
+    while i < crate::spec::SPECS.len() {
+        let spec = &crate::spec::SPECS[i];
+        i += 1;
+        let comparison = match spec.kind.predicate() {
+            Some(AddressPredicate::Address(c)) if !aligned => c,
+            Some(AddressPredicate::Remainder(c)) if aligned => c,
+            _ => continue,
         };
-        return Ok(property("Size", vec![size.args[0].clone(), bytes]));
-    }
-    let (address, alignment) = match unparen(&binary.left) {
-        Expr::Binary(rem) if matches!(rem.op, syn::BinOp::Rem(_)) => {
-            (&*rem.left, Some(&*rem.right))
+        let matches = match comparison {
+            Comparison::Eq(n) => equal && n == value,
+            Comparison::Ne(n) => !equal && n == value,
+        };
+        if matches {
+            if found.is_some() {
+                return Err("ambiguous inline predicate");
+            }
+            found = Some(spec.tag);
         }
-        left => (left, None),
-    };
-    let Some((name, addr)) = call(address).filter(|(name, _)| *name == "addr") else {
-        if memory_args(&binary.left).is_some() || memory_args(&binary.right).is_some() {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "expected a supported memory snapshot equality",
-            ));
-        }
-        return Ok(property("ValidNum", vec![expr.clone()]));
-    };
-    let unsupported = || syn::Error::new(name.span(), "no matching address predicate");
-    let Expr::Lit(syn::ExprLit {
-        lit: Lit::Int(n), ..
-    }) = unparen(&binary.right)
-    else {
-        return Err(unsupported());
-    };
-    let n = n.base10_parse()?;
-    let cmp = match binary.op {
-        syn::BinOp::Eq(_) => Comparison::Eq(n),
-        syn::BinOp::Ne(_) => Comparison::Ne(n),
-        _ => return Err(unsupported()),
-    };
-    if addr.args.len() != 1 {
-        return Err(unsupported());
     }
-    let mut args = vec![addr.args[0].clone()];
-    let predicate = if let Some(rhs) = alignment {
-        let (_, align) = call(rhs)
-            .filter(|(id, a)| *id == "align_of" && a.args.len() == 1)
-            .ok_or_else(unsupported)?;
-        args.push(align.args[0].clone());
-        AddressPredicate::Remainder(cmp)
-    } else {
-        AddressPredicate::Address(cmp)
-    };
-    let mut specs = crate::spec::SPECS
-        .iter()
-        .filter(|s| s.kind.predicate() == Some(predicate));
-    let spec = specs.next().ok_or_else(unsupported)?;
-    if specs.next().is_some() {
-        return Err(syn::Error::new(name.span(), "ambiguous inline predicate"));
+    match found {
+        Some(tag) => Ok(tag),
+        None => Err("no matching address predicate"),
     }
-    Ok(property(spec.tag, args))
 }
 
-/// Resolve a predicate inside an expression group such as `any(...)`.
-/// Type arguments of a top-level tag are handled by the type-aware parser.
 pub fn predicate_parts(expr: &Expr) -> SynResult<(String, Vec<Expr>)> {
-    reject_bare_operation(expr)?;
-    if let Some(property) = inline_comparison(expr)? {
-        return Ok((property.tag, property.args));
-    }
-    let (name, call) =
-        call(expr).ok_or_else(|| syn::Error::new_spanned(expr, "expected a tag or comparison"))?;
-    Ok((name.to_string(), call.args.iter().cloned().collect()))
+    let (head, args) = safety_tags_syntax::predicate_parts(expr)?;
+    Ok((resolve_head(head)?, args))
 }
 
 /// Parse a property call head `tag(arg0, arg1, ...)`.
@@ -301,10 +221,15 @@ fn parse_property_head(input: ParseStream<'_>) -> SynResult<AttrProperty> {
     let fork = input.fork();
     if let Ok(expr) = fork.parse::<Expr>() {
         reject_bare_operation(&expr)?;
-        if let Some(property) = inline_comparison(&expr)? {
+        if let Some((head, args)) = safety_tags_syntax::inline_comparison(&expr)? {
             use syn::parse::discouraged::Speculative;
             input.advance_to(&fork);
-            return Ok(property);
+            return Ok(AttrProperty {
+                tag: resolve_head(head)?,
+                args,
+                kind: None,
+                condition: None,
+            });
         }
     }
     let path: syn::Path = input.parse()?;

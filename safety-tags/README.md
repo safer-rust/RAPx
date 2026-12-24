@@ -14,7 +14,9 @@ types that these methods can use with concrete values or symbolic terms.
 [assets](assets) contains the standard library API requirements, trait contracts,
 type invariants, user extensions and subsumption rules.
 [src/json.rs](src/json.rs) loads those JSON databases and normalizes arguments.
-[src/syntax/compound.rs](src/syntax/compound.rs) parses compound declarations and checks cycles.
+[safety-tags-syntax](syntax/src/lib.rs) provides the grammar shared by the
+macros and the runtime loader. [src/syntax/compound.rs](src/syntax/compound.rs)
+loads declarations and checks for cycles across registered definitions.
 [src/syntax/expression.rs](src/syntax/expression.rs) reads numeric operations, comparisons and
 intervals directly from Rust syntax trees. For example,
 `ValidNum(n, "[min(a, b), limit)")` means `min(a, b) <= n && n < limit`.
@@ -43,7 +45,7 @@ using the supported syntax below works with the existing evaluator. For other
 primitives, implement the rule in [spec](src/spec) and connect the verifier's
 operands in RAPx through `native_check`.
 
-Run `cargo +stable test -p safety-tags -p safety-tags-macros` from the workspace
+Run `cargo +stable test -p safety-tags -p safety-tags-macros -p safety-tags-syntax` from the workspace
 root. [The IR tests](tests/ir.rs) use simple handles and need no rustc internals.
 
 ## Tags and value operations
@@ -327,6 +329,13 @@ with rustc and queries byte overlap only when the rule needs it.
 
 ## Defining a compound predicate
 
+Both `define_compounds!` and `pred!` accept tag calls, inline comparisons and
+nested `&&` and `||` expressions. For example, the predicate catalog maps
+`addr(p) != 0` to `NonNull(p)` and `addr(p) % align_of(T) == 0` to `Align(p, T)`.
+Parameter roles are optional. When specified, use `Ptr`, `Ty`, `Expr` or `Ident`.
+Within one block, tag names must be unique and required parameters must
+precede optional ones.
+
 ### Built-in tags
 
 Add a declaration to `define_compounds!` in
@@ -362,12 +371,13 @@ in an annotated crate requires nightly Rust to register the `rapx` tool.
 use safety_tags::pred;
 
 pred!(Readable(p: Ptr, T: Ty, n: Expr) {
-    NonNull(p) && Align(p, T) && Allocated(p, T, n) && Init(p, T, n)
+    addr(p) != 0 && addr(p) % align_of(T) == 0 && Allocated(p, T, n) && Init(p, T, n)
 });
 ```
 
 Use `#[rapx::requires(Readable(ptr, u8, len))]` on a function to apply it.
-RAPx expands the definition when analyzing the annotated crate.
+The macro checks the declaration syntax at compile time. RAPx resolves the
+predicate names and expands the definition during analysis.
 
 ## Parsing attributes
 

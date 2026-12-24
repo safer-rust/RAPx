@@ -15,7 +15,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Test contract syntax on stable Rust
-      run: cargo +stable test --locked -p safety-tags -p safety-tags-macros
+      run: cargo +stable test --locked -p safety-tags -p safety-tags-macros -p safety-tags-syntax
 
   latest:
     runs-on: ubuntu-26.04

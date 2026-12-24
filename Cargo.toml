@@ -1,5 +1,5 @@
 [workspace]
-members = ["rapx", "safety-tags", "safety-tags/macros"]
+members = ["rapx", "safety-tags", "safety-tags/macros", "safety-tags/syntax"]
 resolver = "3"
 
 [workspace.package]

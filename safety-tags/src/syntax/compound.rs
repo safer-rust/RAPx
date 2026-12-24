@@ -1,53 +1,11 @@
 //! Compound property definitions shared by built-in and user predicates.
-use crate::syntax::{predicate_parts, unparen};
-use quote::ToTokens;
+pub use safety_tags_syntax::{CompoundArg, CompoundBody};
 use std::collections::{HashMap, HashSet};
-use syn::{
-    Expr, Ident, Token,
-    ext::IdentExt,
-    parse::{ParseStream, Parser},
-};
+use syn::{Expr, parse::Parser};
 
 pub use crate::spec::compound::STD_PROPERTIES;
 pub const USER_PROPERTIES: &str = include_str!("../../assets/user-compound-properties.rs");
 pub const SUBSUMPTION: &str = include_str!("../../assets/std-subsumption.rs");
-
-/// A single argument in a compound body: a reference to a formal parameter, or a
-/// literal (kept as source text, re-parsed as `syn::Expr` at expansion time).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum CompoundArg {
-    Param(usize),
-    Lit(String),
-}
-
-/// The body of a compound property: a boolean tree over primitive-property
-/// calls (`Call` leaves), freely nested via `And`/`Or`.  The DSL `&&`/`||`
-/// grammar permits arbitrary nesting of conjunctions and disjunctions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompoundBody {
-    And(Vec<CompoundBody>),
-    Or(Vec<CompoundBody>),
-    Call { tag: String, args: Vec<CompoundArg> },
-}
-
-impl CompoundBody {
-    /// Flatten only adjacent occurrences of the same operator.
-    pub(crate) fn binary(and: bool, left: Self, right: Self) -> Self {
-        let mut parts = Vec::new();
-        for operand in [left, right] {
-            match operand {
-                Self::And(items) if and => parts.extend(items),
-                Self::Or(items) if !and => parts.extend(items),
-                other => parts.push(other),
-            }
-        }
-        if and {
-            Self::And(parts)
-        } else {
-            Self::Or(parts)
-        }
-    }
-}
 
 /// A parsed compound-property declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,95 +20,20 @@ pub struct CompoundSpec {
 }
 
 pub fn parse_compounds(source: &str) -> syn::Result<Vec<CompoundSpec>> {
-    (|input: ParseStream| {
-        let mut specs = Vec::new();
-        while !input.is_empty() {
-            let mut doc = Vec::new();
-            for attr in input.call(syn::Attribute::parse_outer)? {
-                if attr.path().is_ident("doc")
-                    && let syn::Meta::NameValue(meta) = &attr.meta
-                    && let Expr::Lit(value) = &meta.value
-                    && let syn::Lit::Str(text) = &value.lit
-                {
-                    doc.push(text.value().trim().to_owned());
-                } else {
-                    return Err(syn::Error::new_spanned(attr, "expected documentation"));
-                }
-            }
-            let name = input.call(Ident::parse_any)?.to_string();
-            let args;
-            syn::parenthesized!(args in input);
-            let mut params = Vec::new();
-            let mut param_tys = Vec::new();
-            let mut required = 0;
-            while !args.is_empty() {
-                let param = args.call(Ident::parse_any)?;
-                if params.contains(&param.to_string()) {
-                    return Err(syn::Error::new(param.span(), "duplicate parameter"));
-                }
-                let ty = if args.parse::<Option<Token![:]>>()?.is_some() {
-                    args.call(Ident::parse_any)?.to_string()
-                } else {
-                    String::new()
-                };
-                if args.parse::<Option<Token![?]>>()?.is_none() {
-                    if required != params.len() {
-                        return Err(args.error("required parameter after optional parameter"));
-                    }
-                    required += 1;
-                }
-                params.push(param.to_string());
-                param_tys.push(ty);
-                if !args.is_empty() {
-                    args.parse::<Token![,]>()?;
-                }
-            }
-            let block;
-            syn::braced!(block in input);
-            let body = parse_body(&block.parse::<Expr>()?, &params)?;
-            if !block.is_empty() {
-                return Err(block.error("expected a single predicate"));
-            }
-            specs.push(CompoundSpec {
-                name,
-                params,
-                param_tys,
-                required,
-                body,
-                doc,
-            });
-        }
-        Ok(specs)
-    })
-    .parse_str(source)
-}
-
-fn parse_body(expr: &Expr, params: &[String]) -> syn::Result<CompoundBody> {
-    let expr = unparen(expr);
-    if let Expr::Binary(binary) = expr
-        && matches!(binary.op, syn::BinOp::And(_) | syn::BinOp::Or(_))
-    {
-        return Ok(CompoundBody::binary(
-            matches!(binary.op, syn::BinOp::And(_)),
-            parse_body(&binary.left, params)?,
-            parse_body(&binary.right, params)?,
-        ));
-    }
-    let (tag, args) = predicate_parts(expr)?;
-    let args = args
-        .iter()
-        .map(|expr| {
-            if let Expr::Path(path) = expr
-                && let Some(id) = path.path.get_ident()
-                && let Some(i) = params.iter().position(|p| id == p)
-            {
-                CompoundArg::Param(i)
-            } else {
-                CompoundArg::Lit(expr.to_token_stream().to_string())
-            }
+    let parsed =
+        (|input: syn::parse::ParseStream| safety_tags_syntax::parse(input, super::resolve_head))
+            .parse_str(source)?;
+    Ok(parsed
+        .into_iter()
+        .map(|d| CompoundSpec {
+            name: d.name,
+            params: d.params,
+            param_tys: d.param_tys,
+            required: d.required,
+            body: d.body,
+            doc: d.doc,
         })
-        .collect();
-    Ok(CompoundBody::Call { tag, args })
+        .collect())
 }
 
 pub fn find_cycle_in(start: &str, table: &HashMap<String, CompoundSpec>) -> Option<Vec<String>> {
@@ -227,6 +110,7 @@ pub fn extract_def_property_string(attr_str: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quote::ToTokens;
     // rustc and proc_macro2 space method calls differently. Re-emit literals
     // through the same Rust parser before comparing the two trees.
     fn normalize_literals(body: &mut CompoundBody) {
@@ -265,6 +149,39 @@ mod tests {
                     "{name} references {tag}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn both_paths_resolve_inline_predicates_and_optional_arguments() {
+        mod sample {
+            safety_tags_macros::define_compounds! {
+                Readable(p: Ptr, T: Ty?, n: Expr?) {
+                    addr(p) != 0 && (size_of(T) == 0 || addr(p) % align_of(T) == 0) && Init(p, T, n)
+                }
+                Small(n) { n <= 8 }
+            }
+        }
+        let parsed = parse_compounds(sample::STD_PROPERTIES).unwrap();
+        let compiled = sample::definitions();
+        assert_eq!(parsed, compiled);
+        assert_eq!(compiled[0].required, 1);
+        assert_eq!(
+            compound_refs(&compiled[0].body),
+            ["NonNull", "Size", "Align", "Init"]
+        );
+        assert_eq!(compound_refs(&compiled[1].body), ["ValidNum"]);
+    }
+
+    #[test]
+    fn rejects_invalid_user_definitions() {
+        for source in [
+            "Bad(p: Ptr) { addr(p) == 42 }",
+            "Bad(p: Ptr) { mem(p) }",
+            "Bad(p: Missing) { Null(p) }",
+            "Bad(p) { Null(p) } Bad(p) { NonNull(p) }",
+        ] {
+            assert!(parse_compounds(source).is_err(), "{source}");
         }
     }
 

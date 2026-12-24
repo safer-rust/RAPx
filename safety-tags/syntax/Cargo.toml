@@ -1,0 +1,12 @@
+[package]
+name = "safety-tags-syntax"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared compound predicate grammar for safety-tags and its procedural macros"
+repository = "https://github.com/safer-rust/RAPx"
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"

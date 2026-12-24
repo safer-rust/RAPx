@@ -698,6 +698,7 @@ version = "0.8.81"
 dependencies = [
  "quote",
  "safety-tags-macros",
+ "safety-tags-syntax",
  "serde",
  "serde_json",
  "syn 2.0.119",
@@ -708,6 +709,15 @@ name = "safety-tags-macros"
 version = "0.8.81"
 dependencies = [
  "proc-macro2",
+ "quote",
+ "safety-tags-syntax",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "safety-tags-syntax"
+version = "0.8.81"
+dependencies = [
  "quote",
  "syn 2.0.119",
 ]
