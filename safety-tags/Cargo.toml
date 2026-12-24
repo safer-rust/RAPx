@@ -8,8 +8,8 @@ description = "Safety property declarations and Rust attribute syntax for RAPx"
 repository = "https://github.com/safer-rust/RAPx"
 
 [dependencies]
-safety-tags-syntax = { path = "syntax", version = "=0.8.81" }
-safety-tags-macros = { path = "macros", version = "=0.8.81" }
+safety-tags-syntax = { path = "syntax", version = "=0.8.82" }
+safety-tags-macros = { path = "macros", version = "=0.8.82" }
 quote = "1"
 syn = { version = "2", features = ["extra-traits", "full", "visit-mut"] }
 serde = { version = "1", features = ["derive"] }
