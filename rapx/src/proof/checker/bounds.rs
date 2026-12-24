@@ -36,35 +36,26 @@ impl PropertyChecker {
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let locals: Option<Vec<Local>> = property
-            .args()
-            .iter()
-            .map(|arg| {
-                let Some(ContractExpr::Place(place)) = arg.expr() else {
-                    return None;
-                };
-                place.projections.is_empty().then(|| place.base.to_local())
-            })
-            .collect();
-        let Some(locals) = locals else {
+        let Some((dest, base_local, safety_tags::ir::SliceOffsetIndex::Place(index_local))) =
+            property.slice_offset_operands()
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let [dest, base_local, index_local] = locals.as_slice() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
+        let dest = dest.to_local();
+        let index_local = index_local.to_local();
         let (Some(actual), Some(base), Some(index)) = (
-            vm_state.local_value(*dest),
-            vm_state.local_value(*base_local),
-            vm_state.local_value(*index_local),
+            vm_state.local_value(dest),
+            vm_state.local_value(base_local.to_local()),
+            vm_state.local_value(index_local),
         ) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let exact_start = vm_state.slice_index_start(index, *index_local).is_some();
+        let exact_start = vm_state.slice_index_start(index, index_local).is_some();
         let mut state = vm_state.clone();
-        if !state.apply_slice_offset(*dest, base, index, *index_local) {
+        if !state.apply_slice_offset(dest, base, index, index_local) {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let Some(expected) = state.local_value(*dest) else {
+        let Some(expected) = state.local_value(dest) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         match (actual.provenance_alloc_id(), expected.provenance_alloc_id()) {
@@ -84,7 +75,7 @@ impl PropertyChecker {
         let lengths = if output_is_slice {
             let (Some(actual_len), Some(expected_len)) = (
                 actual.slice_metadata_len(),
-                vm_state.slice_index_output_len(base, index, *index_local),
+                vm_state.slice_index_output_len(base, index, index_local),
             ) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };

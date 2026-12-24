@@ -5,7 +5,6 @@
 use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::MirBase as _;
 use crate::util::mir_utils;
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_hir::def::DefKind;
@@ -21,9 +20,7 @@ use syn::Expr;
 use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
 use crate::util::name::{access_ident_recursive, get_adt_self_ty, parse_signature};
 
-use super::{
-    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg, PropertyKind,
-};
+use super::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg};
 
 type PlacePath<'tcx> = (usize, Vec<usize>, Ty<'tcx>);
 
@@ -95,60 +92,6 @@ pub(crate) fn projected_ty<'tcx>(
             FieldIdx::from_usize(field),
         )
     })
-}
-
-/// Extract the bound slice and index locals from an `InBound` property.
-pub(crate) fn index_access_locals(property: &Property<'_>) -> Option<(Local, Local)> {
-    let (slice, index) = property.index_access_bases()?;
-    Some((slice.to_local(), index.to_local()))
-}
-
-/// Extract the bound result, base, and index locals from a `SliceOffset` property.
-pub(crate) fn slice_offset_locals(property: &Property<'_>) -> Option<(Local, Local, Local)> {
-    let Property::Atom(atom) = property else {
-        return None;
-    };
-    if atom.kind != PropertyKind::SliceOffset {
-        return None;
-    }
-    let locals: Option<Vec<Local>> = atom
-        .args
-        .iter()
-        .map(|arg| {
-            let Some(ContractExpr::Place(place)) = arg.expr() else {
-                return None;
-            };
-            place.projections.is_empty().then(|| place.base.to_local())
-        })
-        .collect();
-    let locals = locals?;
-    let [dest, base, index] = locals.as_slice() else {
-        return None;
-    };
-    Some((*dest, *base, *index))
-}
-
-/// Extract a `SliceOffset` whose index is a constant call argument.
-pub(crate) fn slice_offset_literal(property: &Property<'_>) -> Option<(Local, Local, u128)> {
-    let Property::Atom(atom) = property else {
-        return None;
-    };
-    if atom.kind != PropertyKind::SliceOffset {
-        return None;
-    }
-    let [dest, base, index] = atom.args.as_slice() else {
-        return None;
-    };
-    let local = |arg: &PropertyArg<'_>| {
-        let ContractExpr::Place(place) = arg.expr()? else {
-            return None;
-        };
-        place.projections.is_empty().then(|| place.base.to_local())
-    };
-    let ContractExpr::Const(index) = index.expr()? else {
-        return None;
-    };
-    Some((local(dest)?, local(base)?, *index))
 }
 
 /// Bind a callee property to the caller's argument and return locals.

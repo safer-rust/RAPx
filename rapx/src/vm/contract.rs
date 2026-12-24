@@ -22,8 +22,7 @@ use crate::{
         PropertyArg, PropertyKind, UnaryOp,
         attr::{instantiate_alive_regions, instantiated_invariants},
         place::{
-            CallArgBinding, bind_call_property, index_access_locals, instantiate_call_property,
-            rebind_property_place_at, slice_offset_literal, slice_offset_locals,
+            CallArgBinding, bind_call_property, instantiate_call_property, rebind_property_place_at,
         },
         registry::get_call_ensures,
         type_invariants::get_type_invariants_from_json,
@@ -355,26 +354,28 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         match kind {
             PropertyKind::SliceOffset => {
-                let offset = slice_offset_locals(property)
-                    .and_then(|(dest, base, index)| {
-                        self.local_value(index)
-                            .cloned()
-                            .map(|value| (dest, base, index, value))
-                    })
-                    .or_else(|| {
-                        slice_offset_literal(property).and_then(|(dest, base, index)| {
-                            let index = u64::try_from(index).ok()?;
-                            Some((
-                                dest,
-                                base,
-                                dest,
-                                VmValue::new(self.int(index), self.tcx.types.usize),
-                            ))
-                        })
-                    });
-                if let Some((dest, base_local, index_local, index)) = offset
-                    && let Some(base) = self.local_value(base_local).cloned()
-                {
+                use safety_tags::ir::SliceOffsetIndex;
+                let Some((dest, base, index)) = property.slice_offset_operands() else {
+                    return;
+                };
+                let dest = dest.to_local();
+                let (index_local, index) = match index {
+                    SliceOffsetIndex::Place(place) => {
+                        let local = place.to_local();
+                        let Some(value) = self.local_value(local).cloned() else {
+                            return;
+                        };
+                        (local, value)
+                    }
+                    SliceOffsetIndex::Literal(value) => {
+                        let Ok(value) = u64::try_from(value) else {
+                            return;
+                        };
+                        // A usize literal has no range fields to read from a local.
+                        (dest, VmValue::new(self.int(value), self.tcx.types.usize))
+                    }
+                };
+                if let Some(base) = self.local_value(base.to_local()).cloned() {
                     let previous = self.local_value(dest).cloned();
                     if self.apply_slice_offset(dest, &base, &index, index_local) {
                         if let (Some(previous), Some(expected)) = (previous, self.local_value(dest))
@@ -417,30 +418,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             PropertyKind::InBound => {
-                self.record_index_access_fact(property);
-                if property.for_each().is_none()
-                    && let Some(val) = self.contract_target_value(property)
-                {
-                    if let (Some(alloc_id), Some(ty)) =
-                        (val.provenance_alloc_id(), property.try_type_arg_at(1))
-                        && let Some(span) = self.bounded_span(&val, ty)
-                    {
-                        self.alloc_mut(alloc_id).record_bound(span);
-                    }
-                    self.set_in_bounds_for_value(property, val);
-                }
-                if let Some(fe_base) = property.for_each() {
-                    self.assert_in_bound_for_each(property, fe_base);
+                if let Some(base) = property.for_each() {
+                    self.assert_in_bound_for_each(property, base);
                 } else {
                     self.assert_in_bound_single(property);
-                }
-                // A typed pointer bound also guarantees the allocation backs
-                // the requested elements — materialize that size so a
-                // downstream `ptr.add(n)`/`ptr.sub(n)` can discharge `InBound`
-                // against the recorded byte range rather than the coarse
-                // `in_bounds` flag (which only covers `count == 1`).
-                if property.try_type_arg_at(1).is_some() && property.for_each().is_none() {
-                    self.assert_allocated_fact(property);
                 }
             }
             PropertyKind::IndexInBound
@@ -999,11 +980,6 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    fn set_in_bounds_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
-        val.facts.in_bounds = true;
-        self.set_contract_target_value(property, val);
-    }
-
     /// `InBound(slice, indices)` over an array of indices (`[I; N]`): record
     /// for each element what [`Self::assert_in_bound_single`] records for one index.
     fn assert_in_bound_for_each(&mut self, property: &Property<'tcx>, fe_base: &PlaceBase) {
@@ -1120,49 +1096,47 @@ impl<'tcx> VmExecutor<'tcx> {
             .extend(overlaps.iter().map(Bool::not));
     }
 
-    /// Assume the same slice predicate that the caller must prove.
     fn assert_in_bound_single(&mut self, property: &Property<'tcx>) {
-        let Some((slice, index)) = index_access_locals(property) else {
-            return;
-        };
-        if slice == rustc_middle::mir::RETURN_PLACE {
-            return;
+        // Record the index fact before updating the target, even for a return place.
+        let access = property.index_access_bases().and_then(|(slice, index)| {
+            let (slice_local, index_local) = (slice.to_local(), index.to_local());
+            let slice = self.local_value(slice_local)?;
+            let len = self.len_from_value(slice)?;
+            let mut index = self.local_value(index_local).cloned()?;
+            index
+                .facts
+                .index_bounds
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .push(IndexBoundFact {
+                    slice_addr: slice.z3_term.clone(),
+                    slice_len: len.clone(),
+                    index_term: index.z3_term.clone(),
+                });
+            self.set_local(index_local, index);
+            Some((slice_local, index_local, len))
+        });
+
+        let ty = property.try_type_arg_at(1);
+        if let Some(mut val) = self.contract_target_value(property) {
+            if let (Some(alloc_id), Some(ty)) = (val.provenance_alloc_id(), ty)
+                && let Some(span) = self.bounded_span(&val, ty)
+            {
+                self.alloc_mut(alloc_id).record_bound(span);
+            }
+            val.facts.in_bounds = true;
+            self.set_contract_target_value(property, val);
         }
-        let Some(len) = self.local_value(slice).and_then(|v| self.len_from_value(v)) else {
-            return;
-        };
-        let Some(value) = self.local_value(index) else {
-            return;
-        };
-        if let Some(selection) = self.slice_selection_at(value.ty, &value.z3_term, index, &[]) {
+        if let Some((slice, index, len)) = access
+            && slice != rustc_middle::mir::RETURN_PLACE
+            && let Some(value) = self.local_value(index)
+            && let Some(selection) = self.slice_selection_at(value.ty, &value.z3_term, index, &[])
+        {
             self.push_path_constraint(InBound::slice(self, &selection, &len));
         }
-    }
-
-    fn record_index_access_fact(&mut self, property: &Property<'tcx>) {
-        let Some((slice_local, index_local)) = index_access_locals(property) else {
-            return;
-        };
-        let Some(slice) = self.local_value(slice_local) else {
-            return;
-        };
-        let Some(slice_len) = self.len_from_value(slice) else {
-            return;
-        };
-        let slice_addr = slice.z3_term.clone();
-        let Some(mut index) = self.local_value(index_local).cloned() else {
-            return;
-        };
-        index
-            .facts
-            .index_bounds
-            .get_or_insert_with(|| Box::new(Vec::new()))
-            .push(IndexBoundFact {
-                slice_addr,
-                slice_len,
-                index_term: index.z3_term.clone(),
-            });
-        self.set_local(index_local, index);
+        // A typed pointer bound also guarantees the backing allocation's byte range.
+        if ty.is_some() {
+            self.assert_allocated_fact(property);
+        }
     }
 
     /// Instantiate source invariants with the arguments of the actual ADT.

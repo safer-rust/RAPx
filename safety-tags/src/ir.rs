@@ -23,6 +23,13 @@ pub enum PlaceBase {
     Local(usize),
 }
 
+/// Index operands supported by a direct SliceOffset assertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceOffsetIndex {
+    Place(PlaceBase),
+    Literal(u128),
+}
+
 /// A step into a place, from the base down to the value a contract talks
 /// about (written as `x.field`, `mem(x)`, `unwrap_if_some(x)`, or `iter(x)` in the DSL).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -158,6 +165,15 @@ pub struct NumericPredicate<T, D> {
 impl<T, D> NumericPredicate<T, D> {
     pub fn new(lhs: ContractExpr<T, D>, op: RelOp, rhs: ContractExpr<T, D>) -> Self {
         Self { lhs, op, rhs }
+    }
+}
+
+impl<T, D> ContractExpr<T, D> {
+    fn direct_base(&self) -> Option<PlaceBase> {
+        match self {
+            Self::Place(place) if place.projections.is_empty() => Some(place.base),
+            _ => None,
+        }
     }
 }
 
@@ -453,13 +469,26 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         let [PropertyArg::Expr(ContractExpr::IndexAccess { slice, index })] = self.args() else {
             return None;
         };
-        let (ContractExpr::Place(slice), ContractExpr::Place(index)) =
-            (slice.as_ref(), index.as_ref())
-        else {
+        Some((slice.direct_base()?, index.direct_base()?))
+    }
+
+    /// Extract the result, slice and index without discarding field projections.
+    pub fn slice_offset_operands(&self) -> Option<(PlaceBase, PlaceBase, SliceOffsetIndex)> {
+        if self.kind() != Some(PropertyKind::SliceOffset) {
+            return None;
+        }
+        let [dest, base, index] = self.args() else {
             return None;
         };
-        (slice.projections.is_empty() && index.projections.is_empty())
-            .then_some((slice.base, index.base))
+        let index = match index.expr()? {
+            ContractExpr::Const(value) => SliceOffsetIndex::Literal(*value),
+            expr => SliceOffsetIndex::Place(expr.direct_base()?),
+        };
+        Some((
+            dest.expr()?.direct_base()?,
+            base.expr()?.direct_base()?,
+            index,
+        ))
     }
 
     pub fn index_array_bound(&self) -> Option<Self> {
