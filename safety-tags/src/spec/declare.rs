@@ -7,15 +7,16 @@ macro_rules! define_properties {
         $(#[$doc:meta])*
         $kind:ident $(as $tag:literal)?
         $(($($param:ident: $arg:ident $(= $default:literal)?),*) $([$binding:expr])?)|*
-        : $role:ident $body:tt
+        : $role:ident $(| $other:ident)* $({ $($body:tt)* })? $(;)?
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum PropertyKind {
             $(
                 $(#[$doc])*
-                $(#[doc = concat!("\n\n`", stringify!($kind($($param: $arg $(= $default)?),*): $role), "`")])*
-                #[doc = define_properties!(@docs $body)]
+                $(#[doc = concat!("\n\n`", stringify!($kind($($param: $arg $(= $default)?),*)), "`")])*
+                #[doc = concat!("\n\nRoles: `", stringify!($role $(| $other)*), "`")]
+                $(#[doc = define_properties!(@docs { $($body)* })])?
                 $kind,
             )*
             /// Equality of memory ranges with a loop-entry snapshot.
@@ -27,6 +28,14 @@ macro_rules! define_properties {
         }
 
         impl PropertyKind {
+            /// Roles accepted when a contract explicitly selects one.
+            pub const fn contract_roles(self) -> &'static [ContractKind] {
+                match self {
+                    $(Self::$kind => &[define_properties!(@role $role), $(define_properties!(@role $other)),*],)*
+                    Self::LoopEntryRangeEq | Self::NonOverlapPrefix | Self::WriteAccess => &[],
+                }
+            }
+
             /// Binding instructions for a form returned by [PropertySpec::select_call].
             pub fn binding(self, form: &[ArgKind]) -> Binding {
                 match (self, form) {
@@ -52,14 +61,14 @@ macro_rules! define_properties {
             /// The compiled address predicate, if the tag declares one.
             pub const fn predicate(self) -> Option<AddressPredicate> {
                 match self {
-                    $(Self::$kind => definition!([$(($($param: $arg),*))*] $body),)*
+                    $(Self::$kind => definition!([$(($($param: $arg),*))*] $({ $($body)* })?),)*
                     Self::LoopEntryRangeEq | Self::NonOverlapPrefix | Self::WriteAccess => None,
                 }
             }
         }
 
         $(
-            define_properties!(@marker $kind [$(#[$doc])*] $body);
+            define_properties!(@marker $kind [$(#[$doc])*] $({ $($body)* })?);
         )*
 
         /// Positional property tags available to contract authors.
@@ -68,7 +77,7 @@ macro_rules! define_properties {
                 tag: define_properties!(@name $kind $($tag)?),
                 kind: PropertyKind::$kind,
                 forms: &[$(&[$(define_properties!(@arg $param $arg)),*]),*],
-                contract_kind: ContractKind::$role,
+                contract_kind: define_properties!(@role $role),
             }),*
         ];
     };
@@ -96,12 +105,13 @@ macro_rules! define_properties {
     (@operand $d:ident) => { &$d::Int };
     (@operand $d:ident Option<Int>) => { Option<&$d::Int> };
     (@operand $d:ident Option<(Int, Int)>) => { Option<(&$d::Int, &$d::Int)> };
-    (@docs ;) => { "" };
+    (@role Option) => { ContractKind::Option_ };
+    (@role $role:ident) => { ContractKind::$role };
     (@docs { evidence $methods:tt }) => { "" };
     (@docs $body:tt) => { concat!("\n\n`", stringify!($body), "`") };
-    (@marker Unknown $docs:tt ;) => {};
+    (@marker Unknown $docs:tt) => {};
     (@marker $kind:ident $docs:tt { addr $($rest:tt)* }) => {};
-    (@marker $kind:ident $docs:tt ;) => { define_properties!(@marker $kind $docs {}); };
+    (@marker $kind:ident $docs:tt) => { define_properties!(@marker $kind $docs {}); };
     (@marker $kind:ident [$($docs:tt)*] {
         $(fn $rule:ident $inputs:tt -> bool $formula:tt)*
         $(evidence { $($method:item)* })?

@@ -332,7 +332,7 @@ fn contract_calls_preserve_slice_types_and_nested_roles() {
     type Call = ir::Property<&'static str, (), &'static str>;
     let cast = Call::new_atom(K::SubsliceTransmute, vec![A::Ty("u8"), A::Ty("u16")]);
     let mut alive = Call::new_atom(K::Alive, vec![A::Ident("ptr".into()), A::Region("a")]);
-    alive.apply_kind(Some("postcond"));
+    alive.set_contract_kind(ContractKind::Postcond);
     let alternatives = Call::new_or(vec![cast, alive]);
     assert_eq!(
         alternatives.contract_call(&Scope),
@@ -599,4 +599,61 @@ fn compound_rejects_inconsistent_parameter_metadata_before_binding() {
         |_, _| unreachable!(),
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn option_requires_another_alternative() {
+    use safety_tags::syntax::parse_rapx_attr;
+    let atom = |tag: &str| vec![Prop::new_simple(spec::find_spec(tag).unwrap().kind)];
+    let source = |body: &str| {
+        let call = parse_rapx_attr(&format!("#[rapx::requires(any({body}))]"), "requires")
+            .unwrap()
+            .unwrap();
+        bind::any(&call.args, |tag, _| Ok(atom(tag)))
+    };
+    let json = |text: &str| {
+        serde_json::from_str::<JsonProperty>(text)
+            .unwrap()
+            .bind(|entry| Ok(atom(&entry.tag)))
+    };
+    let pair = source("Alias(src, return): Hazard, Trait(T, Copy): Option").unwrap();
+    assert_eq!(pair.disjuncts()[0].contract_kind(), ContractKind::Hazard);
+    assert_eq!(pair.disjuncts()[1].contract_kind(), ContractKind::Option_);
+    assert_eq!(pair.contract_kind(), ContractKind::Precond);
+    assert_eq!(
+        json(r#"{"any":[{"tag":"Alias","kind":"hazard"},{"tag":"Trait","kind":"option"}]}"#)
+            .unwrap(),
+        [pair]
+    );
+    let options = source("Size(T, 0): Option, Trait(T, Copy): Option").unwrap();
+    assert_eq!(options.contract_kind(), ContractKind::Precond);
+    assert!(
+        options
+            .disjuncts()
+            .iter()
+            .all(|p| p.contract_kind() == ContractKind::Option_)
+    );
+    assert_eq!(
+        json(r#"{"any":[{"tag":"Size","kind":"option"},{"tag":"Trait","kind":"option"}]}"#)
+            .unwrap(),
+        [options]
+    );
+    assert!(source("Size(T, 0): Option").is_err());
+    assert!(source("Align(p, T): Option, Init(p)").is_err());
+    assert!(parse_rapx_attr("#[rapx::option(Init(p))]", "option").is_err());
+    assert!(parse_rapx_attr(r#"#[rapx::requires(Init(p), kind = "option")]"#, "requires").is_err());
+    assert!(json(r#"{"tag":"Init","kind":"option"}"#).is_err());
+    let template: JsonProperty =
+        serde_json::from_str(r#"{"any":[{"tag":"Init","kind":"option"},{"tag":"Size"}]}"#).unwrap();
+    assert!(
+        template
+            .bind(|e| Ok(if e.tag == "Size" {
+                vec![]
+            } else {
+                atom(&e.tag)
+            }))
+            .is_err()
+    );
+    assert!(json(r#"{"any":[{"tag":"Init"},{"tag":"Size"}],"kind":"option"}"#).is_err());
+    assert!(Prop::new_simple(K::Init).apply_kind(Some("typo")).is_err());
 }

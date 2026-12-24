@@ -125,6 +125,12 @@ fn variant_and_resource_contracts() {
         ("unknown_fd", "UNKNOWN", "Opened | Unknown"),
         ("missing_pointee", "UNSOUND", "Pinned | Failed"),
         ("unknown_pin", "UNKNOWN", "Pinned | Unknown"),
+        ("met_option", "SOUND", "Or | Proved"),
+        ("unmet_option", "UNSOUND", "Or | Failed"),
+        ("size_suffices", "SOUND", "Or | Proved"),
+        ("copy_suffices", "SOUND", "Or | Proved"),
+        ("neither_suffices", "UNKNOWN", "Or | Unknown"),
+        ("mutation_hazard", "UNKNOWN", "[hazard] ValidString | Unknown"),
     ] {
         assert_function_result(&output, name, result);
         assert_contain(

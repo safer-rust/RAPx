@@ -52,3 +52,44 @@ fn missing_pointee() {
 fn unknown_pin(ptr: *const u8) {
     unsafe { needs_pin(ptr) }
 }
+
+#[rapx::requires(any(Size(T, 1): Option, Unreachable()))]
+unsafe fn one_byte<T>() {}
+
+#[rapx::verify]
+fn met_option() {
+    unsafe { one_byte::<u8>() }
+}
+
+#[rapx::verify]
+fn unmet_option() {
+    unsafe { one_byte::<u16>() }
+}
+
+#[rapx::hazard(ValidString(bytes))]
+unsafe fn exposes_bytes(bytes: &mut [u8]) {}
+
+#[rapx::verify]
+fn mutation_hazard() {
+    unsafe { exposes_bytes(&mut [b'a']) }
+}
+
+#[rapx::requires(any(Size(T, 0): Option, Trait(T, Copy): Option))]
+unsafe fn zero_or_copy<T>() {}
+
+struct Empty;
+
+#[rapx::verify]
+fn size_suffices() {
+    unsafe { zero_or_copy::<Empty>() }
+}
+
+#[rapx::verify]
+fn copy_suffices() {
+    unsafe { zero_or_copy::<u32>() }
+}
+
+#[rapx::verify]
+fn neither_suffices() {
+    unsafe { zero_or_copy::<String>() }
+}

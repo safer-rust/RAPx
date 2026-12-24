@@ -45,7 +45,7 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
         || tcx.trait_of_assoc(id).is_some()
         || crate::compat::get_all_attrs(tcx, id)
             .iter()
-            .any(|attr| crate::contract::attr::is_rapx_named_attr(attr, "requires"))
+            .any(|attr| crate::contract::attr::requirement_name(attr).is_some())
         || (ctfe && !tcx.is_const_fn(id))
     {
         return None;

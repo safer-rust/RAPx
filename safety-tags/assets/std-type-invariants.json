@@ -154,11 +154,16 @@
   ],
   "alloc::ffi::CString": [
     {
-      "tag": "ValidPtr",
-      "args": [
-        "$self.inner.0.pointer",
-        "u8"
-      ]
+      "tag": "NonNull",
+      "args": ["$self.inner.0.pointer"]
+    },
+    {
+      "tag": "Allocated",
+      "args": ["$self.inner.0.pointer", "u8"]
+    },
+    {
+      "tag": "InBound",
+      "args": ["$self.inner.0.pointer", "u8"]
     },
     {
       "tag": "Allocated",

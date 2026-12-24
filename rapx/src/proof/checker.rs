@@ -157,6 +157,15 @@ impl PropertyChecker {
         property: &Property<'tcx>,
         cache: &PropertyCache,
     ) -> CheckResult {
+        // Entry bytes cannot prove that a later mutation preserves their validity.
+        if property.contract_kind() == safety_tags::ContractKind::Hazard
+            && matches!(
+                property.kind(),
+                Some(PropertyKind::Init | PropertyKind::ValidString)
+            )
+        {
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        }
         // A variant payload is vacuous when another variant is proved; `iter()`
         // uses its existing no-allocation rule.
         if self.is_vacuous_projected_property(vm_state, query, property, cache) {
@@ -282,6 +291,14 @@ impl PropertyChecker {
             .map(|disjunct| self.check_inner(vm_state, query, disjunct, cache))
             .collect();
         if results.len() >= 2 && results.iter().all(|r| matches!(r, CheckResult::Failed)) {
+            // Refuting every sufficient condition does not prove a violation.
+            if property
+                .disjuncts()
+                .iter()
+                .all(|p| p.contract_kind() == safety_tags::ContractKind::Option_)
+            {
+                return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+            }
             if let Some(result) = self.check_numeric_disjunction(vm_state, query, property) {
                 return result;
             }

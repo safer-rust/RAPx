@@ -262,8 +262,7 @@
     {
       "tag": "Allocated",
       "args": [
-        "raw",
-        "T"
+        "ptr"
       ]
     },
     {
@@ -387,6 +386,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -600,6 +600,7 @@
   "core::pin::new_unchecked": [
     {
       "tag": "Pinned",
+      "kind": "hazard",
       "args": [
         "pointer",
         "a"
@@ -737,6 +738,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -788,6 +790,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -829,6 +832,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -1827,6 +1831,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -1868,6 +1873,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2115,6 +2121,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2156,6 +2163,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2190,6 +2198,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2248,6 +2257,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2315,6 +2325,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2381,6 +2392,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2456,6 +2468,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2930,6 +2943,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -2971,6 +2985,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3005,6 +3020,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3056,6 +3072,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3123,6 +3140,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3443,6 +3461,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3477,6 +3496,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3511,6 +3531,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3569,6 +3590,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3636,6 +3658,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3702,6 +3725,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -3777,6 +3801,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -4169,6 +4194,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -4275,6 +4301,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -4325,6 +4352,7 @@
       "any": [
         {
           "tag": "Trait",
+          "kind": "option",
           "args": [
             "T",
             "Copy"
@@ -4887,6 +4915,7 @@
   "core::str::as_bytes_mut": [
     {
       "tag": "ValidString",
+      "kind": "hazard",
       "args": [
         "self",
         "u8",
@@ -5709,8 +5738,7 @@
     {
       "tag": "Allocated",
       "args": [
-        "ptr",
-        "c_char"
+        "ptr"
       ]
     },
     {
@@ -6081,7 +6109,15 @@
       ]
     }
   ],
-  "alloc::string::as_mut_vec": [],
+  "alloc::string::as_mut_vec": [
+    {
+      "tag": "ValidString",
+      "kind": "hazard",
+      "args": [
+        "self"
+      ]
+    }
+  ],
   "alloc::sync::get_mut_unchecked": [
     {
       "tag": "Typed",

@@ -94,10 +94,41 @@ NonNull(p: Target): Precond { addr(p) != 0 }
 Align(p: Target, T: Ty): Precond { addr(p) % align_of(T) == 0 }
 ```
 
-The role after the signature applies to every overload. Use `Precond` for a
-caller obligation, `Postcond` for a guarantee on return, or `Hazard` for
-a potential hazard. Braces enclose a predicate, named rules, or an
-`evidence` block. A declaration without a body ends with a semicolon.
+Every overload shares the roles after the signature. The first role is the
+default. For example, `Init` declares `Precond | Hazard | Option`.
+Braces enclose a predicate, named rules, or an `evidence` block.
+A declaration without a body ends with a semicolon.
+
+| Attribute | Meaning |
+| --- | --- |
+| `#[rapx::requires(Init(p, T))]` | The caller must establish initialization. |
+| `#[rapx::hazard(ValidString(bytes))]` | Subsequent mutation could invalidate UTF-8. |
+| `#[rapx::ensures(Init(p, T))]` | The function promises initialization on return. |
+
+Use `Option` only inside `any` alongside at least one other alternative.
+For example, the following contract requires a successful alias check
+when the verifier cannot prove that `T` implements `Copy`.
+
+```rust,ignore
+#[rapx::requires(any(Alias(src, return): Hazard, Trait(T, Copy): Option))]
+```
+
+In JSON, put `"kind": "option"` on the corresponding branch of `"any"`.
+Both forms reject standalone options. All alternatives may be optional.
+
+```rust,ignore
+#[rapx::requires(any(Size(T, 0): Option, Trait(T, Copy): Option))]
+```
+
+Either property suffices. If neither can be proved, the group yields
+`UNKNOWN` because these conditions need not cover every safe case.
+A failed mandatory alternative can still produce `UNSOUND` in a mixed group.
+
+An explicit role must be supported by every primitive it applies to.
+Omitting the role preserves mixed roles within a compound tag.
+An `ensures` clause separately promotes its guarantees to postconditions.
+RAPx reports `UNKNOWN` for `Init` and `ValidString` hazards until it can prove
+the required property at subsequent uses.
 
 A function can then use `#[rapx::requires(Align(ptr, u32))]`. The declaration
 generates a `PropertyKind`, its argument forms and a logical predicate.

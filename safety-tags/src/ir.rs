@@ -281,6 +281,14 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         })
     }
 
+    /// Validate after template expansion, which can remove alternatives.
+    pub(crate) fn alternatives(branches: Vec<Self>) -> Result<Self, String> {
+        if matches!(branches.as_slice(), [only] if only.contract_kind() == ContractKind::Option_) {
+            return Err("Option requires another alternative in any(...)".into());
+        }
+        Ok(Self::new_or(branches))
+    }
+
     /// Normalize a list of conjuncts into a single `Property`: a singleton is
     /// returned as-is, otherwise the list is wrapped in an `And` node.
     pub fn conjunction(conjuncts: Vec<Property<T, D, R>>) -> Self {
@@ -398,7 +406,12 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         match self {
             Property::Atom(a) => a.contract_kind,
             Property::And(and) => Self::shared_contract_kind(&and.conjuncts),
-            Property::Or(or) => Self::shared_contract_kind(&or.disjuncts),
+            // Individual options are sufficient conditions. The disjunction
+            // itself must still be checked and included in the verdict.
+            Property::Or(or) => match Self::shared_contract_kind(&or.disjuncts) {
+                ContractKind::Option_ => ContractKind::Precond,
+                role => role,
+            },
         }
     }
 
@@ -550,13 +563,33 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
     }
 
     /// Apply contract kind metadata from a JSON entry or attribute.
-    pub fn apply_kind(&mut self, kind: Option<&str>) {
-        match kind {
-            Some("hazard") => self.set_contract_kind(ContractKind::Hazard),
-            Some("option") => self.set_contract_kind(ContractKind::Option_),
-            Some("postcond") => self.set_contract_kind(ContractKind::Postcond),
-            _ => {}
+    pub fn apply_kind(&mut self, kind: Option<&str>) -> Result<(), String> {
+        if kind == Some("option") {
+            return Err("Option is only valid on an alternative in any(...)".into());
         }
+        self.apply_alternative_kind(kind)
+    }
+
+    pub(crate) fn apply_alternative_kind(&mut self, kind: Option<&str>) -> Result<(), String> {
+        let role = match kind {
+            None => return Ok(()),
+            Some("precond") => ContractKind::Precond,
+            Some("hazard") => ContractKind::Hazard,
+            Some("option") => ContractKind::Option_,
+            Some("postcond") => ContractKind::Postcond,
+            Some(name) => return Err(format!("unknown contract role '{name}'")),
+        };
+        let mut invalid = None;
+        self.visit_atoms(&mut |atom| {
+            if !atom.kind.contract_roles().contains(&role) {
+                invalid = Some(atom.kind);
+            }
+        });
+        if let Some(tag) = invalid {
+            return Err(format!("{tag:?} does not support the {role:?} role"));
+        }
+        self.set_contract_kind(role);
+        Ok(())
     }
 
     /// Record the original call without inserting default arguments.

@@ -88,7 +88,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         match property {
             Property::Atom(atom) => {
-                if atom.contract_kind == ContractKind::Hazard {
+                if atom.contract_kind != ContractKind::Precond {
                     return;
                 }
                 self.assert_atom_direct(property);
@@ -102,6 +102,16 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             Property::Or(or) => {
+                // A whole optional branch can satisfy the disjunction without
+                // establishing any required facts. Keep required conjuncts
+                // inside a guarded branch even when it also carries a hazard.
+                if or
+                    .disjuncts
+                    .iter()
+                    .any(|p| p.contract_kind() != ContractKind::Precond)
+                {
+                    return;
+                }
                 // A nullable pointer does not imply the non-null branch.
                 // Keep the whole disjunction whenever every arm has a formula.
                 if let Some(formula) = self.contract_formula(property) {
@@ -155,6 +165,14 @@ impl<'tcx> VmExecutor<'tcx> {
     /// An unsupported disjunct makes the whole assumption unavailable.
     fn contract_formula(&self, property: &Property<'tcx>) -> Option<Bool> {
         match property {
+            Property::Atom(atom)
+                if matches!(
+                    atom.contract_kind,
+                    ContractKind::Option_ | ContractKind::Hazard
+                ) =>
+            {
+                None
+            }
             Property::Atom(atom)
                 if atom.kind.predicate().is_some() && property.for_each().is_none() =>
             {

@@ -120,7 +120,7 @@ define_properties! {
 
     /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::prefix).
     Init(p: Target)
-        | (p: Target, T: Ty, n: Expr = 1): Precond {
+        | (p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option {
         fn prefix_len(len, count) -> bool { InBound::range(0, count, len) }
         fn established(len, count, prefix: Option<Int>) -> bool {
             Self::prefix_len(len, count) && match prefix {
@@ -153,7 +153,7 @@ define_properties! {
 
     /// The selected bytes form [valid UTF-8](crate::strings::valid_utf8).
     ValidString(p: Target, T: Ty, n: Expr)
-        | (p: Target): Precond {
+        | (p: Target): Precond | Hazard {
         // A subrange can cut through a multibyte character.
         fn same_range(start, len, base, size) -> bool { start == base && len == size }
     }
@@ -189,7 +189,7 @@ define_properties! {
     }
 
     /// The type implements the named trait.
-    Trait(T: Ty, bound: Ident): Precond {
+    Trait(T: Ty, bound: Ident): Precond | Option {
         evidence {
             /// Copy must hold for every instantiation. Missing evidence for an
             /// arbitrary named bound is inconclusive.
@@ -299,7 +299,7 @@ define_properties! {
 
     /// The type has the specified [size in bytes](Size::bytes) or the indicated sizedness.
     Size(T: Ty, sizedness: Ident)
-        | (T: Ty, bytes: Expr): Precond {
+        | (T: Ty, bytes: Expr): Precond | Option {
         fn bytes(actual, expected) -> bool { actual == expected }
     }
 
@@ -438,7 +438,7 @@ define_properties! {
     }
 
     /// The pointee stays at its address for the required lifetime.
-    Pinned(p: Target, lifetime: Lifetime): Precond {
+    Pinned(p: Target, lifetime: Lifetime): Precond | Hazard {
         evidence {
             /// A null pointer has no pointee. A non-null address alone gives no
             /// evidence that the pointee stays in place for the required lifetime.

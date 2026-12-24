@@ -74,6 +74,12 @@ impl CollectedProperties<'_> {
     }
 }
 
+pub(crate) fn requirement_name(attr: &Attribute) -> Option<&'static str> {
+    ["requires", "hazard", "option"]
+        .into_iter()
+        .find(|name| is_rapx_named_attr(attr, name))
+}
+
 /// Parse matching attributes and retain diagnostics for attributes that fail to parse.
 fn parse_named_attrs<'tcx>(
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
@@ -81,9 +87,13 @@ fn parse_named_attrs<'tcx>(
     parse_error_label: &str,
 ) -> impl Iterator<Item = Result<(Option<Span>, String, AttrProperty), ContractDiagnostic>> {
     attrs.into_iter().filter_map(move |attr| {
-        if !is_rapx_named_attr(attr, attr_name) {
+        let attr_name = if attr_name == "requires" {
+            requirement_name(attr)?
+        } else if is_rapx_named_attr(attr, attr_name) {
+            attr_name
+        } else {
             return None;
-        }
+        };
         let span = crate::compat::tool_attribute_span(attr);
         let attr_str = crate::compat::attribute_to_string(attr);
         let error = match parse_rapx_attr(attr_str.as_str(), attr_name) {

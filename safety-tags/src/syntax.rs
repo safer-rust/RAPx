@@ -1,6 +1,6 @@
 //! Parsing utilities for RAPx contract attributes.
 //!
-//! Parses raw `#[rapx::<name>(...)]` attributes (`requires` / `invariant` /
+//! Parses raw `#[rapx::<name>(...)]` attributes (`requires` / `hazard` / `option` / `invariant` /
 //! `ensures`) and the scoped paths of loop annotations.
 //!
 //! The supported shape is:
@@ -149,7 +149,20 @@ pub fn parse_rapx_attr(attr_str: &str, expected_name: &str) -> SynResult<Option<
     if name != expected_name || !matches!(attr.meta, syn::Meta::List(_)) {
         return Ok(None);
     }
-    attr.parse_args::<AttrProperty>().map(Some)
+    let mut property = attr.parse_args::<AttrProperty>()?;
+    if expected_name == "option" || property.kind.as_deref() == Some("option") {
+        return Err(syn::Error::new_spanned(
+            &attr,
+            "Option requires another alternative in any(...)",
+        ));
+    }
+    if expected_name == "hazard" {
+        if property.kind.is_some() {
+            return Err(syn::Error::new_spanned(&attr, "duplicate RAPx kind"));
+        }
+        property.kind = Some(expected_name.into());
+    }
+    Ok(Some(property))
 }
 
 use safety_tags_syntax::Head;
@@ -210,6 +223,36 @@ pub fn predicate_parts(expr: &Expr) -> SynResult<(String, Vec<Expr>)> {
     Ok((resolve_head(head)?, args))
 }
 
+/// Recover an explicitly annotated alternative, leaving ordinary Rust
+/// expressions and tuple groups untouched.
+pub(crate) fn alternative(
+    expr: &Expr,
+) -> SynResult<(std::borrow::Cow<'_, Expr>, Option<&'static str>)> {
+    use std::borrow::Cow;
+    use syn::parse::Parser;
+    let Expr::Verbatim(tokens) = expr else {
+        return Ok((Cow::Borrowed(expr), None));
+    };
+    let parse = |input: ParseStream<'_>| {
+        let branch: Expr = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let role: syn::Ident = input.parse()?;
+        let kind = match role.to_string().as_str() {
+            "Option" => "option",
+            "Precond" => "precond",
+            "Hazard" => "hazard",
+            _ => {
+                return Err(syn::Error::new(
+                    role.span(),
+                    "expected Precond, Hazard or Option",
+                ));
+            }
+        };
+        Ok((Cow::Owned(branch), Some(kind)))
+    };
+    parse.parse2(tokens.clone())
+}
+
 /// Parse a property call head `tag(arg0, arg1, ...)`.
 ///
 /// The argument list is parsed position-by-position rather than as a single
@@ -244,7 +287,15 @@ fn parse_property_head(input: ParseStream<'_>) -> SynResult<AttrProperty> {
 
     let mut args: Vec<Expr> = Vec::new();
     while !content.is_empty() {
-        args.push(parse_property_arg(&content)?);
+        let arg = parse_property_arg(&content)?;
+        if tag == "any" && content.peek(Token![:]) {
+            content.parse::<Token![:]>()?;
+            let role: syn::Ident = content.parse()?;
+            // A role suffix is contract syntax, not a Rust expression.
+            args.push(Expr::Verbatim(quote::quote!(#arg : #role)));
+        } else {
+            args.push(arg);
+        }
         if content.is_empty() {
             break;
         }

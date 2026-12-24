@@ -295,7 +295,7 @@ fn entry_to_property<'tcx>(
         })
         .unwrap_or_else(|err| {
             rap_error!("JSON Contract Error: {err}");
-            Vec::new()
+            vec![Property::new_simple(PropertyKind::Unknown)]
         })
 }
 

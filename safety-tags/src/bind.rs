@@ -192,6 +192,7 @@ pub fn any<T: Copy, D: Copy, R: Copy>(
     }
     let mut groups = Vec::new();
     for expr in exprs {
+        let (branch, role) = syntax::alternative(expr).map_err(|err| err.to_string())?;
         let mut group = Vec::new();
         let mut add = |term: &Expr| -> Result<(), String> {
             let (name, args) = syntax::predicate_parts(term)
@@ -199,7 +200,7 @@ pub fn any<T: Copy, D: Copy, R: Copy>(
             group.extend(bind(&name, &args)?);
             Ok(())
         };
-        match syntax::unparen(expr) {
+        match syntax::unparen(&branch) {
             Expr::Tuple(tuple) => {
                 for term in &tuple.elems {
                     add(term)?;
@@ -210,9 +211,11 @@ pub fn any<T: Copy, D: Copy, R: Copy>(
         if group.is_empty() {
             return Err("empty alternative in any(...)".into());
         }
-        groups.push(Property::conjunction(group));
+        let mut property = Property::conjunction(group);
+        property.apply_alternative_kind(role)?;
+        groups.push(property);
     }
-    Ok(Property::new_or(groups))
+    Property::alternatives(groups)
 }
 
 /// Projection operators are unqualified unary calls. Dot calls are reserved
@@ -371,7 +374,9 @@ pub fn declaration<T: Copy, D: Copy, R: Copy, S>(
     let bind = |entry: &syntax::AttrProperty| {
         let mut props = resolve(&entry.tag, &entry.args);
         for p in &mut props {
-            p.apply_kind(entry.kind.as_deref());
+            if p.apply_kind(entry.kind.as_deref()).is_err() {
+                return vec![Property::new_simple(PropertyKind::Unknown)];
+            }
         }
         props
     };

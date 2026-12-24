@@ -335,7 +335,11 @@ impl JsonProperty {
         let leaf = |entry: &Self| {
             let mut props = bind_leaf(entry)?;
             for prop in &mut props {
-                prop.apply_kind(entry.kind.as_deref());
+                if self.any.is_some() {
+                    prop.apply_alternative_kind(entry.kind.as_deref())?;
+                } else {
+                    prop.apply_kind(entry.kind.as_deref())?;
+                }
             }
             Ok::<_, String>(props)
         };
@@ -376,8 +380,8 @@ impl JsonProperty {
         if alternatives.is_empty() {
             return Err("no applicable JSON alternatives".into());
         }
-        let mut property = Property::new_or(alternatives);
-        property.apply_kind(self.kind.as_deref());
+        let mut property = Property::alternatives(alternatives)?;
+        property.apply_kind(self.kind.as_deref())?;
         Ok(vec![property])
     }
 

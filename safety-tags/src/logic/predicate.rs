@@ -53,7 +53,7 @@ impl AddressPredicate {
 // Validate the body against its formal parameters at compile time. Matching
 // the actual names prevents a typo from silently selecting an argument.
 macro_rules! definition {
-    ([$($forms:tt)*] ;) => { None };
+    ([$($forms:tt)*]) => { None };
     ([$($forms:tt)*] { fn $($rules:tt)* }) => { None };
     ([$($forms:tt)*] { evidence $methods:tt }) => { None };
     ([($p:ident: Target)] { addr($value:ident) $op:tt $n:literal }) => {{
