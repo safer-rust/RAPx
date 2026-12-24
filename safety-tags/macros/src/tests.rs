@@ -1,4 +1,5 @@
-use super::*;
+use crate::compound::catalog;
+use quote::quote;
 
 #[test]
 fn rejects_invalid_declarations() {

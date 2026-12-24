@@ -79,6 +79,3 @@ fn emit(body: CompoundBody<Head>) -> TokenStream {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
