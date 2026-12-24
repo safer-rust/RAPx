@@ -75,48 +75,19 @@ fn annotated_loop_operations() {
 }
 
 #[test]
-fn loop_annotations_by_header() {
-    let args = [
-        "verify",
-        "--mode",
-        "targeted",
-        "--debug-contracts",
-        "--array-length-limit",
-        "2",
-    ];
+fn loop_annotation_diagnostics() {
+    // Scan includes annotated loops outside explicitly targeted functions.
+    let args = ["verify", "--mode", "scan"];
     let output = run_loop_case("count_up_and_down", &args);
-    // The first loop has two invariant predicates, the second has one.
-    assert_contain(&output, "method: count_up_and_down");
-    assert_eq!(output.matches("[Loop Annotations]").count(), 1, "{output}");
-    assert_contain(&output, "|- Loop ");
-    assert_contain(&output, "`- Loop ");
-    let heads: Vec<_> = output.split("- Loop ").skip(1).collect();
-    assert_eq!(heads.len(), 2, "{output}");
-    let mut seen = std::collections::HashSet::new();
-    for head in &heads {
-        let shape = head.lines().next().unwrap();
-        let (header, nodes) = shape.strip_suffix(')').unwrap().split_once(" (").unwrap();
-        let header = header.parse::<usize>().unwrap();
-        let blocks: Vec<_> = nodes
-            .split(',')
-            .map(|n| n.parse::<usize>().unwrap())
+    for phase in ["first entry", "backedge"] {
+        let headers: std::collections::HashSet<_> = output.lines()
+            .filter_map(|line| line.split_once("loop contracts(bb"))
+            .filter_map(|(_, clause)| clause.split_once(&format!(", {phase}) ValidNum(")))
+            .map(|(header, _)| header)
             .collect();
-        assert!(blocks.contains(&header), "{head}");
-        assert!(blocks.windows(2).all(|pair| pair[0] < pair[1]), "{head}");
-        // These two sequential loops have disjoint sets of basic blocks.
-        assert!(blocks.into_iter().all(|bb| seen.insert(bb)), "{output}");
+        assert_eq!(headers.len(), 2, "{output}");
     }
-    assert_contain(
-        heads[0],
-        "rapx::loops::invariant(0 <= i, ValidNum(i <= limit))",
-    );
-    assert_contain(heads[1], "rapx::loops::invariant(i >= 0)");
 
-    let exchange = run_loop_case("exact_loop_exit", &args);
-    assert_contain(&exchange, "mem(x, 0..i) == mem(y, 0..i)@loop_entry");
-    assert_contain(&exchange, "rapx::loops::exit()");
-
-    // Point to the rejected attribute, including on a function without a verify target.
     for (case, source, clause) in [
         (
             "invalid_operand",
@@ -135,16 +106,10 @@ fn loop_annotations_by_header() {
             assert_contain(&output, "mem equality requires matching ranges");
             let old = source.find("ensures(Swapped").unwrap();
             let line = source[..old].lines().count();
-            assert_contain(
-                &output,
-                &format!("invalid loop annotation at src/lib.rs:{line}:"),
-            );
+            assert_contain(&output, &format!("path src/lib.rs:{line}:"));
         }
         let line = source[..source.find(clause).unwrap()].lines().count();
-        assert_contain(
-            &output,
-            &format!("invalid loop annotation at src/lib.rs:{line}:"),
-        );
+        assert_contain(&output, &format!("path src/lib.rs:{line}:"));
     }
 }
 
@@ -152,20 +117,11 @@ fn loop_annotations_by_header() {
 fn loop_invariant_init_operands() {
     let output = run_loop_case(
         "initialize",
-        &[
-            "verify",
-            "--mode",
-            "targeted",
-            "--debug-contracts",
-            "--array-length-limit",
-            "2",
-        ],
+        &["verify", "--mode", "targeted", "--array-length-limit", "2"],
     );
-    assert_not_contain(&output, "invalid loop annotation");
-    assert_contain(&output, "method: initialize");
-    assert_contain(&output, "[Loop Annotations]");
-    assert_contain(&output, "Init(buf, u32, _i)");
-    assert_not_contain(&output, "MIR bindings:");
+    assert_not_contain(&output, "could not bind loop");
+    assert_contain(&output, "first entry) Init(buf, u32,");
+    assert_contain(&output, "backedge) Init(buf, u32,");
 }
 
 #[test]
@@ -320,53 +276,6 @@ fn verify_loop_init_contracts() {
     assert_contain(proof, "loop read is not covered by the initialized prefix");
     assert_contain(proof, "assumed invariant");
     assert_not_contain(proof, "proved invariant");
-}
-
-#[test]
-fn loop_invariant_disjoint_indices() {
-    let output = run_loop_case(
-        "get_disjoint_unchecked_mut",
-        &[
-            "verify",
-            "--mode",
-            "targeted",
-            "--debug-contracts",
-            "--array-length-limit",
-            "2",
-        ],
-    );
-    assert_not_contain(&output, "invalid loop annotation");
-    assert_not_contain(&output, VERIFY_SUMMARY);
-    assert_contain(&output, "rapx::loops::invariant(i <= N)");
-    assert_not_contain(&output, "operands:");
-
-    let default = run_loop_case(
-        "get_disjoint_unchecked_mut",
-        &["verify", "--mode", "targeted", "--debug-contracts"],
-    );
-    for report in [&default, &output] {
-        for line in [
-            "method: get_disjoint_unchecked_mut",
-            "Alive(return[i]) for i in 0..N",
-            "forall i in 0..N: outlives(return[i], return)",
-            "pairwise_disjoint(return)",
-            "NonOverlap(return)",
-            "[Unsafe Callees]",
-            "[Loop Annotations]",
-            "`- Loop ",
-        ] {
-            assert_eq!(report.matches(line).count(), 1, "{report}");
-        }
-        let (_, after_callees) = report.split_once("[Unsafe Callees]").unwrap();
-        assert_contain(after_callees, "[Loop Annotations]");
-        assert_not_contain(after_callees, "MIR blocks:");
-        assert_not_contain(after_callees, "header bb");
-        assert_not_contain(report, "loop annotations in ");
-        assert_not_contain(report, "loop index at header:");
-        assert_not_contain(report, "array length N:");
-        assert_not_contain(report, "fallback values");
-        assert_not_contain(report, "Alive(0)");
-    }
 }
 
 #[test]

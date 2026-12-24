@@ -31,13 +31,6 @@ fn alive_sound_04() {
         let block = extract_block_after(&output, &format!("function: {name}"));
         assert_contain(block, "Alive | Proved");
     }
-
-    let output = run_with_args(
-        "verify_units/alive/alive_sound_04",
-        &["verify", "--mode", "targeted", "--debug-contracts"],
-    );
-    assert_contain(&output, "Alive(ptr, 'a)");
-    assert_contain(&output, "outlives(ptr, 'a)");
 }
 
 unsound_weak_tests! {

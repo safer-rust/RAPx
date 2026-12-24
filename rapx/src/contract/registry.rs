@@ -67,10 +67,6 @@ impl<'tcx> ContractRegistry<'tcx> {
             .entry(id)
             .or_insert_with(|| loop_annotations::collect(self.tcx, id))
     }
-
-    pub(crate) fn cached_loops(&self, id: DefId) -> Option<&CollectedLoops<'tcx>> {
-        self.loops.get(&id)
-    }
 }
 
 /// For `ensures(Q if P)` with an input property P, the caller must prove P

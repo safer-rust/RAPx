@@ -79,11 +79,6 @@ pub struct VerifyConfig {
     /// checking lengths up to `ARRAY_LENGTH_LIMIT`.
     #[arg(long)]
     pub array_length_limit: Option<usize>,
-    /// Print all contract resolutions for every verification target: each
-    /// unsafe callee with its resolved contracts, and the caller's own
-    /// contracts (expanded form), without running verification.
-    #[arg(long)]
-    pub debug_contracts: bool,
     /// Try declared trait postconditions before enumerating implementations.
     #[arg(skip)]
     pub(crate) contract_first: bool,

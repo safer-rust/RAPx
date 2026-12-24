@@ -4,9 +4,7 @@
 //! function paths with generic bounds, and grouped result trees with verdicts.
 
 use crate::contract::resolve::ReportNames;
-mod debug_contracts;
 mod result;
-pub(super) use debug_contracts::print_contracts_debug;
 
 use indexmap::IndexMap;
 use rustc_hir::def_id::DefId;
@@ -28,32 +26,6 @@ type CountEntry = (
     CheckResult,
     usize,
 );
-
-/// Format a function name with its argument names and optional return type.
-pub(crate) fn fmt_fn_with_params(path: &str, arg_names: &[String], ret_ty: Option<&str>) -> String {
-    let args = arg_names.join(", ");
-    match ret_ty {
-        Some(ret) => format!("fn {path}({args}) -> {ret}"),
-        None if args.is_empty() => format!("fn {path}"),
-        None => format!("fn {path}({args})"),
-    }
-}
-
-/// Append the function's own generic parameter names to its path.
-pub(crate) fn fmt_fn_path_with_generics(tcx: TyCtxt<'_>, def_id: DefId) -> String {
-    let path = tcx.def_path_str(def_id);
-    let generics = tcx.generics_of(def_id);
-    let params: Vec<_> = generics
-        .own_params
-        .iter()
-        .map(|p| p.name.to_string())
-        .collect();
-    if params.is_empty() {
-        path
-    } else {
-        format!("{}::<{}>", path, params.join(", "))
-    }
-}
 
 /// Render a function path with trait bounds on its generic parameters.
 pub(crate) fn fmt_fn_path_with_bounds(tcx: TyCtxt<'_>, def_id: DefId) -> String {

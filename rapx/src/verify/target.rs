@@ -711,6 +711,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
 
     /// Collect verification targets from the crate currently being compiled.
     pub(crate) fn collect_all(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
+        crate::contract::attr::register_compound_properties(tcx);
         let mut collector = Self::new(tcx, config);
         tcx.hir_visit_all_item_likes_in_crate(&mut collector);
         collector.check_module_filter_result();

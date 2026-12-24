@@ -36,7 +36,7 @@ use self::{
     config::{PostfixRepeat, VerifyConfig},
     display::{
         VerificationSummary, emit_results_and_verdict, emit_verify_summary, fmt_ensures_clause,
-        fmt_fn_path_with_bounds, print_contracts_debug,
+        fmt_fn_path_with_bounds,
     },
     function_verifier::{FunctionVerifier, preserved_exit_invariants},
     loops::{
@@ -53,8 +53,8 @@ use crate::analysis::Analysis;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
-    PropertyArg, PropertyKind, attr::register_compound_properties,
-    loop_annotations::LoopAnnotationKind, registry::instantiate_trait_ensures,
+    PropertyArg, PropertyKind, loop_annotations::LoopAnnotationKind,
+    registry::instantiate_trait_ensures,
 };
 use crate::util::dashboard::{Dashboard, Task};
 use crate::util::mir_scan::get_fn_safety;
@@ -616,20 +616,11 @@ impl<'tcx> VerifyDriver<'tcx> {
     /// level. Earlier rounds use fewer loop unrollings; later rounds incrementally
     /// add deeper paths.
     pub(crate) fn run_with_jobs(&mut self, jobs: usize) {
-        register_compound_properties(self.tcx);
-        let dashboard = if self.config.debug_contracts {
-            None
-        } else {
-            Dashboard::start("verify", self.tcx)
-        };
+        let dashboard = Dashboard::start("verify", self.tcx);
         rap_info!("[rapx::verify] Collecting verification targets");
         let mut collector = VerifyProgress::run("target collection", None, |_| {
             VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config))
         });
-        if self.config.debug_contracts {
-            print_contracts_debug(self.tcx, self.config.filter.as_filter(), &collector);
-            return;
-        }
 
         let function_attempts = std::mem::take(&mut collector.function_attempts);
         let target_count = function_attempts.len();

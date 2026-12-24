@@ -332,23 +332,3 @@ fn free_list_allocator() {
     let output = run_with_args("verify_cases/allocators/free_list_allocator", CMD_VERIFY_TARGETED);
     assert_not_contain(&output, "result: UNSOUND");
 }
-
-#[test]
-fn linked_list_contract_definitions() {
-    let report = run_with_args(
-        "verify_cases/data_structures/linked_list_nonnull",
-        &["verify", "--mode", "targeted", "--debug-contracts"],
-    );
-    for definition in [
-        "NonNull(src) && (Size(T, 0) || Deref(src, T))",
-        "addr(src) % align_of(T) == 0",
-        "initialized(src, T, 1) && Typed(src, T, 1)",
-        "Trait(T, Copy) || Alias(self, return)",
-        "Init(self.0, T, 1) && ValidPtr(self.0, T, 1) && Align(self.0, T) && Alias(self.0)",
-        "type_invariant(mem(unwrap_if_some(current)), Node)",
-    ] {
-        assert_contain(&report, definition);
-    }
-    assert_not_contain(&report, "A valid pointer (valid for reads/writes)");
-    assert_not_contain(&report, "any of 2 alternative(s)");
-}

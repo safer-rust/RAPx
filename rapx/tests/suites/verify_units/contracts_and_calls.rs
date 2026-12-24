@@ -1,6 +1,11 @@
-// User-Defined DSL Contract (pred!) Case
-sound_tests! {
-    dsl_custom_def: "verify_units/contracts/dsl_custom_def" => "sound_read",
+#[test]
+fn dsl_custom_def() {
+    let output = run_with_args(
+        "verify_units/contracts/dsl_custom_def",
+        &["verify", "--mode", "targeted", "--prepare-targets"],
+    );
+    assert_contain(&output, "Readable(ptr, u8, len)");
+    verify_sound!("verify_units/contracts/dsl_custom_def", "sound_read");
 }
 
 // Struct Invariant
@@ -92,17 +97,9 @@ fn trait_unsound_verify() {
 
 #[test]
 fn contract_overloads() {
-    let output = run_with_args(
-        "verify_units/contracts/overloads",
-        &["verify", "--mode", "targeted", "--debug-contracts"],
-    );
-    assert_contain(&output, "index_in_bounds(i, s.len())");
-    assert_contain(&output, "within_allocation(p, size_of(T) * 1)");
-    assert_contain(&output, "Allocated(p, u32, 1, Global)");
-    assert_contain(&output, "NonNull(raw)");
-    assert_contain(&output, "Align(raw, u16)");
-    assert_contain(&output, "ValidNum(n <= 42)");
-    assert_contain(&output, "NonNull(mem(slot))");
+    let output = run_with_args("verify_units/contracts/overloads", CMD_VERIFY_TARGETED);
+    assert_contain(&output, "Targets: 5, SOUND: 4, LIKELY SOUND: 0, UNSOUND: 0, UNKNOWN: 1");
+    assert_function_result(&output, "ambiguous", "UNKNOWN");
     assert_contain(
         &output,
         "Cannot resolve InBound with 2 arguments (Ambiguous)",

@@ -56,7 +56,6 @@ pub(crate) type LoopAnnotations<'tcx> = FxHashMap<BasicBlock, Vec<LoopAnnotation
 /// These properties never enter the function's caller requirements.
 #[derive(Clone, Debug)]
 pub(crate) struct LoopSite {
-    pub span: Span,
     pub name: LoopAnnotationKind,
     /// Source extent used to identify the loop's normal exits.
     pub loop_span: Option<Span>,
@@ -238,7 +237,6 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .or_default()
                         .push(LoopAnnotation {
                             site: LoopSite {
-                                span,
                                 name,
                                 loop_span,
                                 break_span: None,
@@ -272,7 +270,6 @@ pub(crate) fn collect<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> CollectedLoops<
                         .or_default()
                         .push(LoopAnnotation {
                             site: LoopSite {
-                                span,
                                 name,
                                 loop_span,
                                 break_span: Some(value_span),
