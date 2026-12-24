@@ -1,7 +1,7 @@
 // ============================================================
 // RAPx builtin subsumption rules (primitive safety properties)
 //
-// Unlike `std-compound-properties.rs` (which defines `Name ≡ body`
+// Unlike `safety-tags/src/spec/compound.rs` (which defines `Name ≡ body`
 // *equivalences*), this file declares *one-way weakenings*: asserting the
 // left-hand primitive as a fact also asserts the right-hand conjunction.
 // The syntax is the same `Name(params) { body }` shape, re-parsed by

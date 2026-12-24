@@ -707,7 +707,9 @@ dependencies = [
 name = "safety-tags-macros"
 version = "0.8.81"
 dependencies = [
+ "proc-macro2",
  "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

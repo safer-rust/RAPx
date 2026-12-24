@@ -7,11 +7,12 @@ Rust types and MIR, then checks proof obligations.
 ## Contract sources
 
 [src/spec.rs](src/spec.rs) declares tag signatures, binding rules and address
-predicates. The [spec modules](src/spec) implement the other tags as ordinary
+predicates. [src/spec/compound.rs](src/spec/compound.rs) declares the built-in
+compound tags. The [spec modules](src/spec) implement the other tags as ordinary
 Rust methods. The [logic modules](src/logic) supply operations and evidence
 types that these methods can use with concrete values or symbolic terms.
 [assets](assets) contains the standard library API requirements, trait contracts,
-type invariants, compound definitions and subsumption rules.
+type invariants, user extensions and subsumption rules.
 [src/json.rs](src/json.rs) loads those JSON databases and normalizes arguments.
 [src/syntax/compound.rs](src/syntax/compound.rs) parses compound declarations and checks cycles.
 [src/syntax/expression.rs](src/syntax/expression.rs) reads numeric operations, comparisons and
@@ -36,7 +37,7 @@ intervals directly from Rust syntax trees. For example,
 5. The [report renderer](src/ir/render.rs) formats these properties. RAPx
    implements `ir::Names` to supply local, field and method names.
 
-To combine existing tags, add a compound in [assets](assets). For a new
+To combine existing tags, see [Defining a compound predicate](#defining-a-compound-predicate). For a new
 primitive, start with a signature in [spec](src/spec.rs). An address predicate
 using the supported syntax below works with the existing evaluator. For other
 primitives, implement the rule in [spec](src/spec) and connect the verifier's
@@ -326,7 +327,32 @@ with rustc and queries byte overlap only when the rule needs it.
 
 ## Defining a compound predicate
 
-Depend on `safety-tags` alone. The parser builds on stable Rust. Using `pred!`
+### Built-in tags
+
+Add a declaration to `define_compounds!` in
+[src/spec/compound.rs](src/spec/compound.rs). A trailing `?` marks an optional
+parameter. For example, `ValidPtr(src, T)` omits `n` and expands to
+`NonNull(src) && (Size(T, 0) || Deref(src, T))`.
+
+```rust,ignore
+ValidPtr(p: Ptr, T: Ty?, n: Expr?) {
+    NonNull(p) && (Size(T, 0) || Deref(p, T, n))
+}
+```
+
+The macro builds the boolean tree and records positional parameter references
+at compile time. The registry loads those definitions directly. Expressions
+inside arguments, such as `layout.size()`, are parsed and bound when the
+compound expands. The public `compound::STD_PROPERTIES` constant exposes the
+generated source text for tooling.
+
+### User extensions
+
+[assets/user-compound-properties.rs](assets/user-compound-properties.rs)
+provides deployment-wide definitions after a rebuild. RAPx registers them
+after the built-ins, so a name can override a built-in compound.
+
+For a definition local to a crate, depend on `safety-tags` alone. The parser builds on stable Rust. Using `pred!`
 in an annotated crate requires nightly Rust to register the `rapx` tool.
 
 ```rust

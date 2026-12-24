@@ -2,8 +2,7 @@
 use crate::{
     ArgKind, ContractKind, PropertyKind,
     compound::{
-        CompoundArg, CompoundBody, CompoundSpec, STD_PROPERTIES, SUBSUMPTION, USER_PROPERTIES,
-        parse_compounds,
+        CompoundArg, CompoundBody, CompoundSpec, SUBSUMPTION, USER_PROPERTIES, parse_compounds,
     },
     ir::{AtomProperty, Property, PropertyArg},
     spec,
@@ -26,18 +25,22 @@ impl Registry {
         static TABLE: OnceLock<Registry> = OnceLock::new();
         TABLE.get_or_init(|| {
             let mut registry = Self(HashMap::new());
-            for source in [STD_PROPERTIES, USER_PROPERTIES] {
-                registry.register(source).expect("invalid bundled compound");
-            }
+            registry.insert_all(spec::compound::definitions());
+            registry
+                .register(USER_PROPERTIES)
+                .expect("invalid user compound");
             registry
         })
     }
     pub fn register(&mut self, source: &str) -> syn::Result<usize> {
         let specs = parse_compounds(source)?;
         let count = specs.len();
+        self.insert_all(specs);
+        Ok(count)
+    }
+    fn insert_all(&mut self, specs: Vec<CompoundSpec>) {
         self.0
             .extend(specs.into_iter().map(|spec| (spec.name.clone(), spec)));
-        Ok(count)
     }
     pub fn lookup(&self, name: &str) -> Option<&CompoundSpec> {
         self.0.get(name)

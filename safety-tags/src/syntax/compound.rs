@@ -8,7 +8,7 @@ use syn::{
     parse::{ParseStream, Parser},
 };
 
-pub const STD_PROPERTIES: &str = include_str!("../../assets/std-compound-properties.rs");
+pub use crate::spec::compound::STD_PROPERTIES;
 pub const USER_PROPERTIES: &str = include_str!("../../assets/user-compound-properties.rs");
 pub const SUBSUMPTION: &str = include_str!("../../assets/std-subsumption.rs");
 
@@ -30,8 +30,27 @@ pub enum CompoundBody {
     Call { tag: String, args: Vec<CompoundArg> },
 }
 
+impl CompoundBody {
+    /// Flatten only adjacent occurrences of the same operator.
+    pub(crate) fn binary(and: bool, left: Self, right: Self) -> Self {
+        let mut parts = Vec::new();
+        for operand in [left, right] {
+            match operand {
+                Self::And(items) if and => parts.extend(items),
+                Self::Or(items) if !and => parts.extend(items),
+                other => parts.push(other),
+            }
+        }
+        if and {
+            Self::And(parts)
+        } else {
+            Self::Or(parts)
+        }
+    }
+}
+
 /// A parsed compound-property declaration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompoundSpec {
     pub name: String,
     pub params: Vec<String>,
@@ -111,20 +130,11 @@ fn parse_body(expr: &Expr, params: &[String]) -> syn::Result<CompoundBody> {
     if let Expr::Binary(binary) = expr
         && matches!(binary.op, syn::BinOp::And(_) | syn::BinOp::Or(_))
     {
-        let and = matches!(binary.op, syn::BinOp::And(_));
-        let mut parts = Vec::new();
-        for operand in [&binary.left, &binary.right] {
-            match parse_body(operand, params)? {
-                CompoundBody::And(items) if and => parts.extend(items),
-                CompoundBody::Or(items) if !and => parts.extend(items),
-                other => parts.push(other),
-            }
-        }
-        return Ok(if and {
-            CompoundBody::And(parts)
-        } else {
-            CompoundBody::Or(parts)
-        });
+        return Ok(CompoundBody::binary(
+            matches!(binary.op, syn::BinOp::And(_)),
+            parse_body(&binary.left, params)?,
+            parse_body(&binary.right, params)?,
+        ));
     }
     let (tag, args) = predicate_parts(expr)?;
     let args = args
@@ -217,9 +227,55 @@ pub fn extract_def_property_string(attr_str: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // rustc and proc_macro2 space method calls differently. Re-emit literals
+    // through the same Rust parser before comparing the two trees.
+    fn normalize_literals(body: &mut CompoundBody) {
+        match body {
+            CompoundBody::And(parts) | CompoundBody::Or(parts) => {
+                parts.iter_mut().for_each(normalize_literals)
+            }
+            CompoundBody::Call { args, .. } => {
+                for arg in args {
+                    if let CompoundArg::Lit(text) = arg {
+                        *text = syn::parse_str::<Expr>(text)
+                            .unwrap()
+                            .to_token_stream()
+                            .to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_references_resolve_without_cycles() {
+        let table = crate::spec::compound::definitions()
+            .into_iter()
+            .map(|spec| (spec.name.clone(), spec))
+            .collect::<HashMap<_, _>>();
+        for (name, spec) in &table {
+            assert!(
+                crate::spec::find_spec(name).is_none(),
+                "duplicate primitive {name}"
+            );
+            assert_eq!(find_cycle_in(name, &table), None);
+            for tag in compound_refs(&spec.body) {
+                assert!(
+                    table.contains_key(&tag) || crate::spec::find_spec(&tag).is_some(),
+                    "{name} references {tag}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn definitions() {
         let specs = parse_compounds(STD_PROPERTIES).unwrap();
+        let mut compiled = crate::spec::compound::definitions();
+        for spec in &mut compiled {
+            normalize_literals(&mut spec.body);
+        }
+        assert_eq!(specs, compiled);
         let deref = specs.iter().find(|s| s.name == "Deref").unwrap();
         assert_eq!(deref.required, 1);
         assert_eq!(deref.params.len(), 3);

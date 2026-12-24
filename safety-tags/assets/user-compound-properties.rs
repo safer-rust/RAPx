@@ -6,7 +6,7 @@
 // recompiling rapx. This complements the in-crate `pred!` path: here is where
 // a rapx deployment pre-seeds extensions.
 //
-// Same syntax as std-compound-properties.rs:
+// Same syntax as safety-tags/src/spec/compound.rs:
 //
 // MyTag(p: Ptr, T: Ty, n: Expr) { NonNull(p) && Align(p, T) && Allocated(p, T, n) }
 // ============================================================

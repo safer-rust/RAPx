@@ -27,3 +27,14 @@ pub fn pred(input: TokenStream) -> TokenStream {
     }
     .into()
 }
+
+mod compound;
+
+/// Compile the built-in safety-tags catalog. Crate authors use [`pred!`].
+#[doc(hidden)]
+#[proc_macro]
+pub fn define_compounds(input: TokenStream) -> TokenStream {
+    compound::catalog(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}

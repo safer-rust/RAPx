@@ -6,6 +6,7 @@
 use crate::predicate::{AddressPredicate, definition};
 
 mod bounds;
+pub(crate) mod compound;
 mod layout;
 mod memory;
 mod ownership;
