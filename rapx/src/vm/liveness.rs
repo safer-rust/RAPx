@@ -23,7 +23,7 @@ pub(crate) fn region_outlives<'tcx>(
     src: Region<'tcx>,
     ret: Region<'tcx>,
 ) -> bool {
-    safety_tags::spec::Alive::outlives(src, ret, tcx.lifetimes.re_static, || {
+    safety_tags::spec::Alive::check_outlives(src, ret, tcx.lifetimes.re_static, || {
         src.is_free() && ret.is_free() && free_region_outlives(tcx, def_id, src, ret)
     })
 }

@@ -329,13 +329,30 @@ fn alias_unsound_01() {
     }
 }
 
-// The raw-pointer deref has a `Ptr2Ref` obligation; its memory-shape parts
-// (`NonNull`/`Allocated`/`InBound`/`Align`/`Init`) are discharged by the
-// struct's explicit `#[rapx::invariant]`s, leaving only the `Alias` hazard
-// unproved.
-unsound_hazard_tests! {
-    alias_unsound_25: "verify_units/alias/alias_unsound_25" => "Node::next_mut" => "Alias",
-    alias_unsound_26: "verify_units/alias/alias_unsound_26" => "Node::get_next" => "Alias",
+// The memory-shape invariants do not establish a lifetime for the returned
+// reference. The alias hazard still fails independently of that missing fact.
+fn assert_alias_failure_with_untracked_lifetime(case: &str, function: &str) {
+    let output = run_with_args(case, CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive_with_result(&output, function, &["Alias", "Alive"], "UNSOUND");
+    let block = extract_block_after(&output, &format!("function: {function}"));
+    assert_contain(&block, "[hazard] Alias | Failed");
+    assert_contain(&block, "Alive | Unknown");
+}
+
+#[test]
+fn alias_unsound_25() {
+    assert_alias_failure_with_untracked_lifetime(
+        "verify_units/alias/alias_unsound_25",
+        "Node::next_mut",
+    );
+}
+
+#[test]
+fn alias_unsound_26() {
+    assert_alias_failure_with_untracked_lifetime(
+        "verify_units/alias/alias_unsound_26",
+        "Node::get_next",
+    );
 }
 
 // An unannotated raw-pointer field cannot discharge any of its `Ptr2Ref`

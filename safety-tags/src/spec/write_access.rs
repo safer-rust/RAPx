@@ -27,6 +27,8 @@ impl WriteAccess {
         }
         result
     }
+
+    /// Checked when a write must fit inside an allowed shared-borrow range.
     pub fn within<D: Logic>(
         d: &D,
         start: &D::Int,

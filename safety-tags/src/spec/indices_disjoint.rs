@@ -2,6 +2,7 @@ use super::{IndicesDisjoint, NonOverlap};
 use crate::formula::Logic;
 
 impl IndicesDisjoint {
+    /// Checked when both indices have known range representations.
     pub fn ranges<D: Logic>(
         d: &D,
         left: (&D::Int, Option<&D::Int>),

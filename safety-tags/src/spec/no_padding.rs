@@ -3,7 +3,7 @@ use super::NoPadding;
 impl NoPadding {
     /// A tuple or struct has no padding when its fields have none and their
     /// sizes account for the full layout, including trailing alignment.
-    pub fn fields(
+    pub fn check_fields(
         size: Option<u64>,
         fields: impl IntoIterator<Item = (Option<u64>, Option<bool>)>,
     ) -> Option<bool> {
@@ -18,7 +18,7 @@ impl NoPadding {
     }
 
     /// Empty arrays have no bytes even if their element type contains padding.
-    pub fn array(len: Option<u64>, element: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    pub fn check_array(len: Option<u64>, element: impl FnOnce() -> Option<bool>) -> Option<bool> {
         match len {
             Some(0) => Some(true),
             Some(_) => element(),

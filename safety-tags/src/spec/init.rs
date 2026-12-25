@@ -2,10 +2,32 @@ use super::{Allocated, InBound, Init};
 use crate::formula::Logic;
 
 impl Init {
+    /// Checked when reading a tracked allocation. Consuming a `MaybeUninit`
+    /// slot still requires evidence that its contents were initialized.
+    pub fn check_storage(live: bool, maybe_uninit: impl FnOnce() -> bool) -> bool {
+        live || maybe_uninit()
+    }
+
+    /// Checked when accessing the payload of a `MaybeUninit` slot.
+    /// Complete byte evidence takes precedence over an unwritten origin.
+    /// Otherwise the caller can continue with prefix or field evidence.
+    pub fn check_maybe_uninit(
+        all_bytes_written: impl FnOnce() -> bool,
+        unwritten_origin: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        if all_bytes_written() {
+            Some(true)
+        } else {
+            unwritten_origin().then_some(false)
+        }
+    }
+
+    /// Checked when selecting an initialized prefix of an allocation.
     pub fn prefix_len<D: Logic>(d: &D, len: &D::Int, count: &D::Int) -> D::Bool {
         InBound::range(d, &d.zero(), count, len)
     }
 
+    /// Checked when reusing a typed prefix. Without a recorded prefix only an empty request qualifies.
     pub fn established<D: Logic>(
         d: &D,
         len: &D::Int,
@@ -48,7 +70,7 @@ impl Init {
     }
 
     /// A single write into MaybeUninit initializes only the object at offset zero.
-    pub fn written_object<T: Eq>(
+    pub fn check_written_object<T: Eq>(
         offset: Option<u64>,
         written: Option<T>,
         expected: Option<T>,
@@ -57,7 +79,7 @@ impl Init {
     }
 
     /// A whole-allocation flag cannot replace field or MaybeUninit evidence.
-    pub fn whole(initialized: bool, maybe_uninit: bool, needs_fields: bool) -> bool {
+    pub fn check_whole(initialized: bool, maybe_uninit: bool, needs_fields: bool) -> bool {
         initialized && !maybe_uninit && !needs_fields
     }
 }

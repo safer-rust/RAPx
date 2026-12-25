@@ -3,6 +3,15 @@ use crate::formula::Logic;
 use crate::strings::{ByteLogic, Utf8Input};
 
 impl ValidString {
+    /// Checked before decoding a tracked byte range. Trusted UTF-8 applies
+    /// only in forward order. An undecided range requires byte validation.
+    pub fn check_range(dead: bool, forward: bool, trusted: impl FnOnce() -> bool) -> Option<bool> {
+        if dead {
+            return Some(false);
+        }
+        (forward && trusted()).then_some(true)
+    }
+
     /// A subrange can cut through a multibyte character.
     pub fn same_range<D: Logic>(
         d: &D,
@@ -14,6 +23,7 @@ impl ValidString {
         d.equal(start, base) & d.equal(len, size)
     }
 
+    /// Selects iterator order or an explicit byte count from the contract arguments.
     pub fn input<A, N>(args: &[A], length: impl FnOnce(&A) -> Option<N>) -> Option<Utf8Input<N>> {
         match args {
             [_] => Some(Utf8Input::Iterator),
@@ -22,6 +32,7 @@ impl ValidString {
         }
     }
 
+    /// Checked when validating bytes in the order supplied by the caller.
     pub fn valid<D: ByteLogic>(d: &D, bytes: &[D::Int]) -> D::Bool
     where
         D::Bool: Clone + std::ops::Not<Output = D::Bool>,

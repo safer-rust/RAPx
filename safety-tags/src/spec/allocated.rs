@@ -2,6 +2,16 @@ use super::{Allocated, InBound};
 use crate::formula::{Logic, MemoryLogic};
 
 impl Allocated {
+    /// Checked before proving spatial coverage. A parameter or a consumed
+    /// `MaybeUninit` slot can supply independent storage evidence.
+    pub fn check_storage(
+        live: bool,
+        maybe_uninit: impl FnOnce() -> bool,
+        parameter_origin: impl FnOnce() -> bool,
+    ) -> bool {
+        live || maybe_uninit() || parameter_origin()
+    }
+
     /// A dead allocation fails even if its endpoint is unknown.
     pub fn check<D: MemoryLogic>(d: &D, p: &D::Ptr, bytes: &D::Int) -> Option<D::Bool>
     where
@@ -36,7 +46,7 @@ impl Allocated {
     }
 
     /// Concrete offset form of [Self::covers]. An overflowing endpoint cannot fit.
-    pub fn covers_at(size: u64, offset: u64, bytes: u64) -> bool {
+    pub fn check_extent(size: u64, offset: u64, bytes: u64) -> bool {
         offset.checked_add(bytes).is_some_and(|end| end <= size)
     }
 }

@@ -4,23 +4,26 @@ use safety_tags::spec::{Alive, Owning, PtrFrom};
 #[test]
 fn lifetime_bounds_are_queried_only_for_distinct_nonstatic_regions() {
     let unused = || unreachable!();
-    assert!(Alive::outlives("a", "a", "static", unused));
-    assert!(Alive::outlives("static", "a", "static", unused));
-    assert!(!Alive::outlives("a", "static", "static", unused));
-    assert!(Alive::outlives("a", "b", "static", || true));
-    assert!(!Alive::outlives("b", "a", "static", || false));
+    assert!(Alive::check_outlives("a", "a", "static", unused));
+    assert!(Alive::check_outlives("static", "a", "static", unused));
+    assert!(!Alive::check_outlives("a", "static", "static", unused));
+    assert!(Alive::check_outlives("a", "b", "static", || true));
+    assert!(!Alive::check_outlives("b", "a", "static", || false));
 }
 
 #[test]
 fn explicit_lifetime_needs_source_evidence() {
-    let covers = |src, dest| Alive::outlives(src, dest, "static", || false);
-    assert_eq!(Alive::covers(None, None, covers), Some(true));
-    assert_eq!(Alive::covers(None, Some("a"), covers), None);
+    let covers = |src, dest| Alive::check_outlives(src, dest, "static", || false);
+    assert_eq!(Alive::check_lifetime(None, None, covers), Some(true));
+    assert_eq!(Alive::check_lifetime(None, Some("a"), covers), None);
     assert_eq!(
-        Alive::covers(Some("a"), Some("static"), covers),
+        Alive::check_lifetime(Some("a"), Some("static"), covers),
         Some(false)
     );
-    assert_eq!(Alive::covers(Some("static"), Some("a"), covers), Some(true));
+    assert_eq!(
+        Alive::check_lifetime(Some("static"), Some("a"), covers),
+        Some(true)
+    );
 }
 
 #[test]
@@ -29,6 +32,10 @@ fn ownership_transfer_and_reconstruction() {
     assert!(PtrFrom::check(Some(1), || unreachable!()));
     assert!(PtrFrom::check(Some(0), || false));
     assert!(!PtrFrom::check(Some(0), || true));
+}
+
+fn check_live_owner(facts: Ownership, competing_owner: bool) -> Option<bool> {
+    Owning::check(false, || false, || (facts, competing_owner))
 }
 
 #[test]
@@ -40,7 +47,7 @@ fn competing_owner_overrides_positive_evidence() {
         declared_owner: false,
         manually_drop: false,
     };
-    assert_eq!(Owning::check(facts, false), None);
+    assert_eq!(check_live_owner(facts, false), None);
     for evidence in [
         Ownership {
             declared_owner: true,
@@ -61,8 +68,8 @@ fn competing_owner_overrides_positive_evidence() {
             ..facts
         },
     ] {
-        assert_eq!(Owning::check(evidence, false), Some(true));
-        assert_eq!(Owning::check(evidence, true), Some(false));
+        assert_eq!(check_live_owner(evidence, false), Some(true));
+        assert_eq!(check_live_owner(evidence, true), Some(false));
     }
 }
 
@@ -75,9 +82,9 @@ fn manual_drop_requires_a_local_owner_or_mutable_borrow() {
         declared_owner: false,
         manually_drop: true,
     };
-    assert_eq!(Owning::check(facts, false), Some(true));
+    assert_eq!(check_live_owner(facts, false), Some(true));
     assert_eq!(
-        Owning::check(
+        check_live_owner(
             Ownership {
                 origin: Origin::Owner { standard: false },
                 ..facts
@@ -87,7 +94,7 @@ fn manual_drop_requires_a_local_owner_or_mutable_borrow() {
         Some(true)
     );
     assert_eq!(
-        Owning::check(
+        check_live_owner(
             Ownership {
                 manually_drop: false,
                 ..facts
@@ -97,7 +104,7 @@ fn manual_drop_requires_a_local_owner_or_mutable_borrow() {
         None
     );
     assert_eq!(
-        Owning::check(
+        check_live_owner(
             Ownership {
                 storage: Storage::Raw,
                 ..facts
@@ -107,7 +114,7 @@ fn manual_drop_requires_a_local_owner_or_mutable_borrow() {
         None
     );
     assert_eq!(
-        Owning::check(
+        check_live_owner(
             Ownership {
                 origin: Origin::RawOrShared,
                 ..facts
@@ -130,39 +137,57 @@ fn transfer_requires_the_same_owner_and_root() {
 
 #[test]
 fn only_a_live_dropping_local_can_compete() {
-    assert!(!Owning::competing(
+    assert!(!Owning::check_competing_owner(
         1,
         Some(1),
         true,
         || unreachable!(),
         || unreachable!()
     ));
-    assert!(!Owning::competing(
+    assert!(!Owning::check_competing_owner(
         1,
         None,
         false,
         || unreachable!(),
         || unreachable!()
     ));
-    assert!(!Owning::competing(
+    assert!(!Owning::check_competing_owner(
         1,
         None,
         true,
         || false,
         || unreachable!()
     ));
-    assert!(!Owning::competing(1, Some(2), true, || true, || false));
-    assert!(Owning::competing(1, Some(2), true, || true, || true));
+    assert!(!Owning::check_competing_owner(
+        1,
+        Some(2),
+        true,
+        || true,
+        || false
+    ));
+    assert!(Owning::check_competing_owner(
+        1,
+        Some(2),
+        true,
+        || true,
+        || true
+    ));
 }
 
 #[test]
 fn lifetime_evidence_distinguishes_unknown_from_failure() {
-    assert_eq!(Alive::static_heap(true), Some(false));
-    assert_eq!(Alive::static_heap(false), None);
-    assert_eq!(Alive::external(false, false, || false), None);
-    assert_eq!(Alive::external(false, false, || true), Some(false));
-    assert_eq!(Alive::external(true, false, || unreachable!()), Some(true));
-    assert_eq!(Alive::external(false, true, || unreachable!()), Some(true));
+    assert_eq!(Alive::check_static_heap(true), Some(false));
+    assert_eq!(Alive::check_static_heap(false), None);
+    assert_eq!(Alive::check_external(false, false, || false), None);
+    assert_eq!(Alive::check_external(false, false, || true), Some(false));
+    assert_eq!(
+        Alive::check_external(true, false, || unreachable!()),
+        Some(true)
+    );
+    assert_eq!(
+        Alive::check_external(false, true, || unreachable!()),
+        Some(true)
+    );
 }
 
 #[test]
@@ -172,4 +197,39 @@ fn resource_identity_does_not_prove_temporal_properties() {
     assert_eq!(Opened::check(true, None), Some(false));
     assert_eq!(Pinned::check(false, None), None);
     assert_eq!(Pinned::check(true, None), Some(false));
+}
+
+#[test]
+fn returned_reference_requires_source_evidence_for_a_required_region() {
+    let unused = |_: u8, _: u8| unreachable!();
+    assert_eq!(
+        Alive::check_reference(None, || unreachable!(), unused),
+        Some(true)
+    );
+    assert_eq!(Alive::check_reference(Some(1), || None, unused), None);
+    for (source, required, expected) in [(1, 2, false), (2, 1, true)] {
+        assert_eq!(
+            Alive::check_reference(Some(required), || Some(source), |src, req| src >= req),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn ownership_checks_storage_before_element_and_origin_evidence() {
+    let unused = || unreachable!();
+    assert_eq!(Owning::check(true, || unreachable!(), unused), Some(false));
+    assert_eq!(Owning::check(false, || true, unused), Some(true));
+    let facts = Ownership {
+        storage: Storage::Raw,
+        origin: Origin::RawOrShared,
+        field_invariant: false,
+        declared_owner: false,
+        manually_drop: false,
+    };
+    assert_eq!(Owning::check(false, || false, || (facts, false)), None);
+    assert_eq!(
+        Owning::check(false, || false, || (facts, true)),
+        Some(false)
+    );
 }

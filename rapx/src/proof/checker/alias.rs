@@ -9,7 +9,7 @@ use crate::proof::alias::{VmAliasResult, VmOriginKind, check_alias_vm};
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
-use crate::vm::state::VmExecutor;
+use crate::vm::state::{AllocId, VmExecutor, VmValue};
 use rustc_middle::{
     mir::{Operand, ProjectionElem, Rvalue, StatementKind},
     ty::TyKind,
@@ -112,16 +112,21 @@ impl PropertyChecker {
         let Some(alloc_id) = alloc_id else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if vm_state.allocation_is_dead(alloc_id) {
-            return CheckResult::Failed;
-        }
-        // `Owning(container.iter())` for_each: every element pointer is the
-        // sole owner of its pointee, so a pointer loaded from the container
-        // (whose provenance names the container allocation) is a valid owner.
-        if vm_state.content(alloc_id).element_facts.own_pointees {
-            return CheckResult::ProvedByRule;
-        }
-        let origin = vm_state.resolve_origin(&value);
+        CheckResult::from_evidence(Owning::check(
+            vm_state.allocation_is_dead(alloc_id),
+            || vm_state.content(alloc_id).element_facts.own_pointees,
+            || Self::ownership_evidence(vm_state, query, property, &value, alloc_id),
+        ))
+    }
+
+    fn ownership_evidence<'tcx>(
+        vm_state: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        value: &VmValue<'tcx>,
+        alloc_id: AllocId,
+    ) -> (Ownership, bool) {
+        let origin = vm_state.resolve_origin(value);
         let target_place = property.target_place();
         let arg_place = target_place
             .and_then(|place| match place.base {
@@ -210,7 +215,7 @@ impl PropertyChecker {
         );
         let typing_env = rustc_middle::ty::TypingEnv::non_body_analysis(vm_state.tcx, query.caller);
         let competing_owner = vm_state.local_allocations().any(|(local, _)| {
-            Owning::competing(
+            Owning::check_competing_owner(
                 local,
                 dest_local,
                 live.contains(&local),
@@ -247,7 +252,7 @@ impl PropertyChecker {
             declared_owner: matches_owning_precondition || declared_field_owner,
             manually_drop: crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee),
         };
-        CheckResult::from_evidence(Owning::check(facts, competing_owner))
+        (facts, competing_owner)
     }
 }
 

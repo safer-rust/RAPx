@@ -35,8 +35,8 @@ impl Logic for Concrete {
 fn init_checks_prefix_bounds_and_whole_object_evidence() {
     assert!(Init::prefix_len(&Concrete, &4, &3));
     assert!(!Init::prefix_len(&Concrete, &4, &5));
-    assert!(Init::whole(true, false, false));
-    assert!(!Init::whole(true, true, false));
+    assert!(Init::check_whole(true, false, false));
+    assert!(!Init::check_whole(true, true, false));
     assert_eq!(safety_tags::spec::PropertyKind::Init.predicate(), None);
 }
 
@@ -96,7 +96,7 @@ fn allocation_and_prefix_coverage_agree_for_unsigned_offsets() {
         for offset in [0, 1, 7, 8, u64::MAX] {
             for bytes in [0, 1, 8, u64::MAX] {
                 let fits = offset <= size && bytes <= size - offset;
-                assert_eq!(Allocated::covers_at(size, offset, bytes), fits);
+                assert_eq!(Allocated::check_extent(size, offset, bytes), fits);
                 let (size, offset, bytes) =
                     (i128::from(size), i128::from(offset), i128::from(bytes));
                 assert_eq!(
@@ -131,12 +131,12 @@ fn initialized_bytes_require_whole_elements() {
 
 #[test]
 fn typed_requires_matching_evidence() {
-    assert!(Typed::direct("u8", "u8", None, None));
-    assert!(Typed::direct("u8", "[u8]", Some("u8"), None));
-    assert!(Typed::direct("MaybeUninit<T>", "T", None, Some("T")));
-    assert!(!Typed::direct("MaybeUninit<T>", "T", None, None));
-    assert!(!Typed::direct("u8", "bool", None, Some("u8")));
-    assert!(!Typed::direct("u8", "[u16]", Some("u16"), None));
+    assert!(Typed::check_direct("u8", "u8", None, None));
+    assert!(Typed::check_direct("u8", "[u8]", Some("u8"), None));
+    assert!(Typed::check_direct("MaybeUninit<T>", "T", None, Some("T")));
+    assert!(!Typed::check_direct("MaybeUninit<T>", "T", None, None));
+    assert!(!Typed::check_direct("u8", "bool", None, Some("u8")));
+    assert!(!Typed::check_direct("u8", "[u16]", Some("u16"), None));
 }
 
 impl safety_tags::strings::ByteLogic for Concrete {
@@ -312,22 +312,22 @@ fn typed_writes_require_an_initialized_base_and_checked_extent() {
         for offset in [None, Some(0), Some(1)] {
             let evidence = Typed::written_at_base(initialized, offset, Some("T"));
             assert_eq!(
-                Typed::direct("MaybeUninit<T>", "T", None, evidence),
+                Typed::check_direct("MaybeUninit<T>", "T", None, evidence),
                 initialized && offset == Some(0)
             );
         }
     }
-    assert!(Allocated::covers_at(u64::MAX, u64::MAX - 1, 1));
-    assert!(!Allocated::covers_at(u64::MAX, u64::MAX - 1, 2));
+    assert!(Allocated::check_extent(u64::MAX, u64::MAX - 1, 1));
+    assert!(!Allocated::check_extent(u64::MAX, u64::MAX - 1, 2));
 }
 
 #[test]
 fn non_overlap_distinguishes_root_and_range_evidence() {
-    assert!(NonOverlap::distinct_roots(Some(1), Some(2)));
-    assert!(!NonOverlap::distinct_roots(Some(1), Some(1)));
-    assert!(!NonOverlap::distinct_roots(Some(1), None));
-    assert!(!NonOverlap::distinct_roots(None, Some(1)));
-    assert!(!NonOverlap::distinct_roots::<u32>(None, None));
+    assert!(NonOverlap::check_distinct_roots(Some(1), Some(2)));
+    assert!(!NonOverlap::check_distinct_roots(Some(1), Some(1)));
+    assert!(!NonOverlap::check_distinct_roots(Some(1), None));
+    assert!(!NonOverlap::check_distinct_roots(None, Some(1)));
+    assert!(!NonOverlap::check_distinct_roots::<u32>(None, None));
     let d = &Concrete;
     assert!(NonOverlap::regions(d, &0, &4, &2, &0));
     assert!(NonOverlap::index_overlap(d, (&0, Some(&4)), (&2, Some(&2))));
@@ -374,13 +374,13 @@ fn address_predicates_use_the_declared_comparison() {
 
 #[test]
 fn unknown_size_is_not_zero_or_dynamically_sized() {
-    assert_eq!(Size::keyword("sized", None, false), None);
-    assert_eq!(Size::keyword("sized", Some(0), false), Some(false));
-    assert_eq!(Size::keyword("sized", Some(1), false), Some(true));
-    assert_eq!(Size::keyword("unsized", None, false), None);
-    assert_eq!(Size::keyword("unsized", None, true), Some(true));
-    assert!(!Size::fits_fields(3, [None, Some(4)]));
-    assert!(Size::fits_fields(4, [None, Some(4)]));
+    assert_eq!(Size::check_keyword("sized", None, false), None);
+    assert_eq!(Size::check_keyword("sized", Some(0), false), Some(false));
+    assert_eq!(Size::check_keyword("sized", Some(1), false), Some(true));
+    assert_eq!(Size::check_keyword("unsized", None, false), None);
+    assert_eq!(Size::check_keyword("unsized", None, true), Some(true));
+    assert!(!Size::check_fields(3, [None, Some(4)]));
+    assert!(Size::check_fields(4, [None, Some(4)]));
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn c_string_range_evidence_matches_concrete_bytes() {
                 for start in 0..=6 {
                     for n in 0..=6 - start {
                         for request in [Exact(n), Payload(n), Prefix] {
-                            let Some(result) = ValidCString::evidence(
+                            let Some(result) = ValidCString::check_evidence(
                                 &Concrete,
                                 &start,
                                 &request,
@@ -422,15 +422,15 @@ fn c_string_range_evidence_matches_concrete_bytes() {
         }
     }
     assert_eq!(
-        ValidCString::evidence(&Concrete, &2, &Exact(2), &1, &Exact(3), |b| b),
+        ValidCString::check_evidence(&Concrete, &2, &Exact(2), &1, &Exact(3), |b| b),
         Some(true)
     );
     assert_eq!(
-        ValidCString::evidence(&Concrete, &1, &Payload(3), &1, &Exact(3), |b| b),
+        ValidCString::check_evidence(&Concrete, &1, &Payload(3), &1, &Exact(3), |b| b),
         Some(false)
     );
     assert_eq!(
-        ValidCString::evidence(&Concrete, &1, &Exact(3), &1, &Prefix, |b| b),
+        ValidCString::check_evidence(&Concrete, &1, &Exact(3), &1, &Prefix, |b| b),
         None
     );
 }
@@ -522,4 +522,208 @@ fn variants_and_numeric_conditions() {
     assert_eq!(ValidNum::all::<bool>([]), None);
     assert_eq!(ValidNum::all([true, false]), Some(false));
     assert_eq!(ValidNum::all([true, true]), Some(true));
+}
+
+#[test]
+fn storage_exceptions_do_not_establish_payload_initialization() {
+    assert!(Allocated::check_storage(
+        true,
+        || unreachable!(),
+        || unreachable!()
+    ));
+    assert!(Allocated::check_storage(false, || true, || unreachable!()));
+    assert!(Allocated::check_storage(false, || false, || true));
+    assert!(!Allocated::check_storage(false, || false, || false));
+    assert!(Init::check_storage(true, || unreachable!()));
+    assert!(Init::check_storage(false, || true));
+    assert!(!Init::check_storage(false, || false));
+    assert_eq!(
+        Init::check_maybe_uninit(|| true, || unreachable!()),
+        Some(true)
+    );
+    assert_eq!(Init::check_maybe_uninit(|| false, || true), Some(false));
+    assert_eq!(Init::check_maybe_uninit(|| false, || false), None);
+}
+
+#[test]
+fn payload_access_distinguishes_raw_writes_from_reads() {
+    use safety_tags::spec::PayloadAccess::{Read, Write};
+    let check = |written, access| Typed::check_maybe_uninit("T", Some("T"), written, access);
+    let unwritten = Read {
+        uninitialized: true,
+    };
+    assert_eq!(check(None, unwritten), Some(false));
+    assert_eq!(check(Some("T"), unwritten), None);
+    assert_eq!(
+        check(
+            None,
+            Read {
+                uninitialized: false
+            }
+        ),
+        None
+    );
+    assert_eq!(check(None, Write { raw_pointer: true }), Some(true));
+    assert_eq!(check(None, Write { raw_pointer: false }), None);
+    assert_eq!(
+        Typed::check_maybe_uninit("T", Some("U"), None, unwritten),
+        None
+    );
+    assert_eq!(
+        Typed::check_maybe_uninit("T", None, None, Write { raw_pointer: true }),
+        None
+    );
+}
+
+#[test]
+fn trusted_strings_require_live_storage_and_matching_byte_order() {
+    use safety_tags::spec::{ValidCString, ValidString};
+    use safety_tags::strings::CStrInput::{Exact, Prefix};
+    assert_eq!(
+        ValidString::check_range(true, true, || unreachable!()),
+        Some(false)
+    );
+    assert_eq!(
+        ValidString::check_range(false, false, || unreachable!()),
+        None
+    );
+    assert_eq!(ValidString::check_range(false, true, || false), None);
+    assert_eq!(ValidString::check_range(false, true, || true), Some(true));
+    let records = [(9, Prefix), (0, Exact(4))];
+    assert_eq!(
+        ValidCString::check_range(&Concrete, true, &0, &Prefix, &records, |_| unreachable!()),
+        Some(false)
+    );
+    let check = |input| ValidCString::check_range(&Concrete, false, &1, &input, &records, |b| b);
+    assert_eq!(check(Exact(3)), Some(true));
+    assert_eq!(check(Exact(2)), Some(false));
+    assert_eq!(
+        ValidCString::check_range(&Concrete, false, &1, &Prefix, &[], |b| b),
+        None
+    );
+}
+
+#[test]
+fn simd_mask_lanes_use_the_signed_or_unsigned_all_ones_value() {
+    use safety_tags::spec::ValidNum;
+    for all_ones in [-1, 255] {
+        for lane in -128..=255 {
+            assert_eq!(
+                ValidNum::mask_lane(&Concrete, &lane, &all_ones),
+                lane == 0 || lane == all_ones
+            );
+        }
+    }
+}
+
+fn typed_facts() -> safety_tags::spec::TypedFacts<'static, u8> {
+    safety_tags::spec::TypedFacts {
+        expected: 1,
+        sequence_element: None,
+        accepts_uninit: false,
+        initialized: false,
+        for_each: false,
+        allocated: true,
+        offset: Some(0),
+        extent: Some((4, 4)),
+        recorded: &|| false,
+        stored: &|| None,
+        field_initialized: &|_| None,
+        all_bits_valid: &|| false,
+        aligned: &|| unreachable!(),
+        sizes: &|| unreachable!(),
+    }
+}
+
+fn stored_type() -> safety_tags::spec::StoredType<u8> {
+    safety_tags::spec::StoredType {
+        ty: 2,
+        aggregate: false,
+        payload: None,
+        access: safety_tags::spec::PayloadAccess::Read {
+            uninitialized: false,
+        },
+        written: None,
+        pointer_target: None,
+        element_target: None,
+    }
+}
+
+#[test]
+fn typed_extent_precedes_both_exemptions_and_stored_evidence() {
+    use safety_tags::spec::TypedFacts;
+    for offset in [0, 1, u64::MAX] {
+        for accepts_uninit in [true, false] {
+            let facts = TypedFacts {
+                offset: Some(offset),
+                accepts_uninit,
+                recorded: &|| true,
+                stored: &|| unreachable!(),
+                ..typed_facts()
+            };
+            assert_eq!(Typed::check(facts), Some(offset == 0));
+        }
+    }
+}
+
+#[test]
+fn typed_fields_take_precedence_over_reinterpretation() {
+    use safety_tags::spec::TypedFacts;
+    for initialized in [false, true] {
+        let facts = TypedFacts {
+            stored: &|| Some(stored_type()),
+            field_initialized: &|ty| {
+                assert_eq!(ty, 2);
+                Some(initialized)
+            },
+            all_bits_valid: &|| unreachable!(),
+            ..typed_facts()
+        };
+        assert_eq!(Typed::check(facts), Some(initialized));
+    }
+    for aligned in [false, true] {
+        let facts = TypedFacts {
+            stored: &|| Some(stored_type()),
+            all_bits_valid: &|| true,
+            aligned: &|| aligned,
+            ..typed_facts()
+        };
+        assert_eq!(Typed::check(facts), Some(aligned));
+    }
+}
+
+#[test]
+fn typed_widths_can_refute_but_never_establish_type_validity() {
+    use safety_tags::spec::{StoredType, TypedFacts};
+    for (sizes, expected) in [
+        (None, None),
+        (Some((4, 4)), None),
+        (Some((4, 8)), Some(false)),
+        (Some((0, 0)), None),
+        (Some((4, 0)), None),
+    ] {
+        for tracked in [false, true] {
+            let facts = TypedFacts {
+                initialized: true,
+                stored: &|| {
+                    tracked.then(|| StoredType {
+                        aggregate: true,
+                        ..stored_type()
+                    })
+                },
+                sizes: &|| sizes,
+                ..typed_facts()
+            };
+            assert_eq!(Typed::check(facts), expected);
+        }
+    }
+    for for_each in [true, false] {
+        let facts = TypedFacts {
+            allocated: false,
+            initialized: true,
+            for_each,
+            ..typed_facts()
+        };
+        assert_eq!(Typed::check(facts), None);
+    }
 }

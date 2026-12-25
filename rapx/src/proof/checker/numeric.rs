@@ -11,6 +11,7 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::Operand;
+use safety_tags::spec::ValidNum;
 use z3::{
     SatResult, Solver, Tactic,
     ast::{Ast, Bool, Int},
@@ -85,7 +86,7 @@ impl PropertyChecker {
                 self.inject_int_range_axioms(vm_state, &solver, Some(query), &pred.lhs);
                 self.inject_int_range_axioms(vm_state, &solver, Some(query), &pred.rhs);
             }
-            disjuncts.push(safety_tags::spec::ValidNum::all(conjuncts)?);
+            disjuncts.push(ValidNum::all(conjuncts)?);
         }
         let parts: Vec<_> = disjuncts.iter().collect();
         let condition = Bool::or(&parts);
@@ -194,10 +195,7 @@ impl PropertyChecker {
             let Some(lane) = vm_state.field_value(place.local, &[0, index]) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            invalid.push(Bool::and(&[
-                &lane.z3_term.eq(&vm_state.int(0)).not(),
-                &lane.z3_term.eq(&all_ones).not(),
-            ]));
+            invalid.push(ValidNum::mask_lane(vm_state, &lane.z3_term, &all_ones).not());
         }
         let solver = Solver::new();
         vm_state.assert_all(&solver);

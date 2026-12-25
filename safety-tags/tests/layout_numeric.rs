@@ -54,26 +54,29 @@ fn bit_validity_is_directional() {
 #[test]
 fn aggregate_padding_includes_nested_and_trailing_bytes() {
     let byte = (Some(1), Some(true));
-    assert_eq!(NoPadding::fields(Some(2), [byte, byte]), Some(true));
-    assert_eq!(NoPadding::fields(Some(4), [byte, byte]), Some(false));
+    assert_eq!(NoPadding::check_fields(Some(2), [byte, byte]), Some(true));
+    assert_eq!(NoPadding::check_fields(Some(4), [byte, byte]), Some(false));
     assert_eq!(
-        NoPadding::fields(Some(4), [(Some(4), Some(false))]),
+        NoPadding::check_fields(Some(4), [(Some(4), Some(false))]),
         Some(false)
     );
-    assert_eq!(NoPadding::fields(None, [byte]), None);
-    assert_eq!(NoPadding::fields(Some(0), [(None, Some(true))]), None);
+    assert_eq!(NoPadding::check_fields(None, [byte]), None);
+    assert_eq!(NoPadding::check_fields(Some(0), [(None, Some(true))]), None);
     assert_eq!(
-        NoPadding::fields(Some(0), [(Some(u64::MAX), Some(true)), byte]),
+        NoPadding::check_fields(Some(0), [(Some(u64::MAX), Some(true)), byte]),
         None
     );
 }
 
 #[test]
 fn array_padding_depends_on_presence_of_elements() {
-    assert_eq!(NoPadding::array(Some(0), || unreachable!()), Some(true));
-    assert_eq!(NoPadding::array(Some(1), || Some(false)), Some(false));
-    assert_eq!(NoPadding::array(None, || Some(false)), None);
-    assert_eq!(NoPadding::array(None, || Some(true)), Some(true));
+    assert_eq!(
+        NoPadding::check_array(Some(0), || unreachable!()),
+        Some(true)
+    );
+    assert_eq!(NoPadding::check_array(Some(1), || Some(false)), Some(false));
+    assert_eq!(NoPadding::check_array(None, || Some(false)), None);
+    assert_eq!(NoPadding::check_array(None, || Some(true)), Some(true));
 }
 
 #[test]

@@ -86,21 +86,20 @@ pub(crate) fn no_raw_ptr_check<'tcx>(
 /// if any inherent method writes through a raw pointer — either a plain
 /// `*ptr = ...` write or an atomic update (`Atomic*` intrinsic).
 pub(crate) fn no_internal_mut_check<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CheckResult {
-    CheckResult::from_evidence(Some(NoInternalMut::check(
-        has_raw_ptr_writes(tcx, ty),
-        || has_atomic_ptr_updates(tcx, ty),
-    )))
+    CheckResult::from_evidence(NoInternalMut::check(has_raw_ptr_writes(tcx, ty), || {
+        has_atomic_ptr_updates(tcx, ty)
+    }))
 }
 
 /// Type-level `UniInternalMut` obligation check (no VM state required): `Proved`
 /// if the type writes through a raw pointer (plain or atomic) but does not
 /// implement `Clone` (which would copy the pointer and alias the pointee).
 pub(crate) fn uni_internal_mut_check<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CheckResult {
-    CheckResult::from_evidence(Some(UniInternalMut::check(
+    CheckResult::from_evidence(UniInternalMut::check(
         has_raw_ptr_writes(tcx, ty),
         || has_atomic_ptr_updates(tcx, ty),
         || type_implements_clone(tcx, ty),
-    )))
+    ))
 }
 
 /// Type-level `AtomicUpdate` obligation check (no VM state required): `Proved`

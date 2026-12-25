@@ -36,11 +36,12 @@ impl PropertyChecker {
         len: &Int,
         order: ByteOrder,
     ) -> CheckResult {
-        if vm_state.allocation_is_dead(alloc_id) {
-            return CheckResult::Failed;
-        }
-        if order == ByteOrder::Forward && vm_state.is_utf8_trusted(alloc_id, start, len) {
-            return CheckResult::ProvedByRule;
+        if let Some(result) = ValidString::check_range(
+            vm_state.allocation_is_dead(alloc_id),
+            order == ByteOrder::Forward,
+            || vm_state.is_utf8_trusted(alloc_id, start, len),
+        ) {
+            return CheckResult::from_evidence(result);
         }
         let (Some(start), Some(len)) = (
             Self::path_unique_u64(solver, start),

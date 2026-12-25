@@ -70,23 +70,17 @@ impl PropertyChecker {
         let allocation = value
             .provenance_alloc_id()
             .map(|id| vm_state.container_data_alloc(id, value.ty).unwrap_or(id));
-        if let Some(alloc_id) = allocation {
-            if vm_state.allocation_is_dead(alloc_id) {
-                return CheckResult::Failed;
-            }
-            for (base, known) in &vm_state.content(alloc_id).facts.cstr_trusted {
-                if let Some(valid) =
-                    ValidCString::evidence(vm_state, &start, &input, base, known, |cond| {
-                        vm_state.path_implies(&cond)
-                    })
-                {
-                    return if valid {
-                        CheckResult::ProvedByRule
-                    } else {
-                        CheckResult::Failed
-                    };
-                }
-            }
+        if let Some(id) = allocation
+            && let Some(valid) = ValidCString::check_range(
+                vm_state,
+                vm_state.allocation_is_dead(id),
+                &start,
+                &input,
+                &vm_state.content(id).facts.cstr_trusted,
+                |condition| vm_state.path_implies(&condition),
+            )
+        {
+            return CheckResult::from_evidence(valid);
         }
         let Some(offset) =
             Self::path_unique_u64(&solver, &start).and_then(|n| usize::try_from(n).ok())

@@ -1,4 +1,6 @@
 //! Built-in safety predicates, their call forms and verification rules.
+//! `check` and `check_*` methods interpret supplied facts. Formula builders
+//! use the host's logic. The host resolves types and proves symbolic conditions.
 //! `Pinned` and `Opened` require evidence beyond the numeric pointer or descriptor.
 //! The VM assumes `NonVolatile` because it does not model volatile access.
 
@@ -47,6 +49,7 @@ pub use in_bound::SliceSelection;
 pub use signature::{
     ArgKind, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
+pub use typed::{PayloadAccess, StoredType, TypedFacts};
 pub use write_access::WriteAccess;
 
 // Keep declarations in alphabetical order by public tag, including renamed kinds.
@@ -57,7 +60,7 @@ define_properties! {
     /// The address of `p` is a multiple of the alignment of `T`.
     Align(p: Target, T: Ty): Precond;
 
-    /// The pointee [outlives the specified lifetime](Alive::covers).
+    /// The pointee [outlives the specified lifetime](Alive::check_lifetime).
     Alive(p: Target): Precond;
     Alive(p: Target, lifetime: Lifetime): Precond;
 
@@ -109,7 +112,7 @@ define_properties! {
     NonVolatile(p: Target, T: Ty): Precond;
     NonVolatile(p: Target, T: Ty, n: Expr): Precond;
 
-    /// The type has [no internal or trailing padding](NoPadding::fields).
+    /// The type has [no internal or trailing padding](NoPadding::check_fields).
     NoPadding(T: Ty): Precond;
 
     /// The type contains no raw pointers.
@@ -151,7 +154,7 @@ define_properties! {
     /// The type implements the named trait.
     Trait(T: Ty, bound: Ident): Precond | Option;
 
-    /// Each selected value satisfies the type invariant of `T`. See [direct type evidence](Typed::direct).
+    /// Each selected value satisfies the type invariant of `T`. See [type checks](Typed::check).
     Typed(p: Target): Precond;
     Typed(p: Target, T: Ty, n: Expr = 1): Precond;
 

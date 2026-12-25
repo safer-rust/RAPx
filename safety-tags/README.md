@@ -230,7 +230,7 @@ to exclusive ends before the check. An exhausted inclusive iterator selects
 | Forward movement | `InBound::forward` | `base <= p && p + extent <= limit` |
 | Backward movement | `InBound::backward` | `base <= p - extent && p <= limit` |
 | Live allocation or recorded subrange | `Allocated::covers` | A nonnegative byte extent fits forward from the pointer. |
-| Concrete unsigned offset | `Allocated::covers_at` | Adding the extent to the offset succeeds and the end fits. |
+| Concrete unsigned offset | `Allocated::check_extent` | Adding the extent to the offset succeeds and the end fits. |
 
 RAPx supplies the direction, element layout, pointer provenance and allocation
 liveness. It handles zero-sized accesses and missing allocation facts before
@@ -357,23 +357,41 @@ the input is feasible and asks whether any matching result remains possible
 on this path. The returned address and length stay free of model bindings.
 An unresolved result can therefore remain `UNKNOWN`.
 
+## Using the rules in another verifier
+
+The verifier resolves operands, collects facts from its execution state and
+proves symbolic expressions. The property implementation decides how facts
+combine, which evidence takes precedence and when to query more facts.
+
+Use `check` for a primary verdict and `check_*` for a specific obligation.
+Formula builders and operand resolvers have descriptive names such as
+`InBound::range` and `ValidString::input`.
+
+Concrete checks that return `Option<bool>` use `Some(true)` for a
+successful check, `Some(false)` for a failed check and `None` for missing
+evidence. For a partial check, continue with the remaining obligations.
+A successful storage check alone does not establish bounds or initialization.
+
+| Operation | Rule | Evidence supplied by the verifier |
+| --- | --- | --- |
+| Access tracked storage | `Allocated::check_storage`, `Init::check_storage` | Storage liveness, slot type and parameter origin where applicable |
+| Return a live reference | `Alive::check_reference` | Return region, source region and outlives relation |
+| Access a typed value | `Typed::check` | `TypedFacts` with the requested type, byte extent and queries for storage, fields, alignment and sizes |
+| Inspect slot initialization | `Init::check_maybe_uninit` | Complete byte writes and unwritten origins |
+| Validate a byte range | `ValidString::check_range`, `ValidCString::check_range` | Liveness, byte order for UTF-8 or recorded contracts for C strings |
+| Reduce a SIMD mask | `ValidNum::mask_lane` | Lane value and the all-ones value in its integer representation |
+
+Formula builders use the caller's `Logic` implementation. For example,
+`ValidNum::mask_lane` yields a boolean for concrete integers or a constraint
+for symbolic integers. The host decides how to prove the constraint.
+
 ## Ownership evidence
 
-RAPx collects allocation facts and passes them to
-[Owning::check](src/spec/owning.rs).
-
-```rust,ignore
-pub fn check(facts: Ownership, competing_owner: bool) -> Option<bool> {
-    if competing_owner {
-        return Some(false);
-    }
-    (facts.declared_owner || facts.trusted_origin()).then_some(true)
-}
-```
-
-Here `Some(false)` records a competing owner. With no competing owner
-and no evidence of ownership, `None` leaves the decision open.
-Contract authors write `Owning(p)`.
+[Owning::check](src/spec/owning.rs) rejects dead allocations
+before consulting a container's element ownership contract. For ordinary
+live allocations its final callback supplies `(Ownership, competing_owner)`.
+A competing owner overrides a declaration. Without a competing owner or
+evidence of ownership, the result is `None`.
 
 A Rust method can query a solver through a callback. For example, RAPx
 supplies the overlap check to `Alias::check_borrow`, which combines the result
@@ -409,10 +427,13 @@ evidence, this rule can prove only a request for zero elements.
   assumptions and proof obligations share `Init::prefix_len`. The proof
   uses `Init::established` to require a matching typed prefix for a
   nonempty request.
-- `Typed::direct` accepts the stored type, the element type of a sequence
-  view or a matching write. `Typed::written_at_base` requires initialization
-  and a known zero offset. Concrete extents use `Allocated::covers_at`.
-- `NonOverlap::distinct_roots` requires two known and different allocation
+- `Typed::check` checks the concrete extent before consulting recorded facts.
+  A matching field with known initialization decides the check before any
+  reinterpretation. Equal sizes alone cannot establish type validity.
+  Unknown sizes remain unresolved. A mismatch of nonzero sizes can refute a
+  tracked access. A wrapper size alone cannot refute an untracked pointer.
+  Use `Typed::check_maybe_uninit` for the payload obligation alone.
+- `NonOverlap::check_distinct_roots` requires two known and different allocation
   roots. Otherwise `NonOverlap::regions` and `NonOverlap::elements` check
   memory ranges. Empty memory regions are disjoint. For slice indices,
   `NonOverlap::index_overlap` counts an empty range strictly inside another
@@ -425,7 +446,7 @@ interface and conversion from elements to bytes.
 ## Numeric and layout rules
 
 [Size::bytes](src/spec/size.rs) compares an exact layout with the requested byte count.
-`Size::fits_fields` rejects counts smaller than any known field.
+`Size::check_fields` rejects counts smaller than any known field.
 The historical `Size(T, sized)` spelling requires a known nonzero size.
 A zero-sized type can implement Rust's `Sized` trait. Missing layout information
 does not establish either zero size or dynamic sizing.
@@ -434,7 +455,7 @@ does not establish either zero size or dynamic sizing.
 their spelling. When the left operand is a range represented by its exclusive
 end, `index < capacity` becomes `end <= capacity`.
 
-`NoPadding::fields` and `NoPadding::array` check layouts supplied recursively
+`NoPadding::check_fields` and `NoPadding::check_array` check layouts supplied recursively
 by RAPx. [src/logic/layout.rs](src/logic/layout.rs) defines the representation evidence. An empty array contains no padding bytes.
 `ValidTransmute(T, U)` requires equal sizes and every valid representation of a
 single `T` to be valid for `U`. For example,
@@ -506,7 +527,7 @@ evidence only for the same forward byte range.
 
 - [Alive](src/spec/alive.rs) checks liveness. `Alive(p, 'a)` also requires the source lifetime
   to cover `'a`. The lifetime is independent of a value parameter named `a`.
-- `Owning::check` uses ownership evidence and `Owning::competing` identifies
+- `Owning::check` uses ownership evidence and `Owning::check_competing_owner` identifies
   other live owners of the same allocation.
 - `PtrFrom::matching_shares` matches the allocation root and owner type.
   `PtrFrom::check` checks transfer evidence for owner reconstruction.

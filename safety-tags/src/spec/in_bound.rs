@@ -27,6 +27,7 @@ impl InBound {
         d.less(i, len)
     }
 
+    /// Checked when a slice boundary may equal the length.
     pub fn prefix<D: Logic>(d: &D, end: &D::Int, len: &D::Int) -> D::Bool {
         d.at_most(end, len)
     }
@@ -36,6 +37,7 @@ impl InBound {
         d.at_most(start, end) & Self::prefix(d, end, len)
     }
 
+    /// Checked when an exclusive end must advance past the start.
     pub fn nonempty_range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
         d.less(start, end) & Self::prefix(d, end, len)
     }
@@ -51,6 +53,7 @@ impl InBound {
         d.at_most(base, p) & d.at_most(&d.add(p, extent), limit)
     }
 
+    /// Checked when moving a pointer toward the allocation base.
     pub fn backward<D: Logic>(
         d: &D,
         base: &D::Int,

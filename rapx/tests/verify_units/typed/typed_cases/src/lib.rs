@@ -199,11 +199,7 @@ pub fn unsound_branch_selects_untyped_source(good: &u32, bytes: &[u8; 4], choose
 
 // UNSOUND: the SCC may overwrite a typed source with byte storage.
 #[rapx::verify]
-pub fn unsound_scc_overwrites_with_untyped_source(
-    good: &u32,
-    bytes: &[u8; 4],
-    mut rounds: usize,
-) {
+pub fn unsound_scc_overwrites_with_untyped_source(good: &u32, bytes: &[u8; 4], mut rounds: usize) {
     let mut ptr = good as *const u32;
     while rounds > 0 {
         ptr = if rounds % 2 == 0 {
@@ -216,4 +212,44 @@ pub fn unsound_scc_overwrites_with_untyped_source(
     unsafe {
         require_typed_u32(ptr);
     }
+}
+
+// Use byte pointers so a cast to the expected type cannot supply layout evidence.
+#[rapx::requires(Typed(_ptr, char), kind = "precond")]
+unsafe fn require_char_field(_ptr: *const u8) {}
+
+#[repr(C)]
+pub struct Padded {
+    tag: u8,
+    value: char,
+}
+
+pub struct Reordered {
+    value: char,
+    tag: u64,
+}
+
+#[repr(C)]
+pub struct WithZst {
+    prefix: u32,
+    marker: (),
+    value: char,
+}
+
+#[rapx::verify]
+pub fn padded_field(value: &Padded) {
+    let ptr = (&raw const value.value).cast::<u8>();
+    unsafe { require_char_field(ptr) }
+}
+
+#[rapx::verify]
+pub fn reordered_field(value: &Reordered) {
+    let ptr = (&raw const value.value).cast::<u8>();
+    unsafe { require_char_field(ptr) }
+}
+
+#[rapx::verify]
+pub fn field_after_zst(value: &WithZst) {
+    let ptr = (&raw const value.value).cast::<u8>();
+    unsafe { require_char_field(ptr) }
 }

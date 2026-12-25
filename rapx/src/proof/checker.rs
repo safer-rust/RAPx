@@ -1,4 +1,6 @@
 //! Property checks for the symbolic VM.
+//! Resolve contract operands, collect MIR and VM facts, and discharge symbolic
+//! formulas. Keep reusable decisions over those facts in `safety_tags::spec`.
 
 use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
 use crate::proof::cache::PropertyCache;
@@ -63,7 +65,7 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         Alive => PropertyChecker::check_alive,
         NonOverlap => PropertyChecker::check_non_overlap,
         NonVolatile => {
-            |_, _, _, _| CheckResult::from_evidence(Some(safety_tags::spec::NonVolatile::ASSUMED))
+            |_, _, _, _| CheckResult::from_evidence(safety_tags::spec::NonVolatile::ASSUMED)
         }
         Opened => PropertyChecker::check_opened,
         Pinned => PropertyChecker::check_pinned,

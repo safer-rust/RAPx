@@ -129,6 +129,11 @@ mod tests {
     }
 }
 
+fn has_parameter_origin<'tcx>(vm: &VmExecutor<'tcx>, value: &VmValue<'tcx>) -> bool {
+    vm.resolve_origin(value)
+        .is_some_and(|origin| (1..=vm.frame_body().arg_count).contains(&origin.local.as_usize()))
+}
+
 impl PropertyChecker {
     // The VM has no descriptor table or temporal pin history. Only reject
     // provably invalid operands, retaining Unknown for missing evidence.
@@ -146,7 +151,7 @@ impl PropertyChecker {
             });
         evidence.map_or(
             CheckResult::Unknown(UnknownReason::UnsupportedProperty),
-            |ok| CheckResult::from_evidence(Some(ok)),
+            CheckResult::from_evidence,
         )
     }
 
@@ -164,7 +169,7 @@ impl PropertyChecker {
             });
         evidence.map_or(
             CheckResult::Unknown(UnknownReason::UnsupportedProperty),
-            |ok| CheckResult::from_evidence(Some(ok)),
+            CheckResult::from_evidence,
         )
     }
 
@@ -569,16 +574,12 @@ impl PropertyChecker {
         };
 
         let storage_live = vm_state.alive(alloc_id);
-        if !storage_live {
-            if !vm_state.is_maybe_uninit_ptr(&value, alloc_id) {
-                let is_param_ref = vm_state.resolve_origin(&value).is_some_and(|origin| {
-                    origin.local.as_usize() <= vm_state.frame_body().arg_count
-                        && origin.local != Local::from_usize(0)
-                });
-                if !is_param_ref {
-                    return CheckResult::Failed;
-                }
-            }
+        if !Allocated::check_storage(
+            storage_live,
+            || vm_state.is_maybe_uninit_ptr(&value, alloc_id),
+            || has_parameter_origin(vm_state, &value),
+        ) {
+            return CheckResult::Failed;
         }
 
         if let Some(required_ty) = required_ty.map(|ty| {
@@ -686,7 +687,7 @@ impl PropertyChecker {
             vm_state.size(alloc_id).and_then(Int::as_u64),
             access.as_u64(),
         ) {
-            if !Allocated::covers_at(size_val, off, access_val) {
+            if !Allocated::check_extent(size_val, off, access_val) {
                 return CheckResult::Failed;
             }
             return CheckResult::ProvedByRule;
@@ -773,31 +774,36 @@ impl PropertyChecker {
 
         if Self::ty_is_maybe_uninit(value.ty)
             && let Some(Operand::Copy(place) | Operand::Move(place)) = query.args.first()
-            && let Some(id) = vm_state.local_alloc_id(place.local)
-            && let TyKind::Adt(_, args) = value.ty.kind()
-            && let Some(inner_ty) = args
-                .first()
-                .and_then(|arg| arg.as_type())
-                .map(|ty| vm_state.instantiate_callsite_ty(query, ty))
-            && requested_ty == Some(inner_ty)
         {
-            let size = vm_state.size_of_ty(inner_ty) as usize;
-            if size > 0 && size <= 4096 && (0..size).all(|offset| vm_state.is_byte_init(id, offset))
-            {
-                return CheckResult::ProvedByRule;
+            let all_bytes_written = || {
+                let Some(id) = vm_state.local_alloc_id(place.local) else {
+                    return false;
+                };
+                let TyKind::Adt(_, args) = value.ty.kind() else {
+                    return false;
+                };
+                let Some(inner) = args.first().and_then(|arg| arg.as_type()) else {
+                    return false;
+                };
+                let ty = vm_state.instantiate_callsite_ty(query, inner);
+                if requested_ty != Some(ty) {
+                    return false;
+                }
+                let size = vm_state.size_of_ty(ty) as usize;
+                (1..=4096).contains(&size)
+                    && (0..size).all(|offset| vm_state.is_byte_init(id, offset))
+            };
+            let unwritten_origin = || {
+                self.trace_alloc_ids(vm_state, place.local)
+                    .iter()
+                    .any(|id| {
+                        let facts = &vm_state.content(*id).facts;
+                        facts.inner_uninit && facts.written_pointee_ty.is_none()
+                    })
+            };
+            if let Some(result) = Init::check_maybe_uninit(all_bytes_written, unwritten_origin) {
+                return CheckResult::from_evidence(result);
             }
-        }
-        if Self::ty_is_maybe_uninit(value.ty)
-            && let Some(Operand::Copy(place) | Operand::Move(place)) = query.args.first()
-            && self
-                .trace_alloc_ids(vm_state, place.local)
-                .iter()
-                .any(|id| {
-                    vm_state.content(*id).facts.inner_uninit
-                        && vm_state.content(*id).facts.written_pointee_ty.is_none()
-                })
-        {
-            return CheckResult::Failed;
         }
         if let Some(id) = vm_state.allocation(&value) {
             rap_debug!(
@@ -806,15 +812,10 @@ impl PropertyChecker {
                 vm_state.content(id).facts.init,
                 access.as_u64()
             );
-            if !vm_state.alive(id) {
-                // `assume_init_drop` (and other MaybeUninit drop/read ops)
-                // legitimately consume an initialized element from storage that
-                // may be going out of scope; the `Init` requirement concerns
-                // whether the element was written, not whether the allocation is
-                // still live. Mirror the `check_allocated` exception.
-                if !vm_state.is_maybe_uninit_ptr(&value, id) {
-                    return CheckResult::Failed;
-                }
+            if !Init::check_storage(vm_state.alive(id), || {
+                vm_state.is_maybe_uninit_ptr(&value, id)
+            }) {
+                return CheckResult::Failed;
             }
             if let Some(prov) = &value.provenance {
                 if let Some(ty) = requested_ty {
@@ -839,7 +840,7 @@ impl PropertyChecker {
                 .is_some_and(Self::ty_is_maybe_uninit);
             if backing_maybe_uninit
                 && let Some(prov) = &value.provenance
-                && Init::written_object(
+                && Init::check_written_object(
                     prov.offset.simplify().as_u64(),
                     vm_state.content(id).facts.written_pointee_ty,
                     requested_ty.or_else(|| mir_utils::pointee_ty(value.ty)),
@@ -870,7 +871,7 @@ impl PropertyChecker {
                     return CheckResult::ProvedByRule;
                 }
             }
-            if Init::whole(
+            if Init::check_whole(
                 vm_state.content(id).facts.init,
                 backing_maybe_uninit,
                 requires_field_evidence,
@@ -1041,14 +1042,7 @@ impl PropertyChecker {
         };
 
         if !vm_state.alive(id) {
-            if let Some(origin) = vm_state.resolve_origin(&value) {
-                let is_param = origin.local.as_usize() <= vm_state.frame_body().arg_count
-                    && origin.local != Local::from_usize(0);
-                if is_param {
-                    return CheckResult::ProvedByRule;
-                }
-            }
-            return CheckResult::Failed;
+            return CheckResult::from_evidence(has_parameter_origin(vm_state, &value));
         }
 
         // Classify by the value's type: `resolve_origin` can classify a raw
@@ -1087,7 +1081,7 @@ impl PropertyChecker {
                                 vm_state.frame_body().local_decls[local].ty,
                             ) == Some(root_id)
                     });
-                    return CheckResult::from_evidence(Alive::static_heap(owned_here));
+                    return CheckResult::from_evidence(Alive::check_static_heap(owned_here));
                 }
                 if value.facts.non_null
                     && value
@@ -1103,7 +1097,7 @@ impl PropertyChecker {
                 return self.smt_check(&solver, &vm_state.alloc(root_id).base.eq(&vm_state.int(0)));
             }
             if !root.dead && (root.liveness.is_some() || !root.is_raw_storage()) {
-                return CheckResult::from_evidence(Alive::covers(
+                return CheckResult::from_evidence(Alive::check_lifetime(
                     root.liveness,
                     check_region,
                     outlives,
@@ -1128,7 +1122,7 @@ impl PropertyChecker {
                         && vm_state.container_data_alloc(header, body.local_decls[local].ty)
                             == Some(root_id)
                 });
-            return CheckResult::from_evidence(Alive::external(
+            return CheckResult::from_evidence(Alive::check_external(
                 matches_live_reference,
                 matches_live_owner,
                 || vm_state.resolve_origin(&value).is_some(),
@@ -1137,13 +1131,11 @@ impl PropertyChecker {
 
         // A returned reference is used after the function returns, so its memory
         // must be live for the region that the signature gives it.
-        if let Some(required) = returned_region(vm_state, query, property)
-            && let Some(source) = vm_state.source_region(id)
-            && !outlives(source, required)
-        {
-            return CheckResult::Failed;
-        }
-        CheckResult::ProvedByRule
+        CheckResult::from_evidence(Alive::check_reference(
+            returned_region(vm_state, query, property),
+            || vm_state.source_region(id),
+            outlives,
+        ))
     }
 }
 

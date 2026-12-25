@@ -3,22 +3,26 @@ use crate::formula::Logic;
 use crate::strings::{CStrInput, CStrMode};
 
 impl ValidCString {
-    /// A suffix of an exact C string must include its final NUL.
-    pub fn suffix<D: Logic>(d: &D, base: &D::Int, start: &D::Int, end: &D::Int) -> D::Bool {
-        d.at_most(base, start) & d.less(start, end)
-    }
-
-    pub fn exact_end<D: Logic>(d: &D, start: &D::Int, n: &D::Int, end: &D::Int) -> D::Bool {
-        d.equal(&d.add(start, n), end)
-    }
-
-    pub fn payload_before_nul<D: Logic>(
+    /// Checked before scanning a tracked byte range. A dead allocation fails.
+    /// Use the first decisive contract in recording order. If no contract
+    /// applies, the caller can continue with byte evidence.
+    pub fn check_range<D: Logic>(
         d: &D,
+        dead: bool,
         start: &D::Int,
-        n: &D::Int,
-        end: &D::Int,
-    ) -> D::Bool {
-        d.at_most(&d.zero(), n) & d.less(&d.add(start, n), end)
+        requested: &CStrInput<D::Int>,
+        recorded: &[(D::Int, CStrInput<D::Int>)],
+        implies: impl Fn(D::Bool) -> bool,
+    ) -> Option<bool>
+    where
+        D::Bool: Clone + std::ops::Not<Output = D::Bool>,
+    {
+        if dead {
+            return Some(false);
+        }
+        recorded.iter().find_map(|(base, known)| {
+            Self::check_evidence(d, start, requested, base, known, &implies)
+        })
     }
 
     /// An unresolved length must never become a pointer scan.
@@ -60,7 +64,7 @@ impl ValidCString {
 
     /// Reuse evidence in the same live allocation. Every suffix of an
     /// exact string ends at its unique NUL. A scan supplies no length.
-    pub fn evidence<D: Logic>(
+    pub fn check_evidence<D: Logic>(
         d: &D,
         start: &D::Int,
         requested: &CStrInput<D::Int>,
@@ -83,13 +87,14 @@ impl ValidCString {
             }
             Exact(size) => {
                 let end = d.add(base, size);
-                if !implies(Self::suffix(d, base, start, &end)) {
+                // A suffix must start in the known range and include its NUL.
+                if !implies(d.at_most(base, start) & d.less(start, &end)) {
                     return None;
                 }
                 let condition = match requested {
                     Prefix => return Some(true),
-                    Exact(n) => Self::exact_end(d, start, n, &end),
-                    Payload(n) => Self::payload_before_nul(d, start, n, &end),
+                    Exact(n) => d.equal(&d.add(start, n), &end),
+                    Payload(n) => d.at_most(&d.zero(), n) & d.less(&d.add(start, n), &end),
                 };
                 if implies(condition.clone()) {
                     Some(true)

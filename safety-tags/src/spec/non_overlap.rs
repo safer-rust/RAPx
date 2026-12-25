@@ -2,6 +2,7 @@ use super::NonOverlap;
 use crate::formula::{Logic, byte_len};
 
 impl NonOverlap {
+    /// Checked when two byte ranges must be disjoint. Empty ranges never overlap.
     pub fn regions<D: Logic>(
         d: &D,
         left: &D::Int,
@@ -17,7 +18,7 @@ impl NonOverlap {
 
     /// Different known root allocations are disjoint. An unknown root or two
     /// views of the same root require a range proof.
-    pub fn distinct_roots<T: Eq>(left: Option<T>, right: Option<T>) -> bool {
+    pub fn check_distinct_roots<T: Eq>(left: Option<T>, right: Option<T>) -> bool {
         matches!((left, right), (Some(a), Some(b)) if a != b)
     }
 

@@ -514,7 +514,7 @@ impl PropertyChecker {
         };
         // The provenance shortcut requires two known root allocations.
         // Distinct views of one allocation can still overlap.
-        if NonOverlap::distinct_roots(
+        if NonOverlap::check_distinct_roots(
             v1.provenance_alloc_id().map(|id| vm_state.root_alloc(id)),
             v2.provenance_alloc_id().map(|id| vm_state.root_alloc(id)),
         ) {

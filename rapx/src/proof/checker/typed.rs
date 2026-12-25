@@ -4,21 +4,65 @@
 //! offset) against the expected type; `Size` checks `sized`/`unsized`/exact
 //! size assertions.
 
+use super::util::maybe_uninit_inner;
 use crate::analysis::dataflow::call_write;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{PlaceBase, Property, PropertyArg};
 use crate::def_ids::lang_api::{self, LangItem};
-use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
+use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
-use safety_tags::spec::{Allocated, Size, Typed};
+use safety_tags::spec::{PayloadAccess, Size, StoredType, Typed, TypedFacts};
 use z3::{SatResult, Solver, ast::Ast};
 
 use super::PropertyChecker;
+
+/// Recover a field selected directly in MIR when a generic aggregate has no
+/// concrete layout. Follow only borrows in the call block, never pointer casts
+/// or arithmetic. A pointer's declared target type alone is insufficient.
+fn projected_field_type<'tcx>(
+    vm: &VmExecutor<'tcx>,
+    query: &QueryContext<'tcx>,
+    property: &Property<'tcx>,
+    stored: Ty<'tcx>,
+) -> Option<Ty<'tcx>> {
+    query.callee?;
+    let target = property.target_place()?;
+    let PlaceBase::Arg(index) = target.base else {
+        return None;
+    };
+    if !target.projections.is_empty() {
+        return None;
+    }
+    let mut local = query.args.get(index)?.place()?.as_local()?;
+    let body = vm.frame_body();
+    for statement in body.basic_blocks[query.block].statements.iter().rev() {
+        let StatementKind::Assign(assignment) = &statement.kind else {
+            continue;
+        };
+        let (dest, rvalue) = &**assignment;
+        if dest.local != local {
+            continue;
+        }
+        dest.as_local()?;
+        let (Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place)) = rvalue else {
+            return None;
+        };
+        match place.projection.as_ref() {
+            [ProjectionElem::Deref] => local = place.local,
+            [ProjectionElem::Deref, ProjectionElem::Field(_, field_ty)] => {
+                let parent = mir_utils::pointee_ty(body.local_decls[place.local].ty)?;
+                return (parent == stored).then_some(*field_ty);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
 
 impl PropertyChecker {
     pub(super) fn check_typed<'tcx>(
@@ -34,227 +78,141 @@ impl PropertyChecker {
             TyKind::RawPtr(inner, _) | TyKind::Ref(_, inner, _) => *inner,
             _ => value.ty,
         };
-        // Checker-level count: the accessed range `size_of(T) * count` must lie
-        // within the allocation (a missing `count` defaults to `1`).
-        if let Some(alloc_id) = value.provenance_alloc_id() {
+        let allocation = value.provenance_alloc_id();
+        let offset = value
+            .provenance
+            .as_ref()
+            .and_then(|prov| prov.offset.simplify().as_u64());
+        let (extent, single) = if let Some(id) = allocation {
             let Some((ty, count)) = self.memory_access(vm_state, query, property) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
-            let access = vm_state.access_bytes(&value, ty, count);
-            let size = vm_state.allocation_size(alloc_id);
-            if let (Some(off), Some(size_val), Some(access_val)) = (
-                value
-                    .provenance
-                    .as_ref()
-                    .and_then(|p| p.offset.simplify().as_u64()),
-                size.as_u64(),
-                access.as_u64(),
-            ) {
-                if !Allocated::covers_at(size_val, off, access_val) {
-                    return CheckResult::Failed;
-                }
-            }
-        }
-        let expected = property.try_type_arg_at(1).or(Some(value_elem_ty));
+            let single = count.simplify().as_u64() == Some(1);
+            let bytes = vm_state.access_bytes(&value, ty, count);
+            (
+                vm_state.allocation_size(id).as_u64().zip(bytes.as_u64()),
+                single,
+            )
+        } else {
+            (None, false)
+        };
+        let expected = property.try_type_arg_at(1).unwrap_or(value_elem_ty);
         let is_write_target =
             call_write::write_target_arg(vm_state.tcx, query.callee).is_some_and(|arg| {
                 property
                     .target_place()
                     .is_some_and(|place| place.base == PlaceBase::Arg(arg))
             });
-        if let Some(expected_ty) = expected {
-            let expected_ty = vm_state.instantiate_callsite_ty(query, expected_ty);
+        let expected_ty = vm_state.instantiate_callsite_ty(query, expected);
 
-            // `MaybeUninit<T>` (and slices/arrays of it) carries no validity
-            // invariant: any byte pattern is a valid `MaybeUninit<T>`.  A byte
-            // buffer reinterpreted as `[MaybeUninit<T>]` (e.g. the slice handed
-            // to `Box::from_raw_in` by `RawVec::into_box`) is therefore always
-            // "typed" — alignment/size are discharged by the separate
-            // `Align`/`Allocated` facts.
-            if Self::ty_is_maybe_uninit(expected_ty) {
-                return CheckResult::ProvedByRule;
+        let stored = || {
+            let id = allocation?;
+            let ty = vm_state.alloc(id).element_ty.as_ty()?;
+            let stored_ty = self.resolve_ty_params(vm_state, query, ty);
+            let ty = if matches!(stored_ty.kind(), TyKind::Param(_)) {
+                vm_state.instantiate_callsite_ty(query, stored_ty)
+            } else {
+                stored_ty
+            };
+            let content = vm_state.content(id);
+            let written = content.facts.written_pointee_ty;
+            // Reads describe the stored slot. Writes use the instantiated target.
+            let (slot, access) = if is_write_target {
+                (
+                    ty,
+                    PayloadAccess::Write {
+                        raw_pointer: matches!(value.ty.kind(), TyKind::RawPtr(..)),
+                    },
+                )
+            } else {
+                (
+                    stored_ty,
+                    PayloadAccess::Read {
+                        uninitialized: content.facts.inner_uninit,
+                    },
+                )
+            };
+            Some(StoredType {
+                ty,
+                aggregate: matches!(ty.kind(), TyKind::Adt(..)),
+                payload: maybe_uninit_inner(slot),
+                access,
+                written,
+                pointer_target: match ty.kind_ref() {
+                    TyKind::RawPtr(inner, _) => Some(*inner),
+                    _ => None,
+                },
+                element_target: content.element_facts.target_ty,
+            })
+        };
+        let field_initialized = |ty: Ty<'tcx>| {
+            let TyKind::Adt(def, args) = ty.kind() else {
+                return None;
+            };
+            if def.is_enum() {
+                return None;
             }
-
-            if let Some(alloc_id) = value.provenance_alloc_id() {
-                if property.args().len() <= 2
-                    && value.provenance.as_ref().is_some_and(|prov| {
-                        vm_state
-                            .content(alloc_id)
-                            .typed_facts
-                            .contains(&(prov.offset.clone(), expected_ty))
-                    })
+            let Some(layout) = mir_utils::layout_of_ty(vm_state.tcx, query.caller, ty) else {
+                return (single
+                    && def.is_struct()
+                    && projected_field_type(vm_state, query, property, ty) == Some(expected_ty))
+                .then_some(value.facts.init);
+            };
+            let offset = offset?;
+            for (i, field) in def.non_enum_variant().fields.iter().enumerate() {
+                if layout.fields.offset(i).bytes() != offset {
+                    continue;
+                }
+                let field_ty = mir_utils::field_ty(vm_state.tcx, field, args);
+                if field_ty == expected_ty {
+                    return Some(value.facts.init);
+                }
+                if let TyKind::Adt(wrapper, args) = field_ty.kind()
+                    && !wrapper.is_enum()
+                    && (lang_api::matches(vm_state.tcx, wrapper.did(), LangItem::ManuallyDrop)
+                        || lang_api::matches(vm_state.tcx, wrapper.did(), LangItem::UnsafeCell))
+                    && args.first().and_then(|arg| arg.as_type()) == Some(expected_ty)
                 {
-                    return CheckResult::ProvedByRule;
-                }
-                let alloc = vm_state.alloc(alloc_id);
-                if let Some(mut elem_ty) = alloc.element_ty.as_ty() {
-                    elem_ty = self.resolve_ty_params(vm_state, query, elem_ty);
-                    if let TyKind::Adt(def, args) = elem_ty.kind()
-                        && type_ids::is_maybe_uninit_type(def.did())
-                        && args.first().and_then(|arg| arg.as_type()) == Some(expected_ty)
-                        && vm_state.content(alloc_id).facts.inner_uninit
-                        && vm_state.content(alloc_id).facts.written_pointee_ty != Some(expected_ty)
-                        && !is_write_target
-                    {
-                        return CheckResult::Failed;
-                    }
-                    if matches!(elem_ty.kind(), TyKind::Param(_)) {
-                        let resolved = vm_state.instantiate_callsite_ty(query, elem_ty);
-                        if resolved != elem_ty {
-                            elem_ty = resolved;
-                        }
-                    }
-                    let initialized_write = Typed::written_at_base(
-                        value.facts.init,
-                        value
-                            .provenance
-                            .as_ref()
-                            .and_then(|prov| prov.offset.simplify().as_u64()),
-                        vm_state.content(alloc_id).facts.written_pointee_ty,
-                    );
-                    let sequence_element = match expected_ty.kind_ref() {
-                        TyKind::Slice(e) | TyKind::Array(e, _) => Some(*e),
-                        _ => None,
-                    };
-                    if Typed::direct(elem_ty, expected_ty, sequence_element, initialized_write) {
-                        return CheckResult::ProvedByRule;
-                    }
-                    if let TyKind::Adt(adt_def, substs) = elem_ty.kind()
-                        && type_ids::is_maybe_uninit_type(adt_def.did())
-                        && matches!(value.ty.kind(), TyKind::RawPtr(..))
-                        && let Some(inner) = substs.first().and_then(|s| s.as_type())
-                        && inner == expected_ty
-                        && is_write_target
-                    {
-                        return CheckResult::ProvedByRule;
-                    }
-                    if let TyKind::Adt(adt_def, substs) = elem_ty.kind()
-                        && !adt_def.is_enum()
-                    {
-                        let off_u64 = value
-                            .provenance
-                            .as_ref()
-                            .and_then(|p| p.offset.simplify().as_u64());
-                        let variant = adt_def.non_enum_variant();
-                        let mut accum: u64 = 0;
-                        for (i, field_def) in variant.fields.iter().enumerate() {
-                            let field_off = vm_state.field_offset_in_bytes(elem_ty, i);
-                            if i > 0 && field_off == 0 {
-                                accum = 0;
-                            }
-                            let field_ty: Ty<'tcx> =
-                                mir_utils::field_ty(vm_state.tcx, field_def, substs);
-                            if field_ty == expected_ty {
-                                if off_u64 == Some(accum) {
-                                    if value.facts.init {
-                                        return CheckResult::ProvedByRule;
-                                    }
-                                    return CheckResult::Failed;
-                                }
-                            } else if off_u64 == Some(accum) {
-                                if let TyKind::Adt(wrap_adt, wrap_substs) = field_ty.kind()
-                                    && !wrap_adt.is_enum()
-                                    && (lang_api::matches(
-                                        vm_state.tcx,
-                                        wrap_adt.did(),
-                                        LangItem::ManuallyDrop,
-                                    ) || lang_api::matches(
-                                        vm_state.tcx,
-                                        wrap_adt.did(),
-                                        LangItem::UnsafeCell,
-                                    ))
-                                    && wrap_substs.first().and_then(|s| s.as_type())
-                                        == Some(expected_ty)
-                                {
-                                    if vm_state.content(alloc_id).facts.init {
-                                        return CheckResult::ProvedByRule;
-                                    }
-                                    return CheckResult::Failed;
-                                }
-                            }
-                            accum += vm_state.size_of_ty(field_ty).max(1);
-                        }
-                    }
-                    if property.for_each().is_some()
-                        && let TyKind::RawPtr(inner, _) = elem_ty.kind_ref()
-                        && *inner == expected_ty
-                    {
-                        return CheckResult::ProvedByRule;
-                    }
-                    // A single pointer loaded from a container whose
-                    // `Typed(container.iter(), T)` invariant established the
-                    // element target type (`let cur = buckets[i]`). The fact comes
-                    // from the invariant, so this does not bless dangling pointers
-                    // in containers that carry no such invariant.
-                    if let Some(target) = vm_state.content(alloc_id).element_facts.target_ty
-                        && target == expected_ty
-                    {
-                        return CheckResult::ProvedByRule;
-                    }
-                    // Transmute to an all-bit-valid destination type
-                    // (integers, floats, raw pointers): any byte pattern is
-                    // a valid value, so a reinterpretation from a
-                    // differently-typed allocation is sound (e.g. memchr
-                    // reads `[u8]` as `usize`).  This is only sound when the
-                    // pointer is also correctly aligned to the destination
-                    // type: a raw `*const u8 as *const u32` cast over
-                    // align-1 storage is misaligned and must stay UNSOUND.
-                    if Self::all_bit_patterns_valid(expected_ty) {
-                        let expected_align = vm_state.align_of_ty(expected_ty).max(1);
-                        if Self::value_aligned_to(vm_state, &value, expected_align) {
-                            return CheckResult::ProvedByRule;
-                        }
-                    }
-                    if !matches!(elem_ty.kind(), TyKind::Adt(..)) {
-                        return CheckResult::Failed;
-                    }
-                    if !value.facts.init {
-                        return CheckResult::Failed;
-                    }
+                    return Some(vm_state.content(allocation?).facts.init);
                 }
             }
-
-            if value.facts.init
-                && vm_state.size_of_ty(value_elem_ty) > 0
-                && vm_state.size_of_ty(expected_ty) > 0
-                && vm_state.size_of_ty(value_elem_ty) == vm_state.size_of_ty(expected_ty)
-            {
-                return CheckResult::ProvedByRule;
-            }
-
-            // For ForEach (for_each) properties, the invariant applies to
-            // individual elements loaded from a container. The VM may not track
-            // provenance through memory loads from heap allocations. When sizes
-            // match, trust the type.
-            if property.for_each().is_some()
-                && vm_state.size_of_ty(value_elem_ty) > 0
-                && vm_state.size_of_ty(expected_ty) > 0
-                && vm_state.size_of_ty(value_elem_ty) == vm_state.size_of_ty(expected_ty)
-            {
-                return CheckResult::ProvedByRule;
-            }
-
-            // When we have provenance but the element type doesn't match and
-            // sizes match, assume the type is correct. This handles pointers
-            // loaded from container elements where individual provenance is lost.
-            let vs = vm_state.size_of_ty(value_elem_ty);
-            let es = vm_state.size_of_ty(expected_ty);
-            if let Some(alloc_id) = value.provenance_alloc_id()
-                && vs == es
-                && vm_state.alloc(alloc_id).element_ty.as_ty().is_some()
-            {
-                return CheckResult::ProvedByRule;
-            }
-
-            // Without a backing allocation, a wrapper's size cannot disprove the pointee type.
-            if value.provenance_alloc_id().is_none() {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            }
-            if vs > 0 && es > 0 && vs != es {
-                return CheckResult::Failed;
-            }
-        }
-        CheckResult::Unknown(UnknownReason::Unimplemented)
+            None
+        };
+        CheckResult::from_evidence(Typed::check(TypedFacts {
+            expected: expected_ty,
+            sequence_element: match expected_ty.kind_ref() {
+                TyKind::Slice(e) | TyKind::Array(e, _) => Some(*e),
+                _ => None,
+            },
+            accepts_uninit: Self::ty_is_maybe_uninit(expected_ty),
+            initialized: value.facts.init,
+            for_each: property.for_each().is_some(),
+            allocated: allocation.is_some(),
+            offset,
+            extent,
+            recorded: &|| {
+                property.args().len() <= 2
+                    && allocation.is_some_and(|id| {
+                        value.provenance.as_ref().is_some_and(|prov| {
+                            vm_state
+                                .content(id)
+                                .typed_facts
+                                .contains(&(prov.offset.clone(), expected_ty))
+                        })
+                    })
+            },
+            stored: &stored,
+            field_initialized: &field_initialized,
+            all_bits_valid: &|| Self::all_bit_patterns_valid(expected_ty),
+            aligned: &|| {
+                Self::value_aligned_to(vm_state, &value, vm_state.align_of_ty(expected_ty).max(1))
+            },
+            sizes: &|| {
+                vm_state
+                    .known_size_of_ty(value_elem_ty)
+                    .zip(vm_state.known_size_of_ty(expected_ty))
+            },
+        }))
     }
 
     pub(super) fn ty_is_maybe_uninit(ty: Ty<'_>) -> bool {
@@ -286,7 +244,7 @@ impl PropertyChecker {
                     resolved_ty.kind(),
                     TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
                 );
-                match Size::keyword(id, bytes, dynamic) {
+                match Size::check_keyword(id, bytes, dynamic) {
                     Some(true) => CheckResult::ProvedByRule,
                     Some(false) => CheckResult::Failed,
                     None => CheckResult::Unknown(UnknownReason::Unimplemented),
@@ -302,7 +260,7 @@ impl PropertyChecker {
                     && adt.is_struct()
                     && let Some(bytes) = expected.simplify().as_u64()
                     && vm_state.known_size_of_ty(resolved_ty).is_none()
-                    && !Size::fits_fields(
+                    && !Size::check_fields(
                         bytes,
                         adt.non_enum_variant().fields.iter().map(|field| {
                             vm_state.known_size_of_ty(mir_utils::field_ty(
@@ -359,11 +317,7 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let ty = vm_state.instantiate_callsite_ty(query, ty);
-        match self.type_has_no_padding(vm_state, ty) {
-            Some(true) => CheckResult::ProvedByRule,
-            Some(false) => CheckResult::Failed,
-            None => CheckResult::Unknown(UnknownReason::Unimplemented),
-        }
+        CheckResult::from_evidence(self.type_has_no_padding(vm_state, ty))
     }
 
     /// Conservative "no padding" test: `Some(true)` when the type definitely has
@@ -385,11 +339,11 @@ impl PropertyChecker {
             | TyKind::FnPtr(..)
             | TyKind::Never => Some(true),
             TyKind::Array(elem, len) => {
-                safety_tags::spec::NoPadding::array(len.try_to_target_usize(tcx), || {
+                safety_tags::spec::NoPadding::check_array(len.try_to_target_usize(tcx), || {
                     self.type_has_no_padding(vm_state, *elem)
                 })
             }
-            TyKind::Tuple(elems) => safety_tags::spec::NoPadding::fields(
+            TyKind::Tuple(elems) => safety_tags::spec::NoPadding::check_fields(
                 vm_state.known_size_of_ty(ty),
                 elems.iter().map(|elem| {
                     (
@@ -398,16 +352,18 @@ impl PropertyChecker {
                     )
                 }),
             ),
-            TyKind::Adt(adt, args) if adt.is_struct() => safety_tags::spec::NoPadding::fields(
-                vm_state.known_size_of_ty(ty),
-                adt.non_enum_variant().fields.iter().map(|field| {
-                    let elem = mir_utils::field_ty(tcx, field, args);
-                    (
-                        vm_state.known_size_of_ty(elem),
-                        self.type_has_no_padding(vm_state, elem),
-                    )
-                }),
-            ),
+            TyKind::Adt(adt, args) if adt.is_struct() => {
+                safety_tags::spec::NoPadding::check_fields(
+                    vm_state.known_size_of_ty(ty),
+                    adt.non_enum_variant().fields.iter().map(|field| {
+                        let elem = mir_utils::field_ty(tcx, field, args);
+                        (
+                            vm_state.known_size_of_ty(elem),
+                            self.type_has_no_padding(vm_state, elem),
+                        )
+                    }),
+                )
+            }
             _ => None,
         }
     }
