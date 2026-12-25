@@ -2,13 +2,14 @@
 
 use super::diagnostics::{redundant_reason, report_source_span};
 use crate::analysis::dataflow::access::Access;
-use crate::compat::FxHashMap;
+use crate::compat::{FxHashMap, typing_env_post_analysis};
 use crate::def_ids::type_ids;
 use crate::target_filter::TargetFilter;
 use crate::util::dashboard::Task;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{TyCtxt, TyKind};
+use rustc_middle::ty::{Ty, TyCtxt, TyKind, TypeFlags, TypeVisitableExt};
+use rustc_span::sym;
 
 pub(super) fn collect(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Access>> {
     let mut fields = FxHashMap::default();
@@ -39,6 +40,47 @@ pub(super) fn merge(
     }
 }
 
+/// An unread field can still hold a lock or keep a shared owner alive.
+/// Only look through containers whose own drop just releases storage.
+fn reportable_field_type<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, mut ty: Ty<'tcx>) -> bool {
+    if ty
+        .ty_adt_def()
+        .is_some_and(|adt| adt.is_phantom_data() || type_ids::is_phantom_pinned(adt.did()))
+    {
+        return false;
+    }
+    // Avoid querying drop glue for unresolved consts and placeholders.
+    if ty.has_type_flags(TypeFlags::HAS_CT_PARAM)
+        || ty.has_non_region_placeholders()
+        || ty.has_escaping_bound_vars()
+    {
+        return false;
+    }
+    let env = typing_env_post_analysis(tcx, owner);
+    while ty.needs_drop(tcx, env) {
+        let TyKind::Adt(adt, args) = ty.kind() else {
+            return false;
+        };
+        let did = adt.did();
+        if type_ids::is_std_string(did) {
+            return true;
+        }
+        if type_ids::is_std_vec(did) || type_ids::is_std_box(did) {
+            // A custom allocator can have observable deallocation effects.
+            let Some(allocator) = args.type_at(1).ty_adt_def() else {
+                return false;
+            };
+            if Some(allocator.did()) != tcx.lang_items().global_alloc_ty() {
+                return false;
+            }
+        } else if !tcx.is_diagnostic_item(sym::Option, did) {
+            return false;
+        }
+        ty = args.type_at(0);
+    }
+    true
+}
+
 pub(super) fn report(
     tcx: TyCtxt<'_>,
     fields: &FxHashMap<DefId, Vec<Access>>,
@@ -66,11 +108,15 @@ pub(super) fn report(
             .filter(|(field, usage)| {
                 !tcx.def_span(field.did).from_expansion()
                     && !usage.read
-                    && !tcx.effective_visibilities(()).is_reachable(field.did.expect_local())
-                    && !matches!(
-                        tcx.type_of(field.did).instantiate_identity().skip_norm_wip().kind(),
-                        TyKind::Adt(field_adt, _)
-                            if field_adt.is_phantom_data() || type_ids::is_phantom_pinned(field_adt.did())
+                    && !tcx
+                        .effective_visibilities(())
+                        .is_reachable(field.did.expect_local())
+                    && reportable_field_type(
+                        tcx,
+                        did,
+                        tcx.type_of(field.did)
+                            .instantiate_identity()
+                            .skip_norm_wip(),
                     )
             })
             .collect();

@@ -156,9 +156,17 @@ fn deslopify_field() {
     assert_not_contain(&output, "LifetimeMarker contains redundant fields:");
     assert_not_contain(&output, "PinMarker contains redundant fields:");
     assert_not_contain(&output, "StableLayout contains redundant fields:");
+    assert_contain(&output, "Session contains redundant fields:");
+    assert_contain(&output, "stale is written but never read");
+    assert_not_contain(&output, "_guard is written but never read");
+    assert_contain(&output, "OwnedData contains redundant fields:");
+    for name in ["label", "bytes", "nested"] {
+        assert_contain(&output, &format!("{name} is not used"));
+    }
+    assert_not_contain(&output, "Resources contains redundant fields:");
     assert_contain(
         &output,
-        "[deslopify] 6 redundant fields, 0 unused functions, 0 parameters, 0 unreachable blocks",
+        "[deslopify] 10 redundant fields, 0 unused functions, 0 parameters, 0 unreachable blocks",
     );
 }
 
