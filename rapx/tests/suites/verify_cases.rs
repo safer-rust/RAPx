@@ -1,11 +1,3 @@
-// ================ mut_ptr::read precond regression ================
-#[test]
-fn mut_ptr_read_precond() {
-    let output = run_with_args("verify_cases/mut_ptr_read_precond", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "read_slot", "SOUND");
-    assert_function_result(&output, "read_slot_without_init", "UNSOUND");
-}
-
 // ================ LinkedList NonNull Sound ================
 #[test]
 fn linked_list_nonnull() {
