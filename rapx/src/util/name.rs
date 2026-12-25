@@ -14,7 +14,7 @@ pub fn get_cleaned_def_path_name(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let mut parts: Vec<&str> = def_id_str.split("::").collect();
 
     // The `DefId` debug form is `DefId(.. ~ crate_name[hash]::path…)`; extract
-    // the crate name *exactly* (not by substring — `free_list_allocator` must
+    // the crate name *exactly* (not by substring — `bump_allocator` must
     // not be misread as `alloc`).
     let crate_name = def_id_str
         .split("~ ")

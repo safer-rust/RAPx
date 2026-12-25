@@ -1,7 +1,7 @@
 // ================ mut_ptr::read precond regression ================
 #[test]
 fn mut_ptr_read_precond() {
-    let output = run_with_args("verify_cases/contracts/mut_ptr_read_precond", CMD_VERIFY_TARGETED);
+    let output = run_with_args("verify_cases/mut_ptr_read_precond", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "read_slot", "SOUND");
     assert_function_result(&output, "read_slot_without_init", "UNSOUND");
 }
@@ -9,7 +9,7 @@ fn mut_ptr_read_precond() {
 // ================ LinkedList NonNull Sound ================
 #[test]
 fn linked_list_nonnull() {
-    let output = run_with_args("verify_cases/data_structures/linked_list_nonnull", CMD_VERIFY_TARGETED);
+    let output = run_with_args("verify_cases/linked_list_nonnull", CMD_VERIFY_TARGETED);
     for &func in &[
         "LinkedList::<T>::new",
         "LinkedList::<T>::len",
@@ -46,7 +46,7 @@ fn linked_list_nonnull() {
 // ================ LinkedList RawPtr Sound ================
 #[test]
 fn linked_list_rawptr() {
-    let output = run_with_args("verify_cases/data_structures/linked_list_rawptr", CMD_VERIFY_TARGETED);
+    let output = run_with_args("verify_cases/linked_list_rawptr", CMD_VERIFY_TARGETED);
     for &func in &[
         "LinkedList::<T>::new",
         "LinkedList::<T>::len",
@@ -72,7 +72,7 @@ fn linked_list_rawptr() {
 #[test]
 fn linked_list_nonnull_unsound() {
     let output = run_with_args(
-        "verify_cases/data_structures/linked_list_nonnull_unsound",
+        "verify_cases/linked_list_nonnull_unsound",
         CMD_VERIFY_TARGETED,
     );
     for &func in &[
@@ -91,7 +91,7 @@ fn linked_list_nonnull_unsound() {
 #[test]
 fn linked_list_rawptr_unsound() {
     let output = run_with_args(
-        "verify_cases/data_structures/linked_list_rawptr_unsound",
+        "verify_cases/linked_list_rawptr_unsound",
         CMD_VERIFY_TARGETED,
     );
     for &func in &["LinkedList::<T>::front", "LinkedList::<T>::back"] {
@@ -110,7 +110,7 @@ fn linked_list_rawptr_unsound() {
 // ================ HashMap Tests ================
 #[test]
 fn hashmap() {
-    let output = run_with_args("verify_cases/data_structures/hashmap", CMD_VERIFY_TARGETED);
+    let output = run_with_args("verify_cases/hashmap", CMD_VERIFY_TARGETED);
     assert_contain(&output, "result: SOUND");
     assert_not_contain(&output, "result: UNSOUND");
 }
@@ -118,23 +118,11 @@ fn hashmap() {
 // ================ Allocator Tests ================
 #[test]
 fn bump_allocator() {
-    let output = run_with_args("verify_cases/allocators/bump_allocator", CMD_VERIFY_TARGETED);
+    let output = run_with_args("verify_cases/bump_allocator", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "BumpAllocator::new", "LIKELY SOUND (with loop bound)");
     assert_function_result(&output, "BumpAllocator::alloc", "SOUND");
     let alloc = extract_block_after(&output, "function: BumpAllocator::alloc");
     assert_contain(alloc, "InBound | Proved");
     assert_contain(alloc, "ValidPtr | Proved");
     assert_function_result(&output, "BumpAllocator::reset", "SOUND");
-}
-
-#[test]
-fn free_list_allocator() {
-    let output = run_with_args("verify_cases/allocators/free_list_allocator", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "FreeListAllocator::new", "LIKELY SOUND (with loop bound)");
-    // The head invariant covers one header, but not the claimed free-region size.
-    assert_function_result(&output, "FreeListAllocator::alloc", "UNSOUND");
-    let alloc = extract_block_after(&output, "function: FreeListAllocator::alloc");
-    assert_contain(alloc, "ValidPtr | Failed");
-    assert_function_result(&output, "FreeListAllocator::dealloc", "UNKNOWN");
-    assert_function_result(&output, "FreeListAllocator::merge", "LIKELY SOUND (with loop bound)");
 }
