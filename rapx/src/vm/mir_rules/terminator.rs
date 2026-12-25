@@ -195,6 +195,27 @@ pub(crate) fn exec_drop<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>)
     {
         let is_param = place.local.as_usize() <= state.frame_body().arg_count;
         let local_ty = state.frame_body().local_decls[place.local].ty;
+        // A moved Some(Box<T>) retains the Box pointee in the enum payload.
+        if place.projection.is_empty()
+            && let rustc_middle::ty::TyKind::Adt(option, args) = local_ty.kind()
+            && crate::def_ids::lang_api::matches(
+                state.tcx,
+                option.did(),
+                crate::def_ids::lang_api::LangItem::Option,
+            )
+            && let rustc_middle::ty::TyKind::Adt(box_adt, _) = args.type_at(0).kind()
+            && type_ids::is_std_box(box_adt.did())
+            && state
+                .local_value(place.local)
+                .and_then(|value| value.discriminant())
+                .and_then(|value| value.simplify().as_u64())
+                == Some(1)
+            && let Some(data) = state
+                .load_value(alloc_id, local_ty, &[0])
+                .and_then(|value| value.provenance_alloc_id())
+        {
+            state.record_memory_drop(state.root_alloc(data), place.local);
+        }
         let is_vec = |ty: rustc_middle::ty::Ty<'_>| {
             matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(def, _)
                 if type_ids::is_std_vec(def.did()))

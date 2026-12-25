@@ -1464,6 +1464,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut field_path: Vec<usize> = Vec::new();
         let mut indexed = false;
         let mut view_ty = current_ty;
+        let mut option_variant: Option<VariantIdx> = None;
 
         for proj in place.projection.iter() {
             if let ProjectionElem::Index(local) = proj {
@@ -1519,9 +1520,21 @@ impl<'tcx> VmExecutor<'tcx> {
                 ProjectionElem::Field(field_idx, _) => {
                     let fidx = field_idx.as_usize();
                     field_path.push(fidx);
-                    let field_offset = self.field_offset_in_bytes(current_ty, fidx);
+                    let field_offset = if option_variant.is_some() {
+                        // Option's niche payload occupies the enum's storage.
+                        0
+                    } else {
+                        self.field_offset_in_bytes(current_ty, fidx)
+                    };
                     let field_off = self.int(field_offset);
                     let field_ty = match current_ty.kind_ref() {
+                        TyKind::Adt(adt, args) if adt.is_enum() => {
+                            let variant = option_variant.take()?;
+                            let field = adt.variants()[variant]
+                                .fields
+                                .get(rustc_abi::FieldIdx::from_usize(fidx))?;
+                            mir_utils::field_ty(self.tcx, field, args)
+                        }
                         TyKind::Adt(adt, args) if !adt.is_enum() => {
                             let field = adt
                                 .non_enum_variant()
@@ -1605,6 +1618,21 @@ impl<'tcx> VmExecutor<'tcx> {
                     }
                     current_ty = current_ty.builtin_deref(true).unwrap_or(current_ty);
                     view_ty = current_ty;
+                }
+                ProjectionElem::Downcast(_, variant) => {
+                    let TyKind::Adt(adt, args) = current_ty.kind() else {
+                        return None;
+                    };
+                    if !crate::def_ids::lang_api::matches(
+                        self.tcx,
+                        adt.did(),
+                        crate::def_ids::lang_api::LangItem::Option,
+                    ) || !(matches!(args.type_at(0).kind(), TyKind::Ref(..))
+                        || matches!(args.type_at(0).kind(), TyKind::Adt(box_adt, _) if type_ids::is_std_box(box_adt.did())))
+                    {
+                        return None;
+                    }
+                    option_variant = Some(variant);
                 }
                 _ => {
                     return None;
@@ -3758,6 +3786,20 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         // A dereference of a borrowed aggregate reads its stored value, not the
         // reference's address. Inlined generic MIR may retain generic ADT args.
+        if place.projection.len() == 1
+            && matches!(place.projection[0], ProjectionElem::Deref)
+            && let Some(pointer) = self.local_value(place.local)
+            && let Some(provenance) = &pointer.provenance
+            && provenance.offset.simplify().as_u64() == Some(0)
+            && let ValueSource::FieldBorrow { fields, .. } = &pointer.source
+            && fields.as_slice() == [0]
+            && let Some(container_ty) = self.alloc(provenance.alloc_id).element_ty.as_ty()
+            && matches!(container_ty.kind(), TyKind::Adt(adt, _) if crate::def_ids::lang_api::matches(self.tcx, adt.did(), crate::def_ids::lang_api::LangItem::Option))
+            && mir_utils::projected_field_ty(self.tcx, container_ty, fields) == Some(place_ty)
+            && let Some(value) = self.load_value(provenance.alloc_id, container_ty, fields)
+        {
+            return Some(value.clone());
+        }
         if place.projection.len() == 1
             && matches!(place.projection[0], ProjectionElem::Deref)
             && let Some(pointer) = self.local_value(place.local)

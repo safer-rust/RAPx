@@ -76,7 +76,6 @@ fn check_use_after_drop_reported_once() {
 }
 
 #[test]
-#[ignore = "SafeDrop currently misses the expected warning in option_box_lifetime"]
 fn check_option_box_lifetime() {
     let output = run_with_args("check/uaf/option_box_lifetime", CMD_CHECK_UAF);
     assert_contain(&output, "Use-after-free detected in function \"run\"");
