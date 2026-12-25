@@ -1,5 +1,15 @@
 use super::{Allocated, Typed};
 
+/// What the host can prove about the number of selected values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementCount {
+    Zero,
+    One,
+    /// At least two, even if the exact count is symbolic.
+    Many,
+    Unknown,
+}
+
 /// Evidence for one access to a `MaybeUninit<T>` payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadAccess {
@@ -28,14 +38,20 @@ pub struct TypedFacts<'a, T> {
     pub initialized: bool,
     pub for_each: bool,
     pub allocated: bool,
+    pub count: ElementCount,
     pub offset: Option<u64>,
     /// Allocation size and requested byte count, when both are concrete.
     pub extent: Option<(u64, u64)>,
+    /// Whether a symbolic range fits the allocation on the current path.
+    /// Return None when both in-bounds and out-of-bounds accesses are possible.
+    pub symbolic_range: &'a dyn Fn() -> Option<bool>,
     /// A matching type contract for this exact access.
     pub recorded: &'a dyn Fn() -> bool,
     pub stored: &'a dyn Fn() -> Option<StoredType<T>>,
-    /// Initialization of a matching field at the access offset, if present.
+    /// Initialization of a matching struct field. A union offset cannot identify a field.
     pub field_initialized: &'a dyn Fn(T) -> Option<bool>,
+    /// Element width and offsets of initialized struct fields of the requested type.
+    pub matching_fields: &'a dyn Fn(T) -> Option<(u64, Vec<u64>)>,
     pub all_bits_valid: &'a dyn Fn() -> bool,
     pub aligned: &'a dyn Fn() -> bool,
     /// Pointee and requested widths in bytes, when both layouts are known.
@@ -47,27 +63,52 @@ impl Typed {
     /// Checked when a pointer is used as a value of the requested type.
     /// Concrete range failures take precedence over positive type evidence.
     pub fn check<T: Copy + Eq>(facts: TypedFacts<'_, T>) -> Option<bool> {
-        if let (Some(offset), Some((size, bytes))) = (facts.offset, facts.extent)
-            && !Allocated::check_extent(size, offset, bytes)
+        if let (Some(offset), Some((size, bytes))) = (facts.offset, facts.extent) {
+            if !Allocated::check_extent(size, offset, bytes) {
+                return Some(false);
+            }
+        } else if facts.allocated
+            && matches!(facts.count, ElementCount::Many | ElementCount::Unknown)
         {
-            return Some(false);
+            // Element type alone does not establish coverage of a symbolic range.
+            if !(facts.symbolic_range)()? {
+                return Some(false);
+            }
         }
-        if facts.accepts_uninit || (facts.recorded)() {
+        if facts.count == ElementCount::Zero || facts.accepts_uninit || (facts.recorded)() {
             return Some(true);
         }
+        let single = facts.count == ElementCount::One;
         let stored = (facts.stored)();
         if let Some(slot) = stored {
-            if let Some(result) =
-                Self::check_maybe_uninit(facts.expected, slot.payload, slot.written, slot.access)
+            // Keep an unwritten payload rejection. A raw write alone cannot
+            // establish the type of a whole range.
+            match Self::check_maybe_uninit(facts.expected, slot.payload, slot.written, slot.access)
             {
-                return Some(result);
+                Some(false) => return (facts.count != ElementCount::Unknown).then_some(false),
+                Some(true) => return single.then_some(true),
+                None => {}
             }
-            let written = Self::written_at_base(facts.initialized, facts.offset, slot.written);
+            let written = if single {
+                Self::written_at_base(facts.initialized, facts.offset, slot.written)
+            } else {
+                None
+            };
             if Self::check_direct(slot.ty, facts.expected, facts.sequence_element, written) {
                 return Some(true);
             }
-            if let Some(initialized) = (facts.field_initialized)(slot.ty) {
+            // A field at the starting offset says nothing about adjacent elements.
+            if single && let Some(initialized) = (facts.field_initialized)(slot.ty) {
                 return Some(initialized);
+            }
+            if facts.count == ElementCount::Many
+                && slot.aggregate
+                && facts.initialized
+                && let (Some(start), Some((_, bytes))) = (facts.offset, facts.extent)
+                && let Some((width, offsets)) = (facts.matching_fields)(slot.ty)
+                && Self::check_field_range(start, bytes, width, offsets)
+            {
+                return Some(true);
             }
             if (facts.for_each && slot.pointer_target == Some(facts.expected))
                 || slot.element_target == Some(facts.expected)
@@ -75,18 +116,43 @@ impl Typed {
             {
                 return Some(true);
             }
+            // A symbolic count may still select no elements.
+            if facts.count == ElementCount::Unknown {
+                return None;
+            }
             if !slot.aggregate || !facts.initialized {
                 return Some(false);
             }
         }
 
-        // Equal widths do not establish type validity. A concrete width
-        // mismatch can refute a tracked access, but a wrapper alone cannot.
-        if !facts.allocated {
+        // The pointee's width cannot refute a range viewed through a byte pointer.
+        if !facts.allocated || !single {
             return None;
         }
         let (actual, expected) = (facts.sizes)()?;
         (actual > 0 && expected > 0 && actual != expected).then_some(false)
+    }
+
+    /// Checked when several initialized fields could cover the requested range.
+    /// Field order may differ from declaration order. A gap leaves the range unproved.
+    pub fn check_field_range(start: u64, bytes: u64, width: u64, mut offsets: Vec<u64>) -> bool {
+        let Some(end) = start.checked_add(bytes) else {
+            return false;
+        };
+        if width == 0 || bytes <= width || !bytes.is_multiple_of(width) {
+            return false;
+        }
+        offsets.sort_unstable();
+        let mut next = start;
+        for offset in offsets {
+            if offset == next {
+                next += width;
+                if next == end {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Checked when accessing the payload of `MaybeUninit<T>`.

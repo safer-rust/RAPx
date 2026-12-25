@@ -49,7 +49,7 @@ pub use in_bound::SliceSelection;
 pub use signature::{
     ArgKind, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
-pub use typed::{PayloadAccess, StoredType, TypedFacts};
+pub use typed::{ElementCount, PayloadAccess, StoredType, TypedFacts};
 pub use write_access::WriteAccess;
 
 // Keep declarations in alphabetical order by public tag, including renamed kinds.

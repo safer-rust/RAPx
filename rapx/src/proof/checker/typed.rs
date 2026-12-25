@@ -16,10 +16,37 @@ use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
-use safety_tags::spec::{PayloadAccess, Size, StoredType, Typed, TypedFacts};
-use z3::{SatResult, Solver, ast::Ast};
+use safety_tags::spec::{
+    Allocated, ElementCount, PayloadAccess, Size, StoredType, Typed, TypedFacts,
+};
+use z3::{
+    SatResult, Solver,
+    ast::{Ast, Int},
+};
 
 use super::PropertyChecker;
+
+/// A model supplies only a candidate. Keep it only when no other value is
+/// possible on this path, so a lower bound never becomes an exact count.
+fn resolve_count(vm: &VmExecutor<'_>, count: &Int) -> (ElementCount, Int) {
+    let count = count.simplify();
+    let exact = count.as_u64().or_else(|| {
+        let solver = Solver::new();
+        vm.assert_path_constraints(&solver);
+        let candidate = crate::solver::model(&solver)?
+            .eval(&count, true)?
+            .as_u64()?;
+        solver.assert(&count.eq(candidate).not());
+        (crate::solver::check(&solver) == SatResult::Unsat).then_some(candidate)
+    });
+    match exact {
+        Some(0) => (ElementCount::Zero, vm.int(0)),
+        Some(1) => (ElementCount::One, vm.int(1)),
+        Some(n) => (ElementCount::Many, vm.int(n)),
+        None if vm.path_implies(&count.gt(1)) => (ElementCount::Many, count),
+        None => (ElementCount::Unknown, count),
+    }
+}
 
 /// Recover a field selected directly in MIR when a generic aggregate has no
 /// concrete layout. Follow only borrows in the call block, never pointer casts
@@ -83,19 +110,22 @@ impl PropertyChecker {
             .provenance
             .as_ref()
             .and_then(|prov| prov.offset.simplify().as_u64());
-        let (extent, single) = if let Some(id) = allocation {
-            let Some((ty, count)) = self.memory_access(vm_state, query, property) else {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            };
-            let single = count.simplify().as_u64() == Some(1);
-            let bytes = vm_state.access_bytes(&value, ty, count);
-            (
-                vm_state.allocation_size(id).as_u64().zip(bytes.as_u64()),
-                single,
-            )
-        } else {
-            (None, false)
+        let access = self.memory_access(vm_state, query, property);
+        if allocation.is_some() && access.is_none() {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        }
+        let (count, bytes) = match access {
+            Some((ty, n)) => {
+                let (count, n) = resolve_count(vm_state, &n);
+                (count, Some(vm_state.access_bytes(&value, ty, n).simplify()))
+            }
+            None => (ElementCount::Unknown, None),
         };
+        let size = allocation.map(|id| vm_state.allocation_size(id).simplify());
+        let extent = size
+            .as_ref()
+            .and_then(Int::as_u64)
+            .zip(bytes.as_ref().and_then(Int::as_u64));
         let expected = property.try_type_arg_at(1).unwrap_or(value_elem_ty);
         let is_write_target =
             call_write::write_target_arg(vm_state.tcx, query.callee).is_some_and(|arg| {
@@ -149,14 +179,12 @@ impl PropertyChecker {
             let TyKind::Adt(def, args) = ty.kind() else {
                 return None;
             };
-            if def.is_enum() {
+            if !def.is_struct() {
                 return None;
             }
             let Some(layout) = mir_utils::layout_of_ty(vm_state.tcx, query.caller, ty) else {
-                return (single
-                    && def.is_struct()
-                    && projected_field_type(vm_state, query, property, ty) == Some(expected_ty))
-                .then_some(value.facts.init);
+                return (projected_field_type(vm_state, query, property, ty) == Some(expected_ty))
+                    .then_some(value.facts.init);
             };
             let offset = offset?;
             for (i, field) in def.non_enum_variant().fields.iter().enumerate() {
@@ -188,8 +216,26 @@ impl PropertyChecker {
             initialized: value.facts.init,
             for_each: property.for_each().is_some(),
             allocated: allocation.is_some(),
+            count,
             offset,
             extent,
+            symbolic_range: &|| {
+                let offset = &value.provenance.as_ref()?.offset;
+                let fits = Allocated::covers(
+                    vm_state,
+                    &vm_state.int(0),
+                    size.as_ref()?,
+                    offset,
+                    bytes.as_ref()?,
+                );
+                if vm_state.path_implies(&fits) {
+                    Some(true)
+                } else if vm_state.path_implies(&fits.not()) {
+                    Some(false)
+                } else {
+                    None
+                }
+            },
             recorded: &|| {
                 property.args().len() <= 2
                     && allocation.is_some_and(|id| {
@@ -203,6 +249,27 @@ impl PropertyChecker {
             },
             stored: &stored,
             field_initialized: &field_initialized,
+            matching_fields: &|ty| {
+                let TyKind::Adt(def, args) = ty.kind() else {
+                    return None;
+                };
+                if !def.is_struct() || !vm_state.content(allocation?).facts.init {
+                    return None;
+                }
+                let layout = mir_utils::layout_of_ty(vm_state.tcx, query.caller, ty)?;
+                let width = vm_state.known_size_of_ty(expected_ty)?;
+                let offsets = def
+                    .non_enum_variant()
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| {
+                        mir_utils::field_ty(vm_state.tcx, field, args) == expected_ty
+                    })
+                    .map(|(i, _)| layout.fields.offset(i).bytes())
+                    .collect();
+                Some((width, offsets))
+            },
             all_bits_valid: &|| Self::all_bit_patterns_valid(expected_ty),
             aligned: &|| {
                 Self::value_aligned_to(vm_state, &value, vm_state.align_of_ty(expected_ty).max(1))

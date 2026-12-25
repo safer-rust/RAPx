@@ -1,5 +1,5 @@
 use safety_tags::formula::*;
-use safety_tags::spec::{Allocated, InBound, Init, NonOverlap, Size, Typed};
+use safety_tags::spec::{Allocated, ElementCount, InBound, Init, NonOverlap, Size, Typed};
 
 struct Concrete;
 impl Logic for Concrete {
@@ -624,11 +624,14 @@ fn typed_facts() -> safety_tags::spec::TypedFacts<'static, u8> {
         initialized: false,
         for_each: false,
         allocated: true,
+        count: ElementCount::One,
         offset: Some(0),
         extent: Some((4, 4)),
+        symbolic_range: &|| None,
         recorded: &|| false,
         stored: &|| None,
         field_initialized: &|_| None,
+        matching_fields: &|_| None,
         all_bits_valid: &|| false,
         aligned: &|| unreachable!(),
         sizes: &|| unreachable!(),
@@ -725,5 +728,127 @@ fn typed_widths_can_refute_but_never_establish_type_validity() {
             ..typed_facts()
         };
         assert_eq!(Typed::check(facts), None);
+    }
+}
+
+#[test]
+fn typed_single_element_evidence_cannot_decide_a_range_or_unknown_count() {
+    use safety_tags::spec::{StoredType, TypedFacts};
+    let slot = StoredType {
+        aggregate: true,
+        ..stored_type()
+    };
+    for (count, extent) in [
+        (ElementCount::Many, Some((8, 8))),
+        (ElementCount::Unknown, None),
+    ] {
+        for stored in [
+            slot,
+            StoredType {
+                written: Some(1),
+                ..slot
+            },
+            StoredType {
+                payload: Some(1),
+                access: safety_tags::spec::PayloadAccess::Write { raw_pointer: true },
+                ..slot
+            },
+        ] {
+            let facts = TypedFacts {
+                initialized: true,
+                count,
+                extent,
+                stored: &|| Some(stored),
+                field_initialized: &|_| unreachable!(),
+                sizes: &|| unreachable!(),
+                ..typed_facts()
+            };
+            assert_eq!(Typed::check(facts), None);
+        }
+    }
+}
+
+#[test]
+fn typed_range_still_checks_extent_and_stored_element_type() {
+    use safety_tags::spec::TypedFacts;
+    for (size, expected) in [(7, false), (8, true)] {
+        let facts = TypedFacts {
+            expected: 2,
+            count: ElementCount::Many,
+            extent: Some((size, 8)),
+            stored: &|| Some(stored_type()),
+            ..typed_facts()
+        };
+        assert_eq!(Typed::check(facts), Some(expected));
+    }
+}
+
+#[test]
+fn typed_range_cannot_reinterpret_an_unwritten_payload() {
+    use safety_tags::spec::{PayloadAccess, StoredType, TypedFacts};
+    let facts = TypedFacts {
+        count: ElementCount::Many,
+        extent: Some((8, 8)),
+        stored: &|| {
+            Some(StoredType {
+                aggregate: true,
+                payload: Some(1),
+                access: PayloadAccess::Read {
+                    uninitialized: true,
+                },
+                ..stored_type()
+            })
+        },
+        all_bits_valid: &|| true,
+        aligned: &|| true,
+        ..typed_facts()
+    };
+    assert_eq!(Typed::check(facts), Some(false));
+}
+
+#[test]
+fn typed_field_range_requires_every_offset() {
+    assert!(Typed::check_field_range(4, 8, 4, vec![8, 0, 4]));
+    assert!(!Typed::check_field_range(4, 8, 4, vec![4, 12]));
+    assert!(!Typed::check_field_range(0, 8, 4, vec![0, 0]));
+    assert!(!Typed::check_field_range(0, 7, 4, vec![0, 4]));
+    assert!(!Typed::check_field_range(0, 8, 0, vec![0]));
+    assert!(!Typed::check_field_range(u64::MAX - 4, 8, 4, vec![]));
+}
+
+#[test]
+fn typed_empty_and_unknown_counts_do_not_require_a_nonempty_access() {
+    use safety_tags::spec::TypedFacts;
+    let empty = TypedFacts {
+        count: ElementCount::Zero,
+        extent: Some((0, 0)),
+        stored: &|| unreachable!(),
+        ..typed_facts()
+    };
+    assert_eq!(Typed::check(empty), Some(true));
+    let unknown = TypedFacts {
+        count: ElementCount::Unknown,
+        extent: None,
+        stored: &|| Some(stored_type()),
+        ..typed_facts()
+    };
+    assert_eq!(Typed::check(unknown), None);
+}
+
+#[test]
+fn typed_symbolic_range_precedes_the_stored_type() {
+    use safety_tags::spec::TypedFacts;
+    for count in [ElementCount::Many, ElementCount::Unknown] {
+        for coverage in [Some(false), None, Some(true)] {
+            let facts = TypedFacts {
+                count,
+                expected: 2,
+                extent: None,
+                symbolic_range: &|| coverage,
+                stored: &|| Some(stored_type()),
+                ..typed_facts()
+            };
+            assert_eq!(Typed::check(facts), coverage);
+        }
     }
 }

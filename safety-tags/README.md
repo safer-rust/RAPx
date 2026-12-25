@@ -376,7 +376,7 @@ A successful storage check alone does not establish bounds or initialization.
 | --- | --- | --- |
 | Access tracked storage | `Allocated::check_storage`, `Init::check_storage` | Storage liveness, slot type and parameter origin where applicable |
 | Return a live reference | `Alive::check_reference` | Return region, source region and outlives relation |
-| Access a typed value | `Typed::check` | `TypedFacts` with the requested type, byte extent and queries for storage, fields, alignment and sizes |
+| Access a typed value | `Typed::check` | `TypedFacts` with the requested type, element count, byte extent and queries for storage, fields, alignment and sizes |
 | Inspect slot initialization | `Init::check_maybe_uninit` | Complete byte writes and unwritten origins |
 | Validate a byte range | `ValidString::check_range`, `ValidCString::check_range` | Liveness, byte order for UTF-8 or recorded contracts for C strings |
 | Reduce a SIMD mask | `ValidNum::mask_lane` | Lane value and the all-ones value in its integer representation |
@@ -384,6 +384,26 @@ A successful storage check alone does not establish bounds or initialization.
 Formula builders use the caller's `Logic` implementation. For example,
 `ValidNum::mask_lane` yields a boolean for concrete integers or a constraint
 for symbolic integers. The host decides how to prove the constraint.
+
+## Typed ranges
+
+For `Typed(p, T, n)`, classify `n` using constants and facts proved on the
+current path. Use `ElementCount::Zero` for an empty selection, `One` for a
+single element, `Many` for at least two elements, and `Unknown` if the path
+does not determine a category. A zero byte length alone cannot establish an
+empty selection because `T` may have zero size.
+
+Keep any exact count proved on the path when computing the byte extent.
+For a tracked range with multiple or an unknown number of elements, supply
+`symbolic_range` when the extent or offset is symbolic. Return `Some(true)`
+if the range always fits, `Some(false)` if it always exceeds the bounds, and
+`None` if coverage is unresolved.
+
+A single field or write can establish the type of one element. For several
+elements, `matching_fields` supplies the element width and byte offsets of
+initialized struct fields of type `T`. `Typed::check_field_range` checks
+that these offsets cover every element without gaps. Union offsets alone
+cannot establish which field is initialized.
 
 ## Ownership evidence
 

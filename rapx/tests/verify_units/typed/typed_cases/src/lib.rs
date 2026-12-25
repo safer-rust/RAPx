@@ -222,6 +222,7 @@ unsafe fn require_char_field(_ptr: *const u8) {}
 pub struct Padded {
     tag: u8,
     value: char,
+    next: u32,
 }
 
 pub struct Reordered {
@@ -252,4 +253,153 @@ pub fn reordered_field(value: &Reordered) {
 pub fn field_after_zst(value: &WithZst) {
     let ptr = (&raw const value.value).cast::<u8>();
     unsafe { require_char_field(ptr) }
+}
+
+#[rapx::requires(Typed(_ptr, char, 2), kind = "precond")]
+unsafe fn require_two_chars(_ptr: *const u8) {}
+
+#[rapx::verify]
+pub fn padded_range(value: &Padded) {
+    // The second element fits in the allocation but may be an invalid char.
+    let ptr = (&raw const value.value).cast::<u8>();
+    unsafe { require_two_chars(ptr) }
+}
+
+#[rapx::verify]
+pub fn char_array_range(values: &[char; 2]) {
+    unsafe { require_two_chars(values.as_ptr().cast()) }
+}
+
+#[repr(C)]
+pub union Choice {
+    flag: bool,
+    tag: u8,
+}
+
+#[rapx::requires(Typed(_ptr, bool), kind = "precond")]
+unsafe fn require_bool_field(_ptr: *const u8) {}
+
+#[rapx::verify]
+pub fn union_view(choice: &Choice) {
+    // Both fields start at offset zero. The tag may contain any byte.
+    unsafe { require_bool_field((choice as *const Choice).cast()) }
+}
+
+#[repr(C)]
+pub struct Adjacent {
+    first: char,
+    second: char,
+}
+
+#[rapx::verify]
+pub fn adjacent_chars(value: &Adjacent) {
+    unsafe { require_two_chars((&raw const value.first).cast()) }
+}
+
+#[rapx::requires(Typed(_ptr, bool, 2), kind = "precond")]
+unsafe fn require_two_bools(_ptr: *const u8) {}
+
+#[rapx::verify]
+pub fn single_write_for_pair(bytes: &mut [u8; 2], flag: bool) {
+    let ptr = bytes.as_mut_ptr();
+    unsafe {
+        ptr.cast::<bool>().write(flag);
+        require_two_bools(ptr);
+    }
+}
+
+#[rapx::requires(Typed(_ptr, bool, n), kind = "precond")]
+unsafe fn require_bools(_ptr: *const u8, n: usize) {
+    let _ = n;
+}
+
+#[rapx::verify]
+pub fn empty_range(bytes: &[u8; 2]) {
+    unsafe { require_bools(bytes.as_ptr(), 0) }
+}
+
+#[rapx::verify]
+pub fn constrained_empty(bytes: &[u8; 2], n: usize) {
+    if n == 0 {
+        unsafe { require_bools(bytes.as_ptr(), n) }
+    }
+}
+
+#[repr(C)]
+pub struct Flag {
+    first: bool,
+    tag: u8,
+}
+
+#[rapx::verify]
+pub fn constrained_field(pair: &Flag, n: usize) {
+    if n == 1 {
+        unsafe { require_bools((&raw const pair.first).cast(), n) }
+    }
+}
+
+#[rapx::verify]
+pub fn constrained_write(bytes: &mut [u8; 2], flag: bool, n: usize) {
+    if n == 1 {
+        let ptr = bytes.as_mut_ptr();
+        unsafe {
+            ptr.cast::<bool>().write(flag);
+            require_bools(ptr, n);
+        }
+    }
+}
+
+#[rapx::verify]
+pub fn unknown_range(pair: &Flag, n: usize) {
+    if n <= 2 {
+        unsafe { require_bools((&raw const pair.first).cast(), n) }
+    }
+}
+
+#[rapx::requires(Typed(_ptr, char, n), kind = "precond")]
+unsafe fn require_chars(_ptr: *const u8, n: usize) {
+    let _ = n;
+}
+
+#[rapx::verify]
+pub fn constrained_adjacent(pair: &Adjacent, n: usize) {
+    if n == 2 {
+        unsafe { require_chars((&raw const pair.first).cast(), n) }
+    }
+}
+
+#[rapx::verify]
+pub fn literal_overflow(value: &bool) {
+    unsafe { require_two_bools((value as *const bool).cast()) }
+}
+
+#[rapx::verify]
+pub fn constrained_overflow(value: &bool, n: usize) {
+    if n == 2 {
+        unsafe { require_bools((value as *const bool).cast(), n) }
+    }
+}
+
+#[rapx::verify]
+pub fn lower_bound_overflow(value: &bool, n: usize) {
+    if n >= 2 {
+        unsafe { require_bools((value as *const bool).cast(), n) }
+    }
+}
+
+#[rapx::verify]
+pub fn ambiguous_extent(value: &bool, n: usize) {
+    unsafe { require_bools((value as *const bool).cast(), n) }
+}
+
+#[rapx::verify]
+pub fn bounded_extent(values: &[bool; 2], n: usize) {
+    if n <= 2 {
+        unsafe { require_bools(values.as_ptr().cast(), n) }
+    }
+}
+
+#[rapx::verify]
+pub fn array_overflow(values: &[bool; 2]) {
+    unsafe { require_bools(values.as_ptr().cast(), 3) }
 }
