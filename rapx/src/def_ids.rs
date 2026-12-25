@@ -18,7 +18,7 @@ pub(crate) mod nomir_api;
 pub(crate) mod other_api;
 pub(crate) mod type_ids;
 
-fn is_std_api(tcx: TyCtxt<'_>, did: DefId) -> bool {
+pub(crate) fn is_std_api(tcx: TyCtxt<'_>, did: DefId) -> bool {
     matches!(tcx.crate_name(did.krate).as_str(), "core" | "alloc" | "std")
 }
 

@@ -24,6 +24,20 @@ pub(crate) fn eval_use<'tcx>(
     operand: &Operand<'tcx>,
 ) -> VmValue<'tcx> {
     if let Operand::Constant(constant) = operand
+        && let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_
+        && let Some(ty) = uneval.args.types().next()
+    {
+        if mir_utils::is_sized_type_property(state.tcx, uneval.def, "SIZE")
+            || mir_utils::is_sized_type_property(state.tcx, uneval.def, "IS_ZST")
+        {
+            // `value_of_operand` reads the path's size cache. Seed it before
+            // the first generic layout constant so later uses share one term.
+            state.size_sym(ty);
+        } else if mir_utils::is_sized_type_property(state.tcx, uneval.def, "ALIGN") {
+            state.align_sym(ty);
+        }
+    }
+    if let Operand::Constant(constant) = operand
         && let Some((static_id, _)) = mir_scan::static_pointer(state.tcx, constant)
         && state.tcx.is_mutable_static(static_id)
         && !state.tcx.is_foreign_item(static_id)

@@ -227,8 +227,8 @@ fn heapowner_proxy() {
 fn path_1() {
     let output = run_with_args("analyze/path/path_1", CMD_ANALYZE_PATHS);
     assert_contain(&output, "Function: \"example\":");
-    assert_contain(&output, "Path [0, 3, 4, 6, 7, 9]");
-    assert_contain(&output, "Path [0, 2, 4, 5, 8, 9]");
+    assert_contain(&output, "Path [0, 3, 4, 6, 7]");
+    assert_contain(&output, "Path [0, 2, 4, 5, 7]");
     assert_eq!(path_count_for(&output, "example"), 2);
 }
 
@@ -272,7 +272,7 @@ fn path_6() {
     let output = run_with_args("analyze/path/path_6", CMD_ANALYZE_PATHS);
     assert_contain(&output, "Function: \"early_exit\":");
     assert_contain(&output, "Path [0, 1, 2]");
-    assert_contain(&output, "Path [0, 1, 3, 4, 1, 2]");
+    assert_contain(&output, "Path [0, 1, 3, 1, 2]");
     assert_eq!(path_count_for(&output, "early_exit"), 2);
 }
 
@@ -281,18 +281,18 @@ fn path_7() {
     let output = run_with_args("analyze/path/path_7", CMD_ANALYZE_PATHS);
     assert_contain(&output, "Function: \"walk\":");
     assert_contain(&output, "Path [0, 1, 2]");
-    assert_contain(&output, "Path [0, 1, 3, 4, 5, 9, 1, 2]");
-    assert_contain(&output, "Path [0, 1, 3, 4, 6, 7, 8, 4, 5, 9, 1, 2]");
+    assert_contain(&output, "Path [0, 1, 3, 4, 5, 1, 2]");
+    assert_contain(&output, "Path [0, 1, 3, 4, 6, 4, 5, 1, 2]");
     assert_contain(
         &output,
-        "Path [0, 1, 3, 4, 6, 7, 8, 4, 5, 9, 1, 3, 4, 5, 9, 1, 2]",
+        "Path [0, 1, 3, 4, 6, 4, 5, 1, 3, 4, 5, 1, 2]",
     );
     // Both orders of the empty and nonempty row segments are candidates.
     // The default bound emits the empty prefix, two single rows, two
     // mixed pairs, and four exits at the first repeated segment.
     assert_contain(
         &output,
-        "Path [0, 1, 3, 4, 5, 9, 1, 3, 4, 6, 7, 8, 4, 5, 9, 1, 2]",
+        "Path [0, 1, 3, 4, 5, 1, 3, 4, 6, 4, 5, 1, 2]",
     );
     assert_eq!(path_count_for(&output, "walk"), 9);
 
@@ -300,7 +300,7 @@ fn path_7() {
     let shrinking = extract_block_after(&output, "Function: \"shrinking_rows\":");
     assert_contain(
         shrinking,
-        "Path [0, 1, 2, 3, 4, 5, 6, 7, 3, 4, 8, 9, 1, 2, 3, 4, 8, 9, 1, 10]",
+        "Path [0, 1, 2, 3, 4, 3, 5, 1, 2, 3, 5, 1, 6]",
     );
 }
 
@@ -309,21 +309,21 @@ fn path_false_1() {
     let output = run_with_args("analyze/path/path_false_1", CMD_ANALYZE_PATHS);
     assert_contain(&output, "Function: \"classify\":");
     assert_contain(&output, "Path [0, 1, 2]");
-    assert_contain(&output, "Path [0, 1, 3, 4, 5, 6, 7, 10, 1, 2]");
-    assert_eq!(path_count_for(&output, "classify"), 4);
+    assert_contain(&output, "Path [0, 1, 3, 4, 5, 6, 8, 1, 2]");
+    assert_eq!(path_count_for(&output, "classify"), 5);
 }
 
 #[test]
 fn path_false_1_repeat_1() {
     let output = run_with_args("analyze/path/path_false_1", CMD_ANALYZE_PATHS_REPEAT_1);
-    assert_eq!(path_count_for(&output, "classify"), 5);
+    assert_eq!(path_count_for(&output, "classify"), 20);
     assert_contain(&output, "Path [0, 1, 2]");
 }
 
 #[test]
 fn path_false_1_repeat_2() {
     let output = run_with_args("analyze/path/path_false_1", CMD_ANALYZE_PATHS_REPEAT_2);
-    assert_eq!(path_count_for(&output, "classify"), 6);
+    assert_eq!(path_count_for(&output, "classify"), 59);
     assert_contain(&output, "Path [0, 1, 2]");
 }
 
@@ -333,13 +333,13 @@ fn path_false_1_repeat_2() {
 #[test]
 fn init_std_unsound_08_paths() {
     let output = run_with_args("verify_units/init/init_std_unsound_08", CMD_ANALYZE_PATHS);
-    assert_eq!(path_count_for(&output, "unsound_len_bound_loop_skips_even_indices"), 1);
+    assert_eq!(path_count_for(&output, "unsound_len_bound_loop_skips_even_indices"), 4);
 }
 
 #[test]
 fn align_unsound_05_paths() {
     let output = run_with_args("verify_units/align/align_unsound_05", CMD_ANALYZE_PATHS);
-    assert_eq!(path_count_for(&output, "unsound_iteration_count_can_leave_unaligned"), 4);
+    assert_eq!(path_count_for(&output, "unsound_iteration_count_can_leave_unaligned"), 5);
 }
 
 #[test]

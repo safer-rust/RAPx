@@ -112,7 +112,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let returns = entry_paths_to(&graph, end, remaining, self.cache.budget)?;
             remaining -= returns.len();
             for path in returns {
-                let field = append_effect(&graph, &path, &endpoints, None)?;
+                let field = append_effect(&graph, &path, &endpoints, None, numbers.is_empty())?;
                 if count.replace(field).is_some_and(|other| other != field) {
                     return None;
                 }
@@ -439,6 +439,7 @@ pub(super) fn append_effect<'tcx>(
     path: &[usize],
     endpoints: &FxHashMap<usize, Ty<'tcx>>,
     forward_field: Option<usize>,
+    allow_wrapping_count: bool,
 ) -> Option<usize> {
     use Origin::*;
     let tcx = graph.tcx();
@@ -472,6 +473,18 @@ pub(super) fn append_effect<'tcx>(
             let (dest, value) = &**assign;
             let dst_ty = dest.ty(&body.local_decls, tcx).ty;
             if dest.is_indirect() {
+                if allow_wrapping_count
+                    && count.is_none()
+                    && dst_ty.is_usize()
+                    && dest.local == root
+                    && let Rvalue::BinaryOp(BinOp::Add, args) = value
+                    && args.0.place()? == *dest
+                    && let Operand::Constant(step) = &args.1
+                    && mir_utils::eval_const_bits(tcx, graph.def_id(), step.const_) == Some(1)
+                {
+                    count = Some(field(dest)?);
+                    continue;
+                }
                 let Rvalue::Use(op, ..) = value else {
                     return None;
                 };
