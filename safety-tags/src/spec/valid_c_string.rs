@@ -1,26 +1,26 @@
-use super::{Allocated, ValidCString, ValidString};
+use super::{Allocated, ValidCString};
 use crate::formula::Logic;
-use crate::strings::{ByteLogic, CStrInput, CStrMode, Utf8Input};
-use safety_tags_macros::formula;
-
-impl ValidString {
-    pub fn input<A, N>(args: &[A], length: impl FnOnce(&A) -> Option<N>) -> Option<Utf8Input<N>> {
-        match args {
-            [_] => Some(Utf8Input::Iterator),
-            [_, _, n] => Some(Utf8Input::Bytes(length(n)?)),
-            _ => None,
-        }
-    }
-
-    pub fn valid<D: ByteLogic>(d: &D, bytes: &[D::Int]) -> D::Bool
-    where
-        D::Bool: Clone + std::ops::Not<Output = D::Bool>,
-    {
-        crate::strings::valid_utf8(d, bytes)
-    }
-}
+use crate::strings::{CStrInput, CStrMode};
 
 impl ValidCString {
+    /// A suffix of an exact C string must include its final NUL.
+    pub fn suffix<D: Logic>(d: &D, base: &D::Int, start: &D::Int, end: &D::Int) -> D::Bool {
+        d.at_most(base, start) & d.less(start, end)
+    }
+
+    pub fn exact_end<D: Logic>(d: &D, start: &D::Int, n: &D::Int, end: &D::Int) -> D::Bool {
+        d.equal(&d.add(start, n), end)
+    }
+
+    pub fn payload_before_nul<D: Logic>(
+        d: &D,
+        start: &D::Int,
+        n: &D::Int,
+        end: &D::Int,
+    ) -> D::Bool {
+        d.at_most(&d.zero(), n) & d.less(&d.add(start, n), end)
+    }
+
     /// An unresolved length must never become a pointer scan.
     pub fn input<A, N>(
         args: &[A],
@@ -53,10 +53,8 @@ impl ValidCString {
     {
         match mode {
             CStrMode::Prefix => None,
-            CStrMode::Payload => Some(formula!(d, end <= len) & nul),
-            CStrMode::Exact => {
-                Some((formula!(d, end < len) & nul.clone()) | (formula!(d, end == len) & !nul))
-            }
+            CStrMode::Payload => Some(d.at_most(end, len) & nul),
+            CStrMode::Exact => Some((d.less(end, len) & nul.clone()) | (d.equal(end, len) & !nul)),
         }
     }
 
@@ -76,7 +74,7 @@ impl ValidCString {
         use CStrInput::{Exact, Payload, Prefix};
         match known {
             Prefix => {
-                (matches!(requested, Prefix) && implies(formula!(d, start == base))).then_some(true)
+                (matches!(requested, Prefix) && implies(d.equal(start, base))).then_some(true)
             }
             Payload(size) => {
                 let n = requested.length()?;

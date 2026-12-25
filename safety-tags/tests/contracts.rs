@@ -96,9 +96,10 @@ fn loop_scopes_and_snapshots() {
 }
 
 #[test]
-fn address_definitions_drive_checks() {
+fn built_in_address_predicates_match_their_signatures() {
     use safety_tags::predicate::{AddressPredicate, Comparison};
     for (tag, predicate) in [
+        ("Null", AddressPredicate::Address(Comparison::Eq(0))),
         ("NonNull", AddressPredicate::Address(Comparison::Ne(0))),
         ("Align", AddressPredicate::Remainder(Comparison::Eq(0))),
     ] {
@@ -106,6 +107,20 @@ fn address_definitions_drive_checks() {
         assert_eq!(spec.kind.predicate(), Some(predicate));
     }
     assert_eq!(PropertyKind::Allocated.predicate(), None);
+}
+
+#[test]
+fn valid_string_overloads_share_one_tag_and_roles() {
+    let spec = find_spec("ValidString").unwrap();
+    assert_eq!(
+        spec.kind.contract_roles(),
+        &[ContractKind::Precond, ContractKind::Hazard]
+    );
+    assert_eq!(spec.contract_kind, ContractKind::Precond);
+    assert_eq!(spec.forms, &[&[Target, Ty, Expr][..], &[Target][..]]);
+    assert!(spec.accepts_arity(1));
+    assert!(!spec.accepts_arity(2));
+    assert!(spec.accepts_arity(3));
 }
 
 #[test]
@@ -230,19 +245,25 @@ fn c_string_flag_is_optional_and_checked() {
 }
 
 #[test]
-fn selected_overload_controls_binding() {
-    use safety_tags::spec::Binding;
+fn selected_overload_preserves_operand_roles() {
+    use safety_tags::ArgKind::Ident;
     for (source, expected) in [
-        ("SubsliceTransmute([u8], [u32])", Binding::SliceElement),
-        ("InBound(p)", Binding::Direct),
-        ("InBound(p, T)", Binding::Direct),
-        ("InBound(s, i)", Binding::SliceIndex),
-        ("InBound(p, T, n)", Binding::Direct),
-        ("Allocated(p)", Binding::Direct),
-        ("Allocated(p, T)", Binding::Direct),
-        ("Allocated(p, T, n)", Binding::Direct),
-        ("Allocated(p, T, allocator = A)", Binding::Direct),
-        ("Allocated(p, T, n, allocator = A)", Binding::Direct),
+        ("ContainNoType(T, Rc, Cell)", &[Ty, Ident, Ident][..]),
+        ("ValidNum(a < b, b < c)", &[Expr, Expr]),
+        ("SubsliceTransmute([u8], [u32])", &[Ty, Ty]),
+        ("InBound(p)", &[Target]),
+        ("InBound(p, T)", &[Target, Ty]),
+        ("InBound(s, i)", &[Target, Expr]),
+        ("InBound(s, 1..3)", &[Target, Expr]),
+        ("InBound(p, T, n)", &[Target, Ty, Expr]),
+        ("Allocated(p)", &[Target]),
+        ("Allocated(p, T)", &[Target, Ty]),
+        ("Allocated(p, T, n)", &[Target, Ty, Expr]),
+        ("Allocated(p, T, allocator = A)", &[Target, Ty, Ident]),
+        (
+            "Allocated(p, T, n, allocator = A)",
+            &[Target, Ty, Expr, Ident],
+        ),
     ] {
         let call = parse_rapx_attr(&format!("#[rapx::requires({source})]"), "requires")
             .unwrap()
@@ -254,7 +275,12 @@ fn selected_overload_controls_binding() {
                 (role == Ty) == ty
             })
             .unwrap();
-        assert_eq!(spec.kind.binding(form), expected, "{source}");
+        assert!(
+            spec.roles(form, call.args.len())
+                .unwrap()
+                .eq(expected.iter().copied()),
+            "{source}"
+        );
     }
 }
 

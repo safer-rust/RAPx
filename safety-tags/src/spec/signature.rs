@@ -36,17 +36,6 @@ pub fn bool_arg(name: &str, expr: &syn::Expr) -> Option<bool> {
     }
 }
 
-/// How the host binds the operands of a selected signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Binding {
-    Direct,
-    SliceIndex,
-    /// Resolve each type operand as a slice element.
-    SliceElement,
-    /// The final parameter occurs one or more times.
-    RepeatLast,
-}
-
 pub struct PropertySpec {
     /// Tag name as written in contracts (e.g. `"Allocated"`).
     pub tag: &'static str,
@@ -72,7 +61,7 @@ impl PropertySpec {
         form: &'static [ArgKind],
         arity: usize,
     ) -> Option<impl Iterator<Item = ArgKind>> {
-        if arity > form.len() && self.kind.binding(form) != Binding::RepeatLast {
+        if arity > form.len() && !self.kind.is_variadic(form) {
             return None;
         }
         let skip = if arity < form.len() {

@@ -17,6 +17,7 @@ use crate::contract::type_invariants::get_type_invariants_from_json;
 use crate::contract::{ContractKind, MirBase as _, PropertyKind, attr::instantiated_invariants};
 use crate::def_ids::{diagnostic_api, lang_api, other_api, type_ids};
 use crate::util::mir_utils;
+use safety_tags::spec::TransferEffect;
 use std::collections::{HashMap, HashSet};
 
 use rustc_abi::{FIRST_VARIANT, FieldIdx, VariantIdx};
@@ -2402,15 +2403,15 @@ fn is_ptr_from_ptr_add(tcx: TyCtxt<'_>, caller: DefId, ptr_place: &PlaceKey) -> 
     false
 }
 
-// ── Ownership transfer violation scanning ────────────────────────
+// ── Ownership transfer observations ────────────────────────
 
-pub(crate) fn ownership_transfer_violation(
+pub(crate) fn ownership_transfer_observation(
     tcx: TyCtxt<'_>,
     caller: DefId,
     call_block: BasicBlock,
     destination: Option<Local>,
     origin_place: &PlaceKey,
-) -> Option<String> {
+) -> Option<(TransferEffect, String)> {
     let body = tcx.optimized_mir(caller);
     let reachable = blocks_reachable_after_call(tcx, caller, call_block);
 
@@ -2418,7 +2419,7 @@ pub(crate) fn ownership_transfer_violation(
 
     if let Some(reason) = pre_existing_view_on_origin(tcx, caller, call_block, &reachable, &origins)
     {
-        return Some(reason);
+        return Some((TransferEffect::PreExistingView, reason));
     }
 
     let start = match &body.basic_blocks[call_block].rapx_terminator().kind {
@@ -2496,10 +2497,11 @@ pub(crate) fn ownership_transfer_violation(
                             place_is_raw_access_to_live_origin(place, &live_origins)
                         })
                     {
-                        return Some(
+                        return Some((
+                            TransferEffect::RawAccess,
                             "raw pointer reused after ownership was transferred to an owning value"
                                 .into(),
-                        );
+                        ));
                     }
                     let copies_origin = rvalue_copies_live_origin_value(rvalue, &live_origins);
                     kill_strongly_updated_origins(&body.local_decls, target, &mut live_origins);
@@ -2526,9 +2528,10 @@ pub(crate) fn ownership_transfer_violation(
 
         let terminator = &block.rapx_terminator();
         if terminator_uses_live_origin(&terminator.kind, &live_origins) {
-            return Some(
+            return Some((
+                TransferEffect::PassedToCall,
                 "raw pointer passed to another call after ownership was transferred".into(),
-            );
+            ));
         }
         if let TerminatorKind::Call {
             func,

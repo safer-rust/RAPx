@@ -20,7 +20,9 @@ use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Mutability, Operand, ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
-use safety_tags::spec::{Access, Alias, AliasResult, ReferenceView};
+use safety_tags::spec::{
+    Access, Alias, AliasResult, BorrowFacts, ReadEffect, ReferenceView, TransferEffect,
+};
 use z3::ast::{Ast, Bool, Int};
 
 /// Information about a value's ultimate origin.
@@ -231,61 +233,48 @@ fn flow_xor_violation<'tcx>(
                 vm_state.len_from_value(val)
             })
         });
-        let conflict = Alias::conflict(
+        let conflict = Alias::check_borrow(
             new,
             existing,
-            || {
-                view_size
-                    .as_ref()
-                    .zip(live_size.as_ref())
-                    .and_then(|(size, live_size)| {
-                        byte_ranges_may_overlap(
-                            vm_state,
-                            &origin_val.z3_term,
-                            size,
-                            &val.z3_term,
-                            live_size,
-                        )
-                    })
-            },
-            || {
-                // A shared reference never grants exclusive access by itself.
-                // UnsafeCell may permit writes, but does not prove exclusivity.
-                if existing.access == Access::Shared {
+            BorrowFacts {
+                overlaps: &|| {
+                    view_size
+                        .as_ref()
+                        .zip(live_size.as_ref())
+                        .and_then(|(size, live_size)| {
+                            byte_ranges_may_overlap(
+                                vm_state,
+                                &origin_val.z3_term,
+                                size,
+                                &val.z3_term,
+                                live_size,
+                            )
+                        })
+                },
+                pointee_freeze: &|| {
                     let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-                    return if pointee.is_freeze(vm_state.tcx, env) {
-                        AliasResult::Conflict
-                    } else {
-                        AliasResult::Unknown
+                    pointee.is_freeze(vm_state.tcx, env)
+                },
+                forwarded,
+                derived_from_live: &|| vm_state.alloc_derives_from(origin_alloc, prov.alloc_id),
+                inactive_parent: &|| {
+                    origin_place.as_local().is_some()
+                        && alias_hazard::inactive_parent_reborrow(
+                            vm_state.tcx,
+                            query.caller,
+                            query.block,
+                            statement,
+                            *local,
+                            origin_local,
+                        )
+                },
+                within_parent: &|| {
+                    let Some((child, parent)) = view_size.as_ref().zip(live_size.as_ref()) else {
+                        return false;
                     };
-                }
-                // A raw input predates every local borrow. Allocation ancestry
-                // alone cannot distinguish siblings from a reborrow.
-                if forwarded || !vm_state.alloc_derives_from(origin_alloc, prov.alloc_id) {
-                    return AliasResult::Conflict;
-                }
-                if origin_place.as_local().is_none()
-                    || !alias_hazard::inactive_parent_reborrow(
-                        vm_state.tcx,
-                        query.caller,
-                        query.block,
-                        statement,
-                        *local,
-                        origin_local,
-                    )
-                {
-                    return AliasResult::Unknown;
-                }
-                // A reborrow can only cover bytes granted by its parent.
-                let Some((child, parent)) = view_size.as_ref().zip(live_size.as_ref()) else {
-                    return AliasResult::Unknown;
-                };
-                let offset = &origin_val.z3_term - &val.z3_term;
-                if vm_state.path_implies(&Bool::and(&[offset.ge(0), (offset + child).le(parent)])) {
-                    AliasResult::NoConflict
-                } else {
-                    AliasResult::Unknown
-                }
+                    let offset = &origin_val.z3_term - &val.z3_term;
+                    vm_state.path_implies(&Bool::and(&[offset.ge(0), (offset + child).le(parent)]))
+                },
             },
         );
         match conflict {
@@ -771,11 +760,33 @@ fn check_alias_exclusivity<'tcx>(
         AliasProducer::OwnershipTransfer(source_arg) => {
             check_ownership_transfer_alias(vm_state, query, source_arg)
         }
-        AliasProducer::ReadMemory(source_arg) => {
-            check_read_memory_alias(vm_state, query, source_arg)
-        }
-        AliasProducer::CopyMemory(source_arg) => {
-            check_copy_memory_alias(vm_state, query, source_arg)
+        AliasProducer::ReadMemory(source_arg) | AliasProducer::CopyMemory(source_arg) => {
+            let Some(source) = query.args.get(source_arg) else {
+                return VmAliasResult::Unknown;
+            };
+            let value = vm_state.value_of_operand(source);
+            let accepted = origin_alias_hazard_accepted(vm_state, &value);
+            let is_copy = || {
+                let TyKind::RawPtr(pointee, _) = value.ty.kind_ref() else {
+                    return false;
+                };
+                let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
+                vm_state.tcx.type_is_copy_modulo_regions(env, *pointee)
+            };
+            let effect = std::cell::LazyCell::new(|| read_effect(vm_state, query, source, &value));
+            let result = if matches!(producer, AliasProducer::CopyMemory(_)) {
+                Alias::check_copy(accepted, is_copy)
+            } else {
+                Alias::check_read(accepted, is_copy, || *effect)
+            };
+            match result {
+                AliasResult::NoConflict => VmAliasResult::Proved,
+                AliasResult::Unknown => VmAliasResult::Unknown,
+                AliasResult::Conflict => VmAliasResult::Failed(match *effect {
+                    ReadEffect::BothDropped => "both copies from ptr::read release the same Box",
+                    _ => "read API value escapes while the source pointer persists — structural alias hazard",
+                }.into()),
+            }
         }
     }
 }
@@ -1268,61 +1279,38 @@ fn check_ownership_transfer_alias<'tcx>(
     query: &QueryContext<'tcx>,
     source_arg: usize,
 ) -> VmAliasResult {
-    let Some(origin_arg) = query.args.get(source_arg) else {
-        return VmAliasResult::Unknown;
+    let origin = query
+        .args
+        .get(source_arg)
+        .and_then(alias_hazard::operand_place);
+    let observation = origin.as_ref().and_then(|place| {
+        alias_hazard::ownership_transfer_observation(
+            vm_state.tcx,
+            query.caller,
+            query.block,
+            query.destination,
+            place,
+        )
+    });
+    let (effect, reason) = match observation {
+        Some((effect, reason)) => (effect, reason),
+        None if origin.is_some() => (TransferEffect::Isolated, String::new()),
+        None => (TransferEffect::Unknown, String::new()),
     };
-
-    let tcx = vm_state.tcx;
-    let caller = query.caller;
-    let call_block = query.block;
-    let destination = query.destination;
-
-    let origin_place = alias_hazard::operand_place(origin_arg);
-    let Some(origin_place) = origin_place else {
-        return VmAliasResult::Unknown;
-    };
-
-    if let Some(reason) = alias_hazard::ownership_transfer_violation(
-        tcx,
-        caller,
-        call_block,
-        destination,
-        &origin_place,
-    ) {
-        return VmAliasResult::Failed(reason);
+    match Alias::check_ownership_transfer(effect) {
+        AliasResult::NoConflict => VmAliasResult::Proved,
+        AliasResult::Unknown => VmAliasResult::Unknown,
+        AliasResult::Conflict => VmAliasResult::Failed(reason),
     }
-
-    VmAliasResult::Proved
 }
 
-fn check_read_memory_alias<'tcx>(
+/// Collect evidence about the read result and the original storage.
+fn read_effect<'tcx>(
     vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
-    source_arg: usize,
-) -> VmAliasResult {
-    let Some(origin_arg) = query.args.get(source_arg) else {
-        return VmAliasResult::Unknown;
-    };
-
-    let origin_val = vm_state.value_of_operand(origin_arg);
-
-    // If the enclosing function accepted the structural-alias hazard for *this*
-    // origin's allocation (via `Alias(self)` in its contract), the read is
-    // the accepted hazard rather than a violation.
-    if let Some(alloc_id) = origin_val.provenance_alloc_id()
-        && vm_state.has_alias_hazard(alloc_id)
-    {
-        return VmAliasResult::Proved;
-    }
-
-    if let rustc_middle::ty::TyKind::RawPtr(pointee, _) = origin_val.ty.kind_ref() {
-        let tcx = vm_state.tcx;
-        let typing_env = crate::compat::typing_env_post_analysis(tcx, query.caller);
-        if tcx.type_is_copy_modulo_regions(typing_env, *pointee) {
-            return VmAliasResult::Proved;
-        }
-    }
-
+    origin_arg: &Operand<'tcx>,
+    origin_val: &VmValue<'tcx>,
+) -> ReadEffect {
     let tcx = vm_state.tcx;
     if query
         .callee
@@ -1341,50 +1329,20 @@ fn check_read_memory_alias<'tcx>(
                 && vm_state.storage_location(id, &provenance.offset).1.as_u64() == Some(0)
                 && read_memory::both_copies_are_dropped(tcx, query, local)
             {
-                return VmAliasResult::Failed(
-                    "both copies from ptr::read release the same Box".into(),
-                );
+                return ReadEffect::BothDropped;
             }
             if let Some(&source) = mir_utils::operand_mir_place(origin_arg)
                 && read_memory::source_is_abandoned(tcx, query, local, source)
             {
-                return VmAliasResult::Proved;
+                return ReadEffect::SourceAbandoned;
             }
         }
-        return VmAliasResult::Unknown;
+        return ReadEffect::Unknown;
     }
 
-    if !alias_hazard::destination_flows_to_return(tcx, query.caller, query.destination) {
-        return VmAliasResult::Proved;
+    if alias_hazard::destination_flows_to_return(tcx, query.caller, query.destination) {
+        ReadEffect::Returned
+    } else {
+        ReadEffect::Local
     }
-
-    VmAliasResult::Failed(
-        "read API value escapes while the source pointer persists — structural alias hazard".into(),
-    )
-}
-
-fn check_copy_memory_alias<'tcx>(
-    vm_state: &VmExecutor<'tcx>,
-    query: &QueryContext<'tcx>,
-    source_arg: usize,
-) -> VmAliasResult {
-    let Some(origin_arg) = query.args.get(source_arg) else {
-        return VmAliasResult::Unknown;
-    };
-    let origin_val = vm_state.value_of_operand(origin_arg);
-    if let Some(alloc_id) = origin_val.provenance_alloc_id()
-        && vm_state.has_alias_hazard(alloc_id)
-    {
-        return VmAliasResult::Proved;
-    }
-    if let rustc_middle::ty::TyKind::RawPtr(pointee, _) = origin_val.ty.kind_ref() {
-        let typing_env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-        if vm_state
-            .tcx
-            .type_is_copy_modulo_regions(typing_env, *pointee)
-        {
-            return VmAliasResult::Proved;
-        }
-    }
-    VmAliasResult::Unknown
 }

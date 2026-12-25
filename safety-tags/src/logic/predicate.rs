@@ -49,28 +49,3 @@ impl AddressPredicate {
     pub const NON_ZERO: Self = Self::Address(Comparison::Ne(0));
     pub const ALIGNED: Self = Self::Remainder(Comparison::Eq(0));
 }
-
-// Validate the body against its formal parameters at compile time. Matching
-// the actual names prevents a typo from silently selecting an argument.
-macro_rules! definition {
-    ([$($forms:tt)*]) => { None };
-    ([$($forms:tt)*] { fn $($rules:tt)* }) => { None };
-    ([$($forms:tt)*] { evidence $methods:tt }) => { None };
-    ([($p:ident: Target)] { addr($value:ident) $op:tt $n:literal }) => {{
-        macro_rules! bind { ($p) => { AddressPredicate::Address }; }
-        Some(bind!($value)(definition!(@cmp $op $n)))
-    }};
-    ([($p:ident: Target, $t:ident: Ty)] {
-        addr($value:ident) % align_of($ty:ident) $op:tt $n:literal
-    }) => {{
-        macro_rules! bind { ($p, $t) => { AddressPredicate::Remainder }; }
-        Some(bind!($value, $ty)(definition!(@cmp $op $n)))
-    }};
-    (@cmp == $n:literal) => { $crate::predicate::Comparison::Eq($n) };
-    (@cmp != $n:literal) => { $crate::predicate::Comparison::Ne($n) };
-}
-
-pub(crate) use definition;
-
-#[cfg(test)]
-mod tests;

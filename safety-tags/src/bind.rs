@@ -149,22 +149,22 @@ pub fn primitive<T: Copy, D: Copy, R: Copy>(
     exprs: &[Expr],
     scope: &(impl Numbers<T, D> + ?Sized),
     accepts: impl FnMut(&Expr, spec::ArgKind) -> bool,
-    resolve: impl Fn(spec::Binding, spec::ArgKind, &Expr) -> Option<PropertyArg<T, D, R>>,
+    resolve: impl Fn(spec::ArgKind, &Expr) -> Option<PropertyArg<T, D, R>>,
     slice_index: impl FnOnce(&Expr, &Expr) -> Option<PropertyArg<T, D, R>>,
 ) -> Result<Property<T, D, R>, spec::FormError> {
     let form = spec.select_call(exprs, accepts)?;
-    let binding = spec.kind.binding(form);
     let args = if spec.kind == PropertyKind::ValidNum {
         let predicates = scope
             .predicates(exprs)
             .filter(|p| !p.is_empty())
             .ok_or(spec::FormError::NoMatch)?;
         vec![PropertyArg::Predicates(predicates)]
-    } else if let (spec::Binding::SliceIndex, [slice, index]) = (binding, exprs) {
+    } else if spec.kind == PropertyKind::InBound
+        && let Some((slice, index)) = spec::InBound::slice_operands(form, exprs)
+    {
         vec![slice_index(slice, index).ok_or(spec::FormError::NoMatch)?]
     } else {
-        bind_positional(spec, form, exprs, |role, expr| resolve(binding, role, expr))
-            .ok_or(spec::FormError::NoMatch)?
+        bind_positional(spec, form, exprs, resolve).ok_or(spec::FormError::NoMatch)?
     };
     Ok(tagged_atom(spec, spec.kind, args))
 }
@@ -266,7 +266,6 @@ pub trait Signature<T: Copy + Eq, D: Copy + Eq, R: Copy + Eq>: Numbers<T, D> {
     fn argument(
         &self,
         spec: &spec::PropertySpec,
-        binding: spec::Binding,
         role: spec::ArgKind,
         expr: &Expr,
     ) -> Option<PropertyArg<T, D, R>>;
@@ -335,7 +334,7 @@ pub trait Signature<T: Copy + Eq, D: Copy + Eq, R: Copy + Eq>: Numbers<T, D> {
             exprs,
             self,
             |expr, role| self.accepts(spec, expr, role),
-            |binding, role, expr| self.argument(spec, binding, role, expr),
+            |role, expr| self.argument(spec, role, expr),
             |slice, index| self.slice_index(slice, index),
         )
         .map_err(|err| {

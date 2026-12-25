@@ -2,172 +2,81 @@
 //! `Pinned` and `Opened` require evidence beyond the numeric pointer or descriptor.
 //! The VM assumes `NonVolatile` because it does not model volatile access.
 
-use crate::layout::Bits;
-use crate::ownership::Ownership;
-use crate::predicate::{AddressPredicate, definition};
-
-mod bounds;
+mod address;
+mod alias;
+mod alive;
+mod allocated;
+mod atomic_update;
 pub(crate) mod compound;
+mod contain_no_type;
 mod declare;
-mod layout;
-mod memory;
-mod ownership;
+mod in_bound;
+mod index_in_bound;
+mod indices_disjoint;
+mod indices_in_bound;
+mod init;
+mod no_internal_mut;
+mod no_padding;
+mod no_raw_ptr;
+mod non_overlap;
+mod non_volatile;
+mod opened;
+mod owning;
+mod pinned;
+mod ptr_from;
+mod ref_send;
 mod signature;
-mod strings;
-mod values;
+mod size;
+mod slice_offset;
+mod subslice_transmute;
+mod r#trait;
+mod typed;
+mod uni_internal_mut;
+mod unreachable;
+mod unwrap;
+mod valid_c_string;
+mod valid_num;
+mod valid_string;
+mod valid_transmute;
+mod write_access;
+
 pub use crate::logic::Contains;
-pub use bounds::SliceSelection;
+pub use alias::{Access, AliasResult, BorrowFacts, ReadEffect, ReferenceView, TransferEffect};
 use declare::define_properties;
-pub use memory::WriteAccess;
-pub use ownership::{Access, AliasResult, ReferenceView};
+pub use in_bound::SliceSelection;
 pub use signature::{
-    ArgKind, Binding, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
+    ArgKind, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
+pub use write_access::WriteAccess;
 
 // Keep declarations in alphabetical order by public tag, including renamed kinds.
 define_properties! {
-    /// Aliasing hazard originating at `p`. See [live reference conflicts](Alias::conflict).
-    Alias(p: Target): Hazard {
-        evidence {
-            /// Compare the new view of `p` with one live reference. A common
-            /// allocation alone proves neither overlap nor a legal reborrow.
-            /// `borrow_conflict` evaluates the borrow rules assuming the views overlap.
-            pub fn conflict<A: Eq>(
-                new: ReferenceView<A>,
-                live: ReferenceView<A>,
-                overlaps: impl FnOnce() -> Option<bool>,
-                borrow_conflict: impl FnOnce() -> AliasResult,
-            ) -> AliasResult {
-                if new.root != live.root {
-                    return AliasResult::NoConflict;
-                }
-                if new.access == Access::Shared && live.access == Access::Shared {
-                    return AliasResult::NoConflict;
-                }
-                let overlap = overlaps();
-                if overlap == Some(false) {
-                    return AliasResult::NoConflict;
-                }
-                match borrow_conflict() {
-                    AliasResult::NoConflict => AliasResult::NoConflict,
-                    AliasResult::Conflict if overlap == Some(true) => AliasResult::Conflict,
-                    _ => AliasResult::Unknown,
-                }
-            }
-        }
-    }
+    /// Aliasing hazard originating at `p`. See [live reference conflicts](Alias::check_borrow).
+    Alias(p: Target): Hazard;
 
     /// The address of `p` is a multiple of the alignment of `T`.
-    Align(p: Target, T: Ty): Precond { addr(p) % align_of(T) == 0 }
+    Align(p: Target, T: Ty): Precond;
 
     /// The pointee [outlives the specified lifetime](Alive::covers).
-    Alive(p: Target)
-        | (p: Target, lifetime: Lifetime): Precond {
-        evidence {
-            /// A source outlives itself and a static source outlives every region.
-            /// The host resolves other relations from the signature's lifetime bounds.
-            pub fn outlives<R: Eq>(
-                source: R,
-                required: R,
-                static_region: R,
-                declared: impl FnOnce() -> bool,
-            ) -> bool {
-                source == required || source == static_region || (required != static_region && declared())
-            }
-
-            /// Check a live pointer against an optional lifetime requirement. A live
-            /// allocation alone supplies no proof of an explicit lifetime.
-            pub fn covers<R>(
-                source: Option<R>,
-                required: Option<R>,
-                covers: impl FnOnce(R, R) -> bool,
-            ) -> Option<bool> {
-                match required {
-                    None => Some(true),
-                    Some(required) => source.map(|source| covers(source, required)),
-                }
-            }
-
-            /// A local owner disproves a static lifetime. Its absence alone
-            /// does not establish that a heap allocation is static.
-            pub fn static_heap(owned_here: bool) -> Option<bool> {
-                owned_here.then_some(false)
-            }
-
-            /// An external allocation can be backed by a live reference or owner.
-            /// Without an identifiable origin there is no liveness verdict.
-            pub fn external(
-                live_reference: bool,
-                live_owner: bool,
-                known_origin: impl FnOnce() -> bool,
-            ) -> Option<bool> {
-                if live_reference || live_owner {
-                    Some(true)
-                } else {
-                    known_origin().then_some(false)
-                }
-            }
-        }
-    }
+    Alive(p: Target): Precond;
+    Alive(p: Target, lifetime: Lifetime): Precond;
 
     /// A [live allocation](Allocated::check) covers the requested elements at `p`. A named allocator can be specified with `allocator = name`.
-    Allocated(p: Target)
-        | (p: Target, T: Ty, n: Expr = 1)
-        | (p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond {
-        fn check(p: Ptr, bytes: Expr) -> bool {
-            let a = allocation(p);
-            alive(a) && (0 <= bytes && InBound::forward(base(a), end(a), addr(p), bytes))
-        }
-        // A recorded subrange supplies bounds independently of storage lifetime.
-        fn covers(base, size, p, bytes) -> bool {
-            0 <= bytes && InBound::forward(base, base + size, p, bytes)
-        }
-    }
+    Allocated(p: Target): Precond;
+    Allocated(p: Target, T: Ty, n: Expr = 1): Precond;
+    Allocated(p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond;
 
     /// Raw pointer updates are synchronized or atomic.
-    AtomicUpdate(T: Ty): Precond {
-        evidence {
-            /// An unrelated atomic operation cannot protect a plain write.
-            pub fn check(
-                unsynchronized: Contains,
-                atomic_update: impl FnOnce() -> bool,
-                plain_write: impl FnOnce() -> bool,
-            ) -> Option<bool> {
-                match unsynchronized {
-                    Contains::Yes => Some(atomic_update() && !plain_write()),
-                    other => RefSend::check(other),
-                }
-            }
-        }
-    }
+    AtomicUpdate(T: Ty): Precond;
 
     /// The type structurally excludes the named types. More than one exclusion is allowed.
-    ContainNoType(T: Ty, excluded: Ident) [Binding::RepeatLast]: Precond {
-        evidence {
-            pub fn check(found: Contains) -> Option<bool> {
-                match found {
-                    Contains::Yes => Some(false),
-                    Contains::No => Some(true),
-                    Contains::Maybe => None,
-                }
-            }
-        }
-    }
+    ContainNoType(T: Ty, excluded: Ident, ...): Precond;
 
     /// A [pointer movement](InBound::within) stays within its allocation,
     /// or a slice [index](InBound::index) or [range](InBound::range) fits.
-    InBound(p: Target)
-        | (slice: Target, index: Expr) [Binding::SliceIndex]
-        | (p: Target, T: Ty, count: Expr = 1): Precond {
-        // Slice selections have unsigned endpoints. A half-open range may be empty.
-        fn index(i, len) -> bool { i < len }
-        fn prefix(end, len) -> bool { end <= len }
-        fn range(start, end, len) -> bool { start <= end && end <= len }
-        fn nonempty_range(start, end, len) -> bool { start < end && end <= len }
-        // Direction is resolved by the caller. The limit is the exclusive endpoint.
-        fn forward(base, limit, p, extent) -> bool { base <= p && p + extent <= limit }
-        fn backward(base, limit, p, extent) -> bool { base <= p - extent && p <= limit }
-    }
+    InBound(p: Target): Precond;
+    InBound(slice: Target, index: Expr): Precond;
+    InBound(p: Target, T: Ty, count: Expr = 1): Precond;
 
     /// The index selects a valid element or range for a slice of this length.
     IndexInBound(index: Target, len: Expr): Precond;
@@ -176,321 +85,98 @@ define_properties! {
     IndicesDisjoint(left: Target, right: Target): Precond;
 
     /// Every index selects a valid element or range for this length.
-    IndicesInBound(indices: Target, len: Expr): Precond {
-        fn prefix(n, capacity) -> bool { InBound::range(0, n, capacity) }
-        fn member(index, n) -> bool { 0 <= index && InBound::index(index, n) }
-    }
+    IndicesInBound(indices: Target, len: Expr): Precond;
 
     /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::prefix).
-    Init(p: Target)
-        | (p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option {
-        fn prefix_len(len, count) -> bool { InBound::range(0, count, len) }
-        fn established(len, count, prefix: Option<Int>) -> bool {
-            Self::prefix_len(len, count) && match prefix {
-                Some(initialized) => count <= initialized,
-                None => count == 0,
-            }
-        }
-        // A copied byte prefix proves initialization independently of type validity.
-        fn copied_bytes(count, bytes, available) -> bool { 0 <= count && bytes <= available }
-        // All operands use the same unit. An initialized prefix begins at zero.
-        fn prefix(len, index, count) -> bool { Allocated::covers(0, len, index, count) }
-        // The host resolves a positive stride and the byte offset modulo that stride.
-        fn at_byte(len, offset, count, stride, remainder) -> bool {
-            remainder == 0 && Self::prefix(len * stride, offset, count * stride)
-        }
-        evidence {
-            /// A single write into MaybeUninit initializes only the object at offset zero.
-            pub fn written_object<T: Eq>(
-                offset: Option<u64>, written: Option<T>, expected: Option<T>,
-            ) -> bool {
-                offset == Some(0) && written.is_some() && written == expected
-            }
-
-            /// A whole-allocation flag cannot replace field or MaybeUninit evidence.
-            pub fn whole(initialized: bool, maybe_uninit: bool, needs_fields: bool) -> bool {
-                initialized && !maybe_uninit && !needs_fields
-            }
-        }
-    }
+    Init(p: Target): Precond | Hazard | Option;
+    Init(p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option;
 
     /// The type contains no interior mutability.
-    NoInternalMut(T: Ty): Precond {
-        evidence {
-            pub fn check(plain_write: bool, atomic_update: impl FnOnce() -> bool) -> bool {
-                !plain_write && !atomic_update()
-            }
-        }
-    }
+    NoInternalMut(T: Ty): Precond;
 
     /// The address of `p` is nonzero.
-    NonNull(p: Target): Precond { addr(p) != 0 }
+    NonNull(p: Target): Precond;
 
     /// The selected [memory ranges](NonOverlap::elements) or
     /// [index ranges](NonOverlap::index_overlap) are pairwise disjoint.
-    NonOverlap(indices: Target)
-        | (left: Target, right: Target)
-        | (left: Target, right: Target, T: Ty)
-        | (left: Target, right: Target, T: Ty, n: Expr): Precond {
-        fn regions(left, left_bytes, right, right_bytes) -> bool {
-            left_bytes <= 0 || right_bytes <= 0
-                || left + left_bytes <= right || right + right_bytes <= left
-        }
-    }
+    NonOverlap(indices: Target): Precond;
+    NonOverlap(left: Target, right: Target): Precond;
+    NonOverlap(left: Target, right: Target, T: Ty): Precond;
+    NonOverlap(left: Target, right: Target, T: Ty, n: Expr): Precond;
 
     /// The memory is nonvolatile. RAPx currently assumes this condition.
-    NonVolatile(p: Target)
-        | (p: Target, T: Ty)
-        | (p: Target, T: Ty, n: Expr): Precond;
+    NonVolatile(p: Target): Precond;
+    NonVolatile(p: Target, T: Ty): Precond;
+    NonVolatile(p: Target, T: Ty, n: Expr): Precond;
 
     /// The type has [no internal or trailing padding](NoPadding::fields).
     NoPadding(T: Ty): Precond;
 
     /// The type contains no raw pointers.
-    NoRawPtr(T: Ty): Precond {
-        evidence {
-            pub fn check(raw_pointer: Contains) -> Option<bool> {
-                ContainNoType::check(raw_pointer)
-            }
-        }
-    }
+    NoRawPtr(T: Ty): Precond;
 
     /// The address of `p` is zero.
-    Null(p: Target): Precond { addr(p) == 0 }
+    Null(p: Target): Precond;
 
     /// The descriptor is open. Nonnegative numbers alone do not establish this.
     Opened(fd: Target): Precond;
 
     /// The pointee has [no other live owner](Owning::check).
-    Owning(p: Target)
-        | (p: Target, T: Ty)
-        | (p: Target, T: Ty, n: Expr): Precond {
-        evidence {
-            /// A competing live owner disproves uniqueness. Lack of a recognizable
-            /// transfer alone leaves ownership undecided.
-            pub fn check(facts: Ownership, competing_owner: bool) -> Option<bool> {
-                if competing_owner {
-                    return Some(false);
-                }
-                (facts.declared_owner || facts.trusted_origin()).then_some(true)
-            }
-        }
-    }
+    Owning(p: Target): Precond;
+    Owning(p: Target, T: Ty): Precond;
+    Owning(p: Target, T: Ty, n: Expr): Precond;
 
     /// The pointee stays at its address for the required lifetime.
-    Pinned(p: Target, lifetime: Lifetime): Precond | Hazard {
-        evidence {
-            /// A null pointer has no pointee. A non-null address alone gives no
-            /// evidence that the pointee stays in place for the required lifetime.
-            pub fn check(null: bool, stable_for_lifetime: Option<bool>) -> Option<bool> {
-                if null {
-                    Some(false)
-                } else {
-                    stable_for_lifetime
-                }
-            }
-        }
-    }
+    Pinned(p: Target, lifetime: Lifetime): Precond | Hazard;
 
     /// The pointer came from [a matching transfer](PtrFrom::check) via `T::into_raw` on this path.
-    PtrFrom(p: Target, T: Ty): Precond {
-        evidence {
-            /// A matching into_raw transfer establishes origin. Reconstructing an owner
-            /// also consumes a share, so a previously exhausted transfer is insufficient.
-            pub fn check(shares: Option<usize>, reconstructs_owner: impl FnOnce() -> bool) -> bool {
-                shares.is_some_and(|n| n > 0 || !reconstructs_owner())
-            }
-        }
-    }
+    PtrFrom(p: Target, T: Ty): Precond;
 
     /// Shared mutations through `&T` are synchronized.
-    RefSend(T: Ty): Precond {
-        evidence {
-            pub fn check(unsynchronized: Contains) -> Option<bool> {
-                ContainNoType::check(unsynchronized)
-            }
-        }
-    }
+    RefSend(T: Ty): Precond;
 
     /// The type has the specified [size in bytes](Size::bytes) or the indicated sizedness.
-    Size(T: Ty, sizedness: Ident)
-        | (T: Ty, bytes: Expr): Precond | Option {
-        fn bytes(actual, expected) -> bool { actual == expected }
-    }
+    Size(T: Ty, sizedness: Ident): Precond | Option;
+    Size(T: Ty, bytes: Expr): Precond | Option;
 
     /// The result starts at the selected offset in the slice and preserves the selected length for slice results.
-    SliceOffset(result: Target, slice: Target, index: Target): Postcond {
-        // Offsets and counts use elements, even for ZSTs. None selects one element.
-        fn within(offset, count: Option<Int>, slice_len) -> bool {
-            match count {
-                Some(n) => 0 <= offset && (0 <= n && offset + n <= slice_len),
-                None => 0 <= offset && offset < slice_len,
-            }
-        }
-        // Slice results require both lengths. Only thin pointers omit metadata.
-        fn matches(actual, expected, lengths: Option<(Int, Int)>) -> bool {
-            actual == expected && match lengths {
-                Some((actual_len, expected_len)) => actual_len == expected_len,
-                None => true,
-            }
-        }
-    }
+    SliceOffset(result: Target, slice: Target, index: Target): Postcond;
 
     /// Each destination-sized chunk of the source is a valid destination value.
-    SubsliceTransmute(From: Ty, To: Ty) [Binding::SliceElement]: Precond {
-        evidence {
-            /// A matching allocation contract authorizes this destination. Otherwise
-            /// preserve element identity or require nonzero layouts and unrestricted bits.
-            pub fn check<T: Eq>(
-                source: Option<T>,
-                destination: Option<T>,
-                licensed: Option<T>,
-                simd_lane: impl FnOnce(&T, &T) -> bool,
-                unrestricted: impl FnOnce(&T) -> bool,
-                size: impl Fn(&T) -> Option<u64>,
-            ) -> Option<bool> {
-                let Some(dst) = destination else {
-                    return Some(false);
-                };
-                if licensed.as_ref() == Some(&dst) {
-                    return Some(true);
-                }
-                let Some(src) = source else {
-                    return Some(false);
-                };
-                if src == dst || simd_lane(&src, &dst) {
-                    return Some(true);
-                }
-                if !unrestricted(&dst) {
-                    return Some(false);
-                }
-                let widths = (size(&src)?, size(&dst)?);
-                Some(widths.0 != 0 && widths.1 != 0)
-            }
-        }
-    }
+    SubsliceTransmute(From: Ty, To: Ty): Precond;
 
     /// Placeholder for an unresolved contract.
     Unknown as "TobeSpecified": Precond;
 
     /// The type implements the named trait.
-    Trait(T: Ty, bound: Ident): Precond | Option {
-        evidence {
-            /// Copy must hold for every instantiation. Missing evidence for an
-            /// arbitrary named bound is inconclusive.
-            pub fn check(
-                name: &str,
-                copy: impl FnOnce() -> bool,
-                sized: impl FnOnce() -> bool,
-                declared: impl FnOnce() -> bool,
-            ) -> Option<bool> {
-                match name {
-                    "Sized" => Some(sized()),
-                    "Copy" => Some(copy() || declared()),
-                    _ => declared().then_some(true),
-                }
-            }
-        }
-    }
+    Trait(T: Ty, bound: Ident): Precond | Option;
 
     /// Each selected value satisfies the type invariant of `T`. See [direct type evidence](Typed::direct).
-    Typed(p: Target)
-        | (p: Target, T: Ty, n: Expr = 1): Precond {
-        evidence {
-            /// Direct evidence for `Typed(p, T)`. A sequence view checks its element
-            /// type. A recorded write applies only at the initialized object's base.
-            /// A mismatch here leaves field projections and conversions to the host.
-            pub fn direct<T: Eq>(
-                stored: T,
-                expected: T,
-                sequence_element: Option<T>,
-                initialized_write: Option<T>,
-            ) -> bool {
-                stored == expected
-                    || sequence_element.as_ref() == Some(&stored)
-                    || initialized_write.as_ref() == Some(&expected)
-            }
-
-            /// A write to the object base is evidence only for the initialized object
-            /// itself. An unknown offset cannot establish a match.
-            pub fn written_at_base<T>(
-                initialized: bool,
-                offset: Option<u64>,
-                written: Option<T>,
-            ) -> Option<T> {
-                if initialized && offset == Some(0) {
-                    written
-                } else {
-                    None
-                }
-            }
-        }
-    }
+    Typed(p: Target): Precond;
+    Typed(p: Target, T: Ty, n: Expr = 1): Precond;
 
     /// Interior mutation is exclusive to a unique owner.
-    UniInternalMut(T: Ty): Precond {
-        evidence {
-            pub fn check(
-                plain_write: bool,
-                atomic_update: impl FnOnce() -> bool,
-                clonable: impl FnOnce() -> bool,
-            ) -> bool {
-                !NoInternalMut::check(plain_write, atomic_update) && !clonable()
-            }
-        }
-    }
+    UniInternalMut(T: Ty): Precond;
 
     /// Execution cannot reach this point.
     Unreachable(): Precond;
 
     /// The discriminant equals that of the requested variant.
-    Unwrap(value: Target, variant: Ident): Precond {
-        fn matches(actual, expected) -> bool { actual == expected }
-    }
+    Unwrap(value: Target, variant: Ident): Precond;
 
     /// Scan to the first NUL, or check a [bounded string](crate::strings::CStrMode).
     /// With a length, `with_nul` defaults to true.
-    ValidCString(p: Target)
-        | (p: Target, n: Expr)
-        | (p: Target, n: Expr, with_nul: Bool): Precond {
-        // A suffix of an exact C string must include its final NUL.
-        fn suffix(base, start, end) -> bool { base <= start && start < end }
-        fn exact_end(start, n, end) -> bool { start + n == end }
-        fn payload_before_nul(start, n, end) -> bool { 0 <= n && start + n < end }
-    }
+    ValidCString(p: Target): Precond;
+    ValidCString(p: Target, n: Expr): Precond;
+    ValidCString(p: Target, n: Expr, with_nul: Bool): Precond;
 
     /// All supplied [numeric comparisons](crate::numeric::RelOp) hold, for example `ValidNum(i <= n)`.
-    ValidNum(condition: Expr) [Binding::RepeatLast]: Precond;
+    ValidNum(condition: Expr, ...): Precond;
 
     /// The selected bytes form [valid UTF-8](crate::strings::valid_utf8).
-    ValidString(p: Target, T: Ty, n: Expr)
-        | (p: Target): Precond | Hazard {
-        // A subrange can cut through a multibyte character.
-        fn same_range(start, len, base, size) -> bool { start == base && len == size }
-    }
+    ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard;
+    ValidString(p: Target): Precond | Hazard;
 
     /// Every valid source representation is [valid for the destination](ValidTransmute::check).
-    ValidTransmute(From: Ty, To: Ty): Precond {
-        evidence {
-            /// Check universal representation compatibility. Equal sizes alone do not
-            /// establish validity for a restricted destination.
-            pub fn check(
-                identical: bool,
-                source: (Option<u64>, Bits),
-                destination: (Option<u64>, Bits),
-            ) -> Option<bool> {
-                if identical {
-                    return Some(true);
-                }
-                if source.0? != destination.0? {
-                    return Some(false);
-                }
-                match (source.1, destination.1) {
-                    (Bits::Any | Bits::Restricted, Bits::Any) => Some(true),
-                    (Bits::Any, Bits::Restricted) => Some(false),
-                    _ => None,
-                }
-            }
-        }
-    }
+    ValidTransmute(From: Ty, To: Ty): Precond;
 }

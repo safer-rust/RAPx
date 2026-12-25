@@ -1,5 +1,5 @@
 use safety_tags::ownership::*;
-use safety_tags::spec::{Access, Alias, AliasResult, Alive, Owning, PtrFrom, ReferenceView};
+use safety_tags::spec::{Alive, Owning, PtrFrom};
 
 #[test]
 fn lifetime_bounds_are_queried_only_for_distinct_nonstatic_regions() {
@@ -119,52 +119,6 @@ fn manual_drop_requires_a_local_owner_or_mutable_borrow() {
 }
 
 #[test]
-fn alias_checks_overlap_and_borrow_conflict_in_both_directions() {
-    use Access::{Exclusive, Shared};
-    use AliasResult::{Conflict, NoConflict, Unknown};
-    let view = |access| ReferenceView { root: 1, access };
-    assert_eq!(
-        Alias::conflict(
-            view(Shared),
-            view(Shared),
-            || unreachable!(),
-            || unreachable!()
-        ),
-        NoConflict
-    );
-    for (new, live) in [
-        (Exclusive, Shared),
-        (Shared, Exclusive),
-        (Exclusive, Exclusive),
-    ] {
-        let (new, live) = (view(new), view(live));
-        assert_eq!(
-            Alias::conflict(new, live, || Some(false), || unreachable!()),
-            NoConflict
-        );
-        for (overlap, evidence, expected) in [
-            (Some(true), Conflict, Conflict),
-            (Some(true), Unknown, Unknown),
-            (None, Conflict, Unknown),
-            (None, Unknown, Unknown),
-        ] {
-            assert_eq!(
-                Alias::conflict(new, live, || overlap, || evidence),
-                expected
-            );
-        }
-        if live.access == Exclusive {
-            for overlap in [Some(true), None] {
-                assert_eq!(
-                    Alias::conflict(new, live, || overlap, || NoConflict),
-                    NoConflict
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn transfer_requires_the_same_owner_and_root() {
     let lookup = |owner, root| PtrFrom::matching_shares("Rc", root, owner, 7, 2);
     assert_eq!(lookup("Rc", Some(7)), Some(2));
@@ -199,29 +153,6 @@ fn only_a_live_dropping_local_can_compete() {
     ));
     assert!(!Owning::competing(1, Some(2), true, || true, || false));
     assert!(Owning::competing(1, Some(2), true, || true, || true));
-}
-
-#[test]
-fn distinct_roots_skip_overlap_queries() {
-    for new in [Access::Shared, Access::Exclusive] {
-        for live in [Access::Shared, Access::Exclusive] {
-            assert_eq!(
-                Alias::conflict(
-                    ReferenceView {
-                        root: 1,
-                        access: new
-                    },
-                    ReferenceView {
-                        root: 2,
-                        access: live
-                    },
-                    || unreachable!(),
-                    || unreachable!(),
-                ),
-                AliasResult::NoConflict
-            );
-        }
-    }
 }
 
 #[test]

@@ -160,7 +160,7 @@ pub fn instantiate<T: Copy, D: Copy, R: Copy>(
             ArgKind::Target => true,
             _ => false,
         },
-        |_, kind, expr| match kind {
+        |kind, expr| match kind {
             ArgKind::Target | ArgKind::Expr => Some(PropertyArg::Expr(scope.number(expr)?)),
             ArgKind::Ty => Some(PropertyArg::Ty(parse_type(expr)?)),
             ArgKind::Ident if spec.kind == PropertyKind::Size => {

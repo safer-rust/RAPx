@@ -32,6 +32,15 @@ impl Logic for Concrete {
 }
 
 #[test]
+fn init_checks_prefix_bounds_and_whole_object_evidence() {
+    assert!(Init::prefix_len(&Concrete, &4, &3));
+    assert!(!Init::prefix_len(&Concrete, &4, &5));
+    assert!(Init::whole(true, false, false));
+    assert!(!Init::whole(true, true, false));
+    assert_eq!(safety_tags::spec::PropertyKind::Init.predicate(), None);
+}
+
+#[test]
 fn sizes_and_bounds() {
     let d = &Concrete;
     assert!(Size::bytes(d, &4, &4));
@@ -332,6 +341,16 @@ impl safety_tags::predicate::AddressLogic for Concrete {
     fn remainder(&self, address: &i128, alignment: &i128) -> i128 {
         address % alignment
     }
+}
+
+#[test]
+fn address_comparisons_accept_nonzero_constants() {
+    use safety_tags::predicate::{AddressPredicate, Comparison};
+    let eq = AddressPredicate::Address(Comparison::Eq(8));
+    let ne = AddressPredicate::Remainder(Comparison::Ne(1));
+    assert_eq!(eq.evaluate(&Concrete, &8, None), Some(true));
+    assert_eq!(ne.evaluate(&Concrete, &9, Some(&4)), Some(false));
+    assert_eq!(ne.evaluate(&Concrete, &9, None), None);
 }
 
 #[test]

@@ -167,6 +167,64 @@ impl Numbers<&'static str, ()> for Scope {
 }
 
 #[test]
+fn in_bound_combines_only_slice_operands() {
+    use spec::ArgKind::{Target, Ty};
+    let resolve = |arg: Expr| -> Prop {
+        bind::primitive(
+            spec::find_spec("InBound").unwrap(),
+            &[parse_quote!(Arg_0), arg],
+            &Scope,
+            |expr, role| matches!(expr, Expr::Path(p) if p.path.is_ident("T")) == (role == Ty),
+            |role, expr| match role {
+                Target => Scope.place(expr).map(A::Expr),
+                Ty => Some(A::Ty("T")),
+                _ => unreachable!(),
+            },
+            |slice, index| {
+                Some(A::Expr(E::IndexAccess {
+                    slice: Box::new(Scope.place(slice)?),
+                    index: Box::new(Scope.place(index)?),
+                }))
+            },
+        )
+        .unwrap()
+    };
+    let base = E::Place(ContractPlace::arg(0));
+    assert_eq!(
+        resolve(parse_quote!(T)).args(),
+        &[A::Expr(base.clone()), A::Ty("T")]
+    );
+    assert_eq!(
+        resolve(parse_quote!(Arg_1)).args(),
+        &[A::Expr(E::IndexAccess {
+            slice: Box::new(base),
+            index: Box::new(E::Place(ContractPlace::arg(1))),
+        })]
+    );
+}
+
+#[test]
+fn subslice_transmute_unwraps_one_element_layer() {
+    use spec::SubsliceTransmute;
+    let element = |expr: &Expr| {
+        SubsliceTransmute::element_type(
+            expr,
+            |e| match e {
+                Expr::Path(p) if p.path.is_ident("T") => Some("T"),
+                Expr::Path(p) if p.path.is_ident("Slice") => Some("[T]"),
+                _ => None,
+            },
+            |ty| (ty == "[T]").then_some("T"),
+        )
+    };
+    assert_eq!(element(&parse_quote!([T])), Some("T"));
+    assert_eq!(element(&parse_quote!(Slice)), Some("T"));
+    assert_eq!(element(&parse_quote!([Slice])), Some("[T]"));
+    assert_eq!(element(&parse_quote!(T)), Some("T"));
+    assert_eq!(element(&parse_quote!(Unknown)), None);
+}
+
+#[test]
 fn unresolved_interval_limits_remain_obligations() {
     let preds = Scope
         .predicates(&[parse_quote!(Arg_0), parse_quote!("[Int::MIN, Int::MAX]")])
@@ -380,7 +438,7 @@ fn std_alias_binds_only_the_source() {
                 &args,
                 &Scope,
                 |_, _| true,
-                |_, _, e| Scope.place(e).map(A::Expr),
+                |_, e| Scope.place(e).map(A::Expr),
                 |_, _| None,
             )
             .unwrap();

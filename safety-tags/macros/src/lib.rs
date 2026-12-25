@@ -36,18 +36,6 @@ pub fn pred(input: TokenStream) -> TokenStream {
 }
 
 mod compound;
-mod formula;
-
-/// Compile comparisons of bound integer terms using the host's Logic operations.
-#[doc(hidden)]
-#[proc_macro]
-pub fn formula(input: TokenStream) -> TokenStream {
-    use syn::parse::Parser;
-    formula::parse
-        .parse(input)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
 
 /// Compile the built-in safety-tags catalog. Crate authors use [`pred!`].
 #[doc(hidden)]

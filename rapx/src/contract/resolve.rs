@@ -444,24 +444,6 @@ pub(super) fn bind_numeric<'tcx>(
         .number(expr)
         .unwrap_or(ContractExpr::Unknown)
 }
-/// Extract the inner type from `[T]` (the `SubsliceTransmute([T], [U])` notation),
-/// then resolve it via `parse_type`.  The `[T]` argument arrives as either
-/// `Expr::Array` (JSON path, parsed via `syn::parse_str::<Expr>`) or
-/// `Expr::Verbatim` (source annotation path, where `parse_property_arg`'s
-/// type-first parse turns `Type::Slice` into `Verbatim`); both are unwrapped to
-/// the element type `T`.
-fn unwrap_array_expr<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, expr: &Expr) -> Option<Ty<'tcx>> {
-    if let Expr::Array(arr) = expr
-        && arr.elems.len() == 1
-    {
-        return parse_type(tcx, def_id, &arr.elems[0], "SubsliceTransmute");
-    }
-    let ty = parse_type(tcx, def_id, expr, "SubsliceTransmute")?;
-    match ty.kind_ref() {
-        TyKind::Slice(elem) => Some(*elem),
-        _ => Some(ty),
-    }
-}
 
 impl<'tcx> safety_tags::bind::Signature<Ty<'tcx>, DefId, Region<'tcx>> for Signature<'tcx> {
     fn accepts(&self, spec: &spec::PropertySpec, expr: &Expr, role: ArgKind) -> bool {
@@ -479,15 +461,22 @@ impl<'tcx> safety_tags::bind::Signature<Ty<'tcx>, DefId, Region<'tcx>> for Signa
     fn argument(
         &self,
         spec: &spec::PropertySpec,
-        binding: spec::Binding,
         role: ArgKind,
         expr: &Expr,
     ) -> Option<PropertyArg<'tcx>> {
         let Self { tcx, def_id } = *self;
         match role {
             Target => Some(self.target(expr)),
-            Type if binding == spec::Binding::SliceElement => {
-                unwrap_array_expr(tcx, def_id, expr).map(PropertyArg::Ty)
+            Type if spec.kind == PropertyKind::SubsliceTransmute => {
+                spec::SubsliceTransmute::element_type(
+                    expr,
+                    |e| parse_type(tcx, def_id, e, spec.tag),
+                    |ty| match ty.kind_ref() {
+                        TyKind::Slice(elem) => Some(*elem),
+                        _ => None,
+                    },
+                )
+                .map(PropertyArg::Ty)
             }
             Type => parse_type(tcx, def_id, expr, spec.tag).map(PropertyArg::Ty),
             Value => Some(PropertyArg::Expr(bind_numeric(tcx, def_id, expr))),
