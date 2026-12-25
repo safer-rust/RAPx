@@ -723,6 +723,29 @@
       ]
     },
     {
+      "tag": "ValidPtr",
+      "args": [
+        "dst",
+        "T",
+        "count"
+      ]
+    },
+    {
+      "tag": "Align",
+      "args": [
+        "dst",
+        "T"
+      ]
+    },
+    {
+      "tag": "NonVolatile",
+      "args": [
+        "dst",
+        "T",
+        "count"
+      ]
+    },
+    {
       "tag": "Alias",
       "kind": "hazard",
       "args": [
@@ -4222,6 +4245,21 @@
       "tag": "Align",
       "args": [
         "x",
+        "T"
+      ]
+    },
+    {
+      "tag": "ValidPtr",
+      "args": [
+        "y",
+        "T",
+        "count"
+      ]
+    },
+    {
+      "tag": "Align",
+      "args": [
+        "y",
         "T"
       ]
     },

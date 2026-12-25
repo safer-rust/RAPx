@@ -86,3 +86,11 @@ fn align_projection_pointee_cases() {
 unsound_weak_tests! {
     align_unsound_20: "verify_units/align/align_unsound_20" => "unsound_misaligned_array_chunks" => "Align",
 }
+
+// A swap or copy must check its second pointer as well as its first.
+unsound_tests_multi! {
+    align_unsound_21: "verify_units/align/align_unsound_21" => [
+        "unsound_swap_y_unaligned" => "Align",
+        "unsound_copy_dst_unaligned" => "Align",
+    ],
+}
