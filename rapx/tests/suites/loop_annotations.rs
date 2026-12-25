@@ -262,7 +262,8 @@ fn verify_loop_init_contracts() {
 
     for function in ["skip_write", "overwrite_prefix"] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
-        assert_function_result(&output, function, "UNKNOWN");
+        assert_function_result(&output, function, "LIKELY SOUND (with loop bound)");
+        assert_contain(&output, "loop contract proof: UNKNOWN");
         assert_contain(
             &output,
             "the initialized prefix does not cover the loop obligation",

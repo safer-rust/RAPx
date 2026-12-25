@@ -14,6 +14,7 @@ use rustc_middle::{
 use safety_tags::formula::MemoryLogic;
 use z3::ast::{Ast, Int};
 
+use crate::vm::integer::IntLayout;
 use crate::vm::state::{VmExecutor, VmValue};
 use crate::vm::u128_term;
 
@@ -23,15 +24,51 @@ impl<'tcx> VmExecutor<'tcx> {
         expr: &ContractExpr<'tcx>,
         query: Option<&QueryContext<'tcx>>,
     ) -> Option<Int> {
+        self.eval_contract_tree_with_arithmetic(expr, query, false)
+    }
+
+    /// User-authored numeric predicates use Rust's integer width. Native
+    /// safety contracts use mathematical arithmetic to express no-overflow
+    /// requirements such as `self + rhs <= Self::MAX`.
+    pub(crate) fn eval_user_numeric_contract_tree(
+        &self,
+        expr: &ContractExpr<'tcx>,
+        query: &QueryContext<'tcx>,
+    ) -> Option<Int> {
+        self.eval_contract_tree_with_arithmetic(expr, Some(query), true)
+    }
+
+    fn eval_contract_tree_with_arithmetic(
+        &self,
+        expr: &ContractExpr<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+        machine_arithmetic: bool,
+    ) -> Option<Int> {
         match expr {
             ContractExpr::Const(value) => Some(u128_term(*value)),
             ContractExpr::Binary { op, lhs, rhs } => {
-                let left = self.eval_contract_tree(lhs, query)?;
-                let right = self.eval_contract_tree(rhs, query)?;
-                self.contract_binary_term(*op, &left, &right)
+                let left =
+                    self.eval_contract_tree_with_arithmetic(lhs, query, machine_arithmetic)?;
+                let right =
+                    self.eval_contract_tree_with_arithmetic(rhs, query, machine_arithmetic)?;
+                let raw = self.contract_binary_term(*op, &left, &right)?;
+                if machine_arithmetic
+                    && matches!(
+                        op,
+                        crate::contract::BinOp::Add
+                            | crate::contract::BinOp::Sub
+                            | crate::contract::BinOp::Mul
+                    )
+                    && let Some(layout) = self.contract_binary_layout(lhs, rhs, query)
+                {
+                    Some(layout.wrap(&raw).simplify())
+                } else {
+                    Some(raw)
+                }
             }
             ContractExpr::Unary { op, expr } => {
-                let value = self.eval_contract_tree(expr, query)?;
+                let value =
+                    self.eval_contract_tree_with_arithmetic(expr, query, machine_arithmetic)?;
                 Some(self.contract_unary_term(*op, &value))
             }
             ContractExpr::If {
@@ -39,20 +76,73 @@ impl<'tcx> VmExecutor<'tcx> {
                 then_expr,
                 else_expr,
             } => {
-                let left = self.eval_contract_tree(&cond.lhs, query)?;
-                let right = self.eval_contract_tree(&cond.rhs, query)?;
+                let left =
+                    self.eval_contract_tree_with_arithmetic(&cond.lhs, query, machine_arithmetic)?;
+                let right =
+                    self.eval_contract_tree_with_arithmetic(&cond.rhs, query, machine_arithmetic)?;
                 let condition = crate::solver::numeric::compare(cond.op, &left, &right);
                 match condition.simplify().as_bool() {
-                    Some(true) => self.eval_contract_tree(then_expr, query),
-                    Some(false) => self.eval_contract_tree(else_expr, query),
+                    Some(true) => self.eval_contract_tree_with_arithmetic(
+                        then_expr,
+                        query,
+                        machine_arithmetic,
+                    ),
+                    Some(false) => self.eval_contract_tree_with_arithmetic(
+                        else_expr,
+                        query,
+                        machine_arithmetic,
+                    ),
                     None => {
-                        let then_value = self.eval_contract_tree(then_expr, query)?;
-                        let else_value = self.eval_contract_tree(else_expr, query)?;
+                        let then_value = self.eval_contract_tree_with_arithmetic(
+                            then_expr,
+                            query,
+                            machine_arithmetic,
+                        )?;
+                        let else_value = self.eval_contract_tree_with_arithmetic(
+                            else_expr,
+                            query,
+                            machine_arithmetic,
+                        )?;
                         Some(condition.ite(&then_value, &else_value))
                     }
                 }
             }
             _ => self.eval_contract_expr_check_leaf(query, expr),
+        }
+    }
+
+    fn contract_binary_layout(
+        &self,
+        lhs: &ContractExpr<'tcx>,
+        rhs: &ContractExpr<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+    ) -> Option<IntLayout> {
+        match (
+            self.contract_expr_integer_layout(lhs, query),
+            self.contract_expr_integer_layout(rhs, query),
+        ) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn contract_expr_integer_layout(
+        &self,
+        expr: &ContractExpr<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+    ) -> Option<IntLayout> {
+        match expr {
+            ContractExpr::Place(place) => {
+                let value = match query {
+                    Some(_) => self.eval_contract_expr_to_value(query, expr),
+                    None => self.bound_contract_place_value(place),
+                }?;
+                self.integer_layout(value.ty)
+            }
+            ContractExpr::Binary { lhs, rhs, .. } => self.contract_binary_layout(lhs, rhs, query),
+            ContractExpr::Unary { expr, .. } => self.contract_expr_integer_layout(expr, query),
+            _ => None,
         }
     }
 

@@ -74,11 +74,11 @@ impl PropertyChecker {
                 {
                     Some(end) => (end, true),
                     None => (
-                        self.eval_contract_expr(vm_state, Some(query), &pred.lhs)?,
+                        self.eval_validnum_expr(vm_state, Some(query), &pred.lhs)?,
                         false,
                     ),
                 };
-                let rhs = self.eval_contract_expr(vm_state, Some(query), &pred.rhs)?;
+                let rhs = self.eval_validnum_expr(vm_state, Some(query), &pred.rhs)?;
                 let op = pred.op.for_lhs(is_range);
                 conjuncts.push(crate::solver::numeric::compare(op, &lhs, &rhs));
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.lhs);
@@ -247,9 +247,9 @@ impl PropertyChecker {
         // the opaque range value. Detect ranges and adjust `<` to `<=`.
         let (lhs, is_range) = match self.range_end_of_lhs(vm_state, query, &pred.lhs) {
             Some(end) => (end, true),
-            None => (self.eval_contract_expr(vm_state, query, &pred.lhs)?, false),
+            None => (self.eval_validnum_expr(vm_state, query, &pred.lhs)?, false),
         };
-        let rhs = self.eval_contract_expr(vm_state, query, &pred.rhs)?;
+        let rhs = self.eval_validnum_expr(vm_state, query, &pred.rhs)?;
         let op = pred.op.for_lhs(is_range);
         let condition = crate::solver::numeric::compare(op, &lhs, &rhs).simplify();
         if condition.as_bool() == Some(true) {
@@ -302,6 +302,24 @@ impl PropertyChecker {
                 unknown_reason.unwrap_or(UnknownReason::Unimplemented),
             ))
         })
+    }
+
+    fn eval_validnum_expr<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+        expr: &ContractExpr<'tcx>,
+    ) -> Option<Int> {
+        match query {
+            Some(query)
+                if query
+                    .callee
+                    .is_some_and(|callee| !crate::def_ids::is_std_api(vm_state.tcx, callee)) =>
+            {
+                vm_state.eval_user_numeric_contract_tree(expr, query)
+            }
+            _ => self.eval_contract_expr(vm_state, query, expr),
+        }
     }
 
     fn expr_has_mul<'tcx>(&self, expr: &ContractExpr<'tcx>) -> bool {

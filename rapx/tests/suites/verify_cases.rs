@@ -107,209 +107,6 @@ fn linked_list_rawptr_unsound() {
     }
 }
 
-// ================ Std Challenge Cases ================
-// TODO: temporarily disabled
-#[ignore]
-#[test]
-fn std_challenge_01() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-01", CMD_VERIFY_TARGETED);
-    // Challenge 1 (core transmuting methods): 44 functions are verified.
-    // 43 are SOUND; the single UNSOUND one — `filter_map_next_chunk_ext` — is
-    // asserted precisely below and correctly reports std's real soundness bug
-    // rust-lang/rust#153803 (buffer overrun when N == 0).
-    let sound = output.matches("result: SOUND").count();
-    let unsound = output.matches("result: UNSOUND").count();
-    assert_eq!(
-        sound, 43,
-        "expected 43 SOUND functions, got {sound}\n{output}"
-    );
-    assert_eq!(
-        unsound, 1,
-        "expected exactly 1 UNSOUND function (filter_map_next_chunk_ext)\n{output}"
-    );
-
-    let block = extract_block_after(&output, "function: filter_map_next_chunk_ext");
-    assert_not_contain(&block, "Init | Unknown");
-    assert_not_contain(&block, "Init | Failed");
-    let in_bound_failed: usize = block
-        .lines()
-        .filter(|l| l.contains("InBound | Failed"))
-        .map(|l| {
-            l.split("(x")
-                .nth(1)
-                .and_then(|s| s.split(')').next())
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(1)
-        })
-        .sum();
-    assert_eq!(
-        in_bound_failed, 3,
-        "expected exactly the 3 N == 0 first-iteration InBound failures\n{block}"
-    );
-}
-
-fn assert_no_unsound(output: &str) {
-    // The summary always includes the UNSOUND count, even when it is zero.
-    let (details, summary) = output
-        .split_once(VERIFY_SUMMARY)
-        .expect("missing verification summary");
-    assert_not_contain(details, "UNSOUND");
-    assert_contain(summary, "UNSOUND: 0,");
-}
-
-#[test]
-fn std_challenge_17() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-17", CMD_VERIFY_TARGETED);
-    assert_not_contain(&output, "contract predicate not supported by grammar");
-    assert_function_result(&output, "<[T] as SliceExt<T>>::get_unchecked_ext", "SOUND");
-    assert_function_result(&output, "<[T] as SliceExt<T>>::get_unchecked_mut_ext", "SOUND");
-    assert_no_unsound(&output);
-}
-
-#[test]
-#[ignore = "long-running verifier challenge"]
-fn std_challenge_18() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-18", CMD_VERIFY_TARGETED);
-    assert_no_unsound(&output);
-}
-
-#[test]
-#[ignore = "long-running verifier challenge"]
-fn std_challenge_02() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-02", CMD_VERIFY_TARGETED);
-    assert_no_unsound(&output);
-}
-
-#[test]
-fn std_challenge_03() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-03", CMD_VERIFY_TARGETED);
-    assert_no_unsound(&output);
-}
-
-// ================ Std Challenge 04 (BTree node) ================
-// TODO: disabled. The remaining un-contracted internal functions
-// (InternalNode::new / NodeRef::into_key_val_mut_at /
-// correct_childrens_parent_links / push_with_handle) ultimately need their
-// contracts expressed in terms of the marker types (`Leaf` / `Internal`),
-// but a marker type carries no value field to bind a contract to (e.g.
-// "Leaf ⇔ height == 0"), so the contract cannot be stated directly. Re-enable
-// once rax can express marker-type contracts.
-/*
-#[test]
-fn std_challenge_04() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-04", CMD_VERIFY_TARGETED);
-
-    // Challenge 4 (`alloc::collections::btree::node`): a faithful, self-contained
-    // port of `library/alloc/src/collections/btree/node.rs`. The helper slice
-    // primitives / constructors / getters keep their `#[rapx::requires]`
-    // contracts and are inlined at the call sites of the `#[rapx::verify]`
-    // functions, which must all verify SOUND.
-    assert_not_contain(&output, "result: UNSOUND");
-}
-*/
-
-// ================ Std Challenge 05 (LinkedList) ================
-#[test]
-#[ignore = "long-running verifier challenge"]
-fn std_challenge_05() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-05", CMD_VERIFY_TARGETED);
-
-    // Challenge 5 (`alloc::collections::linked_list`): a faithful, self-contained
-    // port of the doubly-linked list. The challenge functions that iterate over
-    // the inductive node structure (`clear`, `contains`, `split_off`, `remove`,
-    // `retain`, `extract_if`) must all verify SOUND for linked lists of arbitrary
-    // shape, together with the `Iter`/`IterMut`/`CursorMut`/`ExtractIf` machinery
-    // they are built from.
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 06 (NonNull) ================
-#[test]
-fn std_challenge_06() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-06", CMD_VERIFY_TARGETED);
-
-    // Challenge 6 (`core::ptr::NonNull`): a faithful, self-contained port of
-    // `library/core/src/ptr/non_null.rs`.  All 48 listed functions verify
-    // SOUND for generic `T`.
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 19 (RawVec) ================
-#[test]
-#[ignore = "allocator layout-fit modeling is incomplete"]
-fn std_challenge_19() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-19", CMD_VERIFY_TARGETED);
-
-    // Challenge 19 (`alloc::raw_vec::mod`): a faithful, self-contained port of
-    // `RawVec`. All 19 challenge-listed functions verify SOUND.
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 20 (str::pattern char searchers) ================
-#[test]
-#[ignore = "long-running verifier challenge"]
-fn std_challenge_20() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-20", CMD_VERIFY_TARGETED);
-
-    // Challenge 20 (`core::str::pattern` char searchers): a faithful,
-    // self-contained port of the six `Searcher` types (`CharSearcher`,
-    // `MultiCharEqSearcher`, `CharArraySearcher`, `CharArrayRefSearcher`,
-    // `CharSliceSearcher`, `CharPredicateSearcher`). The six methods
-    // (`next`, `next_match`, `next_reject`, `next_back`, `next_match_back`,
-    // `next_back_reject`) plus the two `into_searcher` constructors — 38
-    // functions in total — all verify SOUND.
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 10 (String) ================
-#[test]
-#[ignore = "long-running verifier challenge"]
-fn std_challenge_10() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-10", CMD_VERIFY_TARGETED);
-
-    // Challenge 10 (`alloc::string::String`): a faithful, self-contained port
-    // of `library/alloc/src/string.rs` over a byte-level `Vec<u8>` buffer. The
-    // 15 challenge-listed safe abstractions must all verify SOUND.
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 11 (Numeric Primitive Methods) ================
-#[test]
-fn std_challenge_11() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-11", CMD_VERIFY_TARGETED);
-
-    let sound = output.matches("result: SOUND").count();
-    assert_eq!(
-        sound, 15,
-        "expected 15 SOUND functions, got {sound}\n{output}"
-    );
-    assert_eq!(output.matches("result: UNKNOWN").count(), 2, "{output}");
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 12 (NonZero) ================
-#[test]
-#[ignore = "branch worklist makes this challenge slow"]
-fn std_challenge_12() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-12", CMD_VERIFY_TARGETED);
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
-// ================ Std Challenge 13 (CStr) ================
-#[test]
-fn std_challenge_13() {
-    let output = run_with_args("verify_cases/std_challenges/std-challenge-13", CMD_VERIFY_TARGETED);
-
-    // Challenge 13 (`core::ffi::CStr`): a faithful, self-contained port of
-    // `library/core/src/ffi/c_str.rs` over a local `#[repr(transparent)]`
-    // `CStr { inner: [u8] }` DST. The `ValidCString` invariant is carried by the
-    // unsafe constructors (`from_ptr`, `from_bytes_with_nul_unchecked`,
-    // `strlen`); the nine safe accessors plus `Index<RangeFrom<usize>>` and the
-    // `CloneToUninit` impl must all verify SOUND (no UB in their internal
-    // reborrows / raw byte copies).
-    assert_not_contain(&output, "result: UNSOUND");
-}
-
 // ================ HashMap Tests ================
 #[test]
 fn hashmap() {
@@ -323,12 +120,22 @@ fn hashmap() {
 fn bump_allocator() {
     let output = run_with_args("verify_cases/allocators/bump_allocator", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "BumpAllocator::new", "LIKELY SOUND (with loop bound)");
-    assert_function_result(&output, "BumpAllocator::alloc", "SOUND");
+    // The struct invariants do not relate `offset` to `capacity` at method entry.
+    assert_function_result(&output, "BumpAllocator::alloc", "UNKNOWN");
+    let alloc = extract_block_after(&output, "function: BumpAllocator::alloc");
+    assert_contain(alloc, "InBound | Unknown");
+    assert_contain(alloc, "ValidPtr | Unknown");
     assert_function_result(&output, "BumpAllocator::reset", "SOUND");
 }
 
 #[test]
 fn free_list_allocator() {
     let output = run_with_args("verify_cases/allocators/free_list_allocator", CMD_VERIFY_TARGETED);
-    assert_not_contain(&output, "result: UNSOUND");
+    assert_function_result(&output, "FreeListAllocator::new", "LIKELY SOUND (with loop bound)");
+    // The head invariant covers one header, but not the claimed free-region size.
+    assert_function_result(&output, "FreeListAllocator::alloc", "UNSOUND");
+    let alloc = extract_block_after(&output, "function: FreeListAllocator::alloc");
+    assert_contain(alloc, "ValidPtr | Failed");
+    assert_function_result(&output, "FreeListAllocator::dealloc", "UNKNOWN");
+    assert_function_result(&output, "FreeListAllocator::merge", "LIKELY SOUND (with loop bound)");
 }

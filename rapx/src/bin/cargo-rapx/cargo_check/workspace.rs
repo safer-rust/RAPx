@@ -28,7 +28,7 @@ fn check_members(ws_metadata: &Metadata) {
     // caches for all packages and there should be no cache.
     let ws_root = &ws_metadata.workspace_root;
     rap_info!("Cleaning Cargo workspace before recursive analysis: {ws_root}");
-    super::cargo_clean(ws_root, true, crate::args::rap_and_cargo_args()[1]);
+    super::cargo_clean(ws_root, true);
 
     for pkg_folder in get_member_folders(ws_metadata) {
         super::cargo_check(pkg_folder);

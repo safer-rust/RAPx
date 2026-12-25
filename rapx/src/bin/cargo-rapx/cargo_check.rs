@@ -41,7 +41,7 @@ fn run_check(dir: &Utf8Path) -> io::Result<()> {
     if !cmd.status()?.success() {
         return Err(io::Error::other("Finished with non-zero exit code."));
     }
-    finish_check(dir, cargo_args);
+    finish_check(dir);
     Ok(())
 }
 
@@ -104,7 +104,7 @@ pub(crate) fn run_launch(launch: Launch, launcher: Option<&LauncherHeader>) -> i
         launcher,
     )?;
     if report.succeeded() {
-        finish_check(&directory, &cargo_args);
+        finish_check(&directory);
     }
     Ok(report)
 }
@@ -114,7 +114,7 @@ fn prepare_check(dir: &Utf8Path, rap_args: &[String], cargo_args: &[String]) -> 
     if args::rap_clean() {
         rap_info!("Cleaning Cargo workspace before analysis: {dir}");
     }
-    cargo_clean(dir, args::rap_clean(), cargo_args);
+    cargo_clean(dir, args::rap_clean());
 
     rap_trace!("cargo check in package folder {dir}");
 
@@ -127,6 +127,9 @@ fn prepare_check(dir: &Utf8Path, rap_args: &[String], cargo_args: &[String]) -> 
 
     /* set the target as a filter for phase_rustc_rap */
     cmd.args(cargo_args);
+    if !cargo_args.iter().any(|arg| arg == "--release") {
+        cmd.arg("--release");
+    }
 
     // arguments are stored in env variable and read by rapx
     cmd.env("RAPXFLAGS", rap_args.join(" "));
@@ -156,33 +159,30 @@ fn prepare_check(dir: &Utf8Path, rap_args: &[String], cargo_args: &[String]) -> 
     cmd
 }
 
-fn finish_check(dir: &Utf8Path, cargo_args: &[String]) {
+fn finish_check(dir: &Utf8Path) {
     // Run `cargo clean` again to avoid polluting
     // the output of `cargo check`
     if args::rap_clean() {
         rap_info!("Cleaning Cargo workspace after analysis: {dir}");
     }
-    cargo_clean(dir, args::rap_clean(), cargo_args);
+    cargo_clean(dir, args::rap_clean());
 }
 
-fn cargo_clean(dir: &Utf8Path, really: bool, cargo_args: &[String]) {
+fn cargo_clean(dir: &Utf8Path, really: bool) {
     if really {
         rap_trace!("cargo clean in package folder {dir}");
-        let release = cargo_args.iter().any(|arg| arg == "--release");
         let mut clean = Command::new("cargo");
-        clean.arg("clean").arg("--workspace").current_dir(dir);
-        if release {
-            clean.arg("--release");
-        }
+        clean
+            .arg("clean")
+            .arg("--workspace")
+            .arg("--release")
+            .current_dir(dir);
         let out = clean.output();
         match out {
             Ok(o) if o.status.success() => {}
             _ => {
                 let mut clean = Command::new("cargo");
-                clean.arg("clean").current_dir(dir);
-                if release {
-                    clean.arg("--release");
-                }
+                clean.arg("clean").arg("--release").current_dir(dir);
                 let out = clean.output();
                 match out {
                     Ok(o) if o.status.success() => {}

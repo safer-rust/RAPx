@@ -604,10 +604,9 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 }
                 _ => continue,
             };
-            let any_new = defs
-                .places
-                .iter()
-                .any(|dp| newly_added.iter().any(|np| dp.local() == np.local()));
+            let any_new = defs.places.iter().any(|dp| {
+                !dp.fields.is_empty() && newly_added.iter().any(|np| dp.local() == np.local())
+            });
             if any_new {
                 visitor.visit_statement(def_id, block, si, stmt, body, flow, relevant, items);
             }

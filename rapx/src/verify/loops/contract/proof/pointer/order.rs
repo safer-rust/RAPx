@@ -134,7 +134,7 @@ fn strictly_newer<'tcx>(
                 let paths = entry_paths_to(&writer, bb.as_usize(), remaining, budget)?;
                 remaining -= paths.len();
                 for path in paths {
-                    builder::append_effect(&writer, &path, &endpoints, Some(field))?;
+                    builder::append_effect(&writer, &path, &endpoints, Some(field), true)?;
                     covered.extend(path);
                     created = true;
                 }
