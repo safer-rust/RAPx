@@ -1,5 +1,27 @@
 use super::{Owning, PtrFrom};
 
+/// Access granted by a reference, independent of the raw pointer's type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Shared,
+    Exclusive,
+}
+
+/// A reference under comparison. The root identifies its backing allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceView<A> {
+    pub root: A,
+    pub access: Access,
+}
+
+/// Verdict for one pair of references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasResult {
+    Conflict,
+    NoConflict,
+    Unknown,
+}
+
 impl Owning {
     /// Only a distinct live local that drops this allocation competes
     /// with an owner being reconstructed at the call destination.

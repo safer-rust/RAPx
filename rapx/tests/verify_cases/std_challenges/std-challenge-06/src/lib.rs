@@ -210,7 +210,7 @@ impl<T: Sized> NonNull<T> {
     #[rapx::requires(Align(self.pointer, T))]
     #[rapx::requires(Typed(self.pointer, T))]
     #[rapx::requires(Init(self.pointer, T, 1))]
-    #[rapx::requires(any(Trait(T, Copy), Alias(self.pointer, return)))]
+    #[rapx::requires(any(Trait(T, Copy), Alias(self.pointer)))]
     pub const unsafe fn read(self) -> T {
         // SAFETY: the caller must uphold the safety contract for `read`.
         unsafe { ptr::read(self.pointer) }
@@ -221,7 +221,7 @@ impl<T: Sized> NonNull<T> {
     #[rapx::requires(ValidPtr(self.pointer, T, 1))]
     #[rapx::requires(Align(self.pointer, T))]
     #[rapx::requires(Init(self.pointer, T, 1))]
-    #[rapx::requires(any(Trait(T, Copy), Alias(self.pointer, return)))]
+    #[rapx::requires(any(Trait(T, Copy), Alias(self.pointer)))]
     pub unsafe fn read_volatile(self) -> T {
         // SAFETY: the caller must uphold the safety contract for `read_volatile`.
         unsafe { ptr::read_volatile(self.pointer) }
@@ -231,7 +231,7 @@ impl<T: Sized> NonNull<T> {
     #[rapx::verify]
     #[rapx::requires(ValidPtr(self.pointer, T, 1))]
     #[rapx::requires(Init(self.pointer, T, 1))]
-    #[rapx::requires(any(Trait(T, Copy), Alias(self.pointer, return)))]
+    #[rapx::requires(any(Trait(T, Copy), Alias(self.pointer)))]
     pub const unsafe fn read_unaligned(self) -> T {
         // SAFETY: the caller must uphold the safety contract for `read_unaligned`.
         unsafe { ptr::read_unaligned(self.pointer) }

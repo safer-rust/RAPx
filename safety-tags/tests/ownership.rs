@@ -1,5 +1,5 @@
 use safety_tags::ownership::*;
-use safety_tags::spec::{Alias, Alive, Owning, PtrFrom};
+use safety_tags::spec::{Access, Alias, AliasResult, Alive, Owning, PtrFrom, ReferenceView};
 
 #[test]
 fn lifetime_bounds_are_queried_only_for_distinct_nonstatic_regions() {
@@ -119,26 +119,48 @@ fn manual_drop_requires_a_local_owner_or_mutable_borrow() {
 }
 
 #[test]
-fn alias_conflict_preserves_unknown_overlap() {
-    for (unique, live, expected) in [
-        (false, false, false),
-        (false, true, true),
-        (true, false, true),
-    ] {
-        assert_eq!(
-            Alias::conflict(1, 1, unique, live, || unreachable!(), || unreachable!()),
-            Some(expected)
-        );
-    }
+fn alias_checks_overlap_and_borrow_conflict_in_both_directions() {
+    use Access::{Exclusive, Shared};
+    use AliasResult::{Conflict, NoConflict, Unknown};
+    let view = |access| ReferenceView { root: 1, access };
     assert_eq!(
-        Alias::conflict(1, 1, true, true, || true, || unreachable!()),
-        Some(false)
+        Alias::conflict(
+            view(Shared),
+            view(Shared),
+            || unreachable!(),
+            || unreachable!()
+        ),
+        NoConflict
     );
-    for overlap in [None, Some(false), Some(true)] {
+    for (new, live) in [
+        (Exclusive, Shared),
+        (Shared, Exclusive),
+        (Exclusive, Exclusive),
+    ] {
+        let (new, live) = (view(new), view(live));
         assert_eq!(
-            Alias::conflict(1, 1, true, true, || false, || overlap),
-            overlap
+            Alias::conflict(new, live, || Some(false), || unreachable!()),
+            NoConflict
         );
+        for (overlap, evidence, expected) in [
+            (Some(true), Conflict, Conflict),
+            (Some(true), Unknown, Unknown),
+            (None, Conflict, Unknown),
+            (None, Unknown, Unknown),
+        ] {
+            assert_eq!(
+                Alias::conflict(new, live, || overlap, || evidence),
+                expected
+            );
+        }
+        if live.access == Exclusive {
+            for overlap in [Some(true), None] {
+                assert_eq!(
+                    Alias::conflict(new, live, || overlap, || NoConflict),
+                    NoConflict
+                );
+            }
+        }
     }
 }
 
@@ -181,11 +203,22 @@ fn only_a_live_dropping_local_can_compete() {
 
 #[test]
 fn distinct_roots_skip_overlap_queries() {
-    for new in [true, false] {
-        for live in [true, false] {
+    for new in [Access::Shared, Access::Exclusive] {
+        for live in [Access::Shared, Access::Exclusive] {
             assert_eq!(
-                Alias::conflict(1, 2, new, live, || unreachable!(), || unreachable!()),
-                Some(false)
+                Alias::conflict(
+                    ReferenceView {
+                        root: 1,
+                        access: new
+                    },
+                    ReferenceView {
+                        root: 2,
+                        access: live
+                    },
+                    || unreachable!(),
+                    || unreachable!(),
+                ),
+                AliasResult::NoConflict
             );
         }
     }

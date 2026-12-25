@@ -384,13 +384,14 @@ fn ownership_forms_validate_arity_and_lifetime_names() {
             .select_call(&call.args, |_, _| unreachable!())
     };
     assert_eq!(select("Alias(p)"), Ok(&[Target][..]));
-    assert_eq!(select("Alias(p, return)"), Ok(&[Target, Target][..]));
     assert_eq!(select("Alive(p)"), Ok(&[Target][..]));
     for body in ["Alive(p, 'a)", "Alive(p, 'static)"] {
         assert_eq!(select(body), Ok(&[Target, Lifetime][..]));
     }
     for body in [
         "Alias()",
+        "Alias(p, return)",
+        "Alias(src, dst)",
         "Alias(a, b, c)",
         "Alive()",
         "Alive(p, 1)",

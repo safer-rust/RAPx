@@ -2145,6 +2145,28 @@ fn view_call_source<'tcx>(
     .then_some(source)
 }
 
+/// A sufficient, conservative reborrow witness. The pointer must be
+/// derived through stable MIR definitions and the parent must remain
+/// unused on every continuation. Later use after the child dies would
+/// also be legal but requires a more precise lifetime proof.
+pub(crate) fn inactive_parent_reborrow<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    block: BasicBlock,
+    statement: Option<usize>,
+    parent: Local,
+    pointer: Local,
+) -> bool {
+    let body = tcx.optimized_mir(caller);
+    let parents = HashSet::from([parent]);
+    let reused = match statement {
+        Some(index) if index >= body.basic_blocks[block].statements.len() => return false,
+        Some(index) => hazard_used_after_statement(tcx, caller, block, index, &parents),
+        None => hazard_used_after_block(tcx, caller, block, &parents),
+    };
+    !reused && view_derived_locals(tcx, caller, body, parent).contains(&pointer)
+}
+
 /// Track addresses derived from this view through stable MIR locals.
 fn view_derived_locals<'tcx>(
     tcx: TyCtxt<'tcx>,

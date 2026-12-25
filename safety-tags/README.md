@@ -110,7 +110,7 @@ For example, the following contract requires a successful alias check
 when the verifier cannot prove that `T` implements `Copy`.
 
 ```rust,ignore
-#[rapx::requires::any(Alias(src, return): Hazard, Trait(T, Copy): Option)]
+#[rapx::requires::any(Alias(src): Hazard, Trait(T, Copy): Option)]
 ```
 
 In JSON, put `"kind": "option"` on the corresponding branch of `"any"`.
@@ -467,9 +467,15 @@ and matches transfer records.
   other live owners of the same allocation.
 - `PtrFrom::matching_shares` matches the allocation root and owner type.
   `PtrFrom::check` checks transfer evidence for owner reconstruction.
-- `Alias(p)` describes a hazard with another live place. `Alias(p, q)` names
-  both targets. `Alias::conflict` returns `Some(true)` for a conflict and
-  `None` when the required byte overlap cannot be resolved.
+- `Alias(p)` names the source of an aliasing hazard. For example, use
+  `Alias(src)` for `dst.copy_from(src, count)` and `Alias(self)` for
+  `self.copy_to(dst, count)`. RAPx uses the operation and live references
+  to check the hazard. [`Alias::conflict`](src/spec.rs) compares the new
+  [`ReferenceView`](src/spec/ownership.rs) with each live view. Different
+  allocations, two shared views, disjoint ranges, and proven compatible
+  reborrows yield `AliasResult::NoConflict`. An incompatible pair that
+  can overlap yields `Conflict`. Insufficient evidence yields `Unknown`.
+  A conflict takes precedence over an unknown result for another pair.
 
 RAPx identifies live references and owners in MIR, resolves lifetime bounds
 with rustc and queries byte overlap only when the rule needs it.

@@ -97,6 +97,25 @@ impl<'tcx> BackwardSlicer<'tcx> {
         self.loop_plan.uses_proved_contract()
     }
 
+    /// The element-cycle proof covers every normal exit of this call frame.
+    /// A proof for another call to the same function cannot be reused here.
+    pub(super) fn restores_argument(
+        &self,
+        tree: &PathTree,
+        site: usize,
+        callee: DefId,
+        argument: usize,
+    ) -> bool {
+        self.loop_plan.exits.values().any(|step| {
+            step.proved
+                && step.target.def_id == callee
+                && tree.is_inlined_call_edge(site, step.frame_entry)
+                && matches!(&step.exchange,
+                    Some(crate::vm::LoopRangeExchange::RestoredElements { cursor, .. })
+                        if cursor.as_usize().checked_sub(1) == Some(argument))
+        })
+    }
+
     pub(super) fn body_for(&self, def_id: DefId) -> &'tcx Body<'tcx> {
         if def_id == self.caller_def_id
             && let Some(body) = self.instance_body

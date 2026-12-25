@@ -225,7 +225,7 @@ impl RelevantPlaces {
 /// Return whether an argument index is a target-place position for a property.
 fn is_target_argument_index(kind: &PropertyKind, arg_index: usize) -> bool {
     match kind {
-        PropertyKind::NonOverlap | PropertyKind::Alias => arg_index <= 1,
+        PropertyKind::NonOverlap => arg_index <= 1,
         PropertyKind::ValidNum | PropertyKind::Unknown => false,
         _ => arg_index == 0,
     }

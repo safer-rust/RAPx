@@ -2,7 +2,6 @@
 sound_tests! {
     alias_sound_01: "verify_units/alias/alias_sound_01" => "sound_shared_slice_no_raw_mutation",
     alias_sound_02: "verify_units/alias/alias_sound_02" => "sound_raw_use_after_slice_scope",
-    alias_sound_03: "verify_units/alias/alias_sound_03" => "sound_box_from_raw_consumes_pointer",
     alias_sound_04: "verify_units/alias/alias_sound_04" => "sound_struct_slice_only",
     alias_sound_05: "verify_units/alias/alias_sound_05" => "sound_helper_shared_slice",
     alias_sound_06: "verify_units/alias/alias_sound_06" => "sound_cstr_from_ptr_read_only",
@@ -47,6 +46,21 @@ sound_tests! {
     lifetime_escape_sound_06: "verify_units/alive/lifetime_escape_sound_06" => "first_chunk_bounded",
     lifetime_escape_sound_06_tuple: "verify_units/alive/lifetime_escape_sound_06" => "split_first_bounded",
     lifetime_escape_sound_06_other: "verify_units/alive/lifetime_escape_sound_06" => "returns_the_other_element",
+}
+
+#[test]
+fn alias_sound_03() {
+    let output = run_with_args("verify_units/alias/alias_sound_03", CMD_VERIFY_TARGETED);
+    assert_successful_verdict(&output, "sound_box_from_raw_consumes_pointer");
+    assert_function_result(&output, "take_pair", "SOUND");
+    let pair = extract_block_after(&output, "function: take_pair");
+    // Each Box::from_raw carries its own hazard even without a wrapper annotation.
+    let calls: Vec<_> = pair.split("unsafe checkpoint: ").skip(1).collect();
+    assert_eq!(calls.len(), 2, "{pair}");
+    for call in calls {
+        assert_contain(call, "alloc::boxed::from_raw");
+        assert_contain(call, "[hazard] Alias | Proved");
+    }
 }
 
 sound_tests_multi! {
@@ -371,4 +385,31 @@ fn alias_unsound_07() {
 // one-past-end access exceeds the allocation).
 unsound_tests! {
     alias_unsound_22: "verify_units/alias/alias_unsound_22" => "unsound_oob_deref_missing_validptr" => "InBound",
+}
+
+#[test]
+fn alias_reference_views() {
+    let output = run_with_args("verify_units/alias/reference_views", CMD_VERIFY_TARGETED);
+    for name in [
+        "shared_then_unique",
+        "unique_then_shared",
+        "reborrow_shared",
+        "reborrow_exclusive",
+    ] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    assert_unproved_exclusive(&output, "same_origin", &["Alias"]);
+
+    // Parent reuse needs child lifetime evidence. Interior mutability alone
+    // cannot grant exclusivity.
+    for name in ["reborrow_use_parent_after_child", "shared_cell_to_unique"] {
+        assert_unproved_exclusive_with_result(&output, name, &["Alias"], "UNKNOWN");
+    }
+
+    // ValidPtr independently rejects the oversized child. Alias must
+    // still withhold the reborrow exemption.
+    assert_function_result(&output, "exceeds_parent", "UNSOUND");
+    let block = extract_block_after(&output, "function: exceeds_parent");
+    assert_contain(block, "ValidPtr | Failed");
+    assert_contain(block, "[hazard] Alias | Unknown");
 }

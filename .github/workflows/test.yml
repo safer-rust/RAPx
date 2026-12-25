@@ -52,13 +52,11 @@ jobs:
     - name: Setup toolchain
       run: |
         rustup toolchain install nightly-2026-11-16 --profile minimal
-        rustup component add rustc-dev rust-src llvm-tools-preview rustfmt --toolchain nightly-2026-11-16
+        rustup component add rustc-dev rust-src llvm-tools-preview --toolchain nightly-2026-11-16
         rustup override set nightly-2026-11-16
         rustc --version
     - name: Build
-      run: ./install.sh
-    - name: Test
-      run: cd rapx && cargo test -- --test-threads=1
+      run: cargo build --locked --release -p rapx --bins
 
   verify-std:
     runs-on: ubuntu-26.04

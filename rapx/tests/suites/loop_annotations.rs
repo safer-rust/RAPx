@@ -647,11 +647,16 @@ fn loop_element_transfer_restores_the_original_slot() {
         let valid = extract_block_after(&output, &format!("function: check_cycle_{name}"));
         assert_contain(valid, "proved loop exit");
         assert_contain(valid, "Init | Proved");
+        if name == "restore" {
+            // The unannotated wrapper inherits the Copy or Alias obligation.
+            assert_contain(valid, "Or | Proved");
+        }
     }
     for name in ["empty_replace", "wrong_slot", "unfilled"] {
         let invalid = extract_block_after(&output, &format!("function: check_cycle_{name}"));
         assert_contain(invalid, "require_at_most");
         assert_not_contain(invalid, "proved loop exit");
+        assert_not_contain(invalid, "Or | Proved");
         assert_not_contain(invalid, "result: SOUND");
     }
 }

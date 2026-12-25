@@ -74,7 +74,7 @@ impl CStr {
     #[rapx::requires(Allocated(ptr, u8, 1, Global))]
     #[rapx::requires(ValidCString(ptr))]
     #[rapx::requires(NonNull(ptr))]
-    #[rapx::requires(Alias(ptr, return))]
+    #[rapx::requires(Alias(ptr))]
     #[rapx::requires(Alive(ptr, 'a))]
     pub unsafe fn from_ptr<'a>(ptr: *const u8) -> &'a CStr {
         // SAFETY: `ValidCString` guarantees `ptr` is null-terminated.

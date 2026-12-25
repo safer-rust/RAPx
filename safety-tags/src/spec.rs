@@ -19,35 +19,39 @@ pub use crate::logic::Contains;
 pub use bounds::SliceSelection;
 use declare::define_properties;
 pub use memory::WriteAccess;
+pub use ownership::{Access, AliasResult, ReferenceView};
 pub use signature::{
     ArgKind, Binding, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
 
 // Keep declarations in alphabetical order by public tag, including renamed kinds.
 define_properties! {
-    /// Aliasing with another live place or a named second target. See [live reference conflicts](Alias::conflict).
-    Alias(p: Target)
-        | (left: Target, right: Target): Hazard {
+    /// Aliasing hazard originating at `p`. See [live reference conflicts](Alias::conflict).
+    Alias(p: Target): Hazard {
         evidence {
-            /// Alias hazard for two live references. Shared views
-            /// coexist. Mixed mutability conflicts under the allocation-level model.
-            /// Two unique views require a reborrow or disjoint byte ranges.
+            /// Compare the new view of `p` with one live reference. A common
+            /// allocation alone proves neither overlap nor a legal reborrow.
+            /// `borrow_conflict` evaluates the borrow rules assuming the views overlap.
             pub fn conflict<A: Eq>(
-                root: A,
-                live_root: A,
-                unique: bool,
-                live_unique: bool,
-                reborrow: impl FnOnce() -> bool,
+                new: ReferenceView<A>,
+                live: ReferenceView<A>,
                 overlaps: impl FnOnce() -> Option<bool>,
-            ) -> Option<bool> {
-                if root != live_root {
-                    return Some(false);
+                borrow_conflict: impl FnOnce() -> AliasResult,
+            ) -> AliasResult {
+                if new.root != live.root {
+                    return AliasResult::NoConflict;
                 }
-                match (unique, live_unique) {
-                    (false, false) => Some(false),
-                    (true, true) if reborrow() => Some(false),
-                    (true, true) => overlaps(),
-                    _ => Some(true),
+                if new.access == Access::Shared && live.access == Access::Shared {
+                    return AliasResult::NoConflict;
+                }
+                let overlap = overlaps();
+                if overlap == Some(false) {
+                    return AliasResult::NoConflict;
+                }
+                match borrow_conflict() {
+                    AliasResult::NoConflict => AliasResult::NoConflict,
+                    AliasResult::Conflict if overlap == Some(true) => AliasResult::Conflict,
+                    _ => AliasResult::Unknown,
                 }
             }
         }

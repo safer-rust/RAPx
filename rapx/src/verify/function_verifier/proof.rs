@@ -390,6 +390,21 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     _ => cached,
                 };
                 let result = Self::check_cached_states(states, &query, bound_property, budget)?;
+                // A wrapper can inherit ptr::read's disjunction. A proved
+                // element cycle returns every moved value exactly once.
+                if matches!(result, CheckResult::Unknown(UnknownReason::Unimplemented))
+                    && let (Some(&site), Some(callee)) = (prefix.last(), checkpoint.callee)
+                    && bound_property.disjuncts().iter().any(|branch| {
+                        let [contract::PropertyArg::Expr(contract::ContractExpr::Place(place))] =
+                            branch.args() else { return false };
+                        branch.kind() == Some(PropertyKind::Alias)
+                            && place.projections.is_empty()
+                            && matches!(place.base, contract::PlaceBase::Arg(arg)
+                                if self.slicer.restores_argument(&self.path_tree, site, callee, arg))
+                    })
+                {
+                    return Some((*index, CheckResult::ProvedByRule));
+                }
                 let result = if property.kind() == Some(PropertyKind::Alias) {
                     result.and(slice_alias.clone())
                 } else {

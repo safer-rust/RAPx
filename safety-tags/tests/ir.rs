@@ -341,30 +341,59 @@ fn contract_calls_preserve_slice_types_and_nested_roles() {
 }
 
 #[test]
-fn std_alias_binds_the_call_destination() {
-    let entries = json::requirements("alloc::vec::from_raw_parts").unwrap();
-    let alias = entries.iter().find(|p| p.tag == "Alias").unwrap();
-    let args = alias.parse_args(Some(&["ptr".into()])).unwrap();
-    let mut prop: Prop = bind::primitive(
-        spec::find_spec("Alias").unwrap(),
-        &args,
-        &Scope,
-        |_, _| true,
-        |_, _, e| Scope.place(e).map(A::Expr),
-        |_, _| None,
-    )
-    .unwrap();
-    assert_eq!(prop.contract_kind(), ContractKind::Hazard);
-    assert!(ir::bind_call(
-        &mut prop,
-        &[ir::CallArgBinding::Local(4)],
-        7,
-        |n| n
-    ));
-    assert_eq!(
-        prop.args()[1].expr(),
-        Some(&E::Place(ContractPlace::local(7, vec![])))
-    );
+fn std_alias_binds_only_the_source() {
+    for (api, names, source) in [
+        ("alloc::vec::from_raw_parts", &["ptr"][..], 0),
+        ("core::ptr::read", &["src"], 0),
+        ("core::ptr::mut_ptr::copy_to", &["self", "dst", "count"], 0),
+        (
+            "core::ptr::mut_ptr::copy_from",
+            &["self", "src", "count"],
+            1,
+        ),
+        (
+            "core::ptr::non_null::copy_from",
+            &["self", "src", "count"],
+            1,
+        ),
+    ] {
+        let names: Vec<_> = names.iter().map(|s| s.to_string()).collect();
+        let operands: Vec<_> = (0..names.len())
+            .map(|i| ir::CallArgBinding::Local(i + 4))
+            .collect();
+        let mut aliases = Vec::new();
+        for entry in json::requirements(api).unwrap() {
+            aliases.push(entry);
+            for item in entry.any.iter().flatten() {
+                match item {
+                    json::AnyItem::Single(p) => aliases.push(p),
+                    json::AnyItem::And(ps) => aliases.extend(ps),
+                }
+            }
+        }
+        aliases.retain(|p| p.tag == "Alias");
+        assert!(!aliases.is_empty(), "{api}");
+        for alias in aliases {
+            let args = alias.parse_args(Some(&names)).unwrap();
+            let mut prop: Prop = bind::primitive(
+                spec::find_spec("Alias").unwrap(),
+                &args,
+                &Scope,
+                |_, _| true,
+                |_, _, e| Scope.place(e).map(A::Expr),
+                |_, _| None,
+            )
+            .unwrap();
+            assert_eq!(prop.contract_kind(), ContractKind::Hazard);
+            assert!(ir::bind_call(&mut prop, &operands, 7, |n| n));
+            assert_eq!(prop.args().len(), 1);
+            assert_eq!(
+                prop.args()[0].expr(),
+                Some(&E::Place(ContractPlace::local(4 + source, vec![]))),
+                "{api}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -621,7 +650,7 @@ fn option_requires_another_alternative() {
             .unwrap()
             .bind(|entry| Ok(atom(&entry.tag)))
     };
-    let pair = source("Alias(src, return): Hazard, Trait(T, Copy): Option").unwrap();
+    let pair = source("Alias(src): Hazard, Trait(T, Copy): Option").unwrap();
     assert_eq!(pair.disjuncts()[0].contract_kind(), ContractKind::Hazard);
     assert_eq!(pair.disjuncts()[1].contract_kind(), ContractKind::Option_);
     assert_eq!(pair.contract_kind(), ContractKind::Precond);

@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 /// {
 ///   "any": [
 ///     {"tag": "Trait", "args": ["T", "Copy"]},
-///     {"tag": "Alias", "args": ["T", "return"]}
+///     {"tag": "Alias", "args": ["src"]}
 ///   ]
 /// }
 /// ```
