@@ -403,3 +403,24 @@ pub fn bounded_extent(values: &[bool; 2], n: usize) {
 pub fn array_overflow(values: &[bool; 2]) {
     unsafe { require_bools(values.as_ptr().cast(), 3) }
 }
+
+#[repr(C)]
+pub struct WrappedFlags {
+    first: core::mem::ManuallyDrop<bool>,
+    second: core::cell::UnsafeCell<bool>,
+}
+
+#[rapx::verify]
+pub fn manually_drop_field(flags: &WrappedFlags) {
+    unsafe { require_bool_field((&raw const flags.first).cast()) }
+}
+
+#[rapx::verify]
+pub fn unsafe_cell_field(flags: &WrappedFlags) {
+    unsafe { require_bool_field((&raw const flags.second).cast()) }
+}
+
+#[rapx::verify]
+pub fn wrapped_range(flags: &WrappedFlags) {
+    unsafe { require_two_bools((&raw const flags.first).cast()) }
+}

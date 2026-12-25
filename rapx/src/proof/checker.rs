@@ -65,7 +65,7 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         Alive => PropertyChecker::check_alive,
         NonOverlap => PropertyChecker::check_non_overlap,
         NonVolatile => {
-            |_, _, _, _| CheckResult::from_evidence(safety_tags::spec::NonVolatile::ASSUMED)
+            |_, _, _, _| CheckResult::from_evidence(safety_tags::spec::NonVolatile::check_nothing())
         }
         Opened => PropertyChecker::check_opened,
         Pinned => PropertyChecker::check_pinned,

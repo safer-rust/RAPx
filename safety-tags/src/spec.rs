@@ -2,7 +2,6 @@
 //! `check` and `check_*` methods interpret supplied facts. Formula builders
 //! use the host's logic. The host resolves types and proves symbolic conditions.
 //! `Pinned` and `Opened` require evidence beyond the numeric pointer or descriptor.
-//! The VM assumes `NonVolatile` because it does not model volatile access.
 
 mod address;
 mod alias;
@@ -49,7 +48,9 @@ pub use in_bound::SliceSelection;
 pub use signature::{
     ArgKind, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
-pub use typed::{ElementCount, PayloadAccess, StoredType, TypedFacts};
+pub use typed::{
+    ElementCount, FieldWrapper, PayloadAccess, StoredType, StructField, StructFields, TypedFacts,
+};
 pub use write_access::WriteAccess;
 
 // Keep declarations in alphabetical order by public tag, including renamed kinds.
@@ -107,7 +108,7 @@ define_properties! {
     NonOverlap(left: Target, right: Target, T: Ty): Precond;
     NonOverlap(left: Target, right: Target, T: Ty, n: Expr): Precond;
 
-    /// The memory is nonvolatile. RAPx currently assumes this condition.
+    /// The memory is nonvolatile. [The placeholder](NonVolatile::check_nothing) assumes this.
     NonVolatile(p: Target): Precond;
     NonVolatile(p: Target, T: Ty): Precond;
     NonVolatile(p: Target, T: Ty, n: Expr): Precond;

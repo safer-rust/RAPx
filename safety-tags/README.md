@@ -399,11 +399,12 @@ For a tracked range with multiple or an unknown number of elements, supply
 if the range always fits, `Some(false)` if it always exceeds the bounds, and
 `None` if coverage is unresolved.
 
-A single field or write can establish the type of one element. For several
-elements, `matching_fields` supplies the element width and byte offsets of
-initialized struct fields of type `T`. `Typed::check_field_range` checks
-that these offsets cover every element without gaps. Union offsets alone
-cannot establish which field is initialized.
+The `fields` query supplies a direct projection or the declared field types,
+wrapper identities and byte offsets of a struct. `Typed::check_fields` uses
+storage initialization for a single `ManuallyDrop<T>` or `UnsafeCell<T>`
+payload. For several elements, `Typed::check_field_range` requires a direct
+type match at each offset without gaps. Union offsets alone cannot establish
+which field is initialized.
 
 ## Ownership evidence
 
@@ -580,8 +581,9 @@ with rustc and queries byte overlap only when the rule needs it.
 - `Pinned(p, 'a)` rejects a provably null raw pointer. The VM lacks
   movement history for the lifetime, so a non-null address alone leaves
   the result unknown.
-- `NonVolatile` remains an explicit model assumption. The VM does not track
-  mixed volatile and ordinary accesses.
+- `NonVolatile::check_nothing()` always returns `true`. RAPx uses this
+  placeholder until it can track volatile accesses. A passing result for
+  this property represents an assumption.
 - RAPx synthesizes `WriteAccess` internally. A nonempty write requires a
   writable pointer and permission from every enclosing shared borrow.
   A definite denial overrides an unresolved scope.

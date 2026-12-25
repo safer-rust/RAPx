@@ -630,8 +630,7 @@ fn typed_facts() -> safety_tags::spec::TypedFacts<'static, u8> {
         symbolic_range: &|| None,
         recorded: &|| false,
         stored: &|| None,
-        field_initialized: &|_| None,
-        matching_fields: &|_| None,
+        fields: &|_| None,
         all_bits_valid: &|| false,
         aligned: &|| unreachable!(),
         sizes: &|| unreachable!(),
@@ -674,10 +673,16 @@ fn typed_fields_take_precedence_over_reinterpretation() {
     use safety_tags::spec::TypedFacts;
     for initialized in [false, true] {
         let facts = TypedFacts {
-            stored: &|| Some(stored_type()),
-            field_initialized: &|ty| {
+            initialized,
+            stored: &|| {
+                Some(safety_tags::spec::StoredType {
+                    aggregate: true,
+                    ..stored_type()
+                })
+            },
+            fields: &|ty| {
                 assert_eq!(ty, 2);
-                Some(initialized)
+                Some(safety_tags::spec::StructFields::Projected(1))
             },
             all_bits_valid: &|| unreachable!(),
             ..typed_facts()
@@ -759,7 +764,7 @@ fn typed_single_element_evidence_cannot_decide_a_range_or_unknown_count() {
                 count,
                 extent,
                 stored: &|| Some(stored),
-                field_initialized: &|_| unreachable!(),
+                fields: &|_| None,
                 sizes: &|| unreachable!(),
                 ..typed_facts()
             };
@@ -851,4 +856,49 @@ fn typed_symbolic_range_precedes_the_stored_type() {
             assert_eq!(Typed::check(facts), coverage);
         }
     }
+}
+
+#[test]
+fn typed_wrapper_uses_storage_initialization_only_for_one_payload() {
+    use safety_tags::spec::{FieldWrapper, StructField, StructFields, TypedFacts};
+    for wrapper in [FieldWrapper::ManuallyDrop(1), FieldWrapper::UnsafeCell(1)] {
+        for initialized in [false, true] {
+            let fields = |_| {
+                Some(StructFields::Layout {
+                    fields: [0, 4]
+                        .map(|offset| StructField {
+                            offset,
+                            ty: 3,
+                            wrapper: Some(wrapper),
+                        })
+                        .to_vec(),
+                    storage_initialized: initialized,
+                    element_width: Some(4),
+                })
+            };
+            let facts = TypedFacts {
+                initialized: !initialized,
+                fields: &fields,
+                ..typed_facts()
+            };
+            assert_eq!(Typed::check_fields(&facts, 2), Some(initialized));
+            let mismatch = TypedFacts {
+                expected: 4,
+                ..facts
+            };
+            assert_eq!(Typed::check_fields(&mismatch, 2), None);
+            let range = TypedFacts {
+                initialized: true,
+                count: ElementCount::Many,
+                extent: Some((8, 8)),
+                ..facts
+            };
+            assert_eq!(Typed::check_fields(&range, 2), None);
+        }
+    }
+}
+
+#[test]
+fn nonvolatile_placeholder_accepts_without_evidence() {
+    assert!(safety_tags::spec::NonVolatile::check_nothing());
 }

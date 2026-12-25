@@ -29,6 +29,34 @@ pub struct StoredType<T> {
     pub element_target: Option<T>,
 }
 
+/// Compiler-recognized wrapper and its payload type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldWrapper<T> {
+    ManuallyDrop(T),
+    UnsafeCell(T),
+}
+
+/// One declared struct field at its physical byte offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructField<T> {
+    pub offset: u64,
+    pub ty: T,
+    pub wrapper: Option<FieldWrapper<T>>,
+}
+
+/// Evidence for a struct access. A direct projection can identify one field
+/// even when a generic struct has no concrete layout.
+#[derive(Clone, Debug)]
+pub enum StructFields<T> {
+    Projected(T),
+    Layout {
+        fields: Vec<StructField<T>>,
+        storage_initialized: bool,
+        /// Width of the requested element, if known.
+        element_width: Option<u64>,
+    },
+}
+
 /// Evidence for one `Typed` obligation. The host supplies byte quantities,
 /// resolved types and queries for facts that can require layout or solver work.
 pub struct TypedFacts<'a, T> {
@@ -48,10 +76,8 @@ pub struct TypedFacts<'a, T> {
     /// A matching type contract for this exact access.
     pub recorded: &'a dyn Fn() -> bool,
     pub stored: &'a dyn Fn() -> Option<StoredType<T>>,
-    /// Initialization of a matching struct field. A union offset cannot identify a field.
-    pub field_initialized: &'a dyn Fn(T) -> Option<bool>,
-    /// Element width and offsets of initialized struct fields of the requested type.
-    pub matching_fields: &'a dyn Fn(T) -> Option<(u64, Vec<u64>)>,
+    /// Struct field identities and layout. Union offsets cannot identify a field.
+    pub fields: &'a dyn Fn(T) -> Option<StructFields<T>>,
     pub all_bits_valid: &'a dyn Fn() -> bool,
     pub aligned: &'a dyn Fn() -> bool,
     /// Pointee and requested widths in bytes, when both layouts are known.
@@ -97,18 +123,10 @@ impl Typed {
             if Self::check_direct(slot.ty, facts.expected, facts.sequence_element, written) {
                 return Some(true);
             }
-            // A field at the starting offset says nothing about adjacent elements.
-            if single && let Some(initialized) = (facts.field_initialized)(slot.ty) {
-                return Some(initialized);
-            }
-            if facts.count == ElementCount::Many
-                && slot.aggregate
-                && facts.initialized
-                && let (Some(start), Some((_, bytes))) = (facts.offset, facts.extent)
-                && let Some((width, offsets)) = (facts.matching_fields)(slot.ty)
-                && Self::check_field_range(start, bytes, width, offsets)
+            if slot.aggregate
+                && let Some(result) = Self::check_fields(&facts, slot.ty)
             {
-                return Some(true);
+                return Some(result);
             }
             if (facts.for_each && slot.pointer_target == Some(facts.expected))
                 || slot.element_target == Some(facts.expected)
@@ -131,6 +149,57 @@ impl Typed {
         }
         let (actual, expected) = (facts.sizes)()?;
         (actual > 0 && expected > 0 && actual != expected).then_some(false)
+    }
+
+    /// Checked when the stored aggregate may contain the requested value.
+    /// A wrapper can expose one payload using its backing storage's initialization.
+    /// A range requires a direct type match at every element offset.
+    pub fn check_fields<T: Copy + Eq>(facts: &TypedFacts<'_, T>, stored: T) -> Option<bool> {
+        match facts.count {
+            ElementCount::Zero | ElementCount::Unknown => None,
+            ElementCount::One => match (facts.fields)(stored)? {
+                StructFields::Projected(ty) => (ty == facts.expected).then_some(facts.initialized),
+                StructFields::Layout {
+                    fields,
+                    storage_initialized,
+                    ..
+                } => {
+                    let offset = facts.offset?;
+                    for field in fields.into_iter().filter(|field| field.offset == offset) {
+                        if field.ty == facts.expected {
+                            return Some(facts.initialized);
+                        }
+                        if let Some(
+                            FieldWrapper::ManuallyDrop(inner) | FieldWrapper::UnsafeCell(inner),
+                        ) = field.wrapper
+                            && inner == facts.expected
+                        {
+                            return Some(storage_initialized);
+                        }
+                    }
+                    None
+                }
+            },
+            ElementCount::Many => {
+                let start = facts.offset?;
+                let (_, bytes) = facts.extent?;
+                let StructFields::Layout {
+                    fields,
+                    storage_initialized: true,
+                    element_width: Some(width),
+                } = (facts.fields)(stored)?
+                else {
+                    return None;
+                };
+                let offsets = fields
+                    .into_iter()
+                    .filter(|field| field.ty == facts.expected)
+                    .map(|field| field.offset)
+                    .collect();
+                (facts.initialized && Self::check_field_range(start, bytes, width, offsets))
+                    .then_some(true)
+            }
+        }
     }
 
     /// Checked when several initialized fields could cover the requested range.

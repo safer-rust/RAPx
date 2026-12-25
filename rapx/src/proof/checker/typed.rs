@@ -17,7 +17,8 @@ use crate::vm::state::VmExecutor;
 use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
 use safety_tags::spec::{
-    Allocated, ElementCount, PayloadAccess, Size, StoredType, Typed, TypedFacts,
+    Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, StoredType, StructField,
+    StructFields, Typed, TypedFacts,
 };
 use z3::{
     SatResult, Solver,
@@ -45,6 +46,20 @@ fn resolve_count(vm: &VmExecutor<'_>, count: &Int) -> (ElementCount, Int) {
         Some(n) => (ElementCount::Many, vm.int(n)),
         None if vm.path_implies(&count.gt(1)) => (ElementCount::Many, count),
         None => (ElementCount::Unknown, count),
+    }
+}
+
+fn field_wrapper<'tcx>(vm: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> Option<FieldWrapper<Ty<'tcx>>> {
+    let TyKind::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    let inner = args.first()?.as_type()?;
+    if lang_api::matches(vm.tcx, def.did(), LangItem::ManuallyDrop) {
+        Some(FieldWrapper::ManuallyDrop(inner))
+    } else if lang_api::matches(vm.tcx, def.did(), LangItem::UnsafeCell) {
+        Some(FieldWrapper::UnsafeCell(inner))
+    } else {
+        None
     }
 }
 
@@ -175,7 +190,7 @@ impl PropertyChecker {
                 element_target: content.element_facts.target_ty,
             })
         };
-        let field_initialized = |ty: Ty<'tcx>| {
+        let fields = |ty: Ty<'tcx>| {
             let TyKind::Adt(def, args) = ty.kind() else {
                 return None;
             };
@@ -183,28 +198,28 @@ impl PropertyChecker {
                 return None;
             }
             let Some(layout) = mir_utils::layout_of_ty(vm_state.tcx, query.caller, ty) else {
-                return (projected_field_type(vm_state, query, property, ty) == Some(expected_ty))
-                    .then_some(value.facts.init);
+                return projected_field_type(vm_state, query, property, ty)
+                    .map(StructFields::Projected);
             };
-            let offset = offset?;
-            for (i, field) in def.non_enum_variant().fields.iter().enumerate() {
-                if layout.fields.offset(i).bytes() != offset {
-                    continue;
-                }
-                let field_ty = mir_utils::field_ty(vm_state.tcx, field, args);
-                if field_ty == expected_ty {
-                    return Some(value.facts.init);
-                }
-                if let TyKind::Adt(wrapper, args) = field_ty.kind()
-                    && !wrapper.is_enum()
-                    && (lang_api::matches(vm_state.tcx, wrapper.did(), LangItem::ManuallyDrop)
-                        || lang_api::matches(vm_state.tcx, wrapper.did(), LangItem::UnsafeCell))
-                    && args.first().and_then(|arg| arg.as_type()) == Some(expected_ty)
-                {
-                    return Some(vm_state.content(allocation?).facts.init);
-                }
-            }
-            None
+            let fields = def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    let ty = mir_utils::field_ty(vm_state.tcx, field, args);
+                    StructField {
+                        offset: layout.fields.offset(i).bytes(),
+                        ty,
+                        wrapper: field_wrapper(vm_state, ty),
+                    }
+                })
+                .collect();
+            Some(StructFields::Layout {
+                fields,
+                storage_initialized: vm_state.content(allocation?).facts.init,
+                element_width: vm_state.known_size_of_ty(expected_ty),
+            })
         };
         CheckResult::from_evidence(Typed::check(TypedFacts {
             expected: expected_ty,
@@ -248,28 +263,7 @@ impl PropertyChecker {
                     })
             },
             stored: &stored,
-            field_initialized: &field_initialized,
-            matching_fields: &|ty| {
-                let TyKind::Adt(def, args) = ty.kind() else {
-                    return None;
-                };
-                if !def.is_struct() || !vm_state.content(allocation?).facts.init {
-                    return None;
-                }
-                let layout = mir_utils::layout_of_ty(vm_state.tcx, query.caller, ty)?;
-                let width = vm_state.known_size_of_ty(expected_ty)?;
-                let offsets = def
-                    .non_enum_variant()
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, field)| {
-                        mir_utils::field_ty(vm_state.tcx, field, args) == expected_ty
-                    })
-                    .map(|(i, _)| layout.fields.offset(i).bytes())
-                    .collect();
-                Some((width, offsets))
-            },
+            fields: &fields,
             all_bits_valid: &|| Self::all_bit_patterns_valid(expected_ty),
             aligned: &|| {
                 Self::value_aligned_to(vm_state, &value, vm_state.align_of_ty(expected_ty).max(1))

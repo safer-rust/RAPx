@@ -2,9 +2,11 @@
 #[test]
 fn typed_cases() {
     let output = run_with_args("verify_units/typed/typed_cases", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [20, 13, 4]);
+    assert_result_counts(&output, [22, 13, 5]);
     for name in [
         "padded_field",
+        "manually_drop_field",
+        "unsafe_cell_field",
         "reordered_field",
         "field_after_zst",
         "adjacent_chars",
@@ -29,6 +31,7 @@ fn typed_cases() {
     }
     for name in [
         "union_view",
+        "wrapped_range",
         "padded_range",
         "unknown_range",
         "ambiguous_extent",

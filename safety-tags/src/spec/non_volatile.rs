@@ -1,6 +1,9 @@
 use super::NonVolatile;
 
 impl NonVolatile {
-    /// Explicit model assumption until volatile accesses are tracked.
-    pub const ASSUMED: bool = true;
+    /// Accepts the precondition without inspecting memory or tracking volatile accesses.
+    pub const fn check_nothing() -> bool {
+        // TODO: Replace this assumption with a check over volatile access evidence.
+        true
+    }
 }
