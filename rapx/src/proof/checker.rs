@@ -11,6 +11,7 @@ use crate::vm::state::VmExecutor;
 use safety_tags::predicate::AddressPredicate;
 
 mod alias;
+mod alive;
 mod auto_trait;
 mod bounds;
 mod cstr;

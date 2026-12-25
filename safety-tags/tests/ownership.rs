@@ -12,16 +12,25 @@ fn lifetime_bounds_are_queried_only_for_distinct_nonstatic_regions() {
 }
 
 #[test]
+fn current_liveness_requires_storage_evidence() {
+    assert_eq!(Alive::check(false, None), None);
+    assert_eq!(Alive::check(true, None), Some(false));
+    assert_eq!(Alive::check(true, Some(true)), Some(false));
+    assert_eq!(Alive::check(false, Some(false)), Some(false));
+    assert_eq!(Alive::check(false, Some(true)), Some(true));
+}
+
+#[test]
 fn explicit_lifetime_needs_source_evidence() {
     let covers = |src, dest| Alive::check_outlives(src, dest, "static", || false);
-    assert_eq!(Alive::check_lifetime(None, None, covers), Some(true));
-    assert_eq!(Alive::check_lifetime(None, Some("a"), covers), None);
+    assert_eq!(Alive::check_lifetime(|| None, None, covers), Some(true));
+    assert_eq!(Alive::check_lifetime(|| None, Some("a"), covers), None);
     assert_eq!(
-        Alive::check_lifetime(Some("a"), Some("static"), covers),
+        Alive::check_lifetime(|| Some("a"), Some("static"), covers),
         Some(false)
     );
     assert_eq!(
-        Alive::check_lifetime(Some("static"), Some("a"), covers),
+        Alive::check_lifetime(|| Some("static"), Some("a"), covers),
         Some(true)
     );
 }
@@ -176,16 +185,19 @@ fn only_a_live_dropping_local_can_compete() {
 
 #[test]
 fn lifetime_evidence_distinguishes_unknown_from_failure() {
-    assert_eq!(Alive::check_static_heap(true), Some(false));
-    assert_eq!(Alive::check_static_heap(false), None);
-    assert_eq!(Alive::check_external(false, false, || false), None);
-    assert_eq!(Alive::check_external(false, false, || true), Some(false));
+    assert_eq!(Alive::check_heap_static_lifetime(true), Some(false));
+    assert_eq!(Alive::check_heap_static_lifetime(false), None);
+    assert_eq!(Alive::check_external_liveness(false, false, || false), None);
     assert_eq!(
-        Alive::check_external(true, false, || unreachable!()),
+        Alive::check_external_liveness(false, false, || true),
+        Some(false)
+    );
+    assert_eq!(
+        Alive::check_external_liveness(true, false, || unreachable!()),
         Some(true)
     );
     assert_eq!(
-        Alive::check_external(false, true, || unreachable!()),
+        Alive::check_external_liveness(false, true, || unreachable!()),
         Some(true)
     );
 }
@@ -203,13 +215,13 @@ fn resource_identity_does_not_prove_temporal_properties() {
 fn returned_reference_requires_source_evidence_for_a_required_region() {
     let unused = |_: u8, _: u8| unreachable!();
     assert_eq!(
-        Alive::check_reference(None, || unreachable!(), unused),
+        Alive::check_lifetime(|| unreachable!(), None, unused),
         Some(true)
     );
-    assert_eq!(Alive::check_reference(Some(1), || None, unused), None);
+    assert_eq!(Alive::check_lifetime(|| None, Some(1), unused), None);
     for (source, required, expected) in [(1, 2, false), (2, 1, true)] {
         assert_eq!(
-            Alive::check_reference(Some(required), || Some(source), |src, req| src >= req),
+            Alive::check_lifetime(|| Some(source), Some(required), |src, req| src >= req),
             Some(expected)
         );
     }

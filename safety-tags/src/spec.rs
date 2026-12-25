@@ -62,7 +62,8 @@ define_properties! {
     /// The address of `p` is a multiple of the alignment of `T`.
     Align(p: Target, T: Ty): Precond;
 
-    /// The pointee [outlives the specified lifetime](Alive::check_lifetime).
+    /// The pointee's storage [is live](Alive::check) at the point of use.
+    /// With a lifetime argument, the source must also [outlive it](Alive::check_lifetime).
     Alive(p: Target): Precond;
     Alive(p: Target, lifetime: Lifetime): Precond;
 

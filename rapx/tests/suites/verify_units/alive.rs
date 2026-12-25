@@ -148,3 +148,15 @@ fn alive_unsound_10() {
     assert_function_result(&output, "unsound_selected_ref", "UNKNOWN");
     assert_function_result(&output, "unsound_stored_ref", "UNKNOWN");
 }
+
+#[test]
+fn alive_reference_requires_explicit_lifetime() {
+    let output = run_with_args("verify_units/alive/alive_unsound_05", CMD_VERIFY_TARGETED);
+    for (name, verdict) in [
+        ("static_reference", "Proved"),
+        ("borrowed_reference", "Failed"),
+    ] {
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, &format!("Alive | {verdict}"));
+    }
+}

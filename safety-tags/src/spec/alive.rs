@@ -1,60 +1,56 @@
 use super::Alive;
 
 impl Alive {
-    /// Checked when a live reference may escape. A required return lifetime
-    /// needs a known source region, even if the allocation is still live.
-    pub fn check_reference<R>(
-        required: Option<R>,
-        source: impl FnOnce() -> Option<R>,
+    /// Current storage liveness for `Alive(p)`. A known dangling pointer fails
+    /// even without allocation evidence. Unknown storage stays unknown.
+    pub fn check(dangling: bool, storage_live: Option<bool>) -> Option<bool> {
+        if dangling { Some(false) } else { storage_live }
+    }
+
+    /// Additional obligation for `Alive(p, 'a)` or an escaping reference.
+    /// Only an absent requirement skips the source lookup. A missing source
+    /// cannot establish an explicit requirement.
+    pub fn check_lifetime<R>(
+        source_region: impl FnOnce() -> Option<R>,
+        required_region: Option<R>,
         outlives: impl FnOnce(R, R) -> bool,
     ) -> Option<bool> {
-        let Some(required) = required else {
+        let Some(required) = required_region else {
             return Some(true);
         };
-        Some(outlives(source()?, required))
+        Some(outlives(source_region()?, required))
     }
 
-    /// A source outlives itself and a static source outlives every region.
+    /// A region outlives itself and a static source outlives every region.
     /// The host resolves other relations from the signature's lifetime bounds.
     pub fn check_outlives<R: Eq>(
-        source: R,
-        required: R,
+        source_region: R,
+        required_region: R,
         static_region: R,
-        declared: impl FnOnce() -> bool,
+        declared_outlives: impl FnOnce() -> bool,
     ) -> bool {
-        source == required || source == static_region || (required != static_region && declared())
-    }
-
-    /// Check a live pointer against an optional lifetime requirement. A live
-    /// allocation alone supplies no proof of an explicit lifetime.
-    pub fn check_lifetime<R>(
-        source: Option<R>,
-        required: Option<R>,
-        covers: impl FnOnce(R, R) -> bool,
-    ) -> Option<bool> {
-        match required {
-            None => Some(true),
-            Some(required) => source.map(|source| covers(source, required)),
-        }
+        source_region == required_region
+            || source_region == static_region
+            || (required_region != static_region && declared_outlives())
     }
 
     /// A local owner disproves a static lifetime. Its absence alone
     /// does not establish that a heap allocation is static.
-    pub fn check_static_heap(owned_here: bool) -> Option<bool> {
-        owned_here.then_some(false)
+    pub fn check_heap_static_lifetime(has_local_owner: bool) -> Option<bool> {
+        has_local_owner.then_some(false)
     }
 
-    /// An external allocation can be backed by a live reference or owner.
-    /// Without an identifiable origin there is no liveness verdict.
-    pub fn check_external(
-        live_reference: bool,
-        live_owner: bool,
-        known_origin: impl FnOnce() -> bool,
+    /// A live reference or owner establishes current external storage
+    /// liveness. Without an identifiable origin there is no verdict.
+    pub fn check_external_liveness(
+        has_live_reference: bool,
+        has_live_owner: bool,
+        has_known_origin: impl FnOnce() -> bool,
     ) -> Option<bool> {
-        if live_reference || live_owner {
+        if has_live_reference || has_live_owner {
             Some(true)
         } else {
-            known_origin().then_some(false)
+            has_known_origin().then_some(false)
         }
     }
 }

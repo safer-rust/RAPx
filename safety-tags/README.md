@@ -400,7 +400,8 @@ A successful storage check alone does not establish bounds or initialization.
 | Operation | Rule | Evidence supplied by the verifier |
 | --- | --- | --- |
 | Access tracked storage | `Allocated::check_storage`, `Init::check_storage` | Storage liveness, slot type and parameter origin where applicable |
-| Return a live reference | `Alive::check_reference` | Return region, source region and outlives relation |
+| Check current storage liveness | `Alive::check` | Dangling flag and storage liveness evidence |
+| Check an explicit or return lifetime | `Alive::check_lifetime` | Source region lookup, required region and outlives relation |
 | Access a typed value | `Typed::check` | `TypedFacts` with the requested type, element count, byte extent and queries for storage, fields, alignment and sizes |
 | Inspect slot initialization | `Init::check_maybe_uninit` | Complete byte writes and unwritten origins |
 | Validate a byte range | `ValidString::check_range`, `ValidCString::check_range` | Liveness, byte order for UTF-8 or recorded contracts for C strings |
