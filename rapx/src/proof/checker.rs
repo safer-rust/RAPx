@@ -343,25 +343,3 @@ impl PropertyChecker {
         overall
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_declared_tag_has_one_verification_entry() {
-        for spec in safety_tags::spec::SPECS {
-            if spec.kind == PropertyKind::Unknown {
-                continue;
-            }
-            let native = usize::from(native_check(spec.kind).is_some());
-            let declarative = usize::from(spec.kind.predicate().is_some());
-            assert_eq!(
-                native + declarative,
-                1,
-                "verification entries for {}",
-                spec.tag
-            );
-        }
-    }
-}

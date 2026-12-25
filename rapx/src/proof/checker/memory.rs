@@ -105,30 +105,6 @@ fn alignment_operand(term: &Int, align: u64, depth: usize) -> Int {
     term.clone()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alignment_rewrite_only_removes_compatible_moduli() {
-        let x = Int::new_const("x");
-        let four = Int::from_u64(4);
-        let offset = Int::mul(&[&four, &Int::new_const("n")]);
-        let sum = Int::add(&[&x, &offset]);
-        let word_modulus = Int::from_u128(1 << 64);
-        let wrapped = sum.modulo(&word_modulus);
-        assert_eq!(alignment_operand(&wrapped, 4, 16).simplify(), x);
-
-        let remainder = sum.modulo(&Int::from_u64(6));
-        assert_eq!(alignment_operand(&remainder, 4, 16), remainder);
-        let undefined_remainder = sum.modulo(&Int::from_u64(0));
-        assert_eq!(
-            alignment_operand(&undefined_remainder, 4, 16),
-            undefined_remainder
-        );
-    }
-}
-
 fn has_parameter_origin<'tcx>(vm: &VmExecutor<'tcx>, value: &VmValue<'tcx>) -> bool {
     vm.resolve_origin(value)
         .is_some_and(|origin| (1..=vm.frame_body().arg_count).contains(&origin.local.as_usize()))

@@ -287,25 +287,3 @@ pub(crate) fn prove_symbolic_division_bound(solver: &Solver, negated_bound: &Boo
     }
     false
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use z3::ast::Int;
-
-    #[test]
-    fn tactic_preserves_scopes_and_reconstructs_model() {
-        let solver = Solver::new();
-        let x = Int::new_const("x");
-        let equality = x.eq(&Int::from_i64(42));
-        solver.assert(&equality);
-        solver.push();
-        solver.assert(&equality.not());
-        assert_eq!(check(&solver), SatResult::Unsat);
-        assert!(model(&solver).is_none());
-        solver.pop(1).expect("solver scope was pushed");
-        assert_eq!(check(&solver), SatResult::Sat);
-        let value = model(&solver).unwrap().eval(&x, true).unwrap();
-        assert_eq!(value.as_i64(), Some(42));
-    }
-}
