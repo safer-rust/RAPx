@@ -101,6 +101,15 @@ fn validptr_unsound_10() {
     assert_unproved(&output, "unsound_callback_write_invalidates_pointer", "ValidPtr");
 }
 
+// A swap or copy must check its second pointer as well as its first.
+#[test]
+fn validptr_unsound_13() {
+    let output = run_with_args("verify_units/validptr/validptr_unsound_13", CMD_VERIFY_TARGETED);
+    assert_unproved(&output, "unsound_swap_y_past_end", "ValidPtr");
+    assert_unproved(&output, "unsound_copy_dst_past_end", "ValidPtr");
+    assert_function_result(&output, "sound_swap_same_len", "SOUND");
+}
+
 // Deref
 #[test]
 fn deref_sound_cases() {
