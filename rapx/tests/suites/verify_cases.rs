@@ -120,11 +120,10 @@ fn hashmap() {
 fn bump_allocator() {
     let output = run_with_args("verify_cases/allocators/bump_allocator", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "BumpAllocator::new", "LIKELY SOUND (with loop bound)");
-    // The struct invariants do not relate `offset` to `capacity` at method entry.
-    assert_function_result(&output, "BumpAllocator::alloc", "UNKNOWN");
+    assert_function_result(&output, "BumpAllocator::alloc", "SOUND");
     let alloc = extract_block_after(&output, "function: BumpAllocator::alloc");
-    assert_contain(alloc, "InBound | Unknown");
-    assert_contain(alloc, "ValidPtr | Unknown");
+    assert_contain(alloc, "InBound | Proved");
+    assert_contain(alloc, "ValidPtr | Proved");
     assert_function_result(&output, "BumpAllocator::reset", "SOUND");
 }
 
