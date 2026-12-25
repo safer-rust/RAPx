@@ -7,8 +7,10 @@ use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
 };
+use safety_tags::logic::slice::{self, SliceIndexKind};
 use safety_tags::spec::{
-    IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset, SliceSelection,
+    InBound, IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset, SliceResult,
+    SliceSelection,
 };
 use z3::{
     FuncDecl, Sort,
@@ -26,6 +28,16 @@ use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 
 use super::state::{AllocId, Provenance, ValueSource, VmExecutor, VmValue};
+
+impl slice::SliceLogic for VmExecutor<'_> {
+    fn one(&self) -> Int {
+        self.int(1)
+    }
+
+    fn select(&self, condition: &Bool, yes: &Int, no: &Int) -> Int {
+        condition.ite(yes, no)
+    }
+}
 
 const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
 
@@ -224,26 +236,83 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    pub(crate) fn slice_offset_index(
+        &self,
+        dest: Local,
+        index: safety_tags::ir::SliceOffsetIndex,
+    ) -> Option<(Local, VmValue<'tcx>)> {
+        use safety_tags::ir::SliceOffsetIndex;
+        match index {
+            SliceOffsetIndex::Place(place) => {
+                let local = place.to_local();
+                Some((local, self.local_value(local)?.clone()))
+            }
+            // A usize has no range fields, so its local is never read.
+            SliceOffsetIndex::Literal(value) => Some((
+                dest,
+                VmValue::new(self.int(u64::try_from(value).ok()?), self.tcx.types.usize),
+            )),
+        }
+    }
+
+    /// An unresolved associated output may still require slice metadata.
+    fn slice_output_is_slice(&self, ty: Ty<'tcx>) -> Option<bool> {
+        let mut pointee = mir_utils::pointee_ty(ty)?;
+        if matches!(pointee.kind(), TyKind::Alias(..)) {
+            pointee = self
+                .tcx
+                .try_normalize_erasing_regions(
+                    crate::compat::typing_env_post_analysis(
+                        self.tcx,
+                        self.path_state.current_frame.typing_owner(),
+                    ),
+                    rustc_type_ir::Unnormalized::dummy(pointee),
+                )
+                .ok()?;
+        }
+        match pointee.kind() {
+            TyKind::Slice(_) | TyKind::Str => Some(true),
+            TyKind::Alias(..) => None,
+            _ => Some(false),
+        }
+    }
+
+    /// Missing metadata must never select the thin-pointer comparison.
+    pub(crate) fn slice_result_shape<'a>(
+        &self,
+        result: &'a VmValue<'tcx>,
+        expected_len: Option<&'a Int>,
+    ) -> Option<SliceResult<'a, Int>> {
+        if self.slice_output_is_slice(result.ty)? {
+            Some(SliceResult::Slice {
+                actual: result.slice_metadata_len()?,
+                expected: expected_len?,
+            })
+        } else {
+            Some(SliceResult::Thin)
+        }
+    }
+
     pub(crate) fn apply_slice_offset(
         &mut self,
         dest: Local,
         base: &VmValue<'tcx>,
         index: &VmValue<'tcx>,
         index_local: Local,
+        previous: Option<&VmValue<'tcx>>,
     ) -> bool {
         let dest_ty = self.frame_body().local_decls[dest].ty;
         // A projection such as `I::Output` may be a slice, so it is treated as
         // one: its start may equal the length, and it has its own length.
-        let is_slice = mir_utils::pointee_ty(dest_ty).is_some_and(|ty| {
-            matches!(
-                ty.kind(),
-                TyKind::Slice(_) | TyKind::Str | TyKind::Alias(..)
-            )
-        });
+        let is_slice = self.slice_output_is_slice(dest_ty).unwrap_or(true);
         // The selected span is measured in elements, even for a ZST.
         // A proved entry snapshot identifies the same slot across calls.
-        let exact_start = self.slice_index_start(index, index_local);
         let limit = self.len_from_value(base);
+        let (exact_start, exact_len) =
+            match self.slice_index_parts(index, index_local, limit.as_ref()) {
+                Some((start, len)) => (Some(start), len),
+                None => (None, None),
+            };
         let selected = self
             .snapshot_slot(index)
             .and_then(|slot| self.select_region(slot, limit.as_ref()?));
@@ -252,8 +321,12 @@ impl<'tcx> VmExecutor<'tcx> {
             .or_else(|| selected.as_ref().map(|(start, _)| start.clone()))
             .unwrap_or_else(|| Int::fresh_const("slice_offset_index"));
         let output_len = is_slice.then(|| {
-            self.slice_index_output_len(base, index, index_local)
-                .or_else(|| selected.as_ref().map(|(_, end)| end - &start))
+            exact_len
+                .or_else(|| {
+                    selected
+                        .as_ref()
+                        .map(|(_, end)| safety_tags::formula::range_len(self, &start, end))
+                })
                 .unwrap_or_else(|| Int::fresh_const("slice_offset_len"))
         });
         // Only constrain abstract results. Implementation checks must prove
@@ -262,7 +335,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let Some(limit) = limit else {
                 return false;
             };
-            self.push_path_constraint(SliceOffset::within(
+            self.push_path_constraint(InBound::check_slice_span(
                 self,
                 &start,
                 output_len.as_ref(),
@@ -271,6 +344,21 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let offset = VmValue::new(start, self.tcx.types.usize);
         self.apply_pointer_add(dest, base, &offset, None, base.facts.in_bounds);
+        // A call may already have a symbolic result. Bind it to the same
+        // relation checked at return. An opaque placeholder may only have an
+        // address, in which case the materialized value supplies the metadata.
+        if let Some(previous) = previous {
+            let shape = self.slice_result_shape(previous, output_len.as_ref());
+            let condition = shape.and_then(|shape| {
+                let stride = self.pointer_stride_term(dest, base, None);
+                SliceOffset::check_condition(self, previous, base, &offset.z3_term, &stride, shape)
+            });
+            if let Some(condition) = condition {
+                self.push_path_constraint(condition);
+            } else if let Some(expected) = self.local_value(dest) {
+                self.push_path_constraint(previous.z3_term.eq(&expected.z3_term));
+            }
+        }
         if let Some(len) = output_len
             && let Some(mut value) = self.local_value(dest).cloned()
         {
@@ -280,80 +368,142 @@ impl<'tcx> VmExecutor<'tcx> {
         true
     }
 
-    pub(crate) fn slice_index_start(
+    pub(crate) fn is_bound_pair(ty: Ty<'tcx>) -> bool {
+        let TyKind::Tuple(fields) = ty.kind() else {
+            return false;
+        };
+        fields.len() == 2
+            && fields.iter().all(|field| {
+                matches!(field.kind(), TyKind::Adt(adt, args)
+                if type_ids::is_range_bound(adt.did()) && args.type_at(0).is_usize())
+            })
+    }
+
+    /// Both data-carrying variants share one usize field. Keep the tag
+    /// separate so the MIR match and the contract read the same input.
+    pub(super) fn materialize_bound_pair(&mut self, local: Local, ty: Ty<'tcx>) {
+        let TyKind::Tuple(fields) = ty.kind() else {
+            return;
+        };
+        for (i, field) in fields.iter().enumerate() {
+            let mut bound = VmValue::new(Int::fresh_const("bound"), field);
+            bound.source = self.symbolic_enum_source(field);
+            self.set_field_value(local, vec![i], bound);
+            let payload = VmValue::new(Int::fresh_const("bound_value"), self.tcx.types.usize);
+            self.set_field_value(local, vec![i, 0], payload);
+        }
+    }
+
+    fn bound_pair_selection(
+        &self,
+        local: Local,
+        path: &[usize],
+        limit: &Int,
+    ) -> Option<SliceSelection<Int>> {
+        let bound = |i| {
+            let mut path = path.to_vec();
+            path.push(i);
+            let field = self.field_value(local, &path)?;
+            let tag = field.discriminant()?;
+            let TyKind::Adt(adt, _) = field.ty.kind() else {
+                return None;
+            };
+            let variant = |name: &str| {
+                let (id, _) = adt
+                    .variants()
+                    .iter_enumerated()
+                    .find(|(_, v)| v.name.as_str() == name)?;
+                Some(tag.eq(self.variant_discriminant_term(field.ty, id)?))
+            };
+            let included = variant("Included")?;
+            let excluded = variant("Excluded")?;
+            path.push(0);
+            let value = match self.field_value(local, &path) {
+                Some(v) => v.z3_term.clone(),
+                None if self.path_implies(&variant("Unbounded")?) => self.int(0),
+                None => return None,
+            };
+            Some(slice::SliceBound {
+                included,
+                excluded,
+                value,
+            })
+        };
+        Some(slice::bound_pair(self, bound(0)?, bound(1)?, limit))
+    }
+
+    /// Keep a known start when the slice length cannot be resolved. A
+    /// slice result still needs its expected length before it can be proved.
+    pub(crate) fn slice_index_parts(
         &self,
         index: &VmValue<'tcx>,
         index_local: Local,
-    ) -> Option<Int> {
-        self.slice_access_start(index.ty, &index.z3_term, |i| {
-            self.index_field(index_local, &[], i)
+        limit: Option<&Int>,
+    ) -> Option<(Int, Option<Int>)> {
+        let selection = if Self::is_bound_pair(index.ty) {
+            self.bound_pair_selection(index_local, &[], limit?)?
+        } else {
+            let kind = self.slice_index_kind(index.ty)?;
+            let read = |i| self.index_field(index_local, &[], i);
+            if kind == SliceIndexKind::Element {
+                return Some((index.z3_term.clone(), None));
+            }
+            let Some(selection) = slice::normalize(self, kind, read) else {
+                return Some((slice::start(self, kind, read)?, None));
+            };
+            selection
+        };
+        let len = slice::output_len(self, &selection, limit);
+        let SliceSelection::Range { start, .. } = selection else {
+            return None;
+        };
+        Some((start, len))
+    }
+
+    fn slice_index_kind(&self, ty: Ty<'tcx>) -> Option<SliceIndexKind> {
+        use mir_utils::RangeKind;
+        if ty.is_usize() {
+            return Some(SliceIndexKind::Element);
+        }
+        let TyKind::Adt(def, _) = ty.kind() else {
+            return None;
+        };
+        let id = def.did();
+        Some(match mir_utils::range_kind(self.tcx, id) {
+            RangeKind::Range => SliceIndexKind::Range,
+            RangeKind::RangeFrom => SliceIndexKind::RangeFrom,
+            RangeKind::RangeTo => SliceIndexKind::RangeTo,
+            RangeKind::RangeInclusive
+                if lang_api::matches(self.tcx, id, LangItem::RangeInclusiveStruct) =>
+            {
+                SliceIndexKind::RangeInclusiveIter
+            }
+            RangeKind::RangeInclusive => SliceIndexKind::RangeInclusive,
+            RangeKind::Other if type_ids::is_index_range(id) => SliceIndexKind::Range,
+            RangeKind::Other
+                if lang_api::matches(self.tcx, id, LangItem::RangeToInclusive)
+                    || lang_api::matches(self.tcx, id, LangItem::RangeToInclusiveCopy) =>
+            {
+                SliceIndexKind::RangeToInclusive
+            }
+            RangeKind::Other if lang_api::matches(self.tcx, id, LangItem::RangeFull) => {
+                SliceIndexKind::RangeFull
+            }
+            RangeKind::Other => return None,
         })
     }
 
-    fn slice_access_start(
-        &self,
-        ty: Ty<'tcx>,
-        term: &Int,
-        field: impl Fn(usize) -> Option<Int>,
-    ) -> Option<Int> {
-        // ops::RangeInclusive::into_slice_range maps an exhausted iterator
-        // to end+1..end+1. The Copy range has no iterator state.
-        if let TyKind::Adt(def, _) = ty.kind()
-            && lang_api::matches(self.tcx, def.did(), LangItem::RangeInclusiveStruct)
-        {
-            return Some(field(2)?.eq(0).ite(&field(0)?, &(field(1)? + self.int(1))));
-        }
-        self.slice_index_start_with(ty, term, || field(0))
-    }
-
-    fn slice_index_start_with(
-        &self,
-        ty: Ty<'tcx>,
-        term: &Int,
-        start_field: impl Fn() -> Option<Int>,
-    ) -> Option<Int> {
-        match ty.kind() {
-            TyKind::Uint(rustc_middle::ty::UintTy::Usize) => Some(term.clone()),
-            TyKind::Adt(def, _) => match mir_utils::range_kind(self.tcx, def.did()) {
-                mir_utils::RangeKind::RangeTo => Some(self.int(0)),
-                mir_utils::RangeKind::RangeFrom
-                | mir_utils::RangeKind::Range
-                | mir_utils::RangeKind::RangeInclusive => start_field(),
-                mir_utils::RangeKind::Other => {
-                    if type_ids::is_index_range(def.did()) {
-                        start_field()
-                    } else {
-                        (lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive)
-                            || lang_api::matches(self.tcx, def.did(), LangItem::RangeFull))
-                        .then(|| self.int(0))
-                    }
-                }
-            },
-            _ => None,
-        }
-    }
-
-    pub(crate) fn slice_index_output_len(
-        &self,
-        base: &VmValue<'tcx>,
-        index: &VmValue<'tcx>,
-        index_local: Local,
-    ) -> Option<Int> {
-        let SliceSelection::Range { start, end } =
-            self.slice_selection_at(index.ty, &index.z3_term, index_local, &[])?
-        else {
-            return None;
-        };
-        Some(end.or_else(|| self.len_from_value(base))? - start)
-    }
-
-    pub(super) fn slice_selection_at(
+    pub(crate) fn slice_selection_at(
         &self,
         ty: Ty<'tcx>,
         term: &Int,
         local: Local,
         path: &[usize],
+        limit: &Int,
     ) -> Option<SliceSelection<Int>> {
+        if Self::is_bound_pair(ty) {
+            return self.bound_pair_selection(local, path, limit);
+        }
         self.slice_selection_with(ty, term, |i| self.index_field(local, path, i))
     }
 
@@ -375,55 +525,30 @@ impl<'tcx> VmExecutor<'tcx> {
         term: &Int,
         field: impl Fn(usize) -> Option<Int>,
     ) -> Option<(Int, Option<Int>)> {
-        // Disjoint-index trait methods compare the stored endpoints.
-        let start = self.slice_index_start_with(ty, term, || field(0))?;
-        if ty.is_usize() {
-            let end = &start + &self.int(1);
-            return Some((start, Some(end)));
-        }
-        Some((start, self.slice_range_end(ty, field)?))
+        let kind = self.slice_index_kind(ty)?;
+        slice::stored_bounds(self, kind, |i| {
+            if kind == SliceIndexKind::Element {
+                Some(term.clone())
+            } else {
+                field(i)
+            }
+        })
     }
 
-    /// Read the selected elements, including an exhausted iterator's empty tail.
     pub(crate) fn slice_selection_with(
         &self,
         ty: Ty<'tcx>,
         term: &Int,
         field: impl Fn(usize) -> Option<Int>,
     ) -> Option<SliceSelection<Int>> {
-        if ty.is_usize() {
-            return Some(SliceSelection::Element(term.clone()));
-        }
-        let start = self.slice_access_start(ty, term, &field)?;
-        let end = self.slice_range_end(ty, field)?;
-        Some(SliceSelection::Range { start, end })
-    }
-
-    fn slice_range_end(
-        &self,
-        ty: Ty<'tcx>,
-        field: impl Fn(usize) -> Option<Int>,
-    ) -> Option<Option<Int>> {
-        let TyKind::Adt(def, _) = ty.kind() else {
-            return None;
-        };
-        let end = match mir_utils::range_kind(self.tcx, def.did()) {
-            mir_utils::RangeKind::Range => Some(field(1)?),
-            mir_utils::RangeKind::RangeInclusive => Some(field(1)? + &self.int(1)),
-            mir_utils::RangeKind::RangeTo => Some(field(0)?),
-            mir_utils::RangeKind::RangeFrom => None,
-            mir_utils::RangeKind::Other if type_ids::is_index_range(def.did()) => Some(field(1)?),
-            mir_utils::RangeKind::Other => {
-                if lang_api::matches(self.tcx, def.did(), LangItem::RangeToInclusive) {
-                    Some(field(0)? + &self.int(1))
-                } else if lang_api::matches(self.tcx, def.did(), LangItem::RangeFull) {
-                    None
-                } else {
-                    return None;
-                }
+        let kind = self.slice_index_kind(ty)?;
+        slice::normalize(self, kind, |i| {
+            if kind == SliceIndexKind::Element {
+                Some(term.clone())
+            } else {
+                field(i)
             }
-        };
-        Some(end)
+        })
     }
 
     fn index_contract_local(

@@ -21,9 +21,25 @@ pub trait Logic {
     fn at_most(&self, a: &Self::Int, b: &Self::Int) -> Self::Bool;
 }
 
+/// Length of a normalized half-open range in elements.
+pub fn range_len<D: Logic>(d: &D, start: &D::Int, end: &D::Int) -> D::Int {
+    d.sub(end, start)
+}
+
 /// Byte extent of a sequence, including empty sequences and zero-sized elements.
 pub fn byte_len<D: Logic>(d: &D, count: &D::Int, stride: &D::Int) -> D::Int {
     d.mul(count, stride)
+}
+
+/// Address after an element offset and the byte displacement to carry in provenance.
+pub fn element_address<D: Logic>(
+    d: &D,
+    base: &D::Int,
+    start: &D::Int,
+    stride: &D::Int,
+) -> (D::Int, D::Int) {
+    let bytes = byte_len(d, start, stride);
+    (d.add(base, &bytes), bytes)
 }
 
 /// Read-only operations on a pointer in one execution state. Allocation identity

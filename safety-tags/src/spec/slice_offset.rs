@@ -1,34 +1,34 @@
 use super::SliceOffset;
-use crate::formula::Logic;
+use crate::formula::{MemoryLogic, element_address};
+
+/// Both lengths are required for a slice. Missing metadata leaves the check unresolved.
+pub enum SliceResult<'a, I> {
+    Thin,
+    Slice { actual: &'a I, expected: &'a I },
+}
 
 impl SliceOffset {
-    /// Offsets and counts use elements, even for ZSTs. None selects one element.
-    pub fn within<D: Logic>(
+    /// The index has already been normalized. Bounds are a separate obligation.
+    /// Without evidence of a common allocation the address comparison is inconclusive.
+    pub fn check_condition<D: MemoryLogic>(
         d: &D,
-        offset: &D::Int,
-        count: Option<&D::Int>,
-        slice_len: &D::Int,
-    ) -> D::Bool {
-        match count {
-            Some(n) => {
-                d.at_most(&d.zero(), offset)
-                    & (d.at_most(&d.zero(), n) & d.at_most(&d.add(offset, n), slice_len))
-            }
-            None => d.at_most(&d.zero(), offset) & d.less(offset, slice_len),
+        result: &D::Ptr,
+        slice: &D::Ptr,
+        start: &D::Int,
+        stride: &D::Int,
+        shape: SliceResult<'_, D::Int>,
+    ) -> Option<D::Bool>
+    where
+        D::Allocation: PartialEq,
+    {
+        if d.allocation(result)? != d.allocation(slice)? {
+            return None;
         }
-    }
-
-    /// Slice results require both lengths. Only thin pointers omit metadata.
-    pub fn matches<D: Logic>(
-        d: &D,
-        actual: &D::Int,
-        expected: &D::Int,
-        lengths: Option<(&D::Int, &D::Int)>,
-    ) -> D::Bool {
-        d.equal(actual, expected)
-            & match lengths {
-                Some((actual_len, expected_len)) => d.equal(actual_len, expected_len),
-                None => d.truth(),
-            }
+        let (expected, _) = element_address(d, d.addr(slice), start, stride);
+        let address_matches = d.equal(d.addr(result), &expected);
+        Some(match shape {
+            SliceResult::Thin => address_matches,
+            SliceResult::Slice { actual, expected } => address_matches & d.equal(actual, expected),
+        })
     }
 }

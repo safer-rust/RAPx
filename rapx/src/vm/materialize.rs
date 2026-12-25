@@ -274,7 +274,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.symbolic_enum_source(ty)
     }
 
-    fn symbolic_enum_source(&mut self, ty: Ty<'tcx>) -> ValueSource {
+    pub(super) fn symbolic_enum_source(&mut self, ty: Ty<'tcx>) -> ValueSource {
         let TyKind::Adt(adt, _) = ty.kind() else {
             return ValueSource::None;
         };

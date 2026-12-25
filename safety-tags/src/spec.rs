@@ -48,6 +48,7 @@ pub use in_bound::SliceSelection;
 pub use signature::{
     ArgKind, ContractKind, FormError, PropertySpec, bool_arg, find_spec, tag_name_for_kind,
 };
+pub use slice_offset::SliceResult;
 pub use typed::{
     ElementCount, FieldWrapper, PayloadAccess, StoredType, StructField, StructFields, TypedFacts,
 };
@@ -143,7 +144,11 @@ define_properties! {
     Size(T: Ty, sizedness: Ident): Precond | Option;
     Size(T: Ty, bytes: Expr): Precond | Option;
 
-    /// The result starts at the selected offset in the slice and preserves the selected length for slice results.
+    /// The result retains the slice's allocation and starts at its address plus
+    /// the selected element offset times the element size (zero for ZSTs).
+    /// A single index selects one element. A slice selected by a normalized
+    /// range retains its length in elements, including for empty ranges.
+    /// [InBound] separately specifies whether the selection is valid.
     SliceOffset(result: Target, slice: Target, index: Target): Postcond;
 
     /// Each destination-sized chunk of the source is a valid destination value.

@@ -308,6 +308,30 @@ impl<'tcx> VerifyDriver<'tcx> {
             limits.timed_out = budget.expired();
         }
 
+        // Explicit function postconditions are exit obligations even if the
+        // body contains no unsafe checkpoints. Do not assume them at entry.
+        if !limits.timed_out && self.tcx.def_kind(target.def_id) == rustc_hir::def::DefKind::Fn {
+            let clauses = safety_tags::ir::finish_ensures(crate::contract::attr::declared_ensures(
+                self.tcx,
+                target.def_id,
+                "function ensures",
+            ));
+            if !clauses.is_empty() {
+                progress.set_phase("checking postconditions");
+                let verifier = FunctionVerifier::new(
+                    self.tcx,
+                    target,
+                    max_repeat,
+                    Rc::clone(&self.config),
+                    budget,
+                    &proofs,
+                );
+                all_results.extend(verifier.verify_postconditions(&clauses, budget));
+                limits.merge(verifier.limits());
+                limits.timed_out |= budget.expired();
+            }
+        }
+
         let no_obligations = all_results.is_empty()
             && target.checkpoints.iter().all(|ckpt| {
                 ckpt.callee.is_some() && target.properties_for_callsite(ckpt).is_empty()

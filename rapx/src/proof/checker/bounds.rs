@@ -22,7 +22,7 @@ use rustc_middle::{
     ty::{Ty, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
-use safety_tags::spec::{InBound, NonOverlap, SliceOffset};
+use safety_tags::spec::{InBound, NonOverlap, SliceOffset, SliceResult};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Bool, Int},
@@ -62,59 +62,42 @@ impl PropertyChecker {
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some((dest, base_local, safety_tags::ir::SliceOffsetIndex::Place(index_local))) =
-            property.slice_offset_operands()
-        else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        let unknown = || CheckResult::Unknown(UnknownReason::Unimplemented);
+        let Some((dest, base_local, index)) = property.slice_offset_operands() else {
+            return unknown();
         };
         let dest = dest.to_local();
-        let index_local = index_local.to_local();
-        let (Some(actual), Some(base), Some(index)) = (
+        let (Some(actual), Some(base), Some((index_local, index))) = (
             vm_state.local_value(dest),
             vm_state.local_value(base_local.to_local()),
-            vm_state.local_value(index_local),
+            vm_state.slice_offset_index(dest, index),
         ) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
+            return unknown();
         };
-        let Some(start) = vm_state.slice_index_start(index, index_local) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        let limit = vm_state.len_from_value(base);
+        let Some((start, len)) = vm_state.slice_index_parts(&index, index_local, limit.as_ref())
+        else {
+            return unknown();
         };
+        let Some(shape) = vm_state.slice_result_shape(actual, len.as_ref()) else {
+            return unknown();
+        };
+        let expected_len = match &shape {
+            SliceResult::Slice { expected, .. } => Some(*expected),
+            SliceResult::Thin => None,
+        };
+        // Layout resolution may intern a symbolic stride. Never apply the
+        // postcondition to the state whose return value we are checking.
         let mut state = vm_state.clone();
-        if !state.apply_slice_offset(dest, base, index, index_local) {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
-        let Some(expected) = state.local_value(dest) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        let stride = state.pointer_stride_term(dest, base, None);
+        let Some(condition) =
+            SliceOffset::check_condition(vm_state, actual, base, &start, &stride, shape)
+        else {
+            return unknown();
         };
-        match (actual.provenance_alloc_id(), expected.provenance_alloc_id()) {
-            (Some(left), Some(right)) if left != right => {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            }
-            (Some(_), Some(_)) => {}
-            _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-        }
+        let wrong = condition.not();
         let solver = Solver::new();
         state.assert_all(&solver);
-        let output_is_slice = mir_utils::pointee_ty(actual.ty)
-            .is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str));
-        let lengths = if output_is_slice {
-            let (Some(actual_len), Some(expected_len)) = (
-                actual.slice_metadata_len(),
-                vm_state.slice_index_output_len(base, index, index_local),
-            ) else {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            };
-            Some((actual_len, expected_len))
-        } else {
-            None
-        };
-        let wrong = SliceOffset::matches(
-            vm_state,
-            &actual.z3_term,
-            &expected.z3_term,
-            lengths.as_ref().map(|(a, b)| (*a, b)),
-        )
-        .not();
         solver.push();
         solver.assert(&wrong);
         match crate::solver::check(&solver) {
@@ -128,19 +111,19 @@ impl PropertyChecker {
             {
                 CheckResult::Failed
             }
-            SatResult::Sat if output_is_slice => {
+            SatResult::Sat if expected_len.is_some() => {
                 // Only freeze input coordinates. An opaque result must remain
                 // free to match the contract for the very same selection.
                 solver.pop(1).expect("solver scope was pushed");
-                if let Some((_, len)) = &lengths
-                    && let Some(limit) = vm_state.len_from_value(base)
-                {
+                if let (Some(len), Some(limit)) = (expected_len, limit) {
                     solver.push();
-                    solver.assert(&SliceOffset::within(vm_state, &start, Some(len), &limit));
-                    let stride = base
-                        .provenance_alloc_id()
-                        .and_then(|id| state.generic_elem_size(id));
-                    let inputs = [&start, len, &limit].into_iter().chain(stride.as_ref());
+                    solver.assert(&InBound::check_slice_span(
+                        vm_state,
+                        &start,
+                        Some(len),
+                        &limit,
+                    ));
+                    let inputs = [&start, len, &limit, &stride].into_iter();
                     if forced_mismatch(&solver, &wrong, inputs) {
                         return CheckResult::Failed;
                     }
@@ -392,15 +375,6 @@ impl PropertyChecker {
         if vm_state.has_matching_index_access_fact(&slice_val, &index_val) {
             return CheckResult::ProvedByRule;
         }
-        let Some(selection) =
-            vm_state.slice_selection_with(index_val.ty, &index_val.z3_term, |i| {
-                self.extract_range_field(vm_state, index_op, i)
-                    .map(|v| v.z3_term)
-            })
-        else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-
         let data_alloc_id = slice_val.provenance_alloc_id();
         let Some(data_alloc_id) = data_alloc_id else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
@@ -417,6 +391,22 @@ impl PropertyChecker {
             size.div(&elem_sz)
         });
 
+        let selection = if VmExecutor::is_bound_pair(index_val.ty) {
+            index_op
+                .place()
+                .and_then(|p| p.as_local())
+                .and_then(|local| {
+                    vm_state.slice_selection_at(index_val.ty, &index_val.z3_term, local, &[], &len)
+                })
+        } else {
+            vm_state.slice_selection_with(index_val.ty, &index_val.z3_term, |i| {
+                self.extract_range_field(vm_state, index_op, i)
+                    .map(|v| v.z3_term)
+            })
+        };
+        let Some(selection) = selection else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
         let valid = InBound::slice(vm_state, &selection, &len);
         crate::proof::query::check_negated(solver, &valid.not())
     }

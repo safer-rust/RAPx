@@ -373,34 +373,17 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         match kind {
             PropertyKind::SliceOffset => {
-                use safety_tags::ir::SliceOffsetIndex;
                 let Some((dest, base, index)) = property.slice_offset_operands() else {
                     return;
                 };
                 let dest = dest.to_local();
-                let (index_local, index) = match index {
-                    SliceOffsetIndex::Place(place) => {
-                        let local = place.to_local();
-                        let Some(value) = self.local_value(local).cloned() else {
-                            return;
-                        };
-                        (local, value)
-                    }
-                    SliceOffsetIndex::Literal(value) => {
-                        let Ok(value) = u64::try_from(value) else {
-                            return;
-                        };
-                        // A usize literal has no range fields to read from a local.
-                        (dest, VmValue::new(self.int(value), self.tcx.types.usize))
-                    }
+                let Some((index_local, index)) = self.slice_offset_index(dest, index) else {
+                    return;
                 };
                 if let Some(base) = self.local_value(base.to_local()).cloned() {
                     let previous = self.local_value(dest).cloned();
-                    if self.apply_slice_offset(dest, &base, &index, index_local) {
-                        if let (Some(previous), Some(expected)) = (previous, self.local_value(dest))
-                        {
-                            self.push_path_constraint(previous.z3_term.eq(&expected.z3_term));
-                        }
+                    if self.apply_slice_offset(dest, &base, &index, index_local, previous.as_ref())
+                    {
                         let indexed_in_bounds = self.has_matching_index_access_fact(&base, &index)
                             || self
                                 .len_from_value(&base)
@@ -1057,7 +1040,9 @@ impl<'tcx> VmExecutor<'tcx> {
             let Some(element) = self.field_value(fe_local, &path).map(|v| v.z3_term.clone()) else {
                 continue;
             };
-            if let Some(selection) = self.slice_selection_at(elem_ty, &element, fe_local, &path) {
+            if let Some(selection) =
+                self.slice_selection_at(elem_ty, &element, fe_local, &path, &slice_len)
+            {
                 self.push_path_constraint(InBound::slice(self, &selection, &slice_len));
             }
         }
@@ -1148,7 +1133,8 @@ impl<'tcx> VmExecutor<'tcx> {
         if let Some((slice, index, len)) = access
             && slice != rustc_middle::mir::RETURN_PLACE
             && let Some(value) = self.local_value(index)
-            && let Some(selection) = self.slice_selection_at(value.ty, &value.z3_term, index, &[])
+            && let Some(selection) =
+                self.slice_selection_at(value.ty, &value.z3_term, index, &[], &len)
         {
             self.push_path_constraint(InBound::slice(self, &selection, &len));
         }

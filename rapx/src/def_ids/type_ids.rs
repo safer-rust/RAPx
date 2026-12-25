@@ -75,6 +75,7 @@ pub(crate) enum StdAdtType {
     CStr,
     CString,
     IndexRange,
+    RangeBound,
     Iter,
     MappedMutexGuard,
     MaybeUninit,
@@ -143,6 +144,9 @@ fn classify_type(
             StdAdtType::NonNull
         }
         "core::marker::PhantomPinned" | "std::marker::PhantomPinned" => StdAdtType::PhantomPinned,
+        "core::ops::range::Bound" | "core::ops::Bound" | "std::ops::Bound" => {
+            StdAdtType::RangeBound
+        }
         "core::ops::index_range::IndexRange"
         | "std::ops::index_range::IndexRange"
         | "std::ops::IndexRange" => StdAdtType::IndexRange,
@@ -235,6 +239,8 @@ type_predicates! {
     is_std_sync_primitive => SyncPrimitive,
     /// Whether this is the standard `IndexRange` type.
     is_index_range => IndexRange,
+    /// Whether this is the standard range endpoint enum.
+    is_range_bound => RangeBound,
 }
 
 /// Identify the allocation header behind the standard `Arc` type.

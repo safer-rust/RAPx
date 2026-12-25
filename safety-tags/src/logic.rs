@@ -4,6 +4,7 @@ pub mod layout;
 pub mod numeric;
 pub mod ownership;
 pub mod predicate;
+pub mod slice;
 pub mod strings;
 
 /// Three-valued structural verdict: a type definitely contains a negative

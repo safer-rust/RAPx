@@ -125,6 +125,9 @@ impl<'tcx> VmExecutor<'tcx> {
                         );
                     }
                 }
+                if Self::is_bound_pair(ty) {
+                    self.materialize_bound_pair(local, ty);
+                }
                 self.mark_received(local);
                 // Constrain this parameter and its materialized scalar fields.
                 let mut values = Vec::new();

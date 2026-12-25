@@ -385,7 +385,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// The byte stride for a pointer add/sub: the fixed `stride`, or the pointee's
     /// symbolic size when the stride is element-sized (a generic `T`).
-    fn pointer_stride_term(
+    pub(crate) fn pointer_stride_term(
         &mut self,
         dest: Local,
         base: &VmValue<'tcx>,
@@ -439,11 +439,6 @@ impl<'tcx> VmExecutor<'tcx> {
             (offset.z3_term.clone(), false)
         };
         let stride_term = self.pointer_stride_term(dest, base, stride);
-        let adjusted_offset = if stride == Some(1) {
-            offset_term.clone()
-        } else {
-            Int::mul(&[&offset_term, &stride_term])
-        };
         let combine = |l: &Int, r: &Int| {
             if subtract {
                 Int::sub(&[l, r])
@@ -451,7 +446,14 @@ impl<'tcx> VmExecutor<'tcx> {
                 Int::add(&[l, r])
             }
         };
-        let new_term = combine(&base.z3_term, &adjusted_offset);
+        let (new_term, adjusted_offset) = if stride == Some(1) {
+            (combine(&base.z3_term, &offset_term), offset_term.clone())
+        } else if subtract {
+            let bytes = safety_tags::formula::byte_len(self, &offset_term, &stride_term);
+            (combine(&base.z3_term, &bytes), bytes)
+        } else {
+            safety_tags::formula::element_address(self, &base.z3_term, &offset_term, &stride_term)
+        };
         let is_field_offset = matches!(offset.source, ValueSource::FieldOffset)
             && base
                 .provenance

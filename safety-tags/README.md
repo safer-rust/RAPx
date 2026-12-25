@@ -317,8 +317,7 @@ directional rules. The limit is the exclusive allocation endpoint.
 Use [`Logic`](src/logic/formula.rs) operations for comparisons and arithmetic.
 Combine `D::Bool` terms with `&` and `|`. Rust control flow can select a
 branch when the verifier already has a concrete fact.
-The RAPx VM builds Z3 expressions. The [formula tests](tests/formulas.rs)
-use the same methods with concrete integers. A concrete
+The RAPx VM builds Z3 expressions. A concrete
 `alive(a)` guard can decide the result before the endpoint is queried.
 
 `Allocated::covers` requires a nonnegative byte count and reuses
@@ -331,6 +330,24 @@ to obtain the corresponding checks.
 
 ## Slice index contracts
 
+A third-party backend can implement [`SliceLogic`](src/logic/slice.rs) over
+its concrete values or symbolic terms. Supply mathematical integers so that
+an inclusive end at `usize::MAX` can advance by one without wrapping.
+`slice::normalize` reads the operands listed by `SliceIndexKind` and returns
+a scalar index or a half-open range. For example, the operands of `2..=4`
+are `[2, 4]`, and the resulting selection starts at 2 and has length 3.
+
+Use `InBound::slice` to check that selection and `slice::output_len` to
+compute its expected metadata. A missing operand makes normalization
+unresolved. An explicitly open end such as `2..` needs the input length
+only when computing the output length. A missing length cannot justify
+treating a slice result as a thin pointer.
+
+For an iterator-backed inclusive range, pass its exhaustion flag as the
+third operand. An exhausted iterator selects an empty tail for access.
+`slice::stored_bounds` ignores that flag when comparing stored indices for
+disjointness.
+
 `IndexInBound::range` checks a normalized span. An exclusive range can be
 empty at the end of the slice. Scalars and inclusive ranges must advance.
 `IndicesInBound::prefix` checks the prefix against the array capacity and
@@ -339,16 +356,23 @@ arrays or quantifies the element checks. `IndicesDisjoint::ranges` uses the
 same index overlap rule as `NonOverlap`. For opaque indices, both
 orientations of the overlap relation must be false.
 
-[`SliceOffset::within`](src/spec/slice_offset.rs) checks that a selection fits in the input
+[`InBound::check_slice_span`](src/spec/in_bound.rs) checks that a selection fits in the input
 slice. It measures `offset`, `count` and `slice_len` in elements, even for
 zero-sized types. At `offset = slice_len = 4`, `count = Some(0)` selects a
 valid empty slice. The same offset is invalid for `count = None`, which
 selects one element.
 
-`SliceOffset::matches` compares addresses and, for a slice result, lengths.
-RAPx supplies `Some((actual_len, expected_len))` for a slice. If either
-length is unavailable, the check remains unresolved. Only a thin pointer
-uses the address-only branch.
+`SliceOffset::check_condition` requires evidence that the returned pointer and the
+input share an allocation. The expected address is the input address plus
+the start index times the element size. A slice result also carries the
+normalized range length in elements, even when the stride is zero. Unknown
+provenance or missing slice metadata leaves the proof unresolved. Only
+`SliceResult::Thin` uses the address-only comparison. Index validity is
+a separate `InBound` obligation.
+
+RAPx uses the same element address and range length formulas to model
+calls and to check implementations. At a return, it checks the actual
+result against the formula without applying the postcondition first.
 
 A result of length zero matches an empty range but fails for `1..3`.
 To check such a counterexample, RAPx fixes the selected start, selected

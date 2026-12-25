@@ -9,7 +9,7 @@ use super::{
     place::instantiate_call_property,
     resolve::{parse_list, returns_bool},
 };
-use crate::compat::FxHashMap;
+use crate::compat::{FxHashMap, GenericArgsRef};
 use crate::util::name::{parse_signature, public_def_path};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt};
@@ -89,19 +89,21 @@ fn trait_obligations<'tcx>(
     finish_ensures(clauses)
 }
 
+/// Rebind both halves of a trait contract through the same trait reference.
+/// In `impl<U> SliceIndex<[U]> for usize`, the trait's `T` denotes `[U]`.
+fn trait_method_args<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<GenericArgsRef<'tcx>> {
+    let impl_id = tcx.impl_of_assoc(def_id)?;
+    let trait_ref = tcx.impl_opt_trait_ref(impl_id)?;
+    let args = trait_ref.instantiate_identity().skip_norm_wip().args;
+    Some(GenericArgs::identity_for_item(tcx, def_id).rebase_onto(tcx, impl_id, args))
+}
+
 pub(crate) fn instantiate_trait_ensures<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     clauses: &mut [EnsuresClause<'tcx>],
 ) {
-    // An implementation sees the trait's generics through its trait reference,
-    // e.g. `T` is `[U]` in `impl<U> SliceIndex<[U]> for usize`.
-    if let Some(impl_id) = tcx.impl_of_assoc(def_id)
-        && let Some(trait_ref) = tcx.impl_opt_trait_ref(impl_id)
-    {
-        let trait_args = trait_ref.instantiate_identity().skip_norm_wip().args;
-        let args =
-            GenericArgs::identity_for_item(tcx, def_id).rebase_onto(tcx, impl_id, trait_args);
+    if let Some(args) = trait_method_args(tcx, def_id) {
         for clause in clauses {
             for property in clause.site.premise.iter_mut().chain(&mut clause.properties) {
                 instantiate_call_property(tcx, def_id, args, property);
@@ -299,14 +301,24 @@ fn entry_to_property<'tcx>(
         })
 }
 
-/// Query contracts for a function from the bundled JSON backup database.
-///
-/// Uses [`get_std_contracts_from_json`] for lookup,
-/// then parses each entry into a [`Property`] via [`entry_to_property`].
+/// Bind trait requirements in the declaring signature before substituting
+/// the implementation's types. API entries use the callee's own signature.
 pub(crate) fn query_json_contracts<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<Property<'tcx>> {
-    let Some(entries) = get_std_contracts_from_json(tcx, def_id) else {
+    let declaration = super::trait_method_or_self(tcx, def_id);
+    let path = public_def_path(tcx, declaration);
+    let Some(entries) = json::requirements(&path) else {
         return Vec::new();
     };
+    if declaration != def_id
+        && get_std_trait_method(&path).is_some()
+        && let Some(args) = trait_method_args(tcx, def_id)
+    {
+        let mut properties = parse_json_contracts(tcx, declaration, entries);
+        for property in &mut properties {
+            instantiate_call_property(tcx, def_id, args, property);
+        }
+        return properties;
+    }
     parse_json_contracts(tcx, def_id, entries)
 }
 

@@ -1468,16 +1468,14 @@ impl<'tcx> VmExecutor<'tcx> {
 
         for proj in place.projection.iter() {
             if let ProjectionElem::Index(local) = proj {
-                // The element stride is the *element* size, not the container
-                // size: peel `[T; N]` / `[T]` down to `T` (mirroring state.rs's
-                // `Index` arm).  Keep `max(1)` so the stride matches the array
-                // allocation's `elem_size` (`N·max(1)`), letting the SMT cancel
-                // the factor for `idx + 1 <= N`.
-                let elem_ty = match current_ty.kind_ref() {
-                    TyKind::Array(e, _) | TyKind::Slice(e) => *e,
+                // Slice addresses use the same symbolic stride as pointer addition,
+                // including a zero stride for ZSTs. Arrays retain the stride used
+                // when their stack allocation was materialized.
+                let (elem_ty, elem_sz) = match current_ty.kind_ref() {
+                    TyKind::Slice(e) => (*e, self.contract_size_of(*e)),
+                    TyKind::Array(e, _) => (*e, self.int(self.size_of_ty(*e).max(1))),
                     _ => return None,
                 };
-                let elem_sz = self.int(self.size_of_ty(elem_ty).max(1));
                 let idx = self.local_value(local)?.z3_term.clone();
                 let scaled = Int::mul(&[&idx, &elem_sz]);
                 term = Int::add(&[&term, &scaled]);

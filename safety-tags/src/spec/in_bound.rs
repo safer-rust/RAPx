@@ -27,6 +27,22 @@ impl InBound {
         d.less(i, len)
     }
 
+    /// A symbolic start and count are measured in elements, even for ZSTs.
+    /// Unlike unsigned indices, these terms need explicit lower bounds.
+    /// A missing count selects one element. A zero count permits the end.
+    pub fn check_slice_span<D: Logic>(
+        d: &D,
+        start: &D::Int,
+        count: Option<&D::Int>,
+        len: &D::Int,
+    ) -> D::Bool {
+        d.at_most(&d.zero(), start)
+            & match count {
+                Some(n) => Self::range(d, start, &d.add(start, n), len),
+                None => Self::index(d, start, len),
+            }
+    }
+
     /// Checked when a slice boundary may equal the length.
     pub fn prefix<D: Logic>(d: &D, end: &D::Int, len: &D::Int) -> D::Bool {
         d.at_most(end, len)

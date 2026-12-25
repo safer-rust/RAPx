@@ -42,6 +42,7 @@ pub unsafe trait At<T: ?Sized> {
     type Output: ?Sized;
     #[rapx::requires(InBound(slice, self))]
     #[rapx::ensures(InBound(return, Self::Output))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
     unsafe fn at(self, slice: &T) -> *const Self::Output;
 }
 
@@ -112,4 +113,52 @@ unsafe impl<T> Opaque<T> for Range<usize> {
     unsafe fn opaque(self, slice: &[T]) -> *const [T] {
         unsafe { ptr::slice_from_raw_parts(slice.as_ptr().add(self.start), unknown_length()) }
     }
+}
+
+#[rapx::verify]
+#[rapx::ensures(SliceOffset(return, slice, 0))]
+pub fn first_ptr(slice: &[u32]) -> *const u32 {
+    slice.as_ptr()
+}
+
+#[rapx::verify]
+#[rapx::ensures(SliceOffset(return, slice, 1))]
+#[rapx::requires(InBound(slice, 1))]
+pub unsafe fn second_ptr(slice: &[u32]) -> *const u32 {
+    unsafe { slice.as_ptr().add(1) }
+}
+
+#[rapx::verify]
+#[rapx::ensures(SliceOffset(return, slice, 1))]
+pub fn wrong_second_ptr(slice: &[u32]) -> *const u32 {
+    slice.as_ptr()
+}
+
+pub unsafe trait ZstRange {
+    type Output: ?Sized;
+    #[rapx::requires(InBound(slice, self))]
+    #[rapx::ensures(SliceOffset(return, slice, self))]
+    fn range(self, slice: &[()]) -> *const Self::Output;
+}
+
+#[rapx::verify]
+unsafe impl ZstRange for Range<usize> {
+    type Output = [()];
+    fn range(self, slice: &[()]) -> *const Self::Output {
+        ptr::slice_from_raw_parts(slice.as_ptr(), self.end - self.start)
+    }
+}
+
+#[rapx::verify]
+#[rapx::requires(InBound(slice, r))]
+#[rapx::ensures(SliceOffset(return, slice, r))]
+pub fn wrong_zst_length(slice: &[()], r: Range<usize>) -> *const [()] {
+    ptr::slice_from_raw_parts(slice.as_ptr(), 0)
+}
+
+#[rapx::verify]
+#[rapx::ensures(SliceOffset(return, slice, 0))]
+pub fn unrelated_allocation(other: &[u32], slice: &[u32]) -> *const u32 {
+    let _ = slice;
+    other.as_ptr()
 }

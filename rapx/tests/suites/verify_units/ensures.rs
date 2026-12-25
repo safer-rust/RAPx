@@ -32,13 +32,74 @@ fn slice_postcond_verify() {
     let at = block("At");
     assert_contain(&at, "InBound(return, T)");
     assert_contain(&at, "InBound | Proved");
+    assert_contain(&at, "SliceOffset | Proved");
     assert_contain(&at, "result: SOUND");
+    for (name, verdict) in [
+        ("first_ptr", "Proved"),
+        ("second_ptr", "Proved"),
+        ("wrong_second_ptr", "Failed"),
+        ("wrong_zst_length", "Failed"),
+        ("unrelated_allocation", "Unknown"),
+    ] {
+        let function = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(function, &format!("SliceOffset | {verdict}"));
+    }
+    assert_contain(&block("ZstRange"), "SliceOffset | Proved");
     let different = block("Different");
     assert_contain(&different, "Size(u32, 1)");
     assert_contain(&different, "Size | Failed");
     assert_contain(&different, "result: UNSOUND");
     // `InBound(s, r)` bounds the end of the range `r`.
     assert_function_result(&output, "range_deref", "SOUND");
+}
+
+// Check callers of the standard unsafe trait using its declared postconditions.
+#[test]
+fn slice_index_get_unchecked_verify() {
+    let output = run_with_args(
+        "verify_units/contracts/slice_index_get_unchecked",
+        CMD_VERIFY_TARGETED,
+    );
+    let call = |name: &str, method: &str| {
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, &format!("SliceIndex::{method} ("));
+        assert_contain(block, "Allocated | Proved");
+        block
+    };
+    for name in [
+        "element",
+        "range_mut",
+        "suffix",
+        "inclusive_prefix",
+        "bounds",
+        "copy_prefix",
+        "inclusive",
+        "zst_range",
+        "prefix_mut",
+        "full",
+    ] {
+        let method = if name.ends_with("_mut") {
+            "get_unchecked_mut"
+        } else {
+            "get_unchecked"
+        };
+        let block = call(name, method);
+        assert_contain(block, "InBound | Proved");
+        assert_contain(block, "SliceOffset | Proved");
+        assert_contain(block, "result: SOUND");
+    }
+    let projected = extract_block_after(&output, "function: projected");
+    assert_contain(projected, "SliceOffset | Proved");
+    assert_contain(projected, "result: SOUND");
+    for name in ["wrong_start", "wrong_length", "wrong_bounds_length"] {
+        let block = call(name, "get_unchecked");
+        assert_contain(block, "InBound | Proved");
+        assert_contain(block, "SliceOffset | Failed");
+        assert_contain(block, "result: UNSOUND");
+    }
+    let block = call("past_end", "get_unchecked");
+    assert_contain(block, "InBound | Failed");
+    assert_contain(block, "result: UNSOUND");
 }
 
 // SliceIndex Without Monomorphization
