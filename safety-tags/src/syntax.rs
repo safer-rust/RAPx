@@ -208,7 +208,7 @@ pub(crate) const fn address_tag(
     while i < crate::spec::SPECS.len() {
         let spec = &crate::spec::SPECS[i];
         i += 1;
-        let comparison = match spec.kind.predicate() {
+        let comparison = match spec.kind.addr_predicate() {
             Some(AddressPredicate::Address(c)) if !aligned => c,
             Some(AddressPredicate::Remainder(c)) if aligned => c,
             _ => continue,

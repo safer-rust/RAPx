@@ -174,14 +174,14 @@ impl<'tcx> VmExecutor<'tcx> {
                 None
             }
             Property::Atom(atom)
-                if atom.kind.predicate().is_some() && property.for_each().is_none() =>
+                if atom.kind.addr_predicate().is_some() && property.for_each().is_none() =>
             {
                 let value = self.contract_target_value(property)?;
                 let alignment = property
                     .try_type_arg_at(1)
                     .map(|ty| self.align_sym_read(ty));
                 atom.kind
-                    .predicate()?
+                    .addr_predicate()?
                     .evaluate(self, &value.z3_term, alignment.as_ref())
             }
             Property::Atom(atom) if atom.kind == PropertyKind::Unreachable => {
@@ -367,7 +367,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         };
         let kind = atom.kind;
-        if let Some(predicate) = kind.predicate() {
+        if let Some(predicate) = kind.addr_predicate() {
             self.assert_address_predicate(property, predicate);
             return;
         }

@@ -39,7 +39,7 @@ const _: () = {
         let kind = specs[i].kind;
         if !matches!(kind, PropertyKind::Unknown) {
             assert!(
-                kind.predicate().is_some() != native_check(kind).is_some(),
+                kind.addr_predicate().is_some() != native_check(kind).is_some(),
                 "tag needs exactly one declarative predicate or native checker"
             );
         }
@@ -194,7 +194,7 @@ impl PropertyChecker {
                 _ => None,
             });
             let established = match atom.kind {
-                kind if kind.predicate() == Some(AddressPredicate::ALIGNED) => {
+                kind if kind.addr_predicate() == Some(AddressPredicate::ALIGNED) => {
                     expected_ty.is_some() && facts.aligned_ty == expected_ty
                 }
                 PropertyKind::Allocated => facts
@@ -260,7 +260,7 @@ impl PropertyChecker {
                 {
                     return CheckResult::Unknown(UnknownReason::IncompleteInline);
                 }
-                let result = if let Some(predicate) = atom.kind.predicate() {
+                let result = if let Some(predicate) = atom.kind.addr_predicate() {
                     self.check_address_predicate(vm_state, query, property, predicate)
                 } else {
                     let Some(check) = native_check(atom.kind) else {

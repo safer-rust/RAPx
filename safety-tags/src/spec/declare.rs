@@ -105,7 +105,7 @@ macro_rules! define_properties {
     (@role Option) => { ContractKind::Option_ };
     (@role $role:ident) => { ContractKind::$role };
     (@marker Unknown $docs:tt) => {};
-    // Address checks use PropertyKind::predicate directly.
+    // Address checks use PropertyKind::addr_predicate directly.
     (@marker Null $docs:tt) => {};
     (@marker NonNull $docs:tt) => {};
     (@marker Align $docs:tt) => {};

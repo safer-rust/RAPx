@@ -14,8 +14,9 @@ compound tags.
 
 Find a primitive's Rust methods under [src/spec](src/spec) by converting
 its name to snake case, for example [InBound](src/spec/in_bound.rs),
-[Init](src/spec/init.rs) or [Alias](src/spec/alias.rs). The three address
-predicates `Align`, `Null` and `NonNull` share [address.rs](src/spec/address.rs).
+[Init](src/spec/init.rs) or [Alias](src/spec/alias.rs). The shared helper
+[`PropertyKind::addr_predicate`](src/spec/helpers.rs) maps `Align`, `Null` and
+`NonNull` to address predicates.
 The [logic modules](src/logic) supply operations and evidence
 types that these methods can use with concrete values or symbolic terms.
 [assets](assets) contains the standard library API requirements, trait contracts,
@@ -48,7 +49,7 @@ intervals directly from Rust syntax trees. For example,
 
 To combine existing tags, see [Defining a compound predicate](#defining-a-compound-predicate). For a new
 primitive, start with a signature in [spec](src/spec.rs). Map address checks in
-`PropertyKind::predicate`. For other primitives, implement the rule in Rust
+`PropertyKind::addr_predicate`. For other primitives, implement the rule in Rust
 in the appropriate [spec module](src/spec) and connect the verifier's
 operands through `native_check`.
 
@@ -137,7 +138,7 @@ the required property at subsequent uses.
 
 A function can then use `#[rapx::requires(Align(ptr, u32))]`. The declaration
 generates a `PropertyKind` and its argument forms. The Rust method
-`PropertyKind::predicate` selects an [address comparison](src/logic/predicate.rs)
+`PropertyKind::addr_predicate` selects an [address comparison](src/logic/predicate.rs)
 for `Align`, `Null` and `NonNull`. RAPx uses the same comparison when assuming
 and checking a contract. No runtime call is inserted.
 

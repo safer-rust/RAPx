@@ -104,9 +104,9 @@ fn built_in_address_predicates_match_their_signatures() {
         ("Align", AddressPredicate::Remainder(Comparison::Eq(0))),
     ] {
         let spec = find_spec(tag).unwrap();
-        assert_eq!(spec.kind.predicate(), Some(predicate));
+        assert_eq!(spec.kind.addr_predicate(), Some(predicate));
     }
-    assert_eq!(PropertyKind::Allocated.predicate(), None);
+    assert_eq!(PropertyKind::Allocated.addr_predicate(), None);
 }
 
 #[test]

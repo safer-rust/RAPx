@@ -3,7 +3,6 @@
 //! use the host's logic. The host resolves types and proves symbolic conditions.
 //! `Pinned` and `Opened` require evidence beyond the numeric pointer or descriptor.
 
-mod address;
 mod alias;
 mod alive;
 mod allocated;
@@ -11,6 +10,7 @@ mod atomic_update;
 pub(crate) mod compound;
 mod contain_no_type;
 mod declare;
+mod helpers;
 mod in_bound;
 mod index_in_bound;
 mod indices_disjoint;
