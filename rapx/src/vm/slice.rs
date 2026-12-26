@@ -293,6 +293,27 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    pub(crate) fn slice_offset_condition(
+        &self,
+        result: &VmValue<'tcx>,
+        slice: &VmValue<'tcx>,
+        start: &Int,
+        stride: &Int,
+        shape: SliceResult<'_, Int>,
+    ) -> Option<Bool> {
+        if result.provenance_alloc_id()? != slice.provenance_alloc_id()? {
+            return None;
+        }
+        Some(SliceOffset::check_condition(
+            self,
+            &result.z3_term,
+            &slice.z3_term,
+            start,
+            stride,
+            shape,
+        ))
+    }
+
     pub(crate) fn apply_slice_offset(
         &mut self,
         dest: Local,
@@ -351,7 +372,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let shape = self.slice_result_shape(previous, output_len.as_ref());
             let condition = shape.and_then(|shape| {
                 let stride = self.pointer_stride_term(dest, base, None);
-                SliceOffset::check_condition(self, previous, base, &offset.z3_term, &stride, shape)
+                self.slice_offset_condition(previous, base, &offset.z3_term, &stride, shape)
             });
             if let Some(condition) = condition {
                 self.push_path_constraint(condition);

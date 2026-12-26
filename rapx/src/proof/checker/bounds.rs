@@ -22,7 +22,7 @@ use rustc_middle::{
     ty::{Ty, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
-use safety_tags::spec::{InBound, NonOverlap, SliceOffset, SliceResult};
+use safety_tags::spec::{InBound, NonOverlap, SliceResult};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Bool, Int},
@@ -91,7 +91,7 @@ impl PropertyChecker {
         let mut state = vm_state.clone();
         let stride = state.pointer_stride_term(dest, base, None);
         let Some(condition) =
-            SliceOffset::check_condition(vm_state, actual, base, &start, &stride, shape)
+            vm_state.slice_offset_condition(actual, base, &start, &stride, shape)
         else {
             return unknown();
         };

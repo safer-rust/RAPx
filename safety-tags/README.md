@@ -253,9 +253,8 @@ The host resolves a pointer once it has selected the relevant MIR value.
 | `d.size(a)` | Its byte extent, or `None` when unknown. |
 | `d.end(a)` | The exclusive endpoint `base + size`, or `None` when unknown. |
 
-`Allocated::check` combines storage liveness and spatial coverage.
-`Allocated::range` checks only the spatial part when the host has separate
-lifetime evidence. `InBound::check_between` checks forward or backward movement
+`Allocated::covers` checks spatial coverage after RAPx resolves the allocation
+and storage evidence. `InBound::check_between` checks forward or backward movement
 independently of storage lifetime. The separate `Alive` tag also checks
 lifetime requirements such as outliving a return value.
 
@@ -266,22 +265,14 @@ at an interior pointer can be smaller.
 
 ### Reading a built-in formula
 
-[Allocated::check](src/spec/allocated.rs) uses `MemoryLogic` to check a
-resolved byte range.
+[Allocated::covers](src/spec/allocated.rs) checks a resolved byte range.
 
 ```rust,ignore
-pub fn check<D: MemoryLogic>(d: &D, p: &D::Ptr, bytes: &D::Int) -> Option<D::Bool>
-where
-    D::Bool: std::ops::Not<Output = D::Bool>,
-{
-    let a = d.allocation(p)?;
-    if !d.alive(a) {
-        return Some(!d.truth());
-    }
-    Some(
-        d.at_most(&d.zero(), bytes)
-            & InBound::check_forward(d, d.base(a), &d.end(a)?, d.addr(p), bytes),
-    )
+pub fn covers<D: Logic>(
+    d: &D, base: &D::Int, size: &D::Int, p: &D::Int, bytes: &D::Int,
+) -> D::Bool {
+    d.at_most(&d.zero(), bytes)
+        & InBound::check_forward(d, base, &d.add(base, size), p, bytes)
 }
 ```
 
@@ -299,13 +290,13 @@ needs independent evidence of coverage.
 [InBound](src/spec/in_bound.rs) defines its checks over the host's integer type.
 
 ```rust,ignore
-pub fn index<D: Logic>(d: &D, i: &D::Int, len: &D::Int) -> D::Bool {
+pub fn check_index<D: Logic>(d: &D, i: &D::Int, len: &D::Int) -> D::Bool {
     d.less(i, len)
 }
 ```
 
 ```rust,ignore
-pub fn range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
+pub fn check_range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
     d.at_most(start, end) & Self::check_prefix(d, end, len)
 }
 ```

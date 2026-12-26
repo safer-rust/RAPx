@@ -666,13 +666,17 @@ impl PropertyChecker {
 
         // Unknown extent cannot establish coverage of the requested range.
         // Falling through with the sentinel as a numeric bound is also unsound.
-        let coverage = if storage_live {
-            Allocated::check(vm_state, &value, &access)
-        } else {
-            // The MaybeUninit and parameter exceptions above establish the
-            // lifetime separately. They still require a spatial proof.
-            Allocated::range(vm_state, &value, &access)
-        };
+        // The MaybeUninit and parameter exceptions above establish lifetime
+        // separately. All cases still require the same spatial proof.
+        let coverage = vm_state.size(alloc_id).map(|size| {
+            Allocated::covers(
+                vm_state,
+                vm_state.base(alloc_id),
+                size,
+                vm_state.addr(&value),
+                &access,
+            )
+        });
         let Some(covered) = coverage else {
             return if vm_state.has_bounded_range(alloc_id, &value.z3_term, &access) {
                 CheckResult::ProvedBySmt

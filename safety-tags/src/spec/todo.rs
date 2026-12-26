@@ -1,6 +1,6 @@
 //! Incomplete safety property checks.
 
-use super::{AtomicUpdate, Contains, NoInternalMut, NonVolatile, Opened, RefSend};
+use super::{AtomicUpdate, Contains, NoInternalMut, NonVolatile, Opened, Pinned, RefSend};
 
 impl NoInternalMut {
     // TODO: Account for all forms of interior mutation, not only plain raw
@@ -40,5 +40,18 @@ impl Opened {
     /// A negative Unix file descriptor cannot refer to an open file.
     pub fn check(negative: bool, open: Option<bool>) -> Option<bool> {
         if negative { Some(false) } else { open }
+    }
+}
+
+impl Pinned {
+    // TODO: Track whether a pointee stays at its address for the required lifetime.
+    /// A null pointer has no pointee. A non-null address alone gives no
+    /// evidence that the pointee stays in place for the required lifetime.
+    pub fn check(null: bool, stable_for_lifetime: Option<bool>) -> Option<bool> {
+        if null {
+            Some(false)
+        } else {
+            stable_for_lifetime
+        }
     }
 }

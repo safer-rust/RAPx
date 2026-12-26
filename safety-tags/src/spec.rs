@@ -18,7 +18,6 @@ mod init;
 mod no_padding;
 mod non_overlap;
 mod owning;
-mod pinned;
 mod ptr_from;
 mod ref_send;
 mod signature;
@@ -63,7 +62,7 @@ define_properties! {
     Alive(p: Target): Precond;
     Alive(p: Target, lifetime: Lifetime): Precond;
 
-    /// A [live allocation](Allocated::check) covers the requested elements at `p`. A named allocator can be specified with `allocator = name`.
+    /// A [live allocation](Allocated::covers) covers the requested elements at `p`. A named allocator can be specified with `allocator = name`.
     Allocated(p: Target): Precond;
     Allocated(p: Target, T: Ty, n: Expr = 1): Precond;
     Allocated(p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond;
