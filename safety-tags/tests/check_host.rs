@@ -11,16 +11,6 @@ use safety_tags::{
 
 struct Concrete;
 
-impl safety_tags::predicate::AddressLogic for Concrete {
-    fn constant(&self, value: u64) -> i64 {
-        value.try_into().unwrap()
-    }
-
-    fn remainder(&self, address: &i64, alignment: &i64) -> i64 {
-        address % alignment
-    }
-}
-
 impl safety_tags::strings::ByteLogic for Concrete {
     fn byte(&self, value: u8) -> i64 {
         value.into()
@@ -34,6 +24,15 @@ impl Logic for Concrete {
     type Int = i64;
     type Bool = bool;
 
+    fn constant(&self, value: u64) -> Option<i64> {
+        value.try_into().ok()
+    }
+    fn remainder(&self, address: &i64, alignment: &i64) -> Option<i64> {
+        address.checked_rem(*alignment)
+    }
+    fn utf8_valid(&self, bytes: &[i64]) -> Option<Self::Bool> {
+        Some(safety_tags::strings::valid_utf8(self, bytes))
+    }
     fn zero(&self) -> i64 {
         0
     }

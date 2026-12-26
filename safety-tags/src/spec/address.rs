@@ -1,6 +1,6 @@
 use super::{Align, AlignArgs, CheckHost, NonNull, NonNullArgs, Null, NullArgs};
 use crate::formula::Logic;
-use crate::predicate::{AddressLogic, AddressPredicate};
+use crate::predicate::AddressPredicate;
 use std::ops::Not;
 
 pub struct NonNullEvidence<I> {
@@ -44,7 +44,7 @@ impl NonNull {
 
 impl Align {
     /// Checked when both the address of `p` and the alignment of `T` are known.
-    pub fn check_with<L: AddressLogic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
+    pub fn check_with<L: Logic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
         logic: &L,
         host: &H,
         args: &AlignArgs<'_, T, D, R>,

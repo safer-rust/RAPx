@@ -17,21 +17,21 @@ use safety_tags::formula;
 use safety_tags::spec::{Allocated, NonOverlap, PointerOperands};
 use z3::ast::{Ast, Bool, Int};
 
-impl safety_tags::predicate::AddressLogic for VmExecutor<'_> {
-    fn constant(&self, n: u64) -> Int {
-        self.int(n)
-    }
-    fn remainder(&self, address: &Int, align: &Int) -> Int {
-        address.rem(align)
-    }
-}
-
 impl formula::Logic for VmExecutor<'_> {
     type Int = Int;
     type Bool = Bool;
 
     fn truth(&self) -> Bool {
         Bool::from_bool(true)
+    }
+    fn constant(&self, value: u64) -> Option<Int> {
+        Some(self.int(value))
+    }
+    fn remainder(&self, address: &Int, alignment: &Int) -> Option<Int> {
+        Some(address.rem(alignment))
+    }
+    fn utf8_valid(&self, bytes: &[Int]) -> Option<Self::Bool> {
+        Some(safety_tags::strings::valid_utf8(self, bytes))
     }
     fn zero(&self) -> Int {
         self.int(0)

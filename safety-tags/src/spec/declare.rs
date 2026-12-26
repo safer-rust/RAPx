@@ -111,7 +111,6 @@ macro_rules! define_properties {
                 NonVolatile, Opened, Owning, Pinned, PtrFrom, RefSend, SubsliceTransmute,
                 Trait, Typed, UniInternalMut, ValidTransmute,
             ];
-            requires [Align: CheckLogic::Address, ValidString: CheckLogic::Utf8];
 
             $($kind [$(($($params)*) $(as $view $(($lowering))?)?
                 => $check $(($evidence))?;)*];)*

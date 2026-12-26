@@ -86,25 +86,6 @@ pub use valid_string::ValidStringEvidence;
 pub use valid_transmute::ValidTransmuteEvidence;
 pub use write_access::WriteAccess;
 
-/// Operations required by a [`CheckRequest`], available through [`CheckRequest::required_logic`].
-/// Hosts that support all three cases can always call [`CheckRequest::check_with`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckLogic {
-    /// Use [`CheckRequest::check_basic`] with [`crate::formula::Logic`] and boolean negation.
-    /// [`Alive`] can build a symbolic condition with these operations. Concrete checks
-    /// such as [`Owning`] only need to convert their verdict into a host boolean.
-    Basic,
-    /// [`Align`] compares the address remainder against zero. Call [`Align::check_with`]
-    /// with [`crate::predicate::AddressLogic`] for integer constants and remainders.
-    /// [`CheckRequest::check_basic`] leaves this request unresolved.
-    Address,
-    /// [`ValidString`] checks the entire byte sequence in read order. Call
-    /// [`ValidString::check_with`] with a native [`crate::strings::Utf8Logic`] predicate
-    /// or use [`crate::strings::ByteLogic`] for the reference decoder.
-    /// [`CheckRequest::check_basic`] leaves this request unresolved.
-    Utf8,
-}
-
 // Keep declarations in alphabetical order by Rust identifier.
 define_properties! {
     /// Aliasing hazard originating at `p`. See [live reference conflicts](Alias::check_borrow).

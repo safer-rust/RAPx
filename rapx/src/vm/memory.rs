@@ -2365,7 +2365,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if order == ByteOrder::Reverse {
             bytes.reverse();
         }
-        Some(safety_tags::spec::ValidString::valid(self, &bytes))
+        safety_tags::formula::Logic::utf8_valid(self, &bytes)
     }
 }
 

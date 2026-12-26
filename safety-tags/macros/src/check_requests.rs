@@ -99,7 +99,6 @@ impl Parse for Form {
 
 mod keyword {
     syn::custom_keyword!(concrete_checks);
-    syn::custom_keyword!(requires);
 }
 
 struct Declaration {
@@ -109,7 +108,6 @@ struct Declaration {
 
 struct Catalog {
     concrete_checks: std::collections::BTreeSet<Ident>,
-    requirements: BTreeMap<Ident, syn::Path>,
     declarations: Vec<Declaration>,
 }
 
@@ -181,21 +179,6 @@ impl Parse for Catalog {
             .into_iter()
             .collect();
         input.parse::<Token![;]>()?;
-        input.parse::<keyword::requires>()?;
-        let logic;
-        bracketed!(logic in input);
-        let mut requirements = BTreeMap::new();
-        while !logic.is_empty() {
-            let tag: Ident = logic.parse()?;
-            logic.parse::<Token![:]>()?;
-            if requirements.insert(tag.clone(), logic.parse()?).is_some() {
-                return Err(syn::Error::new(tag.span(), "duplicate logic requirement"));
-            }
-            if !logic.is_empty() {
-                logic.parse::<Token![,]>()?;
-            }
-        }
-        input.parse::<Token![;]>()?;
         let mut declarations = Vec::new();
         while !input.is_empty() {
             let kind: Ident = input.parse()?;
@@ -212,7 +195,6 @@ impl Parse for Catalog {
         }
         Ok(Self {
             concrete_checks,
-            requirements,
             declarations,
         })
     }
@@ -224,13 +206,10 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut variants = Vec::new();
     let mut routes = Vec::new();
     let mut host_methods = Vec::new();
-    let mut basic_checks = Vec::new();
-    let mut extended_checks = Vec::new();
+    let mut checks = Vec::new();
 
-    let mut requirements = Vec::new();
     for Declaration { kind, forms } in catalog.declarations {
         let concrete_checks = catalog.concrete_checks.remove(&kind);
-        let logic = catalog.requirements.remove(&kind);
         let evidence = &forms[0].evidence;
         let check_forms = forms.iter().any(|form| form.evidence != *evidence);
         if check_forms
@@ -436,22 +415,10 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 }
             });
         }
-        let arm = quote!(Self::#kind(args) => #kind::check_with(logic, host, args));
-        if let Some(logic) = logic {
-            requirements.push(quote!(Self::#kind(_) => #logic));
-            extended_checks.push(arm);
-            basic_checks.push(quote!(Self::#kind(_) => None));
-        } else {
-            basic_checks.push(arm);
-        }
+        checks.push(quote!(Self::#kind(args) => #kind::check_with(logic, host, args)));
     }
 
-    if let Some(tag) = catalog
-        .concrete_checks
-        .iter()
-        .chain(catalog.requirements.keys())
-        .next()
-    {
+    if let Some(tag) = catalog.concrete_checks.first() {
         return Err(syn::Error::new(tag.span(), "unknown checked property"));
     }
 
@@ -478,17 +445,8 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 }
             }
 
-            /// Minimum logic required by this property. Does not query the host.
-            pub fn required_logic(&self) -> CheckLogic {
-                match self {
-                    #(#requirements,)*
-                    _ => CheckLogic::Basic,
-                }
-            }
-
-            /// Evaluate [`CheckLogic::Basic`] requests. Other requests return
-            /// `None` without requesting evidence from the host.
-            pub fn check_basic<L: crate::formula::Logic, H>(
+            /// Returns `None` if evidence or a required logic operation is unavailable.
+            pub fn check_with<L: crate::formula::Logic, H>(
                 &self,
                 logic: &L,
                 host: &H,
@@ -499,24 +457,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 L::Bool: std::ops::Not<Output = L::Bool>,
             {
                 match self {
-                    #(#basic_checks,)*
-                }
-            }
-
-            /// Evaluate all checks, including alignment and UTF-8 validity.
-            pub fn check_with<L: crate::predicate::AddressLogic + crate::strings::Utf8Logic, H>(
-                &self,
-                logic: &L,
-                host: &H,
-            ) -> Option<L::Bool>
-            where
-                H: CheckHost<T, D, R, L::Int>,
-                T: Eq,
-                L::Bool: std::ops::Not<Output = L::Bool>,
-            {
-                match self {
-                    #(#extended_checks,)*
-                    _ => self.check_basic(logic, host),
+                    #(#checks,)*
                 }
             }
         }

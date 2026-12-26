@@ -19,6 +19,22 @@ pub trait Logic {
     fn equal(&self, a: &Self::Int, b: &Self::Int) -> Self::Bool;
     fn less(&self, a: &Self::Int, b: &Self::Int) -> Self::Bool;
     fn at_most(&self, a: &Self::Int, b: &Self::Int) -> Self::Bool;
+
+    /// Nonzero literals are optional for address comparisons and memory operands.
+    fn constant(&self, value: u64) -> Option<Self::Int> {
+        (value == 0).then(|| self.zero())
+    }
+
+    /// Used by `Align` with a positive alignment. Return `None` if unsupported.
+    fn remainder(&self, _address: &Self::Int, _alignment: &Self::Int) -> Option<Self::Int> {
+        None
+    }
+
+    /// Used by `ValidString` on the complete sequence in read order.
+    /// Hosts can delegate to [`crate::strings::valid_utf8`].
+    fn utf8_valid(&self, _bytes: &[Self::Int]) -> Option<Self::Bool> {
+        None
+    }
 }
 
 /// Length of a normalized half-open range in elements.
@@ -61,13 +77,12 @@ pub trait MemoryLogic: Logic {
     /// Only the address is independent of allocation identity.
     fn memory_operand(&self, op: crate::expression::MemoryOp, p: &Self::Ptr) -> Option<Self::Int>
     where
-        Self: crate::predicate::AddressLogic,
         Self::Int: Clone,
     {
         use crate::expression::MemoryOp::*;
         match op {
             Addr => Some(self.addr(p).clone()),
-            Alive => Some(self.constant(u64::from(self.alive(self.allocation(p)?)))),
+            Alive => self.constant(u64::from(self.alive(self.allocation(p)?))),
             Base => Some(self.base(self.allocation(p)?).clone()),
             Size => self.size(self.allocation(p)?).cloned(),
             End => self.end(self.allocation(p)?),

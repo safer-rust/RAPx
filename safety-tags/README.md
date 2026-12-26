@@ -319,30 +319,27 @@ than one form matches, the request remains unresolved. Generic hosts can use
 The unresolved placeholder `TobeSpecified` and verifier-internal obligations
 have no public check request.
 
-### Choosing a check entry point
+### Checking a property
 
-A host with [`Logic`](src/logic/formula.rs) and boolean negation can use
-`check_basic`. Implement only the `CheckHost` resolvers for supported properties.
-Both dispatchers require `Copy + Eq` type identities.
+Use the same entry point for every supported property.
 
 ```rust,ignore
 let request = CheckRequest::from_property(property)?;
-let condition = request.check_basic(logic, host)?;
+let condition = request.check_with(logic, host)?;
 ```
 
-Call `request.required_logic()` to inspect the required operations before
-resolving any evidence.
+Implement [`Logic`](src/logic/formula.rs) for your expressions and `CheckHost`
+for the evidence you can resolve. The dispatcher requires boolean negation
+and `Copy + Eq` type identities.
 
-| `CheckLogic` | Properties | Entry point |
-| --- | --- | --- |
-| `Basic` | All other checked properties | `request.check_basic(logic, host)` |
-| `Address` | `Align` | `Align::check_with` with [`AddressLogic`](src/logic/predicate.rs) |
-| `Utf8` | `ValidString` | `ValidString::check_with` with [`Utf8Logic`](src/logic/strings.rs) |
+`Align` uses `Logic::remainder` and `ValidString` uses `Logic::utf8_valid`.
+Both operations default to `None`. If you omit an operation, you can also
+omit its resolver to avoid collecting unused evidence. The default
+`Logic::constant` supports zero, which suffices for the built-in address
+comparisons.
 
-Hosts supporting both extensions can call `request.check_with(logic, host)`
-for every property. `check_basic` returns `None` for `Address` and `Utf8`
-without calling their resolvers. Treat `None` as unresolved. A symbolic
-condition still needs to be proved under the current path constraints.
+Treat `None` as unresolved. A symbolic condition still needs to be proved
+under the current path constraints.
 
 | Declaration | Host method | Evidence |
 | --- | --- | --- |
@@ -656,11 +653,15 @@ assigns to the named variant. `Unreachable()` requires an infeasible path.
 [ValidCString](src/spec/valid_c_string.rs) and [ValidString](src/spec/valid_string.rs) check ranges and select the evidence to reuse. [src/logic/strings.rs](src/logic/strings.rs) implements
 UTF-8 decoding and C string termination for concrete bytes and symbolic terms.
 
-For a native UTF-8 predicate, implement `Utf8Logic::utf8_valid` on the host
-logic. It must cover the entire sequence, including the last byte. Alternatively,
-implement `ByteLogic` with cloneable, negatable boolean terms to obtain
-`Utf8Logic` automatically through the reference decoder. Choose one implementation
-per logic type. RAPx uses the reference decoder.
+Implement `Logic::utf8_valid` with a native predicate over the entire sequence,
+including the last byte, or delegate to the reference decoder as RAPx does.
+The decoder requires `ByteLogic` and cloneable, negatable boolean terms.
+
+```rust,ignore
+fn utf8_valid(&self, bytes: &[Self::Int]) -> Option<Self::Bool> {
+    Some(safety_tags::strings::valid_utf8(self, bytes))
+}
+```
 
 The checker and VM use `ValidCStringArgs::input` for the default flag and
 `ValidStringArgs::input` for iterator or byte-count selection.

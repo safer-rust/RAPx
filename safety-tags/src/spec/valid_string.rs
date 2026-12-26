@@ -1,6 +1,6 @@
 use super::ValidString;
 use crate::formula::Logic;
-use crate::strings::{Utf8Input, Utf8Logic};
+use crate::strings::Utf8Input;
 
 impl ValidString {
     /// Checked before decoding a tracked byte range. Trusted UTF-8 applies
@@ -31,11 +31,6 @@ impl ValidString {
             _ => None,
         }
     }
-
-    /// Checked when validating bytes in the order supplied by the caller.
-    pub fn valid<D: Utf8Logic>(d: &D, bytes: &[D::Int]) -> D::Bool {
-        d.utf8_valid(bytes)
-    }
 }
 
 impl<T, D, R> super::ValidStringArgs<'_, T, D, R> {
@@ -58,12 +53,13 @@ pub struct ValidStringEvidence<I> {
 }
 
 impl ValidString {
-    pub fn check_with<L: Utf8Logic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
+    /// Checked when the host supplies the complete byte sequence in read order.
+    pub fn check_with<L: Logic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
         logic: &L,
         host: &H,
         args: &super::ValidStringArgs<'_, T, D, R>,
     ) -> Option<L::Bool> {
         let evidence = host.resolve_valid_string(args)?;
-        Some(Self::valid(logic, &evidence.bytes))
+        logic.utf8_valid(&evidence.bytes)
     }
 }

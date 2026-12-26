@@ -13,16 +13,10 @@ pub enum AddressPredicate {
     Remainder(Comparison),
 }
 
-/// Additional arithmetic needed to evaluate a pointer predicate.
-pub trait AddressLogic: crate::formula::Logic {
-    fn constant(&self, value: u64) -> Self::Int;
-    fn remainder(&self, address: &Self::Int, alignment: &Self::Int) -> Self::Int;
-}
-
 impl AddressPredicate {
     /// Interpret the declared comparison for both assumptions and obligations.
     /// Only a remainder needs a resolved, positive alignment.
-    pub fn evaluate<D: AddressLogic>(
+    pub fn evaluate<D: crate::formula::Logic>(
         self,
         d: &D,
         address: &D::Int,
@@ -35,13 +29,13 @@ impl AddressPredicate {
         let (lhs, op) = match self {
             Self::Address(cmp) => (address, cmp),
             Self::Remainder(cmp) => {
-                remainder = d.remainder(address, alignment?);
+                remainder = d.remainder(address, alignment?)?;
                 (&remainder, cmp)
             }
         };
         Some(match op {
-            Comparison::Eq(n) => d.equal(lhs, &d.constant(n)),
-            Comparison::Ne(n) => !d.equal(lhs, &d.constant(n)),
+            Comparison::Eq(n) => d.equal(lhs, &d.constant(n)?),
+            Comparison::Ne(n) => !d.equal(lhs, &d.constant(n)?),
         })
     }
 
