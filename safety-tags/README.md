@@ -370,7 +370,13 @@ It supplies the endpoints of `self`, the slice length and the boolean return val
 The [Kani example](examples/kani_range.rs) checks the generated condition
 against the actual `Range<usize>` implementation in Kani's toolchain using
 `get_disjoint_mut_helpers`. A second proof checks the formula for arbitrary
-return values. Run `safety-tags/tests/range_contract.sh` to reproduce CI.
+return values.
+
+The [Verus example](examples/verus_range.rs) verifies the formula for arbitrary
+endpoints, lengths and return values. It does not call the standard library method.
+
+Run either CI job locally with `safety-tags/tests/range_contract.sh kani` or
+`safety-tags/tests/range_contract.sh verus`. Omit the argument to run both.
 
 #### Evidence by declaration
 

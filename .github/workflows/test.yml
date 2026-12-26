@@ -33,7 +33,23 @@ jobs:
         ln -s kani-driver "$kani/bin/kani"
         echo "$PWD/$kani/bin" >> "$GITHUB_PATH"
     - name: Verify IndexInBound with Kani
-      run: safety-tags/tests/range_contract.sh
+      run: safety-tags/tests/range_contract.sh kani
+
+  verus:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Verus
+      run: |
+        cd "$RUNNER_TEMP"
+        rustup toolchain install 1.100.1 --profile minimal --no-self-update
+        verus=0.2026.12.20.7c69201
+        curl -fsSL --retry 3 "https://github.com/verus-lang/verus/releases/download/release/$verus/verus-$verus-x86-linux.zip" -o verus.zip
+        echo 'eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365  verus.zip' | sha256sum --check
+        unzip -q verus.zip
+        echo "$PWD/verus-x86-linux" >> "$GITHUB_PATH"
+    - name: Verify IndexInBound with Verus
+      run: safety-tags/tests/range_contract.sh verus
 
   latest:
     runs-on: ubuntu-26.04
