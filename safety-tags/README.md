@@ -94,9 +94,9 @@ Edit the `define_properties!` invocation in [src/spec.rs](src/spec.rs).
 For example, these declarations define the address checks used by RAPx.
 
 ```rust,ignore
-Null(p: Target): Precond;
-NonNull(p: Target): Precond;
-Align(p: Target, T: Ty): Precond;
+Null(p: Target): Precond => check;
+NonNull(p: Target): Precond => check;
+Align(p: Target, T: Ty): Precond => check_extended;
 ```
 
 Every overload shares the roles after the signature. The first role is the
@@ -230,8 +230,8 @@ to exclusive ends before the check. An exhausted inclusive iterator selects
 | Prefix | `InBound::check_prefix` | `end <= len` |
 | Forward movement | `InBound::check_forward` | `base <= p && p + extent <= limit` |
 | Backward movement | `InBound::check_backward` | `base <= p - extent && p <= limit` |
-| Live allocation or recorded subrange | `Allocated::covers` | A nonnegative byte extent fits forward from the pointer. |
-| Concrete unsigned offset | `Allocated::check_extent` | Adding the extent to the offset succeeds and the end fits. |
+| Known range and requested subrange | `Allocated::check_subrange` | The access fits within the supplied range in the same units. |
+| Concrete unsigned offset | `Allocated::check_offset_range` | Adding the extent to the offset succeeds and the end fits. |
 
 RAPx supplies the direction, element layout, pointer provenance and allocation
 liveness. It handles zero-sized accesses and missing allocation facts before
@@ -253,7 +253,7 @@ The host resolves a pointer once it has selected the relevant MIR value.
 | `d.size(a)` | Its byte extent, or `None` when unknown. |
 | `d.end(a)` | The exclusive endpoint `base + size`, or `None` when unknown. |
 
-`Allocated::covers` checks spatial coverage after RAPx resolves the allocation
+`Allocated::check_subrange` checks spatial coverage after RAPx resolves the allocation
 and storage evidence. `InBound::check_between` checks forward or backward movement
 independently of storage lifetime. The separate `Alive` tag also checks
 lifetime requirements such as outliving a return value.
@@ -265,14 +265,19 @@ at an interior pointer can be smaller.
 
 ### Reading a built-in formula
 
-[Allocated::covers](src/spec/allocated.rs) checks a resolved byte range.
+[Allocated::check_subrange](src/spec/allocated.rs) checks a resolved byte range.
 
 ```rust,ignore
-pub fn covers<D: Logic>(
-    d: &D, base: &D::Int, size: &D::Int, p: &D::Int, bytes: &D::Int,
+pub fn check_subrange<D: Logic>(
+    logic: &D,
+    range_start: &D::Int,
+    range_len: &D::Int,
+    access_start: &D::Int,
+    access_len: &D::Int,
 ) -> D::Bool {
-    d.at_most(&d.zero(), bytes)
-        & InBound::check_forward(d, base, &d.add(base, size), p, bytes)
+    let range_end = logic.add(range_start, range_len);
+    logic.at_most(&logic.zero(), access_len)
+        & InBound::check_forward(logic, range_start, &range_end, access_start, access_len)
 }
 ```
 
@@ -282,6 +287,113 @@ slice metadata before passing the byte extent to the rule. For example,
 three `u32` elements require twelve bytes. The public contract remains
 `Allocated(p, u32, 3)`.
 
+The `=> check` marker in the declaration generates a typed operand view and
+`CheckRequest` dispatch. An external host implements the generated `CheckHost`
+methods it supports to resolve source operands into facts.
+The selected signature is retained in the IR;
+signatures with different operands generate distinct enum variants. The
+`InBound` slice form declares `=> index_access` so its `slice` and `index`
+operands can be read from the combined IR expression. The
+[standalone host example](tests/check_host.rs) uses these paths without RAPx.
+`PropertySpec::bind_args` also exposes parameter names for generic hosts.
+When an IR atom has no recorded signature, matching more than one form leaves
+the request unresolved. `InBound` uses `=> check_forms`, which generates a
+host resolver and evidence type for each of its pointer, typed pointer, and slice forms.
+
+With `=> check(Facts)`, the declaration specifies the resolver's return
+type. The generated adapter calls the operand view's `check_facts` and
+converts its verdict to the host's boolean type. A missing resolver or
+inconclusive evidence returns `None`. `Unreachable()` needs no resolver and
+produces a false condition for the host to check under the path constraints.
+The unresolved placeholder `TobeSpecified` and verifier-internal obligations
+have no public check request.
+
+### Choosing a check entry point
+
+A host with [`Logic`](src/logic/formula.rs) and boolean negation can use
+`check_basic`. Implement only the `CheckHost` resolvers for supported properties.
+Both dispatchers require `Copy + Eq` type identities.
+
+```rust,ignore
+let request = CheckRequest::from_property(property)?;
+let condition = request.check_basic(logic, host)?;
+```
+
+`check_basic` returns `None` for declarations marked `=> check_extended`
+without calling their resolvers. These are `Align`, which needs a remainder,
+and `ValidString`, which needs byte constants and conditional selection.
+Use `check_with` for full dispatch with [`AddressLogic`](src/logic/predicate.rs),
+[`ByteLogic`](src/logic/strings.rs) and cloneable boolean terms. A host with
+just one extension can call `Align::check_with` or `ValidString::check_with`
+directly. Treat `None` as unresolved. A symbolic condition still needs to be
+proved under the current path constraints.
+
+| Declaration | Host method | Evidence |
+| --- | --- | --- |
+| `Alias(p)` | `resolve_alias` | Read, copy, ownership transfer or live borrow evidence |
+| `Align(p, T)` | `resolve_align` | Address of `args.p` and positive alignment of `args.t` |
+| `Alive(p[, lifetime])` | `resolve_alive` | Dangling and storage facts for `args.p`, plus the outlives relation when requested |
+| `Allocated(p[, T, n, allocator])` | `resolve_allocated` | Storage acceptance, allocation base and size, address and access size in bytes |
+| `AtomicUpdate(T)` | `resolve_atomic_update` | Unsynchronized fields, atomic updates and plain writes |
+| `ContainNoType(T, excluded, ...)` | `resolve_contain_no_type` | Whether any excluded type occurs, including nested fields |
+| `InBound(p)` | `resolve_in_bound_pointer` | Allocation base and size, pointer, extent and direction |
+| `InBound(p, T[, count])` | `resolve_in_bound_typed_pointer` | Same region facts, with extent computed from the type and count |
+| `InBound(slice, index)` | `resolve_in_bound_slice` | Element or range selection and slice length |
+| `IndexInBound(index, len)` | `resolve_index_in_bound` | Element or normalized range, length and whether the range may be empty |
+| `IndicesDisjoint(left, right)` | `resolve_indices_disjoint` | Two ranges in the same index domain, with exclusive ends |
+| `IndicesInBound(indices, len)` | `resolve_indices_in_bound` | Every selection in the array and the indexed slice length |
+| `Init(p[, T, n])` | `resolve_init` | Liveness, slot kind, initialized prefix, offset and count in the same unit |
+| `NoInternalMut(T)` | `resolve_no_internal_mut` | Plain writes and atomic updates |
+| `NoPadding(T)` | `resolve_no_padding` | Scalar, field layout or array element facts |
+| `NoRawPtr(T)` | `resolve_no_raw_ptr` | Whether the type contains a raw pointer |
+| `NonNull(p)` | `resolve_non_null` | Address of `args.p` |
+| `NonOverlap(indices)` | `resolve_non_overlap_indices` | All index ranges or all reference ranges as (address, byte length) pairs |
+| `NonOverlap(left, right)` | `resolve_non_overlap_pointers` | Both addresses and the inferred element size |
+| `NonOverlap(left, right, T)` | `resolve_non_overlap_typed_pointers` | Both addresses and the size of `T` |
+| `NonOverlap(left, right, T, n)` | `resolve_non_overlap_elements` | Both addresses, the size of `T` and the element count |
+| `NonVolatile(p[, T, n])` | `resolve_non_volatile` | Volatility of the requested range |
+| `Null(p)` | `resolve_null` | Address of `args.p` |
+| `Opened(fd)` | `resolve_opened` | Descriptor sign and known open state |
+| `Owning(p[, T, n])` | `resolve_owning` | Storage, origin and competing owners |
+| `Pinned(p, lifetime)` | `resolve_pinned` | Nullness and address stability for the requested lifetime |
+| `PtrFrom(p, T)` | `resolve_ptr_from` | Matching transfer shares and whether the operation reconstructs an owner |
+| `RefSend(T)` | `resolve_ref_send` | Whether any shared mutation is unsynchronized |
+| `Size(T, sizedness)` or `Size(T, bytes)` | `resolve_size` | Resolved keyword result or actual and expected byte counts |
+| `SliceOffset(result, slice, index)` | `resolve_slice_offset` | Addresses in the same allocation, normalized start, element stride and result shape |
+| `SubsliceTransmute(From, To)` | `resolve_subslice_transmute` | Element types, licensed destination, SIMD relation, layouts and bit validity |
+| `Trait(T, bound)` | `resolve_trait` | Copy, Sized and declared bound facts |
+| `Typed(p[, T, n])` | `resolve_typed` | [TypedFacts](src/spec/typed.rs) for the requested access |
+| `UniInternalMut(T)` | `resolve_uni_internal_mut` | Plain writes, atomic updates and clonability |
+| `Unreachable()` | None | No operands |
+| `Unwrap(value, variant)` | `resolve_unwrap` | Actual discriminant of `args.value` and expected discriminant of `args.variant` |
+| `ValidCString(p[, n, with_nul])` | `resolve_valid_c_string` | Complete requested byte sequence or scan through the first NUL |
+| `ValidNum(condition, ...)` | `resolve_valid_num` | One pair of evaluated operands per lowered comparison, in order |
+| `ValidString(p)` or `ValidString(p, T, n)` | `resolve_valid_string` | Complete byte sequence in iterator or address order |
+| `ValidTransmute(From, To)` | `resolve_valid_transmute` | Type identity, layouts and allowed bit patterns |
+
+The [incomplete checks](src/spec/todo.rs) depend on the host's evidence.
+RAPx currently assumes `NonVolatile`. The generic dispatcher requires
+explicit volatility evidence. For `ValidNum`, evaluate each side with the
+source type's arithmetic semantics. Set `ComparisonOperands::exclusive_end`
+only when the left operand represents a range's exclusive end. In that
+case `index < len` checks `end <= len`.
+For strings, supply exactly the requested bytes, returning `None` if a
+length or a required byte cannot be resolved.
+
+For array checks, return `None` when any selection is unresolved. Only an
+empty array can supply an empty list. A missing `IndexRange::end` denotes
+the end of the slice. Use `IndicesDisjoint::check_opaque` directly when
+the host models overlap in both directions without concrete ranges.
+
+For `SliceOffset`, return `None` if a common allocation cannot be established.
+Use `SliceShape::Thin` only for a known thin result. A slice requires both
+the actual and expected lengths. Bounds are checked separately.
+
+`AliveArgs::lifetime` is absent only for the single-argument form. A supplied
+lifetime is a `LifetimeArg::Region` or `LifetimeArg::Named`. If its relation
+to the source is unknown, return `outlives: None`. Live storage alone cannot
+establish the requested lifetime.
+
 The verifier handles zero-sized accesses, concrete offsets, typed storage
 and recorded subranges separately. A known dead allocation fails the rule
 even if its size is unknown. A live allocation with an unknown extent
@@ -290,13 +402,13 @@ needs independent evidence of coverage.
 [InBound](src/spec/in_bound.rs) defines its checks over the host's integer type.
 
 ```rust,ignore
-pub fn check_index<D: Logic>(d: &D, i: &D::Int, len: &D::Int) -> D::Bool {
+pub fn index<D: Logic>(d: &D, i: &D::Int, len: &D::Int) -> D::Bool {
     d.less(i, len)
 }
 ```
 
 ```rust,ignore
-pub fn check_range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
+pub fn range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
     d.at_most(start, end) & Self::check_prefix(d, end, len)
 }
 ```
@@ -312,9 +424,9 @@ branch when the verifier already has a concrete fact.
 The RAPx VM builds Z3 expressions. A concrete
 `alive(a)` guard can decide the result before the endpoint is queried.
 
-`Allocated::covers` requires a nonnegative byte count and reuses
+`Allocated::check_subrange` requires a nonnegative access length and reuses
 `InBound::check_forward`. Together they check
-`0 <= bytes && base <= p && p + bytes <= base + size`.
+`0 <= access_len && range_start <= access_start && access_start + access_len <= range_start + range_len`.
 When the allocation size is unknown, RAPx looks for a recorded subrange.
 Without sufficient evidence, the range check returns `UNKNOWN`.
 For a crate-local predicate, use `pred!` and call `Allocated` or `InBound`

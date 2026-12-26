@@ -19,3 +19,17 @@ impl PtrFrom {
         (owner == expected && root == Some(allocation)).then_some(remaining)
     }
 }
+
+pub struct PtrFromEvidence {
+    /// None means the transfer is known not to match. Return no evidence for unknown origin.
+    pub matching_shares: Option<usize>,
+    pub reconstructs_owner: bool,
+}
+
+impl<T: Copy + Eq, D, R> super::PtrFromArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: PtrFromEvidence) -> Option<bool> {
+        Some(PtrFrom::check(facts.matching_shares, || {
+            facts.reconstructs_owner
+        }))
+    }
+}

@@ -270,21 +270,19 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         arg: &PropertyArg<'tcx>,
     ) -> Option<Int> {
-        match arg {
-            PropertyArg::Expr(ContractExpr::Const(n))
-            | PropertyArg::ForEach(ContractExpr::Const(n))
-                if *n <= u64::MAX as u128 =>
-            {
-                Some(vm_state.int(*n as u64))
-            }
-            PropertyArg::Expr(ContractExpr::Place(cp))
-            | PropertyArg::ForEach(ContractExpr::Place(cp)) => {
-                vm_state.contract_place_term_at(query, cp)
-            }
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
-                self.eval_contract_expr(vm_state, Some(query), expr)
-            }
-            _ => None,
+        self.resolve_operand_term(vm_state, query, arg.expr()?)
+    }
+
+    pub(super) fn resolve_operand_term<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        expr: &ContractExpr<'tcx>,
+    ) -> Option<Int> {
+        match expr {
+            ContractExpr::Const(n) if *n <= u64::MAX as u128 => Some(vm_state.int(*n as u64)),
+            ContractExpr::Place(cp) => vm_state.contract_place_term_at(query, cp),
+            _ => self.eval_contract_expr(vm_state, Some(query), expr),
         }
     }
 
@@ -434,12 +432,7 @@ pub(super) fn maybe_uninit_inner(ty: Ty<'_>) -> Option<Ty<'_>> {
     None
 }
 
-/// Peel one level of smart-pointer indirection to the pointee type:
-/// `Box<T>`/`Vec<T>`/`NonNull<T>`/`Rc<T>`/`CString` (matched by `DefId`), plus
-/// raw pointers and references.  Used by `check_allocated` to discharge
-/// `Allocated(p, Box<T>, n)` after provenance resolution has already penetrated
-/// `p` (e.g. a `&mut ManuallyDrop<Box<T>>`) down to the `T` allocation: the
-/// box's *pointee* is what actually occupies the allocation.
+/// The pointee type tracked after resolving a smart pointer's heap allocation.
 pub(super) fn smart_pointer_pointee(ty: Ty<'_>) -> Option<Ty<'_>> {
     match ty.kind_ref() {
         TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) => Some(*e),

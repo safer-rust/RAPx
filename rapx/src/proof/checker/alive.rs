@@ -2,9 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{
-    PlaceBase, Property, PropertyArg, is_static_lifetime_ident, place::projected_ty,
-};
+use crate::contract::{PlaceBase, Property, is_static_lifetime_ident, place::projected_ty};
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::liveness::{
     fn_arg_ty, fn_return_region, fn_return_ty, region_outlives, region_outlives_implied,
@@ -16,7 +14,7 @@ use rustc_middle::{
     ty::{Region, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
-use safety_tags::spec::Alive;
+use safety_tags::spec::{Alive, AliveArgs, LifetimeArg};
 use z3::Solver;
 
 use super::PropertyChecker;
@@ -28,7 +26,14 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(args) = AliveArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let Some(value) = args
+            .p
+            .expr()
+            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         // `Alive` on a struct does not implicitly target one of its pointer fields.
@@ -59,14 +64,14 @@ impl PropertyChecker {
             CheckResult::ProvedByRule
         };
 
-        let required_region = property.args().get(1).and_then(|arg| match arg {
-            PropertyArg::Region(region) => Some(*region),
-            PropertyArg::Ident(name) if is_static_lifetime_ident(name) => {
+        let required_region = args.lifetime.and_then(|arg| match arg {
+            LifetimeArg::Region(region) => Some(*region),
+            LifetimeArg::Named(name) if is_static_lifetime_ident(name) => {
                 Some(vm_state.tcx.lifetimes.re_static)
             }
             // A callee's unbound lifetime does not require a temporary
             // reborrow of a typed object to live for the caller's return.
-            PropertyArg::Ident(_) if root.is_raw_storage() => {
+            LifetimeArg::Named(_) if root.is_raw_storage() => {
                 fn_return_region(vm_state.tcx, query.caller)
             }
             _ => None,

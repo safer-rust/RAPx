@@ -72,3 +72,16 @@ fn allocated_unsound_07() {
     assert_unproved_exclusive(&output, "unsound_vec_reallocates_old_pointer", &["Allocated"]);
     assert!(output.matches("path [").count() >= 6, "{output}");
 }
+
+#[test]
+fn allocated_layout_requires_range() {
+    let output = run_with_args(
+        "verify_units/allocated/allocated_unsound_08",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_function_result(&output, "two_uninit_slots", "SOUND");
+    for name in ["one_uninit_slot", "second_uninit_slot"] {
+        assert_unproved_exclusive(&output, name, &["Allocated"]);
+    }
+    assert_unproved_exclusive_with_result(&output, "one_generic_slot", &["Allocated"], "UNKNOWN");
+}

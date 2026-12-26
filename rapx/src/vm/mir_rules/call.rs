@@ -793,6 +793,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 .collect();
             let generic_args = self.callee_generic_args(site.func, callee);
             self.assert_call_postconditions(callee, generic_args, &contract_args, destination);
+            if self.execution_status() == crate::vm::outcome::ExecutionStatus::Complete
+                && let Some(source) = site.arg_values.first()
+            {
+                self.record_align_to_result_spans(callee, source, destination);
+            }
             if self
                 .local_value(destination)
                 .is_some_and(|value| prior_result != Some(&value.z3_term))

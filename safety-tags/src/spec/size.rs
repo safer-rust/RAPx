@@ -1,7 +1,29 @@
-use super::Size;
+use super::{CheckHost, Size, SizeArgs};
 use crate::formula::Logic;
 
+/// Resolved evidence for one `Size` signature.
+pub enum SizeEvidence<I> {
+    Bytes { actual: I, expected: I },
+    Keyword(bool),
+}
+
 impl Size {
+    /// Checked when a host resolves a declared size or sizedness requirement.
+    pub fn check_with<L: Logic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &SizeArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: std::ops::Not<Output = L::Bool>,
+    {
+        Some(match host.resolve_size(args)? {
+            SizeEvidence::Bytes { actual, expected } => Self::bytes(logic, &actual, &expected),
+            SizeEvidence::Keyword(true) => logic.truth(),
+            SizeEvidence::Keyword(false) => !logic.truth(),
+        })
+    }
+
     /// Checked when a contract specifies an exact size in bytes.
     pub fn bytes<D: Logic>(d: &D, actual: &D::Int, expected: &D::Int) -> D::Bool {
         d.equal(actual, expected)

@@ -90,7 +90,7 @@ impl Typed {
     /// Concrete range failures take precedence over positive type evidence.
     pub fn check<T: Copy + Eq>(facts: TypedFacts<'_, T>) -> Option<bool> {
         if let (Some(offset), Some((size, bytes))) = (facts.offset, facts.extent) {
-            if !Allocated::check_extent(size, offset, bytes) {
+            if !Allocated::check_offset_range(size, offset, bytes) {
                 return Some(false);
             }
         } else if facts.allocated
@@ -270,5 +270,11 @@ impl Typed {
         } else {
             None
         }
+    }
+}
+
+impl<T: Copy + Eq, D, R> super::TypedArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: TypedFacts<'_, T>) -> Option<bool> {
+        Typed::check(facts)
     }
 }

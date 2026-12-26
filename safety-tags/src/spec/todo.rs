@@ -55,3 +55,64 @@ impl Pinned {
         }
     }
 }
+
+pub struct AtomicUpdateEvidence {
+    pub unsynchronized: Contains,
+    pub atomic_update: bool,
+    pub plain_write: bool,
+}
+
+impl<T: Copy + Eq, D, R> super::AtomicUpdateArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: AtomicUpdateEvidence) -> Option<bool> {
+        AtomicUpdate::check(
+            facts.unsynchronized,
+            || facts.atomic_update,
+            || facts.plain_write,
+        )
+    }
+}
+
+pub struct NoInternalMutEvidence {
+    pub plain_write: bool,
+    pub atomic_update: bool,
+}
+
+impl<T: Copy + Eq, D, R> super::NoInternalMutArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: NoInternalMutEvidence) -> Option<bool> {
+        Some(NoInternalMut::check(facts.plain_write, || {
+            facts.atomic_update
+        }))
+    }
+}
+
+pub struct NonVolatileEvidence {
+    pub volatile: bool,
+}
+
+impl<T: Copy + Eq, D, R> super::NonVolatileArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: NonVolatileEvidence) -> Option<bool> {
+        Some(!facts.volatile)
+    }
+}
+
+pub struct OpenedEvidence {
+    pub negative: bool,
+    pub open: Option<bool>,
+}
+
+impl<T: Copy + Eq, D, R> super::OpenedArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: OpenedEvidence) -> Option<bool> {
+        Opened::check(facts.negative, facts.open)
+    }
+}
+
+pub struct PinnedEvidence {
+    pub null: bool,
+    pub stable_for_lifetime: Option<bool>,
+}
+
+impl<T: Copy + Eq, D, R> super::PinnedArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: PinnedEvidence) -> Option<bool> {
+        Pinned::check(facts.null, facts.stable_for_lifetime)
+    }
+}

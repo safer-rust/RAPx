@@ -3,7 +3,7 @@
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{Property, PropertyArg};
+use crate::contract::Property;
 use crate::def_ids::type_ids;
 use crate::proof::alias::{VmAliasResult, VmOriginKind, check_alias_vm};
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -45,7 +45,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(PropertyArg::Ty(expected_ty)) = property.args().get(1) else {
+        let Some(args) = safety_tags::spec::PtrFromArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         };
         let Some(owner) = query
@@ -55,13 +55,18 @@ impl PropertyChecker {
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if expected_ty
+        if args
+            .t
             .ty_adt_def()
             .is_none_or(|expected| expected.did() != owner.did())
         {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         }
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(value) = args
+            .p
+            .expr()
+            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let value = vm_state.resolve_pointer_provenance(value);
@@ -83,7 +88,12 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        match check_alias_vm(vm_state, query, property) {
+        let Some(target) =
+            safety_tags::spec::AliasArgs::from_property(property).and_then(|args| args.p.expr())
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        match check_alias_vm(vm_state, query, target) {
             VmAliasResult::Proved => CheckResult::ProvedByRule,
             VmAliasResult::Failed(_msg) => CheckResult::Failed,
             VmAliasResult::Unknown => CheckResult::Unknown(UnknownReason::Unimplemented),
@@ -96,7 +106,9 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(value) = safety_tags::spec::OwningArgs::from_property(property)
+            .and_then(|args| vm_state.callsite_contract_target_expr(&query.args, args.p.expr()?))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let value = vm_state.resolve_pointer_provenance(value);

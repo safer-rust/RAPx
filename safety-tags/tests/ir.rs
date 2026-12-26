@@ -13,6 +13,26 @@ use syn::{Expr, parse_quote};
 type Prop = ir::Property<&'static str, (), ()>;
 
 #[test]
+fn selected_signature_does_not_change_property_identity() {
+    use std::hash::{Hash, Hasher};
+
+    let property = Prop::new_atom(K::Size, vec![A::Ty("u32"), A::Expr(E::Const(4))]);
+    let mut selected = property.clone();
+    let ir::Property::Atom(atom) = &mut selected else {
+        unreachable!()
+    };
+    atom.declared_form = Some(1);
+    assert_eq!(property, selected);
+
+    let hash = |value: &Prop| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash(&property), hash(&selected));
+}
+
+#[test]
 fn send_keeps_no_raw_ptr_without_a_tamed_field() {
     let entries = json::trait_ensures("core::marker::Send");
     let entry = entries.iter().find(|e| e.any.is_some()).unwrap();

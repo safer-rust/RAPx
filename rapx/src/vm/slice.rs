@@ -3,14 +3,15 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::MirBase as _;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::Local,
     ty::{Ty, TyKind},
 };
 use safety_tags::logic::slice::{self, SliceIndexKind};
 use safety_tags::spec::{
-    InBound, IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset, SliceResult,
-    SliceSelection,
+    InBound, IndexInBound, IndexInBoundArgs, IndicesDisjoint, IndicesDisjointArgs, IndicesInBound,
+    IndicesInBoundArgs, NonOverlap, SliceOffset, SliceResult, SliceSelection,
 };
 use z3::{
     FuncDecl, Sort,
@@ -89,6 +90,56 @@ impl IndexArray<'_> {
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    pub(crate) fn is_core_align_to(&self, callee: DefId) -> bool {
+        if self.tcx.crate_name(callee.krate).as_str() != "core" {
+            return false;
+        }
+        let name = self.tcx.def_path_str(callee);
+        name.ends_with("::align_to") || name.ends_with("::align_to_mut")
+    }
+
+    /// Core's align_to partitions a bounded input; its output slices share that storage.
+    pub(crate) fn record_align_to_result_spans(
+        &mut self,
+        callee: DefId,
+        source: &VmValue<'tcx>,
+        destination: Local,
+    ) {
+        if !self.is_core_align_to(callee) {
+            return;
+        }
+        let Some(source_id) = source.provenance_alloc_id() else {
+            return;
+        };
+        let Some(source_ty) = mir_utils::pointee_ty(source.ty) else {
+            return;
+        };
+        if !matches!(source_ty.kind(), TyKind::Slice(_)) {
+            return;
+        }
+        let source_bytes = self.access_bytes(source, Some(source_ty), self.int(1));
+        if !self.has_bounded_range(source_id, &source.z3_term, &source_bytes) {
+            return;
+        }
+        for index in 0..3 {
+            let Some(result) = self.field_value(destination, &[index]).cloned() else {
+                continue;
+            };
+            if result.provenance_alloc_id() != Some(source_id) {
+                continue;
+            }
+            let Some(slice_ty) = mir_utils::pointee_ty(result.ty) else {
+                continue;
+            };
+            if !matches!(slice_ty.kind(), TyKind::Slice(_)) {
+                continue;
+            }
+            if let Some(span) = self.bounded_span(&result, slice_ty) {
+                self.alloc_mut(source_id).record_bound(span);
+            }
+        }
+    }
+
     /// Whether a declared index bound applies to this slice and index value.
     pub(crate) fn has_matching_index_access_fact(
         &self,
@@ -772,22 +823,18 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Bool> {
         match property.kind()? {
             PropertyKind::IndexInBound => {
-                let [index, PropertyArg::Expr(len)] = property.args() else {
-                    return None;
-                };
-                let (ty, index) = self.referenced_index(index, query)?;
+                let args = IndexInBoundArgs::from_property(property)?;
+                let (ty, index) = self.referenced_index(args.index, query)?;
                 self.index_in_bound(
                     ty,
                     index,
-                    &self.eval_index_contract_term(len, query.filter(|q| q.callee.is_some()))?,
+                    &self.eval_index_contract_term(args.len, query.filter(|q| q.callee.is_some()))?,
                 )
             }
             PropertyKind::IndicesDisjoint => {
-                let [left, right] = property.args() else {
-                    return None;
-                };
-                let (ty, left) = self.referenced_index(left, query)?;
-                let (other, right) = self.referenced_index(right, query)?;
+                let args = IndicesDisjointArgs::from_property(property)?;
+                let (ty, left) = self.referenced_index(args.left, query)?;
+                let (other, right) = self.referenced_index(args.right, query)?;
                 (ty == other).then_some(())?;
                 self.indices_disjoint(&left, &right)
             }
@@ -814,22 +861,26 @@ impl<'tcx> VmExecutor<'tcx> {
         property: &Property<'tcx>,
         query: Option<&QueryContext<'tcx>>,
     ) -> Option<Bool> {
-        let [
-            PropertyArg::Expr(ContractExpr::Place(place)),
-            PropertyArg::Expr(length),
-            tail @ ..,
-        ] = property.args()
-        else {
+        let (indices, length, prefix) = match property.args() {
+            // Loop proofs add a private prefix operand to the public contract.
+            [indices, PropertyArg::Expr(len), PropertyArg::Expr(prefix)] => {
+                (indices, len, Some(prefix))
+            }
+            _ => {
+                let args = IndicesInBoundArgs::from_property(property)?;
+                (args.indices, args.len, None)
+            }
+        };
+        let PropertyArg::Expr(ContractExpr::Place(place)) = indices else {
             return None;
         };
         let array = self.contract_index_array(place, query)?;
         let eval = |expr| self.eval_index_contract_term(expr, query);
         let length = eval(length)?;
         let capacity_term = &array.capacity;
-        let prefix = match tail {
-            [] => capacity_term.clone(),
-            [PropertyArg::Expr(prefix)] => eval(prefix)?,
-            _ => return None,
+        let prefix = match prefix {
+            None => capacity_term.clone(),
+            Some(prefix) => eval(prefix)?,
         };
         let prefix_ok = IndicesInBound::check_prefix(self, &prefix, capacity_term);
         let index_in_bound = |index: &Int| {

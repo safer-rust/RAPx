@@ -35,7 +35,17 @@ pub fn pred(input: TokenStream) -> TokenStream {
     .into()
 }
 
+mod check_requests;
 mod compound;
+
+/// Generate typed host-facing operand views from marked property declarations.
+#[doc(hidden)]
+#[proc_macro]
+pub fn define_check_requests(input: TokenStream) -> TokenStream {
+    check_requests::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Compile the built-in safety-tags catalog. Crate authors use [`pred!`].
 #[doc(hidden)]

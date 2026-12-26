@@ -17,8 +17,8 @@ use crate::vm::state::{AllocId, VmExecutor};
 use super::PropertyChecker;
 
 /// Only use MIR bytes from the operand named by the contract.
-fn target_local(query: &QueryContext<'_>, property: &Property<'_>) -> Option<Local> {
-    let index = match property.args().first()?.expr()? {
+fn target_local(query: &QueryContext<'_>, target: &ContractExpr<'_>) -> Option<Local> {
+    let index = match target {
         ContractExpr::Const(index) => usize::try_from(*index).ok()?,
         ContractExpr::Place(place) if place.projections.is_empty() => match place.base {
             PlaceBase::Arg(index) => index,
@@ -42,8 +42,13 @@ impl PropertyChecker {
     ) -> CheckResult {
         let solver = Solver::new();
         vm_state.assert_all(&solver);
-        let Some(input) = property.cstr_input(|arg| self.resolve_arg_term(vm_state, query, arg))
-        else {
+        let Some(args) = safety_tags::spec::ValidCStringArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let Some(target) = args.p.expr() else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let Some(input) = args.input(|n| self.resolve_operand_term(vm_state, query, n)) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let mode = input.mode();
@@ -55,11 +60,10 @@ impl PropertyChecker {
                 CheckResult::Failed
             };
         }
-        let Some(value) = self.target_value(vm_state, query, property).or_else(|| {
-            vm_state
-                .local_value(target_local(query, property)?)
-                .cloned()
-        }) else {
+        let Some(value) = vm_state
+            .callsite_contract_target_expr(&query.args, target)
+            .or_else(|| vm_state.local_value(target_local(query, target)?).cloned())
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let start = value
@@ -110,7 +114,7 @@ impl PropertyChecker {
             };
             Some(mode.valid(selected))
         };
-        if let Some(local) = target_local(query, property) {
+        if let Some(local) = target_local(query, target) {
             let body = vm_state.frame_body();
             let mut sources =
                 mir_utils::collect_all_const_bytes_worklist(vm_state.tcx, body, local);

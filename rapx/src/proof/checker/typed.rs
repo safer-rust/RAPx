@@ -8,7 +8,7 @@ use super::util::maybe_uninit_inner;
 use crate::analysis::dataflow::call_write;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{PlaceBase, Property, PropertyArg};
+use crate::contract::{PlaceBase, Property};
 use crate::def_ids::lang_api::{self, LangItem};
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
@@ -17,7 +17,7 @@ use crate::vm::state::VmExecutor;
 use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
 use safety_tags::spec::{
-    Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, StoredType, StructField,
+    Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, SizeArgs, StoredType, StructField,
     StructFields, Typed, TypedFacts,
 };
 use z3::{
@@ -113,7 +113,10 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(args) = safety_tags::spec::TypedArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let Some(value) = args.p.expr().and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p)) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let value_elem_ty = match value.ty.kind_ref() {
@@ -141,7 +144,7 @@ impl PropertyChecker {
             .as_ref()
             .and_then(Int::as_u64)
             .zip(bytes.as_ref().and_then(Int::as_u64));
-        let expected = property.try_type_arg_at(1).unwrap_or(value_elem_ty);
+        let expected = args.t.unwrap_or(value_elem_ty);
         let is_write_target =
             call_write::write_target_arg(vm_state.tcx, query.callee).is_some_and(|arg| {
                 property
@@ -236,7 +239,7 @@ impl PropertyChecker {
             extent,
             symbolic_range: &|| {
                 let offset = &value.provenance.as_ref()?.offset;
-                let fits = Allocated::covers(
+                let fits = Allocated::check_subrange(
                     vm_state,
                     &vm_state.int(0),
                     size.as_ref()?,
@@ -252,7 +255,7 @@ impl PropertyChecker {
                 }
             },
             recorded: &|| {
-                property.args().len() <= 2
+                args.n.is_none()
                     && allocation.is_some_and(|id| {
                         value.provenance.as_ref().is_some_and(|prov| {
                             vm_state
@@ -286,16 +289,19 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(declared) = SizeArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let ty = match &declared {
+            SizeArgs::Sizedness { t, .. } | SizeArgs::Bytes { t, .. } => *t,
         };
         // Resolve a generic `T` to the call-site concrete type (e.g. `Box<i32>`
         // for `drop_in_place::<Box<i32>>`), so `Size(T, 0)` is decided rather
         // than left `Unknown` and dragged through `ValidPtr`'s `Size || Deref`.
         let resolved_ty = vm_state.instantiate_callsite_ty(query, ty);
 
-        match property.args().last() {
-            Some(PropertyArg::Ident(id)) => {
+        match declared {
+            SizeArgs::Sizedness { sizedness: id, .. } => {
                 let bytes = if self.is_generic_ty(resolved_ty) {
                     None
                 } else {
@@ -311,7 +317,10 @@ impl PropertyChecker {
                     None => CheckResult::Unknown(UnknownReason::Unimplemented),
                 }
             }
-            Some(arg @ (PropertyArg::Expr(_) | PropertyArg::ForEach(_))) => {
+            SizeArgs::Bytes { .. } => {
+                let Some(arg) = property.args().last() else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
                 let Some(expected) = self.resolve_arg_term(vm_state, query, arg) else {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 };
@@ -364,7 +373,6 @@ impl PropertyChecker {
                     SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
                 }
             }
-            _ => CheckResult::Unknown(UnknownReason::Unimplemented),
         }
     }
 
@@ -374,7 +382,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(ty) = safety_tags::spec::NoPaddingArgs::from_property(property).map(|args| args.t) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let ty = vm_state.instantiate_callsite_ty(query, ty);

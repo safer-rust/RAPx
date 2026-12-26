@@ -281,6 +281,7 @@ pub fn subsumption_closure<T: Copy, D: Copy, R: Copy>(
             out.push(AtomProperty {
                 kind,
                 args: resolved,
+                declared_form: None,
                 contract_kind: ContractKind::Precond,
                 origin: None,
             });

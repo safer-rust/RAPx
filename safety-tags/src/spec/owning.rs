@@ -32,3 +32,20 @@ impl Owning {
         (facts.declared_owner || trusted).then_some(true)
     }
 }
+
+pub struct OwningEvidence {
+    pub dead: bool,
+    pub elements_own_pointees: bool,
+    pub ownership: Ownership,
+    pub competing_owner: bool,
+}
+
+impl<T: Copy + Eq, D, R> super::OwningArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: OwningEvidence) -> Option<bool> {
+        Owning::check(
+            facts.dead,
+            || facts.elements_own_pointees,
+            || (facts.ownership, facts.competing_owner),
+        )
+    }
+}

@@ -60,7 +60,6 @@ jobs:
 
   verify-std:
     runs-on: ubuntu-26.04
-    continue-on-error: true
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-11-23
     steps:
@@ -84,16 +83,18 @@ jobs:
         export RUSTFLAGS="--cfg=rapx -Aduplicate_features -Zcrate-attr=feature(register_tool) -Zcrate-attr=register_tool(rapx)"
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(pwd)/library"
         cd library/core
-        cargo rapx verify --module slice --mode targeted --path-limit 4096 -- --release 2>&1 | tee /tmp/rapx-verify-output.txt
+        cargo rapx verify --module slice --mode targeted --path-limit 8192 -- --release 2>&1 | tee /tmp/rapx-verify-output.txt
     - name: Check verification results
       run: |
         awk '
           { gsub(/\033\[[0-9;]*m/, "") }
-          /result: (UNSOUND|UNKNOWN)/ { print; failed = 1 }
-          /Targets: .*UNSOUND: [0-9]+, UNKNOWN: [0-9]+/ {
+          /result: / && !/result: SOUND[[:space:]]*$/ { print; failed = 1 }
+          /Targets: [0-9]+, SOUND: [0-9]+, LIKELY SOUND: [0-9]+, UNSOUND: [0-9]+, UNKNOWN: [0-9]+/ {
             print
             summary = 1
-            if (/UNSOUND: [1-9]|UNKNOWN: [1-9]/) failed = 1
+            sub(/^.*Targets: /, "")
+            split($0, counts, /, [A-Z ]+: /)
+            if (!counts[1] || counts[1] != counts[2] || counts[3] || counts[4] || counts[5]) failed = 1
           }
           END {
             if (!summary) print "Missing verification summary"

@@ -72,17 +72,28 @@ impl PropertyChecker {
     ) -> CheckResult {
         let solver = Solver::new();
         vm_state.assert_all(&solver);
-        let Some(input) = ValidString::input(property.args(), |arg| {
-            self.resolve_arg_term(vm_state, query, arg)
-        }) else {
+        let Some(args) = safety_tags::spec::ValidStringArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let input = match args.n {
+            None => Utf8Input::Iterator,
+            Some(n) => {
+                let Some(count) = self.resolve_operand_term(vm_state, query, n) else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
+                Utf8Input::Bytes(count)
+            }
         };
         if let Utf8Input::Bytes(count) = &input
             && vm_state.path_implies(&count.eq(vm_state.int(0)))
         {
             return CheckResult::ProvedByRule;
         }
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(value) = args
+            .p
+            .expr()
+            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if let Utf8Input::Bytes(count) = &input {

@@ -1,7 +1,114 @@
-use super::NonOverlap;
+use super::{CheckHost, IndexRange, IndicesDisjoint, NonOverlap, NonOverlapArgs};
 use crate::formula::{Logic, byte_len};
+use crate::ir::{ContractExpr, PropertyArg};
+
+/// Complete collection of normalized indices or reference byte ranges.
+pub enum NonOverlapIndicesEvidence<I> {
+    Indices(Vec<IndexRange<I>>),
+    References(Vec<(I, I)>),
+}
+
+pub struct NonOverlapPointersEvidence<I> {
+    pub left: I,
+    pub right: I,
+    pub elem_size: I,
+}
+
+pub type NonOverlapTypedPointersEvidence<I> = NonOverlapPointersEvidence<I>;
+
+pub struct NonOverlapElementsEvidence<I> {
+    pub left: I,
+    pub right: I,
+    pub elem_size: I,
+    pub count: I,
+}
+
+pub struct PointerOperands<'a, T, D, R> {
+    pub left: &'a PropertyArg<T, D, R>,
+    pub right: &'a PropertyArg<T, D, R>,
+    pub ty: Option<T>,
+    pub count: Option<&'a ContractExpr<T, D>>,
+}
+
+impl<'a, T, D, R> NonOverlapArgs<'a, T, D, R> {
+    /// Common operands of the pointer forms. An omitted count means one element.
+    pub fn pointers(self) -> Option<PointerOperands<'a, T, D, R>> {
+        let (left, right, ty, count) = match self {
+            Self::Indices { .. } => return None,
+            Self::Pointers { left, right, .. } => (left, right, None, None),
+            Self::TypedPointers { left, right, t, .. } => (left, right, Some(t), None),
+            Self::Elements {
+                left, right, t, n, ..
+            } => (left, right, Some(t), Some(n)),
+        };
+        Some(PointerOperands {
+            left,
+            right,
+            ty,
+            count,
+        })
+    }
+}
+
+fn pairwise<L: Logic, A>(logic: &L, values: &[A], check: impl Fn(&A, &A) -> L::Bool) -> L::Bool {
+    let mut all = logic.truth();
+    for (i, left) in values.iter().enumerate() {
+        for right in &values[i + 1..] {
+            all = all & check(left, right);
+        }
+    }
+    all
+}
 
 impl NonOverlap {
+    /// Checked when the host resolves all members or both pointer extents.
+    pub fn check_with<L: Logic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &NonOverlapArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: std::ops::Not<Output = L::Bool>,
+    {
+        let pair = match args {
+            NonOverlapArgs::Indices { .. } => {
+                return Some(match host.resolve_non_overlap_indices(args)? {
+                    NonOverlapIndicesEvidence::Indices(values) => {
+                        pairwise(logic, &values, |a, b| {
+                            IndicesDisjoint::check_ranges(logic, a.endpoints(), b.endpoints())
+                        })
+                    }
+                    NonOverlapIndicesEvidence::References(values) => {
+                        pairwise(logic, &values, |a, b| {
+                            Self::check_regions(logic, &a.0, &a.1, &b.0, &b.1)
+                        })
+                    }
+                });
+            }
+            NonOverlapArgs::Pointers { .. } => host.resolve_non_overlap_pointers(args)?,
+            NonOverlapArgs::TypedPointers { .. } => {
+                host.resolve_non_overlap_typed_pointers(args)?
+            }
+            NonOverlapArgs::Elements { .. } => {
+                let e = host.resolve_non_overlap_elements(args)?;
+                return Some(Self::check_elements(
+                    logic,
+                    &e.left,
+                    &e.right,
+                    &e.elem_size,
+                    &e.count,
+                ));
+            }
+        };
+        Some(Self::check_regions(
+            logic,
+            &pair.left,
+            &pair.elem_size,
+            &pair.right,
+            &pair.elem_size,
+        ))
+    }
+
     /// Checked when two byte ranges must be disjoint.
     /// Nonpositive extents are treated as empty and cannot overlap.
     pub fn check_regions<D: Logic>(

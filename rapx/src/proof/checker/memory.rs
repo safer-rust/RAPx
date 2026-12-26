@@ -15,14 +15,17 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, AllocKind, OffsetKind, ValueSource, VmExecutor, VmValue};
+use rustc_hir::def_id::DefId;
 use rustc_hash::FxHashSet;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
-    ty::TyKind,
+    ty::{Region, Ty, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
-use safety_tags::spec::{Allocated, Init};
+use safety_tags::spec::{
+    Allocated, AllocatedArgs, AllocatedEvidence, CheckHost, CheckRequest, Init,
+};
 use z3::{
     DeclKind, SatResult, Solver,
     ast::{Ast, Int},
@@ -30,6 +33,39 @@ use z3::{
 
 use super::PropertyChecker;
 use super::util::maybe_uninit_inner;
+
+struct AllocatedRangeHost<'a, 'tcx> {
+    checker: &'a PropertyChecker,
+    vm: &'a VmExecutor<'tcx>,
+    query: &'a QueryContext<'tcx>,
+    allocation: AllocId,
+}
+
+impl<'tcx> CheckHost<Ty<'tcx>, DefId, Region<'tcx>, Int> for AllocatedRangeHost<'_, 'tcx> {
+    fn resolve_allocated(
+        &self,
+        args: &AllocatedArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
+    ) -> Option<AllocatedEvidence<Int>> {
+        let value = self.vm.callsite_contract_target_expr(&self.query.args, args.p.expr()?)?;
+        let value = if crate::def_ids::is_manually_drop_drop(self.vm.tcx, self.query.callee) {
+            self.vm.resolve_pointer_provenance(value)
+        } else {
+            value
+        };
+        let ty = args.t.map(|ty| self.vm.instantiate_callsite_ty(self.query, ty));
+        let count = match args.n {
+            Some(expr) => self.checker.eval_contract_expr(self.vm, Some(self.query), expr)?,
+            None => self.vm.int(args.n_default),
+        };
+        Some(AllocatedEvidence {
+            storage_accepted: true,
+            base: self.vm.base(self.allocation).clone(),
+            size: self.vm.size(self.allocation)?.clone(),
+            address: self.vm.addr(&value).clone(),
+            access_bytes: self.vm.access_bytes(&value, ty, count),
+        })
+    }
+}
 
 /// Prove divisibility from the expression tree of a pointer offset.
 /// Unknown forms return false, so they continue to the SMT check.
@@ -114,8 +150,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let evidence = self
-            .target_value(vm, query, property)
+        let evidence = safety_tags::spec::OpenedArgs::from_property(property)
+            .and_then(|args| vm.callsite_contract_target_expr(&query.args, args.fd.expr()?))
             .filter(|fd| matches!(fd.ty.kind(), TyKind::Int(_)))
             .and_then(|fd| {
                 safety_tags::spec::Opened::check(vm.path_implies(&fd.z3_term.lt(0)), None)
@@ -132,8 +168,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let evidence = self
-            .target_value(vm, query, property)
+        let evidence = safety_tags::spec::PinnedArgs::from_property(property)
+            .and_then(|args| vm.callsite_contract_target_expr(&query.args, args.p.expr()?))
             .filter(|ptr| ptr.ty.is_raw_ptr())
             .and_then(|ptr| {
                 safety_tags::spec::Pinned::check(vm.path_implies(&ptr.z3_term.eq(vm.int(0))), None)
@@ -151,7 +187,14 @@ impl PropertyChecker {
         property: &Property<'tcx>,
         predicate: AddressPredicate,
     ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let (target, ty) = match CheckRequest::from_property(property) {
+            Some(CheckRequest::Align(args)) => (args.p.expr(), Some(args.t)),
+            Some(CheckRequest::NonNull(args)) => (args.p.expr(), None),
+            Some(CheckRequest::Null(args)) => (args.p.expr(), None),
+            _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
+        };
+        let Some(value) = target.and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if predicate == AddressPredicate::NON_ZERO
@@ -176,7 +219,7 @@ impl PropertyChecker {
         }
 
         // Even a zero-sized type can require alignment greater than one.
-        let align = match property.try_type_arg_at(1) {
+        let align = match ty {
             Some(ty) => {
                 let mut resolved = vm_state.instantiate_callsite_ty(query, ty);
                 // Generic MIR can name the pointee as a projection such as
@@ -473,7 +516,16 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(args) = AllocatedArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let Some(pointer) = args.p.expr() else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if args.t.is_none() && matches!(pointer, crate::contract::ContractExpr::IndexAccess { .. }) {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        }
+        let Some(value) = vm_state.callsite_contract_target_expr(&query.args, pointer) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         // Ordinary pointer accesses use the pointed-to allocation. The
@@ -508,26 +560,17 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
 
-        if self.zst_guard(vm_state, query, property) {
-            return CheckResult::ProvedByRule;
-        }
-        if self.is_concrete_zst(vm_state, value.ty) {
-            return CheckResult::ProvedByRule;
-        }
-
-        let Some((required_ty, count)) = self.memory_access(vm_state, query, property) else {
+        let required_ty = args.t.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
+        let count = match args.n {
+            Some(expr) => self.eval_contract_expr(vm_state, Some(query), expr),
+            None => Some(vm_state.int(args.n_default)),
+        };
+        let Some(count) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if count.as_u64() == Some(0) {
-            return CheckResult::ProvedByRule;
-        }
-
         let Some(alloc_id) = allocation else {
             if value.facts.dangling {
                 return CheckResult::Failed;
-            }
-            if crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee) {
-                return CheckResult::ProvedByRule;
             }
             if value.z3_term.simplify().as_u64() == Some(0) {
                 return CheckResult::Failed;
@@ -553,6 +596,13 @@ impl PropertyChecker {
             return CheckResult::Failed;
         }
 
+        if count.as_u64() == Some(0)
+            || self.zst_guard(vm_state, query, property)
+            || self.is_concrete_zst(vm_state, value.ty)
+        {
+            return CheckResult::ProvedByRule;
+        }
+
         if let Some(required_ty) = required_ty.map(|ty| {
             if matches!(ty.kind(), TyKind::Alias(..)) {
                 mir_utils::pointee_ty(value.ty).unwrap_or(ty)
@@ -561,6 +611,15 @@ impl PropertyChecker {
             }
         }) && count.simplify().as_u64() == Some(1)
             && vm_state.has_bounded_object_span(alloc_id, &value, required_ty)
+        {
+            return CheckResult::ProvedByRule;
+        }
+
+        if let (Some(req_ty), Some(slice_ty)) = (required_ty, mir_utils::pointee_ty(value.ty))
+            && matches!(slice_ty.kind_ref(), TyKind::Slice(elem) if *elem == req_ty)
+            && let Some(len) = vm_state.len_from_value(&value)
+            && vm_state.has_bounded_object_span(alloc_id, &value, slice_ty)
+            && vm_state.path_implies(&count.le(&len))
         {
             return CheckResult::ProvedByRule;
         }
@@ -581,60 +640,54 @@ impl PropertyChecker {
         }
 
         let alloc = vm_state.alloc(alloc_id);
+        let single_element = count.simplify().as_u64() == Some(1);
         if let (Some(alloc_elem_ty), Some(req_ty)) = (alloc.element_ty.as_ty(), required_ty) {
             // `MaybeUninit<T>` is `#[repr(transparent)]` over a union, so it has
             // exactly the size/alignment of `T`.  An allocation of
             // `MaybeUninit<T>` is therefore a valid allocation of `T` (and vice
             // versa).  This lets `assume_init_ref`/`assume_init_mut`
             // (`&[MaybeUninit<T>]` → `&[T]`) and `assume_init_drop` discharge
-            // `Allocated(p, T, n)` against the `MaybeUninit<T>` allocation whose
+            // `Allocated(p, T, 1)` against the `MaybeUninit<T>` allocation whose
             // symbolic size would otherwise be a distinct constant.
-            if maybe_uninit_inner(alloc_elem_ty) == Some(req_ty)
-                || maybe_uninit_inner(req_ty) == Some(alloc_elem_ty)
+            if single_element
+                && (maybe_uninit_inner(alloc_elem_ty) == Some(req_ty)
+                    || maybe_uninit_inner(req_ty) == Some(alloc_elem_ty))
+                && vm_state.has_bounded_object_span(alloc_id, &value, alloc_elem_ty)
             {
                 return CheckResult::ProvedByRule;
             }
-            // Cross-type generic fast-path: when allocation element type
-            // and required type are both generic params (e.g. T vs U),
-            // sizes are opaque. If the pointer is derived from the same
-            // function's slice parameter, the byte-level layout is
-            // compatible by Rust's type system.
-            if matches!(
-                (alloc_elem_ty.kind(), req_ty.kind()),
-                (TyKind::Param(_), TyKind::Param(_))
-            ) {
-                return CheckResult::ProvedByRule;
-            }
-            // Smart-pointer indirection: `Allocated(slot, Box<T>, n)` after
-            // provenance penetration (`&mut ManuallyDrop<Box<T>>` → the `T`
-            // allocation) declares the wrapper type while the allocation holds
-            // its pointee. Peeling the wrapper down to `T` discharges the check
-            // (only when the declared type *wraps* the allocation element, so a
-            // plain type mismatch still falls through to the size check).
-            if req_ty != alloc_elem_ty {
-                let mut peeled = req_ty;
-                loop {
-                    match super::util::smart_pointer_pointee(peeled) {
-                        Some(inner) if inner != peeled => {
-                            if inner == alloc_elem_ty {
-                                return CheckResult::ProvedByRule;
-                            }
-                            peeled = inner;
-                        }
-                        _ => break,
-                    }
-                }
+            if single_element
+                && crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee)
+                && super::util::smart_pointer_pointee(req_ty) == Some(alloc_elem_ty)
+            {
+                let Some(size) = vm_state.size(alloc_id) else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
+                let payload = vm_state.access_bytes(&value, Some(alloc_elem_ty), vm_state.int(1));
+                let covered = Allocated::check_subrange(
+                    vm_state,
+                    vm_state.base(alloc_id),
+                    size,
+                    &value.z3_term,
+                    &payload,
+                );
+                let solver = Solver::new();
+                vm_state.assert_all(&solver);
+                return self.smt_check(&solver, &covered.not());
             }
         }
 
         // A live `&mut MaybeUninit<T>` (or `&MaybeUninit<T>`) reference points at
         // a `MaybeUninit<T>` whose size/alignment equal `T`'s (`#[repr(transparent)]`
-        // over a union), so `Allocated(p, T, n)` holds regardless of the provenance
+        // over a union), so `Allocated(p, T, 1)` holds regardless of the provenance
         // the VM recorded for an iterator-deref pointer (`array_try_from_fn_ext`).
-        if let Some(req_ty) = required_ty {
+        if single_element && let Some(req_ty) = required_ty {
             let val_pointee = mir_utils::pointee_ty(value.ty);
-            if val_pointee.and_then(maybe_uninit_inner) == Some(req_ty)
-                || maybe_uninit_inner(req_ty) == val_pointee
+            if val_pointee.is_some_and(|ty| {
+                (maybe_uninit_inner(ty) == Some(req_ty)
+                    || maybe_uninit_inner(req_ty) == Some(ty))
+                    && vm_state.has_bounded_object_span(alloc_id, &value, ty)
+            })
             {
                 return CheckResult::ProvedByRule;
             }
@@ -646,7 +699,7 @@ impl PropertyChecker {
             let solver = Solver::new();
             vm_state.assert_all(&solver);
             let zero = vm_state.int(0);
-            let covered = Allocated::covers(vm_state, &zero, &size, &zero, &access);
+            let covered = Allocated::check_subrange(vm_state, &zero, &size, &zero, &access);
             return self.smt_check(&solver, &covered.not());
         }
 
@@ -658,7 +711,7 @@ impl PropertyChecker {
             vm_state.size(alloc_id).and_then(Int::as_u64),
             access.as_u64(),
         ) {
-            if !Allocated::check_extent(size_val, off, access_val) {
+            if !Allocated::check_offset_range(size_val, off, access_val) {
                 return CheckResult::Failed;
             }
             return CheckResult::ProvedByRule;
@@ -668,15 +721,13 @@ impl PropertyChecker {
         // Falling through with the sentinel as a numeric bound is also unsound.
         // The MaybeUninit and parameter exceptions above establish lifetime
         // separately. All cases still require the same spatial proof.
-        let coverage = vm_state.size(alloc_id).map(|size| {
-            Allocated::covers(
-                vm_state,
-                vm_state.base(alloc_id),
-                size,
-                vm_state.addr(&value),
-                &access,
-            )
-        });
+        let host = AllocatedRangeHost {
+            checker: self,
+            vm: vm_state,
+            query,
+            allocation: alloc_id,
+        };
+        let coverage = Allocated::check_with(vm_state, &host, &args);
         let Some(covered) = coverage else {
             return if vm_state.has_bounded_range(alloc_id, &value.z3_term, &access) {
                 CheckResult::ProvedBySmt
@@ -699,10 +750,13 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        if self.zst_guard(vm_state, query, property) {
+        let Some(args) = safety_tags::spec::InitArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if self.is_zst_type(vm_state, query, args.t) {
             return CheckResult::ProvedByRule;
         }
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(value) = args.p.expr().and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p)) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if self.is_concrete_zst(vm_state, value.ty) {

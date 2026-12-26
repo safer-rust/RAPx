@@ -718,6 +718,10 @@ impl<'tcx> VmExecutor<'tcx> {
     /// caller context, and write the return value to the caller's destination.
     fn handle_callee_exit(&mut self, dest: usize) {
         let callee = self.path_state.current_frame.current_def_id;
+        let align_source = self
+            .is_core_align_to(callee)
+            .then(|| self.local_value(Local::from_usize(1)).cloned())
+            .flatten();
         self.recover_leaked_owner_shares(callee);
         let ret = self.local_value(Local::from_usize(0)).cloned();
         let ret_inner_uninit = self
@@ -777,6 +781,11 @@ impl<'tcx> VmExecutor<'tcx> {
             self.set_field_value(Local::from_usize(dest), fields, fv);
         }
         self.materialize_slice_ref_return(Local::from_usize(dest));
+        if self.execution_status() == super::outcome::ExecutionStatus::Complete
+            && let Some(source) = align_source.as_ref()
+        {
+            self.record_align_to_result_spans(callee, source, Local::from_usize(dest));
+        }
         if let Some(args) = postcondition_args
             && self.local_value(Local::from_usize(dest)).is_some()
         {

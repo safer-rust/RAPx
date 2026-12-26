@@ -56,7 +56,7 @@ impl Init {
     /// Checked when an access must fit inside an initialized prefix.
     /// Use the same unit for all operands.
     pub fn check_prefix<D: Logic>(d: &D, len: &D::Int, index: &D::Int, count: &D::Int) -> D::Bool {
-        Allocated::covers(d, &d.zero(), len, index, count)
+        Allocated::check_subrange(d, &d.zero(), len, index, count)
     }
 
     /// Checked when a byte offset must align with and fit in an initialized prefix.
@@ -85,5 +85,37 @@ impl Init {
     /// A whole-allocation flag cannot replace field or MaybeUninit evidence.
     pub fn check_whole(initialized: bool, maybe_uninit: bool, needs_fields: bool) -> bool {
         initialized && !maybe_uninit && !needs_fields
+    }
+}
+
+/// A prefix of initialized elements with established type validity.
+/// All quantities use the same unit.
+pub struct InitEvidence<I> {
+    pub live: bool,
+    pub maybe_uninit: bool,
+    pub initialized: I,
+    pub offset: I,
+    pub count: I,
+}
+
+impl Init {
+    pub fn check_with<L: Logic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &super::InitArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: std::ops::Not<Output = L::Bool>,
+    {
+        let e = host.resolve_init(args)?;
+        if !Self::check_storage(e.live, || e.maybe_uninit) {
+            return Some(!logic.truth());
+        }
+        Some(Self::check_prefix(
+            logic,
+            &e.initialized,
+            &e.offset,
+            &e.count,
+        ))
     }
 }

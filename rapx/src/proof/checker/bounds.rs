@@ -22,7 +22,7 @@ use rustc_middle::{
     ty::{Ty, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
-use safety_tags::spec::{InBound, NonOverlap, SliceResult};
+use safety_tags::spec::{InBound, InBoundArgs, NonOverlap, NonOverlapArgs, SliceResult};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Bool, Int},
@@ -175,9 +175,7 @@ impl PropertyChecker {
         }
         vm_state.assert_symbolic_index_bounds(&solver);
 
-        if let Some(ContractExpr::IndexAccess { .. }) =
-            property.args().first().and_then(PropertyArg::expr)
-        {
+        if matches!(InBoundArgs::from_property(property), Some(InBoundArgs::Slice { .. })) {
             vm_state.assert_all(&solver);
             return self.check_in_bound_slice(vm_state, &solver, query, property);
         }
@@ -500,15 +498,16 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        if property.args().len() == 1 {
+        let Some(args) = NonOverlapArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let Some(pair) = args.pointers() else {
             return self.check_pairwise_non_overlap(vm_state, query, property);
-        }
+        };
         let resolve_pointer = |arg: &PropertyArg<'tcx>| {
             vm_state.callsite_contract_operand_value(&query.args, arg.expr()?)
         };
-        let [left, right, ..] = property.args() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
+        let (left, right) = (pair.left, pair.right);
         let (Some(v1), Some(v2)) = (resolve_pointer(left), resolve_pointer(right)) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -521,7 +520,7 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        let Some(overlap) = vm_state.pointer_ranges_overlap(property, Some(query), &v1, &v2) else {
+        let Some(overlap) = vm_state.pointer_ranges_overlap(pair, Some(query), &v1, &v2) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if overlap.simplify().as_bool() == Some(false) {

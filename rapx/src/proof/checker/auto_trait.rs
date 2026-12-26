@@ -1,6 +1,6 @@
 //! VM adapters for type-level `Send`/`Sync` property checks.
 
-use crate::contract::{Property, PropertyArg};
+use crate::contract::Property;
 use crate::proof::auto_trait::{
     atomic_update_check, contain_no_type_check, no_internal_mut_check, no_raw_ptr_check,
     ref_send_check, uni_internal_mut_check,
@@ -20,20 +20,11 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(args) = safety_tags::spec::ContainNoTypeArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let negatives: Vec<String> = property.args()[1..]
-            .iter()
-            .filter_map(|a| match a {
-                PropertyArg::Ident(name) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        if negatives.is_empty() {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
-        contain_no_type_check(vm_state.tcx, ty, &negatives, query.caller, false)
+        let negatives: Vec<_> = args.excluded.into_iter().map(str::to_owned).collect();
+        contain_no_type_check(vm_state.tcx, args.t, &negatives, query.caller, false)
     }
 
     /// `NoRawPtr(T)`: `T` must have no raw pointers.
@@ -43,7 +34,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(ty) = safety_tags::spec::NoRawPtrArgs::from_property(property).map(|args| args.t)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         no_raw_ptr_check(vm_state.tcx, ty, query.caller, false)
@@ -56,7 +48,9 @@ impl PropertyChecker {
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(ty) =
+            safety_tags::spec::NoInternalMutArgs::from_property(property).map(|args| args.t)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         no_internal_mut_check(vm_state.tcx, ty)
@@ -70,7 +64,9 @@ impl PropertyChecker {
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(ty) =
+            safety_tags::spec::UniInternalMutArgs::from_property(property).map(|args| args.t)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         uni_internal_mut_check(vm_state.tcx, ty)
@@ -85,7 +81,9 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(ty) =
+            safety_tags::spec::AtomicUpdateArgs::from_property(property).map(|args| args.t)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         atomic_update_check(vm_state.tcx, ty, query.caller, false)
@@ -99,7 +97,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = property.try_type_arg_at(0) else {
+        let Some(ty) = safety_tags::spec::RefSendArgs::from_property(property).map(|args| args.t)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         ref_send_check(vm_state.tcx, ty, query.caller, true)

@@ -8,10 +8,10 @@ macro_rules! define_properties {
     ($(
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)? $(($($first:tt)*))?
-        : $role:ident $(| $other:ident)*;
+        : $role:ident $(| $other:ident)* $(=> $check:ident $(($facts:ty))?)?;
         $(
             $name:ident ($($params:tt)*)
-            : $next:ident $(| $more:ident)*;
+            : $next:ident $(| $more:ident)* $(=> $lowering:ident)? $(as $view:ident)?;
         )*
     )*) => {
         $(
@@ -21,8 +21,8 @@ macro_rules! define_properties {
             $(#[$doc])+
             $kind $(as $tag)? [
                 $(($($first)*);)?
-                $(($($params)*);)*
-            ] : $role $(| $other)*;
+                $(($($params)*) $(=> $lowering)? $(as $view)?;)*
+            ] : $role $(| $other)* $(=> $check $(($facts))?)?;
         )*);
     };
     (@validate $expected:tt) => {};
@@ -38,8 +38,8 @@ macro_rules! define_properties {
     (@registry $(
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)?
-        [$(($($params:tt)*);)*]
-        : $role:ident $(| $other:ident)*;
+        [$(($($params:tt)*) $(=> $lowering:ident)? $(as $view:ident)?;)*]
+        : $role:ident $(| $other:ident)* $(=> $check:ident $(($facts:ty))?)?;
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,21 +98,27 @@ macro_rules! define_properties {
                 tag: define_properties!(@name $kind $($tag)?),
                 kind: PropertyKind::$kind,
                 forms: &[$(&define_properties!(@form $($params)*)),*],
+                parameter_names: &[$(&define_properties!(@names $($params)*)),*],
+                lowerings: &[ $(define_properties!(@lowering $($lowering)?)),* ],
                 contract_kind: define_properties!(@role $role),
             }),*
         ];
+
+        safety_tags_macros::define_check_requests! {
+            $($kind [$(($($params)*) $(=> $lowering)? $(as $view)?;)*] $(=> $check $(($facts))?)?;)*
+        }
     };
     (@role Option) => { ContractKind::Option_ };
     (@role $role:ident) => { ContractKind::$role };
+    (@lowering index_access) => { Some(signature::FormLowering::IndexAccess) };
+    (@lowering) => { None };
     (@marker Unknown $docs:tt) => {};
-    // Address checks use PropertyKind::addr_predicate directly.
-    (@marker Null $docs:tt) => {};
-    (@marker NonNull $docs:tt) => {};
-    (@marker Align $docs:tt) => {};
     (@marker $kind:ident [$($docs:tt)*]) => {
         $($docs)*
         pub struct $kind;
     };
+    (@names $($p:ident: $arg:ident),+, ...) => { [$(stringify!($p)),+] };
+    (@names $($p:ident: $arg:ident $(= $n:literal)?),*) => { [$(stringify!($p)),*] };
     (@form $($p:ident: $arg:ident),+, ...) => {
         define_properties!(@form $($p: $arg),+)
     };

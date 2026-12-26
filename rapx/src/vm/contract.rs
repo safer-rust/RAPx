@@ -12,7 +12,7 @@ use rustc_middle::{
 use safety_tags::formula;
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
-use safety_tags::spec::{InBound, Init, Size, ValidString};
+use safety_tags::spec::{InBound, Init, NonOverlapArgs, Size, UnwrapArgs, ValidString};
 use safety_tags::strings::{CStrInput, Utf8Input};
 use z3::ast::{Ast, Bool, Int};
 
@@ -140,19 +140,12 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    pub(crate) fn unwrap_condition(
-        &self,
-        value: &VmValue<'tcx>,
-        property: &Property<'tcx>,
-    ) -> Option<Bool> {
-        let [_, PropertyArg::Ident(name)] = property.args() else {
-            return None;
-        };
+    pub(crate) fn unwrap_condition(&self, value: &VmValue<'tcx>, variant: &str) -> Option<Bool> {
         let def = value.ty.ty_adt_def().filter(|def| def.is_enum())?;
         let (index, _) = def
             .variants()
             .iter_enumerated()
-            .find(|(_, v)| v.name.as_str() == name.as_str())?;
+            .find(|(_, v)| v.name.as_str() == variant)?;
         let expected = self.variant_discriminant_term(value.ty, index)?;
         Some(safety_tags::spec::Unwrap::matches(
             self,
@@ -189,7 +182,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             Property::Atom(atom) if atom.kind == PropertyKind::Unwrap => {
                 let value = self.contract_target_value(property)?;
-                self.unwrap_condition(&value, property)
+                self.unwrap_condition(&value, UnwrapArgs::from_property(property)?.variant)
             }
             Property::Atom(atom) if atom.kind == PropertyKind::ValidNum => {
                 let [PropertyArg::Predicates(predicates)] = atom.args.as_slice() else {
@@ -1050,11 +1043,11 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Keep range facts about the current field values, including their variant guards.
     fn non_overlapping_pointer_ranges(&self, property: &Property<'tcx>) -> Option<Bool> {
-        let [
+        let pair = NonOverlapArgs::from_property(property)?.pointers()?;
+        let (
             PropertyArg::Expr(ContractExpr::Place(first)),
             PropertyArg::Expr(ContractExpr::Place(second)),
-            ..,
-        ] = property.args()
+        ) = (pair.left, pair.right)
         else {
             return None;
         };
@@ -1065,7 +1058,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let first = self.callsite_contract_place_value(&[], first)?;
         let second = self.callsite_contract_place_value(&[], second)?;
         let disjoint = self
-            .pointer_ranges_overlap(property, None, &first, &second)?
+            .pointer_ranges_overlap(pair, None, &first, &second)?
             .not();
         Some(Bool::and(&guards).implies(&disjoint))
     }

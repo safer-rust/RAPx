@@ -22,3 +22,15 @@ impl ValidTransmute {
         }
     }
 }
+
+pub struct ValidTransmuteEvidence {
+    pub identical: bool,
+    pub source: (Option<u64>, Bits),
+    pub destination: (Option<u64>, Bits),
+}
+
+impl<T: Copy + Eq, D, R> super::ValidTransmuteArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: ValidTransmuteEvidence) -> Option<bool> {
+        ValidTransmute::check(facts.identical, facts.source, facts.destination)
+    }
+}

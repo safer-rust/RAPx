@@ -2,20 +2,19 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{
-    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
-};
+use crate::contract::{ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocBoundFact, AllocId, AllocKind, VmExecutor, VmValue};
 use rustc_abi::VariantIdx;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand},
-    ty::{Ty, TyKind},
+    ty::{Region, Ty, TyKind},
 };
 use safety_tags::formula;
-use safety_tags::spec::{Allocated, NonOverlap};
+use safety_tags::spec::{Allocated, NonOverlap, PointerOperands};
 use z3::ast::{Ast, Bool, Int};
 
 impl safety_tags::predicate::AddressLogic for VmExecutor<'_> {
@@ -90,7 +89,15 @@ impl<'tcx> VmExecutor<'tcx> {
         args: &[Operand<'tcx>],
         property: &Property<'tcx>,
     ) -> Option<VmValue<'tcx>> {
-        match property.args().first()?.expr()? {
+        self.callsite_contract_target_expr(args, property.args().first()?.expr()?)
+    }
+
+    pub(crate) fn callsite_contract_target_expr(
+        &self,
+        args: &[Operand<'tcx>],
+        target: &ContractExpr<'tcx>,
+    ) -> Option<VmValue<'tcx>> {
+        match target {
             ContractExpr::IndexAccess { slice, .. } => match slice.as_ref() {
                 ContractExpr::Place(place) => self.callsite_contract_place_value(args, place),
                 _ => None,
@@ -157,24 +164,24 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Whether the two resolved pointer ranges of a `NonOverlap` atom overlap.
     pub(crate) fn pointer_ranges_overlap(
         &self,
-        property: &Property<'tcx>,
+        pair: PointerOperands<'_, Ty<'tcx>, DefId, Region<'tcx>>,
         query: Option<&QueryContext<'tcx>>,
         first: &VmValue<'tcx>,
         second: &VmValue<'tcx>,
     ) -> Option<Bool> {
-        let count = match property.args().get(3) {
+        let count = match pair.count {
             Some(arg) => match query {
-                Some(query) => self.eval_contract_tree(arg.expr()?, Some(query))?,
-                None => self.eval_contract_expr_simple(arg.expr()?)?,
+                Some(query) => self.eval_contract_tree(arg, Some(query))?,
+                None => self.eval_contract_expr_simple(arg)?,
             },
             None => self.int(1),
         };
         if count.simplify().as_u64() == Some(0) {
             return Some(Bool::from_bool(false));
         }
-        let elem_size = match property.args().get(2) {
-            Some(PropertyArg::Ty(ty)) => {
-                let ty = query.map_or(*ty, |query| self.instantiate_callsite_ty(query, *ty));
+        let elem_size = match pair.ty {
+            Some(ty) => {
+                let ty = query.map_or(ty, |query| self.instantiate_callsite_ty(query, ty));
                 self.contract_type_size(ty)?
             }
             None => {
@@ -186,9 +193,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 self.int(size)
             }
-            _ => return None,
         };
-        Some(NonOverlap::check_elements(self, &first.z3_term, &second.z3_term, &elem_size, &count).not())
+        Some(
+            NonOverlap::check_elements(self, &first.z3_term, &second.z3_term, &elem_size, &count)
+                .not(),
+        )
     }
 
     /// Resolve a bound place, including its enum payload, at a call site.
@@ -396,7 +405,7 @@ impl<'tcx> VmExecutor<'tcx> {
             else {
                 return false;
             };
-            let covered = Allocated::covers(self, start, size, address, bytes);
+            let covered = Allocated::check_subrange(self, start, size, address, bytes);
             solver.push();
             // A recorded byte range has nonnegative length, including when
             // its usize count is no longer a live local in this frame.

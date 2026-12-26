@@ -1,4 +1,4 @@
-use super::InBound;
+use super::{CheckHost, InBound, InBoundArgs};
 use crate::formula::Logic;
 
 /// A resolved slice index. Bounds are unsigned and ends are exclusive.
@@ -9,7 +9,59 @@ pub enum SliceSelection<I> {
     Range { start: I, end: Option<I> },
 }
 
+/// Resolved region required by a pointer `InBound` contract.
+pub struct InBoundPointerEvidence<I> {
+    pub base: I,
+    pub size: I,
+    pub pointer: I,
+    pub extent: I,
+    pub backward: bool,
+}
+
+/// Resolved selection required by a slice `InBound` contract.
+pub struct InBoundSliceEvidence<I> {
+    pub selection: SliceSelection<I>,
+    pub len: I,
+}
+
+/// Typed pointer access uses the same resolved region as a pointer access.
+pub type InBoundTypedPointerEvidence<I> = InBoundPointerEvidence<I>;
+
 impl InBound {
+    /// Checked when a host resolves the declared pointer or slice operands.
+    pub fn check_with<L: Logic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &InBoundArgs<'_, T, D, R>,
+    ) -> Option<L::Bool> {
+        Some(match args {
+            InBoundArgs::Pointer { .. } => {
+                let InBoundPointerEvidence {
+                    base,
+                    size,
+                    pointer,
+                    extent,
+                    backward,
+                } = host.resolve_in_bound_pointer(args)?;
+                Self::check_within(logic, &base, &size, &pointer, &extent, backward)
+            }
+            InBoundArgs::Slice { .. } => {
+                let InBoundSliceEvidence { selection, len } = host.resolve_in_bound_slice(args)?;
+                Self::check_slice(logic, &selection, &len)
+            }
+            InBoundArgs::TypedPointer { .. } => {
+                let InBoundTypedPointerEvidence {
+                    base,
+                    size,
+                    pointer,
+                    extent,
+                    backward,
+                } = host.resolve_in_bound_typed_pointer(args)?;
+                Self::check_within(logic, &base, &size, &pointer, &extent, backward)
+            }
+        })
+    }
+
     /// Checked when selecting one element from a slice or index array.
     /// Slice indices are unsigned.
     pub fn check_index<D: Logic>(d: &D, i: &D::Int, len: &D::Int) -> D::Bool {
@@ -44,7 +96,12 @@ impl InBound {
     }
 
     /// Checked when a scalar or inclusive selection must advance past its start.
-    pub fn check_nonempty_range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
+    pub fn check_nonempty_range<D: Logic>(
+        d: &D,
+        start: &D::Int,
+        end: &D::Int,
+        len: &D::Int,
+    ) -> D::Bool {
         d.less(start, end) & Self::check_prefix(d, end, len)
     }
 
@@ -72,7 +129,11 @@ impl InBound {
     }
 
     /// Checked when proving a slice access or assuming its contract in a callee.
-    pub fn check_slice<D: Logic>(d: &D, selection: &SliceSelection<D::Int>, len: &D::Int) -> D::Bool {
+    pub fn check_slice<D: Logic>(
+        d: &D,
+        selection: &SliceSelection<D::Int>,
+        len: &D::Int,
+    ) -> D::Bool {
         match selection {
             SliceSelection::Element(i) => Self::check_index(d, i, len),
             SliceSelection::Range {

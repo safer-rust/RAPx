@@ -11,7 +11,7 @@ use crate::analysis::dataflow::pointer_flow;
 use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::Property;
+use crate::contract::ContractExpr;
 use crate::def_ids::{diagnostic_api, lang_api, type_ids};
 use crate::util::def_use::PlaceKey;
 use crate::util::mir_utils;
@@ -419,7 +419,7 @@ fn escaped_parameter_origin<'tcx>(
 pub(crate) fn check_alias_vm<'tcx>(
     vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
-    property: &Property<'tcx>,
+    target: &ContractExpr<'tcx>,
 ) -> VmAliasResult {
     let nonnull_ref = query
         .callee
@@ -435,7 +435,7 @@ pub(crate) fn check_alias_vm<'tcx>(
     let write_access =
         if query.is_mut_ref || nonnull_ref == Some(Mutability::Mut) || slice_len.is_some() {
             vm_state
-                .callsite_contract_target_value(&query.args, property)
+                .callsite_contract_target_expr(&query.args, target)
                 .map_or(Some(true), |pointer| {
                     vm_state.permits_write(&pointer, slice_len.as_ref(), query.caller)
                 })
@@ -447,7 +447,7 @@ pub(crate) fn check_alias_vm<'tcx>(
             "&mut through a shared reference writes immutable data".into(),
         );
     }
-    match check_alias_exclusivity(vm_state, query, property, nonnull_ref) {
+    match check_alias_exclusivity(vm_state, query, target, nonnull_ref) {
         VmAliasResult::Proved if write_access.is_none() => VmAliasResult::Unknown,
         result => result,
     }
@@ -456,7 +456,7 @@ pub(crate) fn check_alias_vm<'tcx>(
 fn check_alias_exclusivity<'tcx>(
     vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
-    property: &Property<'tcx>,
+    target: &ContractExpr<'tcx>,
     nonnull_ref: Option<Mutability>,
 ) -> VmAliasResult {
     let callee = match query.callee {
@@ -743,7 +743,7 @@ fn check_alias_exclusivity<'tcx>(
                     "escaping `&mut` derived from a raw pointer without borrow information".into(),
                 );
             }
-            return check_nonnull_shared_return(vm_state, query, property)
+            return check_nonnull_shared_return(vm_state, query, target)
                 .unwrap_or(VmAliasResult::Unknown);
         }
         return VmAliasResult::Proved;
@@ -797,9 +797,9 @@ fn check_alias_exclusivity<'tcx>(
 fn check_nonnull_shared_return<'tcx>(
     vm_state: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
-    property: &Property<'tcx>,
+    target: &ContractExpr<'tcx>,
 ) -> Option<VmAliasResult> {
-    let pointer = vm_state.callsite_contract_target_value(&query.args, property)?;
+    let pointer = vm_state.callsite_contract_target_expr(&query.args, target)?;
     let source = vm_state.source_param(&pointer)?;
     let input = vm_state.local_value(source)?;
     let provenance = pointer.provenance.as_ref()?;

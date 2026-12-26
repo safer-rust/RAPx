@@ -40,3 +40,22 @@ impl ValidString {
         crate::strings::valid_utf8(d, bytes)
     }
 }
+
+/// Complete byte sequence in iteration or address order.
+pub struct ValidStringEvidence<I> {
+    pub bytes: Vec<I>,
+}
+
+impl ValidString {
+    pub fn check_with<L: ByteLogic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &super::ValidStringArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: Clone + std::ops::Not<Output = L::Bool>,
+    {
+        let e = host.resolve_valid_string(args)?;
+        Some(Self::valid(logic, &e.bytes))
+    }
+}

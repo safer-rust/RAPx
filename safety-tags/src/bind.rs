@@ -153,31 +153,30 @@ pub fn primitive<T: Copy, D: Copy, R: Copy>(
     slice_index: impl FnOnce(&Expr, &Expr) -> Option<PropertyArg<T, D, R>>,
 ) -> Result<Property<T, D, R>, spec::FormError> {
     let form = spec.select_call(exprs, accepts)?;
+    let form_index = spec
+        .forms
+        .iter()
+        .position(|candidate| std::ptr::eq(*candidate, form))
+        .ok_or(spec::FormError::NoMatch)?;
     let args = if spec.kind == PropertyKind::ValidNum {
         let predicates = scope
             .predicates(exprs)
             .filter(|p| !p.is_empty())
             .ok_or(spec::FormError::NoMatch)?;
         vec![PropertyArg::Predicates(predicates)]
-    } else if spec.kind == PropertyKind::InBound
-        && let Some((slice, index)) = slice_operands(form, exprs)
-    {
+    } else if spec.lowerings[form_index] == Some(spec::FormLowering::IndexAccess) {
+        let [slice, index] = exprs else {
+            return Err(spec::FormError::NoMatch);
+        };
         vec![slice_index(slice, index).ok_or(spec::FormError::NoMatch)?]
     } else {
         bind_positional(spec, form, exprs, resolve).ok_or(spec::FormError::NoMatch)?
     };
-    Ok(tagged_atom(spec, spec.kind, args))
-}
-
-/// Only the selected two-operand form denotes a slice index.
-fn slice_operands<'a>(
-    form: &[spec::ArgKind],
-    args: &'a [Expr],
-) -> Option<(&'a Expr, &'a Expr)> {
-    match (form, args) {
-        ([spec::ArgKind::Target, spec::ArgKind::Expr], [slice, index]) => Some((slice, index)),
-        _ => None,
+    let mut property = tagged_atom(spec, spec.kind, args);
+    if let Property::Atom(atom) = &mut property {
+        atom.declared_form = Some(form_index);
     }
+    Ok(property)
 }
 
 fn tagged_atom<T: Copy, D: Copy, R: Copy>(

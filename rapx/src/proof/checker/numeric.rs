@@ -11,7 +11,7 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::Operand;
-use safety_tags::spec::ValidNum;
+use safety_tags::spec::{UnwrapArgs, ValidNum};
 use z3::{
     SatResult, Solver, Tactic,
     ast::{Ast, Bool, Int},
@@ -27,10 +27,10 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(matches) = self
-            .target_value(vm, query, property)
-            .and_then(|v| vm.unwrap_condition(&v, property))
-        else {
+        let Some(matches) = UnwrapArgs::from_property(property).and_then(|args| {
+            let value = vm.callsite_contract_target_expr(&query.args, args.value.expr()?)?;
+            vm.unwrap_condition(&value, args.variant)
+        }) else {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         };
         let solver = Solver::new();
@@ -130,7 +130,8 @@ impl PropertyChecker {
         for bound in vm_state.size_upper_bounds() {
             solver.assert(&bound);
         }
-        if let Some(PropertyArg::Predicates(predicates)) = property.args().first() {
+        if let Some(args) = safety_tags::spec::ValidNumArgs::from_property(property) {
+            let predicates = args.condition;
             if self.all_predicates_are_slice_size_invariant(vm_state, query, predicates) {
                 return CheckResult::ProvedByRule;
             }

@@ -28,3 +28,25 @@ impl NoPadding {
         }
     }
 }
+
+pub enum NoPaddingEvidence {
+    Scalar,
+    Fields {
+        size: Option<u64>,
+        fields: Vec<(Option<u64>, Option<bool>)>,
+    },
+    Array {
+        len: Option<u64>,
+        element: Option<bool>,
+    },
+}
+
+impl<T: Copy + Eq, D, R> super::NoPaddingArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: NoPaddingEvidence) -> Option<bool> {
+        match facts {
+            NoPaddingEvidence::Scalar => Some(true),
+            NoPaddingEvidence::Fields { size, fields } => NoPadding::check_fields(size, fields),
+            NoPaddingEvidence::Array { len, element } => NoPadding::check_array(len, || element),
+        }
+    }
+}

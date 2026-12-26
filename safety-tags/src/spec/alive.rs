@@ -1,6 +1,51 @@
-use super::Alive;
+use super::{Alive, AliveArgs, CheckHost};
+use crate::formula::Logic;
+
+pub enum StorageEvidence<I> {
+    Known(bool),
+    /// A live allocation conditional on successful allocation of its base.
+    LiveIfNonNull(I),
+    Unknown,
+}
+
+pub struct AliveEvidence<I> {
+    pub dangling: bool,
+    pub storage: StorageEvidence<I>,
+    /// Whether the source outlives the requested lifetime, if established.
+    pub outlives: Option<bool>,
+}
 
 impl Alive {
+    /// Checked at use. An explicit lifetime adds an independent obligation.
+    pub fn check_with<L: Logic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &AliveArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: std::ops::Not<Output = L::Bool>,
+    {
+        let evidence = host.resolve_alive(args)?;
+        let lifetime = if args.lifetime.is_some() {
+            evidence.outlives
+        } else {
+            Some(true)
+        };
+        let live = match &evidence.storage {
+            StorageEvidence::Known(live) => Some(*live),
+            StorageEvidence::LiveIfNonNull(_) => Some(true),
+            StorageEvidence::Unknown => None,
+        };
+        match (Self::check(evidence.dangling, live), lifetime) {
+            (Some(false), _) | (_, Some(false)) => Some(!logic.truth()),
+            (Some(true), Some(true)) => Some(match evidence.storage {
+                StorageEvidence::LiveIfNonNull(base) => !logic.equal(&base, &logic.zero()),
+                _ => logic.truth(),
+            }),
+            _ => None,
+        }
+    }
+
     /// Current storage liveness for `Alive(p)`. A known dangling pointer fails
     /// even without allocation evidence. Unknown storage stays unknown.
     pub fn check(dangling: bool, storage_live: Option<bool>) -> Option<bool> {

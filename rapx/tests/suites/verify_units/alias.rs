@@ -396,12 +396,14 @@ fn alias_unsound_07() {
     assert_unproved(&output, "make_mut_slice", "Alias");
 }
 
-// `&*p` on a one-past-end pointer: the raw-ptr-deref checkpoint checks
-// `NonNull + Allocated + InBound`, so the out-of-bounds deref is rejected via
-// `InBound | Failed` (the pointer has provenance, so `Allocated` holds, but the
-// one-past-end access exceeds the allocation).
-unsound_tests! {
-    alias_unsound_22: "verify_units/alias/alias_unsound_22" => "unsound_oob_deref_missing_validptr" => "InBound",
+#[test]
+fn alias_unsound_22() {
+    let output = run_with_args("verify_units/alias/alias_unsound_22", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(
+        &output,
+        "unsound_oob_deref_missing_validptr",
+        &["InBound", "Allocated"],
+    );
 }
 
 #[test]

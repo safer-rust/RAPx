@@ -2,7 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{Property, PropertyArg};
+use crate::contract::Property;
 use rustc_middle::ty::{GenericArgKind, Ty, TyKind};
 
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -19,12 +19,11 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         use safety_tags::{layout::Bits, spec::ValidTransmute};
-        let (Some(src), Some(dst)) = (property.try_type_arg_at(0), property.try_type_arg_at(1))
-        else {
+        let Some(args) = safety_tags::spec::ValidTransmuteArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let src = vm_state.instantiate_callsite_ty(query, src);
-        let dst = vm_state.instantiate_callsite_ty(query, dst);
+        let src = vm_state.instantiate_callsite_ty(query, args.from);
+        let dst = vm_state.instantiate_callsite_ty(query, args.to);
         let layout = |ty: Ty<'tcx>| {
             let bits = match ty.kind_ref() {
                 TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => Bits::Any,
@@ -42,15 +41,10 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let ty = match property.args().first() {
-            Some(PropertyArg::Ty(ty)) => *ty,
-            _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
+        let Some(args) = safety_tags::spec::TraitArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let trait_name = match property.args().get(1) {
-            Some(PropertyArg::Ident(name)) => name.as_str(),
-            _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
-        };
-
+        let (ty, trait_name) = (args.t, args.bound);
         let tcx = vm_state.tcx;
 
         let env = crate::compat::typing_env_post_analysis(tcx, query.caller);
@@ -78,10 +72,11 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let src = property.try_type_arg_at(0);
-        let dst = property.try_type_arg_at(1);
-        let src = src.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
-        let dst = dst.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
+        let Some(args) = safety_tags::spec::SubsliceTransmuteArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let src = vm_state.instantiate_callsite_ty(query, args.from);
+        let dst = vm_state.instantiate_callsite_ty(query, args.to);
         // A `SubsliceTransmute([T], [U])` contract declared by the caller licenses
         // the receiver slice's data allocation to be re-interpreted as `U`.  The
         // license is anchored to that allocation (`subslice_transmute_to`), so find
@@ -97,8 +92,8 @@ impl PropertyChecker {
             _ => ty,
         };
         CheckResult::from_evidence(safety_tags::spec::SubsliceTransmute::check(
-            src.map(element),
-            dst.map(element),
+            Some(element(src)),
+            Some(element(dst)),
             licensed,
             |s, d| {
                 Self::is_simd_vector(*d)

@@ -1,5 +1,6 @@
 //! Resolve positional signatures before the verifier binds operands.
 use super::{PropertyKind, SPECS};
+use crate::ir::{ContractExpr, Property, PropertyArg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContractKind {
@@ -17,6 +18,11 @@ pub enum ArgKind {
     Ident,
     Lifetime,
     Bool(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormLowering {
+    IndexAccess,
 }
 
 /// Accept a boolean literal or a named flag matching the declared parameter.
@@ -43,6 +49,10 @@ pub struct PropertySpec {
     pub kind: PropertyKind,
     /// Accepted argument shapes (authoritative for positional builds only).
     pub forms: &'static [&'static [ArgKind]],
+    /// Source names for each argument in the corresponding form.
+    pub parameter_names: &'static [&'static [&'static str]],
+    /// IR encoding used by a form that combines source operands.
+    pub lowerings: &'static [Option<FormLowering>],
     /// Default contract kind for all overloads.
     pub contract_kind: ContractKind,
 }
@@ -54,6 +64,66 @@ pub enum FormError {
 }
 
 impl PropertySpec {
+    /// Default for a named operand, shared across overloads that declare it.
+    pub fn default_for(&self, name: &str) -> Option<u64> {
+        self.forms.iter().enumerate().find_map(|(i, form)| {
+            let (index, value) = self.kind.default_expr(form)?;
+            (self.parameter_names[i].get(index).copied() == Some(name)).then_some(value)
+        })
+    }
+
+    /// Bind an atomic IR property to the parameter names in its declaration.
+    pub fn bind_args<'a, T, D, R>(
+        &'static self,
+        property: &'a Property<T, D, R>,
+    ) -> Option<NamedPropertyArgs<'a, T, D, R>> {
+        let Property::Atom(atom) = property else {
+            return None;
+        };
+        if atom.kind != self.kind {
+            return None;
+        }
+        let accepts_form = |index: usize, form: &&'static [ArgKind]| {
+            if self.lowerings[index] == Some(FormLowering::IndexAccess) {
+                return matches!(atom.args.as_slice(), [arg]
+                    if matches!(arg.expr(), Some(ContractExpr::IndexAccess { .. })));
+            }
+            if self.kind == PropertyKind::ValidNum {
+                return matches!(atom.args.as_slice(), [PropertyArg::Predicates(items)] if !items.is_empty());
+            }
+            self.roles(form, atom.args.len())
+                .is_some_and(|roles| roles.zip(&atom.args).all(|(role, arg)| role.accepts(arg)))
+        };
+        let form_index = match atom.declared_form {
+            Some(index)
+                if self
+                    .forms
+                    .get(index)
+                    .is_some_and(|form| accepts_form(index, form)) =>
+            {
+                index
+            }
+            Some(_) => return None,
+            None => {
+                let mut matches = self
+                    .forms
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, form)| accepts_form(*i, form));
+                let (index, _) = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                index
+            }
+        };
+        Some(NamedPropertyArgs {
+            spec: self,
+            form_index,
+            args: &atom.args,
+        })
+    }
+
     /// Expand a declaration to the actual argument roles without allocating.
     /// A variadic signature includes its first required occurrence.
     pub fn roles(
@@ -135,6 +205,130 @@ impl PropertySpec {
             return Err(FormError::Ambiguous);
         }
         Ok(form)
+    }
+}
+
+impl ArgKind {
+    fn accepts<T, D, R>(self, arg: &PropertyArg<T, D, R>) -> bool {
+        match self {
+            Self::Target | Self::Expr => arg.expr().is_some(),
+            Self::Ty => matches!(arg, PropertyArg::Ty(_)),
+            Self::Ident => matches!(arg, PropertyArg::Ident(_)),
+            Self::Lifetime => matches!(arg, PropertyArg::Region(_) | PropertyArg::Ident(_)),
+            Self::Bool(name) => matches!(arg, PropertyArg::Bool(actual, _) if *actual == name),
+        }
+    }
+}
+
+/// A lifetime name may remain unresolved until the host binds the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifetimeArg<'a, R> {
+    Region(&'a R),
+    Named(&'a str),
+}
+
+/// Declaration names paired with the resolved operands of one atomic property.
+pub struct NamedPropertyArgs<'a, T, D, R> {
+    spec: &'static PropertySpec,
+    form_index: usize,
+    args: &'a [PropertyArg<T, D, R>],
+}
+
+impl<'a, T, D, R> NamedPropertyArgs<'a, T, D, R> {
+    pub fn form_index(&self) -> usize {
+        self.form_index
+    }
+
+    pub fn get(&self, name: &str) -> Option<&'a PropertyArg<T, D, R>> {
+        if self.spec.lowerings[self.form_index].is_some() {
+            return None;
+        }
+        let form = self.spec.forms[self.form_index];
+        let names = self.spec.parameter_names[self.form_index];
+        let index = names.iter().position(|candidate| *candidate == name)?;
+        let index = if self.args.len() < form.len() {
+            let (omitted, _) = self.spec.kind.default_expr(form)?;
+            if index == omitted {
+                return None;
+            }
+            index - usize::from(index > omitted)
+        } else {
+            index
+        };
+        self.args.get(index)
+    }
+
+    pub fn expr(&self, name: &str) -> Option<&'a ContractExpr<T, D>> {
+        if self.spec.lowerings[self.form_index] == Some(FormLowering::IndexAccess) {
+            let [arg] = self.args else { return None };
+            let ContractExpr::IndexAccess { slice, index } = arg.expr()? else {
+                return None;
+            };
+            let names = self.spec.parameter_names[self.form_index];
+            return match names.iter().position(|candidate| *candidate == name)? {
+                0 => Some(slice),
+                1 => Some(index),
+                _ => None,
+            };
+        }
+        self.get(name)?.expr()
+    }
+
+    pub fn ty(&self, name: &str) -> Option<&'a T> {
+        match self.get(name)? {
+            PropertyArg::Ty(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    pub fn boolean(&self, name: &str) -> Option<bool> {
+        match self.get(name)? {
+            PropertyArg::Bool(_, value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn predicates(&self, name: &str) -> Option<&'a [crate::ir::NumericPredicate<T, D>]> {
+        match self.get(name)? {
+            PropertyArg::Predicates(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn idents(&self, name: &str) -> Option<Vec<&'a str>> {
+        let form = self.spec.forms[self.form_index];
+        if !self.spec.kind.is_variadic(form)
+            || self.spec.parameter_names[self.form_index].last().copied()? != name
+        {
+            return None;
+        }
+        self.args
+            .get(form.len().checked_sub(1)?..)?
+            .iter()
+            .map(|arg| match arg {
+                PropertyArg::Ident(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn lifetime(&self, name: &str) -> Option<LifetimeArg<'a, R>> {
+        match self.get(name)? {
+            PropertyArg::Region(region) => Some(LifetimeArg::Region(region)),
+            PropertyArg::Ident(name) => Some(LifetimeArg::Named(name)),
+            _ => None,
+        }
+    }
+
+    pub fn ident(&self, name: &str) -> Option<&'a str> {
+        match self.get(name)? {
+            PropertyArg::Ident(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn default_expr(&self, name: &str) -> Option<u64> {
+        self.spec.default_for(name)
     }
 }
 

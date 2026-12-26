@@ -1,5 +1,6 @@
 //! Shared contract tree. The host supplies type (T), definition (D) and region (R) handles.
 use crate::{ContractKind, PropertyKind};
+use std::hash::{Hash, Hasher};
 
 mod clause;
 mod render;
@@ -229,13 +230,35 @@ pub enum Property<T, D, R> {
     Or(OrProperty<T, D, R>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct AtomProperty<T, D, R> {
     pub kind: PropertyKind,
     pub args: Vec<PropertyArg<T, D, R>>,
+    /// Index of the selected source signature, when this atom came from a declared call.
+    pub declared_form: Option<usize>,
     pub contract_kind: ContractKind,
     /// Display metadata when this property was expanded from a compound property.
     pub origin: Option<ContractOrigin>,
+}
+
+impl<T: PartialEq, D: PartialEq, R: PartialEq> PartialEq for AtomProperty<T, D, R> {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.args == other.args
+            && self.contract_kind == other.contract_kind
+            && self.origin == other.origin
+    }
+}
+
+impl<T: Eq, D: Eq, R: Eq> Eq for AtomProperty<T, D, R> {}
+
+impl<T: Hash, D: Hash, R: Hash> Hash for AtomProperty<T, D, R> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.kind.hash(state);
+        self.args.hash(state);
+        self.contract_kind.hash(state);
+        self.origin.hash(state);
+    }
 }
 
 /// A conjunction: every [`conjuncts`](Self::conjuncts) member must hold.
@@ -260,6 +283,7 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
         Self::Atom(AtomProperty {
             kind,
             args,
+            declared_form: None,
             contract_kind: ContractKind::Precond,
             origin: None,
         })
@@ -488,19 +512,14 @@ impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
 
     /// Extract the result, slice and index without discarding field projections.
     pub fn slice_offset_operands(&self) -> Option<(PlaceBase, PlaceBase, SliceOffsetIndex)> {
-        if self.kind() != Some(PropertyKind::SliceOffset) {
-            return None;
-        }
-        let [dest, base, index] = self.args() else {
-            return None;
-        };
-        let index = match index.expr()? {
+        let args = crate::spec::SliceOffsetArgs::from_property(self)?;
+        let index = match args.index.expr()? {
             ContractExpr::Const(value) => SliceOffsetIndex::Literal(*value),
             expr => SliceOffsetIndex::Place(expr.direct_base()?),
         };
         Some((
-            dest.expr()?.direct_base()?,
-            base.expr()?.direct_base()?,
+            args.result.expr()?.direct_base()?,
+            args.slice.expr()?.direct_base()?,
             index,
         ))
     }

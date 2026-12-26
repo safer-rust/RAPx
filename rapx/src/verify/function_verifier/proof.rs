@@ -1039,6 +1039,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 Property::Atom(AtomProperty {
                     kind: atom.kind,
                     args: new_args,
+                    declared_form: atom.declared_form,
                     contract_kind: atom.contract_kind,
                     origin: None,
                 })

@@ -82,7 +82,7 @@ impl ValidCString {
             }
             Payload(size) => {
                 let n = requested.length()?;
-                implies(Allocated::covers(d, base, size, start, n))
+                implies(Allocated::check_subrange(d, base, size, start, n))
                     .then_some(matches!(requested, Payload(_)))
             }
             Exact(size) => {
@@ -102,6 +102,45 @@ impl ValidCString {
                     implies(!condition).then_some(false)
                 }
             }
+        }
+    }
+}
+
+/// All requested bytes, or a readable prefix ending at the first NUL.
+/// Return no evidence for an incomplete scan.
+pub struct ValidCStringEvidence<I> {
+    pub bytes: Vec<I>,
+}
+
+impl ValidCString {
+    pub fn check_with<L: Logic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &super::ValidCStringArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: std::ops::Not<Output = L::Bool>,
+    {
+        let e = host.resolve_valid_c_string(args)?;
+        let mode = args.input(|_| Some(()))?.mode();
+        Some(mode.condition(
+            e.bytes.iter().map(|v| logic.equal(v, &logic.zero())),
+            !logic.truth(),
+        ))
+    }
+}
+
+impl<T, D, R> super::ValidCStringArgs<'_, T, D, R> {
+    /// An explicit length must resolve before selecting a bounded check.
+    pub fn input<N>(
+        &self,
+        length: impl FnOnce(&crate::ir::ContractExpr<T, D>) -> Option<N>,
+    ) -> Option<CStrInput<N>> {
+        match (self.n, self.with_nul) {
+            (None, None) => Some(CStrInput::Prefix),
+            (Some(n), Some(false)) => Some(CStrInput::Payload(length(n)?)),
+            (Some(n), _) => Some(CStrInput::Exact(length(n)?)),
+            _ => None,
         }
     }
 }

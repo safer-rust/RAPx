@@ -1,30 +1,66 @@
-use super::{Allocated, InBound};
+use super::{Allocated, AllocatedArgs, CheckHost, InBound};
 use crate::formula::Logic;
 
+/// Facts a host resolves from the source operands of an `Allocated` contract.
+pub struct AllocatedEvidence<I> {
+    pub storage_accepted: bool,
+    pub base: I,
+    pub size: I,
+    pub address: I,
+    pub access_bytes: I,
+}
+
 impl Allocated {
-    /// Checked before proving spatial coverage. A parameter or a consumed
-    /// `MaybeUninit` slot can supply independent storage evidence.
+    /// Checked when a host has resolved the declared operands to allocation facts.
+    pub fn check_with<L: Logic, T, D, R, H: CheckHost<T, D, R, L::Int>>(
+        logic: &L,
+        host: &H,
+        args: &AllocatedArgs<'_, T, D, R>,
+    ) -> Option<L::Bool>
+    where
+        L::Bool: std::ops::Not<Output = L::Bool>,
+    {
+        let evidence = host.resolve_allocated(args)?;
+        if !evidence.storage_accepted {
+            return Some(!logic.truth());
+        }
+        Some(Self::check_subrange(
+            logic,
+            &evidence.base,
+            &evidence.size,
+            &evidence.address,
+            &evidence.access_bytes,
+        ))
+    }
+
+    /// Check storage evidence before checking the access range. A parameter
+    /// or a consumed `MaybeUninit` slot can supply independent evidence.
     pub fn check_storage(
-        live: bool,
-        maybe_uninit: impl FnOnce() -> bool,
-        parameter_origin: impl FnOnce() -> bool,
+        storage_live: bool,
+        is_maybe_uninit_slot: impl FnOnce() -> bool,
+        has_parameter_origin: impl FnOnce() -> bool,
     ) -> bool {
-        live || maybe_uninit() || parameter_origin()
+        storage_live || is_maybe_uninit_slot() || has_parameter_origin()
     }
 
-    /// Check a recorded subrange independently of storage lifetime.
-    pub fn covers<D: Logic>(
-        d: &D,
-        base: &D::Int,
-        size: &D::Int,
-        p: &D::Int,
-        bytes: &D::Int,
+    /// Check that the access fits within a known range. Use the same unit
+    /// for both starts and lengths, such as bytes or element indices.
+    pub fn check_subrange<D: Logic>(
+        logic: &D,
+        range_start: &D::Int,
+        range_len: &D::Int,
+        access_start: &D::Int,
+        access_len: &D::Int,
     ) -> D::Bool {
-        d.at_most(&d.zero(), bytes) & InBound::check_forward(d, base, &d.add(base, size), p, bytes)
+        let range_end = logic.add(range_start, range_len);
+        logic.at_most(&logic.zero(), access_len)
+            & InBound::check_forward(logic, range_start, &range_end, access_start, access_len)
     }
 
-    /// Concrete offset form of [Self::covers]. An overflowing endpoint cannot fit.
-    pub fn check_extent(size: u64, offset: u64, bytes: u64) -> bool {
-        offset.checked_add(bytes).is_some_and(|end| end <= size)
+    /// Check a concrete byte offset from the allocation base. Overflow fails.
+    pub fn check_offset_range(allocation_bytes: u64, offset_bytes: u64, access_bytes: u64) -> bool {
+        offset_bytes
+            .checked_add(access_bytes)
+            .is_some_and(|end| end <= allocation_bytes)
     }
 }

@@ -17,3 +17,15 @@ impl NoRawPtr {
         ContainNoType::check(raw_pointer)
     }
 }
+
+impl<T: Copy + Eq, D, R> super::ContainNoTypeArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: Contains) -> Option<bool> {
+        ContainNoType::check(facts)
+    }
+}
+
+impl<T: Copy + Eq, D, R> super::NoRawPtrArgs<'_, T, D, R> {
+    pub(super) fn check_facts(&self, facts: Contains) -> Option<bool> {
+        NoRawPtr::check(facts)
+    }
+}
