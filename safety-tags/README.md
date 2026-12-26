@@ -360,6 +360,20 @@ comparisons.
 Treat `None` as unresolved. A symbolic condition still needs to be proved
 under the applicable entry premises and current path constraints.
 
+#### Checking a range contract
+
+The [range host](examples/range_contract/mod.rs) reads the postcondition of
+`GetDisjointMutIndex::is_in_bounds` from the standard library contract database.
+It supplies the endpoints of `self`, the slice length and the boolean return value.
+[Rendering the formula](examples/range_contract/logic.rs) produces a Rust expression.
+
+The [Kani example](examples/kani_range.rs) checks the generated condition
+against the actual `Range<usize>` implementation in Kani's toolchain using
+`get_disjoint_mut_helpers`. A second proof checks the formula for arbitrary
+return values. Run `safety-tags/tests/range_contract.sh` to reproduce CI.
+
+#### Evidence by declaration
+
 | Declaration | Host method | Evidence |
 | --- | --- | --- |
 | `Alias(p)` | `resolve_alias` | Read, copy, ownership transfer or live borrow evidence |

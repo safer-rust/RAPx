@@ -17,6 +17,24 @@ jobs:
     - name: Test contract syntax on stable Rust
       run: cargo +stable test --locked -p safety-tags -p safety-tags-macros -p safety-tags-syntax
 
+  kani:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Kani
+      run: |
+        cd "$RUNNER_TEMP"
+        rustup toolchain install beta-2026-12-22 --profile minimal --no-self-update
+        kani=kani-0.69.0
+        curl -fsSL --retry 3 "https://github.com/model-checking/kani/releases/download/$kani/$kani-x86_64-unknown-linux-gnu.tar.gz" -o kani.tar.gz
+        echo '1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35  kani.tar.gz' | sha256sum --check
+        tar -xzf kani.tar.gz
+        ln -s "$(rustc +beta-2026-12-22 --print sysroot)" "$kani/toolchain"
+        ln -s kani-driver "$kani/bin/kani"
+        echo "$PWD/$kani/bin" >> "$GITHUB_PATH"
+    - name: Verify IndexInBound with Kani
+      run: safety-tags/tests/range_contract.sh
+
   latest:
     runs-on: ubuntu-26.04
     steps:
