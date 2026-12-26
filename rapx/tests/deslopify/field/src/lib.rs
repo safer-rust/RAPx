@@ -87,3 +87,39 @@ struct PinMarker {
 struct StableLayout {
     unused: usize,
 }
+
+struct Session<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    stale: u32,
+}
+
+fn start_session(lock: &std::sync::Mutex<()>) -> Session<'_> {
+    Session {
+        _guard: lock.lock().unwrap(),
+        stale: 0,
+    }
+}
+
+struct OwnedData {
+    label: String,
+    bytes: Vec<u8>,
+    nested: Option<Box<Vec<String>>>,
+}
+
+mod custom {
+    pub struct Vec;
+    impl Drop for Vec {
+        fn drop(&mut self) {}
+    }
+}
+
+struct Resources<'a, T> {
+    guard: std::sync::MutexGuard<'a, ()>,
+    guards: Option<Box<Vec<std::sync::MutexGuard<'a, ()>>>>,
+    owner: std::sync::Arc<u8>,
+    owners: Vec<std::rc::Rc<u8>>,
+    user_defined: custom::Vec,
+    unknown: Vec<T>,
+    allocated_vec: Vec<u8, std::alloc::System>,
+    allocated_box: Box<u8, std::alloc::System>,
+}
