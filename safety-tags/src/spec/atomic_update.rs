@@ -1,6 +1,8 @@
 use super::{AtomicUpdate, Contains, RefSend};
 
 impl AtomicUpdate {
+    // TODO: Model synchronization and ordering; this only distinguishes atomic
+    // updates from plain writes.
     /// An unrelated atomic operation cannot protect a plain write.
     pub fn check(
         unsynchronized: Contains,
