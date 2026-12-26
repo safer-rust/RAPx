@@ -31,14 +31,24 @@ impl ValidCString {
         length: impl FnOnce(&A) -> Option<N>,
         flag: impl FnOnce(&A) -> Option<bool>,
     ) -> Option<CStrInput<N>> {
-        match args {
-            [_] => Some(CStrInput::Prefix),
-            [_, n] => Some(CStrInput::Exact(length(n)?)),
-            [_, n, with_nul] => Some(if flag(with_nul)? {
-                CStrInput::Exact(length(n)?)
-            } else {
-                CStrInput::Payload(length(n)?)
-            }),
+        let (n, with_nul) = match args {
+            [_] => (None, None),
+            [_, n] => (Some(n), None),
+            [_, n, with_nul] => (Some(n), Some(flag(with_nul)?)),
+            _ => return None,
+        };
+        Self::resolve_input(n, with_nul, length)
+    }
+
+    fn resolve_input<A, N>(
+        n: Option<&A>,
+        with_nul: Option<bool>,
+        length: impl FnOnce(&A) -> Option<N>,
+    ) -> Option<CStrInput<N>> {
+        match (n, with_nul) {
+            (None, None) => Some(CStrInput::Prefix),
+            (Some(n), Some(false)) => Some(CStrInput::Payload(length(n)?)),
+            (Some(n), _) => Some(CStrInput::Exact(length(n)?)),
             _ => None,
         }
     }
@@ -136,11 +146,6 @@ impl<T, D, R> super::ValidCStringArgs<'_, T, D, R> {
         &self,
         length: impl FnOnce(&crate::ir::ContractExpr<T, D>) -> Option<N>,
     ) -> Option<CStrInput<N>> {
-        match (self.n, self.with_nul) {
-            (None, None) => Some(CStrInput::Prefix),
-            (Some(n), Some(false)) => Some(CStrInput::Payload(length(n)?)),
-            (Some(n), _) => Some(CStrInput::Exact(length(n)?)),
-            _ => None,
-        }
+        ValidCString::resolve_input(self.n, self.with_nul, length)
     }
 }

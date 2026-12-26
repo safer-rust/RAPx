@@ -75,14 +75,8 @@ impl PropertyChecker {
         let Some(args) = safety_tags::spec::ValidStringArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let input = match args.n {
-            None => Utf8Input::Iterator,
-            Some(n) => {
-                let Some(count) = self.resolve_operand_term(vm_state, query, n) else {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                };
-                Utf8Input::Bytes(count)
-            }
+        let Some(input) = args.input(|n| self.resolve_operand_term(vm_state, query, n)) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if let Utf8Input::Bytes(count) = &input
             && vm_state.path_implies(&count.eq(vm_state.int(0)))

@@ -17,11 +17,15 @@ impl Size {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        Some(match host.resolve_size(args)? {
-            SizeEvidence::Bytes { actual, expected } => Self::bytes(logic, &actual, &expected),
-            SizeEvidence::Keyword(true) => logic.truth(),
-            SizeEvidence::Keyword(false) => !logic.truth(),
-        })
+        match (args, host.resolve_size(args)?) {
+            (SizeArgs::Bytes { .. }, SizeEvidence::Bytes { actual, expected }) => {
+                Some(Self::bytes(logic, &actual, &expected))
+            }
+            (SizeArgs::Sizedness { .. }, SizeEvidence::Keyword(holds)) => {
+                Some(if holds { logic.truth() } else { !logic.truth() })
+            }
+            _ => None,
+        }
     }
 
     /// Checked when a contract specifies an exact size in bytes.

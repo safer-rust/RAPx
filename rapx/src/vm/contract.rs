@@ -12,7 +12,10 @@ use rustc_middle::{
 use safety_tags::formula;
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
-use safety_tags::spec::{InBound, Init, NonOverlapArgs, Size, UnwrapArgs, ValidString};
+use safety_tags::spec::{
+    InBound, Init, NonOverlapArgs, Size, SizeArgs, UnwrapArgs, ValidCStringArgs, ValidNum,
+    ValidNumArgs, ValidStringArgs,
+};
 use safety_tags::strings::{CStrInput, Utf8Input};
 use z3::ast::{Ast, Bool, Int};
 
@@ -185,21 +188,26 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.unwrap_condition(&value, UnwrapArgs::from_property(property)?.variant)
             }
             Property::Atom(atom) if atom.kind == PropertyKind::ValidNum => {
-                let [PropertyArg::Predicates(predicates)] = atom.args.as_slice() else {
-                    return None;
-                };
-                let terms = predicates
+                let terms = ValidNumArgs::from_property(property)?
+                    .condition
                     .iter()
                     .map(|p| self.eval_predicate_as_bool(p))
                     .collect::<Option<Vec<_>>>()?;
-                safety_tags::spec::ValidNum::all(terms)
+                ValidNum::all(terms)
             }
             Property::Atom(atom) if atom.kind == PropertyKind::Size => {
-                let [PropertyArg::Ty(ty), PropertyArg::Expr(expr)] = atom.args.as_slice() else {
+                if atom
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, PropertyArg::ForEach(_)))
+                {
+                    return None;
+                }
+                let SizeArgs::Bytes { t, bytes, .. } = SizeArgs::from_property(property)? else {
                     return None;
                 };
-                let actual = self.contract_type_size(*ty)?;
-                let expected = self.eval_contract_expr_simple(expr)?;
+                let actual = self.contract_type_size(t)?;
+                let expected = self.eval_contract_expr_simple(bytes)?;
                 Some(Size::bytes(self, &actual, &expected))
             }
             Property::Atom(_) => self.index_contract_condition(property, None),
@@ -500,14 +508,17 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             PropertyKind::ValidCString => {
-                if let Some(input) = property.cstr_input(|arg| self.resolve_contract_count(arg)) {
+                if let Some(args) = ValidCStringArgs::from_property(property)
+                    && let Some(input) = args.input(|n| self.eval_contract_expr_simple(n))
+                {
                     self.assert_valid_cstr_fact(property, input);
                 }
             }
             PropertyKind::ValidString => {
-                let range = match ValidString::input(property.args(), |arg| {
-                    self.resolve_contract_count(arg)
-                }) {
+                let Some(args) = ValidStringArgs::from_property(property) else {
+                    return;
+                };
+                let range = match args.input(|n| self.eval_contract_expr_simple(n)) {
                     Some(Utf8Input::Bytes(len)) => {
                         self.contract_target_value(property).and_then(|value| {
                             let prov = value.provenance?;
@@ -533,8 +544,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             PropertyKind::ValidNum => {
-                if let Some(PropertyArg::Predicates(predicates)) = property.args().first() {
-                    for pred in predicates {
+                if let Some(args) = ValidNumArgs::from_property(property) {
+                    for pred in args.condition {
                         if let Some(condition) = self.eval_predicate_as_bool(pred) {
                             self.push_path_constraint(condition);
                         }
@@ -1175,16 +1186,10 @@ impl<'tcx> VmExecutor<'tcx> {
     ) {
         let invariants = self.declared_invariants(pointee_ty);
         for inv in &invariants {
-            let Property::Atom(atom) = inv else {
+            let Some(args) = ValidNumArgs::from_property(inv) else {
                 continue;
             };
-            if atom.kind != PropertyKind::ValidNum {
-                continue;
-            }
-            let Some(PropertyArg::Predicates(preds)) = atom.args.first() else {
-                continue;
-            };
-            for pred in preds {
+            for pred in args.condition {
                 if let Some(cond) = self.eval_pointee_predicate_as_bool(alloc_id, pointee_ty, pred)
                 {
                     self.push_path_constraint(cond);

@@ -8,10 +8,10 @@ macro_rules! define_properties {
     ($(
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)? $(($($first:tt)*))?
-        : $role:ident $(| $other:ident)* $(=> $check:ident $(($facts:ty))?)?;
+        : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty $(, $mode:ident)?))?)?;
         $(
             $name:ident ($($params:tt)*)
-            : $next:ident $(| $more:ident)* $(=> $lowering:ident)? $(as $view:ident)?;
+            : $next:ident $(| $more:ident)* $(as $view:ident $(($lowering:ident))? $(=> check($form_ty:ty))?)?;
         )*
     )*) => {
         $(
@@ -21,8 +21,8 @@ macro_rules! define_properties {
             $(#[$doc])+
             $kind $(as $tag)? [
                 $(($($first)*);)?
-                $(($($params)*) $(=> $lowering)? $(as $view)?;)*
-            ] : $role $(| $other)* $(=> $check $(($facts))?)?;
+                $(($($params)*) $(as $view $(($lowering))? $(=> check($form_ty))?)?;)*
+            ] : $role $(| $other)* $(as $first_view)? $(=> $check $(($evidence $(, $mode)?))?)?;
         )*);
     };
     (@validate $expected:tt) => {};
@@ -38,8 +38,8 @@ macro_rules! define_properties {
     (@registry $(
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)?
-        [$(($($params:tt)*) $(=> $lowering:ident)? $(as $view:ident)?;)*]
-        : $role:ident $(| $other:ident)* $(=> $check:ident $(($facts:ty))?)?;
+        [$(($($params:tt)*) $(as $view:ident $(($lowering:ident))? $(=> check($form_ty:ty))?)?;)*]
+        : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty $(, $mode:ident)?))?)?;
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -99,13 +99,13 @@ macro_rules! define_properties {
                 kind: PropertyKind::$kind,
                 forms: &[$(&define_properties!(@form $($params)*)),*],
                 parameter_names: &[$(&define_properties!(@names $($params)*)),*],
-                lowerings: &[ $(define_properties!(@lowering $($lowering)?)),* ],
+                lowerings: &[ $(define_properties!(@lowering $($($lowering)?)?)),* ],
                 contract_kind: define_properties!(@role $role),
             }),*
         ];
 
         safety_tags_macros::define_check_requests! {
-            $($kind [$(($($params)*) $(=> $lowering)? $(as $view)?;)*] $(=> $check $(($facts))?)?;)*
+            $($kind [$(($($params)*) $(as $view $(($lowering))? $(=> check($form_ty))?)?;)*] $(as $first_view)? $(=> $check $(($evidence $(, $mode)?))?)?;)*
         }
     };
     (@role Option) => { ContractKind::Option_ };

@@ -317,11 +317,8 @@ impl PropertyChecker {
                     None => CheckResult::Unknown(UnknownReason::Unimplemented),
                 }
             }
-            SizeArgs::Bytes { .. } => {
-                let Some(arg) = property.args().last() else {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                };
-                let Some(expected) = self.resolve_arg_term(vm_state, query, arg) else {
+            SizeArgs::Bytes { bytes, .. } => {
+                let Some(expected) = self.resolve_operand_term(vm_state, query, bytes) else {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 };
                 // A cached symbolic layout must still fit every known field.

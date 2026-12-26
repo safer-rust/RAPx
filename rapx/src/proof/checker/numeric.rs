@@ -5,13 +5,13 @@
 //! contract expressions. Machine-integer relations come from the VM itself.
 
 use crate::analysis::dataflow::call_summary;
-use crate::contract::{BinOp, ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
+use crate::contract::{BinOp, ContractExpr, NumericPredicate, PlaceBase, Property, PropertyKind};
 use crate::def_ids::intrinsic_api;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::Operand;
-use safety_tags::spec::{UnwrapArgs, ValidNum};
+use safety_tags::spec::{UnwrapArgs, ValidNum, ValidNumArgs};
 use z3::{
     SatResult, Solver, Tactic,
     ast::{Ast, Bool, Int},
@@ -62,25 +62,10 @@ impl PropertyChecker {
                 disjuncts.push(vm_state.index_contract_condition(disjunct, Some(query))?);
                 continue;
             }
-            if atom.kind != PropertyKind::ValidNum {
-                return None;
-            }
-            let Some(PropertyArg::Predicates(predicates)) = atom.args.first() else {
-                return None;
-            };
-            let mut conjuncts = Vec::new();
-            for pred in predicates {
-                let (lhs, is_range) = match self.range_end_of_lhs(vm_state, Some(query), &pred.lhs)
-                {
-                    Some(end) => (end, true),
-                    None => (
-                        self.eval_validnum_expr(vm_state, Some(query), &pred.lhs)?,
-                        false,
-                    ),
-                };
-                let rhs = self.eval_validnum_expr(vm_state, Some(query), &pred.rhs)?;
-                let op = pred.op.for_lhs(is_range);
-                conjuncts.push(crate::solver::numeric::compare(op, &lhs, &rhs));
+            let args = ValidNumArgs::from_property(disjunct)?;
+            let mut conjuncts = Vec::with_capacity(args.condition.len());
+            for pred in args.condition {
+                conjuncts.push(self.numeric_condition(vm_state, Some(query), pred)?);
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.lhs);
                 self.inject_nia_axioms(vm_state, &solver, Some(query), &pred.rhs);
                 self.inject_int_range_axioms(vm_state, &solver, Some(query), &pred.lhs);
@@ -130,7 +115,7 @@ impl PropertyChecker {
         for bound in vm_state.size_upper_bounds() {
             solver.assert(&bound);
         }
-        if let Some(args) = safety_tags::spec::ValidNumArgs::from_property(property) {
+        if let Some(args) = ValidNumArgs::from_property(property) {
             let predicates = args.condition;
             if self.all_predicates_are_slice_size_invariant(vm_state, query, predicates) {
                 return CheckResult::ProvedByRule;
@@ -236,23 +221,29 @@ impl PropertyChecker {
         Some(end.z3_term.clone())
     }
 
-    pub(super) fn eval_numeric_predicate<'tcx>(
+    fn numeric_condition<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
-        solver: &Solver,
         query: Option<&QueryContext<'tcx>>,
-        pred: &crate::contract::NumericPredicate<'tcx>,
-    ) -> Option<CheckResult> {
-        // For a `SliceIndex` range (e.g. `..n`), `ValidNum(index < CAPACITY)`
-        // must compare the range's *exclusive end* (`n <= CAPACITY`) rather than
-        // the opaque range value. Detect ranges and adjust `<` to `<=`.
+        pred: &NumericPredicate<'tcx>,
+    ) -> Option<Bool> {
         let (lhs, is_range) = match self.range_end_of_lhs(vm_state, query, &pred.lhs) {
             Some(end) => (end, true),
             None => (self.eval_validnum_expr(vm_state, query, &pred.lhs)?, false),
         };
         let rhs = self.eval_validnum_expr(vm_state, query, &pred.rhs)?;
         let op = pred.op.for_lhs(is_range);
-        let condition = crate::solver::numeric::compare(op, &lhs, &rhs).simplify();
+        Some(crate::solver::numeric::compare(op, &lhs, &rhs))
+    }
+
+    pub(super) fn eval_numeric_predicate<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        solver: &Solver,
+        query: Option<&QueryContext<'tcx>>,
+        pred: &NumericPredicate<'tcx>,
+    ) -> Option<CheckResult> {
+        let condition = self.numeric_condition(vm_state, query, pred)?.simplify();
         if condition.as_bool() == Some(true) {
             return Some(CheckResult::ProvedByRule);
         }

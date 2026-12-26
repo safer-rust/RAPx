@@ -94,9 +94,9 @@ Edit the `define_properties!` invocation in [src/spec.rs](src/spec.rs).
 For example, these declarations define the address checks used by RAPx.
 
 ```rust,ignore
-Null(p: Target): Precond => check;
-NonNull(p: Target): Precond => check;
-Align(p: Target, T: Ty): Precond => check_extended;
+Null(p: Target): Precond => check(NullEvidence<I>);
+NonNull(p: Target): Precond => check(NonNullEvidence<I>);
+Align(p: Target, T: Ty): Precond => check(AlignEvidence<I>, extended);
 ```
 
 Every overload shares the roles after the signature. The first role is the
@@ -287,24 +287,33 @@ slice metadata before passing the byte extent to the rule. For example,
 three `u32` elements require twelve bytes. The public contract remains
 `Allocated(p, u32, 3)`.
 
-The `=> check` marker in the declaration generates a typed operand view and
-`CheckRequest` dispatch. An external host implements the generated `CheckHost`
-methods it supports to resolve source operands into facts.
-The selected signature is retained in the IR;
-signatures with different operands generate distinct enum variants. The
-`InBound` slice form declares `=> index_access` so its `slice` and `index`
-operands can be read from the combined IR expression. The
-[standalone host example](tests/check_host.rs) uses these paths without RAPx.
-`PropertySpec::bind_args` also exposes parameter names for generic hosts.
-When an IR atom has no recorded signature, matching more than one form leaves
-the request unresolved. `InBound` uses `=> check_forms`, which generates a
-host resolver and evidence type for each of its pointer, typed pointer, and slice forms.
+Each `check(Evidence)` declaration generates a typed operand view, a
+`CheckRequest` variant and a `CheckHost` resolver returning `Option<Evidence>`.
+For example, `Alive(p: Target): Precond => check(AliveEvidence<I>);` connects
+`AliveArgs` to `AliveEvidence<I>` through `CheckHost::resolve_alive`. Here `I` is the
+host's integer term type and `T` in an evidence type is the host's type identity.
+Implement the resolvers for the properties you support. Missing or inconclusive
+evidence leaves the obligation unresolved.
 
-With `=> check(Facts)`, the declaration specifies the resolver's return
-type. The generated adapter calls the operand view's `check_facts` and
-converts its verdict to the host's boolean type. A missing resolver or
-inconclusive evidence returns `None`. `Unreachable()` needs no resolver and
-produces a false condition for the host to check under the path constraints.
+- `check(Evidence)` uses the property's own `check_with` to build a condition.
+- `check(Evidence, facts)` generates `check_with` from the operand view's
+  `check_facts`, which returns a concrete `Option<bool>`.
+- `check(Evidence, extended)` uses a custom `check_with` that needs logic
+  beyond basic arithmetic.
+- `Unreachable(): Precond => check;` needs no resolver. It produces a false condition
+  for the host to check under the path constraints.
+
+Overloads share the first signature's resolver unless every signature declares
+its own evidence. For example, `Size` uses one resolver. Byte counts require
+`SizeEvidence::Bytes` and sizedness keywords require `SizeEvidence::Keyword`.
+A mismatched variant returns `None`. Each `InBound` and `NonOverlap` form has
+its own resolver and evidence type. The `as Slice(index_access)` annotation
+on `InBound` recovers the slice and index from the combined IR expression.
+
+The IR retains the selected signature. When a signature is missing and more
+than one form matches, the request remains unresolved. Generic hosts can use
+`PropertySpec::bind_args` to inspect parameter names. The
+[standalone host example](tests/check_host.rs) demonstrates these paths without RAPx.
 The unresolved placeholder `TobeSpecified` and verifier-internal obligations
 have no public check request.
 
@@ -319,7 +328,7 @@ let request = CheckRequest::from_property(property)?;
 let condition = request.check_basic(logic, host)?;
 ```
 
-`check_basic` returns `None` for declarations marked `=> check_extended`
+`check_basic` returns `None` for declarations marked `check(Evidence, extended)`
 without calling their resolvers. These are `Align`, which needs a remainder,
 and `ValidString`, which needs byte constants and conditional selection.
 Use `check_with` for full dispatch with [`AddressLogic`](src/logic/predicate.rs),
@@ -493,7 +502,7 @@ combine, which evidence takes precedence and when to query more facts.
 
 Use `check` for a primary verdict and `check_*` for a specific obligation.
 Formula builders and operand resolvers have descriptive names such as
-`InBound::check_range` and `ValidString::input`.
+`InBound::check_range` and `ValidStringArgs::input`.
 
 Concrete checks that return `Option<bool>` use `Some(true)` for a
 successful check, `Some(false)` for a failed check and `None` for missing
@@ -639,7 +648,8 @@ assigns to the named variant. `Unreachable()` requires an infeasible path.
 [src/spec.rs](src/spec.rs) declares the input forms.
 [ValidCString](src/spec/valid_c_string.rs) and [ValidString](src/spec/valid_string.rs) check ranges and select the evidence to reuse. [src/logic/strings.rs](src/logic/strings.rs) implements
 UTF-8 decoding and C string termination for concrete bytes and symbolic terms.
-The checker and VM use `ValidCString::input` for the default flag.
+The checker and VM use `ValidCStringArgs::input` for the default flag and
+`ValidStringArgs::input` for iterator or byte-count selection.
 An unresolved length leaves the obligation open.
 
 | Contract | Required bytes |

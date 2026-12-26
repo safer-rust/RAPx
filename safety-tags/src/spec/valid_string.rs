@@ -41,6 +41,20 @@ impl ValidString {
     }
 }
 
+impl<T, D, R> super::ValidStringArgs<'_, T, D, R> {
+    /// A missing byte count selects iterator order only for the iterator form.
+    pub fn input<N>(
+        &self,
+        length: impl FnOnce(&crate::ir::ContractExpr<T, D>) -> Option<N>,
+    ) -> Option<Utf8Input<N>> {
+        match (self.t.as_ref(), self.n) {
+            (None, None) => Some(Utf8Input::Iterator),
+            (Some(_), Some(n)) => Some(Utf8Input::Bytes(length(n)?)),
+            _ => None,
+        }
+    }
+}
+
 /// Complete byte sequence in iteration or address order.
 pub struct ValidStringEvidence<I> {
     pub bytes: Vec<I>,
