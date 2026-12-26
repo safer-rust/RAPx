@@ -561,20 +561,14 @@ pub fn resolve_impl_self_ty_def_id(item: &rustc_hir::Item<'_>) -> Option<DefId> 
     }
 }
 
-/// Whether a local item carries a `#[rapx::<name>(...)]` attribute.
-pub(crate) fn has_rapx_attr(tcx: TyCtxt<'_>, def_id: LocalDefId, name: Symbol) -> bool {
-    let hir_id = tcx.local_def_id_to_hir_id(def_id);
-
-    let rapx = Symbol::intern("rapx");
-    let attrs = tcx.hir_attrs(hir_id);
-
-    attrs
+pub(crate) fn has_contract_attr(tcx: TyCtxt<'_>, def_id: LocalDefId, name: &str) -> bool {
+    tcx.hir_attrs(tcx.local_def_id_to_hir_id(def_id))
         .iter()
-        .any(|attr| crate::compat::attribute_path_matches(attr, &[rapx, name]))
+        .any(|attr| crate::compat::contract_attr_matches(attr, &[], name))
 }
 
 pub fn has_rapx_verify_attr(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
-    has_rapx_attr(tcx, def_id, Symbol::intern("verify"))
+    has_contract_attr(tcx, def_id, "verify")
 }
 
 /// True when a type transitively contains a const-generic parameter or

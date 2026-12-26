@@ -128,6 +128,14 @@ pub fn attribute_to_string(attr: &Attribute) -> String {
     rustc_hir_pretty::attribute_to_string(&Ann, attr)
 }
 
+/// Match contract paths with the same namespace rules as the source parser.
+pub(crate) fn contract_attr_matches(attr: &Attribute, scope: &[&str], name: &str) -> bool {
+    matches!(
+        safety_tags::syntax::scoped_attribute(&attribute_to_string(attr), scope),
+        Ok(Some((found, _))) if found == name
+    )
+}
+
 /// Match an attribute path by pretty-printing and parsing its syntax.
 pub fn attribute_path_matches(attr: &Attribute, path: &[rustc_span::Symbol]) -> bool {
     use syn::parse::Parser;

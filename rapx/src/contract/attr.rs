@@ -5,7 +5,7 @@ use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::fn_info::{get_adt_def_id_by_adt_method, self_adt_args};
-use crate::util::mir_utils::has_rapx_attr;
+use crate::util::mir_utils::has_contract_attr;
 use rustc_attr_ir::Attribute;
 use rustc_hir::{
     ItemKind,
@@ -21,7 +21,7 @@ use safety_tags::{
     compound::{CompoundSpec, extract_def_property_string},
     expand::Registry,
     ir::map_alive_regions,
-    syntax::{AttrProperty, parse_rapx_attr},
+    syntax::{AttrProperty, parse_contract_attr},
 };
 use std::{
     collections::HashMap,
@@ -37,10 +37,9 @@ pub(super) fn declaration_attrs(tcx: TyCtxt<'_>, source: DefId) -> &[Attribute] 
     }
 }
 
-pub(crate) fn is_rapx_named_attr(attr: &Attribute, name: &str) -> bool {
-    let name = Symbol::intern(name);
-    crate::compat::attribute_path_matches(attr, &[Symbol::intern("rapx"), name])
-        || crate::compat::attribute_path_matches(attr, &[name])
+pub(crate) fn is_named_contract_attr(attr: &Attribute, name: &str) -> bool {
+    crate::compat::contract_attr_matches(attr, &[], name)
+        || crate::compat::attribute_path_matches(attr, &[Symbol::intern(name)])
 }
 
 #[derive(Clone, Debug)]
@@ -75,13 +74,12 @@ impl CollectedProperties<'_> {
 }
 
 pub(crate) fn requirement_name(attr: &Attribute) -> Option<&'static str> {
-    if crate::compat::attribute_path_matches(attr, &["rapx", "requires", "any"].map(Symbol::intern))
-    {
+    if crate::compat::contract_attr_matches(attr, &["requires"], "any") {
         return Some("requires");
     }
     ["requires", "hazard", "option"]
         .into_iter()
-        .find(|name| is_rapx_named_attr(attr, name))
+        .find(|name| is_named_contract_attr(attr, name))
 }
 
 /// Parse matching attributes and retain diagnostics for attributes that fail to parse.
@@ -93,14 +91,14 @@ fn parse_named_attrs<'tcx>(
     attrs.into_iter().filter_map(move |attr| {
         let attr_name = if attr_name == "requires" {
             requirement_name(attr)?
-        } else if is_rapx_named_attr(attr, attr_name) {
+        } else if is_named_contract_attr(attr, attr_name) {
             attr_name
         } else {
             return None;
         };
         let span = crate::compat::tool_attribute_span(attr);
         let attr_str = crate::compat::attribute_to_string(attr);
-        let error = match parse_rapx_attr(attr_str.as_str(), attr_name) {
+        let error = match parse_contract_attr(attr_str.as_str(), attr_name) {
             Ok(Some(property)) => return Some(Ok((span, attr_str, property))),
             Ok(None) => "expected a property call".into(),
             Err(err) => err.to_string(),
@@ -221,7 +219,7 @@ pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -
     let Some(local_def_id) = struct_def_id.as_local() else {
         return false;
     };
-    has_rapx_attr(tcx, local_def_id, Symbol::intern("invariant"))
+    has_contract_attr(tcx, local_def_id, "invariant")
 }
 
 /// Check whether a function's owning struct declares a RAPx invariant.
@@ -438,16 +436,14 @@ pub(crate) fn register_compound_properties(tcx: TyCtxt<'_>) -> usize {
         fn visit_item(&mut self, item: &'tcx rustc_hir::Item<'tcx>) {
             let attrs = self.tcx.hir_attrs(item.hir_id());
             for attr in attrs {
-                if !is_rapx_named_attr(attr, "def_property") {
+                if !is_named_contract_attr(attr, "def_property") {
                     continue;
                 }
                 let attr_str = crate::compat::attribute_to_string(attr);
                 if let Some(def_str) = extract_def_property_string(&attr_str) {
                     let n = register_compounds_from_source(LOCAL_CRATE, &def_str);
                     if n > 0 {
-                        rap_info!(
-                            "rapx: registered {n} contract compound(s) from #[rapx::def_property]"
-                        );
+                        rap_info!("rapx: registered {n} contract compound(s) from def_property");
                     }
                     self.count += n;
                 }

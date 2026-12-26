@@ -695,6 +695,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "safety-tags"
 version = "0.8.83"
+source = "git+https://github.com/safer-rust/safety-tags.git?rev=54d1a934558f0091c138cb6c5b349bb511416fe9#54d1a934558f0091c138cb6c5b349bb511416fe9"
 dependencies = [
  "quote",
  "safety-tags-macros",
@@ -707,6 +708,7 @@ dependencies = [
 [[package]]
 name = "safety-tags-macros"
 version = "0.8.83"
+source = "git+https://github.com/safer-rust/safety-tags.git?rev=54d1a934558f0091c138cb6c5b349bb511416fe9#54d1a934558f0091c138cb6c5b349bb511416fe9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -717,6 +719,7 @@ dependencies = [
 [[package]]
 name = "safety-tags-syntax"
 version = "0.8.83"
+source = "git+https://github.com/safer-rust/safety-tags.git?rev=54d1a934558f0091c138cb6c5b349bb511416fe9#54d1a934558f0091c138cb6c5b349bb511416fe9"
 dependencies = [
  "quote",
  "syn 2.0.119",

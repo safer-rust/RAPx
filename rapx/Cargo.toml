@@ -22,7 +22,7 @@ name = "rapx"
 doctest = false
 
 [dependencies]
-safety-tags = { path = "../safety-tags", version = "=0.8.83" }
+safety-tags = { git = "https://github.com/safer-rust/safety-tags.git", rev = "54d1a934558f0091c138cb6c5b349bb511416fe9" }
 lazy_static = "1.4"
 chrono = "0.4.19"
 serde_json = "1.0.72"

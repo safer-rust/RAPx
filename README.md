@@ -25,7 +25,7 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 | `cargo rapx deslopify` | Redundant fields and parameters, unused crate-local functions, and unreachable code blocks. |
 | `cargo rapx check` | Use-after-free, double-free, and memory leaks. |
 | `cargo rapx audit` | Counts unsafe APIs and audits their `# Safety` documentation. |
-| `cargo rapx verify` | Verifies safety obligations; user-defined unsafe APIs may need additional contract annotations. |
+| `cargo rapx verify` | Verifies safety obligations; user-defined unsafe APIs may need additional [contract annotations](https://github.com/safer-rust/safety-tags). |
 | `cargo rapx perf` | Proved redundant bounds/borrowed UTF-8 checks and Vec front-operation findings; heuristic suggestions for other encoding operations, allocations, cloning, and collections. |
 
 Use `--crate` or `--module` with `audit`, `check`, `deslopify`, or `verify` to narrow targets.
