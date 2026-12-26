@@ -80,6 +80,30 @@ fn declared_index_operands_bind_by_name() {
     assert_eq!(request.check_with(&Concrete, &BufferHost), Some(true));
 }
 
+#[test]
+fn expanded_properties_preserve_alternatives_and_missing_evidence() {
+    type Prop = Property<u8, u8, u8>;
+    let index = |i| {
+        Prop::new_atom(
+            PropertyKind::IndexInBound,
+            vec![
+                PropertyArg::Expr(ContractExpr::Const(i)),
+                PropertyArg::Expr(ContractExpr::Const(4)),
+            ],
+        )
+    };
+    let check = |p: Prop| p.check_with(&Concrete, &BufferHost);
+    let both = Prop::new_and(vec![index(0), index(4)]);
+    assert_eq!(check(both.clone()), Some(false));
+    assert_eq!(check(Prop::new_or(vec![both, index(3)])), Some(true));
+    assert_eq!(check(Prop::new_and(vec![])), Some(true));
+    assert_eq!(check(Prop::new_or(vec![])), Some(false));
+
+    let missing = Prop::new_simple(PropertyKind::Owning);
+    assert_eq!(check(Prop::new_or(vec![index(0), missing.clone()])), None);
+    assert_eq!(check(Prop::new_and(vec![index(4), missing])), None);
+}
+
 struct BufferHost;
 
 impl BufferHost {

@@ -337,12 +337,15 @@ have no public check request.
 
 ### Checking a property
 
-Use the same entry point for every supported property.
+Use the same entry point for an expanded atom, conjunction or disjunction.
 
 ```rust,ignore
-let request = CheckRequest::from_property(property)?;
-let condition = request.check_with(logic, host)?;
+let condition = property.check_with(logic, host)?;
 ```
+
+Use `Property::conjunction(properties)` for a list of expanded properties.
+An unresolved atom returns `None` for the entire tree, including alternatives.
+Use `CheckRequest::from_property` to inspect a single atom's arguments.
 
 Implement [`Logic`](src/logic/formula.rs) for your expressions and `CheckHost`
 for the evidence you can resolve. The dispatcher requires boolean negation
@@ -355,7 +358,7 @@ omit its resolver to avoid collecting unused evidence. The default
 comparisons.
 
 Treat `None` as unresolved. A symbolic condition still needs to be proved
-under the current path constraints.
+under the applicable entry premises and current path constraints.
 
 | Declaration | Host method | Evidence |
 | --- | --- | --- |

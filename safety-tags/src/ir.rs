@@ -277,6 +277,42 @@ pub struct OrProperty<T, D, R> {
     pub origin: Option<ContractOrigin>,
 }
 
+impl<T: Copy + Eq, D, R> Property<T, D, R> {
+    /// Build a condition for an expanded property, preserving conjunctions and alternatives.
+    /// Any unresolved atom makes the entire condition unavailable. The host must still
+    /// prove the condition under the applicable entry premises and path constraints.
+    pub fn check_with<L, H>(&self, logic: &L, host: &H) -> Option<L::Bool>
+    where
+        L: crate::formula::Logic,
+        L::Bool: std::ops::Not<Output = L::Bool>,
+        H: crate::spec::CheckHost<T, D, R, L::Int>,
+    {
+        match self {
+            Self::Atom(_) => {
+                crate::spec::CheckRequest::from_property(self)?.check_with(logic, host)
+            }
+            Self::And(and) => {
+                let Some((first, rest)) = and.conjuncts.split_first() else {
+                    return Some(logic.truth());
+                };
+                rest.iter()
+                    .try_fold(first.check_with(logic, host)?, |all, p| {
+                        Some(all & p.check_with(logic, host)?)
+                    })
+            }
+            Self::Or(or) => {
+                let Some((first, rest)) = or.disjuncts.split_first() else {
+                    return Some(!logic.truth());
+                };
+                rest.iter()
+                    .try_fold(first.check_with(logic, host)?, |any, p| {
+                        Some(any | p.check_with(logic, host)?)
+                    })
+            }
+        }
+    }
+}
+
 impl<T: Copy, D: Copy, R: Copy> Property<T, D, R> {
     /// Build a single atomic predicate.
     pub fn new_atom(kind: PropertyKind, args: Vec<PropertyArg<T, D, R>>) -> Self {
