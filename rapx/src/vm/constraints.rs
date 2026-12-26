@@ -182,7 +182,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.path_implies_with(condition, crate::solver::check)
     }
 
-    pub(super) fn path_implies_with(
+    pub(crate) fn path_implies_with(
         &self,
         condition: &Bool,
         check: impl FnOnce(&Solver) -> SatResult,

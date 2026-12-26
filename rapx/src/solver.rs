@@ -36,7 +36,7 @@ fn preprocess() -> Tactic {
         .and_then(&Tactic::new("solve-eqs"))
 }
 
-fn limit_inline_gomory_cuts() -> bool {
+fn limit_gomory_cuts_for_feasibility() -> bool {
     let version = z3::full_version();
     let version = version.strip_prefix("Z3 ").unwrap_or(version);
     version == "5.5.0" || version.starts_with("5.5.0.")
@@ -118,8 +118,8 @@ fn arithmetic_solver(solver: &Solver, strategy: &str) -> (Solver, Params) {
     prepared_solver(solver, tactic, crate::limit::Z3_ARITH_RLIMIT)
 }
 
-/// Prefer linear arithmetic for inline feasibility queries.
-pub(crate) fn check_inline(solver: &Solver) -> SatResult {
+/// Try linear arithmetic first for inline paths and enum variant feasibility.
+pub(crate) fn check_linear_first(solver: &Solver) -> SatResult {
     if verify_budget_expired() {
         return SatResult::Unknown;
     }
@@ -128,7 +128,7 @@ pub(crate) fn check_inline(solver: &Solver) -> SatResult {
         // Z3 5.5.0 can crash in Gomory cuts during the default fallback
         // for inline feasibility. Keep the bounded tactic passes first.
         SatResult::Unknown => check_with_fallback(solver, |solver| {
-            check_original_with_arithmetic(solver, limit_inline_gomory_cuts())
+            check_original_with_arithmetic(solver, limit_gomory_cuts_for_feasibility())
         }),
         result => result,
     }

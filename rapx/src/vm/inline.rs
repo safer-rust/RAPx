@@ -48,7 +48,7 @@ impl<'tcx> VmExecutor<'tcx> {
             // The shared tactic pipeline creates new solvers with separate budgets.
             solver.check()
         } else {
-            crate::solver::check_inline(&solver)
+            crate::solver::check_linear_first(&solver)
         }
     }
 

@@ -717,6 +717,15 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
+        // Allocation sizes are nonnegative in the VM. An exact match covers the whole allocation.
+        if vm_state.addr(&value) == vm_state.base(alloc_id)
+            && vm_state.size(alloc_id).is_some_and(|size| {
+                size == &access || size.eq(&access).simplify().as_bool() == Some(true)
+            })
+        {
+            return CheckResult::ProvedByRule;
+        }
+
         // Unknown extent cannot establish coverage of the requested range.
         // Falling through with the sentinel as a numeric bound is also unsound.
         // The MaybeUninit and parameter exceptions above establish lifetime

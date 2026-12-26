@@ -55,7 +55,7 @@ fn place_has_absent_variant<'tcx>(
                 .absent_variants
                 .borrow_mut()
                 .entry(absent.clone())
-                .or_insert_with(|| vm.path_implies(&absent))
+                .or_insert_with(|| vm.path_implies_with(&absent, crate::solver::check_linear_first))
         })
 }
 
