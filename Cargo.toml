@@ -3,7 +3,7 @@ members = ["rapx", "contract"]
 resolver = "3"
 
 [workspace.package]
-version = "0.8.83"
+version = "0.10.0"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["safer-rust <xuh@fudan.edu.cn>"]

@@ -15,17 +15,14 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, AllocKind, OffsetKind, ValueSource, VmExecutor, VmValue};
-use rustc_hir::def_id::DefId;
 use rustc_hash::FxHashSet;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
-    ty::{Region, Ty, TyKind},
+    ty::TyKind,
 };
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
-use safety_tags::spec::{
-    Allocated, AllocatedArgs, AllocatedEvidence, CheckHost, CheckRequest, Init,
-};
+use safety_tags::spec::{Allocated, AllocatedArgs, CheckRequest, Init};
 use z3::{
     DeclKind, SatResult, Solver,
     ast::{Ast, Int},
@@ -33,48 +30,6 @@ use z3::{
 
 use super::PropertyChecker;
 use super::util::maybe_uninit_inner;
-
-struct AllocatedRangeHost<'a, 'tcx> {
-    vm: &'a VmExecutor<'tcx>,
-    allocation: AllocId,
-    address: &'a Int,
-    access: &'a Int,
-}
-
-impl AllocatedRangeHost<'_, '_> {
-    fn range(&self) -> Option<AllocatedEvidence<Int>> {
-        Some(AllocatedEvidence {
-            storage_accepted: true,
-            base: self.vm.base(self.allocation).clone(),
-            size: self.vm.size(self.allocation)?.clone(),
-            address: self.address.clone(),
-            access_bytes: self.access.clone(),
-        })
-    }
-}
-
-impl<'tcx> CheckHost<Ty<'tcx>, DefId, Region<'tcx>, Int> for AllocatedRangeHost<'_, 'tcx> {
-    fn resolve_allocated_pointer(
-        &self,
-        _: &safety_tags::spec::AllocatedPointerArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
-    ) -> Option<AllocatedEvidence<Int>> {
-        self.range()
-    }
-
-    fn resolve_allocated_elements(
-        &self,
-        _: &safety_tags::spec::AllocatedElementsArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
-    ) -> Option<AllocatedEvidence<Int>> {
-        self.range()
-    }
-
-    fn resolve_allocated_allocator(
-        &self,
-        _: &safety_tags::spec::AllocatedAllocatorArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
-    ) -> Option<AllocatedEvidence<Int>> {
-        self.range()
-    }
-}
 
 /// Prove divisibility from the expression tree of a pointer offset.
 /// Unknown forms return false, so they continue to the SMT check.
@@ -528,7 +483,7 @@ impl PropertyChecker {
         let Some(args) = AllocatedArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let (target, ty, n, default_count) = match &args {
+        let (target, ty, n, default_count) = match args {
             AllocatedArgs::Pointer(a) => (a.p, None, None, 1),
             AllocatedArgs::Elements(a) => (a.p, Some(a.t), a.n, a.n_default),
             AllocatedArgs::Allocator(a) => (a.p, Some(a.t), a.n, a.n_default),
@@ -744,14 +699,7 @@ impl PropertyChecker {
         // Falling through with the sentinel as a numeric bound is also unsound.
         // The MaybeUninit and parameter exceptions above establish lifetime
         // separately. All cases still require the same spatial proof.
-        let host = AllocatedRangeHost {
-            vm: vm_state,
-            allocation: alloc_id,
-            address: vm_state.addr(&value),
-            access: &access,
-        };
-        let coverage = Allocated::check_with(vm_state, &host, &args);
-        let Some(covered) = coverage else {
+        let Some(size) = vm_state.size(alloc_id) else {
             return if vm_state.has_bounded_range(alloc_id, &value.z3_term, &access) {
                 CheckResult::ProvedBySmt
             } else {
@@ -759,6 +707,13 @@ impl PropertyChecker {
             };
         };
 
+        let covered = Allocated::check_subrange(
+            vm_state,
+            vm_state.base(alloc_id),
+            size,
+            vm_state.addr(&value),
+            &access,
+        );
         let negated = covered.not();
         Self::check_byte_range(vm_state, alloc_id, &access, &negated, || {
             let solver = Solver::new();

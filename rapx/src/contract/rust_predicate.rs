@@ -27,7 +27,7 @@ impl Kind {
     }
 }
 
-/// Decode the call representation used by safety-tags 0.9 for slicing and
+/// Decode the call representation used by safety-tags for slicing and
 /// rebinding. Only free functions are predicates. Rust methods are AssocFn.
 pub(crate) enum RustPredicate<'a, 'tcx> {
     Requires {
