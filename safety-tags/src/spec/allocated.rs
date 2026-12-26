@@ -23,7 +23,7 @@ impl Allocated {
         }
         Some(
             d.at_most(&d.zero(), bytes)
-                & InBound::forward(d, d.base(a), &d.end(a)?, d.addr(p), bytes),
+                & InBound::check_forward(d, d.base(a), &d.end(a)?, d.addr(p), bytes),
         )
     }
 
@@ -35,7 +35,7 @@ impl Allocated {
         p: &D::Int,
         bytes: &D::Int,
     ) -> D::Bool {
-        d.at_most(&d.zero(), bytes) & InBound::forward(d, base, &d.add(base, size), p, bytes)
+        d.at_most(&d.zero(), bytes) & InBound::check_forward(d, base, &d.add(base, size), p, bytes)
     }
 
     /// Byte coverage after the host has discharged the storage lifetime check.

@@ -24,7 +24,7 @@ impl Init {
 
     /// Checked when selecting an initialized prefix of an allocation.
     pub fn prefix_len<D: Logic>(d: &D, len: &D::Int, count: &D::Int) -> D::Bool {
-        InBound::range(d, &d.zero(), count, len)
+        InBound::check_range(d, &d.zero(), count, len)
     }
 
     /// Checked when reusing a typed prefix. Without a recorded prefix only an empty request qualifies.

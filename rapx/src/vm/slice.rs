@@ -741,7 +741,7 @@ impl<'tcx> VmExecutor<'tcx> {
             },
             _ => return None,
         };
-        Some(IndexInBound::range(self, start, end, len, allow_empty))
+        Some(IndexInBound::check_range(self, start, end, len, allow_empty))
     }
 
     pub(crate) fn index_contract_condition(
@@ -810,7 +810,7 @@ impl<'tcx> VmExecutor<'tcx> {
             [PropertyArg::Expr(prefix)] => eval(prefix)?,
             _ => return None,
         };
-        let prefix_ok = IndicesInBound::prefix(self, &prefix, capacity_term);
+        let prefix_ok = IndicesInBound::check_prefix(self, &prefix, capacity_term);
         let index_in_bound = |index: &Int| {
             let value = self.contract_index_value(&array, index)?;
             self.index_in_bound(array.index_ty, value, &length)
@@ -828,7 +828,7 @@ impl<'tcx> VmExecutor<'tcx> {
             forall_const(
                 &[&index],
                 &[],
-                &IndicesInBound::member(self, &index, &prefix).implies(&index_in_bound(&index)?),
+                &IndicesInBound::check_member(self, &index, &prefix).implies(&index_in_bound(&index)?),
             )
         };
         Some(prefix_ok & all_in_bounds)
@@ -849,12 +849,12 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let array = self.contract_index_array(place, query)?;
         let prefix = self.eval_index_contract_term(prefix, query)?;
-        let mut conditions = vec![IndicesInBound::prefix(self, &prefix, &array.capacity)];
+        let mut conditions = vec![IndicesInBound::check_prefix(self, &prefix, &array.capacity)];
         let other = match tail {
             [] => None,
             [PropertyArg::Expr(other)] => {
                 let other = self.eval_index_contract_term(other, query)?;
-                conditions.push(IndicesInBound::member(self, &other, &array.capacity));
+                conditions.push(IndicesInBound::check_member(self, &other, &array.capacity));
                 Some(other)
             }
             _ => return None,
@@ -872,7 +872,7 @@ impl<'tcx> VmExecutor<'tcx> {
         else {
             let left = Int::fresh_const("left_index");
             let left_range = self.contract_index_value(&array, &left)?;
-            let domain = IndicesInBound::member(self, &left, &prefix);
+            let domain = IndicesInBound::check_member(self, &left, &prefix);
             let disjoint = if let Some(other) = other {
                 let right_range = self.contract_index_value(&array, &other)?;
                 forall_const(

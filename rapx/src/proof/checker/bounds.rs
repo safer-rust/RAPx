@@ -279,7 +279,7 @@ impl PropertyChecker {
                 Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
             };
-            let valid = InBound::within(vm_state, &vm_state.int(0), &len, &k, &count_term, false);
+            let valid = InBound::check_within(vm_state, &vm_state.int(0), &len, &k, &count_term, false);
             // A zero-sized element covers no bytes, like `zst_guard`. Its
             // index can exceed `isize::MAX` and look negative here.
             if let Some(size) = vm_state.generic_elem_size(alloc_id) {
@@ -291,10 +291,20 @@ impl PropertyChecker {
 
         if let Some(size) = Self::field_size(vm_state, &value) {
             vm_state.assert_query_constraints(&solver);
-            return self.smt_check(&solver, &InBound::prefix(vm_state, &access, &size).not());
+            return self.smt_check(&solver, &InBound::check_prefix(vm_state, &access, &size).not());
         }
 
-        let Some(valid) = InBound::movement(vm_state, &value, &access, pointer_sub) else {
+        let valid = vm_state.allocation(&value).and_then(|allocation| {
+            Some(InBound::check_between(
+                vm_state,
+                vm_state.base(allocation),
+                &vm_state.end(allocation)?,
+                vm_state.addr(&value),
+                &access,
+                pointer_sub,
+            ))
+        });
+        let Some(valid) = valid else {
             let start = if pointer_sub {
                 Int::sub(&[&value.z3_term, &access])
             } else {
@@ -407,7 +417,7 @@ impl PropertyChecker {
         let Some(selection) = selection else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let valid = InBound::slice(vm_state, &selection, &len);
+        let valid = InBound::check_slice(vm_state, &selection, &len);
         crate::proof::query::check_negated(solver, &valid.not())
     }
 

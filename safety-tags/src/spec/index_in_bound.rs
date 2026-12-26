@@ -2,8 +2,9 @@ use super::{InBound, IndexInBound};
 use crate::formula::Logic;
 
 impl IndexInBound {
+    /// Checked when a normalized range index selects elements from a slice.
     /// Exclusive ranges may be empty. A scalar or inclusive selection must advance.
-    pub fn range<D: Logic>(
+    pub fn check_range<D: Logic>(
         d: &D,
         start: &D::Int,
         end: &D::Int,
@@ -11,9 +12,9 @@ impl IndexInBound {
         allow_empty: bool,
     ) -> D::Bool {
         if allow_empty {
-            InBound::range(d, start, end, len)
+            InBound::check_range(d, start, end, len)
         } else {
-            InBound::nonempty_range(d, start, end, len)
+            InBound::check_nonempty_range(d, start, end, len)
         }
     }
 }

@@ -1043,7 +1043,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if let Some(selection) =
                 self.slice_selection_at(elem_ty, &element, fe_local, &path, &slice_len)
             {
-                self.push_path_constraint(InBound::slice(self, &selection, &slice_len));
+                self.push_path_constraint(InBound::check_slice(self, &selection, &slice_len));
             }
         }
     }
@@ -1136,7 +1136,7 @@ impl<'tcx> VmExecutor<'tcx> {
             && let Some(selection) =
                 self.slice_selection_at(value.ty, &value.z3_term, index, &[], &len)
         {
-            self.push_path_constraint(InBound::slice(self, &selection, &len));
+            self.push_path_constraint(InBound::check_slice(self, &selection, &len));
         }
         // A typed pointer bound also guarantees the backing allocation's byte range.
         if ty.is_some() {

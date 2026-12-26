@@ -78,8 +78,8 @@ define_properties! {
     /// The type structurally excludes the named types. More than one exclusion is allowed.
     ContainNoType(T: Ty, excluded: Ident, ...): Precond;
 
-    /// A [pointer movement](InBound::within) stays within its allocation,
-    /// or a slice [index](InBound::index) or [range](InBound::range) fits.
+    /// A [pointer movement](InBound::check_within) stays within its allocation,
+    /// or a slice [index](InBound::check_index) or [range](InBound::check_range) fits.
     InBound(p: Target): Precond;
     InBound(slice: Target, index: Expr): Precond;
     InBound(p: Target, T: Ty, count: Expr = 1): Precond;

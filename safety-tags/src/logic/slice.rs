@@ -92,7 +92,7 @@ pub fn start<D: SliceLogic>(
 /// where D::Int: Clone {
 ///     let selected = slice::normalize(d, SliceIndexKind::RangeInclusive,
 ///         |i| operands.get(i).cloned())?;
-///     let valid = InBound::slice(d, &selected, len);
+///     let valid = InBound::check_slice(d, &selected, len);
 ///     let count = slice::output_len(d, &selected, Some(len))?;
 ///     let SliceSelection::Range { start, .. } = selected else { return None };
 ///     Some((valid, start, count))
@@ -134,7 +134,7 @@ pub struct SliceBound<I, B> {
     pub value: I,
 }
 
-/// Normalize a bound pair before testing it with `InBound::slice`.
+/// Normalize a bound pair before testing it with `InBound::check_slice`.
 /// Keep successors in mathematical integers so overflow cannot wrap to zero.
 pub fn bound_pair<D: SliceLogic>(
     d: &D,

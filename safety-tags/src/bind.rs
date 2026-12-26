@@ -160,13 +160,24 @@ pub fn primitive<T: Copy, D: Copy, R: Copy>(
             .ok_or(spec::FormError::NoMatch)?;
         vec![PropertyArg::Predicates(predicates)]
     } else if spec.kind == PropertyKind::InBound
-        && let Some((slice, index)) = spec::InBound::slice_operands(form, exprs)
+        && let Some((slice, index)) = slice_operands(form, exprs)
     {
         vec![slice_index(slice, index).ok_or(spec::FormError::NoMatch)?]
     } else {
         bind_positional(spec, form, exprs, resolve).ok_or(spec::FormError::NoMatch)?
     };
     Ok(tagged_atom(spec, spec.kind, args))
+}
+
+/// Only the selected two-operand form denotes a slice index.
+fn slice_operands<'a>(
+    form: &[spec::ArgKind],
+    args: &'a [Expr],
+) -> Option<(&'a Expr, &'a Expr)> {
+    match (form, args) {
+        ([spec::ArgKind::Target, spec::ArgKind::Expr], [slice, index]) => Some((slice, index)),
+        _ => None,
+    }
 }
 
 fn tagged_atom<T: Copy, D: Copy, R: Copy>(

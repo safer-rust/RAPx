@@ -216,20 +216,20 @@ resolved, the access has no known extent. The caller and callee supply their
 own operand resolution.
 
 RAPx reads a scalar or range from MIR and supplies a `SliceSelection` to
-`InBound::slice`. An element at `len` is out of bounds. A range starting at
+`InBound::check_slice`. An element at `len` is out of bounds. A range starting at
 `len` with no explicit end selects an empty slice. Inclusive ends are converted
 to exclusive ends before the check. An exhausted inclusive iterator selects
 `end + 1..end + 1`.
 
 | Bound operands | Method | Condition |
 | --- | --- | --- |
-| Slice access | `InBound::slice` | Apply the same rule to a caller obligation and a callee assumption. |
-| Unsigned index | `InBound::index` | `i < len` |
-| Half-open range | `InBound::range` | `start <= end && end <= len` |
-| Nonempty span with exclusive end | `InBound::nonempty_range` | `start < end && end <= len` |
-| Prefix | `InBound::prefix` | `end <= len` |
-| Forward movement | `InBound::forward` | `base <= p && p + extent <= limit` |
-| Backward movement | `InBound::backward` | `base <= p - extent && p <= limit` |
+| Slice access | `InBound::check_slice` | Apply the same rule to a caller obligation and a callee assumption. |
+| Unsigned index | `InBound::check_index` | `i < len` |
+| Half-open range | `InBound::check_range` | `start <= end && end <= len` |
+| Nonempty span with exclusive end | `InBound::check_nonempty_range` | `start < end && end <= len` |
+| Prefix | `InBound::check_prefix` | `end <= len` |
+| Forward movement | `InBound::check_forward` | `base <= p && p + extent <= limit` |
+| Backward movement | `InBound::check_backward` | `base <= p - extent && p <= limit` |
 | Live allocation or recorded subrange | `Allocated::covers` | A nonnegative byte extent fits forward from the pointer. |
 | Concrete unsigned offset | `Allocated::check_extent` | Adding the extent to the offset succeeds and the end fits. |
 
@@ -255,7 +255,7 @@ The host resolves a pointer once it has selected the relevant MIR value.
 
 `Allocated::check` combines storage liveness and spatial coverage.
 `Allocated::range` checks only the spatial part when the host has separate
-lifetime evidence. `InBound::movement` checks forward or backward movement
+lifetime evidence. `InBound::check_between` checks forward or backward movement
 independently of storage lifetime. The separate `Alive` tag also checks
 lifetime requirements such as outliving a return value.
 
@@ -280,12 +280,12 @@ where
     }
     Some(
         d.at_most(&d.zero(), bytes)
-            & InBound::forward(d, d.base(a), &d.end(a)?, d.addr(p), bytes),
+            & InBound::check_forward(d, d.base(a), &d.end(a)?, d.addr(p), bytes),
     )
 }
 ```
 
-`InBound::forward` checks that the pointer and the end of the access fit
+`InBound::check_forward` checks that the pointer and the end of the access fit
 inside the allocation. RAPx resolves the type, count and
 slice metadata before passing the byte extent to the rule. For example,
 three `u32` elements require twelve bytes. The public contract remains
@@ -311,8 +311,8 @@ pub fn range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::
 ```
 
 For `InBound(slice, i)`, both the caller and callee pass a `SliceSelection`
-to `InBound::slice`. It dispatches to `index`, `range` or `prefix`. For
-pointer movement, `InBound::within` and `InBound::movement` use the same
+to `InBound::check_slice`. It dispatches to `index`, `range` or `prefix`. For
+pointer movement, `InBound::check_within` and `InBound::check_between` use the same
 directional rules. The limit is the exclusive allocation endpoint.
 
 Use [`Logic`](src/logic/formula.rs) operations for comparisons and arithmetic.
@@ -322,7 +322,7 @@ The RAPx VM builds Z3 expressions. A concrete
 `alive(a)` guard can decide the result before the endpoint is queried.
 
 `Allocated::covers` requires a nonnegative byte count and reuses
-`InBound::forward`. Together they check
+`InBound::check_forward`. Together they check
 `0 <= bytes && base <= p && p + bytes <= base + size`.
 When the allocation size is unknown, RAPx looks for a recorded subrange.
 Without sufficient evidence, the range check returns `UNKNOWN`.
@@ -338,7 +338,7 @@ an inclusive end at `usize::MAX` can advance by one without wrapping.
 a scalar index or a half-open range. For example, the operands of `2..=4`
 are `[2, 4]`, and the resulting selection starts at 2 and has length 3.
 
-Use `InBound::slice` to check that selection and `slice::output_len` to
+Use `InBound::check_slice` to check that selection and `slice::output_len` to
 compute its expected metadata. A missing operand makes normalization
 unresolved. An explicitly open end such as `2..` needs the input length
 only when computing the output length. A missing length cannot justify
@@ -349,10 +349,10 @@ third operand. An exhausted iterator selects an empty tail for access.
 `slice::stored_bounds` ignores that flag when comparing stored indices for
 disjointness.
 
-`IndexInBound::range` checks a normalized span. An exclusive range can be
+`IndexInBound::check_range` checks a normalized span. An exclusive range can be
 empty at the end of the slice. Scalars and inclusive ranges must advance.
-`IndicesInBound::prefix` checks the prefix against the array capacity and
-`IndicesInBound::member` bounds each quantified position. RAPx expands small
+`IndicesInBound::check_prefix` checks the prefix against the array capacity and
+`IndicesInBound::check_member` bounds each quantified position. RAPx expands small
 arrays or quantifies the element checks. `IndicesDisjoint::ranges` uses the
 same index overlap rule as `NonOverlap`. For opaque indices, both
 orientations of the overlap relation must be false.
@@ -390,7 +390,7 @@ combine, which evidence takes precedence and when to query more facts.
 
 Use `check` for a primary verdict and `check_*` for a specific obligation.
 Formula builders and operand resolvers have descriptive names such as
-`InBound::range` and `ValidString::input`.
+`InBound::check_range` and `ValidString::input`.
 
 Concrete checks that return `Option<bool>` use `Some(true)` for a
 successful check, `Some(false)` for a failed check and `None` for missing
