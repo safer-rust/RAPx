@@ -798,7 +798,7 @@ impl PropertyChecker {
                         && let Some((ty, len)) = &vm_state.content(id).copied_prefix
                         && *ty == vm_state.tcx.types.u8
                         && vm_state
-                            .path_implies(&Init::copied_bytes(vm_state, &count, &access, len))
+                            .path_implies(&Init::check_copied_bytes(vm_state, &count, &access, len))
                     {
                         return CheckResult::ProvedByRule;
                     }
@@ -884,7 +884,7 @@ impl PropertyChecker {
                 let checked_prefix = size.min(4096);
                 if checked_prefix > 0
                     && (0..checked_prefix as usize).all(|off| vm_state.is_byte_init(id, off))
-                    && vm_state.path_implies(&Init::prefix(
+                    && vm_state.path_implies(&Init::check_prefix(
                         vm_state,
                         &vm_state.int(checked_prefix),
                         &prov.offset,

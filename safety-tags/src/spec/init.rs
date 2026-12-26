@@ -2,8 +2,9 @@ use super::{Allocated, InBound, Init};
 use crate::formula::Logic;
 
 impl Init {
-    /// Checked when reading a tracked allocation. Consuming a `MaybeUninit`
-    /// slot still requires evidence that its contents were initialized.
+    /// Checked before proving initialization of a tracked allocation.
+    /// A non-live allocation proceeds only when it denotes a `MaybeUninit` slot;
+    /// this check alone does not establish initialized contents.
     pub fn check_storage(live: bool, maybe_uninit: impl FnOnce() -> bool) -> bool {
         live || maybe_uninit()
     }
@@ -23,26 +24,27 @@ impl Init {
     }
 
     /// Checked when selecting an initialized prefix of an allocation.
-    pub fn prefix_len<D: Logic>(d: &D, len: &D::Int, count: &D::Int) -> D::Bool {
+    pub fn check_prefix_len<D: Logic>(d: &D, len: &D::Int, count: &D::Int) -> D::Bool {
         InBound::check_range(d, &d.zero(), count, len)
     }
 
     /// Checked when reusing a typed prefix. Without a recorded prefix only an empty request qualifies.
-    pub fn established<D: Logic>(
+    pub fn check_established_prefix<D: Logic>(
         d: &D,
         len: &D::Int,
         count: &D::Int,
         prefix: Option<&D::Int>,
     ) -> D::Bool {
-        Self::prefix_len(d, len, count)
+        Self::check_prefix_len(d, len, count)
             & match prefix {
                 Some(initialized) => d.at_most(count, initialized),
                 None => d.equal(count, &d.zero()),
             }
     }
 
-    /// A copied byte prefix proves initialization independently of type validity.
-    pub fn copied_bytes<D: Logic>(
+    /// Checked when a copied byte prefix is used as initialization evidence.
+    /// Byte coverage is independent of type validity.
+    pub fn check_copied_bytes<D: Logic>(
         d: &D,
         count: &D::Int,
         bytes: &D::Int,
@@ -51,13 +53,15 @@ impl Init {
         d.at_most(&d.zero(), count) & d.at_most(bytes, available)
     }
 
+    /// Checked when an access must fit inside an initialized prefix.
     /// Use the same unit for all operands.
-    pub fn prefix<D: Logic>(d: &D, len: &D::Int, index: &D::Int, count: &D::Int) -> D::Bool {
+    pub fn check_prefix<D: Logic>(d: &D, len: &D::Int, index: &D::Int, count: &D::Int) -> D::Bool {
         Allocated::covers(d, &d.zero(), len, index, count)
     }
 
+    /// Checked when a byte offset must align with and fit in an initialized prefix.
     /// The caller resolves a positive stride and the byte offset modulo that stride.
-    pub fn at_byte<D: Logic>(
+    pub fn check_at_byte<D: Logic>(
         d: &D,
         len: &D::Int,
         offset: &D::Int,
@@ -66,7 +70,7 @@ impl Init {
         remainder: &D::Int,
     ) -> D::Bool {
         d.equal(remainder, &d.zero())
-            & Self::prefix(d, &d.mul(len, stride), offset, &d.mul(count, stride))
+            & Self::check_prefix(d, &d.mul(len, stride), offset, &d.mul(count, stride))
     }
 
     /// A single write into MaybeUninit initializes only the object at offset zero.

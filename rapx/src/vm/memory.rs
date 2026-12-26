@@ -539,7 +539,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if !stride.as_u64().is_some_and(|width| width > 0) {
                 return false;
             }
-            return self.path_implies(&safety_tags::spec::Init::at_byte(
+            return self.path_implies(&safety_tags::spec::Init::check_at_byte(
                 self,
                 len,
                 &offset,
@@ -548,7 +548,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 &offset.rem(&stride),
             ));
         };
-        self.path_implies(&safety_tags::spec::Init::prefix(self, len, &index, count))
+        self.path_implies(&safety_tags::spec::Init::check_prefix(self, len, &index, count))
     }
 
     /// Copy a prefix into raw allocator storage without initializing spare capacity.

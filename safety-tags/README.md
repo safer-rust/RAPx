@@ -306,7 +306,7 @@ pub fn index<D: Logic>(d: &D, i: &D::Int, len: &D::Int) -> D::Bool {
 
 ```rust,ignore
 pub fn range<D: Logic>(d: &D, start: &D::Int, end: &D::Int, len: &D::Int) -> D::Bool {
-    d.at_most(start, end) & Self::prefix(d, end, len)
+    d.at_most(start, end) & Self::check_prefix(d, end, len)
 }
 ```
 
@@ -353,7 +353,7 @@ disjointness.
 empty at the end of the slice. Scalars and inclusive ranges must advance.
 `IndicesInBound::check_prefix` checks the prefix against the array capacity and
 `IndicesInBound::check_member` bounds each quantified position. RAPx expands small
-arrays or quantifies the element checks. `IndicesDisjoint::ranges` uses the
+arrays or quantifies the element checks. `IndicesDisjoint::check_ranges` uses the
 same index overlap rule as `NonOverlap`. For opaque indices, both
 orientations of the overlap relation must be false.
 
@@ -446,17 +446,17 @@ with borrow evidence.
 
 ## Initialization, type evidence and disjointness
 
-[Init::established](src/spec/init.rs) selects a condition based on
+[Init::check_established_prefix](src/spec/init.rs) selects a condition based on
 the available initialization evidence.
 
 ```rust,ignore
-pub fn established<D: Logic>(
+pub fn check_established_prefix<D: Logic>(
     d: &D,
     len: &D::Int,
     count: &D::Int,
     prefix: Option<&D::Int>,
 ) -> D::Bool {
-    Self::prefix_len(d, len, count)
+    Self::check_prefix_len(d, len, count)
         & match prefix {
             Some(initialized) => d.at_most(count, initialized),
             None => d.equal(count, &d.zero()),
@@ -469,10 +469,10 @@ can be symbolic. For example, a buffer of length eight with three elements
 known initialized permits a request for three elements. With no prefix
 evidence, this rule can prove only a request for zero elements.
 
-- `Init::prefix` checks that the requested elements fit in an initialized
-  prefix. `Init::at_byte` also requires a whole-element offset. Loop
-  assumptions and proof obligations share `Init::prefix_len`. The proof
-  uses `Init::established` to require a matching typed prefix for a
+- `Init::check_prefix` checks that the requested elements fit in an initialized
+  prefix. `Init::check_at_byte` also requires a whole-element offset. Loop
+  assumptions and proof obligations share `Init::check_prefix_len`. The proof
+  uses `Init::check_established_prefix` to require a matching typed prefix for a
   nonempty request.
 - `Typed::check` checks the concrete extent before consulting recorded facts.
   A matching field with known initialization decides the check before any

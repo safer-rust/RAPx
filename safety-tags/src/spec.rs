@@ -88,12 +88,12 @@ define_properties! {
     IndexInBound(index: Target, len: Expr): Postcond;
 
     /// The two indices select disjoint elements.
-    IndicesDisjoint(left: Target, right: Target): Precond;
+    IndicesDisjoint(left: Target, right: Target): Postcond;
 
     /// Every index selects a valid element or range for this length.
     IndicesInBound(indices: Target, len: Expr): Precond;
 
-    /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::prefix).
+    /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::check_prefix).
     Init(p: Target): Precond | Hazard | Option;
     Init(p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option;
 

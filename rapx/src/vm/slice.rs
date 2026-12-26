@@ -1042,7 +1042,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// uninterpreted relation, with no additional axioms about index values.
     fn indices_disjoint(&self, left: &IndexValue, right: &IndexValue) -> Option<Bool> {
         match (left, right) {
-            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(IndicesDisjoint::ranges(
+            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(IndicesDisjoint::check_ranges(
                 self,
                 (a, b.as_ref()),
                 (c, d.as_ref()),
@@ -1060,9 +1060,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 let int = Sort::int();
                 let overlap =
                     FuncDecl::new("index_overlap", &[&int, &int, &int, &int], &Sort::bool());
-                let forward = overlap.apply(&[a, i, b, j]).as_bool()?;
-                let reverse = overlap.apply(&[b, j, a, i]).as_bool()?;
-                Some(IndicesDisjoint::opaque(forward, reverse))
+                let overlap_forward = overlap.apply(&[a, i, b, j]).as_bool()?;
+                let overlap_reverse = overlap.apply(&[b, j, a, i]).as_bool()?;
+                Some(IndicesDisjoint::check_opaque(overlap_forward, overlap_reverse))
             }
             _ => None,
         }

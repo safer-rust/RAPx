@@ -312,7 +312,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let bytes = formula::byte_len(self, &count, &self.size_sym_read(ty));
         if !self.path_implies(
-            &(Init::prefix_len(self, &length, &count) & bytes.le(self.allocation_size(root))),
+            &(Init::check_prefix_len(self, &length, &count) & bytes.le(self.allocation_size(root))),
         ) {
             return false;
         }
@@ -345,7 +345,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .as_ref()
             .filter(|(elem, _)| *elem == ty)
             .map(|(_, prefix)| prefix);
-        Some(Init::established(self, &len, &count, prefix))
+        Some(Init::check_established_prefix(self, &len, &count, prefix))
     }
 
     fn place_root_alloc(&self, cp: &ContractPlace) -> Option<AllocId> {

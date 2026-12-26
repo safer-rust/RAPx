@@ -3,7 +3,7 @@ use crate::formula::Logic;
 
 impl IndicesDisjoint {
     /// Checked when both indices have known range representations.
-    pub fn ranges<D: Logic>(
+    pub fn check_ranges<D: Logic>(
         d: &D,
         left: (&D::Int, Option<&D::Int>),
         right: (&D::Int, Option<&D::Int>),
@@ -13,11 +13,12 @@ impl IndicesDisjoint {
     {
         !NonOverlap::index_overlap(d, left, right)
     }
-    /// Opaque indices must exclude overlap in both orientations.
-    pub fn opaque<B: std::ops::BitOr<Output = B> + std::ops::Not<Output = B>>(
-        forward: B,
-        reverse: B,
+    /// Checked when opaque indices may overlap in either orientation.
+    /// Both orientations must exclude overlap.
+    pub fn check_opaque<B: std::ops::BitOr<Output = B> + std::ops::Not<Output = B>>(
+        overlap_forward: B,
+        overlap_reverse: B,
     ) -> B {
-        !(forward | reverse)
+        !(overlap_forward | overlap_reverse)
     }
 }
