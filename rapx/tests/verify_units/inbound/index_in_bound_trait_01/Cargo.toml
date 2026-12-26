@@ -1,0 +1,8 @@
+[package]
+name = "index_in_bound_trait_01"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[workspace]

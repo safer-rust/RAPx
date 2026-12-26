@@ -1,4 +1,14 @@
 // InBound
+#[test]
+fn index_in_bound_trait_postcondition() {
+    let output = run_with_args("verify_units/inbound/index_in_bound_trait_01", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "guarded_index", "SOUND");
+    assert_contain(
+        extract_block_after(&output, "function: guarded_index"),
+        "IndexInBound | Proved",
+    );
+}
+
 sound_tests! {
     inbound_sound_01: "verify_units/inbound/inbound_sound_01" => "sound_ptr_add_guarded",
     inbound_sound_02: "verify_units/inbound/inbound_sound_02" => "sound_from_raw_parts_prefix_two",

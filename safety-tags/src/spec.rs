@@ -85,7 +85,7 @@ define_properties! {
     InBound(p: Target, T: Ty, count: Expr = 1): Precond;
 
     /// The index selects a valid element or range for a slice of this length.
-    IndexInBound(index: Target, len: Expr): Precond;
+    IndexInBound(index: Target, len: Expr): Postcond;
 
     /// The two indices select disjoint elements.
     IndicesDisjoint(left: Target, right: Target): Precond;
