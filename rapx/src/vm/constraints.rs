@@ -32,6 +32,8 @@ pub(crate) struct Constraints<'tcx> {
     /// Session-wide templates only. Concrete bindings stay on this path.
     pub(super) recursive: Option<super::recursive::SummaryCache>,
     pub(super) entry_values: super::entry_value::ProofCache,
+    /// Original arguments of the root function for Rust postconditions.
+    pub(super) predicate_inputs: Option<std::rc::Rc<[VmValue<'tcx>]>>,
     /// Path-scoped term provenance caches used to keep expressions compact.
     pub(crate) term_caches: TermCaches<'tcx>,
 }

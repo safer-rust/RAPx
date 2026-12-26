@@ -1,0 +1,9 @@
+[package]
+name = "rust_expressions"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rapx-contracts = { path = "../../../../../contract" }
+
+[workspace]

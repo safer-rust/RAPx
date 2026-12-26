@@ -82,6 +82,12 @@ pub(crate) fn requirement_name(attr: &Attribute) -> Option<&'static str> {
         .find(|name| is_named_contract_attr(attr, name))
 }
 
+/// Summaries and predicate helpers must not bypass a declared precondition.
+pub(crate) fn has_requirement(attr: &Attribute) -> bool {
+    requirement_name(attr).is_some()
+        || crate::compat::contract_attr_matches(attr, &[], "rust_requires")
+}
+
 /// Parse matching attributes and retain diagnostics for attributes that fail to parse.
 fn parse_named_attrs<'tcx>(
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
@@ -211,6 +217,61 @@ pub(crate) fn declared_ensures<'tcx>(
     clauses
 }
 
+fn rust_predicates<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    kind: super::rust_predicate::Kind,
+    diagnostics: &mut Vec<ContractDiagnostic>,
+) -> Vec<DeclarationClause<'tcx>> {
+    let mut clauses = Vec::new();
+    for attr in declaration_attrs(tcx, id) {
+        let Some(span) = crate::compat::tool_attribute_span(attr) else {
+            continue;
+        };
+        let text = crate::compat::attribute_to_string(attr);
+        let Ok(Some((name, parsed))) = safety_tags::syntax::scoped_attribute(&text, &[]) else {
+            continue;
+        };
+        if name != kind.attribute() {
+            continue;
+        }
+        match super::rust_predicate::bind(tcx, id, &parsed, span, kind) {
+            Ok(property) => clauses.push(ContractClause {
+                site: Declaration {
+                    span: Some(span),
+                    premise: Vec::new(),
+                },
+                properties: vec![property],
+            }),
+            Err(message) => diagnostics.push(ContractDiagnostic {
+                span: Some(span),
+                message,
+            }),
+        }
+    }
+    clauses
+}
+
+/// Rust ensures are exit obligations. Do not export them as trusted call summaries.
+pub(crate) fn function_ensures<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+) -> (Vec<DeclarationClause<'tcx>>, Vec<ContractDiagnostic>) {
+    let mut diagnostics = Vec::new();
+    let mut clauses = if tcx.def_kind(id) == DefKind::Fn {
+        declared_ensures(tcx, id, "function ensures")
+    } else {
+        Vec::new()
+    };
+    clauses.extend(rust_predicates(
+        tcx,
+        id,
+        super::rust_predicate::Kind::Ensures,
+        &mut diagnostics,
+    ));
+    (safety_tags::ir::finish_ensures(clauses), diagnostics)
+}
+
 /// Check whether a local struct declares a RAPx invariant without parsing it.
 pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -> bool {
     if tcx.def_kind(struct_def_id) != DefKind::Struct {
@@ -235,7 +296,18 @@ pub(crate) fn get_call_requires_from_annotation<'tcx>(
 ) -> CollectedProperties<'tcx> {
     let source = super::trait_method_or_self(tcx, callee);
     let attrs = declaration_attrs(tcx, source);
-    collect_properties_with_diagnostics(tcx, attrs, callee, AttributeKind::Requires)
+    let mut result =
+        collect_properties_with_diagnostics(tcx, attrs, callee, AttributeKind::Requires);
+    let rust = rust_predicates(
+        tcx,
+        source,
+        super::rust_predicate::Kind::Requires,
+        &mut result.diagnostics,
+    );
+    result
+        .properties
+        .extend(rust.into_iter().flat_map(|clause| clause.properties));
+    result
 }
 
 /// Resolve source invariants against the actual ADT arguments at the use site.

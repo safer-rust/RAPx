@@ -364,6 +364,14 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Apply a single atom's direct effect (its `match kind` arm), without
     /// recursing into its subsumption consequences.
     fn assert_atom_direct(&mut self, property: &Property<'tcx>) {
+        if let Some(predicate) = crate::contract::RustPredicate::from_property(self.tcx, property) {
+            if let Some(condition) = self.eval_rust_predicate(predicate, None) {
+                self.push_path_constraint(condition);
+            } else {
+                self.record_unsupported_effect("could not evaluate Rust precondition");
+            }
+            return;
+        }
         let Property::Atom(atom) = property else {
             return;
         };

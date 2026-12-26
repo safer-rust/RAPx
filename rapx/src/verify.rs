@@ -310,12 +310,26 @@ impl<'tcx> VerifyDriver<'tcx> {
 
         // Explicit function postconditions are exit obligations even if the
         // body contains no unsafe checkpoints. Do not assume them at entry.
-        if !limits.timed_out && self.tcx.def_kind(target.def_id) == rustc_hir::def::DefKind::Fn {
-            let clauses = safety_tags::ir::finish_ensures(crate::contract::attr::declared_ensures(
-                self.tcx,
-                target.def_id,
-                "function ensures",
-            ));
+        if !limits.timed_out {
+            let (clauses, diagnostics) =
+                crate::contract::attr::function_ensures(self.tcx, target.def_id);
+            for error in diagnostics {
+                let message = error.display(self.tcx);
+                rap_warn!("{}", message);
+                all_results.push(PropertyCheckResult {
+                    checkpoint: checkpoint::CheckpointLocation {
+                        caller: target.def_id,
+                        block: rustc_middle::mir::START_BLOCK,
+                    },
+                    checkpoint_index: 0,
+                    callee_name: "function rust_ensures".into(),
+                    path_desc: message.clone(),
+                    property: Property::new_simple(PropertyKind::Unknown),
+                    result: CheckResult::Unknown(report::UnknownReason::UnsupportedMir(vec![
+                        message,
+                    ])),
+                });
+            }
             if !clauses.is_empty() {
                 progress.set_phase("checking postconditions");
                 let verifier = FunctionVerifier::new(
@@ -403,7 +417,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn verify_function_group(
         &self,
         def_id: DefId,
-        attempts: Vec<(usize, FunctionAttempt<'tcx>)>,
+        mut attempts: Vec<(usize, FunctionAttempt<'tcx>)>,
         collector: &mut VerifyTargetCollector<'tcx>,
         target_count: usize,
     ) -> FunctionVerdicts<'tcx> {
@@ -419,6 +433,15 @@ impl<'tcx> VerifyDriver<'tcx> {
         }
         let loop_errors = collector.collected_loops(def_id).errors.clone();
         let malformed_requires = !collector.declared_requires(def_id).diagnostics.is_empty();
+        // A counterexample without the missing premise need not be a valid call.
+        if malformed_requires
+            && def_id.as_local().is_some_and(|id| {
+                crate::util::mir_utils::has_contract_attr(self.tcx, id, "rust_requires")
+            })
+        {
+            Dashboard::skip(attempts.len());
+            attempts.clear();
+        }
         let mut tried_generic = false;
         let mut attempts = attempts.into_iter();
         while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {

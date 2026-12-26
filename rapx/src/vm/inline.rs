@@ -12,11 +12,13 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 use z3::{Params, SatResult, Solver};
 
+use super::query_context::QueryContext;
 use super::{
     InstantiatedBody,
     state::{AllocId, MemoryContent, VmExecutor, VmValue},
 };
 use crate::compat::{FxHashMap, FxHashSet, Spanned};
+use crate::contract::{ContractExpr, RustPredicate};
 use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
 use crate::util::{mir_utils, resolve};
 
@@ -207,6 +209,73 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
         }
+        self.contract_returns(state, method, false)
+    }
+
+    pub(crate) fn eval_rust_predicate(
+        &self,
+        predicate: RustPredicate<'_, 'tcx>,
+        query: Option<&QueryContext<'tcx>>,
+    ) -> Option<Bool> {
+        let result = match predicate {
+            RustPredicate::Requires {
+                function,
+                first,
+                rest,
+            } => {
+                let values = std::iter::once(first)
+                    .chain(rest)
+                    .map(|expr| match (query, expr) {
+                        (None, ContractExpr::Place(place)) => {
+                            self.bound_contract_place_value(place)
+                        }
+                        _ => self.eval_contract_expr_to_value(query, expr),
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                self.predicate_returns(self.clone(), function, values)?
+            }
+            RustPredicate::Ensures { function } => self.eval_rust_postcondition(function)?,
+        };
+        Some(result.eq(1))
+    }
+
+    fn eval_rust_postcondition(&self, predicate: DefId) -> Option<Int> {
+        let mut inputs = self
+            .path_state
+            .constraints
+            .predicate_inputs
+            .as_deref()?
+            .to_vec();
+        let body = self.tcx.optimized_mir(predicate);
+        if inputs.len() + 1 != body.arg_count || self.current_def_id() != self.target_def_id {
+            return None;
+        }
+        let mut state = self.clone();
+        let mut result = state.address_of_place(&Place::from(rustc_middle::mir::RETURN_PLACE))?;
+        result.ty = body.local_decls[Local::from_usize(body.arg_count)].ty;
+        inputs.push(result);
+        self.predicate_returns(state, predicate, inputs)
+    }
+
+    fn predicate_returns(
+        &self,
+        mut state: Self,
+        predicate: DefId,
+        values: Vec<VmValue<'tcx>>,
+    ) -> Option<Int> {
+        if values.len() != self.tcx.optimized_mir(predicate).arg_count {
+            return None;
+        }
+        state.enter_frame(predicate, None);
+        for (i, value) in values.into_iter().enumerate() {
+            let local = Local::from_usize(i + 1);
+            state.ensure_local_allocation(local);
+            state.set_local(local, value);
+        }
+        self.contract_returns(state, predicate, true)
+    }
+
+    fn contract_returns(&self, state: Self, method: DefId, predicate: bool) -> Option<Int> {
         let baseline = state.path_state.constraints.assertions.len();
         let body = self.tcx.optimized_mir(method);
         let mut pending = vec![(state, BasicBlock::from_usize(0), FxHashSet::default())];
@@ -257,6 +326,24 @@ impl<'tcx> VmExecutor<'tcx> {
                             pending.push((branch, target, visited.clone()));
                         }
                     }
+                }
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(next),
+                    ..
+                } if predicate => {
+                    let helper = mir_utils::dep_callee_def_id(func)?;
+                    let inputs = args
+                        .iter()
+                        .map(|arg| state.value_of_operand(&arg.node))
+                        .collect();
+                    let term = state.predicate_returns(state.clone(), helper, inputs)?;
+                    let ty = body.local_decls[destination.local].ty;
+                    state.ensure_local_allocation(destination.local);
+                    state.set_local(destination.local, VmValue::new(term, ty));
+                    pending.push((state, *next, visited));
                 }
                 TerminatorKind::Unreachable => {}
                 _ => return None,

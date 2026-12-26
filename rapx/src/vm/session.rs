@@ -43,6 +43,7 @@ pub(crate) struct VmSession<'tcx> {
     policy: ExecutionPolicy,
     recursive: Option<SummaryCache>,
     mutable_statics: FxHashSet<DefId>,
+    snapshot_inputs: bool,
 }
 
 impl<'tcx> VmSession<'tcx> {
@@ -69,6 +70,9 @@ impl<'tcx> VmSession<'tcx> {
             policy,
             recursive: policy.recursive_summaries.then(SummaryCache::default),
             mutable_statics: statics.definitions,
+            snapshot_inputs: target.as_local().is_some_and(|id| {
+                crate::util::mir_utils::has_contract_attr(tcx, id, "rust_ensures")
+            }),
         }
     }
 
@@ -92,6 +96,13 @@ impl<'tcx> VmSession<'tcx> {
                 break;
             }
             state.assert_contract_fact(property);
+        }
+        if self.snapshot_inputs {
+            state.path_state.constraints.predicate_inputs = state
+                .frame_body()
+                .args_iter()
+                .map(|local| state.local_value(local).cloned())
+                .collect();
         }
         state
     }

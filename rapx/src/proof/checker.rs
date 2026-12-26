@@ -157,6 +157,16 @@ impl PropertyChecker {
         property: &Property<'tcx>,
         cache: &PropertyCache,
     ) -> CheckResult {
+        if let Some(predicate) =
+            crate::contract::RustPredicate::from_property(vm_state.tcx, property)
+        {
+            let Some(condition) = vm_state.eval_rust_predicate(predicate, Some(query)) else {
+                return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+            };
+            let solver = z3::Solver::new();
+            vm_state.assert_all(&solver);
+            return self.smt_check(&solver, &condition.not());
+        }
         // Entry bytes cannot prove that a later mutation preserves their validity.
         if property.contract_kind() == safety_tags::ContractKind::Hazard
             && matches!(

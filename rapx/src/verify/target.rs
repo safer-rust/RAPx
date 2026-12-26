@@ -62,8 +62,8 @@ use super::{
 };
 use crate::util::fn_info::get_adt_def_id_by_adt_method;
 use crate::util::mir_utils::{
-    collect_return_block_indices, has_rapx_verify_attr, has_symbolic_array_length,
-    is_std_crate_def_id, is_trait_unsafe, resolve_impl_self_ty_def_id,
+    collect_return_block_indices, has_contract_attr, has_rapx_verify_attr,
+    has_symbolic_array_length, is_std_crate_def_id, is_trait_unsafe, resolve_impl_self_ty_def_id,
 };
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, collect_unsafe_callsites};
 
@@ -520,6 +520,45 @@ fn resolve_chain_contracts<'tcx>(
     contracts
 }
 
+/// Direct safe calls with an explicit Rust precondition also need a checkpoint.
+fn safe_predicate_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+) -> impl Iterator<Item = Checkpoint<'tcx>> {
+    tcx.optimized_mir(caller)
+        .basic_blocks
+        .iter_enumerated()
+        .filter_map(move |(block, data)| {
+            let (func, args, destination) = match &data.rapx_terminator().kind {
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    ..
+                } => (func, args, Some(destination.local)),
+                TerminatorKind::TailCall { func, args, .. } => (func, args, None),
+                _ => return None,
+            };
+            let callee = crate::util::mir_utils::dep_callee_def_id(func)?;
+            if !has_contract_attr(tcx, callee.as_local()?, "rust_requires")
+                || crate::util::mir_scan::get_fn_safety(tcx, callee) != rustc_hir::Safety::Safe
+            {
+                return None;
+            }
+            Some(Checkpoint {
+                caller,
+                callee: Some(callee),
+                block,
+                args: args.iter().map(|arg| arg.node.clone()).collect(),
+                kind: CheckpointKind::UnsafeCall,
+                requires: Vec::new(),
+                destination,
+                is_mut_ref: false,
+                stmt_index: data.statements.len(),
+            })
+        })
+}
+
 /// Internal write check derived from MIR/call effects, not a user contract.
 fn write_access_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> Property<'tcx> {
     let arg = |index| {
@@ -684,6 +723,7 @@ pub(crate) struct VerifyTargetCollector<'tcx> {
     config: Rc<VerifyConfig>,
     crate_filter_matched: bool,
     module_filter_matched: bool,
+    scan_rust_calls: bool,
     /// Function attempts collected from the current crate.
     pub(super) function_attempts: Vec<FunctionAttempt<'tcx>>,
     /// All struct targets to verify collected from the current crate.
@@ -703,6 +743,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             config,
             crate_filter_matched: false,
             module_filter_matched: false,
+            scan_rust_calls: false,
             function_attempts: Vec::new(),
             struct_targets: HashMap::new(),
             trait_targets: Vec::new(),
@@ -715,6 +756,13 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     pub(crate) fn collect_all(tcx: TyCtxt<'tcx>, config: Rc<VerifyConfig>) -> Self {
         crate::contract::attr::register_compound_properties(tcx);
         let mut collector = Self::new(tcx, config);
+        // Avoid requesting optimized MIR for every safe function in crates
+        // that have no Rust preconditions.
+        collector.scan_rust_calls = matches!(collector.config.mode, VerifyMode::Scan)
+            && tcx.hir_crate_items(()).free_items().any(|item| {
+                tcx.def_kind(item.owner_id.to_def_id()) == rustc_hir::def::DefKind::Fn
+                    && has_contract_attr(tcx, item.owner_id.def_id, "rust_requires")
+            });
         tcx.hir_visit_all_item_likes_in_crate(&mut collector);
         collector.check_module_filter_result();
         collector
@@ -901,6 +949,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             }
         }
         let mut checkpoints = collect_unsafe_callsites(self.tcx, def_id);
+        checkpoints.extend(safe_predicate_calls(self.tcx, def_id));
         for checkpoint in &mut checkpoints {
             let mir = self.tcx.optimized_mir(def_id);
             let Some(statement) = mir.basic_blocks[checkpoint.block]
@@ -1357,7 +1406,11 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             }
         }
 
+        let rust_contract = matches!(self.config.mode, VerifyMode::Scan)
+            && (has_contract_attr(self.tcx, id, "rust_requires")
+                || has_contract_attr(self.tcx, id, "rust_ensures"));
         if !matches!(self.config.mode, VerifyMode::Targeted)
+            && !rust_contract
             && !hir_contains_unsafe(self.tcx, body_id)
             && !function_has_rapx_struct_invariant(self.tcx, def_id)
             && !function_has_trait_ensurance(self.tcx, def_id)
@@ -1366,7 +1419,12 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
                 return;
             }
             let loops = self.collected_loops(def_id);
-            if loops.by_header.is_empty() && loops.errors.is_empty() {
+            if loops.by_header.is_empty()
+                && loops.errors.is_empty()
+                && (!self.scan_rust_calls
+                    || !self.tcx.is_mir_available(def_id)
+                    || safe_predicate_calls(self.tcx, def_id).next().is_none())
+            {
                 return;
             }
         }
@@ -1391,7 +1449,8 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
                     && first.raw_ptr_deref_checks.is_empty()
                     && first.static_mut_checks.is_empty()
                 {
-                    if first.invariants.is_empty()
+                    if !rust_contract
+                        && first.invariants.is_empty()
                         && first.loop_annotations.is_empty()
                         && self.collected_loops(def_id).errors.is_empty()
                     {

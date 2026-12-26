@@ -1,4 +1,62 @@
 #[test]
+fn rust_predicate_contracts() {
+    let output = run_with_args(
+        "verify_units/contracts/rust_predicates",
+        CMD_VERIFY_TARGETED,
+    );
+    for (function, result) in [
+        ("increment", "SOUND"),
+        ("wrapping_increment", "UNSOUND"),
+        ("valid_call", "SOUND"),
+        ("invalid_call", "UNSOUND"),
+        ("is_in_bounds", "SOUND"),
+        ("off_by_one", "UNSOUND"),
+        ("bad_signature", "UNKNOWN"),
+        ("partial_precondition", "UNKNOWN"),
+        ("overwritten_input", "UNSOUND"),
+        ("saved_input", "SOUND"),
+        ("discarded_result", "UNSOUND"),
+        ("unchecked_helper", "UNKNOWN"),
+        ("panicking_predicate", "UNKNOWN"),
+        ("impure_predicate", "UNKNOWN"),
+        ("unproved_callee", "UNSOUND"),
+        ("reordered_arguments", "SOUND"),
+        ("strict_equal", "UNSOUND"),
+    ] {
+        assert_function_result(&output, function, result);
+    }
+    assert_contain(&output, "small | Failed");
+    assert_contain(&output, "grows | Failed");
+    assert_contain(&output, "in_bounds | Failed");
+    assert_contain(&output, "signature mismatch for `wrong_type`");
+    assert_contain(&output, "unsupported Rust predicate `partial`");
+}
+
+#[test]
+fn rust_expression_contracts() {
+    let output = run_with_args(
+        "verify_units/contracts/rust_expressions",
+        CMD_VERIFY_TARGETED,
+    );
+    for (function, result) in [
+        ("advance", "SOUND"),
+        ("overflow", "UNSOUND"),
+        ("wraps", "SOUND"),
+        ("allowed", "SOUND"),
+        ("forbidden", "UNSOUND"),
+        ("below_range", "UNSOUND"),
+        ("above_range", "UNSOUND"),
+        ("is_in_bounds", "SOUND"),
+        ("contradictory", "UNSOUND"),
+        ("partial", "UNKNOWN"),
+    ] {
+        assert_function_result(&output, function, result);
+    }
+    assert_contain(&output, "#[requires(n < u8::MAX)] | Failed");
+    assert_contain(&output, "#[ensures(|result| *result > n)] | Failed");
+}
+
+#[test]
 fn dsl_custom_def() {
     let output = run_with_args(
         "verify_units/contracts/dsl_custom_def",
