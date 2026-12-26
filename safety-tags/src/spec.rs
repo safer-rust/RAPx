@@ -81,7 +81,7 @@ pub use valid_string::ValidStringEvidence;
 pub use valid_transmute::ValidTransmuteEvidence;
 pub use write_access::WriteAccess;
 
-// Keep declarations in alphabetical order by public tag, including renamed kinds.
+// Keep declarations in alphabetical order by Rust identifier.
 define_properties! {
     /// Aliasing hazard originating at `p`. See [live reference conflicts](Alias::check_borrow).
     Alias(p: Target): Hazard => check(AliasEvidence<'_>, facts);
@@ -92,12 +92,12 @@ define_properties! {
     /// The pointee's storage [is live](Alive::check) at the point of use.
     /// With a lifetime argument, the source must also [outlive it](Alive::check_lifetime).
     Alive(p: Target): Precond => check(AliveEvidence<I>);
-    Alive(p: Target, lifetime: Lifetime): Precond;
+    Alive(p: Target, lifetime: Lifetime): Precond => check(AliveEvidence<I>);
 
     /// A [live allocation](Allocated::check_subrange) covers the requested elements at `p`. A named allocator can be specified with `allocator = name`.
     Allocated(p: Target): Precond => check(AllocatedEvidence<I>);
-    Allocated(p: Target, T: Ty, n: Expr = 1): Precond;
-    Allocated(p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond;
+    Allocated(p: Target, T: Ty, n: Expr = 1): Precond => check(AllocatedEvidence<I>);
+    Allocated(p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond => check(AllocatedEvidence<I>);
 
     /// Raw pointer updates are synchronized or atomic.
     AtomicUpdate(T: Ty): Precond => check(AtomicUpdateEvidence, facts);
@@ -122,10 +122,16 @@ define_properties! {
 
     /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::check_prefix).
     Init(p: Target): Precond | Hazard | Option => check(InitEvidence<I>);
-    Init(p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option;
+    Init(p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option => check(InitEvidence<I>);
 
     /// The type contains no interior mutability.
     NoInternalMut(T: Ty): Precond => check(NoInternalMutEvidence, facts);
+
+    /// The type has [no internal or trailing padding](NoPadding::check_fields).
+    NoPadding(T: Ty): Precond => check(NoPaddingEvidence, facts);
+
+    /// The type contains no raw pointers.
+    NoRawPtr(T: Ty): Precond => check(Contains, facts);
 
     /// The address of `p` is nonzero.
     NonNull(p: Target): Precond => check(NonNullEvidence<I>);
@@ -139,14 +145,8 @@ define_properties! {
 
     /// The memory is nonvolatile. [The placeholder](NonVolatile::check_nothing) assumes this.
     NonVolatile(p: Target): Precond => check(NonVolatileEvidence, facts);
-    NonVolatile(p: Target, T: Ty): Precond;
-    NonVolatile(p: Target, T: Ty, n: Expr): Precond;
-
-    /// The type has [no internal or trailing padding](NoPadding::check_fields).
-    NoPadding(T: Ty): Precond => check(NoPaddingEvidence, facts);
-
-    /// The type contains no raw pointers.
-    NoRawPtr(T: Ty): Precond => check(Contains, facts);
+    NonVolatile(p: Target, T: Ty): Precond => check(NonVolatileEvidence, facts);
+    NonVolatile(p: Target, T: Ty, n: Expr): Precond => check(NonVolatileEvidence, facts);
 
     /// The address of `p` is zero.
     Null(p: Target): Precond => check(NullEvidence<I>);
@@ -156,8 +156,8 @@ define_properties! {
 
     /// The pointee has [no other live owner](Owning::check).
     Owning(p: Target): Precond => check(OwningEvidence, facts);
-    Owning(p: Target, T: Ty): Precond;
-    Owning(p: Target, T: Ty, n: Expr): Precond;
+    Owning(p: Target, T: Ty): Precond => check(OwningEvidence, facts);
+    Owning(p: Target, T: Ty, n: Expr): Precond => check(OwningEvidence, facts);
 
     /// The pointee stays at its address for the required lifetime.
     Pinned(p: Target, lifetime: Lifetime): Precond | Hazard => check(PinnedEvidence, facts);
@@ -170,7 +170,7 @@ define_properties! {
 
     /// The type has the specified [size in bytes](Size::bytes) or the indicated sizedness.
     Size(T: Ty, sizedness: Ident): Precond | Option as Sizedness => check(SizeEvidence<I>);
-    Size(T: Ty, bytes: Expr): Precond | Option as Bytes;
+    Size(T: Ty, bytes: Expr): Precond | Option as Bytes => check(SizeEvidence<I>);
 
     /// The result retains the slice's allocation and starts at its address plus
     /// the selected element offset times the element size (zero for ZSTs).
@@ -182,18 +182,18 @@ define_properties! {
     /// Each destination-sized chunk of the source is a valid destination value.
     SubsliceTransmute(From: Ty, To: Ty): Precond => check(SubsliceTransmuteEvidence<T>, facts);
 
-    /// Placeholder for an unresolved contract.
-    Unknown as "TobeSpecified": Precond;
-
     /// The type implements the named trait.
     Trait(T: Ty, bound: Ident): Precond | Option => check(TraitEvidence, facts);
 
     /// Each selected value satisfies the type invariant of `T`. See [type checks](Typed::check).
     Typed(p: Target): Precond => check(TypedFacts<'_, T>, facts);
-    Typed(p: Target, T: Ty, n: Expr = 1): Precond;
+    Typed(p: Target, T: Ty, n: Expr = 1): Precond => check(TypedFacts<'_, T>, facts);
 
     /// Interior mutation is exclusive to a unique owner.
     UniInternalMut(T: Ty): Precond => check(UniInternalMutEvidence, facts);
+
+    /// Placeholder for an unresolved contract.
+    Unknown as "TobeSpecified": Precond;
 
     /// Execution cannot reach this point.
     Unreachable(): Precond => check;
@@ -204,15 +204,15 @@ define_properties! {
     /// Scan to the first NUL, or check a [bounded string](crate::strings::CStrMode).
     /// With a length, `with_nul` defaults to true.
     ValidCString(p: Target): Precond => check(ValidCStringEvidence<I>);
-    ValidCString(p: Target, n: Expr): Precond;
-    ValidCString(p: Target, n: Expr, with_nul: Bool): Precond;
+    ValidCString(p: Target, n: Expr): Precond => check(ValidCStringEvidence<I>);
+    ValidCString(p: Target, n: Expr, with_nul: Bool): Precond => check(ValidCStringEvidence<I>);
 
     /// All supplied [numeric comparisons](crate::numeric::RelOp) hold, for example `ValidNum(i <= n)`.
     ValidNum(condition: Expr, ...): Precond => check(ValidNumEvidence<I>);
 
     /// The selected bytes form [valid UTF-8](crate::strings::valid_utf8).
     ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringEvidence<I>, extended);
-    ValidString(p: Target): Precond | Hazard;
+    ValidString(p: Target): Precond | Hazard => check(ValidStringEvidence<I>, extended);
 
     /// Every valid source representation is [valid for the destination](ValidTransmute::check).
     ValidTransmute(From: Ty, To: Ty): Precond => check(ValidTransmuteEvidence, facts);

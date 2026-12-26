@@ -11,7 +11,7 @@ macro_rules! define_properties {
         : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty $(, $mode:ident)?))?)?;
         $(
             $name:ident ($($params:tt)*)
-            : $next:ident $(| $more:ident)* $(as $view:ident $(($lowering:ident))? $(=> check($form_ty:ty))?)?;
+            : $next:ident $(| $more:ident)* $(as $view:ident $(($lowering:ident))?)? => check($form_ty:ty $(, $form_mode:ident)?);
         )*
     )*) => {
         $(
@@ -20,9 +20,9 @@ macro_rules! define_properties {
         define_properties!(@registry $(
             $(#[$doc])+
             $kind $(as $tag)? [
-                $(($($first)*);)?
-                $(($($params)*) $(as $view $(($lowering))? $(=> check($form_ty))?)?;)*
-            ] : $role $(| $other)* $(as $first_view)? $(=> $check $(($evidence $(, $mode)?))?)?;
+                $(($($first)*))? $(as $first_view)? $(=> $check $(($evidence $(, $mode)?))?)?;
+                $(($($params)*) $(as $view $(($lowering))?)? => check($form_ty $(, $form_mode)?);)*
+            ] : $role $(| $other)*;
         )*);
     };
     (@validate $expected:tt) => {};
@@ -38,8 +38,9 @@ macro_rules! define_properties {
     (@registry $(
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)?
-        [$(($($params:tt)*) $(as $view:ident $(($lowering:ident))? $(=> check($form_ty:ty))?)?;)*]
-        : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty $(, $mode:ident)?))?)?;
+        [$(($($params:tt)*) $(as $view:ident $(($lowering:ident))?)?
+            => $check:ident $(($evidence:ty $(, $mode:ident)?))?;)* $(;)?]
+        : $role:ident $(| $other:ident)*;
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,7 +106,8 @@ macro_rules! define_properties {
         ];
 
         safety_tags_macros::define_check_requests! {
-            $($kind [$(($($params)*) $(as $view $(($lowering))? $(=> check($form_ty))?)?;)*] $(as $first_view)? $(=> $check $(($evidence $(, $mode)?))?)?;)*
+            $($kind [$(($($params)*) $(as $view $(($lowering))?)?
+                => $check $(($evidence $(, $mode)?))?;)*];)*
         }
     };
     (@role Option) => { ContractKind::Option_ };

@@ -20,6 +20,7 @@ struct Form {
     params: Vec<Parameter>,
     view: Option<Ident>,
     lowered: bool,
+    mode: CheckMode,
     evidence: Option<syn::Type>,
 }
 
@@ -73,23 +74,41 @@ impl Parse for Form {
                 ));
             }
         }
-        let evidence = if input.peek(Token![=>]) {
-            parse_check(input)?;
-            let ty;
-            parenthesized!(ty in input);
-            let evidence = ty.parse()?;
-            if !ty.is_empty() {
-                return Err(ty.error("expected a single evidence type"));
+        parse_check(input)?;
+        let mut mode = CheckMode::Basic;
+        let evidence = if input.peek(syn::token::Paren) {
+            let args;
+            parenthesized!(args in input);
+            let ty = args.parse()?;
+            if args.peek(Token![,]) {
+                args.parse::<Token![,]>()?;
+                let strategy: Ident = args.parse()?;
+                mode = match strategy.to_string().as_str() {
+                    "facts" => CheckMode::Facts,
+                    "extended" => CheckMode::Extended,
+                    _ => {
+                        return Err(syn::Error::new(
+                            strategy.span(),
+                            "expected facts or extended",
+                        ));
+                    }
+                };
             }
-            Some(evidence)
-        } else {
+            if !args.is_empty() {
+                return Err(args.error("unexpected check argument"));
+            }
+            Some(ty)
+        } else if params.is_empty() {
             None
+        } else {
+            return Err(input.error("check requires an explicit evidence type"));
         };
         input.parse::<Token![;]>()?;
         Ok(Self {
             params,
             view,
             lowered,
+            mode,
             evidence,
         })
     }
@@ -105,8 +124,6 @@ enum CheckMode {
 struct Declaration {
     kind: Ident,
     forms: Vec<Form>,
-    mode: CheckMode,
-    evidence: Option<syn::Type>,
 }
 
 struct Catalog(Vec<Declaration>);
@@ -180,47 +197,10 @@ impl Parse for Catalog {
             while !forms_input.is_empty() {
                 forms.push(forms_input.parse::<Form>()?);
             }
-            if forms.is_empty() {
-                input.parse::<Token![;]>()?;
-                continue;
-            }
-            forms[0].view = parse_view(input)?;
-            parse_check(input)?;
-            let mut mode = CheckMode::Basic;
-            let evidence = if input.peek(syn::token::Paren) {
-                let args;
-                parenthesized!(args in input);
-                let ty = args.parse()?;
-                if args.peek(Token![,]) {
-                    args.parse::<Token![,]>()?;
-                    let strategy: Ident = args.parse()?;
-                    mode = match strategy.to_string().as_str() {
-                        "facts" => CheckMode::Facts,
-                        "extended" => CheckMode::Extended,
-                        _ => {
-                            return Err(syn::Error::new(
-                                strategy.span(),
-                                "expected facts or extended",
-                            ));
-                        }
-                    };
-                }
-                if !args.is_empty() {
-                    return Err(args.error("unexpected check argument"));
-                }
-                Some(ty)
-            } else if forms.len() == 1 && forms[0].params.is_empty() {
-                None
-            } else {
-                return Err(input.error("check requires an explicit evidence type"));
-            };
             input.parse::<Token![;]>()?;
-            declarations.push(Declaration {
-                kind,
-                forms,
-                mode,
-                evidence,
-            });
+            if !forms.is_empty() {
+                declarations.push(Declaration { kind, forms });
+            }
         }
         Ok(Self(declarations))
     }
@@ -236,22 +216,26 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut extended_checks = Vec::new();
 
     for declaration in catalog.0 {
-        let Declaration {
-            kind,
-            mut forms,
-            mode,
-            mut evidence,
-        } = declaration;
-        let check_forms = forms.iter().any(|form| form.evidence.is_some());
-        if check_forms {
-            if mode != CheckMode::Basic || forms.iter().skip(1).any(|form| form.evidence.is_none())
-            {
-                return Err(syn::Error::new(
-                    kind.span(),
-                    "declare check(Evidence) on every form or only on the first",
-                ));
-            }
-            forms[0].evidence = evidence.take();
+        let Declaration { kind, forms } = declaration;
+        let mode = forms[0].mode;
+        if forms.iter().any(|form| form.mode != mode) {
+            return Err(syn::Error::new(
+                kind.span(),
+                "overloads must use the same check mode",
+            ));
+        }
+        let evidence = &forms[0].evidence;
+        let check_forms = forms.iter().any(|form| form.evidence != *evidence);
+        if check_forms
+            && (mode != CheckMode::Basic
+                || forms
+                    .iter()
+                    .any(|form| form.view.is_none() || form.evidence.is_none()))
+        {
+            return Err(syn::Error::new(
+                kind.span(),
+                "shared resolvers require the same evidence type on every overload",
+            ));
         }
         let args_type = format_ident!("{}Args", kind);
         let mut method_name = String::from("resolve");
@@ -267,12 +251,6 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
             .max_by_key(|form| form.params.len())
             .ok_or_else(|| syn::Error::new(kind.span(), "checked property needs a form"))?;
         let divergent = forms.iter().any(|form| form.view.is_some());
-        if check_forms && !divergent {
-            return Err(syn::Error::new(
-                kind.span(),
-                "per-form evidence requires named views",
-            ));
-        }
         if divergent {
             let mut form_variants = Vec::new();
             let mut form_routes = Vec::new();
@@ -281,7 +259,8 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                     .view
                     .as_ref()
                     .ok_or_else(|| syn::Error::new(kind.span(), "name every variant with `as`"))?;
-                if let Some(form_evidence) = &form.evidence {
+                if check_forms {
+                    let form_evidence = &form.evidence;
                     let mut suffix = String::new();
                     for ch in variant.to_string().chars() {
                         if ch.is_uppercase() {
@@ -429,7 +408,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
         routes.push(quote! {
             PropertyKind::#kind => Some(Self::#kind(#args_type::from_property(property)?))
         });
-        if let Some(evidence) = evidence {
+        if !check_forms && let Some(evidence) = evidence {
             host_methods.push(quote! {
                 fn #method(&self, _args: &#args_type<'_, T, D, R>) -> Option<#evidence> {
                     None

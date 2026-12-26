@@ -151,21 +151,22 @@ the VM lacks evidence.
 
 Write each overload as a complete declaration in `spec.rs`. Group the
 signatures under one doc comment. Repeat the tag name and roles in the
-same order. The macro checks them and registers a single tag.
+same order and declare the evidence type on every signature. The macro
+checks the declarations and registers a single tag.
 
 ```rust,ignore
 /// The selected bytes form valid UTF-8.
-ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard;
-ValidString(p: Target): Precond | Hazard;
+ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringEvidence<I>, extended);
+ValidString(p: Target): Precond | Hazard => check(ValidStringEvidence<I>, extended);
 ```
 
 Each signature can have its own binding and default arguments.
 
 ```rust,ignore
 /// Check the pointer extent or a slice selection.
-InBound(p: Target): Precond;
-InBound(slice: Target, index: Expr): Precond;
-InBound(p: Target, T: Ty, count: Expr = 1): Precond;
+InBound(p: Target): Precond as Pointer => check(InBoundPointerEvidence<I>);
+InBound(slice: Target, index: Expr): Precond as Slice(index_access) => check(InBoundSliceEvidence<I>);
+InBound(p: Target, T: Ty, count: Expr = 1): Precond as TypedPointer => check(InBoundTypedPointerEvidence<I>);
 ```
 
 After overload resolution, [InBound](src/spec/in_bound.rs) treats the
@@ -287,8 +288,9 @@ slice metadata before passing the byte extent to the rule. For example,
 three `u32` elements require twelve bytes. The public contract remains
 `Allocated(p, u32, 3)`.
 
-Each `check(Evidence)` declaration generates a typed operand view, a
-`CheckRequest` variant and a `CheckHost` resolver returning `Option<Evidence>`.
+Every signature with operands declares its evidence type. Each checked
+property generates a typed operand view and a `CheckRequest` variant. Its
+`CheckHost` resolvers return `Option<Evidence>`.
 For example, `Alive(p: Target): Precond => check(AliveEvidence<I>);` connects
 `AliveArgs` to `AliveEvidence<I>` through `CheckHost::resolve_alive`. Here `I` is the
 host's integer term type and `T` in an evidence type is the host's type identity.
@@ -303,8 +305,9 @@ evidence leaves the obligation unresolved.
 - `Unreachable(): Precond => check;` needs no resolver. It produces a false condition
   for the host to check under the path constraints.
 
-Overloads share the first signature's resolver unless every signature declares
-its own evidence. For example, `Size` uses one resolver. Byte counts require
+Overloads with the same evidence type share a resolver. Distinct evidence
+types require named views and generate separate resolvers. All overloads
+use the same check mode. For example, `Size` uses one resolver. Byte counts require
 `SizeEvidence::Bytes` and sizedness keywords require `SizeEvidence::Keyword`.
 A mismatched variant returns `None`. Each `InBound` and `NonOverlap` form has
 its own resolver and evidence type. The `as Slice(index_access)` annotation
