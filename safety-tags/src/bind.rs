@@ -35,9 +35,14 @@ pub fn bind_positional<T, D, R>(
     }
     // Keep trailing defaults implicit in the IR. Fill gaps before named arguments.
     if args.len() < form.len() {
-        let (index, value) = spec.kind.default_expr(form)?;
+        let (index, value) = spec.kind.default_arg(form)?;
         if index < args.len() {
-            args.insert(index, PropertyArg::Expr(ContractExpr::Const(value.into())));
+            let arg = match (form[index], value) {
+                (_, spec::DefaultArg::Expr(n)) => PropertyArg::Expr(ContractExpr::Const(n.into())),
+                (Bool(name), spec::DefaultArg::Bool(b)) => PropertyArg::Bool(name, b),
+                _ => return None,
+            };
+            args.insert(index, arg);
         }
     }
     Some(args)

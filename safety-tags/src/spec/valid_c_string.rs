@@ -32,24 +32,22 @@ impl ValidCString {
         flag: impl FnOnce(&A) -> Option<bool>,
     ) -> Option<CStrInput<N>> {
         let (n, with_nul) = match args {
-            [_] => (None, None),
-            [_, n] => (Some(n), None),
-            [_, n, with_nul] => (Some(n), Some(flag(with_nul)?)),
+            [_] => return Some(CStrInput::Prefix),
+            [_, n] => (
+                n,
+                super::find_spec("ValidCString")?.default_bool("with_nul")?,
+            ),
+            [_, n, with_nul] => (n, flag(with_nul)?),
             _ => return None,
         };
-        Self::resolve_input(n, with_nul, length)
+        Some(Self::bounded(length(n)?, with_nul))
     }
 
-    fn resolve_input<A, N>(
-        n: Option<&A>,
-        with_nul: Option<bool>,
-        length: impl FnOnce(&A) -> Option<N>,
-    ) -> Option<CStrInput<N>> {
-        match (n, with_nul) {
-            (None, None) => Some(CStrInput::Prefix),
-            (Some(n), Some(false)) => Some(CStrInput::Payload(length(n)?)),
-            (Some(n), _) => Some(CStrInput::Exact(length(n)?)),
-            _ => None,
+    fn bounded<N>(length: N, with_nul: bool) -> CStrInput<N> {
+        if with_nul {
+            CStrInput::Exact(length)
+        } else {
+            CStrInput::Payload(length)
         }
     }
 
@@ -158,7 +156,7 @@ impl<'a, T, D, R> super::ValidCStringArgs<'a, T, D, R> {
     ) -> Option<CStrInput<N>> {
         match self {
             Self::Scan(_) => Some(CStrInput::Prefix),
-            Self::Bytes(args) => ValidCString::resolve_input(Some(args.n), args.with_nul, length),
+            Self::Bytes(args) => Some(ValidCString::bounded(length(args.n)?, args.with_nul)),
         }
     }
 }

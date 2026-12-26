@@ -143,9 +143,9 @@ for `Align`, `Null` and `NonNull`. RAPx uses the same comparison when assuming
 and checking a contract. No runtime call is inserted.
 
 RAPx checks at compile time that each declared tag has exactly one verification
-path, either an address predicate or a native checker. The unresolved
-placeholder `TobeSpecified` is excluded. A checker can return `Unknown` when
-the VM lacks evidence.
+path, either an address predicate or a native checker. The lookup functions still
+recognize `TobeSpecified` in the standard library data. It maps to the internal
+`PropertyKind::Unknown` and has no entry in `SPECS`.
 
 ## Overloading a tag
 
@@ -156,19 +156,21 @@ checks the declarations and registers a single tag.
 
 ```rust,ignore
 /// The selected bytes form valid UTF-8.
-ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard as Bytes => check(ValidStringBytesEvidence<I>);
-ValidString(p: Target): Precond | Hazard as Iterator => check(ValidStringIteratorEvidence<I>);
+ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringBytesEvidence<I>);
+ValidString(p: Target): Precond | Hazard => check(ValidStringIteratorEvidence<I>);
 ```
 
-Use distinct `as` names when the host resolves different operands. Repeat a
-name to share a resolver across forms with optional arguments. Each form
-keeps its original position in the signature registry.
+Name each evidence type `<Tag><Variant>Evidence`. The macro derives the
+argument type and resolver from this name. For example, `ValidStringBytesEvidence`
+generates `ValidStringBytesArgs` and `CheckHost::resolve_valid_string_bytes`.
+Forms that use the same evidence name share a resolver. A Rust type alias
+can give a shared evidence layout a distinct resolver for each form.
 
 ```rust,ignore
 /// Check the pointer extent or a slice selection.
-InBound(p: Target): Precond as Pointer => check(InBoundPointerEvidence<I>);
-InBound(slice: Target, index: Expr): Precond as Slice(index_access) => check(InBoundSliceEvidence<I>);
-InBound(p: Target, T: Ty, count: Expr = 1): Precond as TypedPointer => check(InBoundTypedPointerEvidence<I>);
+InBound(p: Target): Precond => check(InBoundPointerEvidence<I>);
+InBound(slice: Target, index: Expr): Precond [index_access] => check(InBoundSliceEvidence<I>);
+InBound(p: Target, T: Ty, count: Expr = 1): Precond => check(InBoundTypedPointerEvidence<I>);
 ```
 
 After overload resolution, [InBound](src/spec/in_bound.rs) treats the
@@ -177,7 +179,7 @@ After overload resolution, [InBound](src/spec/in_bound.rs) treats the
 and resolves the element type of each slice.
 
 Omitting the pointer count selects one
-element. An explicit zero remains zero. A signature can declare one integer
+element. An explicit zero remains zero. A signature can declare one integer or boolean
 default, including before a named allocator in `Allocated`.
 
 | Call | Selected interpretation |
@@ -293,8 +295,8 @@ three `u32` elements require twelve bytes. The public contract remains
 Every signature with operands declares its evidence type. Each checked
 property generates a typed operand view and a `CheckRequest` variant. Its
 `CheckHost` resolvers return `Option<Evidence>`.
-Each `as Name` in the catalog selects a typed argument struct and resolver.
-For example, `InBound(slice, index)` uses `as Slice(index_access)`. The
+For example, `InBound(slice, index)` uses `InBoundSliceEvidence` with
+the `[index_access]` marker. The
 binding step recovers the slice and index from the combined IR expression.
 A host receives both fields directly.
 
@@ -322,9 +324,9 @@ requires `SizeSizednessEvidence` with layout facts. The library interprets
 the keyword. A host can implement just one of these methods.
 
 Separate forms can reuse the same evidence layout. For example, both
-`ValidString` resolvers supply bytes in read order. Forms sharing a view
-also share a resolver. The two bounded `ValidCString` forms use `as Bytes`
-with an optional `with_nul` flag that defaults to true.
+`ValidString` resolvers supply bytes in read order. The bounded `ValidCString` signature
+declares `with_nul: Bool = true`. Its resolver receives a `bool` in
+`ValidCStringBytesArgs::with_nul`, including when the caller omits the flag.
 
 The IR retains the selected signature. When a signature is missing and more
 than one form matches, the request remains unresolved. Generic hosts can use
@@ -687,7 +689,7 @@ fn utf8_valid(&self, bytes: &[Self::Int]) -> Option<Self::Bool> {
 }
 ```
 
-The checker and VM use `ValidCStringArgs::input` for the default flag and
+The checker and VM use `ValidCStringArgs::input` for the termination mode and
 `ValidStringArgs::input` for iterator or byte-count selection.
 An unresolved length leaves the obligation open.
 

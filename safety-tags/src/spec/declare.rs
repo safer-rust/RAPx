@@ -1,17 +1,15 @@
 //! Generate the public tag registry and marker types.
 
-// Keep source names, accepted forms and the enum in sync. A source tag can
-// have a different spelling from its internal kind (e.g. TobeSpecified).
 macro_rules! define_properties {
     // A documented declaration starts a tag. Collect its additional
     // signatures before generating one enum variant and one registry entry.
     ($(
         $(#[$doc:meta])+
-        $kind:ident $(as $tag:literal)? $(($($first:tt)*))?
-        : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty))?)?;
+        $kind:ident ($($first:tt)*)
+        : $role:ident $(| $other:ident)* $([$first_lowering:ident])? => check $(($evidence:ty))?;
         $(
             $name:ident ($($params:tt)*)
-            : $next:ident $(| $more:ident)* $(as $view:ident $(($lowering:ident))?)? => check($form_ty:ty);
+            : $next:ident $(| $more:ident)* $([$lowering:ident])? => check($form_ty:ty);
         )*
     )*) => {
         $(
@@ -19,9 +17,9 @@ macro_rules! define_properties {
         )*
         define_properties!(@registry $(
             $(#[$doc])+
-            $kind $(as $tag)? [
-                $(($($first)*))? $(as $first_view)? $(=> $check $(($evidence))?)?;
-                $(($($params)*) $(as $view $(($lowering))?)? => check($form_ty);)*
+            $kind [
+                ($($first)*) $([$first_lowering])? => check $(($evidence))?;
+                $(($($params)*) $([$lowering])? => check($form_ty);)*
             ] : $role $(| $other)*;
         )*);
     };
@@ -37,9 +35,9 @@ macro_rules! define_properties {
     };
     (@registry $(
         $(#[$doc:meta])+
-        $kind:ident $(as $tag:literal)?
-        [$(($($params:tt)*) $(as $view:ident $(($lowering:ident))?)?
-            => $check:ident $(($evidence:ty))?;)* $(;)?]
+        $kind:ident
+        [$(($($params:tt)*) $([$lowering:ident])?
+            => check $(($evidence:ty))?;)+]
         : $role:ident $(| $other:ident)*;
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
@@ -51,6 +49,8 @@ macro_rules! define_properties {
                 #[doc = concat!("\n\nRoles: `", stringify!($role $(| $other)*), "`")]
                 $kind,
             )*
+            /// Internal placeholder for an unresolved or missing contract.
+            Unknown,
             /// Equality of memory ranges with a loop-entry snapshot.
             LoopEntryRangeEq,
             /// Disjointness of the initialized prefix of a reference array.
@@ -64,6 +64,7 @@ macro_rules! define_properties {
             pub const fn contract_roles(self) -> &'static [ContractKind] {
                 match self {
                     $(Self::$kind => &[define_properties!(@role $role), $(define_properties!(@role $other)),*],)*
+                    Self::Unknown => &[ContractKind::Precond],
                     Self::LoopEntryRangeEq | Self::NonOverlapPrefix | Self::WriteAccess => &[],
                 }
             }
@@ -79,8 +80,8 @@ macro_rules! define_properties {
                 }
             }
 
-            /// Position and value of the optional integer operand of this signature.
-            pub(crate) fn default_expr(self, form: &[ArgKind]) -> Option<(usize, u64)> {
+            /// Position and value of the optional operand of this signature.
+            pub(crate) fn default_arg(self, form: &[ArgKind]) -> Option<(usize, signature::DefaultArg)> {
                 match (self, form) {
                     $($(
                         (Self::$kind, define_properties!(@form $($params)*)) =>
@@ -91,16 +92,19 @@ macro_rules! define_properties {
             }
         }
 
-        $(define_properties!(@marker $kind [$(#[$doc])*]);)*
+        $(
+            $(#[$doc])*
+            pub struct $kind;
+        )*
 
         /// Positional property tags available to contract authors.
         pub static SPECS: &[PropertySpec] = &[
             $(PropertySpec {
-                tag: define_properties!(@name $kind $($tag)?),
+                tag: stringify!($kind),
                 kind: PropertyKind::$kind,
                 forms: &[$(&define_properties!(@form $($params)*)),*],
                 parameter_names: &[$(&define_properties!(@names $($params)*)),*],
-                lowerings: &[ $(define_properties!(@lowering $($($lowering)?)?)),* ],
+                lowerings: &[ $(define_properties!(@lowering $($lowering)?)),* ],
                 contract_kind: define_properties!(@role $role),
             }),*
         ];
@@ -112,19 +116,14 @@ macro_rules! define_properties {
                 Trait, Typed, UniInternalMut, ValidTransmute,
             ];
 
-            $($kind [$(($($params)*) $(as $view $(($lowering))?)?
-                => $check $(($evidence))?;)*];)*
+            $($kind [$(($($params)*) $([$lowering])?
+                => check $(($evidence))?;)*];)*
         }
     };
     (@role Option) => { ContractKind::Option_ };
     (@role $role:ident) => { ContractKind::$role };
     (@lowering index_access) => { Some(signature::FormLowering::IndexAccess) };
     (@lowering) => { None };
-    (@marker Unknown $docs:tt) => {};
-    (@marker $kind:ident [$($docs:tt)*]) => {
-        $($docs)*
-        pub struct $kind;
-    };
     (@names $($p:ident: $arg:ident),+, ...) => { [$(stringify!($p)),+] };
     (@names $($p:ident: $arg:ident $(= $n:literal)?),*) => { [$(stringify!($p)),*] };
     (@form $($p:ident: $arg:ident),+, ...) => {
@@ -141,14 +140,17 @@ macro_rules! define_properties {
     };
     // Allow one default per signature, including before a named argument.
     (@default $i:expr;) => { None };
-    (@default $i:expr; Expr = $n:literal, $($rest:ident,)*) => { Some(($i, $n)) };
+    (@default $i:expr; Expr = $n:literal, $($rest:ident,)*) => {
+        Some(($i, signature::DefaultArg::Expr($n)))
+    };
+    (@default $i:expr; Bool = $b:literal, $($rest:ident,)*) => {
+        Some(($i, signature::DefaultArg::Bool($b)))
+    };
     (@default $i:expr; $arg:ident, $($rest:tt)*) => {
         define_properties!(@default $i + 1; $($rest)*)
     };
     (@arg $param:ident Bool) => { ArgKind::Bool(stringify!($param)) };
     (@arg $param:ident $arg:ident) => { ArgKind::$arg };
-    (@name $kind:ident $tag:literal) => { $tag };
-    (@name $kind:ident) => { stringify!($kind) };
 }
 
 pub(super) use define_properties;

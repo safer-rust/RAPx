@@ -5,20 +5,19 @@ use std::collections::BTreeMap;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    Ident, LitInt, Result, Token, bracketed, parenthesized,
+    Ident, Lit, Result, Token, bracketed, parenthesized,
     parse::{Parse, ParseStream},
 };
 
 struct Parameter {
     name: Ident,
     role: Ident,
-    default: Option<u64>,
+    default: Option<Lit>,
     variadic: bool,
 }
 
 struct Form {
     params: Vec<Parameter>,
-    view: Option<Ident>,
     lowered: bool,
     evidence: Option<syn::Type>,
 }
@@ -34,7 +33,7 @@ impl Parse for Form {
             let role = operands.parse()?;
             let default = if operands.peek(Token![=]) {
                 operands.parse::<Token![=]>()?;
-                Some(operands.parse::<LitInt>()?.base10_parse()?)
+                Some(operands.parse::<Lit>()?)
             } else {
                 None
             };
@@ -55,11 +54,10 @@ impl Parse for Form {
                 variadic,
             });
         }
-        let view = parse_view(input)?;
-        let lowered = input.peek(syn::token::Paren);
+        let lowered = input.peek(syn::token::Bracket);
         if lowered {
             let lowering;
-            parenthesized!(lowering in input);
+            bracketed!(lowering in input);
             let name: Ident = lowering.parse()?;
             if name != "index_access" || !lowering.is_empty() {
                 return Err(lowering.error("expected index_access"));
@@ -90,7 +88,6 @@ impl Parse for Form {
         input.parse::<Token![;]>()?;
         Ok(Self {
             params,
-            view,
             lowered,
             evidence,
         })
@@ -152,12 +149,31 @@ fn operand_binding(
     Ok((field, field_type, getter))
 }
 
-fn parse_view(input: ParseStream<'_>) -> Result<Option<Ident>> {
-    if input.peek(Token![as]) {
-        input.parse::<Token![as]>()?;
-        return Ok(Some(input.parse()?));
+fn evidence_variant(kind: &Ident, evidence: &syn::Type) -> Result<Option<Ident>> {
+    let mut ty = evidence;
+    while let syn::Type::Group(group) = ty {
+        ty = &group.elem;
     }
-    Ok(None)
+    let syn::Type::Path(path) = ty else {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "expected a named evidence type",
+        ));
+    };
+    let ident = &path.path.segments.last().unwrap().ident;
+    let name = ident.to_string();
+    let variant = name
+        .strip_prefix(&kind.to_string())
+        .and_then(|s| s.strip_suffix("Evidence"))
+        .ok_or_else(|| {
+            syn::Error::new(ident.span(), format!("expected {kind}<Variant>Evidence"))
+        })?;
+    if variant.is_empty() {
+        return Ok(None);
+    }
+    syn::parse_str(variant)
+        .map(Some)
+        .map_err(|_| syn::Error::new(ident.span(), "invalid variant name in evidence type"))
 }
 
 fn parse_check(input: ParseStream<'_>) -> Result<()> {
@@ -222,21 +238,26 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
     for Declaration { kind, forms } in catalog.declarations {
         let concrete_checks = catalog.concrete_checks.remove(&kind);
         let args_type = format_ident!("{}Args", kind);
-        let named_views = forms.iter().any(|form| form.view.is_some());
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (index, form) in forms.iter().enumerate() {
-            if named_views && form.view.is_none() {
-                return Err(syn::Error::new(kind.span(), "name every variant with `as`"));
-            }
-            groups
-                .entry(form.view.as_ref())
-                .or_default()
-                .push((index, form));
+            let variant = match &form.evidence {
+                Some(ty) => evidence_variant(&kind, ty)?,
+                None => None,
+            };
+            groups.entry(variant).or_default().push((index, form));
+        }
+        let named_views = !groups.contains_key(&None);
+        if !named_views && groups.len() > 1 {
+            return Err(syn::Error::new(
+                kind.span(),
+                "each overload needs a variant in its evidence name",
+            ));
         }
         let mut form_variants = Vec::new();
         let mut form_routes = Vec::new();
         let mut concrete_routes = Vec::new();
         for (view, group) in groups {
+            let view = view.as_ref();
             let name = match view {
                 Some(view) => format_ident!("{kind}{view}"),
                 None => kind.clone(),
@@ -289,7 +310,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 for form in &forms {
                     match form.params.iter().find(|p| p.name == parameter.name) {
                         Some(p) if p.role == parameter.role => {
-                            if let Some(default) = p.default {
+                            if let Some(default) = &p.default {
                                 if declared_default.is_some_and(|old| old != default) {
                                     return Err(syn::Error::new(
                                         p.name.span(),
@@ -297,7 +318,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                                     ));
                                 }
                                 declared_default = Some(default);
-                                optional = true;
+                                optional |= matches!(default, Lit::Int(_));
                             }
                         }
                         Some(p) => {
@@ -314,7 +335,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                     bindings.push(quote!(let #field = #getter?;));
                 }
                 initializers.push(quote!(#field));
-                if declared_default.is_some() {
+                if matches!(declared_default, Some(Lit::Int(_))) {
                     let default_field = format_ident!("{}_default", field);
                     fields.push(quote!(pub #default_field: u64));
                     bindings.push(quote!(let #default_field = named.default_expr(#source_name)?;));

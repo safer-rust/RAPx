@@ -42,6 +42,21 @@ pub fn bool_arg(name: &str, expr: &syn::Expr) -> Option<bool> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DefaultArg {
+    Expr(u64),
+    Bool(bool),
+}
+
+impl PropertyKind {
+    pub(crate) fn default_expr(self, form: &[ArgKind]) -> Option<(usize, u64)> {
+        let (index, DefaultArg::Expr(value)) = self.default_arg(form)? else {
+            return None;
+        };
+        Some((index, value))
+    }
+}
+
 pub struct PropertySpec {
     /// Tag name as written in contracts (e.g. `"Allocated"`).
     pub tag: &'static str,
@@ -70,6 +85,20 @@ impl PropertySpec {
             let (index, value) = self.kind.default_expr(form)?;
             (self.parameter_names[i].get(index).copied() == Some(name)).then_some(value)
         })
+    }
+
+    /// Boolean default declared for a named flag.
+    pub fn default_bool(&self, name: &str) -> Option<bool> {
+        self.forms
+            .iter()
+            .find_map(|form| self.bool_default_for_form(form, name))
+    }
+
+    fn bool_default_for_form(&self, form: &[ArgKind], name: &str) -> Option<bool> {
+        let (index, DefaultArg::Bool(value)) = self.kind.default_arg(form)? else {
+            return None;
+        };
+        matches!(form[index], ArgKind::Bool(flag) if flag == name).then_some(value)
     }
 
     /// Bind an atomic IR property to the parameter names in its declaration.
@@ -138,7 +167,7 @@ impl PropertySpec {
             if arity + 1 != form.len() {
                 return None;
             }
-            self.kind.default_expr(form)?.0
+            self.kind.default_arg(form)?.0
         } else {
             arity
         };
@@ -247,7 +276,7 @@ impl<'a, T, D, R> NamedPropertyArgs<'a, T, D, R> {
         let names = self.spec.parameter_names[self.form_index];
         let index = names.iter().position(|candidate| *candidate == name)?;
         let index = if self.args.len() < form.len() {
-            let (omitted, _) = self.spec.kind.default_expr(form)?;
+            let (omitted, _) = self.spec.kind.default_arg(form)?;
             if index == omitted {
                 return None;
             }
@@ -282,8 +311,11 @@ impl<'a, T, D, R> NamedPropertyArgs<'a, T, D, R> {
     }
 
     pub fn boolean(&self, name: &str) -> Option<bool> {
-        match self.get(name)? {
-            PropertyArg::Bool(_, value) => Some(*value),
+        match self.get(name) {
+            Some(PropertyArg::Bool(_, value)) => Some(*value),
+            None => self
+                .spec
+                .bool_default_for_form(self.spec.forms[self.form_index], name),
             _ => None,
         }
     }
@@ -332,11 +364,25 @@ impl<'a, T, D, R> NamedPropertyArgs<'a, T, D, R> {
     }
 }
 
+// Standard library JSON still names missing contracts explicitly.
+static UNRESOLVED: PropertySpec = PropertySpec {
+    tag: "TobeSpecified",
+    kind: PropertyKind::Unknown,
+    forms: &[],
+    parameter_names: &[],
+    lowerings: &[],
+    contract_kind: ContractKind::Precond,
+};
+
+fn lookup_specs() -> impl Iterator<Item = &'static PropertySpec> {
+    SPECS.iter().chain(std::iter::once(&UNRESOLVED))
+}
+
 pub fn find_spec(name: &str) -> Option<&'static PropertySpec> {
-    SPECS.iter().find(|s| s.tag == name)
+    lookup_specs().find(|s| s.tag == name)
 }
 
 /// The first tag name that maps to `kind` (the inverse of [`find_spec`]).
 pub fn tag_name_for_kind(kind: PropertyKind) -> Option<&'static str> {
-    SPECS.iter().find(|s| s.kind == kind).map(|s| s.tag)
+    lookup_specs().find(|s| s.kind == kind).map(|s| s.tag)
 }

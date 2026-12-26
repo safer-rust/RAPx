@@ -31,19 +31,16 @@ type NativeCheck = for<'tcx> fn(
     &Property<'tcx>,
 ) -> CheckResult;
 
-// Every declared tag except the unresolved placeholder must have exactly
-// one proof path. A new address predicate needs no native dispatch arm.
+// Every declared tag must have exactly one proof path.
 const _: () = {
     let specs = safety_tags::spec::SPECS;
     let mut i = 0;
     while i < specs.len() {
         let kind = specs[i].kind;
-        if !matches!(kind, PropertyKind::Unknown) {
-            assert!(
-                kind.addr_predicate().is_some() != native_check(kind).is_some(),
-                "tag needs exactly one declarative predicate or native checker"
-            );
-        }
+        assert!(
+            kind.addr_predicate().is_some() != native_check(kind).is_some(),
+            "tag needs exactly one declarative predicate or native checker"
+        );
         i += 1;
     }
 };
