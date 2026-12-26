@@ -1123,7 +1123,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut overlaps = Vec::new();
         for (i, left) in ranges.iter().enumerate() {
             for right in &ranges[i + 1..] {
-                overlaps.push(NonOverlap::index_overlap(
+                overlaps.push(NonOverlap::check_index_overlap(
                     self,
                     (&left.0, left.1.as_ref()),
                     (&right.0, right.1.as_ref()),

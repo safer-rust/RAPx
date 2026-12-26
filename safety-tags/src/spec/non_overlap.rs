@@ -2,8 +2,9 @@ use super::NonOverlap;
 use crate::formula::{Logic, byte_len};
 
 impl NonOverlap {
-    /// Checked when two byte ranges must be disjoint. Empty ranges never overlap.
-    pub fn regions<D: Logic>(
+    /// Checked when two byte ranges must be disjoint.
+    /// Nonpositive extents are treated as empty and cannot overlap.
+    pub fn check_regions<D: Logic>(
         d: &D,
         left: &D::Int,
         left_bytes: &D::Int,
@@ -16,14 +17,15 @@ impl NonOverlap {
             | d.at_most(&d.add(right, right_bytes), left)
     }
 
-    /// Different known root allocations are disjoint. An unknown root or two
-    /// views of the same root require a range proof.
+    /// Checked when distinct allocation roots can establish disjointness.
+    /// An unknown root or two views of the same root require a range proof.
     pub fn check_distinct_roots<T: Eq>(left: Option<T>, right: Option<T>) -> bool {
         matches!((left, right), (Some(a), Some(b)) if a != b)
     }
 
-    /// `NonOverlap(a, b, T, count)` uses the same extent for both pointers.
-    pub fn elements<D: Logic>(
+    /// Checked when `NonOverlap(a, b, T, count)` covers the same element count
+    /// from both pointers.
+    pub fn check_elements<D: Logic>(
         d: &D,
         left: &D::Int,
         right: &D::Int,
@@ -31,13 +33,15 @@ impl NonOverlap {
         count: &D::Int,
     ) -> D::Bool {
         let bytes = byte_len(d, count, elem_size);
-        Self::regions(d, left, &bytes, right, &bytes)
+        Self::check_regions(d, left, &bytes, right, &bytes)
     }
 
+    /// Checked when deciding whether two slice index ranges overlap.
+    /// Returns an overlap condition, which callers negate to prove disjointness.
     /// Index ranges follow the slice index contract. An empty index range strictly
     /// inside another range still intersects it for this check. An absent upper
     /// endpoint means that the range extends to the end of the slice.
-    pub fn index_overlap<D: Logic>(
+    pub fn check_index_overlap<D: Logic>(
         d: &D,
         left: (&D::Int, Option<&D::Int>),
         right: (&D::Int, Option<&D::Int>),

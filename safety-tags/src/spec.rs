@@ -6,7 +6,6 @@
 mod alias;
 mod alive;
 mod allocated;
-mod atomic_update;
 pub(crate) mod compound;
 mod contain_no_type;
 mod declare;
@@ -16,12 +15,8 @@ mod index_in_bound;
 mod indices_disjoint;
 mod indices_in_bound;
 mod init;
-mod no_internal_mut;
 mod no_padding;
-mod no_raw_ptr;
 mod non_overlap;
-mod non_volatile;
-mod opened;
 mod owning;
 mod pinned;
 mod ptr_from;
@@ -32,6 +27,7 @@ mod slice_offset;
 mod subslice_transmute;
 mod r#trait;
 mod typed;
+mod todo;
 mod uni_internal_mut;
 mod unreachable;
 mod unwrap;
@@ -103,8 +99,8 @@ define_properties! {
     /// The address of `p` is nonzero.
     NonNull(p: Target): Precond;
 
-    /// The selected [memory ranges](NonOverlap::elements) or
-    /// [index ranges](NonOverlap::index_overlap) are pairwise disjoint.
+    /// The selected [memory ranges](NonOverlap::check_elements) or
+    /// [index ranges](NonOverlap::check_index_overlap) are pairwise disjoint.
     NonOverlap(indices: Target): Precond;
     NonOverlap(left: Target, right: Target): Precond;
     NonOverlap(left: Target, right: Target, T: Ty): Precond;

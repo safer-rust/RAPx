@@ -377,7 +377,7 @@ fn ranges_overlap<'tcx>(
     b: &Int,
     b_size: &Int,
 ) -> Bool {
-    safety_tags::spec::NonOverlap::regions(vm_state, a, a_size, b, b_size).not()
+    safety_tags::spec::NonOverlap::check_regions(vm_state, a, a_size, b, b_size).not()
 }
 
 /// Whether `[a, a + a_size)` and `[b, b + b_size)` may share a byte on this

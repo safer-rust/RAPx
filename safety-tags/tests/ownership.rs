@@ -145,45 +145,6 @@ fn transfer_requires_the_same_owner_and_root() {
 }
 
 #[test]
-fn only_a_live_dropping_local_can_compete() {
-    assert!(!Owning::check_competing_owner(
-        1,
-        Some(1),
-        true,
-        || unreachable!(),
-        || unreachable!()
-    ));
-    assert!(!Owning::check_competing_owner(
-        1,
-        None,
-        false,
-        || unreachable!(),
-        || unreachable!()
-    ));
-    assert!(!Owning::check_competing_owner(
-        1,
-        None,
-        true,
-        || false,
-        || unreachable!()
-    ));
-    assert!(!Owning::check_competing_owner(
-        1,
-        Some(2),
-        true,
-        || true,
-        || false
-    ));
-    assert!(Owning::check_competing_owner(
-        1,
-        Some(2),
-        true,
-        || true,
-        || true
-    ));
-}
-
-#[test]
 fn lifetime_evidence_distinguishes_unknown_from_failure() {
     assert_eq!(Alive::check_heap_static_lifetime(true), Some(false));
     assert_eq!(Alive::check_heap_static_lifetime(false), None);

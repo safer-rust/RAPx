@@ -215,24 +215,17 @@ impl PropertyChecker {
         );
         let typing_env = rustc_middle::ty::TypingEnv::non_body_analysis(vm_state.tcx, query.caller);
         let competing_owner = vm_state.local_allocations().any(|(local, _)| {
-            Owning::check_competing_owner(
-                local,
-                dest_local,
-                live.contains(&local),
-                || {
-                    vm_state.frame_body().local_decls[local]
-                        .ty
-                        .needs_drop(vm_state.tcx, typing_env)
-                },
-                || {
-                    vm_state.field_paths(local).into_iter().any(|path| {
-                        vm_state
-                            .field_value(local, &path)
-                            .and_then(|val| val.provenance_alloc_id())
-                            == Some(alloc_id)
-                    })
-                },
-            )
+            Some(local) != dest_local
+                && live.contains(&local)
+                && vm_state.frame_body().local_decls[local]
+                    .ty
+                    .needs_drop(vm_state.tcx, typing_env)
+                && vm_state.field_paths(local).into_iter().any(|path| {
+                    vm_state
+                        .field_value(local, &path)
+                        .and_then(|val| val.provenance_alloc_id())
+                        == Some(alloc_id)
+                })
         });
         let matches_owning_precondition = vm_state
             .alloc(alloc_id)

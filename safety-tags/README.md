@@ -481,9 +481,9 @@ evidence, this rule can prove only a request for zero elements.
   tracked access. A wrapper size alone cannot refute an untracked pointer.
   Use `Typed::check_maybe_uninit` for the payload obligation alone.
 - `NonOverlap::check_distinct_roots` requires two known and different allocation
-  roots. Otherwise `NonOverlap::regions` and `NonOverlap::elements` check
+  roots. Otherwise `NonOverlap::check_regions` and `NonOverlap::check_elements` check
   memory ranges. Empty memory regions are disjoint. For slice indices,
-  `NonOverlap::index_overlap` counts an empty range strictly inside another
+  `NonOverlap::check_index_overlap` counts an empty range strictly inside another
   range as an intersection.
 
 RAPx tracks writes, resolves types and projections, and constructs the pairs
@@ -568,14 +568,14 @@ evidence only for the same forward byte range.
 ## Lifetime and ownership rules
 
 [src/spec.rs](src/spec.rs) declares the ownership tags.
-[Owning](src/spec/owning.rs) identifies competing owners and
+[Owning](src/spec/owning.rs) evaluates ownership evidence, while RAPx identifies competing owners.
 [PtrFrom](src/spec/ptr_from.rs) matches transfer records.
 [src/logic/ownership.rs](src/logic/ownership.rs) defines the evidence types.
 
 - [Alive](src/spec/alive.rs) checks liveness. `Alive(p, 'a)` also requires the source lifetime
   to cover `'a`. The lifetime is independent of a value parameter named `a`.
-- `Owning::check` uses ownership evidence and `Owning::check_competing_owner` identifies
-  other live owners of the same allocation.
+- `Owning::check` uses ownership evidence, including whether RAPx found another
+  live owner of the same allocation.
 - `PtrFrom::matching_shares` matches the allocation root and owner type.
   `PtrFrom::check` checks transfer evidence for owner reconstruction.
 - `Alias(p)` names the source of an aliasing hazard. For example, use

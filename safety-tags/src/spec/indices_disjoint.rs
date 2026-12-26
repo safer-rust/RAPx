@@ -11,7 +11,7 @@ impl IndicesDisjoint {
     where
         D::Bool: std::ops::Not<Output = D::Bool>,
     {
-        !NonOverlap::index_overlap(d, left, right)
+        !NonOverlap::check_index_overlap(d, left, right)
     }
     /// Checked when opaque indices may overlap in either orientation.
     /// Both orientations must exclude overlap.

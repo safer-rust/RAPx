@@ -188,7 +188,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             _ => return None,
         };
-        Some(NonOverlap::elements(self, &first.z3_term, &second.z3_term, &elem_size, &count).not())
+        Some(NonOverlap::check_elements(self, &first.z3_term, &second.z3_term, &elem_size, &count).not())
     }
 
     /// Resolve a bound place, including its enum payload, at a call site.

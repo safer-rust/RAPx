@@ -1,8 +1,9 @@
 use super::NoPadding;
 
 impl NoPadding {
-    /// A tuple or struct has no padding when its fields have none and their
-    /// sizes account for the full layout, including trailing alignment.
+    /// Checked when a tuple or struct layout must contain no padding.
+    /// Every field must have no padding, and their sizes must account for
+    /// the full layout, including trailing alignment.
     pub fn check_fields(
         size: Option<u64>,
         fields: impl IntoIterator<Item = (Option<u64>, Option<bool>)>,
@@ -17,6 +18,7 @@ impl NoPadding {
         Some(size? == sum?)
     }
 
+    /// Checked when an array type must contain no padding.
     /// Empty arrays have no bytes even if their element type contains padding.
     pub fn check_array(len: Option<u64>, element: impl FnOnce() -> Option<bool>) -> Option<bool> {
         match len {
