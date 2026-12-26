@@ -1,10 +1,15 @@
 use super::{CheckHost, Size, SizeArgs};
 use crate::formula::Logic;
 
-/// Resolved evidence for one `Size` signature.
-pub enum SizeEvidence<I> {
-    Bytes { actual: I, expected: I },
-    Keyword(bool),
+pub struct SizeBytesEvidence<I> {
+    pub actual: I,
+    pub expected: I,
+}
+
+/// Layout facts for the declared `sized` or `unsized` keyword.
+pub struct SizeSizednessEvidence {
+    pub bytes: Option<u64>,
+    pub dynamically_sized: bool,
 }
 
 impl Size {
@@ -17,14 +22,20 @@ impl Size {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        match (args, host.resolve_size(args)?) {
-            (SizeArgs::Bytes { .. }, SizeEvidence::Bytes { actual, expected }) => {
-                Some(Self::bytes(logic, &actual, &expected))
+        match args {
+            SizeArgs::Bytes(args) => {
+                let evidence = host.resolve_size_bytes(args)?;
+                Some(Self::bytes(logic, &evidence.actual, &evidence.expected))
             }
-            (SizeArgs::Sizedness { .. }, SizeEvidence::Keyword(holds)) => {
+            SizeArgs::Sizedness(args) => {
+                let evidence = host.resolve_size_sizedness(args)?;
+                let holds = Self::check_keyword(
+                    args.sizedness,
+                    evidence.bytes,
+                    evidence.dynamically_sized,
+                )?;
                 Some(if holds { logic.truth() } else { !logic.truth() })
             }
-            _ => None,
         }
     }
 

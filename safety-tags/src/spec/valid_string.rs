@@ -33,16 +33,22 @@ impl ValidString {
     }
 }
 
-impl<T, D, R> super::ValidStringArgs<'_, T, D, R> {
+impl<'a, T, D, R> super::ValidStringArgs<'a, T, D, R> {
+    pub fn target(&self) -> &'a crate::ir::PropertyArg<T, D, R> {
+        match self {
+            Self::Iterator(args) => args.p,
+            Self::Bytes(args) => args.p,
+        }
+    }
+
     /// A missing byte count selects iterator order only for the iterator form.
     pub fn input<N>(
         &self,
         length: impl FnOnce(&crate::ir::ContractExpr<T, D>) -> Option<N>,
     ) -> Option<Utf8Input<N>> {
-        match (self.t.as_ref(), self.n) {
-            (None, None) => Some(Utf8Input::Iterator),
-            (Some(_), Some(n)) => Some(Utf8Input::Bytes(length(n)?)),
-            _ => None,
+        match self {
+            Self::Iterator(_) => Some(Utf8Input::Iterator),
+            Self::Bytes(args) => Some(Utf8Input::Bytes(length(args.n)?)),
         }
     }
 }
@@ -59,7 +65,10 @@ impl ValidString {
         host: &H,
         args: &super::ValidStringArgs<'_, T, D, R>,
     ) -> Option<L::Bool> {
-        let evidence = host.resolve_valid_string(args)?;
+        let evidence = match args {
+            super::ValidStringArgs::Iterator(args) => host.resolve_valid_string_iterator(args)?,
+            super::ValidStringArgs::Bytes(args) => host.resolve_valid_string_bytes(args)?,
+        };
         logic.utf8_valid(&evidence.bytes)
     }
 }

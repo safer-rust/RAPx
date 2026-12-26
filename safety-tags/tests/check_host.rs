@@ -3,9 +3,11 @@ use safety_tags::{
     formula::Logic,
     ir::{ContractExpr, Property, PropertyArg},
     spec::{
-        Allocated, AllocatedArgs, AllocatedEvidence, CheckHost, CheckRequest, InBoundArgs,
-        InBoundPointerEvidence, InBoundSliceEvidence, IndexInBound, IndexInBoundArgs,
-        IndexInBoundEvidence, Size, SizeArgs, SizeEvidence, SliceSelection,
+        Allocated, AllocatedAllocatorArgs, AllocatedArgs, AllocatedElementsArgs, AllocatedEvidence,
+        CheckHost, CheckRequest, InBoundArgs, InBoundPointerArgs, InBoundPointerEvidence,
+        InBoundSliceArgs, InBoundSliceEvidence, InBoundTypedPointerArgs, IndexInBound,
+        IndexInBoundArgs, IndexInBoundEvidence, SizeBytesArgs, SizeBytesEvidence,
+        SizeSizednessArgs, SizeSizednessEvidence, SliceSelection,
     },
 };
 
@@ -80,15 +82,38 @@ fn declared_index_operands_bind_by_name() {
 
 struct BufferHost;
 
+impl BufferHost {
+    fn range(
+        &self,
+        p: &PropertyArg<u8, u8, u8>,
+        t: u8,
+        n: Option<&ContractExpr<u8, u8>>,
+        default_count: u64,
+    ) -> Option<AllocatedEvidence<i64>> {
+        let ContractExpr::Const(address) = p.expr()? else {
+            return None;
+        };
+        let count = match n {
+            Some(ContractExpr::Const(n)) => *n as i64,
+            None => default_count as i64,
+            _ => return None,
+        };
+        Some(AllocatedEvidence {
+            storage_accepted: true,
+            base: 100,
+            size: 16,
+            address: *address as i64,
+            access_bytes: count * i64::from(t),
+        })
+    }
+}
+
 impl CheckHost<u8, u8, u8, i64> for BufferHost {
     fn resolve_in_bound_pointer(
         &self,
-        args: &InBoundArgs<'_, u8, u8, u8>,
+        args: &InBoundPointerArgs<'_, u8, u8, u8>,
     ) -> Option<InBoundPointerEvidence<i64>> {
-        let InBoundArgs::Pointer { p, .. } = args else {
-            return None;
-        };
-        let ContractExpr::Const(pointer) = p.expr()? else {
+        let ContractExpr::Const(pointer) = args.p.expr()? else {
             return None;
         };
         Some(InBoundPointerEvidence {
@@ -102,15 +127,12 @@ impl CheckHost<u8, u8, u8, i64> for BufferHost {
 
     fn resolve_in_bound_slice(
         &self,
-        args: &InBoundArgs<'_, u8, u8, u8>,
+        args: &InBoundSliceArgs<'_, u8, u8, u8>,
     ) -> Option<InBoundSliceEvidence<i64>> {
-        let InBoundArgs::Slice { slice, index, .. } = args else {
+        let ContractExpr::Const(100) = args.slice else {
             return None;
         };
-        let ContractExpr::Const(100) = slice else {
-            return None;
-        };
-        let ContractExpr::Const(index) = index else {
+        let ContractExpr::Const(index) = args.index else {
             return None;
         };
         Some(InBoundSliceEvidence {
@@ -121,74 +143,63 @@ impl CheckHost<u8, u8, u8, i64> for BufferHost {
 
     fn resolve_in_bound_typed_pointer(
         &self,
-        args: &InBoundArgs<'_, u8, u8, u8>,
+        args: &InBoundTypedPointerArgs<'_, u8, u8, u8>,
     ) -> Option<InBoundPointerEvidence<i64>> {
-        let InBoundArgs::TypedPointer {
-            p,
-            t,
-            count,
-            count_default,
-            ..
-        } = args
-        else {
+        let ContractExpr::Const(pointer) = args.p.expr()? else {
             return None;
         };
-        let ContractExpr::Const(pointer) = p.expr()? else {
-            return None;
-        };
-        let count = match count {
+        let count = match args.count {
             Some(ContractExpr::Const(n)) => *n as i64,
-            None => *count_default as i64,
+            None => args.count_default as i64,
             _ => return None,
         };
         Some(InBoundPointerEvidence {
             base: 100,
             size: 16,
             pointer: *pointer as i64,
-            extent: count * i64::from(*t),
+            extent: count * i64::from(args.t),
             backward: false,
         })
     }
 
-    fn resolve_size(&self, args: &SizeArgs<'_, u8, u8, u8>) -> Option<SizeEvidence<i64>> {
-        match args {
-            SizeArgs::Sizedness { t, sizedness, .. } => {
-                Size::check_keyword(sizedness, Some(*t as u64), false).map(SizeEvidence::Keyword)
-            }
-            SizeArgs::Bytes { t, bytes, .. } => {
-                let ContractExpr::Const(expected) = bytes else {
-                    return None;
-                };
-                Some(SizeEvidence::Bytes {
-                    actual: *t as i64,
-                    expected: *expected as i64,
-                })
-            }
-        }
+    fn resolve_size_sizedness(
+        &self,
+        args: &SizeSizednessArgs<'_, u8, u8, u8>,
+    ) -> Option<SizeSizednessEvidence> {
+        Some(SizeSizednessEvidence {
+            bytes: Some(args.t.into()),
+            dynamically_sized: false,
+        })
     }
 
-    fn resolve_allocated(
+    fn resolve_size_bytes(
         &self,
-        args: &AllocatedArgs<'_, u8, u8, u8>,
-    ) -> Option<AllocatedEvidence<i64>> {
-        let ContractExpr::Const(address) = args.p.expr()? else {
+        args: &SizeBytesArgs<'_, u8, u8, u8>,
+    ) -> Option<SizeBytesEvidence<i64>> {
+        let ContractExpr::Const(expected) = args.bytes else {
             return None;
         };
-        let count = match args.n {
-            Some(ContractExpr::Const(n)) => *n as i64,
-            None => args.n_default as i64,
-            _ => return None,
-        };
-        if args.allocator.is_some_and(|name| name != "Global") {
+        Some(SizeBytesEvidence {
+            actual: args.t.into(),
+            expected: *expected as i64,
+        })
+    }
+
+    fn resolve_allocated_elements(
+        &self,
+        args: &AllocatedElementsArgs<'_, u8, u8, u8>,
+    ) -> Option<AllocatedEvidence<i64>> {
+        self.range(args.p, args.t, args.n, args.n_default)
+    }
+
+    fn resolve_allocated_allocator(
+        &self,
+        args: &AllocatedAllocatorArgs<'_, u8, u8, u8>,
+    ) -> Option<AllocatedEvidence<i64>> {
+        if args.allocator != "Global" {
             return None;
         }
-        Some(AllocatedEvidence {
-            storage_accepted: true,
-            base: 100,
-            size: 16,
-            address: *address as i64,
-            access_bytes: count * i64::from(args.t.unwrap_or(1)),
-        })
+        self.range(args.p, args.t, args.n, args.n_default)
     }
 
     fn resolve_index_in_bound(
@@ -251,7 +262,8 @@ fn inbound_index_access_recovers_the_declared_slice_form() {
     };
     atom.declared_form = Some(1);
     let request = CheckRequest::from_property(&property).unwrap();
-    let CheckRequest::InBound(InBoundArgs::Slice { slice, index, .. }) = &request else {
+    let CheckRequest::InBound(InBoundArgs::Slice(InBoundSliceArgs { slice, index, .. })) = &request
+    else {
         panic!("expected the slice form");
     };
     assert_eq!(*slice, &ContractExpr::Const(100));
@@ -364,7 +376,7 @@ fn binding_records_the_lowered_inbound_signature() {
     assert_eq!(atom.declared_form, Some(1));
     assert!(matches!(
         CheckRequest::from_property(&property),
-        Some(CheckRequest::InBound(InBoundArgs::Slice { .. }))
+        Some(CheckRequest::InBound(InBoundArgs::Slice(_)))
     ));
 }
 
@@ -402,7 +414,10 @@ fn external_host_checks_declared_allocation_operands() {
         ],
     );
     let args = AllocatedArgs::from_property(&default_count).unwrap();
-    assert_eq!(args.n_default, 1);
+    let AllocatedArgs::Elements(elements) = &args else {
+        panic!("expected the elements form");
+    };
+    assert_eq!(elements.n_default, 1);
     assert_eq!(
         Allocated::check_with(&Concrete, &BufferHost, &args),
         Some(true)

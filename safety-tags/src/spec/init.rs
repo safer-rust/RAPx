@@ -107,7 +107,10 @@ impl Init {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        let evidence = host.resolve_init(args)?;
+        let evidence = match args {
+            super::InitArgs::Pointer(args) => host.resolve_init_pointer(args)?,
+            super::InitArgs::Elements(args) => host.resolve_init_elements(args)?,
+        };
         if !Self::check_storage(evidence.live, || evidence.maybe_uninit) {
             return Some(!logic.truth());
         }

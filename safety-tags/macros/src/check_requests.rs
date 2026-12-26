@@ -200,6 +200,17 @@ impl Parse for Catalog {
     }
 }
 
+fn resolver(name: &Ident) -> Ident {
+    let mut method = String::from("resolve");
+    for ch in name.to_string().chars() {
+        if ch.is_uppercase() {
+            method.push('_');
+        }
+        method.extend(ch.to_lowercase());
+    }
+    format_ident!("{method}")
+}
+
 pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut catalog: Catalog = syn::parse2(input)?;
     let mut views = Vec::new();
@@ -210,110 +221,56 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
 
     for Declaration { kind, forms } in catalog.declarations {
         let concrete_checks = catalog.concrete_checks.remove(&kind);
-        let evidence = &forms[0].evidence;
-        let check_forms = forms.iter().any(|form| form.evidence != *evidence);
-        if check_forms
-            && (concrete_checks
-                || forms
-                    .iter()
-                    .any(|form| form.view.is_none() || form.evidence.is_none()))
-        {
-            return Err(syn::Error::new(
-                kind.span(),
-                "shared resolvers require the same evidence type on every overload",
-            ));
-        }
         let args_type = format_ident!("{}Args", kind);
-        let mut method_name = String::from("resolve");
-        for ch in kind.to_string().chars() {
-            if ch.is_uppercase() {
-                method_name.push('_');
+        let named_views = forms.iter().any(|form| form.view.is_some());
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (index, form) in forms.iter().enumerate() {
+            if named_views && form.view.is_none() {
+                return Err(syn::Error::new(kind.span(), "name every variant with `as`"));
             }
-            method_name.extend(ch.to_lowercase());
+            groups
+                .entry(form.view.as_ref())
+                .or_default()
+                .push((index, form));
         }
-        let method = format_ident!("{method_name}");
-        let canonical = forms
-            .iter()
-            .max_by_key(|form| form.params.len())
-            .ok_or_else(|| syn::Error::new(kind.span(), "checked property needs a form"))?;
-        let divergent = forms.iter().any(|form| form.view.is_some());
-        if divergent {
-            let mut form_variants = Vec::new();
-            let mut form_routes = Vec::new();
-            for (index, form) in forms.iter().enumerate() {
-                let variant = form
-                    .view
-                    .as_ref()
-                    .ok_or_else(|| syn::Error::new(kind.span(), "name every variant with `as`"))?;
-                if check_forms {
-                    let form_evidence = &form.evidence;
-                    let mut suffix = String::new();
-                    for ch in variant.to_string().chars() {
-                        if ch.is_uppercase() {
-                            suffix.push('_');
-                        }
-                        suffix.extend(ch.to_lowercase());
-                    }
-                    let form_method = format_ident!("{method_name}{suffix}");
-                    host_methods.push(quote! {
-                        fn #form_method(&self, _args: &#args_type<'_, T, D, R>)
-                            -> Option<#form_evidence> {
-                            None
-                        }
-                    });
-                }
-                let mut form_fields = Vec::new();
-                let mut form_bindings = Vec::new();
-                let mut form_initializers = Vec::new();
-                for parameter in &form.params {
-                    let source_name = parameter.name.to_string();
-                    let (field, field_type, getter) = operand_binding(parameter, form.lowered)?;
-                    if parameter.default.is_some() {
-                        form_fields.push(quote!(#field: Option<#field_type>));
-                        form_bindings.push(quote!(let #field = #getter;));
-                        let default_field = format_ident!("{}_default", field);
-                        form_fields.push(quote!(#default_field: u64));
-                        form_bindings
-                            .push(quote!(let #default_field = named.default_expr(#source_name)?;));
-                        form_initializers.push(quote!(#default_field));
-                    } else {
-                        form_fields.push(quote!(#field: #field_type));
-                        form_bindings.push(quote!(let #field = #getter?;));
-                    }
-                    form_initializers.push(quote!(#field));
-                }
-                form_fields.push(quote!(__types: std::marker::PhantomData<(&'a T, &'a D, &'a R)>));
-                form_initializers.push(quote!(__types: std::marker::PhantomData));
-                form_variants.push(quote!(#variant { #(#form_fields,)* }));
-                form_routes.push(quote! {
-                    #index => {
-                        #(#form_bindings)*
-                        Some(Self::#variant { #(#form_initializers,)* })
+        let mut form_variants = Vec::new();
+        let mut form_routes = Vec::new();
+        let mut concrete_routes = Vec::new();
+        for (view, group) in groups {
+            let name = match view {
+                Some(view) => format_ident!("{kind}{view}"),
+                None => kind.clone(),
+            };
+            let view_type = format_ident!("{name}Args");
+            let method = resolver(&name);
+            let forms: Vec<_> = group.iter().map(|(_, form)| *form).collect();
+            let canonical = forms.iter().max_by_key(|form| form.params.len()).unwrap();
+            let evidence = &canonical.evidence;
+            if forms
+                .iter()
+                .any(|form| form.evidence != *evidence || form.lowered != canonical.lowered)
+            {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "a shared view requires the same evidence and lowering",
+                ));
+            }
+            if let Some(evidence) = evidence {
+                host_methods.push(quote! {
+                    fn #method(&self, _args: &#view_type<'_, T, D, R>) -> Option<#evidence> {
+                        None
                     }
                 });
             }
-            views.push(quote! {
-                pub enum #args_type<'a, T, D, R> {
-                    #(#form_variants,)*
-                }
-
-                impl<'a, T: Copy, D, R> #args_type<'a, T, D, R> {
-                    pub fn from_property(property: &'a crate::ir::Property<T, D, R>) -> Option<Self> {
-                        let spec = SPECS.iter().find(|spec| spec.kind == PropertyKind::#kind)?;
-                        let named = spec.bind_args(property)?;
-                        match named.form_index() {
-                            #(#form_routes,)*
-                            _ => None,
-                        }
-                    }
-                }
-            });
-        } else {
+            if let Some(view) = view {
+                form_variants.push(quote!(#view(#view_type<'a, T, D, R>)));
+                concrete_routes.push(quote!(#args_type::#view(form) => host.#method(form)?));
+            }
             let mut fields = Vec::new();
             let mut bindings = Vec::new();
             let mut initializers = Vec::new();
             let mut names = BTreeMap::new();
-            if !canonical.params.iter().any(|p| p.role == "Target") {
+            if canonical.lowered || !canonical.params.iter().any(|p| p.role == "Target") {
                 fields.push(quote!(__types: std::marker::PhantomData<(&'a T, &'a D, &'a R)>));
                 initializers.push(quote!(__types: std::marker::PhantomData));
             }
@@ -326,7 +283,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                         "duplicate parameter",
                     ));
                 }
-                let (field, field_type, getter) = operand_binding(parameter, false)?;
+                let (field, field_type, getter) = operand_binding(parameter, canonical.lowered)?;
                 let mut optional = false;
                 let mut declared_default = None;
                 for form in &forms {
@@ -375,33 +332,53 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 }
             }
             views.push(quote! {
-            pub struct #args_type<'a, T, D, R> {
-                #(#fields,)*
-            }
-
+                pub struct #view_type<'a, T, D, R> {
+                    #(#fields,)*
+                }
+            });
+            let indexes = group.iter().map(|(index, _)| index);
+            let value = quote!(#view_type { #(#initializers,)* });
+            let result = match view {
+                Some(view) => quote!(Self::#view(#value)),
+                None => value,
+            };
+            form_routes.push(quote! {
+                #(#indexes)|* => {
+                    #(#bindings)*
+                    Some(#result)
+                }
+            });
+        }
+        if named_views {
+            views.push(quote! {
+                pub enum #args_type<'a, T, D, R> {
+                    #(#form_variants,)*
+                }
+            });
+        }
+        views.push(quote! {
             impl<'a, T: Copy, D, R> #args_type<'a, T, D, R> {
                 pub fn from_property(property: &'a crate::ir::Property<T, D, R>) -> Option<Self> {
                     let spec = SPECS.iter().find(|spec| spec.kind == PropertyKind::#kind)?;
                     let named = spec.bind_args(property)?;
-                    let _ = &named;
-                    #(#bindings)*
-                    Some(Self { #(#initializers,)* })
+                    match named.form_index() {
+                        #(#form_routes,)*
+                        _ => None,
+                    }
                 }
             }
         });
-        }
         variants.push(quote!(#kind(#args_type<'a, T, D, R>)));
         routes.push(quote! {
             PropertyKind::#kind => Some(Self::#kind(#args_type::from_property(property)?))
         });
-        if !check_forms && let Some(evidence) = evidence {
-            host_methods.push(quote! {
-                fn #method(&self, _args: &#args_type<'_, T, D, R>) -> Option<#evidence> {
-                    None
-                }
-            });
-        }
         if concrete_checks {
+            let resolve = if named_views {
+                quote!(match args { #(#concrete_routes,)* })
+            } else {
+                let method = resolver(&kind);
+                quote!(host.#method(args)?)
+            };
             views.push(quote! {
                 impl #kind {
                     /// Checked when the host has resolved the declared operands to evidence.
@@ -409,7 +386,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                         logic: &L, host: &H, args: &#args_type<'_, T, D, R>,
                     ) -> Option<L::Bool>
                     where L::Bool: std::ops::Not<Output = L::Bool> {
-                        let holds = args.check_evidence(host.#method(args)?)?;
+                        let holds = args.check_evidence(#resolve)?;
                         Some(if holds { logic.truth() } else { !logic.truth() })
                     }
                 }

@@ -84,7 +84,7 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
         let Some(value) = args
-            .p
+            .target()
             .expr()
             .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
         else {

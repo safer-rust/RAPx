@@ -35,35 +35,44 @@ use super::PropertyChecker;
 use super::util::maybe_uninit_inner;
 
 struct AllocatedRangeHost<'a, 'tcx> {
-    checker: &'a PropertyChecker,
     vm: &'a VmExecutor<'tcx>,
-    query: &'a QueryContext<'tcx>,
     allocation: AllocId,
+    address: &'a Int,
+    access: &'a Int,
 }
 
-impl<'tcx> CheckHost<Ty<'tcx>, DefId, Region<'tcx>, Int> for AllocatedRangeHost<'_, 'tcx> {
-    fn resolve_allocated(
-        &self,
-        args: &AllocatedArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
-    ) -> Option<AllocatedEvidence<Int>> {
-        let value = self.vm.callsite_contract_target_expr(&self.query.args, args.p.expr()?)?;
-        let value = if crate::def_ids::is_manually_drop_drop(self.vm.tcx, self.query.callee) {
-            self.vm.resolve_pointer_provenance(value)
-        } else {
-            value
-        };
-        let ty = args.t.map(|ty| self.vm.instantiate_callsite_ty(self.query, ty));
-        let count = match args.n {
-            Some(expr) => self.checker.eval_contract_expr(self.vm, Some(self.query), expr)?,
-            None => self.vm.int(args.n_default),
-        };
+impl AllocatedRangeHost<'_, '_> {
+    fn range(&self) -> Option<AllocatedEvidence<Int>> {
         Some(AllocatedEvidence {
             storage_accepted: true,
             base: self.vm.base(self.allocation).clone(),
             size: self.vm.size(self.allocation)?.clone(),
-            address: self.vm.addr(&value).clone(),
-            access_bytes: self.vm.access_bytes(&value, ty, count),
+            address: self.address.clone(),
+            access_bytes: self.access.clone(),
         })
+    }
+}
+
+impl<'tcx> CheckHost<Ty<'tcx>, DefId, Region<'tcx>, Int> for AllocatedRangeHost<'_, 'tcx> {
+    fn resolve_allocated_pointer(
+        &self,
+        _: &safety_tags::spec::AllocatedPointerArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
+    ) -> Option<AllocatedEvidence<Int>> {
+        self.range()
+    }
+
+    fn resolve_allocated_elements(
+        &self,
+        _: &safety_tags::spec::AllocatedElementsArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
+    ) -> Option<AllocatedEvidence<Int>> {
+        self.range()
+    }
+
+    fn resolve_allocated_allocator(
+        &self,
+        _: &safety_tags::spec::AllocatedAllocatorArgs<'_, Ty<'tcx>, DefId, Region<'tcx>>,
+    ) -> Option<AllocatedEvidence<Int>> {
+        self.range()
     }
 }
 
@@ -519,10 +528,15 @@ impl PropertyChecker {
         let Some(args) = AllocatedArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(pointer) = args.p.expr() else {
+        let (target, ty, n, default_count) = match &args {
+            AllocatedArgs::Pointer(a) => (a.p, None, None, 1),
+            AllocatedArgs::Elements(a) => (a.p, Some(a.t), a.n, a.n_default),
+            AllocatedArgs::Allocator(a) => (a.p, Some(a.t), a.n, a.n_default),
+        };
+        let Some(pointer) = target.expr() else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if args.t.is_none() && matches!(pointer, crate::contract::ContractExpr::IndexAccess { .. }) {
+        if ty.is_none() && matches!(pointer, crate::contract::ContractExpr::IndexAccess { .. }) {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
         let Some(value) = vm_state.callsite_contract_target_expr(&query.args, pointer) else {
@@ -560,10 +574,10 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
 
-        let required_ty = args.t.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
-        let count = match args.n {
+        let required_ty = ty.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
+        let count = match n {
             Some(expr) => self.eval_contract_expr(vm_state, Some(query), expr),
-            None => Some(vm_state.int(args.n_default)),
+            None => Some(vm_state.int(default_count)),
         };
         let Some(count) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
@@ -731,10 +745,10 @@ impl PropertyChecker {
         // The MaybeUninit and parameter exceptions above establish lifetime
         // separately. All cases still require the same spatial proof.
         let host = AllocatedRangeHost {
-            checker: self,
             vm: vm_state,
-            query,
             allocation: alloc_id,
+            address: vm_state.addr(&value),
+            access: &access,
         };
         let coverage = Allocated::check_with(vm_state, &host, &args);
         let Some(covered) = coverage else {
@@ -762,10 +776,17 @@ impl PropertyChecker {
         let Some(args) = safety_tags::spec::InitArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if self.is_zst_type(vm_state, query, args.t) {
+        let (pointer, ty) = match args {
+            safety_tags::spec::InitArgs::Pointer(a) => (a.p, None),
+            safety_tags::spec::InitArgs::Elements(a) => (a.p, Some(a.t)),
+        };
+        if self.is_zst_type(vm_state, query, ty) {
             return CheckResult::ProvedByRule;
         }
-        let Some(value) = args.p.expr().and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p)) else {
+        let Some(value) = pointer
+            .expr()
+            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         if self.is_concrete_zst(vm_state, value.ty) {

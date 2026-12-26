@@ -175,7 +175,7 @@ impl PropertyChecker {
         }
         vm_state.assert_symbolic_index_bounds(&solver);
 
-        if matches!(InBoundArgs::from_property(property), Some(InBoundArgs::Slice { .. })) {
+        if matches!(InBoundArgs::from_property(property), Some(InBoundArgs::Slice(_))) {
             vm_state.assert_all(&solver);
             return self.check_in_bound_slice(vm_state, &solver, query, property);
         }

@@ -131,7 +131,10 @@ impl ValidCString {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        let evidence = host.resolve_valid_c_string(args)?;
+        let evidence = match args {
+            super::ValidCStringArgs::Scan(args) => host.resolve_valid_c_string_scan(args)?,
+            super::ValidCStringArgs::Bytes(args) => host.resolve_valid_c_string_bytes(args)?,
+        };
         let mode = args.input(|_| Some(()))?.mode();
         Some(mode.condition(
             evidence.bytes.iter().map(|v| logic.equal(v, &logic.zero())),
@@ -140,12 +143,22 @@ impl ValidCString {
     }
 }
 
-impl<T, D, R> super::ValidCStringArgs<'_, T, D, R> {
+impl<'a, T, D, R> super::ValidCStringArgs<'a, T, D, R> {
+    pub fn target(&self) -> &'a crate::ir::PropertyArg<T, D, R> {
+        match self {
+            Self::Scan(args) => args.p,
+            Self::Bytes(args) => args.p,
+        }
+    }
+
     /// An explicit length must resolve before selecting a bounded check.
     pub fn input<N>(
         &self,
         length: impl FnOnce(&crate::ir::ContractExpr<T, D>) -> Option<N>,
     ) -> Option<CStrInput<N>> {
-        ValidCString::resolve_input(self.n, self.with_nul, length)
+        match self {
+            Self::Scan(_) => Some(CStrInput::Prefix),
+            Self::Bytes(args) => ValidCString::resolve_input(Some(args.n), args.with_nul, length),
+        }
     }
 }

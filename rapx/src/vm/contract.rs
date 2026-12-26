@@ -203,11 +203,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     return None;
                 }
-                let SizeArgs::Bytes { t, bytes, .. } = SizeArgs::from_property(property)? else {
+                let SizeArgs::Bytes(args) = SizeArgs::from_property(property)? else {
                     return None;
                 };
-                let actual = self.contract_type_size(t)?;
-                let expected = self.eval_contract_expr_simple(bytes)?;
+                let actual = self.contract_type_size(args.t)?;
+                let expected = self.eval_contract_expr_simple(args.bytes)?;
                 Some(Size::bytes(self, &actual, &expected))
             }
             Property::Atom(_) => self.index_contract_condition(property, None),

@@ -34,12 +34,10 @@ impl<'a, T, D, R> NonOverlapArgs<'a, T, D, R> {
     /// Common operands of the pointer forms. An omitted count means one element.
     pub fn pointers(self) -> Option<PointerOperands<'a, T, D, R>> {
         let (left, right, ty, count) = match self {
-            Self::Indices { .. } => return None,
-            Self::Pointers { left, right, .. } => (left, right, None, None),
-            Self::TypedPointers { left, right, t, .. } => (left, right, Some(t), None),
-            Self::Elements {
-                left, right, t, n, ..
-            } => (left, right, Some(t), Some(n)),
+            Self::Indices(_) => return None,
+            Self::Pointers(a) => (a.left, a.right, None, None),
+            Self::TypedPointers(a) => (a.left, a.right, Some(a.t), None),
+            Self::Elements(a) => (a.left, a.right, Some(a.t), Some(a.n)),
         };
         Some(PointerOperands {
             left,
@@ -71,7 +69,7 @@ impl NonOverlap {
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
         let pair = match args {
-            NonOverlapArgs::Indices { .. } => {
+            NonOverlapArgs::Indices(args) => {
                 return Some(match host.resolve_non_overlap_indices(args)? {
                     NonOverlapIndicesEvidence::Indices(values) => {
                         pairwise(logic, &values, |a, b| {
@@ -85,11 +83,9 @@ impl NonOverlap {
                     }
                 });
             }
-            NonOverlapArgs::Pointers { .. } => host.resolve_non_overlap_pointers(args)?,
-            NonOverlapArgs::TypedPointers { .. } => {
-                host.resolve_non_overlap_typed_pointers(args)?
-            }
-            NonOverlapArgs::Elements { .. } => {
+            NonOverlapArgs::Pointers(args) => host.resolve_non_overlap_pointers(args)?,
+            NonOverlapArgs::TypedPointers(args) => host.resolve_non_overlap_typed_pointers(args)?,
+            NonOverlapArgs::Elements(args) => {
                 let evidence = host.resolve_non_overlap_elements(args)?;
                 return Some(Self::check_elements(
                     logic,

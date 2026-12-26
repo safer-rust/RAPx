@@ -44,7 +44,10 @@ pub use crate::logic::Contains as RefSendEvidence;
 pub use address::{AlignEvidence, NonNullEvidence, NullEvidence};
 pub use alias::AliasEvidence;
 pub use alias::{Access, AliasResult, BorrowFacts, ReadEffect, ReferenceView, TransferEffect};
-pub use alive::{AliveEvidence, StorageEvidence};
+pub use alive::{AliveLifetimeEvidence, AliveStorageEvidence, StorageEvidence};
+pub use allocated::AllocatedEvidence as AllocatedAllocatorEvidence;
+pub use allocated::AllocatedEvidence as AllocatedElementsEvidence;
+pub use allocated::AllocatedEvidence as AllocatedPointerEvidence;
 pub use allocated::AllocatedEvidence;
 use declare::define_properties;
 pub use in_bound::{
@@ -53,19 +56,24 @@ pub use in_bound::{
 pub use index_in_bound::IndexInBoundEvidence;
 pub use indices_disjoint::{IndexRange, IndicesDisjointEvidence};
 pub use indices_in_bound::IndicesInBoundEvidence;
+pub use init::InitEvidence as InitElementsEvidence;
+pub use init::InitEvidence as InitPointerEvidence;
 pub use init::InitEvidence;
 pub use no_padding::NoPaddingEvidence;
 pub use non_overlap::{
     NonOverlapElementsEvidence, NonOverlapIndicesEvidence, NonOverlapPointersEvidence,
     NonOverlapTypedPointersEvidence, PointerOperands,
 };
+pub use owning::OwningEvidence as OwningElementsEvidence;
+pub use owning::OwningEvidence as OwningPointerEvidence;
+pub use owning::OwningEvidence as OwningTypedPointerEvidence;
 pub use owning::OwningEvidence;
 pub use ptr_from::PtrFromEvidence;
 pub use signature::{
     ArgKind, ContractKind, FormError, FormLowering, LifetimeArg, NamedPropertyArgs, PropertySpec,
     bool_arg, find_spec, tag_name_for_kind,
 };
-pub use size::SizeEvidence;
+pub use size::{SizeBytesEvidence, SizeSizednessEvidence};
 pub use slice_offset::{SliceOffsetEvidence, SliceResult, SliceShape};
 pub use subslice_transmute::SubsliceTransmuteEvidence;
 pub use todo::{
@@ -73,6 +81,8 @@ pub use todo::{
     PinnedEvidence,
 };
 pub use r#trait::TraitEvidence;
+pub use typed::TypedEvidence as TypedElementsEvidence;
+pub use typed::TypedEvidence as TypedPointerEvidence;
 /// Compatibility name for [`TypedEvidence`].
 pub use typed::TypedEvidence as TypedFacts;
 pub use typed::{
@@ -80,8 +90,12 @@ pub use typed::{
 };
 pub use uni_internal_mut::UniInternalMutEvidence;
 pub use unwrap::UnwrapEvidence;
+pub use valid_c_string::ValidCStringEvidence as ValidCStringBytesEvidence;
+pub use valid_c_string::ValidCStringEvidence as ValidCStringScanEvidence;
 pub use valid_c_string::ValidCStringEvidence;
 pub use valid_num::{ComparisonOperands, ValidNumEvidence};
+pub use valid_string::ValidStringEvidence as ValidStringBytesEvidence;
+pub use valid_string::ValidStringEvidence as ValidStringIteratorEvidence;
 pub use valid_string::ValidStringEvidence;
 pub use valid_transmute::ValidTransmuteEvidence;
 pub use write_access::WriteAccess;
@@ -96,13 +110,13 @@ define_properties! {
 
     /// The pointee's storage [is live](Alive::check) at the point of use.
     /// With a lifetime argument, the source must also [outlive it](Alive::check_lifetime).
-    Alive(p: Target): Precond => check(AliveEvidence<I>);
-    Alive(p: Target, lifetime: Lifetime): Precond => check(AliveEvidence<I>);
+    Alive(p: Target): Precond as Storage => check(AliveStorageEvidence<I>);
+    Alive(p: Target, lifetime: Lifetime): Precond as Lifetime => check(AliveLifetimeEvidence<I>);
 
     /// A [live allocation](Allocated::check_subrange) covers the requested elements at `p`. A named allocator can be specified with `allocator = name`.
-    Allocated(p: Target): Precond => check(AllocatedEvidence<I>);
-    Allocated(p: Target, T: Ty, n: Expr = 1): Precond => check(AllocatedEvidence<I>);
-    Allocated(p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond => check(AllocatedEvidence<I>);
+    Allocated(p: Target): Precond as Pointer => check(AllocatedPointerEvidence<I>);
+    Allocated(p: Target, T: Ty, n: Expr = 1): Precond as Elements => check(AllocatedElementsEvidence<I>);
+    Allocated(p: Target, T: Ty, n: Expr = 1, allocator: Ident): Precond as Allocator => check(AllocatedAllocatorEvidence<I>);
 
     /// Raw pointer updates are synchronized or atomic.
     AtomicUpdate(T: Ty): Precond => check(AtomicUpdateEvidence);
@@ -126,8 +140,8 @@ define_properties! {
     IndicesInBound(indices: Target, len: Expr): Precond => check(IndicesInBoundEvidence<I>);
 
     /// The selected elements are initialized and satisfy the type invariant of `T`. See [prefix coverage](Init::check_prefix).
-    Init(p: Target): Precond | Hazard | Option => check(InitEvidence<I>);
-    Init(p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option => check(InitEvidence<I>);
+    Init(p: Target): Precond | Hazard | Option as Pointer => check(InitPointerEvidence<I>);
+    Init(p: Target, T: Ty, n: Expr = 1): Precond | Hazard | Option as Elements => check(InitElementsEvidence<I>);
 
     /// The type contains no interior mutability.
     NoInternalMut(T: Ty): Precond => check(NoInternalMutEvidence);
@@ -160,9 +174,9 @@ define_properties! {
     Opened(fd: Target): Precond => check(OpenedEvidence);
 
     /// The pointee has [no other live owner](Owning::check).
-    Owning(p: Target): Precond => check(OwningEvidence);
-    Owning(p: Target, T: Ty): Precond => check(OwningEvidence);
-    Owning(p: Target, T: Ty, n: Expr): Precond => check(OwningEvidence);
+    Owning(p: Target): Precond as Pointer => check(OwningPointerEvidence);
+    Owning(p: Target, T: Ty): Precond as TypedPointer => check(OwningTypedPointerEvidence);
+    Owning(p: Target, T: Ty, n: Expr): Precond as Elements => check(OwningElementsEvidence);
 
     /// The pointee stays at its address for the required lifetime.
     Pinned(p: Target, lifetime: Lifetime): Precond | Hazard => check(PinnedEvidence);
@@ -174,8 +188,8 @@ define_properties! {
     RefSend(T: Ty): Precond => check(RefSendEvidence);
 
     /// The type has the specified [size in bytes](Size::bytes) or the indicated sizedness.
-    Size(T: Ty, sizedness: Ident): Precond | Option as Sizedness => check(SizeEvidence<I>);
-    Size(T: Ty, bytes: Expr): Precond | Option as Bytes => check(SizeEvidence<I>);
+    Size(T: Ty, sizedness: Ident): Precond | Option as Sizedness => check(SizeSizednessEvidence);
+    Size(T: Ty, bytes: Expr): Precond | Option as Bytes => check(SizeBytesEvidence<I>);
 
     /// The result retains the slice's allocation and starts at its address plus
     /// the selected element offset times the element size (zero for ZSTs).
@@ -191,8 +205,8 @@ define_properties! {
     Trait(T: Ty, bound: Ident): Precond | Option => check(TraitEvidence);
 
     /// Each selected value satisfies the type invariant of `T`. See [type checks](Typed::check).
-    Typed(p: Target): Precond => check(TypedEvidence<'_, T>);
-    Typed(p: Target, T: Ty, n: Expr = 1): Precond => check(TypedEvidence<'_, T>);
+    Typed(p: Target): Precond as Pointer => check(TypedPointerEvidence<'_, T>);
+    Typed(p: Target, T: Ty, n: Expr = 1): Precond as Elements => check(TypedElementsEvidence<'_, T>);
 
     /// Interior mutation is exclusive to a unique owner.
     UniInternalMut(T: Ty): Precond => check(UniInternalMutEvidence);
@@ -208,16 +222,16 @@ define_properties! {
 
     /// Scan to the first NUL, or check a [bounded string](crate::strings::CStrMode).
     /// With a length, `with_nul` defaults to true.
-    ValidCString(p: Target): Precond => check(ValidCStringEvidence<I>);
-    ValidCString(p: Target, n: Expr): Precond => check(ValidCStringEvidence<I>);
-    ValidCString(p: Target, n: Expr, with_nul: Bool): Precond => check(ValidCStringEvidence<I>);
+    ValidCString(p: Target): Precond as Scan => check(ValidCStringScanEvidence<I>);
+    ValidCString(p: Target, n: Expr): Precond as Bytes => check(ValidCStringBytesEvidence<I>);
+    ValidCString(p: Target, n: Expr, with_nul: Bool): Precond as Bytes => check(ValidCStringBytesEvidence<I>);
 
     /// All supplied [numeric comparisons](crate::numeric::RelOp) hold, for example `ValidNum(i <= n)`.
     ValidNum(condition: Expr, ...): Precond => check(ValidNumEvidence<I>);
 
     /// The selected bytes form [valid UTF-8](crate::strings::valid_utf8).
-    ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringEvidence<I>);
-    ValidString(p: Target): Precond | Hazard => check(ValidStringEvidence<I>);
+    ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard as Bytes => check(ValidStringBytesEvidence<I>);
+    ValidString(p: Target): Precond | Hazard as Iterator => check(ValidStringIteratorEvidence<I>);
 
     /// Every valid source representation is [valid for the destination](ValidTransmute::check).
     ValidTransmute(From: Ty, To: Ty): Precond => check(ValidTransmuteEvidence);

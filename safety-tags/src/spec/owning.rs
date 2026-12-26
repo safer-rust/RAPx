@@ -51,3 +51,13 @@ impl<T: Copy + Eq, D, R> super::OwningArgs<'_, T, D, R> {
         )
     }
 }
+
+impl<'a, T, D, R> super::OwningArgs<'a, T, D, R> {
+    pub fn target(&self) -> &'a crate::ir::PropertyArg<T, D, R> {
+        match self {
+            Self::Pointer(args) => args.p,
+            Self::TypedPointer(args) => args.p,
+            Self::Elements(args) => args.p,
+        }
+    }
+}

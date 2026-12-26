@@ -116,7 +116,14 @@ impl PropertyChecker {
         let Some(args) = safety_tags::spec::TypedArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(value) = args.p.expr().and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p)) else {
+        let (pointer, ty, count_expr) = match args {
+            safety_tags::spec::TypedArgs::Pointer(a) => (a.p, None, None),
+            safety_tags::spec::TypedArgs::Elements(a) => (a.p, Some(a.t), a.n),
+        };
+        let Some(value) = pointer
+            .expr()
+            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let value_elem_ty = match value.ty.kind_ref() {
@@ -144,7 +151,7 @@ impl PropertyChecker {
             .as_ref()
             .and_then(Int::as_u64)
             .zip(bytes.as_ref().and_then(Int::as_u64));
-        let expected = args.t.unwrap_or(value_elem_ty);
+        let expected = ty.unwrap_or(value_elem_ty);
         let is_write_target =
             call_write::write_target_arg(vm_state.tcx, query.callee).is_some_and(|arg| {
                 property
@@ -255,7 +262,7 @@ impl PropertyChecker {
                 }
             },
             recorded: &|| {
-                args.n.is_none()
+                count_expr.is_none()
                     && allocation.is_some_and(|id| {
                         value.provenance.as_ref().is_some_and(|prov| {
                             vm_state
@@ -293,7 +300,8 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let ty = match &declared {
-            SizeArgs::Sizedness { t, .. } | SizeArgs::Bytes { t, .. } => *t,
+            SizeArgs::Sizedness(a) => a.t,
+            SizeArgs::Bytes(a) => a.t,
         };
         // Resolve a generic `T` to the call-site concrete type (e.g. `Box<i32>`
         // for `drop_in_place::<Box<i32>>`), so `Size(T, 0)` is decided rather
@@ -301,7 +309,7 @@ impl PropertyChecker {
         let resolved_ty = vm_state.instantiate_callsite_ty(query, ty);
 
         match declared {
-            SizeArgs::Sizedness { sizedness: id, .. } => {
+            SizeArgs::Sizedness(a) => {
                 let bytes = if self.is_generic_ty(resolved_ty) {
                     None
                 } else {
@@ -311,14 +319,14 @@ impl PropertyChecker {
                     resolved_ty.kind(),
                     TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
                 );
-                match Size::check_keyword(id, bytes, dynamic) {
+                match Size::check_keyword(a.sizedness, bytes, dynamic) {
                     Some(true) => CheckResult::ProvedByRule,
                     Some(false) => CheckResult::Failed,
                     None => CheckResult::Unknown(UnknownReason::Unimplemented),
                 }
             }
-            SizeArgs::Bytes { bytes, .. } => {
-                let Some(expected) = self.resolve_operand_term(vm_state, query, bytes) else {
+            SizeArgs::Bytes(a) => {
+                let Some(expected) = self.resolve_operand_term(vm_state, query, a.bytes) else {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 };
                 // A cached symbolic layout must still fit every known field.

@@ -20,7 +20,11 @@ impl Allocated {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        let evidence = host.resolve_allocated(args)?;
+        let evidence = match args {
+            AllocatedArgs::Pointer(args) => host.resolve_allocated_pointer(args)?,
+            AllocatedArgs::Elements(args) => host.resolve_allocated_elements(args)?,
+            AllocatedArgs::Allocator(args) => host.resolve_allocated_allocator(args)?,
+        };
         if !evidence.storage_accepted {
             return Some(!logic.truth());
         }

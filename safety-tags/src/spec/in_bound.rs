@@ -35,7 +35,7 @@ impl InBound {
         args: &InBoundArgs<'_, T, D, R>,
     ) -> Option<L::Bool> {
         Some(match args {
-            InBoundArgs::Pointer { .. } => {
+            InBoundArgs::Pointer(args) => {
                 let InBoundPointerEvidence {
                     base,
                     size,
@@ -45,11 +45,11 @@ impl InBound {
                 } = host.resolve_in_bound_pointer(args)?;
                 Self::check_within(logic, &base, &size, &pointer, &extent, backward)
             }
-            InBoundArgs::Slice { .. } => {
+            InBoundArgs::Slice(args) => {
                 let InBoundSliceEvidence { selection, len } = host.resolve_in_bound_slice(args)?;
                 Self::check_slice(logic, &selection, &len)
             }
-            InBoundArgs::TypedPointer { .. } => {
+            InBoundArgs::TypedPointer(args) => {
                 let InBoundTypedPointerEvidence {
                     base,
                     size,

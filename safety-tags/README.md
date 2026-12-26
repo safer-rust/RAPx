@@ -156,11 +156,13 @@ checks the declarations and registers a single tag.
 
 ```rust,ignore
 /// The selected bytes form valid UTF-8.
-ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringEvidence<I>);
-ValidString(p: Target): Precond | Hazard => check(ValidStringEvidence<I>);
+ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard as Bytes => check(ValidStringBytesEvidence<I>);
+ValidString(p: Target): Precond | Hazard as Iterator => check(ValidStringIteratorEvidence<I>);
 ```
 
-Each signature can have its own binding and default arguments.
+Use distinct `as` names when the host resolves different operands. Repeat a
+name to share a resolver across forms with optional arguments. Each form
+keeps its original position in the signature registry.
 
 ```rust,ignore
 /// Check the pointer extent or a slice selection.
@@ -291,26 +293,38 @@ three `u32` elements require twelve bytes. The public contract remains
 Every signature with operands declares its evidence type. Each checked
 property generates a typed operand view and a `CheckRequest` variant. Its
 `CheckHost` resolvers return `Option<Evidence>`.
-For example, `Alive(p: Target): Precond => check(AliveEvidence<I>);` connects
-`AliveArgs` to `AliveEvidence<I>` through `CheckHost::resolve_alive`. Here `I` is the
-host's integer term type and `T` in an evidence type is the host's type identity.
-The resolver for `Typed` returns `TypedEvidence`. The older name `TypedFacts`
-remains available as an alias.
-Implement the resolvers for the properties you support. Missing or inconclusive
-evidence leaves the obligation unresolved.
+Each `as Name` in the catalog selects a typed argument struct and resolver.
+For example, `InBound(slice, index)` uses `as Slice(index_access)`. The
+binding step recovers the slice and index from the combined IR expression.
+A host receives both fields directly.
 
-The type inside `check(...)` is the evidence returned by the host. Each
-property turns its evidence into a condition. `Unreachable(): Precond => check;`
-needs no resolver and produces a false condition for the host to check under
-the path constraints.
+```rust,ignore
+fn resolve_in_bound_slice(
+    &self,
+    args: &InBoundSliceArgs<'_, T, D, R>,
+) -> Option<InBoundSliceEvidence<I>> {
+    Some(InBoundSliceEvidence {
+        selection: self.selection(args.index)?,
+        len: self.slice_len(args.slice)?,
+    })
+}
+```
 
-Overloads with the same evidence type share a resolver. Distinct evidence
-types require named views and generate separate resolvers. For example,
-`Size` uses one resolver. Byte counts require
-`SizeEvidence::Bytes` and sizedness keywords require `SizeEvidence::Keyword`.
-A mismatched variant returns `None`. Each `InBound` and `NonOverlap` form has
-its own resolver and evidence type. The `as Slice(index_access)` annotation
-on `InBound` recovers the slice and index from the combined IR expression.
+Here `I` is the host's integer term type. `T`, `D` and `R` identify types,
+definitions and regions. Implement only the resolvers you support. Missing
+evidence leaves the obligation unresolved. `Unreachable()` has no operands
+and yields a false condition to prove under the path constraints.
+
+When migrating a host, split a resolver that matched an argument enum into
+one method per named form. For example, `SizeBytesArgs` requires
+`SizeBytesEvidence` with actual and expected byte counts. `SizeSizednessArgs`
+requires `SizeSizednessEvidence` with layout facts. The library interprets
+the keyword. A host can implement just one of these methods.
+
+Separate forms can reuse the same evidence layout. For example, both
+`ValidString` resolvers supply bytes in read order. Forms sharing a view
+also share a resolver. The two bounded `ValidCString` forms use `as Bytes`
+with an optional `with_nul` flag that defaults to true.
 
 The IR retains the selected signature. When a signature is missing and more
 than one form matches, the request remains unresolved. Generic hosts can use
@@ -345,8 +359,11 @@ under the current path constraints.
 | --- | --- | --- |
 | `Alias(p)` | `resolve_alias` | Read, copy, ownership transfer or live borrow evidence |
 | `Align(p, T)` | `resolve_align` | Address of `args.p` and positive alignment of `args.t` |
-| `Alive(p[, lifetime])` | `resolve_alive` | Dangling and storage facts for `args.p`, plus the outlives relation when requested |
-| `Allocated(p[, T, n, allocator])` | `resolve_allocated` | Storage acceptance, allocation base and size, address and access size in bytes |
+| `Alive(p)` | `resolve_alive_storage` | Dangling and storage facts for `args.p` |
+| `Alive(p, lifetime)` | `resolve_alive_lifetime` | Storage facts and whether the source outlives the requested lifetime |
+| `Allocated(p)` | `resolve_allocated_pointer` | Storage acceptance, allocation base and size, address and inferred access size in bytes |
+| `Allocated(p, T[, n])` | `resolve_allocated_elements` | Same range facts for `n` elements of `T`, defaulting to one |
+| `Allocated(p, T[, n], allocator)` | `resolve_allocated_allocator` | Same range facts with storage acceptance for the named allocator |
 | `AtomicUpdate(T)` | `resolve_atomic_update` | Unsynchronized fields, atomic updates and plain writes |
 | `ContainNoType(T, excluded, ...)` | `resolve_contain_no_type` | Whether any excluded type occurs, including nested fields |
 | `InBound(p)` | `resolve_in_bound_pointer` | Allocation base and size, pointer, extent and direction |
@@ -355,7 +372,8 @@ under the current path constraints.
 | `IndexInBound(index, len)` | `resolve_index_in_bound` | Element or normalized range, length and whether the range may be empty |
 | `IndicesDisjoint(left, right)` | `resolve_indices_disjoint` | Two ranges in the same index domain, with exclusive ends |
 | `IndicesInBound(indices, len)` | `resolve_indices_in_bound` | Every selection in the array and the indexed slice length |
-| `Init(p[, T, n])` | `resolve_init` | Liveness, slot kind, initialized prefix, offset and count in the same unit |
+| `Init(p)` | `resolve_init_pointer` | Liveness, slot kind, initialized prefix, offset and inferred count in the same unit |
+| `Init(p, T[, n])` | `resolve_init_elements` | Prefix valid for `T` and the requested element range |
 | `NoInternalMut(T)` | `resolve_no_internal_mut` | Plain writes and atomic updates |
 | `NoPadding(T)` | `resolve_no_padding` | Scalar, field layout or array element facts |
 | `NoRawPtr(T)` | `resolve_no_raw_ptr` | Whether the type contains a raw pointer |
@@ -367,21 +385,27 @@ under the current path constraints.
 | `NonVolatile(p[, T, n])` | `resolve_non_volatile` | Volatility of the requested range |
 | `Null(p)` | `resolve_null` | Address of `args.p` |
 | `Opened(fd)` | `resolve_opened` | Descriptor sign and known open state |
-| `Owning(p[, T, n])` | `resolve_owning` | Storage, origin and competing owners |
+| `Owning(p)` | `resolve_owning_pointer` | Storage, origin and competing owners |
+| `Owning(p, T)` | `resolve_owning_typed_pointer` | Ownership facts for the specified pointee type |
+| `Owning(p, T, n)` | `resolve_owning_elements` | Ownership facts for the requested elements |
 | `Pinned(p, lifetime)` | `resolve_pinned` | Nullness and address stability for the requested lifetime |
 | `PtrFrom(p, T)` | `resolve_ptr_from` | Matching transfer shares and whether the operation reconstructs an owner |
 | `RefSend(T)` | `resolve_ref_send` | Whether any shared mutation is unsynchronized |
-| `Size(T, sizedness)` or `Size(T, bytes)` | `resolve_size` | Resolved keyword result or actual and expected byte counts |
+| `Size(T, sizedness)` | `resolve_size_sizedness` | Known byte size and whether the type is dynamically sized |
+| `Size(T, bytes)` | `resolve_size_bytes` | Actual and expected byte counts |
 | `SliceOffset(result, slice, index)` | `resolve_slice_offset` | Addresses in the same allocation, normalized start, element stride and result shape |
 | `SubsliceTransmute(From, To)` | `resolve_subslice_transmute` | Element types, licensed destination, SIMD relation, layouts and bit validity |
 | `Trait(T, bound)` | `resolve_trait` | Copy, Sized and declared bound facts |
-| `Typed(p[, T, n])` | `resolve_typed` | [TypedEvidence](src/spec/typed.rs) for the requested access |
+| `Typed(p)` | `resolve_typed_pointer` | [TypedEvidence](src/spec/typed.rs) for the inferred pointee |
+| `Typed(p, T[, n])` | `resolve_typed_elements` | Type evidence for the requested elements of `T` |
 | `UniInternalMut(T)` | `resolve_uni_internal_mut` | Plain writes, atomic updates and clonability |
 | `Unreachable()` | None | No operands |
 | `Unwrap(value, variant)` | `resolve_unwrap` | Actual discriminant of `args.value` and expected discriminant of `args.variant` |
-| `ValidCString(p[, n, with_nul])` | `resolve_valid_c_string` | Complete requested byte sequence or scan through the first NUL |
+| `ValidCString(p)` | `resolve_valid_c_string_scan` | Readable prefix through the first NUL |
+| `ValidCString(p, n[, with_nul])` | `resolve_valid_c_string_bytes` | Complete requested byte sequence |
 | `ValidNum(condition, ...)` | `resolve_valid_num` | One pair of evaluated operands per lowered comparison, in order |
-| `ValidString(p)` or `ValidString(p, T, n)` | `resolve_valid_string` | Complete byte sequence in iterator or address order |
+| `ValidString(p)` | `resolve_valid_string_iterator` | Complete byte sequence in iterator order |
+| `ValidString(p, T, n)` | `resolve_valid_string_bytes` | Complete byte sequence in address order |
 | `ValidTransmute(From, To)` | `resolve_valid_transmute` | Type identity, layouts and allowed bit patterns |
 
 The [incomplete checks](src/spec/todo.rs) depend on the host's evidence.
@@ -402,8 +426,8 @@ For `SliceOffset`, return `None` if a common allocation cannot be established.
 Use `SliceShape::Thin` only for a known thin result. A slice requires both
 the actual and expected lengths. Bounds are checked separately.
 
-`AliveArgs::lifetime` is absent only for the single-argument form. A supplied
-lifetime is a `LifetimeArg::Region` or `LifetimeArg::Named`. If its relation
+`AliveLifetimeArgs::lifetime` is a `LifetimeArg::Region` or
+`LifetimeArg::Named`. If its relation
 to the source is unknown, return `outlives: None`. Live storage alone cannot
 establish the requested lifetime.
 

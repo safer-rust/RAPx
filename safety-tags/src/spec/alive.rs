@@ -8,9 +8,13 @@ pub enum StorageEvidence<I> {
     Unknown,
 }
 
-pub struct AliveEvidence<I> {
+pub struct AliveStorageEvidence<I> {
     pub dangling: bool,
     pub storage: StorageEvidence<I>,
+}
+
+pub struct AliveLifetimeEvidence<I> {
+    pub storage: AliveStorageEvidence<I>,
     /// Whether the source outlives the requested lifetime, if established.
     pub outlives: Option<bool>,
 }
@@ -25,11 +29,12 @@ impl Alive {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        let evidence = host.resolve_alive(args)?;
-        let lifetime = if args.lifetime.is_some() {
-            evidence.outlives
-        } else {
-            Some(true)
+        let (evidence, lifetime) = match args {
+            AliveArgs::Storage(args) => (host.resolve_alive_storage(args)?, Some(true)),
+            AliveArgs::Lifetime(args) => {
+                let evidence = host.resolve_alive_lifetime(args)?;
+                (evidence.storage, evidence.outlives)
+            }
         };
         let live = match &evidence.storage {
             StorageEvidence::Known(live) => Some(*live),

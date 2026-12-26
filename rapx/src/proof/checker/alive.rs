@@ -29,8 +29,11 @@ impl PropertyChecker {
         let Some(args) = AliveArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(value) = args
-            .p
+        let (pointer, lifetime) = match args {
+            AliveArgs::Storage(a) => (a.p, None),
+            AliveArgs::Lifetime(a) => (a.p, Some(a.lifetime)),
+        };
+        let Some(value) = pointer
             .expr()
             .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
         else {
@@ -64,7 +67,7 @@ impl PropertyChecker {
             CheckResult::ProvedByRule
         };
 
-        let required_region = args.lifetime.and_then(|arg| match arg {
+        let required_region = lifetime.and_then(|arg| match arg {
             LifetimeArg::Region(region) => Some(*region),
             LifetimeArg::Named(name) if is_static_lifetime_ident(name) => {
                 Some(vm_state.tcx.lifetimes.re_static)

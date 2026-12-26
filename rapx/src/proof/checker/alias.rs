@@ -107,7 +107,8 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         let Some(value) = safety_tags::spec::OwningArgs::from_property(property)
-            .and_then(|args| vm_state.callsite_contract_target_expr(&query.args, args.p.expr()?))
+            .and_then(|args| args.target().expr())
+            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };

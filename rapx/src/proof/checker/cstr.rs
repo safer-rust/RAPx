@@ -45,7 +45,7 @@ impl PropertyChecker {
         let Some(args) = safety_tags::spec::ValidCStringArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let Some(target) = args.p.expr() else {
+        let Some(target) = args.target().expr() else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let Some(input) = args.input(|n| self.resolve_operand_term(vm_state, query, n)) else {
