@@ -59,7 +59,7 @@ pub enum StructFields<T> {
 
 /// Evidence for one `Typed` obligation. The host supplies byte quantities,
 /// resolved types and queries for facts that can require layout or solver work.
-pub struct TypedFacts<'a, T> {
+pub struct TypedEvidence<'a, T> {
     pub expected: T,
     pub sequence_element: Option<T>,
     pub accepts_uninit: bool,
@@ -88,91 +88,103 @@ pub struct TypedFacts<'a, T> {
 impl Typed {
     /// Checked when a pointer is used as a value of the requested type.
     /// Concrete range failures take precedence over positive type evidence.
-    pub fn check<T: Copy + Eq>(facts: TypedFacts<'_, T>) -> Option<bool> {
-        if let (Some(offset), Some((size, bytes))) = (facts.offset, facts.extent) {
+    pub fn check<T: Copy + Eq>(evidence: TypedEvidence<'_, T>) -> Option<bool> {
+        if let (Some(offset), Some((size, bytes))) = (evidence.offset, evidence.extent) {
             if !Allocated::check_offset_range(size, offset, bytes) {
                 return Some(false);
             }
-        } else if facts.allocated
-            && matches!(facts.count, ElementCount::Many | ElementCount::Unknown)
+        } else if evidence.allocated
+            && matches!(evidence.count, ElementCount::Many | ElementCount::Unknown)
         {
             // Element type alone does not establish coverage of a symbolic range.
-            if !(facts.symbolic_range)()? {
+            if !(evidence.symbolic_range)()? {
                 return Some(false);
             }
         }
-        if facts.count == ElementCount::Zero || facts.accepts_uninit || (facts.recorded)() {
+        if evidence.count == ElementCount::Zero || evidence.accepts_uninit || (evidence.recorded)()
+        {
             return Some(true);
         }
-        let single = facts.count == ElementCount::One;
-        let stored = (facts.stored)();
+        let single = evidence.count == ElementCount::One;
+        let stored = (evidence.stored)();
         if let Some(slot) = stored {
             // Keep an unwritten payload rejection. A raw write alone cannot
             // establish the type of a whole range.
-            match Self::check_maybe_uninit(facts.expected, slot.payload, slot.written, slot.access)
-            {
-                Some(false) => return (facts.count != ElementCount::Unknown).then_some(false),
+            match Self::check_maybe_uninit(
+                evidence.expected,
+                slot.payload,
+                slot.written,
+                slot.access,
+            ) {
+                Some(false) => return (evidence.count != ElementCount::Unknown).then_some(false),
                 Some(true) => return single.then_some(true),
                 None => {}
             }
             let written = if single {
-                Self::written_at_base(facts.initialized, facts.offset, slot.written)
+                Self::written_at_base(evidence.initialized, evidence.offset, slot.written)
             } else {
                 None
             };
-            if Self::check_direct(slot.ty, facts.expected, facts.sequence_element, written) {
+            if Self::check_direct(
+                slot.ty,
+                evidence.expected,
+                evidence.sequence_element,
+                written,
+            ) {
                 return Some(true);
             }
             if slot.aggregate
-                && let Some(result) = Self::check_fields(&facts, slot.ty)
+                && let Some(result) = Self::check_fields(&evidence, slot.ty)
             {
                 return Some(result);
             }
-            if (facts.for_each && slot.pointer_target == Some(facts.expected))
-                || slot.element_target == Some(facts.expected)
-                || ((facts.all_bits_valid)() && (facts.aligned)())
+            if (evidence.for_each && slot.pointer_target == Some(evidence.expected))
+                || slot.element_target == Some(evidence.expected)
+                || ((evidence.all_bits_valid)() && (evidence.aligned)())
             {
                 return Some(true);
             }
             // A symbolic count may still select no elements.
-            if facts.count == ElementCount::Unknown {
+            if evidence.count == ElementCount::Unknown {
                 return None;
             }
-            if !slot.aggregate || !facts.initialized {
+            if !slot.aggregate || !evidence.initialized {
                 return Some(false);
             }
         }
 
         // The pointee's width cannot refute a range viewed through a byte pointer.
-        if !facts.allocated || !single {
+        if !evidence.allocated || !single {
             return None;
         }
-        let (actual, expected) = (facts.sizes)()?;
+        let (actual, expected) = (evidence.sizes)()?;
         (actual > 0 && expected > 0 && actual != expected).then_some(false)
     }
 
     /// Checked when the stored aggregate may contain the requested value.
     /// A wrapper can expose one payload using its backing storage's initialization.
     /// A range requires a direct type match at every element offset.
-    pub fn check_fields<T: Copy + Eq>(facts: &TypedFacts<'_, T>, stored: T) -> Option<bool> {
-        match facts.count {
+    pub fn check_fields<T: Copy + Eq>(evidence: &TypedEvidence<'_, T>, stored: T) -> Option<bool> {
+        match evidence.count {
             ElementCount::Zero | ElementCount::Unknown => None,
-            ElementCount::One => match (facts.fields)(stored)? {
-                StructFields::Projected(ty) => (ty == facts.expected).then_some(facts.initialized),
+            ElementCount::One => match (evidence.fields)(stored)? {
+                StructFields::Projected(ty) => {
+                    (ty == evidence.expected).then_some(evidence.initialized)
+                }
                 StructFields::Layout {
                     fields,
                     storage_initialized,
                     ..
                 } => {
-                    let offset = facts.offset?;
+                    let offset = evidence.offset?;
                     for field in fields.into_iter().filter(|field| field.offset == offset) {
-                        if field.ty == facts.expected {
-                            return Some(facts.initialized);
+                        if field.ty == evidence.expected {
+                            return Some(evidence.initialized);
                         }
                         if let Some(
                             FieldWrapper::ManuallyDrop(inner) | FieldWrapper::UnsafeCell(inner),
                         ) = field.wrapper
-                            && inner == facts.expected
+                            && inner == evidence.expected
                         {
                             return Some(storage_initialized);
                         }
@@ -181,22 +193,22 @@ impl Typed {
                 }
             },
             ElementCount::Many => {
-                let start = facts.offset?;
-                let (_, bytes) = facts.extent?;
+                let start = evidence.offset?;
+                let (_, bytes) = evidence.extent?;
                 let StructFields::Layout {
                     fields,
                     storage_initialized: true,
                     element_width: Some(width),
-                } = (facts.fields)(stored)?
+                } = (evidence.fields)(stored)?
                 else {
                     return None;
                 };
                 let offsets = fields
                     .into_iter()
-                    .filter(|field| field.ty == facts.expected)
+                    .filter(|field| field.ty == evidence.expected)
                     .map(|field| field.offset)
                     .collect();
-                (facts.initialized && Self::check_field_range(start, bytes, width, offsets))
+                (evidence.initialized && Self::check_field_range(start, bytes, width, offsets))
                     .then_some(true)
             }
         }
@@ -274,7 +286,7 @@ impl Typed {
 }
 
 impl<T: Copy + Eq, D, R> super::TypedArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: TypedFacts<'_, T>) -> Option<bool> {
-        Typed::check(facts)
+    pub(super) fn check_evidence(&self, evidence: TypedEvidence<'_, T>) -> Option<bool> {
+        Typed::check(evidence)
     }
 }

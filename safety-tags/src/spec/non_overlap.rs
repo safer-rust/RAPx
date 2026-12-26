@@ -90,13 +90,13 @@ impl NonOverlap {
                 host.resolve_non_overlap_typed_pointers(args)?
             }
             NonOverlapArgs::Elements { .. } => {
-                let e = host.resolve_non_overlap_elements(args)?;
+                let evidence = host.resolve_non_overlap_elements(args)?;
                 return Some(Self::check_elements(
                     logic,
-                    &e.left,
-                    &e.right,
-                    &e.elem_size,
-                    &e.count,
+                    &evidence.left,
+                    &evidence.right,
+                    &evidence.elem_size,
+                    &evidence.count,
                 ));
             }
         };

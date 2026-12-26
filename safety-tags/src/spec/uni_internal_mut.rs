@@ -18,11 +18,11 @@ pub struct UniInternalMutEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::UniInternalMutArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: UniInternalMutEvidence) -> Option<bool> {
+    pub(super) fn check_evidence(&self, evidence: UniInternalMutEvidence) -> Option<bool> {
         Some(UniInternalMut::check(
-            facts.plain_write,
-            || facts.atomic_update,
-            || facts.clonable,
+            evidence.plain_write,
+            || evidence.atomic_update,
+            || evidence.clonable,
         ))
     }
 }

@@ -8,10 +8,10 @@ macro_rules! define_properties {
     ($(
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)? $(($($first:tt)*))?
-        : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty $(, $mode:ident)?))?)?;
+        : $role:ident $(| $other:ident)* $(as $first_view:ident)? $(=> $check:ident $(($evidence:ty))?)?;
         $(
             $name:ident ($($params:tt)*)
-            : $next:ident $(| $more:ident)* $(as $view:ident $(($lowering:ident))?)? => check($form_ty:ty $(, $form_mode:ident)?);
+            : $next:ident $(| $more:ident)* $(as $view:ident $(($lowering:ident))?)? => check($form_ty:ty);
         )*
     )*) => {
         $(
@@ -20,8 +20,8 @@ macro_rules! define_properties {
         define_properties!(@registry $(
             $(#[$doc])+
             $kind $(as $tag)? [
-                $(($($first)*))? $(as $first_view)? $(=> $check $(($evidence $(, $mode)?))?)?;
-                $(($($params)*) $(as $view $(($lowering))?)? => check($form_ty $(, $form_mode)?);)*
+                $(($($first)*))? $(as $first_view)? $(=> $check $(($evidence))?)?;
+                $(($($params)*) $(as $view $(($lowering))?)? => check($form_ty);)*
             ] : $role $(| $other)*;
         )*);
     };
@@ -39,7 +39,7 @@ macro_rules! define_properties {
         $(#[$doc:meta])+
         $kind:ident $(as $tag:literal)?
         [$(($($params:tt)*) $(as $view:ident $(($lowering:ident))?)?
-            => $check:ident $(($evidence:ty $(, $mode:ident)?))?;)* $(;)?]
+            => $check:ident $(($evidence:ty))?;)* $(;)?]
         : $role:ident $(| $other:ident)*;
     )*) => {
         /// Safety predicates recognized by RAPx, including internal proof obligations.
@@ -106,8 +106,15 @@ macro_rules! define_properties {
         ];
 
         safety_tags_macros::define_check_requests! {
+            concrete_checks [
+                Alias, AtomicUpdate, ContainNoType, NoInternalMut, NoPadding, NoRawPtr,
+                NonVolatile, Opened, Owning, Pinned, PtrFrom, RefSend, SubsliceTransmute,
+                Trait, Typed, UniInternalMut, ValidTransmute,
+            ];
+            requires [Align: CheckLogic::Address, ValidString: CheckLogic::Utf8];
+
             $($kind [$(($($params)*) $(as $view $(($lowering))?)?
-                => $check $(($evidence $(, $mode)?))?;)*];)*
+                => $check $(($evidence))?;)*];)*
         }
     };
     (@role Option) => { ContractKind::Option_ };

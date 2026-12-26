@@ -20,7 +20,6 @@ struct Form {
     params: Vec<Parameter>,
     view: Option<Ident>,
     lowered: bool,
-    mode: CheckMode,
     evidence: Option<syn::Type>,
 }
 
@@ -75,25 +74,10 @@ impl Parse for Form {
             }
         }
         parse_check(input)?;
-        let mut mode = CheckMode::Basic;
         let evidence = if input.peek(syn::token::Paren) {
             let args;
             parenthesized!(args in input);
             let ty = args.parse()?;
-            if args.peek(Token![,]) {
-                args.parse::<Token![,]>()?;
-                let strategy: Ident = args.parse()?;
-                mode = match strategy.to_string().as_str() {
-                    "facts" => CheckMode::Facts,
-                    "extended" => CheckMode::Extended,
-                    _ => {
-                        return Err(syn::Error::new(
-                            strategy.span(),
-                            "expected facts or extended",
-                        ));
-                    }
-                };
-            }
             if !args.is_empty() {
                 return Err(args.error("unexpected check argument"));
             }
@@ -108,17 +92,14 @@ impl Parse for Form {
             params,
             view,
             lowered,
-            mode,
             evidence,
         })
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CheckMode {
-    Basic,
-    Facts,
-    Extended,
+mod keyword {
+    syn::custom_keyword!(concrete_checks);
+    syn::custom_keyword!(requires);
 }
 
 struct Declaration {
@@ -126,7 +107,11 @@ struct Declaration {
     forms: Vec<Form>,
 }
 
-struct Catalog(Vec<Declaration>);
+struct Catalog {
+    concrete_checks: std::collections::BTreeSet<Ident>,
+    requirements: BTreeMap<Ident, syn::Path>,
+    declarations: Vec<Declaration>,
+}
 
 fn operand_binding(
     parameter: &Parameter,
@@ -188,6 +173,29 @@ fn parse_check(input: ParseStream<'_>) -> Result<()> {
 
 impl Parse for Catalog {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
+        input.parse::<keyword::concrete_checks>()?;
+        let checks;
+        bracketed!(checks in input);
+        let concrete_checks = checks
+            .parse_terminated(Ident::parse, Token![,])?
+            .into_iter()
+            .collect();
+        input.parse::<Token![;]>()?;
+        input.parse::<keyword::requires>()?;
+        let logic;
+        bracketed!(logic in input);
+        let mut requirements = BTreeMap::new();
+        while !logic.is_empty() {
+            let tag: Ident = logic.parse()?;
+            logic.parse::<Token![:]>()?;
+            if requirements.insert(tag.clone(), logic.parse()?).is_some() {
+                return Err(syn::Error::new(tag.span(), "duplicate logic requirement"));
+            }
+            if !logic.is_empty() {
+                logic.parse::<Token![,]>()?;
+            }
+        }
+        input.parse::<Token![;]>()?;
         let mut declarations = Vec::new();
         while !input.is_empty() {
             let kind: Ident = input.parse()?;
@@ -202,12 +210,16 @@ impl Parse for Catalog {
                 declarations.push(Declaration { kind, forms });
             }
         }
-        Ok(Self(declarations))
+        Ok(Self {
+            concrete_checks,
+            requirements,
+            declarations,
+        })
     }
 }
 
 pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
-    let catalog: Catalog = syn::parse2(input)?;
+    let mut catalog: Catalog = syn::parse2(input)?;
     let mut views = Vec::new();
     let mut variants = Vec::new();
     let mut routes = Vec::new();
@@ -215,19 +227,14 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut basic_checks = Vec::new();
     let mut extended_checks = Vec::new();
 
-    for declaration in catalog.0 {
-        let Declaration { kind, forms } = declaration;
-        let mode = forms[0].mode;
-        if forms.iter().any(|form| form.mode != mode) {
-            return Err(syn::Error::new(
-                kind.span(),
-                "overloads must use the same check mode",
-            ));
-        }
+    let mut requirements = Vec::new();
+    for Declaration { kind, forms } in catalog.declarations {
+        let concrete_checks = catalog.concrete_checks.remove(&kind);
+        let logic = catalog.requirements.remove(&kind);
         let evidence = &forms[0].evidence;
         let check_forms = forms.iter().any(|form| form.evidence != *evidence);
         if check_forms
-            && (mode != CheckMode::Basic
+            && (concrete_checks
                 || forms
                     .iter()
                     .any(|form| form.view.is_none() || form.evidence.is_none()))
@@ -415,27 +422,37 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 }
             });
         }
-        if mode == CheckMode::Facts {
+        if concrete_checks {
             views.push(quote! {
                 impl #kind {
-                    /// Checked when the host has resolved the declared operands to facts.
+                    /// Checked when the host has resolved the declared operands to evidence.
                     pub fn check_with<L: crate::formula::Logic, T: Copy + Eq, D, R, H: CheckHost<T, D, R, L::Int>>(
                         logic: &L, host: &H, args: &#args_type<'_, T, D, R>,
                     ) -> Option<L::Bool>
                     where L::Bool: std::ops::Not<Output = L::Bool> {
-                        let holds = args.check_facts(host.#method(args)?)?;
+                        let holds = args.check_evidence(host.#method(args)?)?;
                         Some(if holds { logic.truth() } else { !logic.truth() })
                     }
                 }
             });
         }
         let arm = quote!(Self::#kind(args) => #kind::check_with(logic, host, args));
-        if mode == CheckMode::Extended {
+        if let Some(logic) = logic {
+            requirements.push(quote!(Self::#kind(_) => #logic));
             extended_checks.push(arm);
             basic_checks.push(quote!(Self::#kind(_) => None));
         } else {
             basic_checks.push(arm);
         }
+    }
+
+    if let Some(tag) = catalog
+        .concrete_checks
+        .iter()
+        .chain(catalog.requirements.keys())
+        .next()
+    {
+        return Err(syn::Error::new(tag.span(), "unknown checked property"));
     }
 
     Ok(quote! {
@@ -461,8 +478,16 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
                 }
             }
 
-            /// Evaluate with basic arithmetic. Checks marked `extended`
-            /// return `None` without requesting evidence from the host.
+            /// Minimum logic required by this property. Does not query the host.
+            pub fn required_logic(&self) -> CheckLogic {
+                match self {
+                    #(#requirements,)*
+                    _ => CheckLogic::Basic,
+                }
+            }
+
+            /// Evaluate [`CheckLogic::Basic`] requests. Other requests return
+            /// `None` without requesting evidence from the host.
             pub fn check_basic<L: crate::formula::Logic, H>(
                 &self,
                 logic: &L,
@@ -479,7 +504,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
             }
 
             /// Evaluate all checks, including alignment and UTF-8 validity.
-            pub fn check_with<L: crate::predicate::AddressLogic + crate::strings::ByteLogic, H>(
+            pub fn check_with<L: crate::predicate::AddressLogic + crate::strings::Utf8Logic, H>(
                 &self,
                 logic: &L,
                 host: &H,
@@ -487,7 +512,7 @@ pub(super) fn expand(input: TokenStream) -> Result<TokenStream> {
             where
                 H: CheckHost<T, D, R, L::Int>,
                 T: Eq,
-                L::Bool: Clone + std::ops::Not<Output = L::Bool>,
+                L::Bool: std::ops::Not<Output = L::Bool>,
             {
                 match self {
                     #(#extended_checks,)*

@@ -131,10 +131,10 @@ impl ValidCString {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        let e = host.resolve_valid_c_string(args)?;
+        let evidence = host.resolve_valid_c_string(args)?;
         let mode = args.input(|_| Some(()))?.mode();
         Some(mode.condition(
-            e.bytes.iter().map(|v| logic.equal(v, &logic.zero())),
+            evidence.bytes.iter().map(|v| logic.equal(v, &logic.zero())),
             !logic.truth(),
         ))
     }

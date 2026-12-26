@@ -1,14 +1,14 @@
-use super::{ContainNoType, Contains, RefSend};
+use super::{ContainNoType, RefSend};
 
 impl RefSend {
     /// Checked when shared access requires all interior mutation to be synchronized.
-    pub fn check(unsynchronized: Contains) -> Option<bool> {
-        ContainNoType::check(unsynchronized)
+    pub fn check(evidence: super::RefSendEvidence) -> Option<bool> {
+        ContainNoType::check(evidence)
     }
 }
 
 impl<T: Copy + Eq, D, R> super::RefSendArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: Contains) -> Option<bool> {
-        RefSend::check(facts)
+    pub(super) fn check_evidence(&self, evidence: super::RefSendEvidence) -> Option<bool> {
+        RefSend::check(evidence)
     }
 }

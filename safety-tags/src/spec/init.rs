@@ -107,15 +107,15 @@ impl Init {
     where
         L::Bool: std::ops::Not<Output = L::Bool>,
     {
-        let e = host.resolve_init(args)?;
-        if !Self::check_storage(e.live, || e.maybe_uninit) {
+        let evidence = host.resolve_init(args)?;
+        if !Self::check_storage(evidence.live, || evidence.maybe_uninit) {
             return Some(!logic.truth());
         }
         Some(Self::check_prefix(
             logic,
-            &e.initialized,
-            &e.offset,
-            &e.count,
+            &evidence.initialized,
+            &evidence.offset,
+            &evidence.count,
         ))
     }
 }

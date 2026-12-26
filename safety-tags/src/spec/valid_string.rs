@@ -1,6 +1,6 @@
 use super::ValidString;
 use crate::formula::Logic;
-use crate::strings::{ByteLogic, Utf8Input};
+use crate::strings::{Utf8Input, Utf8Logic};
 
 impl ValidString {
     /// Checked before decoding a tracked byte range. Trusted UTF-8 applies
@@ -33,11 +33,8 @@ impl ValidString {
     }
 
     /// Checked when validating bytes in the order supplied by the caller.
-    pub fn valid<D: ByteLogic>(d: &D, bytes: &[D::Int]) -> D::Bool
-    where
-        D::Bool: Clone + std::ops::Not<Output = D::Bool>,
-    {
-        crate::strings::valid_utf8(d, bytes)
+    pub fn valid<D: Utf8Logic>(d: &D, bytes: &[D::Int]) -> D::Bool {
+        d.utf8_valid(bytes)
     }
 }
 
@@ -61,15 +58,12 @@ pub struct ValidStringEvidence<I> {
 }
 
 impl ValidString {
-    pub fn check_with<L: ByteLogic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
+    pub fn check_with<L: Utf8Logic, T, D, R, H: super::CheckHost<T, D, R, L::Int>>(
         logic: &L,
         host: &H,
         args: &super::ValidStringArgs<'_, T, D, R>,
-    ) -> Option<L::Bool>
-    where
-        L::Bool: Clone + std::ops::Not<Output = L::Bool>,
-    {
-        let e = host.resolve_valid_string(args)?;
-        Some(Self::valid(logic, &e.bytes))
+    ) -> Option<L::Bool> {
+        let evidence = host.resolve_valid_string(args)?;
+        Some(Self::valid(logic, &evidence.bytes))
     }
 }

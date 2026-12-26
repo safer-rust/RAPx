@@ -63,11 +63,11 @@ pub struct AtomicUpdateEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::AtomicUpdateArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: AtomicUpdateEvidence) -> Option<bool> {
+    pub(super) fn check_evidence(&self, evidence: AtomicUpdateEvidence) -> Option<bool> {
         AtomicUpdate::check(
-            facts.unsynchronized,
-            || facts.atomic_update,
-            || facts.plain_write,
+            evidence.unsynchronized,
+            || evidence.atomic_update,
+            || evidence.plain_write,
         )
     }
 }
@@ -78,9 +78,9 @@ pub struct NoInternalMutEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::NoInternalMutArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: NoInternalMutEvidence) -> Option<bool> {
-        Some(NoInternalMut::check(facts.plain_write, || {
-            facts.atomic_update
+    pub(super) fn check_evidence(&self, evidence: NoInternalMutEvidence) -> Option<bool> {
+        Some(NoInternalMut::check(evidence.plain_write, || {
+            evidence.atomic_update
         }))
     }
 }
@@ -90,8 +90,8 @@ pub struct NonVolatileEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::NonVolatileArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: NonVolatileEvidence) -> Option<bool> {
-        Some(!facts.volatile)
+    pub(super) fn check_evidence(&self, evidence: NonVolatileEvidence) -> Option<bool> {
+        Some(!evidence.volatile)
     }
 }
 
@@ -101,8 +101,8 @@ pub struct OpenedEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::OpenedArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: OpenedEvidence) -> Option<bool> {
-        Opened::check(facts.negative, facts.open)
+    pub(super) fn check_evidence(&self, evidence: OpenedEvidence) -> Option<bool> {
+        Opened::check(evidence.negative, evidence.open)
     }
 }
 
@@ -112,7 +112,7 @@ pub struct PinnedEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::PinnedArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: PinnedEvidence) -> Option<bool> {
-        Pinned::check(facts.null, facts.stable_for_lifetime)
+    pub(super) fn check_evidence(&self, evidence: PinnedEvidence) -> Option<bool> {
+        Pinned::check(evidence.null, evidence.stable_for_lifetime)
     }
 }

@@ -16,20 +16,22 @@ impl Owning {
         if elements_own_pointees() {
             return Some(true);
         }
-        let (facts, competing_owner) = evidence();
+        let (ownership, competing_owner) = evidence();
         // A competing owner overrides even an explicit ownership declaration.
         if competing_owner {
             return Some(false);
         }
-        let fresh = facts.storage == Storage::Internal;
-        let local_drop = facts.manually_drop && facts.storage == Storage::Local;
-        let trusted = match facts.origin {
+        let fresh = ownership.storage == Storage::Internal;
+        let local_drop = ownership.manually_drop && ownership.storage == Storage::Local;
+        let trusted = match ownership.origin {
             Origin::Unresolved => fresh,
             Origin::RawOrShared => false,
-            Origin::MutableBorrow => facts.field_invariant || local_drop,
-            Origin::Owner { standard } => standard || facts.field_invariant || fresh || local_drop,
+            Origin::MutableBorrow => ownership.field_invariant || local_drop,
+            Origin::Owner { standard } => {
+                standard || ownership.field_invariant || fresh || local_drop
+            }
         };
-        (facts.declared_owner || trusted).then_some(true)
+        (ownership.declared_owner || trusted).then_some(true)
     }
 }
 
@@ -41,11 +43,11 @@ pub struct OwningEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::OwningArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: OwningEvidence) -> Option<bool> {
+    pub(super) fn check_evidence(&self, evidence: OwningEvidence) -> Option<bool> {
         Owning::check(
-            facts.dead,
-            || facts.elements_own_pointees,
-            || (facts.ownership, facts.competing_owner),
+            evidence.dead,
+            || evidence.elements_own_pointees,
+            || (evidence.ownership, evidence.competing_owner),
         )
     }
 }

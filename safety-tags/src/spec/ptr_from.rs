@@ -27,9 +27,9 @@ pub struct PtrFromEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::PtrFromArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: PtrFromEvidence) -> Option<bool> {
-        Some(PtrFrom::check(facts.matching_shares, || {
-            facts.reconstructs_owner
+    pub(super) fn check_evidence(&self, evidence: PtrFromEvidence) -> Option<bool> {
+        Some(PtrFrom::check(evidence.matching_shares, || {
+            evidence.reconstructs_owner
         }))
     }
 }

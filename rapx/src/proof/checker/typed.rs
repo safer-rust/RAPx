@@ -18,7 +18,7 @@ use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
 use safety_tags::spec::{
     Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, SizeArgs, StoredType, StructField,
-    StructFields, Typed, TypedFacts,
+    StructFields, Typed, TypedEvidence,
 };
 use z3::{
     SatResult, Solver,
@@ -224,7 +224,7 @@ impl PropertyChecker {
                 element_width: vm_state.known_size_of_ty(expected_ty),
             })
         };
-        CheckResult::from_evidence(Typed::check(TypedFacts {
+        CheckResult::from_evidence(Typed::check(TypedEvidence {
             expected: expected_ty,
             sequence_element: match expected_ty.kind_ref() {
                 TyKind::Slice(e) | TyKind::Array(e, _) => Some(*e),

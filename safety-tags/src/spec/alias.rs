@@ -160,8 +160,8 @@ pub enum AliasEvidence<'a> {
 }
 
 impl<T: Copy + Eq, D, R> super::AliasArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: AliasEvidence<'_>) -> Option<bool> {
-        let result = match facts {
+    pub(super) fn check_evidence(&self, evidence: AliasEvidence<'_>) -> Option<bool> {
+        let result = match evidence {
             AliasEvidence::Read {
                 hazard_accepted,
                 is_copy,

@@ -42,8 +42,8 @@ pub enum NoPaddingEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::NoPaddingArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: NoPaddingEvidence) -> Option<bool> {
-        match facts {
+    pub(super) fn check_evidence(&self, evidence: NoPaddingEvidence) -> Option<bool> {
+        match evidence {
             NoPaddingEvidence::Scalar => Some(true),
             NoPaddingEvidence::Fields { size, fields } => NoPadding::check_fields(size, fields),
             NoPaddingEvidence::Array { len, element } => NoPadding::check_array(len, || element),

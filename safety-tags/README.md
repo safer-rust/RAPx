@@ -96,7 +96,7 @@ For example, these declarations define the address checks used by RAPx.
 ```rust,ignore
 Null(p: Target): Precond => check(NullEvidence<I>);
 NonNull(p: Target): Precond => check(NonNullEvidence<I>);
-Align(p: Target, T: Ty): Precond => check(AlignEvidence<I>, extended);
+Align(p: Target, T: Ty): Precond => check(AlignEvidence<I>);
 ```
 
 Every overload shares the roles after the signature. The first role is the
@@ -156,8 +156,8 @@ checks the declarations and registers a single tag.
 
 ```rust,ignore
 /// The selected bytes form valid UTF-8.
-ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringEvidence<I>, extended);
-ValidString(p: Target): Precond | Hazard => check(ValidStringEvidence<I>, extended);
+ValidString(p: Target, T: Ty, n: Expr): Precond | Hazard => check(ValidStringEvidence<I>);
+ValidString(p: Target): Precond | Hazard => check(ValidStringEvidence<I>);
 ```
 
 Each signature can have its own binding and default arguments.
@@ -294,20 +294,19 @@ property generates a typed operand view and a `CheckRequest` variant. Its
 For example, `Alive(p: Target): Precond => check(AliveEvidence<I>);` connects
 `AliveArgs` to `AliveEvidence<I>` through `CheckHost::resolve_alive`. Here `I` is the
 host's integer term type and `T` in an evidence type is the host's type identity.
+The resolver for `Typed` returns `TypedEvidence`. The older name `TypedFacts`
+remains available as an alias.
 Implement the resolvers for the properties you support. Missing or inconclusive
 evidence leaves the obligation unresolved.
 
-- `check(Evidence)` uses the property's own `check_with` to build a condition.
-- `check(Evidence, facts)` generates `check_with` from the operand view's
-  `check_facts`, which returns a concrete `Option<bool>`.
-- `check(Evidence, extended)` uses a custom `check_with` that needs logic
-  beyond basic arithmetic.
-- `Unreachable(): Precond => check;` needs no resolver. It produces a false condition
-  for the host to check under the path constraints.
+The type inside `check(...)` is the evidence returned by the host. Each
+property turns its evidence into a condition. `Unreachable(): Precond => check;`
+needs no resolver and produces a false condition for the host to check under
+the path constraints.
 
 Overloads with the same evidence type share a resolver. Distinct evidence
-types require named views and generate separate resolvers. All overloads
-use the same check mode. For example, `Size` uses one resolver. Byte counts require
+types require named views and generate separate resolvers. For example,
+`Size` uses one resolver. Byte counts require
 `SizeEvidence::Bytes` and sizedness keywords require `SizeEvidence::Keyword`.
 A mismatched variant returns `None`. Each `InBound` and `NonOverlap` form has
 its own resolver and evidence type. The `as Slice(index_access)` annotation
@@ -331,14 +330,19 @@ let request = CheckRequest::from_property(property)?;
 let condition = request.check_basic(logic, host)?;
 ```
 
-`check_basic` returns `None` for declarations marked `check(Evidence, extended)`
-without calling their resolvers. These are `Align`, which needs a remainder,
-and `ValidString`, which needs byte constants and conditional selection.
-Use `check_with` for full dispatch with [`AddressLogic`](src/logic/predicate.rs),
-[`ByteLogic`](src/logic/strings.rs) and cloneable boolean terms. A host with
-just one extension can call `Align::check_with` or `ValidString::check_with`
-directly. Treat `None` as unresolved. A symbolic condition still needs to be
-proved under the current path constraints.
+Call `request.required_logic()` to inspect the required operations before
+resolving any evidence.
+
+| `CheckLogic` | Properties | Entry point |
+| --- | --- | --- |
+| `Basic` | All other checked properties | `request.check_basic(logic, host)` |
+| `Address` | `Align` | `Align::check_with` with [`AddressLogic`](src/logic/predicate.rs) |
+| `Utf8` | `ValidString` | `ValidString::check_with` with [`Utf8Logic`](src/logic/strings.rs) |
+
+Hosts supporting both extensions can call `request.check_with(logic, host)`
+for every property. `check_basic` returns `None` for `Address` and `Utf8`
+without calling their resolvers. Treat `None` as unresolved. A symbolic
+condition still needs to be proved under the current path constraints.
 
 | Declaration | Host method | Evidence |
 | --- | --- | --- |
@@ -374,7 +378,7 @@ proved under the current path constraints.
 | `SliceOffset(result, slice, index)` | `resolve_slice_offset` | Addresses in the same allocation, normalized start, element stride and result shape |
 | `SubsliceTransmute(From, To)` | `resolve_subslice_transmute` | Element types, licensed destination, SIMD relation, layouts and bit validity |
 | `Trait(T, bound)` | `resolve_trait` | Copy, Sized and declared bound facts |
-| `Typed(p[, T, n])` | `resolve_typed` | [TypedFacts](src/spec/typed.rs) for the requested access |
+| `Typed(p[, T, n])` | `resolve_typed` | [TypedEvidence](src/spec/typed.rs) for the requested access |
 | `UniInternalMut(T)` | `resolve_uni_internal_mut` | Plain writes, atomic updates and clonability |
 | `Unreachable()` | None | No operands |
 | `Unwrap(value, variant)` | `resolve_unwrap` | Actual discriminant of `args.value` and expected discriminant of `args.variant` |
@@ -517,7 +521,7 @@ A successful storage check alone does not establish bounds or initialization.
 | Access tracked storage | `Allocated::check_storage`, `Init::check_storage` | Storage liveness, slot type and parameter origin where applicable |
 | Check current storage liveness | `Alive::check` | Dangling flag and storage liveness evidence |
 | Check an explicit or return lifetime | `Alive::check_lifetime` | Source region lookup, required region and outlives relation |
-| Access a typed value | `Typed::check` | `TypedFacts` with the requested type, element count, byte extent and queries for storage, fields, alignment and sizes |
+| Access a typed value | `Typed::check` | `TypedEvidence` with the requested type, element count, byte extent and queries for storage, fields, alignment and sizes |
 | Inspect slot initialization | `Init::check_maybe_uninit` | Complete byte writes and unwritten origins |
 | Validate a byte range | `ValidString::check_range`, `ValidCString::check_range` | Liveness, byte order for UTF-8 or recorded contracts for C strings |
 | Reduce a SIMD mask | `ValidNum::mask_lane` | Lane value and the all-ones value in its integer representation |
@@ -651,6 +655,13 @@ assigns to the named variant. `Unreachable()` requires an infeasible path.
 [src/spec.rs](src/spec.rs) declares the input forms.
 [ValidCString](src/spec/valid_c_string.rs) and [ValidString](src/spec/valid_string.rs) check ranges and select the evidence to reuse. [src/logic/strings.rs](src/logic/strings.rs) implements
 UTF-8 decoding and C string termination for concrete bytes and symbolic terms.
+
+For a native UTF-8 predicate, implement `Utf8Logic::utf8_valid` on the host
+logic. It must cover the entire sequence, including the last byte. Alternatively,
+implement `ByteLogic` with cloneable, negatable boolean terms to obtain
+`Utf8Logic` automatically through the reference decoder. Choose one implementation
+per logic type. RAPx uses the reference decoder.
+
 The checker and VM use `ValidCStringArgs::input` for the default flag and
 `ValidStringArgs::input` for iterator or byte-count selection.
 An unresolved length leaves the obligation open.

@@ -9,6 +9,22 @@ pub trait ByteLogic: Logic {
     fn choose(&self, test: &Self::Bool, yes: &Self::Int, no: &Self::Int) -> Self::Int;
 }
 
+/// A condition that the entire sequence in read order is well-formed UTF-8.
+/// Implement this directly for a native predicate, or implement [`ByteLogic`]
+/// to use the byte-by-byte reference implementation.
+pub trait Utf8Logic: Logic {
+    fn utf8_valid(&self, bytes: &[Self::Int]) -> Self::Bool;
+}
+
+impl<D: ByteLogic> Utf8Logic for D
+where
+    D::Bool: Clone + Not<Output = D::Bool>,
+{
+    fn utf8_valid(&self, bytes: &[Self::Int]) -> Self::Bool {
+        valid_utf8(self, bytes)
+    }
+}
+
 /// UTF-8 validity, including the bounds on the first continuation byte that
 /// exclude overlong encodings, surrogate code points and values above U+10FFFF.
 pub fn valid_utf8<D: ByteLogic>(d: &D, bytes: &[D::Int]) -> D::Bool

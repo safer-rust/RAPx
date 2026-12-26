@@ -48,18 +48,18 @@ impl SubsliceTransmute {
 }
 
 impl<T: Copy + Eq, D, R> super::SubsliceTransmuteArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: SubsliceTransmuteEvidence<T>) -> Option<bool> {
+    pub(super) fn check_evidence(&self, evidence: SubsliceTransmuteEvidence<T>) -> Option<bool> {
         SubsliceTransmute::check(
-            Some(facts.source),
-            Some(facts.destination),
-            facts.licensed,
-            |_, _| facts.simd_lane,
-            |_| facts.unrestricted,
+            Some(evidence.source),
+            Some(evidence.destination),
+            evidence.licensed,
+            |_, _| evidence.simd_lane,
+            |_| evidence.unrestricted,
             |ty| {
-                if *ty == facts.source {
-                    facts.source_size
+                if *ty == evidence.source {
+                    evidence.source_size
                 } else {
-                    facts.destination_size
+                    evidence.destination_size
                 }
             },
         )

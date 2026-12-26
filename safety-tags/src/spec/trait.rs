@@ -24,7 +24,12 @@ pub struct TraitEvidence {
 }
 
 impl<T: Copy + Eq, D, R> super::TraitArgs<'_, T, D, R> {
-    pub(super) fn check_facts(&self, facts: TraitEvidence) -> Option<bool> {
-        Trait::check(self.bound, || facts.copy, || facts.sized, || facts.declared)
+    pub(super) fn check_evidence(&self, evidence: TraitEvidence) -> Option<bool> {
+        Trait::check(
+            self.bound,
+            || evidence.copy,
+            || evidence.sized,
+            || evidence.declared,
+        )
     }
 }
