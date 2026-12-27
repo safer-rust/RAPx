@@ -1,5 +1,4 @@
 use super::{SafetyFlowAnalysis, UnsafeOperation, is_unsafe_fn, lowered_call_name};
-use crate::compat::FxHashSet;
 use crate::util::fn_info::impl_self_ty;
 use std::fmt::{self, Display};
 
@@ -20,22 +19,11 @@ impl Display for SafetyFlowAnalysis<'_> {
                     "Safe"
                 };
                 writeln!(f, "  {} [{safety}]", tcx.def_path_str(unit.caller))?;
-                let globals: FxHashSet<_> = unit
-                    .operations
-                    .iter()
-                    .filter_map(|op| match op {
-                        UnsafeOperation::StaticMut(site) => site.local,
-                        _ => None,
-                    })
-                    .collect();
                 let body = tcx.optimized_mir(unit.caller);
-                for op in &unit.operations {
+                for op in unit.reported_operations() {
                     let location = op.location();
                     match op {
                         UnsafeOperation::RawDeref(site) => {
-                            if globals.contains(&site.pointer) {
-                                continue;
-                            }
                             derefs += 1;
                             write!(f, "    *raw* ptr deref: {:?}", site.pointer)?;
                         }

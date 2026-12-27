@@ -1,56 +1,5 @@
+pub use crate::audit::{UnsafeApiKind, VisibilityKind};
 use std::collections::BTreeMap;
-
-/// Category of an unsafe API item collected during audit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum UnsafeApiKind {
-    UnsafeFn,
-    UnsafeMethod,
-    UnsafeTraitFn,
-    UnsafeTrait,
-}
-
-impl UnsafeApiKind {
-    pub const ALL: [UnsafeApiKind; 4] = [
-        UnsafeApiKind::UnsafeFn,
-        UnsafeApiKind::UnsafeMethod,
-        UnsafeApiKind::UnsafeTraitFn,
-        UnsafeApiKind::UnsafeTrait,
-    ];
-
-    pub const fn index(self) -> usize {
-        match self {
-            UnsafeApiKind::UnsafeFn => 0,
-            UnsafeApiKind::UnsafeMethod => 1,
-            UnsafeApiKind::UnsafeTraitFn => 2,
-            UnsafeApiKind::UnsafeTrait => 3,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            UnsafeApiKind::UnsafeFn => "unsafe fn",
-            UnsafeApiKind::UnsafeMethod => "unsafe method",
-            UnsafeApiKind::UnsafeTraitFn => "unsafe trait fn",
-            UnsafeApiKind::UnsafeTrait => "unsafe trait",
-        }
-    }
-}
-
-/// Visibility classification for an unsafe API item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum VisibilityKind {
-    Public,
-    Private,
-}
-
-impl VisibilityKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            VisibilityKind::Public => "pub",
-            VisibilityKind::Private => "private",
-        }
-    }
-}
 
 /// Safety documentation status for an unsafe API item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

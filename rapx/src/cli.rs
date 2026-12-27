@@ -81,7 +81,7 @@ pub enum Commands {
         #[command(subcommand)]
         kind: AnalysisKind,
     },
-    /// Audit unsafe APIs and their # Safety documentation
+    /// Report API statistics and audit # Safety documentation (both by default)
     Audit(AuditArgs),
     /// Check use-after-free, double-free, and memory leaks
     Check(CheckArgs),

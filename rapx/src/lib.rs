@@ -42,8 +42,7 @@ extern crate rustc_type_ir;
 extern crate thin_vec;
 
 use crate::{
-    analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
-    audit::SafetyDocAudit,
+    analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency},
     check::{perf::Perf, rcanary::rCanary, safedrop::SafeDrop},
     cli::{AliasStrategyKind, AnalysisKind, Commands, RapxArgs},
     verify::{PrepareTargets, VerifyDriver},
@@ -215,9 +214,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 let result = analyzer.get_all_paths();
                 rap_info!("{}", PathMapWrapper(result, &analyzer.graphs));
             }
-            AnalysisKind::Scan => {
-                ScanAnalysis::new(tcx).run();
-            }
             AnalysisKind::Mir => {
                 ShowMir::new(tcx).start();
             }
@@ -237,6 +233,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             }
         }
 
-        Commands::Audit(args) => SafetyDocAudit::new(tcx, args.filter.clone()).run(),
+        Commands::Audit(args) => audit::run(tcx, args),
     }
 }

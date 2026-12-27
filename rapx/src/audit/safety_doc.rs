@@ -1,62 +1,108 @@
-pub mod collector;
 pub mod model;
 pub mod output;
 
-use crate::audit::safety_doc::{
-    collector::DocAuditVisitor, model::AuditReport, output::output_console,
-};
-use crate::target_filter::TargetFilterArgs;
-use crate::util::dashboard::{Dashboard, summary};
-use rustc_hir::def_id::LOCAL_CRATE;
+use super::collector::Declaration;
+use crate::compat;
+use crate::util::dashboard::summary;
+use model::{AuditReport, DocStatus, UnsafeApiEntry};
+use output::output_console;
+use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::Span;
 
-/// Audit `# Safety` documentation for unsafe APIs in the selected crate and module.
-pub struct SafetyDocAudit<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    filter: TargetFilterArgs,
+pub(super) fn report(tcx: TyCtxt<'_>, crate_name: &str, declarations: &[Declaration]) {
+    let entries = declarations
+        .iter()
+        .filter_map(|api| {
+            let kind = api.unsafe_kind?;
+            let id = api.id.to_def_id();
+            Some(UnsafeApiEntry {
+                def_path: tcx.def_path_str(id),
+                module_path: module_path(tcx, crate_name, api.id),
+                kind,
+                visibility: api.visibility,
+                status: analyze_safety_doc(&compat::doc_strings(tcx, id)),
+                location: format_location(tcx, api.span),
+            })
+        })
+        .collect();
+    let report = AuditReport {
+        crate_name: crate_name.to_owned(),
+        entries,
+    };
+    let summary = report.summarize();
+    summary::record(&[
+        ("Unsafe APIs", summary.overall.total),
+        ("With Safety docs", summary.overall.has_safety),
+        ("Missing Safety docs", summary.overall.missing_safety()),
+    ]);
+    if summary.overall.total == 0 && std::env::var_os(summary::DIRECTORY_ENV).is_some() {
+        rap_info!("[rapx::audit] {} has no unsafe APIs.", summary.crate_name);
+    } else {
+        output_console(&summary);
+    }
 }
 
-impl<'tcx> SafetyDocAudit<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>, filter: TargetFilterArgs) -> Self {
-        Self { tcx, filter }
+fn module_path(tcx: TyCtxt<'_>, crate_name: &str, local_id: LocalDefId) -> String {
+    let module = tcx.parent_module_from_def_id(local_id).to_def_id();
+    if module.is_crate_root() {
+        return crate_name.to_owned();
+    }
+    let path = tcx.def_path_str(module);
+    if path.is_empty() {
+        crate_name.to_owned()
+    } else {
+        format!("{crate_name}::{path}")
+    }
+}
+
+fn format_location(tcx: TyCtxt<'_>, span: Span) -> String {
+    let sm = tcx.sess.source_map();
+    let loc = sm.lookup_char_pos(span.source_callsite().lo());
+    let file = loc.file.name.prefer_remapped_unconditionally().to_string();
+    format!("{}:{}", file, loc.line)
+}
+
+/// Analyze doc comment lines for a `# Safety` section with non-empty content.
+pub fn analyze_safety_doc(docs: &[String]) -> DocStatus {
+    let mut has_any_doc = false;
+    let mut in_code_block = false;
+    let mut in_safety = false;
+    let mut has_safety_body = false;
+
+    for raw_line in docs.iter().flat_map(|s| s.lines()) {
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() {
+            has_any_doc = true;
+        }
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_block = !in_code_block;
+            if in_safety {
+                has_safety_body = true;
+            }
+            continue;
+        }
+
+        if !in_code_block {
+            if trimmed == "# Safety" {
+                in_safety = true;
+                continue;
+            } else if in_safety && trimmed.starts_with("# ") {
+                in_safety = false;
+            }
+        }
+
+        if in_safety && !trimmed.is_empty() {
+            has_safety_body = true;
+        }
     }
 
-    pub fn run(&mut self) {
-        if let Some(filter) = self.filter.crate_filter.as_deref()
-            && !self.filter.as_filter().crate_matches(self.tcx, LOCAL_CRATE)
-        {
-            rap_warn!("[rapx::audit] --crate \"{filter}\" matched no targets");
-            return;
-        }
-        let crate_name = self.tcx.crate_name(LOCAL_CRATE).as_str().to_string();
-        let progress = Dashboard::start("audit", self.tcx);
-        if let Some(progress) = &progress {
-            progress.set_phase("Reviewing safety documentation");
-        }
-        let mut visitor = DocAuditVisitor::new(self.tcx, self.filter.module_filter.clone());
-        self.tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
-        let entries = visitor.into_entries();
-        if let Some(filter) = self.filter.module_filter.as_deref()
-            && entries.is_empty()
-        {
-            rap_warn!("[rapx::audit] --module \"{filter}\" matched no unsafe APIs in the crate");
-        }
-
-        let report = AuditReport {
-            crate_name,
-            entries,
-        };
-
-        let summary = report.summarize();
-        summary::record(&[
-            ("Unsafe APIs", summary.overall.total),
-            ("With Safety docs", summary.overall.has_safety),
-            ("Missing Safety docs", summary.overall.missing_safety()),
-        ]);
-        if summary.overall.total == 0 && std::env::var_os(summary::DIRECTORY_ENV).is_some() {
-            rap_info!("[rapx::audit] {} has no unsafe APIs.", summary.crate_name);
-        } else {
-            output_console(&summary);
-        }
+    if !has_any_doc {
+        DocStatus::NoDoc
+    } else if has_safety_body {
+        DocStatus::HasSafetyDoc
+    } else {
+        DocStatus::DocWithoutSafety
     }
 }

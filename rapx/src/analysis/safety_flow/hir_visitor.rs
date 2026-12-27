@@ -14,21 +14,28 @@ pub fn hir_contains_unsafe(tcx: TyCtxt<'_>, id: BodyId) -> bool {
     {
         return true;
     }
-    let mut visitor = UnsafeBlock(false);
+    let mut visitor = UnsafeBlocks::<true>(0);
+    visitor.visit_body(tcx.hir_body(id));
+    visitor.0 != 0
+}
+
+pub(crate) fn unsafe_block_count(tcx: TyCtxt<'_>, id: BodyId) -> usize {
+    let mut visitor = UnsafeBlocks::<false>(0);
     visitor.visit_body(tcx.hir_body(id));
     visitor.0
 }
 
-struct UnsafeBlock(bool);
+struct UnsafeBlocks<const FIRST_ONLY: bool>(usize);
 
-impl<'tcx> Visitor<'tcx> for UnsafeBlock {
+impl<'tcx, const FIRST_ONLY: bool> Visitor<'tcx> for UnsafeBlocks<FIRST_ONLY> {
     fn visit_block(&mut self, block: &'tcx Block<'tcx>) {
         if matches!(
             block.rules,
             BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided)
         ) {
-            self.0 = true;
-        } else if !self.0 {
+            self.0 += 1;
+        }
+        if !FIRST_ONLY || self.0 == 0 {
             intravisit::walk_block(self, block);
         }
     }

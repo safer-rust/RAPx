@@ -6,7 +6,6 @@ pub mod path;
 pub mod points_to;
 pub(crate) mod recursive;
 pub mod safety_flow;
-pub mod scan;
 pub mod value_kind;
 
 /// Use the compiler's workers so MIR queries run with rustc's thread-local context.

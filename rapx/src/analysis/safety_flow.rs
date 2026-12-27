@@ -8,6 +8,7 @@ pub use access::{RawDeref, RawPtrAccess, StaticAccess};
 pub(crate) use calls::lowered_call_name;
 pub use calls::{UnsafeCallSite, collect_unsafe_calls};
 pub use hir_visitor::hir_contains_unsafe;
+pub(crate) use hir_visitor::unsafe_block_count;
 
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::def_ids::lang_api::{self, LangItem};
@@ -233,6 +234,20 @@ impl<'tcx> SafetyFlowAnalysis<'tcx> {
 }
 
 impl<'tcx> FunctionSafetyFlow<'tcx> {
+    /// Group dereferences of a mutable static with its address in user-facing reports.
+    pub(crate) fn reported_operations(&self) -> impl Iterator<Item = &UnsafeOperation<'tcx>> {
+        let globals: FxHashSet<_> = self
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                UnsafeOperation::StaticMut(site) => site.local,
+                _ => None,
+            })
+            .collect();
+
+        self.operations.iter().filter(move |op| !matches!(op, UnsafeOperation::RawDeref(site) if globals.contains(&site.pointer)))
+    }
+
     pub fn calls(&self) -> impl Iterator<Item = &UnsafeCallSite<'tcx>> {
         self.operations.iter().filter_map(|op| match op {
             UnsafeOperation::Call(site) => Some(site),
@@ -240,7 +255,7 @@ impl<'tcx> FunctionSafetyFlow<'tcx> {
         })
     }
 
-    fn collect(tcx: TyCtxt<'tcx>, caller: DefId) -> Option<Self> {
+    pub(crate) fn collect(tcx: TyCtxt<'tcx>, caller: DefId) -> Option<Self> {
         if !matches!(tcx.def_kind(caller), DefKind::Fn | DefKind::AssocFn)
             || !tcx.is_mir_available(caller)
         {

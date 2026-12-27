@@ -7,7 +7,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::{TERMINAL, banner, supports_redraw};
 
 pub const COMMANDS: [(&str, &str); 5] = [
-    ("audit", "Safety docs"),
+    ("audit", "API stats and docs"),
     ("deslopify", "Redundant code"),
     ("check", "Memory checks"),
     ("verify", "Safety contracts"),

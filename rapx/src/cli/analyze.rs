@@ -62,8 +62,6 @@ pub enum AnalysisKind {
         #[arg(long, default_value_t = DEFAULT_POSTFIX_REPEAT)]
         postfix_repeat: usize,
     },
-    /// print basic information of the crate, e.g., the number of APIs
-    Scan,
     /// print the MIR of the crate
     Mir,
     /// print the MIR of the crate in dot format
