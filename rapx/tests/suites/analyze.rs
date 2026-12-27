@@ -162,66 +162,6 @@ fn alias_11_mfp() {
         "Missing alias for alias_11", &output);
 }
 
-// ===============HeapOwnership Analysis Tests==============
-#[test]
-fn heapowner_cell() {
-    let output = run_with_args("analyze/heapowner/heapowner_cell", CMD_ANALYZE_HEAPOWNER);
-    for pattern in [
-        "Cell\": False, <1>",
-        "RefCell\": False, <1>",
-        "UnsafeCell\": False, <1>",
-        "Rc\": True, <1,1>",
-        "Arc\": True, <1,1>",
-        "UniqueRc\": True, <1,1>",
-    ] {
-        assert_contain(&output, pattern);
-    }
-}
-
-#[test]
-fn heapowner_collections() {
-    let output = run_with_args("analyze/heapowner/heapowner_collections", CMD_ANALYZE_HEAPOWNER);
-    for pattern in [
-        "Box\": True, <0,1>",
-        "Vec\": True, <0,1>",
-        "String\": True, <>",
-        "LinkedList\": True, <1,1>",
-    ] {
-        assert_contain(&output, pattern);
-    }
-    assert_contain(&output, "BoxRaw\": True, <0>");
-    assert_contain(&output, "HashMap\": True, <0,0,1,1>");
-    assert_contain(&output, "HashSet\": True, <0,1,1>");
-    assert_contain(&output, "BTreeMap\": True, <0,0,1>");
-    assert_contain(&output, "BTreeSet\": True, <0,1>");
-}
-
-#[test]
-fn heapowner_nested() {
-    let output = run_with_args("analyze/heapowner/heapowner_nested", CMD_ANALYZE_HEAPOWNER);
-    for pattern in [
-        "X\": False, <1>",
-        "Y\": False, <1>",
-        "Example\": True, <1,1,0,1>",
-    ] {
-        assert_contain(&output, pattern);
-    }
-}
-
-#[test]
-fn heapowner_proxy() {
-    let output = run_with_args("analyze/heapowner/heapowner_proxy", CMD_ANALYZE_HEAPOWNER);
-    for pattern in [
-        "Proxy1\": False, <0>",
-        "Proxy2\": True, <0>",
-        "Proxy3\": False, <0,0>",
-        "Proxy4\": False, <1>",
-        "Proxy5\": True, <0>",
-    ] {
-        assert_contain(&output, pattern);
-    }
-}
-
 // ===============Path Analysis Tests==============
 #[test]
 fn path_1() {

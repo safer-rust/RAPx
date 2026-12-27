@@ -54,9 +54,6 @@ use analysis::{
     api_dependency::ApiDependencyAnalyzer,
     callgraph::CallGraphAnalyzer,
     dataflow::{Arg2RetMapWrapper, DataflowAnalysis, default::DataflowAnalyzer},
-    heap_ownership::{
-        HeapOwnershipAnalysis, HeapOwnershipResultMapWrapper, default::HeapOwnershipAnalyzer,
-    },
     path::{PathMapWrapper, default::PathAnalyzer},
     safety_flow::SafetyFlowAnalysis,
 };
@@ -210,12 +207,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 analyzer.run();
                 let result = analyzer.get_all_arg2ret();
                 rap_info!("{}", Arg2RetMapWrapper(result));
-            }
-            AnalysisKind::HeapOwnership => {
-                let mut analyzer = HeapOwnershipAnalyzer::new(tcx);
-                analyzer.run();
-                let result = analyzer.get_all_items();
-                rap_info!("{}", HeapOwnershipResultMapWrapper(result));
             }
             &AnalysisKind::Paths { postfix_repeat } => {
                 let mut analyzer = PathAnalyzer::new(tcx, false);
