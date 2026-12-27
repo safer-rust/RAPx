@@ -36,12 +36,7 @@ jobs:
           fi
 
       - name: Prepare index.html
-        run: |
-          # Find toolchain name
-          export toolchain=$(basename "$(rustc --print sysroot)")
-          echo "toolchain=\"$toolchain\""
-          # Fill in toolchain placeholder in index.html
-          sed "s/nightly-xxxx-xx-xx/$toolchain/" .github/index.html > target/doc/index.html
+        run: cp .github/index.html target/doc/index.html
 
       - name: Upload static files as artifact
         uses: actions/upload-pages-artifact@v3 # or specific "vX.X.X" version tag for this action
