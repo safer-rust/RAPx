@@ -193,6 +193,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             });
         Some(LoopProofStatus {
             invariant: true,
+            range_iteration: Some((iterator, range.item)),
             initialized_array_at,
             local_array_exit,
             exact_range,
@@ -204,6 +205,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 
 /// The range bounds and the only local that Iterator::next mutates.
 struct RangeIterator<'a, 'tcx> {
+    item: Local,
     local: Local,
     start: &'a Operand<'tcx>,
     end: &'a Operand<'tcx>,
@@ -219,6 +221,7 @@ impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
         let TerminatorKind::Call {
             func,
             args,
+            destination: next_item,
             target: Some(_),
             ..
         } = &data.rapx_terminator().kind
@@ -342,6 +345,7 @@ impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
         };
 
         Some(Self {
+            item: next_item.as_local()?,
             local: iterator,
             start,
             end,

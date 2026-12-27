@@ -185,8 +185,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     .filter_map(|item| {
                         if let RelevantItem::LoopContract(step) = item {
                             let evidence = if step.proved { "proved" } else { "assumed" };
+                            let index = if step.range_start.is_some() {
+                                "symbolic index, "
+                            } else {
+                                ""
+                            };
                             Some(format!(
-                                "{evidence} {} at {:?}",
+                                "{index}{evidence} {} at {:?}",
                                 step.kind, step.target.header
                             ))
                         } else {

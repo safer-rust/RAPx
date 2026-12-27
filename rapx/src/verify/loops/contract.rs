@@ -49,6 +49,8 @@ pub(crate) struct LoopProofStatus {
     exit_facts: Vec<usize>,
     cursor_exits: Option<CursorExits>,
     local_array_exit: Option<LocalArrayExit>,
+    /// Private Range<usize> and the option overwritten by next on every visit.
+    range_iteration: Option<(Local, Local)>,
     exact_range: Option<ExactRange>,
     /// Maximum completed backedges established by exhaustive heap replay.
     pub(in crate::verify) max_backedges: Option<usize>,
@@ -145,7 +147,7 @@ impl<'tcx> LoopPlan<'tcx> {
             let Some(proof) = proofs.get(&header) else {
                 continue;
             };
-            let Some(summary) = proof.local_array_exit.as_ref() else {
+            let Some((iterator, item)) = proof.range_iteration else {
                 continue;
             };
             if let Some((operation, LoopCheckpoint::ReferenceArrayBorrow)) = loop_checkpoint
@@ -168,8 +170,26 @@ impl<'tcx> LoopPlan<'tcx> {
             let Some(prefix) = region.iteration_prefix(graph, checkpoint, false) else {
                 continue;
             };
-            // The private array is only written inside the loop. Its prefix
-            // contents are irrelevant to checks within the current iteration.
+            let havoc = if let Some(summary) = &proof.local_array_exit {
+                summary
+                    .havoc
+                    .iter()
+                    .copied()
+                    .filter(|&local| local != iterator)
+                    .collect()
+            } else if proof.invariant
+                && !proof.refuted
+                && let Some((operation, LoopCheckpoint::SliceBounds)) = loop_checkpoint
+            {
+                let Some(writes) =
+                    slice_bounds::checkpoint_writes(graph, &region, &prefix, operation, Some(item))
+                else {
+                    continue;
+                };
+                writes
+            } else {
+                continue;
+            };
             let facts = clauses
                 .iter()
                 .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
@@ -190,16 +210,11 @@ impl<'tcx> LoopPlan<'tcx> {
                 frame_entry: 0,
                 kind: LoopAnnotationKind::Invariant,
                 proved: true,
-                havoc: summary
-                    .havoc
-                    .iter()
-                    .copied()
-                    .filter(|&local| local != summary.iterator)
-                    .collect(),
+                havoc,
                 buffers: Vec::new(),
                 facts,
                 initialized_array: None,
-                range_start: Some(summary.iterator),
+                range_start: Some(iterator),
                 exchange: None,
                 valued_exits: Vec::new(),
             };
@@ -269,7 +284,7 @@ impl<'tcx> LoopPlan<'tcx> {
                     let Some(writes) = (if project_continuation {
                         slice_bounds::loop_scalar_writes(graph, &region)
                     } else {
-                        slice_bounds::checkpoint_writes(graph, &region, &prefix, operation)
+                        slice_bounds::checkpoint_writes(graph, &region, &prefix, operation, None)
                     }) else {
                         continue;
                     };

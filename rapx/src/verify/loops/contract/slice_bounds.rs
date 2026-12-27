@@ -2,8 +2,8 @@
 
 use rustc_middle::{
     mir::{
-        BasicBlock, Body, BorrowKind, Local, Location, Operand, Place, ProjectionElem, Rvalue,
-        Statement, StatementKind, TerminatorKind,
+        BasicBlock, Body, BorrowKind, CastKind, Local, Location, Operand, Place, ProjectionElem,
+        Rvalue, Statement, StatementKind, TerminatorKind,
         visit::{PlaceContext, Visitor},
     },
     ty::{Mutability, TyKind},
@@ -28,6 +28,7 @@ pub(super) fn checkpoint_writes<'tcx>(
     region: &LoopRegion,
     prefix: &FxHashMap<usize, FxHashSet<usize>>,
     operation: &Checkpoint<'tcx>,
+    range_item: Option<Local>,
 ) -> Option<Vec<Local>> {
     let body = graph.cfg.body();
     let [slice, index] = operation.args.as_slice() else {
@@ -36,7 +37,8 @@ pub(super) fn checkpoint_writes<'tcx>(
     let endpoint = &body.basic_blocks[operation.block];
     let statements = endpoint.statements.get(..operation.stmt_index)?;
     if operation.kind != CheckpointKind::UnsafeCall
-        || stable_shared_slice_argument(body, statements, slice).is_none()
+        || !(stable_shared_slice_argument(body, statements, slice).is_some()
+            || range_item.is_some() && array_to_slice(body, statements, slice))
         || index.ty(&body.local_decls, graph.tcx()) != graph.tcx().types.usize
         || !private_operand(body, index)
     {
@@ -54,6 +56,23 @@ pub(super) fn checkpoint_writes<'tcx>(
         for (statement_index, statement) in statements.iter().enumerate() {
             match &statement.kind {
                 StatementKind::Assign(assign) if assign.0.as_local().is_some() => {
+                    // The call to next overwrites the option on every visit.
+                    if let Some(item) = range_item
+                        && block.as_usize() != region.header
+                        && match &assign.1 {
+                            Rvalue::Discriminant(place) => place.as_local() == Some(item),
+                            Rvalue::Use(op, ..) => op.place().is_some_and(|p| {
+                                p.local == item
+                                    && matches!(
+                                        p.projection.as_ref(),
+                                        [ProjectionElem::Downcast(..), ProjectionElem::Field(..)]
+                                    )
+                            }),
+                            _ => false,
+                        }
+                    {
+                        continue;
+                    }
                     if scalar_place(body, &assign.0)
                         && !private_rvalue(
                             body,
@@ -75,6 +94,8 @@ pub(super) fn checkpoint_writes<'tcx>(
         }
         if !at_checkpoint {
             match &data.rapx_terminator().kind {
+                TerminatorKind::Call { .. }
+                    if range_item.is_some() && block.as_usize() == region.header => {}
                 TerminatorKind::Goto { .. } => {}
                 TerminatorKind::SwitchInt { discr, .. }
                 | TerminatorKind::Assert { cond: discr, .. }
@@ -87,19 +108,48 @@ pub(super) fn checkpoint_writes<'tcx>(
     loop_scalar_writes(graph, region)
 }
 
+fn local_source<'a, 'tcx>(
+    statements: &'a [Statement<'tcx>],
+    local: Local,
+) -> Option<&'a Rvalue<'tcx>> {
+    statements
+        .iter()
+        .rev()
+        .find_map(|statement| match &statement.kind {
+            StatementKind::Assign(assign) if assign.0.as_local() == Some(local) => Some(&assign.1),
+            _ => None,
+        })
+}
+
+// An unsizing coercion takes its length from the array type, independent
+// of the array's contents. This only justifies replaying a bounds check.
+fn array_to_slice<'tcx>(
+    body: &Body<'tcx>,
+    statements: &[Statement<'tcx>],
+    operand: &Operand<'tcx>,
+) -> bool {
+    let Some(local) = operand.place().and_then(|p| p.as_local()) else {
+        return false;
+    };
+    let Some(Rvalue::Cast(CastKind::PointerCoercion(..), source, _)) =
+        local_source(statements, local)
+    else {
+        return false;
+    };
+    let Some(array) = source.place().and_then(|p| p.as_local()) else {
+        return false;
+    };
+    matches!(body.local_decls[array].ty.kind(), TyKind::Ref(_, ty, Mutability::Not)
+        if matches!(ty.kind(), TyKind::Array(..)))
+}
+
 pub(super) fn stable_shared_slice_argument<'tcx>(
     body: &Body<'tcx>,
     statements: &[Statement<'tcx>],
     operand: &Operand<'tcx>,
 ) -> Option<Local> {
     let local = operand.place()?.as_local()?;
-    let source = statements
-        .iter()
-        .rev()
-        .find_map(|statement| match &statement.kind {
-            StatementKind::Assign(assign) if assign.0.as_local() == Some(local) => Some(&assign.1),
-            _ => None,
-        });
+    let source = local_source(statements, local);
     let argument = match source {
         None => local,
         Some(Rvalue::Ref(_, BorrowKind::Shared, place))
