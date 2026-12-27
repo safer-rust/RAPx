@@ -496,7 +496,7 @@ fn register_compounds_from_source(krate: CrateNum, source: &str) -> usize {
 }
 
 /// Scan the local crate for `#[rapx::def_property("...")]` tool attributes
-/// (emitted by the `safety_tags::pred` proc-macro) and register each embedded
+/// (emitted by the `safety_tags::tag` proc-macro) and register each embedded
 /// compound-property string.  Returns the number of compounds registered.
 pub(crate) fn register_compound_properties(tcx: TyCtxt<'_>) -> usize {
     struct Visitor<'tcx> {

@@ -2,11 +2,11 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-use safety_tags::pred;
+use safety_tags::pred as tag;
 
 // A named contract: `p` points to `n` live, `T`-aligned, initialized elements —
 // the precondition for reading a byte slice through a raw pointer.
-pred!(Readable(p: Ptr, T: Ty, n: Expr = 1) -> bool {
+tag!(Readable(p: Ptr, T: Ty, n: Expr = 1) -> bool {
     let a = addr(p);
     a != 0 && a % align_of(T) == 0 && Allocated(p, T, n) && Init(p, T, n)
 });
@@ -25,7 +25,7 @@ pub fn sound_read(buf: &[u8]) -> Option<u8> {
 }
 
 // These operations inspect the caller's allocation without creating a new one.
-pred!(Covered(p: Ptr, T: Ty, n: Expr = 1) -> bool {
+tag!(Covered(p: Ptr, T: Ty, n: Expr = 1) -> bool {
     let a = allocation(p);
     alive(a) && base(a) <= addr(p) && addr(p) + size_of(T) * n <= end(a)
 });
