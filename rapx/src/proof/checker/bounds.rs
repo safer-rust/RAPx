@@ -214,19 +214,28 @@ impl PropertyChecker {
         }
         // A slice access covers its whole length, not one element.
         let slice_len = vm_state.unsized_slice_len(&value, property.try_type_arg_at(1));
+        let pointer_sub =
+            query.callee.and_then(|callee| {
+                crate::analysis::dataflow::pointer_offset::pointer_offset_direction(
+                    vm_state.tcx,
+                    callee,
+                )
+            }) == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Backward);
         // `byte_add(offset_of!(Container, field))` always keeps the pointer
         // within the container allocation, because the byte offset of a field
         // never exceeds `size_of::<Container>()`.  This covers patterns such
-        // as `Option::as_slice`.
-        if self.count_is_offset_of(vm_state, query, property, &value) {
+        // as `Option::as_slice`.  `byte_sub` moves the other way, out of it.
+        if !pointer_sub && self.count_is_offset_of(vm_state, query, property, &value) {
             return CheckResult::ProvedByRule;
         }
         let Some((required_ty, count_term)) = self.memory_access(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        // A single-element fact does not cover a larger access or an entire slice.
+        // A single-element fact does not cover a larger access, an entire slice,
+        // or the element before the pointer.
         if count_term.as_u64() == Some(0)
             || (value.facts.in_bounds
+                && !pointer_sub
                 && slice_len.is_none()
                 && count_term.simplify().as_u64() == Some(1))
         {
@@ -236,13 +245,6 @@ impl PropertyChecker {
         let Some(alloc_id) = vm_state.allocation(&value) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let pointer_sub =
-            query.callee.and_then(|callee| {
-                crate::analysis::dataflow::pointer_offset::pointer_offset_direction(
-                    vm_state.tcx,
-                    callee,
-                )
-            }) == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Backward);
         let alloc = vm_state.alloc(alloc_id);
         // Element-level bounds fast-path: when the allocation materializes a
         // slice length and the pointer was derived by element-strided arithmetic
@@ -277,7 +279,8 @@ impl PropertyChecker {
                 Some(len) => Int::mul(&[&count_term, len]),
                 None => count_term,
             };
-            let valid = InBound::check_within(vm_state, &vm_state.int(0), &len, &k, &count_term, false);
+            let valid =
+                Self::walk_in_bound(vm_state, &vm_state.int(0), &len, &k, &count_term, false);
             // A zero-sized element covers no bytes, like `zst_guard`. Its
             // index can exceed `isize::MAX` and look negative here.
             if let Some(size) = vm_state.generic_elem_size(alloc_id) {
@@ -289,11 +292,14 @@ impl PropertyChecker {
 
         if let Some(size) = Self::field_size(vm_state, &value) {
             vm_state.assert_query_constraints(&solver);
-            return self.smt_check(&solver, &InBound::check_prefix(vm_state, &access, &size).not());
+            // The pointer addresses the start of its field.
+            let start = vm_state.int(0);
+            let valid = Self::walk_in_bound(vm_state, &start, &size, &start, &access, pointer_sub);
+            return self.smt_check(&solver, &valid.not());
         }
 
         let valid = vm_state.allocation(&value).and_then(|allocation| {
-            Some(InBound::check_between(
+            Some(Self::walk_in_bound(
                 vm_state,
                 vm_state.base(allocation),
                 &vm_state.end(allocation)?,
@@ -320,6 +326,23 @@ impl PropertyChecker {
             vm_state.assert_query_constraints(&solver);
             solver
         })
+    }
+
+    /// `InBound` takes the direction of a walk apart from its extent, but the
+    /// count of `offset` is signed and can turn the walk around. Walking forward
+    /// by `n` is walking backward by `-n`, so both checks describe the same
+    /// walk. Together they keep both of its ends in `[base, end]`.
+    fn walk_in_bound(
+        vm_state: &VmExecutor<'_>,
+        base: &Int,
+        end: &Int,
+        pointer: &Int,
+        extent: &Int,
+        backward: bool,
+    ) -> Bool {
+        let reversed = Int::sub(&[&vm_state.int(0), extent]);
+        InBound::check_between(vm_state, base, end, pointer, extent, backward)
+            & InBound::check_between(vm_state, base, end, pointer, &reversed, !backward)
     }
 
     pub(super) fn count_is_offset_of<'tcx>(

@@ -58,7 +58,18 @@ unsound_tests! {
     validptr_unsound_02: "verify_units/validptr/validptr_unsound_02" => "unsound_one_past_requires_one_element" => "ValidPtr",
     validptr_unsound_03: "verify_units/validptr/validptr_unsound_03" => "unsound_stack_array_len_too_large" => "ValidPtr",
     validptr_unsound_04: "verify_units/validptr/validptr_unsound_04" => "unsound_scc_branch_uses_one_past" => "ValidPtr",
-    validptr_unsound_05: "verify_units/validptr/validptr_unsound_05" => "unsound_signed_suffix_missing_lower_bound" => "ValidPtr",
+}
+
+// A negative `start` moves `offset` before the slice, so the offset fails
+// `InBound` and the access after it fails `ValidPtr`.
+#[test]
+fn validptr_unsound_05() {
+    let output = run_with_args("verify_units/validptr/validptr_unsound_05", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(
+        &output,
+        "unsound_signed_suffix_missing_lower_bound",
+        &["InBound", "ValidPtr"],
+    );
 }
 
 // A division by a constant must not hide the path after its zero check.
