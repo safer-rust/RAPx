@@ -181,8 +181,7 @@ fn call_preserves_storage<'tcx>(
                 field.is_integral() || field.is_bool() || matches!(field.kind(), TyKind::Ref(_, _, Mutability::Not))
             }));
     }
-    let safety = crate::util::mir_scan::get_fn_safety(tcx, callee);
-    let checked = safety == rustc_hir::Safety::Safe
+    let checked = !crate::analysis::safety_flow::is_unsafe_fn(tcx, callee)
         || (ty(1) == Some(tcx.types.usize)
             && proved_call_premise(target, block, callee, results, slice_index_premise))
         || (ty(0) == Some(tcx.types.bool)

@@ -29,7 +29,7 @@ pub(crate) use crate::analysis::dataflow::call_summary;
 use crate::limit::TargetTimeBudget;
 use std::rc::Rc;
 
-use rustc_hir::{Safety, def_id::DefId};
+use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
 use self::{
@@ -50,6 +50,7 @@ use self::{
     trait_ensurance::TraitEnsuranceKind,
 };
 use crate::analysis::Analysis;
+use crate::analysis::safety_flow::is_unsafe_fn;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
@@ -57,7 +58,6 @@ use crate::contract::{
     registry::instantiate_trait_ensures,
 };
 use crate::util::dashboard::{Dashboard, Task};
-use crate::util::mir_scan::get_fn_safety;
 
 /// Collects verification targets, schedules checks, and emits their summaries.
 pub(crate) struct VerifyDriver<'tcx> {
@@ -424,7 +424,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         let target_path = self.tcx.def_path_str(def_id);
         let mut entry = FunctionVerdicts::default();
         if !self.config.aggressive
-            && get_fn_safety(self.tcx, def_id) == Safety::Unsafe
+            && is_unsafe_fn(self.tcx, def_id)
             && collector.declared_requires(def_id).is_empty()
         {
             entry.missing_target_contract = true;

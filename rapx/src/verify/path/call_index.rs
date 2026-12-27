@@ -423,8 +423,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     && is_trait_method
                     && self.tcx.is_mir_available(base_callee)
                     && (callee == base_callee
-                        || self.tcx.fn_sig(base_callee).skip_binder().safety()
-                            != rustc_hir::Safety::Unsafe);
+                        || !crate::analysis::safety_flow::is_unsafe_fn(self.tcx, base_callee));
                 let range_next = self
                     .tcx
                     .opt_item_name(callee)

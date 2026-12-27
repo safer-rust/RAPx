@@ -530,19 +530,6 @@ pub fn is_std_crate_def_id(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     )
 }
 
-pub fn is_trait_unsafe(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
-    let Some(local_id) = trait_def_id.as_local() else {
-        return false;
-    };
-    let item = tcx.hir_expect_item(local_id);
-
-    if let ItemKind::Trait { safety, .. } = &item.kind {
-        return matches!(safety, rustc_hir::Safety::Unsafe);
-    }
-
-    false
-}
-
 pub fn resolve_impl_self_ty_def_id(item: &rustc_hir::Item<'_>) -> Option<DefId> {
     let ItemKind::Impl(rustc_hir::Impl { self_ty, .. }) = &item.kind else {
         return None;

@@ -1,52 +1,15 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::{compat::GenericArgsRef, util::mir_utils};
-use rustc_hir::{Safety, def::DefKind, def_id::DefId};
+use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, AssocKind, Mutability, Ty, TyCtxt, TyKind};
-use rustc_public::{CrateDef, rustc_internal};
 use rustc_span::Symbol;
-use std::{collections::HashSet, fmt::Debug, hash::Hash};
-
-pub use super::mir_scan::get_fn_safety;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum FnKind {
     Fn,
     Method,
     Constructor,
-    Intrinsic,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-pub struct FnInfo {
-    pub def_id: DefId,
-    pub fn_safety: Safety,
-    pub fn_kind: FnKind,
-}
-
-impl FnInfo {
-    pub fn new(def_id: DefId, fn_safety: Safety, fn_kind: FnKind) -> Self {
-        FnInfo {
-            def_id,
-            fn_safety,
-            fn_kind,
-        }
-    }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-pub struct AdtInfo {
-    pub def_id: DefId,
-    pub literal_cons_enabled: bool,
-}
-
-impl AdtInfo {
-    pub fn new(def_id: DefId, literal_cons_enabled: bool) -> Self {
-        AdtInfo {
-            def_id,
-            literal_cons_enabled,
-        }
-    }
 }
 
 /// Returns true when `ty` denotes `Self`: either the generic `Self` param
@@ -120,7 +83,7 @@ pub fn wrapped_self_variant(tcx: TyCtxt<'_>, def_id: DefId) -> Option<(usize, Sy
 }
 
 /// The type that `def_id`'s impl block is for, if any.
-fn impl_self_ty(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Ty<'_>> {
+pub(crate) fn impl_self_ty(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Ty<'_>> {
     let assoc_item = tcx.opt_associated_item(def_id)?;
     let impl_id = assoc_item.impl_container(tcx)?;
     Some(tcx.type_of(impl_id).skip_binder())
@@ -140,24 +103,6 @@ pub(crate) fn self_adt_args(tcx: TyCtxt<'_>, def_id: DefId) -> Option<GenericArg
     }
 }
 
-// result: adt_def_id, is_literal
-pub fn get_adt_via_method(tcx: TyCtxt<'_>, method_def_id: DefId) -> Option<AdtInfo> {
-    let adt_def = self_adt_def(tcx, method_def_id)?;
-    let adt_def_id = adt_def.did();
-
-    let total_count = adt_def.all_fields().count();
-
-    if total_count == 0 {
-        return Some(AdtInfo::new(adt_def_id, true));
-    }
-
-    let pub_count = public_field_indices(tcx, adt_def).len();
-
-    if pub_count == 0 {
-        return None;
-    }
-    Some(AdtInfo::new(adt_def_id, pub_count == total_count))
-}
 pub fn get_adt_def_id_by_adt_method(tcx: TyCtxt<'_>, def_id: DefId) -> Option<DefId> {
     self_adt_def(tcx, def_id).map(|adt_def| adt_def.did())
 }
@@ -166,7 +111,7 @@ pub fn get_adt_def_id_by_adt_method(tcx: TyCtxt<'_>, def_id: DefId) -> Option<De
 ///
 /// Detection is based on the method signature rather than MIR, so it also
 /// works for foreign (e.g. std) functions whose MIR is unavailable.
-fn is_mut_self_method(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+pub(crate) fn is_mut_self_method(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let Some(assoc) = tcx.opt_associated_item(def_id) else {
         return false;
     };
@@ -178,119 +123,6 @@ fn is_mut_self_method(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
         return false;
     };
     matches!(first.kind(), TyKind::Ref(_, _, Mutability::Mut))
-}
-
-// Check each field's visibility, return the public fields vec
-fn public_field_indices(tcx: TyCtxt<'_>, adt_def: ty::AdtDef<'_>) -> HashSet<usize> {
-    adt_def
-        .all_fields()
-        .enumerate()
-        .filter_map(|(index, field_def)| tcx.visibility(field_def.did).is_public().then_some(index))
-        .collect()
-}
-
-pub fn get_all_std_fns_by_rustc_public(tcx: TyCtxt) -> Vec<DefId> {
-    let mut all_std_fn_def = Vec::new();
-    let mut results = Vec::new();
-    let mut core_fn_def: Vec<_> = rustc_public::find_crates("core")
-        .iter()
-        .flat_map(|krate| krate.fn_defs())
-        .collect();
-    let mut std_fn_def: Vec<_> = rustc_public::find_crates("std")
-        .iter()
-        .flat_map(|krate| krate.fn_defs())
-        .collect();
-    let mut alloc_fn_def: Vec<_> = rustc_public::find_crates("alloc")
-        .iter()
-        .flat_map(|krate| krate.fn_defs())
-        .collect();
-    all_std_fn_def.append(&mut core_fn_def);
-    all_std_fn_def.append(&mut std_fn_def);
-    all_std_fn_def.append(&mut alloc_fn_def);
-
-    for fn_def in &all_std_fn_def {
-        let def_id = rustc_internal::internal(tcx, fn_def.def_id());
-        results.push(def_id);
-    }
-    results
-}
-
-/// Find `&mut self` methods (mutators) on the same struct as `src_def_id`.
-///
-/// For std types the mutators are located among the std library's public
-/// functions; for user types they are the struct's inherent `&mut self` methods.
-pub fn get_all_mutable_methods(tcx: TyCtxt, src_def_id: DefId) -> HashSet<DefId> {
-    if get_type(tcx, src_def_id) == FnKind::Constructor {
-        return HashSet::new();
-    }
-    let target_adt_def = get_adt_def_id_by_adt_method(tcx, src_def_id);
-    let mut mutators = HashSet::new();
-    let mut is_std = false;
-    for def_id in get_all_std_fns_by_rustc_public(tcx) {
-        let adt_def = get_adt_def_id_by_adt_method(tcx, def_id);
-        if adt_def.is_some() && adt_def == target_adt_def && src_def_id != def_id {
-            if is_mut_self_method(tcx, def_id) {
-                mutators.insert(def_id);
-            }
-            is_std = true;
-        }
-    }
-    if is_std {
-        return mutators;
-    }
-    mutators.extend(get_muts(tcx, src_def_id));
-    mutators
-}
-
-/// Associated function `DefId`s (inherent impls only) on the struct that
-/// `def_id`'s impl block is implemented for.
-fn assoc_fns_of_self(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<DefId> {
-    let Some(adt_def) = self_adt_def(tcx, def_id) else {
-        return Vec::new();
-    };
-    let mut fns = Vec::new();
-    for impl_def_id in tcx.inherent_impls(adt_def.did()) {
-        for item in tcx.associated_item_def_ids(*impl_def_id) {
-            if matches!(tcx.def_kind(*item), DefKind::Fn | DefKind::AssocFn) {
-                fns.push(*item);
-            }
-        }
-    }
-    fns
-}
-
-pub fn get_cons(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<DefId> {
-    if tcx.def_kind(def_id) == DefKind::Fn || get_type(tcx, def_id) == FnKind::Constructor {
-        return Vec::new();
-    }
-    assoc_fns_of_self(tcx, def_id)
-        .into_iter()
-        .filter(|&item| get_type(tcx, item) == FnKind::Constructor)
-        .collect()
-}
-
-/// Find `&mut self` methods (mutators) on the same struct as `def_id`.
-///
-/// A mutator is a method whose first parameter is a mutable reference to Self.
-/// These methods can change struct fields and affect subsequent invariant checks.
-pub fn get_muts(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<DefId> {
-    assoc_fns_of_self(tcx, def_id)
-        .into_iter()
-        .filter(|&item| is_mut_self_method(tcx, item))
-        .collect()
-}
-
-pub fn append_fn_with_types(tcx: TyCtxt, def_id: DefId) -> FnInfo {
-    FnInfo::new(def_id, get_fn_safety(tcx, def_id), get_type(tcx, def_id))
-}
-
-pub fn get_ptr_deref_dummy_def_id(tcx: TyCtxt<'_>) -> Option<DefId> {
-    tcx.hir_crate_items(()).free_items().find_map(|item_id| {
-        let def_id = item_id.owner_id.to_def_id();
-        let name = tcx.opt_item_name(def_id)?;
-
-        (name.as_str() == "__raw_ptr_deref_dummy").then_some(def_id)
-    })
 }
 
 pub fn is_externally_reachable(tcx: TyCtxt<'_>, def_id: DefId) -> bool {

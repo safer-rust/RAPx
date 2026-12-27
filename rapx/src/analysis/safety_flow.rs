@@ -1,303 +1,270 @@
-/*
- * This module generates the unsafety propagation graph for each Rust module in the target crate.
- */
-pub mod fn_collector;
-pub mod hir_visitor;
-pub mod root;
-pub mod safetyflow_graph;
-pub mod safetyflow_unit;
+//! Direct unsafe operations and the methods that can affect receiver state.
+mod access;
+mod calls;
+mod display;
+mod hir_visitor;
 
-use crate::{
-    util::source::{get_fn_name_byid, get_module_name},
-    util::{draw_dot::render_dot_graphs, fn_info::*},
+pub use access::{RawDeref, RawPtrAccess, StaticAccess};
+pub(crate) use calls::lowered_call_name;
+pub use calls::{UnsafeCallSite, collect_unsafe_calls};
+pub use hir_visitor::hir_contains_unsafe;
+
+use crate::compat::{FxHashMap, FxHashSet};
+use crate::def_ids::lang_api::{self, LangItem};
+use crate::util::{fn_info::*, source::get_module_name};
+use rustc_hir::{def::DefKind, def_id::DefId};
+use rustc_middle::{
+    mir::Location,
+    ty::{Ty, TyCtxt, fast_reject::DeepRejectCtxt},
 };
-use fn_collector::FnCollector;
-use root::hir_contains_unsafe;
-use rustc_hir::{Safety, def_id::DefId};
-use rustc_middle::ty::TyCtxt;
-use safetyflow_graph::{SafetyFlowEdge, SafetyFlowGraph};
-use safetyflow_unit::SafetyFlowUnit;
-use std::collections::{HashMap, HashSet};
+use std::{cell::OnceCell, collections::BTreeMap, rc::Rc};
 
+pub fn is_unsafe_fn(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    tcx.fn_sig(def_id).skip_binder().safety().is_unsafe()
+}
+
+pub fn is_unsafe_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
+    tcx.trait_def(trait_id).safety.is_unsafe()
+}
+
+/// Whether this method belongs to an implementation of an unsafe trait.
+pub fn implements_unsafe_trait(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    let Some(assoc_item) = tcx.opt_associated_item(def_id) else {
+        return false;
+    };
+    let Some(impl_id) = assoc_item.impl_container(tcx) else {
+        return false;
+    };
+    let Some(trait_ref) = tcx.impl_opt_trait_ref(impl_id) else {
+        return false;
+    };
+    is_unsafe_trait(tcx, trait_ref.skip_binder().def_id)
+}
+
+/// An unsafe operation with the information needed to verify that occurrence.
+#[derive(Debug)]
+pub enum UnsafeOperation<'tcx> {
+    Call(UnsafeCallSite<'tcx>),
+    RawDeref(RawDeref),
+    StaticMut(StaticAccess<'tcx>),
+}
+
+impl UnsafeOperation<'_> {
+    pub fn location(&self) -> Location {
+        match self {
+            Self::Call(site) => site.location,
+            Self::RawDeref(site) => site.location,
+            Self::StaticMut(site) => site.location,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FunctionSafetyFlow<'tcx> {
+    pub caller: DefId,
+    /// Sites in MIR order. A single statement can have several obligations.
+    pub operations: Vec<UnsafeOperation<'tcx>>,
+}
+
+/// Receiver relationships across local inherent and trait implementations.
+#[derive(Debug)]
+pub struct StructSafetyFlow {
+    pub def_id: DefId,
+    /// Associated functions recognized as producing Self.
+    pub constructors: Vec<DefId>,
+    /// All receiver methods, including shared receivers and destructors.
+    pub methods: FxHashSet<DefId>,
+    /// Methods taking &mut self, excluding Drop::drop.
+    pub mutators: Vec<DefId>,
+    /// Fields declared pub, independent of the type's visibility.
+    pub public_fields: Vec<DefId>,
+    /// Field visibility and exhaustiveness allow a literal if the type is accessible.
+    pub allows_literal: bool,
+}
+
+impl StructSafetyFlow {
+    fn collect(tcx: TyCtxt<'_>, def_id: DefId, items: impl Iterator<Item = DefId>) -> Self {
+        let adt = tcx.adt_def(def_id);
+        let public_fields: Vec<_> = adt
+            .all_fields()
+            .filter(|field| tcx.visibility(field.did).is_public())
+            .map(|field| field.did)
+            .collect();
+        let allows_literal = adt.is_struct()
+            && !adt.is_variant_list_non_exhaustive()
+            && !adt.non_enum_variant().is_field_list_non_exhaustive()
+            && public_fields.len() == adt.non_enum_variant().fields.len();
+        let mut constructors = Vec::new();
+        let mut methods = FxHashSet::default();
+        let mut mutators = Vec::new();
+        for id in items {
+            match get_type(tcx, id) {
+                FnKind::Constructor => constructors.push(id),
+                FnKind::Method => {
+                    methods.insert(id);
+                    if is_mut_self_method(tcx, id) && !is_drop_impl(tcx, id) {
+                        mutators.push(id);
+                    }
+                }
+                FnKind::Fn => {}
+            }
+        }
+        constructors.sort_by_cached_key(|&id| tcx.def_path_str(id));
+        mutators.sort_by_cached_key(|&id| tcx.def_path_str(id));
+        Self {
+            def_id,
+            constructors,
+            methods,
+            mutators,
+            public_fields,
+            allows_literal,
+        }
+    }
+}
+
+pub(crate) fn is_drop_impl(tcx: TyCtxt<'_>, fn_did: DefId) -> bool {
+    let Some(impl_id) = tcx.trait_impl_of_assoc(fn_did) else {
+        return false;
+    };
+    let trait_did = tcx.impl_trait_id(impl_id);
+    lang_api::matches(tcx, trait_did, LangItem::Drop)
+}
+
+/// Definition-level facts shared by all generic instances within one analysis.
 pub struct SafetyFlowAnalysis<'tcx> {
-    pub tcx: TyCtxt<'tcx>,
-    pub units: Vec<SafetyFlowUnit>,
-    pub draw: bool,
+    tcx: TyCtxt<'tcx>,
+    functions: FxHashMap<DefId, Option<Rc<FunctionSafetyFlow<'tcx>>>>,
+    impl_items: OnceCell<FxHashMap<DefId, Vec<(Ty<'tcx>, DefId)>>>,
+    structures: FxHashMap<Ty<'tcx>, StructSafetyFlow>,
+    /// Nonempty function flows selected by the crate-wide report.
+    pub modules: BTreeMap<String, Vec<Rc<FunctionSafetyFlow<'tcx>>>>,
 }
 
 impl<'tcx> SafetyFlowAnalysis<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
         Self {
             tcx,
-            units: Vec::new(),
-            draw: false,
+            functions: Default::default(),
+            impl_items: OnceCell::new(),
+            structures: Default::default(),
+            modules: Default::default(),
         }
     }
 
-    pub fn with_draw(mut self, draw: bool) -> Self {
-        self.draw = draw;
-        self
+    /// Returns None for unsupported definitions or unavailable MIR.
+    pub fn function(&mut self, id: DefId) -> Option<Rc<FunctionSafetyFlow<'tcx>>> {
+        self.functions
+            .entry(id)
+            .or_insert_with(|| FunctionSafetyFlow::collect(self.tcx, id).map(Rc::new))
+            .clone()
     }
 
-    pub fn start(&mut self) {
-        let fns = FnCollector::collect(self.tcx);
-        for vec in fns.values() {
-            for (body_id, _span) in vec {
-                let def_id = self.tcx.hir_body_owner_def_id(*body_id).to_def_id();
-                if hir_contains_unsafe(self.tcx, *body_id) {
-                    self.insert_upg(def_id);
+    /// All local implementations of an ADT, across its generic instances.
+    pub fn structure(&mut self, id: DefId) -> Option<&StructSafetyFlow> {
+        let tcx = self.tcx;
+        if !matches!(
+            tcx.def_kind(id),
+            DefKind::Struct | DefKind::Enum | DefKind::Union
+        ) {
+            return None;
+        }
+        self.structure_for(tcx.type_of(id).skip_binder())
+    }
+
+    /// Restrict relationships to impls whose Self type may match this ADT.
+    /// Generic parameters on either side remain open. Trait bounds are not solved here.
+    pub fn structure_for(&mut self, receiver: Ty<'tcx>) -> Option<&StructSafetyFlow> {
+        let id = receiver.ty_adt_def()?.did();
+        let tcx = self.tcx;
+        let index = self.impl_items.get_or_init(|| {
+            let mut index = FxHashMap::<_, Vec<_>>::default();
+            for item in tcx.hir_crate_items(()).impl_items() {
+                let item = item.owner_id.to_def_id();
+                if tcx.def_kind(item) == DefKind::AssocFn
+                    && let Some(ty) = impl_self_ty(tcx, item)
+                    && let Some(owner) = ty.ty_adt_def()
+                {
+                    index.entry(owner.did()).or_default().push((ty, item));
                 }
             }
-        }
-        self.display_summary();
-        if self.draw {
-            let final_dots = self.collect_dots();
-            rap_info!("{:?}", final_dots);
-            render_dot_graphs(final_dots);
-        }
+            index
+        });
+        Some(self.structures.entry(receiver).or_insert_with(|| {
+            let reject = DeepRejectCtxt::relate_infer_infer(tcx);
+            let items = index
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter_map(|&(ty, item)| reject.types_may_unify(receiver, ty).then_some(item));
+            StructSafetyFlow::collect(tcx, id, items)
+        }))
     }
 
-    pub fn insert_upg(&mut self, def_id: DefId) {
-        let Some(root) = root::scan_mir(self.tcx, def_id) else {
-            return;
-        };
+    pub fn collect(tcx: TyCtxt<'tcx>) -> Self {
+        let mut analysis = Self::new(tcx);
+        for owner in tcx.hir_body_owners() {
+            let id = owner.to_def_id();
+            if !matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+                || tcx
+                    .opt_item_name(id)
+                    .is_some_and(|name| name.as_str() == "__raw_ptr_deref_dummy")
+                || !hir_contains_unsafe(tcx, tcx.hir_body_owned_by(owner).id())
+            {
+                continue;
+            }
+            if let Some(unit) = analysis.function(id)
+                && !unit.operations.is_empty()
+            {
+                if let Some(receiver) = impl_self_ty(tcx, id) {
+                    analysis.structure_for(receiver);
+                }
+                analysis
+                    .modules
+                    .entry(get_module_name(tcx, id))
+                    .or_default()
+                    .push(unit);
+            }
+        }
+        for units in analysis.modules.values_mut() {
+            units.sort_by_cached_key(|unit| tcx.def_path_str(unit.caller));
+        }
+        analysis
+    }
+}
 
-        // If the function is entirely safe (no unsafe code, no unsafe callees,
-        // no raw pointer dereferences, and no static mutable accesses), skip.
-        if get_fn_safety(self.tcx, def_id) == Safety::Safe
-            && root.unsafe_callees.is_empty()
-            && root.raw_ptr_locals.is_empty()
-            && root.static_muts.is_empty()
+impl<'tcx> FunctionSafetyFlow<'tcx> {
+    pub fn calls(&self) -> impl Iterator<Item = &UnsafeCallSite<'tcx>> {
+        self.operations.iter().filter_map(|op| match op {
+            UnsafeOperation::Call(site) => Some(site),
+            _ => None,
+        })
+    }
+
+    fn collect(tcx: TyCtxt<'tcx>, caller: DefId) -> Option<Self> {
+        if !matches!(tcx.def_kind(caller), DefKind::Fn | DefKind::AssocFn)
+            || !tcx.is_mir_available(caller)
         {
-            return;
+            return None;
         }
+        let mut operations: Vec<_> = collect_unsafe_calls(tcx, caller)
+            .into_iter()
+            .map(UnsafeOperation::Call)
+            .chain(
+                access::static_accesses(tcx, caller)
+                    .into_iter()
+                    .map(UnsafeOperation::StaticMut),
+            )
+            .chain(
+                access::raw_derefs(tcx, caller)
+                    .into_iter()
+                    .map(UnsafeOperation::RawDeref),
+            )
+            .collect();
 
-        let constructors = get_cons(self.tcx, def_id);
-        let caller_typed = append_fn_with_types(self.tcx, def_id);
-        let mut callees_typed = HashSet::new();
-        for callee in &root.unsafe_callees {
-            callees_typed.insert(append_fn_with_types(self.tcx, *callee));
-        }
-        let mut cons_typed = HashSet::new();
-        for con in &constructors {
-            cons_typed.insert(append_fn_with_types(self.tcx, *con));
-        }
-
-        // Skip processing if the caller is the dummy raw pointer dereference function
-        let caller_name = get_fn_name_byid(&def_id);
-        if caller_name.find("__raw_ptr_deref_dummy").is_some() {
-            return;
-        }
-
-        let mut_methods = get_all_mutable_methods(self.tcx, def_id);
-        let unit = SafetyFlowUnit::new(
-            caller_typed,
-            callees_typed,
-            root.raw_ptr_locals,
-            root.static_muts,
-            cons_typed,
-            mut_methods,
-        );
-        self.units.push(unit);
-    }
-
-    /// Print a human-readable text summary of all safety flow units,
-    /// grouped by module, similar to callgraph's output format.
-    pub fn display_summary(&self) {
-        if self.units.is_empty() {
-            rap_info!("SafetyFlow: no unsafe operations detected.");
-            return;
-        }
-
-        // Group units by module
-        let mut modules: HashMap<String, Vec<&SafetyFlowUnit>> = HashMap::new();
-        for unit in &self.units {
-            let mod_name = get_module_name(self.tcx, unit.caller.def_id);
-            modules.entry(mod_name).or_default().push(unit);
-        }
-        let mut mod_names: Vec<String> = modules.keys().cloned().collect();
-        mod_names.sort();
-
-        let mut total_callers = 0usize;
-        let mut total_callees = 0usize;
-        let mut total_rawptrs = 0usize;
-        let mut total_staticmuts = 0usize;
-
-        for mod_name in &mod_names {
-            let units = &modules[mod_name];
-            rap_info!("");
-            rap_info!("SafetyFlow: {} ({} function(s))", mod_name, units.len());
-
-            for unit in units {
-                let caller_name = self.tcx.def_path_str(unit.caller.def_id);
-                let safety = if unit.caller.fn_safety == Safety::Unsafe {
-                    "[Unsafe]"
-                } else {
-                    "[Safe]"
-                };
-                rap_info!("  {} {}", caller_name, safety);
-                total_callers += 1;
-
-                for callee in &unit.callees {
-                    let name = self.tcx.def_path_str(callee.def_id);
-                    rap_info!("    -> {}", name);
-                    total_callees += 1;
-                }
-
-                if !unit.raw_ptrs.is_empty() {
-                    let locals: Vec<String> =
-                        unit.raw_ptrs.iter().map(|l| format!("{:?}", l)).collect();
-                    rap_info!("    *raw* ptr deref: {}", locals.join(", "));
-                    total_rawptrs += 1;
-                }
-
-                for def_id in &unit.static_muts {
-                    let name = self.tcx.def_path_str(*def_id);
-                    rap_info!("    !static! mut: {}", name);
-                    total_staticmuts += 1;
-                }
-
-                for cons in &unit.caller_cons {
-                    let name = self.tcx.def_path_str(cons.def_id);
-                    rap_info!("    + constructor: {}", name);
-                }
-
-                for m in &unit.mut_methods {
-                    let name = self.tcx.def_path_str(*m);
-                    rap_info!("    ~ mut_self: {}", name);
-                }
-            }
-        }
-
-        rap_info!("");
-        rap_info!("============================================================");
-        rap_info!(
-            "SafetyFlow summary: {} function(s), {} call edge(s), {} raw ptr deref(s), {} static mut access(es)",
-            total_callers,
-            total_callees,
-            total_rawptrs,
-            total_staticmuts
-        );
-        rap_info!("============================================================");
-    }
-
-    /// Aggregate units into per-module DOT graphs and return them.
-    pub fn collect_dots(&self) -> Vec<(String, String)> {
-        let mut modules_data: HashMap<String, SafetyFlowGraph> = HashMap::new();
-
-        let mut collect_unit = |unit: &SafetyFlowUnit| {
-            let caller_id = unit.caller.def_id;
-            let module_name = get_module_name(self.tcx, caller_id);
-            rap_info!("module name: {:?}", module_name);
-
-            let module_data = modules_data.entry(module_name).or_default();
-
-            module_data.add_node(self.tcx, unit.caller, None);
-
-            if let Some(adt) = get_adt_via_method(self.tcx, caller_id) {
-                if adt.literal_cons_enabled {
-                    let adt_node_type = FnInfo::new(adt.def_id, Safety::Safe, FnKind::Constructor);
-                    let label = format!("Literal Constructor: {}", self.tcx.item_name(adt.def_id));
-                    module_data.add_node(self.tcx, adt_node_type, Some(label));
-                    if unit.caller.fn_kind == FnKind::Method {
-                        module_data.add_edge(adt.def_id, caller_id, SafetyFlowEdge::ConsToMethod);
-                    }
-                } else {
-                    let adt_node_type = FnInfo::new(adt.def_id, Safety::Safe, FnKind::Method);
-                    let label = format!(
-                        "MutMethod Introduced by PubFields: {}",
-                        self.tcx.item_name(adt.def_id)
-                    );
-                    module_data.add_node(self.tcx, adt_node_type, Some(label));
-                    if unit.caller.fn_kind == FnKind::Method {
-                        module_data.add_edge(adt.def_id, caller_id, SafetyFlowEdge::MutToCaller);
-                    }
-                }
-            }
-
-            // Edge from associated item (constructor) to the method.
-            for cons in &unit.caller_cons {
-                module_data.add_node(self.tcx, *cons, None);
-                module_data.add_edge(
-                    cons.def_id,
-                    unit.caller.def_id,
-                    SafetyFlowEdge::ConsToMethod,
-                );
-            }
-
-            // Edge from mutable access to the caller.
-            for mut_method_id in &unit.mut_methods {
-                let node_type = get_type(self.tcx, *mut_method_id);
-                let fn_safety = get_fn_safety(self.tcx, *mut_method_id);
-                let node = FnInfo::new(*mut_method_id, fn_safety, node_type);
-
-                module_data.add_node(self.tcx, node, None);
-                module_data.add_edge(
-                    *mut_method_id,
-                    unit.caller.def_id,
-                    SafetyFlowEdge::MutToCaller,
-                );
-            }
-
-            // Edge representing a call from caller to callee.
-            for callee in &unit.callees {
-                module_data.add_node(self.tcx, *callee, None);
-                module_data.add_edge(
-                    unit.caller.def_id,
-                    callee.def_id,
-                    SafetyFlowEdge::CallerToCallee,
-                );
-            }
-
-            rap_debug!("raw ptrs: {:?}", unit.raw_ptrs);
-            if !unit.raw_ptrs.is_empty() {
-                let all_raw_ptrs = unit
-                    .raw_ptrs
-                    .iter()
-                    .map(|p| format!("{:?}", p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
-                match get_ptr_deref_dummy_def_id(self.tcx) {
-                    Some(dummy_fn_def_id) => {
-                        let rawptr_deref_fn =
-                            FnInfo::new(dummy_fn_def_id, Safety::Unsafe, FnKind::Intrinsic);
-                        module_data.add_node(
-                            self.tcx,
-                            rawptr_deref_fn,
-                            Some(format!("Raw ptr deref: {}", all_raw_ptrs)),
-                        );
-                        module_data.add_edge(
-                            unit.caller.def_id,
-                            dummy_fn_def_id,
-                            SafetyFlowEdge::CallerToCallee,
-                        );
-                    }
-                    None => {
-                        rap_info!("fail to find the dummy ptr deref id.");
-                    }
-                }
-            }
-
-            rap_debug!("static muts: {:?}", unit.static_muts);
-            for def_id in &unit.static_muts {
-                let node = FnInfo::new(*def_id, Safety::Unsafe, FnKind::Intrinsic);
-                module_data.add_node(self.tcx, node, None);
-                module_data.add_edge(unit.caller.def_id, *def_id, SafetyFlowEdge::CallerToCallee);
-            }
-        };
-
-        // Aggregate all Units
-        for upg in &self.units {
-            collect_unit(upg);
-        }
-
-        // Generate string of dot
-        let mut final_dots = Vec::new();
-        for (mod_name, data) in modules_data {
-            let dot = data.to_dot(&mod_name);
-            final_dots.push((mod_name, dot));
-        }
-        final_dots
+        operations.sort_by_key(|op| {
+            let loc = op.location();
+            (loc.block, loc.statement_index)
+        });
+        Some(Self { caller, operations })
     }
 }

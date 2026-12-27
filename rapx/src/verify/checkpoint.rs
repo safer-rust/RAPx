@@ -1,29 +1,19 @@
-//! Verification checkpoint types and their MIR collection.
+//! Convert Safety-Flow operations into verification checkpoints.
 //!
-//! A [`Checkpoint`] is a point in a function body that must be verified: an
-//! unsafe call, a MIR intrinsic, a raw-pointer dereference, or a `static mut` access.  The
-//! `collect_*` functions scan MIR and attach safety requirements; the rest of
-//! the verifier consumes the resulting records.
+//! Safety-Flow identifies unsafe calls, lowered intrinsics, raw pointer
+//! dereferences and mutable static accesses. Verify attaches access requirements
+//! here and resolves call contracts during target collection.
 
-use crate::compat::MirTerminatorExt as _;
-#[cfg(not(rapx_ty_kind_ref))]
-use crate::compat::TyKindRef as _;
-use crate::def_ids::intrinsic_api;
-use crate::util::{
-    mir_scan::{get_fn_safety, place_has_raw_deref, static_pointer},
-    mir_utils::pointee_ty,
-    name::get_cleaned_def_path_name,
+use crate::analysis::safety_flow::{
+    FunctionSafetyFlow, RawPtrAccess, UnsafeCallSite, UnsafeOperation, collect_unsafe_calls,
+    lowered_call_name,
 };
-
-use rustc_hir::{Safety, def_id::DefId};
+use crate::util::{mir_utils::pointee_ty, name::get_cleaned_def_path_name};
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{
-        BasicBlock, Body, CastKind, Local, NonDivergingIntrinsic, Operand, Place, ProjectionElem,
-        Rvalue, StatementKind, TerminatorKind,
-    },
-    ty::{self, List, Ty, TyCtxt},
+    mir::{BasicBlock, Local, Location, Operand, Place},
+    ty::{Ty, TyCtxt},
 };
-use std::collections::HashSet;
 
 use crate::contract::{
     ContractExpr, ContractKind, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
@@ -124,20 +114,13 @@ impl<'tcx> Checkpoint<'tcx> {
                 CheckpointKind::StaticMutAccess => "static-mut-access".to_string(),
                 CheckpointKind::UnsafeCall => {
                     let body = tcx.optimized_mir(self.caller);
-                    let path = match body.basic_blocks[self.block]
-                        .statements
-                        .get(self.stmt_index)
-                        .map(|statement| &statement.kind)
-                    {
-                        Some(StatementKind::Intrinsic(intrinsic)) => {
-                            Some(intrinsic_api::lowered_mir_path(intrinsic))
-                        }
-                        Some(StatementKind::Assign(assign)) => match &assign.1 {
-                            Rvalue::BinaryOp(op, _) => intrinsic_api::unchecked_binop_path(*op),
-                            _ => None,
+                    let path = lowered_call_name(
+                        body,
+                        Location {
+                            block: self.block,
+                            statement_index: self.stmt_index,
                         },
-                        _ => None,
-                    };
+                    );
                     path.unwrap_or("unknown-callee").to_string()
                 }
             },
@@ -145,266 +128,77 @@ impl<'tcx> Checkpoint<'tcx> {
     }
 }
 
-/// Collect unsafe calls in `def_id`'s optimized MIR as verification checkpoints.
-///
-/// This includes unsafe `Call` and `TailCall` terminators, calls to `assume`
-/// or `copy_nonoverlapping` that rustc lowered to intrinsic statements, and
-/// calls to `unchecked_add`, `unchecked_sub`, `unchecked_mul`, `unchecked_shl`
-/// or `unchecked_shr` that rustc lowered to binary operations. A direct call
-/// records its `DefId`; an unsafe function-pointer call has no known callee
-/// and records `None`, and so does a lowered binary operation. Each checkpoint
-/// retains the call arguments and MIR position for later contract lookup and
-/// path analysis. Functions without MIR yield no checkpoints. Raw-pointer
-/// dereferences and `static mut` accesses are collected separately.
+/// Convert Safety-Flow call sites into checkpoints for contract lookup.
 ///
 /// # Agent Rules
 /// Do not modify this function without human permission.
 pub fn collect_unsafe_callsites<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<Checkpoint<'tcx>> {
-    let mut checkpoints = Vec::new();
-    if !tcx.is_mir_available(def_id) {
-        return checkpoints;
-    }
+    collect_unsafe_calls(tcx, def_id)
+        .into_iter()
+        .map(|site| call_checkpoint(def_id, site))
+        .collect()
+}
 
-    let body = tcx.optimized_mir(def_id);
-    for (bb, data) in body.basic_blocks.iter_enumerated() {
-        for (stmt_index, statement) in data.statements.iter().enumerate() {
-            let (callee, args, destination) = match &statement.kind {
-                StatementKind::Intrinsic(intrinsic) => {
-                    let args = match &**intrinsic {
-                        NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
-                            vec![copy.src.clone(), copy.dst.clone(), copy.count.clone()]
-                        }
-                        NonDivergingIntrinsic::Assume(condition) => vec![condition.clone()],
+fn call_checkpoint<'tcx>(caller: DefId, site: UnsafeCallSite<'tcx>) -> Checkpoint<'tcx> {
+    Checkpoint {
+        caller,
+        callee: site.callee,
+        block: site.location.block,
+        args: site.args,
+        kind: CheckpointKind::UnsafeCall,
+        requires: Vec::new(),
+        destination: site.destination,
+        is_mut_ref: false,
+        stmt_index: site.location.statement_index,
+    }
+}
+
+/// Separate the three checkpoint lists expected by the path verifier.
+#[derive(Default)]
+pub(super) struct Checkpoints<'tcx> {
+    pub calls: Vec<Checkpoint<'tcx>>,
+    pub derefs: Vec<Checkpoint<'tcx>>,
+    pub statics: Vec<Checkpoint<'tcx>>,
+}
+
+impl<'tcx> Checkpoints<'tcx> {
+    pub fn from_flow(tcx: TyCtxt<'tcx>, unit: &FunctionSafetyFlow<'tcx>) -> Self {
+        let mut result = Self::default();
+        let caller = unit.caller;
+        let body = tcx.optimized_mir(caller);
+        for op in &unit.operations {
+            match op {
+                UnsafeOperation::Call(site) => {
+                    result.calls.push(call_checkpoint(caller, site.clone()))
+                }
+                UnsafeOperation::RawDeref(site) => {
+                    let Some(ty) = pointee_ty(body.local_decls[site.pointer].ty) else {
+                        continue;
                     };
-                    (
-                        intrinsic_api::lowered_mir_def_id(tcx, intrinsic),
-                        args,
-                        None,
-                    )
+                    result.derefs.push(Checkpoint {
+                        caller,
+                        callee: None,
+                        block: site.location.block,
+                        args: vec![Operand::Copy(Place::from(site.pointer))],
+                        kind: CheckpointKind::RawPtrDeref,
+                        requires: raw_ptr_deref_requirements(ty, site.access),
+                        is_mut_ref: site.access == RawPtrAccess::MutRef,
+                        destination: site.destination,
+                        stmt_index: site.location.statement_index,
+                    });
                 }
-                StatementKind::Assign(assign) => match &**assign {
-                    (place, Rvalue::BinaryOp(op, operands))
-                        if intrinsic_api::unchecked_binop_path(*op).is_some() =>
-                    {
-                        let (lhs, rhs) = &**operands;
-                        (None, vec![lhs.clone(), rhs.clone()], Some(place.local))
-                    }
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            checkpoints.push(Checkpoint {
-                caller: def_id,
-                callee,
-                block: bb,
-                args,
-                kind: CheckpointKind::UnsafeCall,
-                requires: Vec::new(),
-                destination,
-                is_mut_ref: false,
-                stmt_index,
-            });
-        }
-
-        let (func, args, destination) = match &data.rapx_terminator().kind {
-            TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                ..
-            } => (func, args, Some(destination.local)),
-            TerminatorKind::TailCall { func, args, .. } => (func, args, None),
-            _ => continue,
-        };
-
-        let func_ty = match func {
-            Operand::Constant(func_constant) => func_constant.const_.ty(),
-            Operand::Copy(place) | Operand::Move(place) => place.ty(body, tcx).ty,
-            Operand::RuntimeChecks(_) => continue,
-        };
-        let ty::FnDef(callee_def_id, _) = func_ty.kind_ref() else {
-            if let ty::FnPtr(_, header) = func_ty.kind_ref()
-                && header.safety() == Safety::Unsafe
-            {
-                checkpoints.push(Checkpoint {
-                    caller: def_id,
-                    callee: None,
-                    block: bb,
-                    args: args.iter().map(|arg| arg.node.clone()).collect(),
-                    kind: CheckpointKind::UnsafeCall,
-                    requires: Vec::new(),
-                    destination,
-                    is_mut_ref: false,
-                    stmt_index: data.statements.len(),
-                });
+                UnsafeOperation::StaticMut(site) => result.statics.push(static_mut_checkpoint(
+                    tcx,
+                    caller,
+                    site.location.block,
+                    site.location.statement_index,
+                    site.operand.clone(),
+                    site.static_id,
+                )),
             }
-            continue;
-        };
-        if get_fn_safety(tcx, *callee_def_id) != Safety::Unsafe {
-            continue;
         }
-
-        checkpoints.push(Checkpoint {
-            caller: def_id,
-            callee: Some(*callee_def_id),
-            block: bb,
-            args: args.iter().map(|arg| arg.node.clone()).collect(),
-            kind: CheckpointKind::UnsafeCall,
-            requires: Vec::new(),
-            destination,
-            is_mut_ref: false,
-            stmt_index: data.statements.len(),
-        });
+        result
     }
-
-    checkpoints
-}
-
-/// Locals that hold the result of the compiler's safe `*box` deref lowering
-/// (directly, or through copies and pointer casts). The compiler lowers `*box`
-/// to a raw-pointer deref of a pointer produced by casting the box's inner
-/// field to a raw pointer, and that deref is safe by the `Box` invariant, so it
-/// is not a raw-pointer-deref checkpoint.
-fn box_deref_transmute_locals(body: &Body<'_>) -> HashSet<Local> {
-    let mut result = HashSet::new();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bb in body.basic_blocks.iter() {
-            for stmt in &bb.statements {
-                let StatementKind::Assign(assign) = &stmt.kind else {
-                    continue;
-                };
-                let (target, rhs) = &**assign;
-                if !target.projection.is_empty() {
-                    continue;
-                }
-                let from_box = if is_box_deref_cast(rhs) {
-                    true
-                } else if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p), ..)
-                | Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), _) = rhs
-                {
-                    p.projection.is_empty() && result.contains(&p.local)
-                } else {
-                    false
-                };
-                if from_box && result.insert(target.local) {
-                    changed = true;
-                }
-            }
-        }
-    }
-    result
-}
-
-/// Whether `rvalue` is the compiler's lowering of the safe `*box` deref.
-///
-/// `BoxDerefTransmute` is the dedicated marker for this safe cast.
-fn is_box_deref_cast(rvalue: &Rvalue<'_>) -> bool {
-    matches!(rvalue, Rvalue::Cast(CastKind::BoxDerefTransmute, _, _))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RawPtrAccess {
-    Write,
-    Read,
-    SharedRef,
-    MutRef,
-}
-
-/// Collect raw pointer dereferences and their safety requirements.
-pub fn collect_raw_ptr_deref_checkpoints<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-) -> Vec<Checkpoint<'tcx>> {
-    let mut checkpoints = Vec::new();
-    if !tcx.is_mir_available(def_id) {
-        return checkpoints;
-    }
-
-    let body = tcx.optimized_mir(def_id);
-    // The compiler lowers `*box` to a raw-pointer deref of the pointer produced
-    // by casting the box's inner field to a raw pointer; that deref is safe by
-    // the `Box` invariant, so it is not a raw-pointer-deref checkpoint.
-    let box_derefs = box_deref_transmute_locals(body);
-    // Filter out inlined library code, but keep macro expansions invoked from
-    // this function's source file.
-    let fn_span = tcx.def_span(def_id);
-    let source_map = tcx.sess.source_map();
-    let local_file = source_map.lookup_char_pos(fn_span.lo()).file;
-    let in_fn_file = |span: rustc_span::Span| {
-        let file = source_map.lookup_char_pos(span.source_callsite().lo()).file;
-        std::sync::Arc::ptr_eq(&file, &local_file)
-    };
-
-    for (bb, data) in body.basic_blocks.iter_enumerated() {
-        let mut push_deref = |place: &Place<'tcx>, stmt_index, access, destination| {
-            // Skip safe `*box` derefs (see `box_deref_transmute_locals`).
-            if !place_has_raw_deref(body, place) || box_derefs.contains(&place.local) {
-                return;
-            }
-            let Some(ptr) = ptr_operand_for_deref_place(place) else {
-                return;
-            };
-            let Some(pointee_ty) = pointee_ty(body.local_decls[place.local].ty) else {
-                return;
-            };
-            checkpoints.push(Checkpoint {
-                caller: def_id,
-                callee: None,
-                block: bb,
-                args: vec![ptr],
-                kind: CheckpointKind::RawPtrDeref,
-                requires: raw_ptr_deref_requirements(pointee_ty, access),
-                is_mut_ref: access == RawPtrAccess::MutRef,
-                destination,
-                stmt_index,
-            });
-        };
-
-        for (stmt_index, stmt) in data.statements.iter().enumerate() {
-            if !in_fn_file(stmt.source_info.span) {
-                continue;
-            }
-            let StatementKind::Assign(assign) = &stmt.kind else {
-                continue;
-            };
-            let (lhs, rhs) = &**assign;
-
-            let is_write = place_has_raw_deref(body, lhs);
-            if is_write {
-                push_deref(lhs, stmt_index, RawPtrAccess::Write, None);
-            }
-            let destination = (!is_write).then_some(lhs.local);
-            match rhs {
-                Rvalue::Use(Operand::Copy(place) | Operand::Move(place), ..)
-                | Rvalue::Discriminant(place) => {
-                    push_deref(place, stmt_index, RawPtrAccess::Read, destination);
-                }
-                Rvalue::Ref(_, borrow_kind, place) => {
-                    let access = if matches!(borrow_kind, rustc_middle::mir::BorrowKind::Mut { .. })
-                    {
-                        RawPtrAccess::MutRef
-                    } else {
-                        RawPtrAccess::SharedRef
-                    };
-                    push_deref(place, stmt_index, access, destination);
-                }
-                _ => {}
-            }
-        }
-
-        let terminator = &data.rapx_terminator();
-        if !in_fn_file(terminator.source_info.span) {
-            continue;
-        }
-        let TerminatorKind::Drop { place, .. } = &terminator.kind else {
-            continue;
-        };
-        push_deref(place, data.statements.len(), RawPtrAccess::Read, None);
-    }
-
-    checkpoints
 }
 
 fn raw_ptr_deref_requirements<'tcx>(
@@ -447,84 +241,6 @@ fn raw_ptr_deref_requirements<'tcx>(
         properties.push(Property::new_atom(PropertyKind::Typed, vec![target, ty]));
     }
     properties
-}
-
-/// Extract the pointer operand from a dereference place.
-fn ptr_operand_for_deref_place<'tcx>(place: &Place<'tcx>) -> Option<Operand<'tcx>> {
-    let first_deref_idx = place
-        .projection
-        .iter()
-        .position(|p| matches!(p.kind(), ProjectionElem::Deref));
-
-    if let Some(idx) = first_deref_idx
-        && idx > 0
-    {
-        return None;
-    }
-
-    Some(Operand::Copy(Place {
-        local: place.local,
-        projection: List::empty(),
-    }))
-}
-
-/// Collect checkpoints for mutable static accesses in `def_id`.
-///
-/// A constant pointer to the start of a mutable static identifies the whole
-/// object. Interior pointers are checked at the corresponding dereference.
-pub fn collect_static_mut_checkpoints<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-) -> Vec<Checkpoint<'tcx>> {
-    let mut checkpoints = Vec::new();
-    if !tcx.is_mir_available(def_id) {
-        return checkpoints;
-    }
-
-    let body = tcx.optimized_mir(def_id);
-    for (bb, data) in body.basic_blocks.iter_enumerated() {
-        for (stmt_index, stmt) in data.statements.iter().enumerate() {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (_lhs, rhs) = &**assign;
-                if let Rvalue::Use(op @ Operand::Constant(c), ..) = rhs
-                    && let Some((static_id, 0)) = static_pointer(tcx, c)
-                    && matches!(tcx.static_mutability(static_id), Some(m) if m.is_mut())
-                {
-                    checkpoints.push(static_mut_checkpoint(
-                        tcx,
-                        def_id,
-                        bb,
-                        stmt_index,
-                        op.clone(),
-                        static_id,
-                    ));
-                }
-            }
-        }
-
-        let terminator = &data.rapx_terminator();
-        if let TerminatorKind::Call { args, .. } | TerminatorKind::TailCall { args, .. } =
-            &terminator.kind
-        {
-            for arg in args {
-                if let op @ Operand::Constant(c) = &arg.node
-                    && let Some((static_id, 0)) = static_pointer(tcx, c)
-                    && matches!(tcx.static_mutability(static_id), Some(m) if m.is_mut())
-                {
-                    checkpoints.push(static_mut_checkpoint(
-                        tcx,
-                        def_id,
-                        bb,
-                        data.statements.len(),
-                        op.clone(),
-                        static_id,
-                    ));
-                }
-            }
-        }
-    }
-
-    checkpoints
 }
 
 fn static_mut_checkpoint<'tcx>(

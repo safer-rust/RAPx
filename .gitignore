@@ -1,6 +1,7 @@
 .idea/
 .vscode/
 target/
+!/rapx/src/verify/target/
 target-1.92/
 UPG/
 **/*.txt

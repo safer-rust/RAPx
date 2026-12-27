@@ -194,8 +194,9 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
                 let mut analyzer = ApiDependencyAnalyzer::new(tcx, config);
                 analyzer.run();
             }
-            &AnalysisKind::SafetyFlow { draw } => {
-                SafetyFlowAnalysis::new(tcx).with_draw(draw).start();
+            AnalysisKind::SafetyFlow => {
+                let flow = SafetyFlowAnalysis::collect(tcx);
+                rap_info!("{}", flow);
             }
             AnalysisKind::Callgraph => {
                 let mut analyzer = CallGraphAnalyzer::new(tcx);

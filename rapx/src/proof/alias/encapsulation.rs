@@ -3,14 +3,13 @@
 use super::access::{place_is_raw_access_to_origin, terminator_writes_origin};
 use crate::analysis::dataflow::alias_tree::AliasTree;
 use crate::analysis::dataflow::origin::FieldOrigin;
+use crate::analysis::safety_flow::is_unsafe_fn;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
-use crate::util::mir_scan::get_fn_safety;
 use crate::util::mir_utils;
 use crate::util::mir_utils::rvalue_any_place_matching;
-use rustc_hir::Safety;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Place, ProjectionElem, Rvalue, StatementKind};
@@ -53,7 +52,7 @@ pub(super) fn escaped_self_field_violation(
             if !matches!(tcx.def_kind(*item), DefKind::Fn | DefKind::AssocFn) {
                 continue;
             }
-            if get_fn_safety(tcx, *item) == Safety::Unsafe {
+            if is_unsafe_fn(tcx, *item) {
                 continue;
             }
             let Some(assoc) = tcx.opt_associated_item(*item) else {
@@ -79,7 +78,7 @@ pub(super) fn escaped_self_field_violation(
         if fn_def_id == current {
             continue;
         }
-        if get_fn_safety(tcx, fn_def_id) == Safety::Unsafe {
+        if is_unsafe_fn(tcx, fn_def_id) {
             continue;
         }
         if !tcx.is_mir_available(fn_def_id) {

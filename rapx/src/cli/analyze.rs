@@ -42,13 +42,9 @@ pub enum AnalysisKind {
     },
     /// generate API dependency graphs
     Adg(AdgArgs),
-    /// perform safety flow analysis (unsafety propagation graph)
+    /// list unsafe operations and associated constructors and mutators
     #[clap(name = "safetyflow")]
-    SafetyFlow {
-        /// render safety flow graphs as PNG images (requires Graphviz)
-        #[arg(short, long)]
-        draw: bool,
-    },
+    SafetyFlow,
     /// generate callgraphs
     Callgraph,
     /// generate dataflow graphs

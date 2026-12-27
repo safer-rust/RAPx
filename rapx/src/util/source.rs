@@ -1,4 +1,4 @@
-use rustc_hir::{Node::*, def::DefKind};
+use rustc_hir::Node::*;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{FileName, def_id::DefId, symbol::Symbol};
 
@@ -81,30 +81,4 @@ pub fn get_module_name(tcx: TyCtxt, def_id: DefId) -> String {
     } else {
         path
     }
-}
-
-pub fn get_adt_name(tcx: TyCtxt<'_>, def_id: DefId) -> String {
-    match tcx.def_kind(def_id) {
-        DefKind::Struct | DefKind::Enum | DefKind::Union => {
-            return strip_generic_args(&tcx.type_of(def_id).skip_binder().to_string());
-        }
-        _ => {}
-    }
-    if let Some(assoc_item) = tcx.opt_associated_item(def_id)
-        && let Some(impl_id) = assoc_item.impl_container(tcx)
-    {
-        let ty = tcx.type_of(impl_id).skip_binder();
-        return strip_generic_args(&ty.to_string());
-    }
-    "Free_Functions".to_string()
-}
-
-/// Strip the generic-argument suffix (`<...>`) from a type name.
-fn strip_generic_args(raw_name: &str) -> String {
-    raw_name
-        .split('<')
-        .next()
-        .unwrap_or(raw_name)
-        .trim()
-        .to_string()
 }

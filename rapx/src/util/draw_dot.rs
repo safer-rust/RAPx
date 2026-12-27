@@ -23,12 +23,6 @@ fn render_dot_file(dir_name: &str, name: &str, dot_graph: &str) {
     remove_file(&file_name).expect("Failed to delete .dot file");
 }
 
-pub fn render_dot_graphs(dot_graphs: Vec<(String, String)>) {
-    for dot in dot_graphs {
-        render_dot_file("SafetyFlow", &dot.0, &dot.1);
-    }
-}
-
 pub fn render_dot_string(name: String, dot_graph: String) {
     rap_debug!("render graph {:?}", name);
     render_dot_file("MIR_dot_graph", &name, &dot_graph);
