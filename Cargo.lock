@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "rapx"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "annotate-snippets",
  "anyhow",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "rapx-contracts"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -702,9 +702,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safety-tags"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "053da1e46e9f3877d5f2de506c8a373684be17d0856b5bd904e81bdb9ba665f8"
+checksum = "16a9c5ea37ad4d9c0975d0b74395dada46362995806485000e38fef1c5418325"
 dependencies = [
  "quote",
  "safety-tags-macros",
@@ -716,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "safety-tags-macros"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eacc2d87ecd7b19e0c13af2add84423feec79f3ca7c320dad7cf471f82340ff0"
+checksum = "3585c98cffacc57b8f558f98921b99bc96dd688559842f7062b242b4ff08fd4d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -728,9 +728,9 @@ dependencies = [
 
 [[package]]
 name = "safety-tags-syntax"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fdea641fce18fe56ecfd99e8d3155510dbe12e57bc151f1a78096e2f31e5057"
+checksum = "c71786cfdb9fe909a1537012ce4aa338c03f755b2f44d3dfba1cf95458f6159b"
 dependencies = [
  "quote",
  "syn 2.0.119",
