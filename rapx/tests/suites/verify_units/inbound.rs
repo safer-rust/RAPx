@@ -164,6 +164,37 @@ fn inbound_unsound_22() {
     assert_property_failed(block, "InBound", "unsound_index_into_row");
 }
 
+// A negative `offset` must not go before the start of the allocation.
+#[test]
+fn inbound_unsound_23() {
+    let output = run_with_args("verify_units/inbound/inbound_unsound_23", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "unsound_offset_before_start", &["InBound"]);
+    assert_unproved_exclusive(&output, "unsound_byte_offset_before_start", &["InBound"]);
+    assert_function_result(&output, "sound_offset_back_one", "SOUND");
+    assert_function_result(&output, "sound_byte_offset_back_one", "SOUND");
+}
+
+// A rule for a forward walk must not prove a backward one.
+#[test]
+fn inbound_unsound_24() {
+    let output = run_with_args("verify_units/inbound/inbound_unsound_24", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "unsound_sub_from_reference", &["InBound"]);
+    assert_unproved_exclusive(&output, "unsound_byte_sub_offset_of", &["InBound"]);
+    assert_unproved_exclusive(&output, "unsound_generic_field_sub", &["InBound"]);
+    assert_unproved_exclusive(&output, "unsound_field_offset_before_start", &["InBound"]);
+    assert_function_result(&output, "sound_field_add_up_to_one", "SOUND");
+    assert_function_result(&output, "sound_field_sub_to_first", "SOUND");
+    assert_function_result(&output, "sound_field_add_to_end", "SOUND");
+}
+
+// A negative count in a contract covers the elements before the pointer.
+#[test]
+fn inbound_unsound_25() {
+    let output = run_with_args("verify_units/inbound/inbound_unsound_25", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "unsound_left_past_start", &["InBound"]);
+    assert_function_result(&output, "sound_rotate_left", "SOUND");
+}
+
 // The InBound check at `&*` of a slice pointer must cover the slice length,
 // not only the first element. Reuses the mixed-span fixture of #339.
 #[test]
