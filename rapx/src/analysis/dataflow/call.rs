@@ -6,11 +6,13 @@ use rustc_middle::{
     ty::{Mutability, TyCtxt, TyKind},
 };
 
-use super::{
-    call_write::{self, WriteSemantics},
-    graph::build_dataflow_graph,
-};
+pub(crate) mod read;
+pub(crate) mod summary;
+pub(crate) mod write;
+
+use super::builder::build_dataflow_graph;
 use crate::compat::Spanned;
+use write::WriteSemantics;
 
 /// Dependencies needed to retain a call during backward slicing.
 #[derive(Clone, Debug)]
@@ -72,7 +74,7 @@ pub(crate) fn dependencies<'tcx>(
     // The write and return dependencies are independent: a callee can write
     // through an argument while returning a value derived from another one.
     let write_args =
-        call_write::callsite_write_args(semantics, tcx, caller, func).unwrap_or_else(|| {
+        write::callsite_write_args(semantics, tcx, caller, func).unwrap_or_else(|| {
             tcx.fn_sig(callee)
                 .skip_binder()
                 .inputs()

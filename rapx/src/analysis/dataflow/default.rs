@@ -4,7 +4,7 @@ use std::io::Write;
 use std::process::Command;
 
 use crate::analysis::Analysis;
-use crate::analysis::dataflow::graph::build_dataflow_graph_from_body;
+use crate::analysis::dataflow::builder::build_dataflow_graph_from_body;
 use crate::analysis::dataflow::*;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -29,6 +29,12 @@ impl<'tcx> DataflowAnalysis for DataflowAnalyzer<'tcx> {
         self.graphs.clone()
     }
 
+    fn has_flow_to(&self, def_id: DefId, source: Local, destination: Local) -> bool {
+        self.graphs
+            .get(&def_id)
+            .is_some_and(|g| g.has_flow_to(source, destination))
+    }
+
     fn has_flow_between(&self, def_id: DefId, local1: Local, local2: Local) -> bool {
         let graph = self.graphs.get(&def_id).unwrap();
         graph.is_connected(local1, local2)
@@ -36,7 +42,7 @@ impl<'tcx> DataflowAnalysis for DataflowAnalyzer<'tcx> {
 
     fn collect_equivalent_locals(&self, def_id: DefId, local: Local) -> HashSet<Local> {
         let graph = self.graphs.get(&def_id).unwrap();
-        graph.collect_equivalent_locals(local, true)
+        graph.collect_related_locals(local, true)
     }
 
     fn get_fn_arg2ret(&self, def_id: DefId) -> Arg2Ret {
@@ -100,6 +106,15 @@ impl<'tcx> DataflowAnalyzer<'tcx> {
         }
         let body: &Body = self.tcx.optimized_mir(def_id);
         let graph = build_dataflow_graph_from_body(def_id, body);
+        if self.debug {
+            rap_info!(
+                "Dataflow graph for {} has {} locals, {} markers and {} edges",
+                self.tcx.def_path_str(def_id),
+                graph.n_locals,
+                graph.nodes.len() - graph.n_locals,
+                graph.edges.len()
+            );
+        }
         for closure_id in graph.closures.iter() {
             self.build_graph(*closure_id);
         }

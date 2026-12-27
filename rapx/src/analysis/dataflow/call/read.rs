@@ -13,7 +13,7 @@ use crate::compat::TyKindRef as _;
 use crate::def_ids::diagnostic_api;
 use crate::util::mir_utils;
 
-use super::pointer_flow;
+use crate::analysis::dataflow::pointer_flow;
 
 /// Argument supplying the pointer read to produce the return value.
 pub(crate) fn read_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> {

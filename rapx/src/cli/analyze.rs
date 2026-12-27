@@ -53,8 +53,8 @@ pub enum AnalysisKind {
     Callgraph,
     /// generate dataflow graphs
     Dataflow {
-        /// print debug information during dataflow analysis
-        #[arg(short, long)]
+        /// print local, marker and edge counts for each function
+        #[arg(long)]
         debug: bool,
         /// render dataflow graphs as PNG images (requires Graphviz)
         #[arg(short, long)]
