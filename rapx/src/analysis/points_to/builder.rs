@@ -2,7 +2,7 @@
 use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 
 use crate::analysis::value_kind::{is_not_drop, kind};
 
@@ -16,18 +16,18 @@ use crate::limit::{MAX_DEREF_DEPTH, MAX_FIELD_DEPTH};
 pub fn from_body<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> PtsGraph {
     let body = tcx.optimized_mir(def_id);
     let mut graph = PtsGraph::new();
-    let ty_env = crate::compat::typing_env_post_analysis(tcx, def_id);
 
     for (local, local_decl) in body.local_decls.iter_enumerated() {
         let ty = local_decl.ty;
-        let need_drop = ty.needs_drop(tcx, ty_env);
-        let may_drop = !is_not_drop(tcx, ty);
+        let tracked = !is_not_drop(tcx, ty);
 
         let slot = Slot::new(local.as_usize());
-        let slot_idx = graph.ensure_slot(slot.clone(), may_drop, need_drop);
+        let Some(slot_idx) = graph.ensure_slot(slot.clone(), tracked) else {
+            break;
+        };
         graph.set_slot_kind(slot_idx, kind(ty));
 
-        register_field_slots(tcx, ty, &slot, &mut graph, 0, 0, ty_env);
+        register_field_slots(tcx, ty, &slot, &mut graph, 0, 0);
     }
 
     graph
@@ -42,7 +42,6 @@ fn register_field_slots<'tcx>(
     graph: &mut PtsGraph,
     field_depth: usize,
     deref_depth: usize,
-    ty_env: TypingEnv<'tcx>,
 ) {
     if field_depth >= MAX_FIELD_DEPTH || deref_depth >= MAX_DEREF_DEPTH {
         return;
@@ -57,20 +56,16 @@ fn register_field_slots<'tcx>(
                 graph,
                 field_depth,
                 deref_depth + 1,
-                ty_env,
             );
         }
         ty::Adt(adt_def, substs) => {
             for (field_idx, field) in adt_def.all_fields().enumerate() {
                 let field_slot = base_slot.project(field_idx);
                 let field_ty = mir_utils::field_ty(tcx, field, substs);
-                let need_drop = field_ty.needs_drop(tcx, ty_env);
-                let may_drop = if deref_depth > 0 {
-                    true
-                } else {
-                    !is_not_drop(tcx, field_ty)
+                let tracked = deref_depth > 0 || !is_not_drop(tcx, field_ty);
+                let Some(field_idx_global) = graph.ensure_slot(field_slot.clone(), tracked) else {
+                    break;
                 };
-                let field_idx_global = graph.ensure_slot(field_slot.clone(), may_drop, need_drop);
                 graph.set_slot_kind(field_idx_global, kind(field_ty));
                 register_field_slots(
                     tcx,
@@ -79,20 +74,16 @@ fn register_field_slots<'tcx>(
                     graph,
                     field_depth + 1,
                     deref_depth,
-                    ty_env,
                 );
             }
         }
         ty::Tuple(fields) => {
             for (field_idx, field_ty) in fields.iter().enumerate() {
                 let field_slot = base_slot.project(field_idx);
-                let may_drop = if deref_depth > 0 {
-                    true
-                } else {
-                    !is_not_drop(tcx, field_ty)
+                let tracked = deref_depth > 0 || !is_not_drop(tcx, field_ty);
+                let Some(field_idx_global) = graph.ensure_slot(field_slot.clone(), tracked) else {
+                    break;
                 };
-                let need_drop = field_ty.needs_drop(tcx, ty_env);
-                let field_idx_global = graph.ensure_slot(field_slot.clone(), may_drop, need_drop);
                 graph.set_slot_kind(field_idx_global, kind(field_ty));
                 register_field_slots(
                     tcx,
@@ -101,7 +92,6 @@ fn register_field_slots<'tcx>(
                     graph,
                     field_depth + 1,
                     deref_depth,
-                    ty_env,
                 );
             }
         }

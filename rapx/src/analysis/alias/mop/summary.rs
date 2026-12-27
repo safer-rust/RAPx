@@ -1,6 +1,6 @@
 use crate::analysis::{
     alias::{AliasPair, FnAliasPairs},
-    points_to::PtsGraph,
+    points_to::{PtsGraph, SlotId},
 };
 use crate::compat::FxHashSet;
 
@@ -9,8 +9,7 @@ use crate::compat::FxHashSet;
 pub(super) fn collect_aliases(graph: &PtsGraph, summary: &mut FnAliasPairs) {
     let slots: Vec<_> = graph
         .slots()
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, slot)| slot.local <= summary.arg_size())
         .collect();
     for (i, &(a, left)) in slots.iter().enumerate() {
@@ -29,31 +28,40 @@ pub(super) fn collect_aliases(graph: &PtsGraph, summary: &mut FnAliasPairs) {
     }
 }
 
-fn project(graph: &mut PtsGraph, mut idx: usize, fields: &[usize]) -> usize {
+fn project(graph: &mut PtsGraph, mut idx: SlotId, fields: &[usize]) -> Option<SlotId> {
     for &field in fields {
         let slot = graph.slots()[idx].project(field);
-        idx = graph.ensure_slot(slot, graph.may_drop(idx), graph.need_drop(idx));
+        idx = graph.ensure_slot(slot, graph.is_tracked(idx))?;
     }
-    idx
+    Some(idx)
 }
 
 /// Map position zero to the destination and subsequent positions to actual arguments.
-pub(super) fn apply_callee_summary(graph: &mut PtsGraph, summary: &FnAliasPairs, slots: &[usize]) {
+pub(super) fn apply_callee_summary(
+    graph: &mut PtsGraph,
+    summary: &FnAliasPairs,
+    slots: &[Option<SlotId>],
+) {
+    let actual = |local: usize| slots.get(local).copied().flatten();
     let sources: FxHashSet<_> = summary
         .aliases()
         .iter()
         .filter(|pair| pair.left_local() == 0)
         .map(AliasPair::right_local)
+        .filter(|&local| actual(local).is_some())
         .collect();
     for pair in summary.aliases() {
-        let (Some(&left), Some(&right)) =
-            (slots.get(pair.left_local()), slots.get(pair.right_local()))
+        let (Some(left), Some(right)) = (actual(pair.left_local()), actual(pair.right_local()))
         else {
             continue;
         };
-        let lhs = project(graph, left, pair.lhs_fields());
-        let rhs = project(graph, right, pair.rhs_fields());
-        if !graph.may_drop(lhs) || !graph.may_drop(rhs) {
+        let Some(lhs) = project(graph, left, pair.lhs_fields()) else {
+            continue;
+        };
+        let Some(rhs) = project(graph, right, pair.rhs_fields()) else {
+            continue;
+        };
+        if !graph.is_tracked(lhs) || !graph.is_tracked(rhs) {
             continue;
         }
         if pair.left_local() == 0 && sources.len() > 1 {

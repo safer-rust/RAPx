@@ -1,6 +1,9 @@
 use super::{AliasGraph, FnAliasMap, summary};
 use crate::analysis::{
-    points_to::slot::{AbstractLoc, Slot},
+    points_to::{
+        SlotId,
+        slot::{AbstractLoc, Slot},
+    },
     value_kind::{is_not_drop, kind},
 };
 use crate::compat::MirTerminatorExt as _;
@@ -67,7 +70,10 @@ impl<'tcx> AliasGraph<'tcx> {
                     };
                     let target = if by_field {
                         let slot = self.pts_graph.slots()[dest].project(field.as_usize());
-                        self.pts_graph.ensure_slot(slot, false, false)
+                        let Some(field) = self.pts_graph.ensure_slot(slot, false) else {
+                            continue;
+                        };
+                        field
                     } else {
                         dest
                     };
@@ -78,17 +84,15 @@ impl<'tcx> AliasGraph<'tcx> {
         }
     }
 
-    fn tracked_slot(&mut self, place: &Place<'tcx>) -> Option<usize> {
+    fn tracked_slot(&mut self, place: &Place<'tcx>) -> Option<SlotId> {
         let tcx = self.tcx();
         let body = tcx.optimized_mir(self.def_id());
         let ty = place.ty(&body.local_decls, tcx).ty;
-        let env = crate::compat::typing_env_post_analysis(tcx, self.def_id());
         let idx = self.pts_graph.ensure_slot(
             Slot::from_mir_place_with_deref(place),
             !is_not_drop(tcx, ty),
-            ty.needs_drop(tcx, env),
-        );
-        if !self.pts_graph.may_drop(idx) {
+        )?;
+        if !self.pts_graph.is_tracked(idx) {
             return None;
         }
         self.register_fields(place);
@@ -102,13 +106,10 @@ impl<'tcx> AliasGraph<'tcx> {
         for projection in place.projection {
             if let ProjectionElem::Field(field, ty) = projection {
                 slot.fields.push(field.as_usize());
-                let env = crate::compat::typing_env_post_analysis(tcx, self.def_id());
-                let idx = self.pts_graph.ensure_slot(
-                    slot.clone(),
-                    !is_not_drop(tcx, ty),
-                    ty.needs_drop(tcx, env),
-                );
-                if idx != 0 {
+                if let Some(idx) = self
+                    .pts_graph
+                    .ensure_slot(slot.clone(), !is_not_drop(tcx, ty))
+                {
                     self.pts_graph.set_slot_kind(idx, kind(ty));
                 }
             }
@@ -138,30 +139,35 @@ impl<'tcx> AliasGraph<'tcx> {
         if let Some(id) = target {
             super::traversal::ensure_fn_aliases_cached(tcx, id, summaries, active);
         }
-        let ret = self
+        let Some(ret) = self
             .pts_graph
-            .ensure_slot(Slot::new(destination.local.as_usize()), false, false);
+            .ensure_slot(Slot::new(destination.local.as_usize()), false)
+        else {
+            return;
+        };
         self.register_fields(destination);
         let projected = Slot::from_mir_place(destination);
         let is_return = projected.local == 0 && projected.fields.is_empty();
-        let mut slots = vec![ret];
-        let mut tracked = usize::from(self.pts_graph.may_drop(ret));
+        let mut slots = vec![Some(ret)];
         for arg in args {
             match &arg.node {
                 Operand::Copy(p) | Operand::Move(p) => {
-                    let idx =
-                        self.pts_graph
-                            .ensure_slot(Slot::new(p.local.as_usize()), false, false);
+                    let idx = self
+                        .pts_graph
+                        .ensure_slot(Slot::new(p.local.as_usize()), false);
                     self.register_fields(p);
-                    tracked += usize::from(self.pts_graph.may_drop(idx));
                     slots.push(idx);
                 }
-                Operand::Constant(_) => slots.push(0),
-                Operand::RuntimeChecks(_) => {}
+                Operand::Constant(_) | Operand::RuntimeChecks(_) => slots.push(None),
             }
         }
+        let tracked = slots
+            .iter()
+            .flatten()
+            .filter(|&&id| self.pts_graph.is_tracked(id))
+            .count();
         if tracked <= 1 {
-            if !is_return && self.pts_graph.may_drop(ret) {
+            if !is_return && self.pts_graph.is_tracked(ret) {
                 self.pts_graph.reset_partition(ret);
             }
             return;
