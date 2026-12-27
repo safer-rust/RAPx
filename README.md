@@ -1,6 +1,7 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/logo.png" alt="RAPx" width="44%" align="middle">
-  <img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/feature.png" alt="RAPx features" width="40%" align="middle">
+<p align="left">
+  <img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/logo.png" alt="RAPx" width="38%" align="middle">
+  &emsp;&emsp;&emsp;
+  <img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/engine.png" alt="RAPx engine" width="38%" align="middle">
 </p>
 
 RAPx (Rust Agentic Programming eXtensions) is a framework that empowers coding agents with Rust-specific program analysis, safety verification, and automated code reasoning capabilities.
