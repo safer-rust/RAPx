@@ -108,7 +108,7 @@ pub(crate) fn instance_def_id<'tcx>(
                     None
                 }
             }
-            _ => todo!(),
+            _ => None,
         },
         #[allow(unreachable_patterns)]
         _ => None,
@@ -116,18 +116,29 @@ pub(crate) fn instance_def_id<'tcx>(
     (def_id, is_virtual)
 }
 
-/// Enumerate all impl overrides of a trait method without callsite filtering.
-pub(crate) fn all_trait_impl_methods(tcx: TyCtxt<'_>, method_def_id: DefId) -> Vec<DefId> {
-    let mut candidates = Vec::new();
-    if let Some(trait_def_id) = tcx.trait_of_assoc(method_def_id) {
-        for impl_id in tcx.all_impls(trait_def_id) {
-            let impl_map = tcx.impl_item_implementor_ids(impl_id);
-            if let Some(candidate_def_id) = impl_map.get(&method_def_id) {
-                candidates.push(*candidate_def_id);
-            }
-        }
+/// Filter positive impls by trait arguments without requiring MIR for their methods.
+/// Virtual dispatch supplies a trait object in place of the concrete receiver.
+pub(crate) fn matching_trait_impls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_id: DefId,
+    args: GenericArgsRef<'tcx>,
+    is_virtual: bool,
+) -> Option<impl Iterator<Item = DefId> + 'tcx> {
+    let count = tcx.generics_of(trait_id).count();
+    if args.len() < count {
+        return None;
     }
-    candidates
+    let skip = usize::from(is_virtual);
+    let requested = tcx.mk_args_from_iter(args.iter().take(count).skip(skip));
+    let reject = DeepRejectCtxt::relate_infer_infer(tcx);
+    Some(tcx.all_impls(trait_id).filter(move |&impl_id| {
+        if tcx.impl_polarity(impl_id) != ImplPolarity::Positive {
+            return false;
+        }
+        let implemented = tcx.impl_trait_ref(impl_id).skip_binder();
+        let available = tcx.mk_args_from_iter(implemented.args.iter().skip(skip));
+        reject.args_may_unify(requested, available)
+    }))
 }
 
 /// An impl method or a trait default method, instantiated when an impl is known.
@@ -160,26 +171,8 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
     }
     let trait_arg_count = tcx.generics_of(trait_id).count();
     let args = args.skip_binder();
-    if args.len() < trait_arg_count {
-        return None;
-    }
-    let requested = tcx.mk_args_from_iter(
-        args.iter()
-            .take(trait_arg_count)
-            .skip(usize::from(is_virtual)),
-    );
-    let reject = DeepRejectCtxt::relate_infer_infer(tcx);
     let mut candidates = Vec::new();
-    for impl_id in tcx.all_impls(trait_id) {
-        if tcx.impl_polarity(impl_id) != ImplPolarity::Positive {
-            continue;
-        }
-        let implemented = tcx.impl_trait_ref(impl_id).skip_binder();
-        let available =
-            tcx.mk_args_from_iter(implemented.args.iter().skip(usize::from(is_virtual)));
-        if !reject.args_may_unify(requested, available) {
-            continue;
-        }
+    for impl_id in matching_trait_impls(tcx, trait_id, args, is_virtual)? {
         let target = if let Some(&def_id) = tcx.impl_item_implementor_ids(impl_id).get(&method) {
             TraitCallTarget {
                 def_id,
@@ -190,6 +183,7 @@ pub(crate) fn possible_trait_impl_methods<'tcx>(
             if !tcx.is_mir_available(method) {
                 return None;
             }
+            let implemented = tcx.impl_trait_ref(impl_id).skip_binder();
             let method_args = tcx.mk_args_from_iter(
                 implemented
                     .args

@@ -1,7 +1,19 @@
-pub mod default;
-pub mod visitor;
+//! Call graphs over local MIR bodies and their statically identifiable callees.
+pub mod builder;
+pub mod graph;
+mod query;
+mod resolve;
 
-use crate::Analysis;
+pub use builder::CallGraphAnalyzer;
+pub use graph::{CallGraph, CallMap};
+
+// Preserve the original import paths.
+pub mod default {
+    pub use super::{CallGraph, CallGraphAnalyzer, CallMap};
+}
+pub use builder as visitor;
+
+use crate::analysis::Analysis;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use std::{collections::HashMap, fmt};
@@ -34,35 +46,4 @@ pub trait CallGraphAnalysis: Analysis {
     fn get_fn_calls(&self) -> FnCallMap;
 }
 
-/// Query just the static edges reachable from one function. The caller selects
-/// the MIR flavor (runtime or CTFE) and which bodies are available for replay.
-/// A cycle must traverse at least one edge. A cycle below the root is not enough.
-pub(crate) fn has_static_cycle<'tcx>(
-    root: DefId,
-    mut body_of: impl FnMut(DefId) -> Option<&'tcx rustc_middle::mir::Body<'tcx>>,
-) -> bool {
-    use crate::compat::{FxHashSet, MirTerminatorExt as _};
-    use rustc_middle::mir::TerminatorKind;
-
-    let mut seen = FxHashSet::default();
-    let mut work = vec![root];
-    seen.insert(root);
-    while let Some(id) = work.pop() {
-        let Some(body) = body_of(id) else { continue };
-        for block in body.basic_blocks.iter() {
-            let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
-                continue;
-            };
-            let Some((callee, _)) = func.const_fn_def() else {
-                continue;
-            };
-            if callee == root {
-                return true;
-            }
-            if seen.insert(callee) {
-                work.push(callee);
-            }
-        }
-    }
-    false
-}
+pub(crate) use query::has_static_cycle;

@@ -52,7 +52,7 @@ use analysis::{
     Analysis,
     alias::{AliasAnalysis, FnAliasMapWrapper, mop::AliasAnalyzer},
     api_dependency::ApiDependencyAnalyzer,
-    callgraph::{CallGraphAnalysis, FnCallDisplay, default::CallGraphAnalyzer},
+    callgraph::CallGraphAnalyzer,
     dataflow::{Arg2RetMapWrapper, DataflowAnalysis, default::DataflowAnalyzer},
     heap_ownership::{
         HeapOwnershipAnalysis, HeapOwnershipResultMapWrapper, default::HeapOwnershipAnalyzer,
@@ -203,14 +203,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             AnalysisKind::Callgraph => {
                 let mut analyzer = CallGraphAnalyzer::new(tcx);
                 analyzer.run();
-                let callgraph = analyzer.get_fn_calls();
-                rap_info!(
-                    "{}",
-                    FnCallDisplay {
-                        fn_calls: &callgraph,
-                        tcx
-                    }
-                );
+                rap_info!("{}", analyzer.graph);
             }
             &AnalysisKind::Dataflow { debug, draw } => {
                 let mut analyzer = DataflowAnalyzer::new(tcx, debug).with_draw(draw);
