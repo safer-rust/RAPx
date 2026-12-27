@@ -3,6 +3,10 @@ RAPx (Rust Agentic Programming eXtensions) is a framework that empowers coding a
 
 [![license: MPL 2.0](https://img.shields.io/badge/license-MPL%202.0-brightgreen)](./LICENSE-MPL) [![crates.io](https://img.shields.io/badge/crates.io-latest-orange)](https://crates.io/crates/rapx) [![docs.rs](https://img.shields.io/badge/docs-docs.rs-blue)](https://docs.rs/rapx)
 
+## Demo
+
+<p align="center"><img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/demo.gif" alt="RAPx demo" width="100%"></p>
+
 ## Features
 
 <p align="center"><img src="https://raw.githubusercontent.com/safer-rust/RAPx/main/feature.png" alt="RAPx features" width="80%"></p>
