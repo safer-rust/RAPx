@@ -73,7 +73,8 @@ impl PropertyChecker {
         let shares = vm_state.ownership_share(&value, owner.did());
         if PtrFrom::check(shares, || {
             query.callee.is_some_and(|did| {
-                crate::analysis::alias::hazard::reconstructed_owner(vm_state.tcx, did).is_some()
+                crate::analysis::dataflow::pointer_effect::reconstructed_owner(vm_state.tcx, did)
+                    .is_some()
             })
         }) {
             CheckResult::ProvedByRule
@@ -148,7 +149,8 @@ impl PropertyChecker {
             })
             .and_then(mir_utils::operand_mir_place);
         let owning_invariant_field = arg_place.and_then(|arg_place| {
-            let tree = crate::analysis::alias::tree::AliasTree::build(vm_state.tcx, query.caller);
+            let tree =
+                crate::analysis::dataflow::alias_tree::AliasTree::build(vm_state.tcx, query.caller);
             let (root, fields) = tree.resolve_local_to_root(arg_place.local);
             let field = fields.first().copied().or_else(|| {
                 arg_place
@@ -215,7 +217,7 @@ impl PropertyChecker {
         // same allocation — a double free. The reconstructed owner (the call's
         // destination) is not a violation, so exclude it.
         let dest_local = query.destination;
-        let live = crate::analysis::alias::hazard::live_locals_at(
+        let live = crate::analysis::dataflow::liveness::live_locals_at(
             vm_state.tcx,
             query.caller,
             query.block,

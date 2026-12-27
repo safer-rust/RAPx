@@ -10,7 +10,6 @@ use rustc_middle::{
     ty::TyCtxt,
 };
 
-use crate::analysis::alias::hazard::{self, SliceUse, SliceWriteOverlap};
 use crate::analysis::dataflow::{call_read, mir_effects};
 use crate::analysis::path::{
     PathTree,
@@ -18,6 +17,7 @@ use crate::analysis::path::{
 };
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
 use crate::def_ids;
+use crate::proof::alias::slice::{self, SliceUse, SliceWriteOverlap};
 use crate::proof::{
     checker::PropertyChecker,
     replay::{CachedGoal, ProofGoal},
@@ -435,7 +435,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let Some(destination) = checkpoint.destination.filter(|_| {
             checkpoint.kind == CheckpointKind::UnsafeCall
                 && checkpoint.stmt_index == body.basic_blocks[checkpoint.block].statements.len()
-                && hazard::is_raw_slice_call(self.tcx, body, checkpoint.block)
+                && slice::is_raw_slice_call(self.tcx, body, checkpoint.block)
         }) else {
             return CheckResult::ProvedByRule;
         };
@@ -476,7 +476,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 continue;
             }
             let mut uses = Vec::new();
-            for (site, overlap) in hazard::slice_write_candidates(
+            for (site, overlap) in slice::slice_write_candidates(
                 self.tcx,
                 caller,
                 body,

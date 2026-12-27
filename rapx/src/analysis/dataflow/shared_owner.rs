@@ -30,7 +30,7 @@ pub(crate) fn has_raw_owner_reconstruction(tcx: TyCtxt<'_>, owner: DefId) -> boo
     tcx.inherent_impls(owner).iter().any(|impl_id| {
         tcx.associated_item_def_ids(*impl_id).iter().any(|item| {
             matches!(tcx.def_kind(*item), DefKind::Fn | DefKind::AssocFn)
-                && crate::analysis::alias::hazard::reconstructed_owner(tcx, *item)
+                && super::pointer_effect::reconstructed_owner(tcx, *item)
                     .is_some_and(|(_, reconstructed)| reconstructed == owner)
         })
     })

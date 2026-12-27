@@ -50,7 +50,7 @@ use crate::{
 };
 use analysis::{
     Analysis,
-    alias::{AliasAnalysis, FnAliasMapWrapper, default::AliasAnalyzer},
+    alias::{AliasAnalysis, FnAliasMapWrapper, mop::AliasAnalyzer},
     api_dependency::ApiDependencyAnalyzer,
     callgraph::{CallGraphAnalysis, FnCallDisplay, default::CallGraphAnalyzer},
     dataflow::{Arg2RetMapWrapper, DataflowAnalysis, default::DataflowAnalyzer},

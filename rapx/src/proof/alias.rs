@@ -3,11 +3,21 @@
 //! Trace a pointer's allocation back to its source, then check whether a
 //! reference view, ownership transfer, read, or copy violates Alias.
 
+mod access;
+mod encapsulation;
+mod hazard;
+mod ownership;
 mod read_memory;
+pub(crate) mod slice;
 
-use crate::analysis::alias::FieldOrigin;
-use crate::analysis::alias::hazard::{self as alias_hazard, AliasProducer, HazardKind};
+use crate::analysis::dataflow::pointer_effect::{AliasProducer, HazardKind};
 use crate::analysis::dataflow::pointer_flow;
+use crate::analysis::dataflow::{
+    alias_tree::AliasTree,
+    escape, liveness,
+    origin::{self, FieldOrigin},
+    pointer_effect,
+};
 use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -187,7 +197,7 @@ fn flow_xor_violation<'tcx>(
 ) -> Option<VmAliasResult> {
     let origin_arg = query.args.get(source_arg)?;
     let statement = query.callee.is_none().then_some(query.stmt_index);
-    let origin_place = alias_hazard::operand_mir_place(origin_arg)?;
+    let origin_place = mir_utils::operand_mir_place(origin_arg)?;
     let origin_local = origin_place.local;
     let origin_alloc = origin_val.provenance_alloc_id()?;
     let new = ReferenceView {
@@ -195,7 +205,7 @@ fn flow_xor_violation<'tcx>(
         access,
     };
     let forwarded = forwarded_raw_input(vm_state, origin_val);
-    let live = alias_hazard::live_locals_at(
+    let live = liveness::live_locals_at(
         vm_state.tcx,
         query.caller,
         query.block,
@@ -259,7 +269,7 @@ fn flow_xor_violation<'tcx>(
                 derived_from_live: &|| vm_state.alloc_derives_from(origin_alloc, prov.alloc_id),
                 inactive_parent: &|| {
                     origin_place.as_local().is_some()
-                        && alias_hazard::inactive_parent_reborrow(
+                        && hazard::inactive_parent_reborrow(
                             vm_state.tcx,
                             query.caller,
                             query.block,
@@ -404,12 +414,12 @@ fn escaped_parameter_origin<'tcx>(
     query: &QueryContext<'tcx>,
     origin_arg: &Operand<'tcx>,
 ) -> Option<(usize, Vec<usize>)> {
-    if !alias_hazard::destination_flows_to_return(vm_state.tcx, query.caller, query.destination) {
+    if !escape::destination_flows_to_return(vm_state.tcx, query.caller, query.destination) {
         return None;
     }
     let origin = mir_utils::operand_mir_place(origin_arg)?;
-    let (root, fields) = crate::analysis::alias::tree::AliasTree::build(vm_state.tcx, query.caller)
-        .resolve_local_to_root(origin.local);
+    let (root, fields) =
+        AliasTree::build(vm_state.tcx, query.caller).resolve_local_to_root(origin.local);
     (root >= 1 && root <= vm_state.frame_body().arg_count).then_some((root, fields))
 }
 
@@ -468,13 +478,13 @@ fn check_alias_exclusivity<'tcx>(
             let origin_val = vm_state.value_of_operand(origin_arg);
             // Step 4 (forward check): while the produced view is live, a later
             // raw access through the same origin violates shared-XOR-mutable.
-            if let Some(origin_place) = alias_hazard::operand_place(origin_arg) {
+            if let Some(origin_place) = mir_utils::operand_place(origin_arg) {
                 let kind = if query.is_mut_ref {
                     HazardKind::UniqueView
                 } else {
                     HazardKind::SharedView
                 };
-                if let Some(reason) = alias_hazard::local_hazard_violation(
+                if let Some(reason) = hazard::local_hazard_violation(
                     vm_state.tcx,
                     query.caller,
                     query.block,
@@ -565,11 +575,9 @@ fn check_alias_exclusivity<'tcx>(
                     {
                         if !fields.is_empty() {
                             let resolved = PlaceKey::from_origin(root, fields);
-                            if let Some(sfo) = alias_hazard::self_field_origin(
-                                vm_state.tcx,
-                                query.caller,
-                                &resolved,
-                            ) {
+                            if let Some(sfo) =
+                                origin::self_field_origin(vm_state.tcx, query.caller, &resolved)
+                            {
                                 // A caller that already declares an `Alias`
                                 // precondition (e.g. `Ptr2Ref`) relies on its
                                 // caller rather than field encapsulation, so the
@@ -619,7 +627,7 @@ fn check_alias_exclusivity<'tcx>(
                     if origin_alias_hazard_accepted(vm_state, &origin_val) {
                         return VmAliasResult::Proved;
                     }
-                    let escapes = alias_hazard::destination_flows_to_return(
+                    let escapes = escape::destination_flows_to_return(
                         vm_state.tcx,
                         query.caller,
                         query.destination,
@@ -671,7 +679,7 @@ fn check_alias_exclusivity<'tcx>(
                 // Field escape hazards remain checkable without a resolved allocation.
                 if let Some((root, fields)) = escaped_parameter_origin(vm_state, query, origin_arg)
                     && !fields.is_empty()
-                    && let Some(field) = alias_hazard::self_field_origin(
+                    && let Some(field) = origin::self_field_origin(
                         vm_state.tcx,
                         query.caller,
                         &PlaceKey::from_origin(root, fields),
@@ -694,10 +702,9 @@ fn check_alias_exclusivity<'tcx>(
             // struct field and that field is a shared reference, the view is safe.
             let tcx = vm_state.tcx;
             let caller = query.caller;
-            let arg_place =
-                alias_hazard::operand_mir_place(origin_arg).map(PlaceKey::from_mir_place);
+            let arg_place = mir_utils::operand_mir_place(origin_arg).map(PlaceKey::from_mir_place);
             if let Some(mir_place) = arg_place {
-                let tree = crate::analysis::alias::tree::AliasTree::build(tcx, caller);
+                let tree = AliasTree::build(tcx, caller);
                 let local = mir_place.local().unwrap_or(Local::from_usize(1));
                 let (root, fields) = tree.resolve_local_to_root(local);
                 if !fields.is_empty() {
@@ -716,7 +723,7 @@ fn check_alias_exclusivity<'tcx>(
                         }
                     }
                     let resolved = PlaceKey::from_origin(root, fields);
-                    let sfo = alias_hazard::self_field_origin(tcx, caller, &resolved);
+                    let sfo = origin::self_field_origin(tcx, caller, &resolved);
                     if let Some(sfo) = sfo
                         && let Some(is_shared) = is_self_field_shared_ref(tcx, caller, &sfo)
                         && is_shared
@@ -749,7 +756,7 @@ fn check_alias_exclusivity<'tcx>(
         return VmAliasResult::Proved;
     }
 
-    let Some(producer) = alias_hazard::alias_producer(vm_state.tcx, callee) else {
+    let Some(producer) = pointer_effect::alias_producer(vm_state.tcx, callee) else {
         return VmAliasResult::Unknown;
     };
 
@@ -815,7 +822,7 @@ fn check_nonnull_shared_return<'tcx>(
         return None;
     }
     let tcx = vm_state.tcx;
-    let path = alias_hazard::destination_return_path(tcx, query.caller, query.destination)?;
+    let path = escape::destination_return_path(tcx, query.caller, query.destination)?;
     let required = crate::vm::liveness::fn_return_region_at(tcx, query.caller, &path)?;
     let source_region = vm_state.alloc(id).liveness?;
     if !crate::vm::liveness::region_outlives(tcx, query.caller, source_region, required) {
@@ -865,7 +872,7 @@ fn check_view_alias<'tcx>(
     // gives the result length. Other APIs may use it for unrelated data.
     let view_size = destination.and_then(|dest| {
         reference_byte_size(vm_state, vm_state.frame_body().local_decls[dest].ty, || {
-            if !alias_hazard::is_raw_slice_call(tcx, vm_state.frame_body(), call_block) {
+            if !slice::is_raw_slice_call(tcx, vm_state.frame_body(), call_block) {
                 return None;
             }
             len_arg.map(|op| vm_state.value_of_operand(op).z3_term)
@@ -889,7 +896,7 @@ fn check_view_alias<'tcx>(
         return result;
     }
 
-    let origin_place = alias_hazard::operand_place(origin_arg).unwrap_or_else(|| {
+    let origin_place = mir_utils::operand_place(origin_arg).unwrap_or_else(|| {
         PlaceKey::from_origin(
             mir_utils::extract_local(origin_arg)
                 .map(|l| l.as_usize())
@@ -908,7 +915,7 @@ fn check_view_alias<'tcx>(
 
     // Also try to extract field projections from the query arg's MIR place.
     // If the arg directly references a struct field (e.g., `(*_1).0`), capture it.
-    let mir_place_from_arg = alias_hazard::operand_mir_place(origin_arg);
+    let mir_place_from_arg = mir_utils::operand_mir_place(origin_arg);
     if let Some(place) = mir_place_from_arg
         && !place.projection.is_empty()
         && place.local == Local::from_usize(1)
@@ -945,12 +952,8 @@ fn check_view_alias<'tcx>(
             _ => {}
         }
         if origin.is_owned() {
-            let check = alias_hazard::alias_proved_for_param_local(
-                tcx,
-                caller,
-                origin.local.as_usize(),
-                kind,
-            );
+            let check =
+                hazard::alias_proved_for_param_local(tcx, caller, origin.local.as_usize(), kind);
             // Skip the early Safe return for Vec/CString (reallocatable) types,
             // so MIR-level hazard scanning can detect reallocation hazards.
             let is_reallocatable = match &origin.kind {
@@ -959,15 +962,15 @@ fn check_view_alias<'tcx>(
                 }
                 _ => false,
             };
-            if matches!(check, alias_hazard::HazardCheck::Safe(_)) && !is_reallocatable {
+            if matches!(check, hazard::HazardCheck::Safe(_)) && !is_reallocatable {
                 return VmAliasResult::Proved;
             }
         }
     }
 
-    let view_len_place = len_arg.and_then(alias_hazard::operand_place);
+    let view_len_place = len_arg.and_then(mir_utils::operand_place);
 
-    if let Some(reason) = alias_hazard::local_hazard_violation(
+    if let Some(reason) = hazard::local_hazard_violation(
         tcx,
         caller,
         call_block,
@@ -979,40 +982,36 @@ fn check_view_alias<'tcx>(
         return VmAliasResult::Failed(reason);
     }
 
-    let origin_pk = alias_hazard::resolve_param_origin(tcx, caller, &origin_place);
+    let origin_pk = origin::resolve_param_origin(tcx, caller, &origin_place);
     if let Some(local_index) = origin_pk {
-        if let alias_hazard::HazardCheck::Safe(_) =
-            alias_hazard::alias_proved_for_param_local(tcx, caller, local_index, kind)
+        if let hazard::HazardCheck::Safe(_) =
+            hazard::alias_proved_for_param_local(tcx, caller, local_index, kind)
         {
             return VmAliasResult::Proved;
         }
     }
 
-    let dest_escapes = alias_hazard::destination_flows_to_return(tcx, caller, destination);
+    let dest_escapes = escape::destination_flows_to_return(tcx, caller, destination);
     if dest_escapes {
         let field_origin =
             resolve_escaped_field_origin(tcx, caller, &resolved_origin, &origin_place, query);
         if let Some(sfo) = field_origin {
             return check_escaped_field(tcx, caller, &sfo, kind);
         }
-        let any_field = alias_hazard::any_struct_field_origin(tcx, caller, &resolved_origin)
-            .or_else(|| alias_hazard::any_struct_field_origin(tcx, caller, &origin_place));
+        let any_field = origin::any_struct_field_origin(tcx, caller, &resolved_origin)
+            .or_else(|| origin::any_struct_field_origin(tcx, caller, &origin_place));
         if let Some(sfo) = any_field {
             return check_escaped_field(tcx, caller, &sfo, kind);
         }
         if let Some(reason) =
-            alias_hazard::private_fn_callsite_delegation(tcx, caller, &origin_place, kind)
+            hazard::private_fn_callsite_delegation(tcx, caller, &origin_place, kind)
         {
             return VmAliasResult::Failed(reason);
         }
         if kind == HazardKind::SharedView {
-            let param_origin = alias_hazard::resolve_param_origin(tcx, caller, &origin_place);
+            let param_origin = origin::resolve_param_origin(tcx, caller, &origin_place);
             if let Some(local) = param_origin
-                && alias_hazard::is_origin_a_reference(
-                    tcx,
-                    caller,
-                    &PlaceKey::from_origin(local, vec![]),
-                )
+                && origin::is_origin_a_reference(tcx, caller, &PlaceKey::from_origin(local, vec![]))
             {
                 // The returned reference must not claim a region that outlives
                 // the source reference's region: a shared view re-borrowed from
@@ -1069,7 +1068,7 @@ fn view_escape_region_violation(
     destination: Option<Local>,
     local: usize,
 ) -> Option<String> {
-    if !alias_hazard::destination_flows_to_return(tcx, caller, destination) {
+    if !escape::destination_flows_to_return(tcx, caller, destination) {
         return None;
     }
     escape_region_violation(tcx, caller, destination, local)
@@ -1094,7 +1093,7 @@ fn escape_region_violation(
         })?;
     // Compare with the region of the returned reference the view flows into,
     // which may be stored in a tuple, an array or an ADT.
-    let path = alias_hazard::destination_return_path(tcx, caller, destination).unwrap_or_default();
+    let path = escape::destination_return_path(tcx, caller, destination).unwrap_or_default();
     let ret_region = crate::vm::liveness::fn_return_region_at(tcx, caller, &path)?;
     if !crate::vm::liveness::region_outlives(tcx, caller, src_region, ret_region) {
         return Some(format!(
@@ -1207,7 +1206,7 @@ fn check_escaped_field(
     sfo: &FieldOrigin,
     kind: HazardKind,
 ) -> VmAliasResult {
-    if let Some(reason) = alias_hazard::escaped_self_field_violation(tcx, caller, sfo) {
+    if let Some(reason) = encapsulation::escaped_self_field_violation(tcx, caller, sfo) {
         return VmAliasResult::Failed(reason);
     }
     if kind == HazardKind::UniqueView {
@@ -1226,8 +1225,8 @@ fn resolve_escaped_field_origin<'tcx>(
     origin_place: &PlaceKey,
     query: &QueryContext<'tcx>,
 ) -> Option<FieldOrigin> {
-    alias_hazard::self_field_origin(tcx, caller, resolved_origin)
-        .or_else(|| alias_hazard::self_field_origin(tcx, caller, origin_place))
+    origin::self_field_origin(tcx, caller, resolved_origin)
+        .or_else(|| origin::self_field_origin(tcx, caller, origin_place))
         .or_else(|| find_struct_field_origin_for_param(tcx, caller, query))
 }
 
@@ -1240,7 +1239,7 @@ fn resolve_origin_place_mir(
     let Some(local) = place.local() else {
         return place.clone();
     };
-    let tree = crate::analysis::alias::tree::AliasTree::build(tcx, caller);
+    let tree = AliasTree::build(tcx, caller);
     let (root_local, mut root_fields) = tree.resolve_local_to_root(local);
 
     if root_local == local.as_usize() && root_fields.is_empty() && !place.fields.is_empty() {
@@ -1271,7 +1270,7 @@ fn self_adt<'tcx>(
         rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner,
         _ => return None,
     };
-    crate::analysis::alias::adt_from_ty(inner)
+    origin::adt_from_ty(inner)
 }
 
 fn check_ownership_transfer_alias<'tcx>(
@@ -1282,9 +1281,9 @@ fn check_ownership_transfer_alias<'tcx>(
     let origin = query
         .args
         .get(source_arg)
-        .and_then(alias_hazard::operand_place);
+        .and_then(mir_utils::operand_place);
     let observation = origin.as_ref().and_then(|place| {
-        alias_hazard::ownership_transfer_observation(
+        ownership::ownership_transfer_observation(
             vm_state.tcx,
             query.caller,
             query.block,
@@ -1340,7 +1339,7 @@ fn read_effect<'tcx>(
         return ReadEffect::Unknown;
     }
 
-    if alias_hazard::destination_flows_to_return(tcx, query.caller, query.destination) {
+    if escape::destination_flows_to_return(tcx, query.caller, query.destination) {
         ReadEffect::Returned
     } else {
         ReadEffect::Local

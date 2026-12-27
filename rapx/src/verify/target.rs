@@ -5,7 +5,7 @@
 //! obligations from unsafe trait implementations.
 
 use crate::analysis::Analysis;
-use crate::analysis::alias::hazard::{AliasProducer, HazardKind, alias_producer};
+use crate::analysis::dataflow::pointer_effect::{AliasProducer, HazardKind, alias_producer};
 use crate::analysis::dataflow::{
     call_summary::{CallEffect, VerifierCallSemantics, effects},
     call_write, pointer_copy,

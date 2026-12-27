@@ -131,7 +131,9 @@ pub(super) fn exec_call<'tcx>(
     if let Some((source, owner)) = callee.and_then(|id| {
         crate::def_ids::other_api::box_raw_reconstruction(state.tcx, id)
             .map(|owner| (0, owner))
-            .or_else(|| crate::analysis::alias::hazard::reconstructed_owner(state.tcx, id))
+            .or_else(|| {
+                crate::analysis::dataflow::pointer_effect::reconstructed_owner(state.tcx, id)
+            })
     }) {
         state.consume_ownership_share(arg_values.get(source), owner, false);
     }

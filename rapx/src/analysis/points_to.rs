@@ -1,25 +1,9 @@
-//! Unified points-to and value-flow graph.
+//! Points-to and value-flow graph for path-sensitive alias analysis.
 //!
-//! The [`PtsGraph`] provides a path-sensitive points-to representation
-//! used by both the MoP alias analysis, SafeDrop, and the verify/SMT pipeline.
-//! It records pointer-to-source relationships together with value-copy tracking
-//! and union-find alias partitions.
-//!
-//! # Slot registration
-//! [`builder::from_body`] pre-registers all MIR locals and their type-determined
-//! field slots up to configurable depth limits.
-//!
-//! # PlaceKey adapters
-//! `PtsGraph` exposes PlaceKey-oriented methods (`insert_place_edge`,
-//! `get_place_source`, `resolve_place`, `place_edges`) for consumers in the
-//! verify pipeline that work with `crate::util::def_use::PlaceKey` rather
-//! than [`slot::Slot`].
-//!
-//! # Edge sources
-//! * `Rvalue::Ref`     — `&_x`  / `&mut _x`   → `_x`
-//! * `Rvalue::RawPtr`  — `&raw const/mut _x`  → `_x`
-//! * `ptr::add/sub/offset` / `as_ptr` / `into_raw` / `cast` / `from_raw_parts`
-//!   / NonNull constructors / ownership reconstruction — return → arg 0
+//! [`builder::from_body`] registers slots for MIR locals and their fields.
+//! [`PtsGraph::pts`] follows value-flow edges to collect pointees.
+//! [`PtsGraph::may_alias`] also checks the alias partition and alternative
+//! sources of call results.
 
 pub mod builder;
 // Preserve the public `points_to::graph` path.
@@ -32,7 +16,7 @@ use std::collections::VecDeque;
 
 use self::slot::{AbstractLoc, Slot};
 
-use crate::analysis::alias::default::types::ValueKind;
+use crate::analysis::value_kind::ValueKind;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::limit::MAX_VALUES_PER_PATH;
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
@@ -83,6 +67,10 @@ impl PtsGraph {
             alias_parent: Vec::new(),
             may_hold: FxHashSet::default(),
         }
+    }
+
+    pub(crate) fn slots(&self) -> &[Slot] {
+        &self.slots
     }
 
     pub fn slot_count(&self) -> usize {
@@ -207,11 +195,8 @@ impl PtsGraph {
         }
     }
 
-    /// Merge equivalence: the two slots may hold the same pointer.
-    /// Both inherit the union of each other's points-to set.
-    /// This is used for inter-procedural aliasing and branch join points.
-    /// Also propagates to father slots so SafeDrop can detect aliasing
-    /// through the base local (e.g. `_v.0` alias `ptr` → `_v` alias `s`).
+    /// Merge the slots' points-to sets and alias partitions, propagating
+    /// field aliases one level up unless a dereference separates them.
     pub fn merge_equivalence(&mut self, a_idx: usize, b_idx: usize) {
         if a_idx == b_idx {
             return;
@@ -229,8 +214,6 @@ impl PtsGraph {
         // Merge alias partitions
         self.alias_union(a_idx, b_idx);
 
-        // Propagate one level upward so SafeDrop's value-level queries
-        // can find field-level aliases (e.g. _b2.0 aliases p → _b2 aliases p).
         self.propagate_to_father(a_idx, b_idx);
     }
 
@@ -348,158 +331,6 @@ impl PtsGraph {
         }
         let ptb = self.pts(b_idx);
         pta.intersection(&ptb).next().is_some()
-    }
-
-    // ── Inter-procedural ───────────────────────────────────────────
-
-    /// Apply callee's FnAliasPairs to the graph at a call site.
-    /// `callee_arg_slots`: [ret_dest_idx, arg₀_idx, arg₁_idx, ...]
-    pub fn apply_callee_summary(
-        &mut self,
-        callee_pairs: &crate::analysis::alias::FnAliasPairs,
-        callee_arg_slots: &[usize],
-    ) {
-        let ret_sources: FxHashSet<usize> = callee_pairs
-            .aliases()
-            .iter()
-            .filter(|alias| alias.left_local() == 0)
-            .map(|alias| alias.right_local())
-            .collect();
-        for alias in callee_pairs.aliases() {
-            let left_idx = alias.left_local();
-            let right_idx = alias.right_local();
-
-            if left_idx >= callee_arg_slots.len() || right_idx >= callee_arg_slots.len() {
-                continue;
-            }
-
-            let mut lv = callee_arg_slots[left_idx];
-            let mut rv = callee_arg_slots[right_idx];
-
-            for &field_idx in alias.lhs_fields() {
-                let field_slot = self.slots[lv].project(field_idx);
-                if let Some(idx) = self.slot_index.get(&field_slot) {
-                    lv = *idx;
-                } else {
-                    let idx = self.ensure_slot(field_slot, self.may_drop[lv], self.need_drop[lv]);
-                    lv = idx;
-                }
-            }
-            for &field_idx in alias.rhs_fields() {
-                let field_slot = self.slots[rv].project(field_idx);
-                if let Some(idx) = self.slot_index.get(&field_slot) {
-                    rv = *idx;
-                } else {
-                    let idx = self.ensure_slot(field_slot, self.may_drop[rv], self.need_drop[rv]);
-                    rv = idx;
-                }
-            }
-
-            if !self.may_drop(lv) || !self.may_drop(rv) {
-                continue;
-            }
-            if left_idx == 0 && ret_sources.len() > 1 {
-                self.hold(lv, rv);
-            } else {
-                self.merge_equivalence(lv, rv);
-            }
-        }
-    }
-
-    // ── FnAliasPairs extraction ────────────────────────────────────
-
-    /// Compute field-sensitive alias pairs among args (1..=arg_count) + return
-    /// value (0).  For each pair, checks `may_alias()` and if true, emits an
-    /// `AliasPair` with the truncated single-level field paths.
-    pub fn fn_alias_pairs(&self, arg_count: usize) -> crate::analysis::alias::FnAliasPairs {
-        let mut pairs = crate::analysis::alias::FnAliasPairs::new(arg_count);
-
-        let local_ids: Vec<usize> = (0..=arg_count).collect();
-
-        // Map each local -> its base slot index (the slot with empty fields).
-        let mut local_to_base_slot: FxHashMap<usize, usize> = FxHashMap::default();
-        for (slot_idx, s) in self.slots.iter().enumerate() {
-            if s.fields.is_empty() && s.local <= arg_count {
-                local_to_base_slot.entry(s.local).or_insert(slot_idx);
-            }
-        }
-
-        // Base-level alias check.
-        for i in 0..local_ids.len() {
-            for j in (i + 1)..local_ids.len() {
-                let li = local_ids[i];
-                let lj = local_ids[j];
-                let Some(&slot_i) = local_to_base_slot.get(&li) else {
-                    continue;
-                };
-                let Some(&slot_j) = local_to_base_slot.get(&lj) else {
-                    continue;
-                };
-                if self.may_alias(slot_i, slot_j) {
-                    let mut pair = crate::analysis::alias::AliasPair::new(li, lj);
-                    pair.lhs_fields = vec![];
-                    pair.rhs_fields = vec![];
-                    pairs.add_alias(pair);
-                }
-            }
-        }
-
-        // Field-level alias checks.
-        let field_slots: Vec<(usize, Vec<usize>)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                if !slot.fields.is_empty() && slot.local <= arg_count {
-                    Some((idx, slot.fields.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for (idx_a, fields_a) in &field_slots {
-            let slot_a = &self.slots[*idx_a];
-            // Field ↔ Field
-            for (idx_b, fields_b) in &field_slots {
-                if idx_a == idx_b {
-                    continue;
-                }
-                let slot_b = &self.slots[*idx_b];
-                if slot_a.local == slot_b.local {
-                    continue;
-                }
-                if self.may_alias(*idx_a, *idx_b) {
-                    let mut pair =
-                        crate::analysis::alias::AliasPair::new(slot_a.local, slot_b.local);
-                    pair.lhs_fields = fields_a.clone();
-                    pair.rhs_fields = fields_b.clone();
-                    pairs.add_alias(pair);
-                }
-            }
-            // Field ↔ Base (cross-level)
-            for &base_local in &local_ids {
-                if slot_a.local == base_local {
-                    continue;
-                }
-                let Some(&base_slot_idx) = local_to_base_slot.get(&base_local) else {
-                    continue;
-                };
-                if self.may_alias(*idx_a, base_slot_idx) {
-                    let mut pair = crate::analysis::alias::AliasPair::new(slot_a.local, base_local);
-                    pair.lhs_fields = fields_a.clone();
-                    pair.rhs_fields = vec![];
-                    pairs.add_alias(pair);
-                }
-            }
-        }
-
-        // Compress field paths: truncate each side to its first element,
-        // matching the old MoP alias analysis behavior.
-        pairs.compress_fields();
-
-        pairs.sort_alias_index();
-        pairs
     }
 
     // ── Alias partition (Union-Find for value-equivalence) ──────────

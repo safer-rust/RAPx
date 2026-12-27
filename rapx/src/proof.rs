@@ -3,7 +3,7 @@
 //! A property result concerns one symbolic state. Analysis drivers remain
 //! responsible for path coverage, obligations, and user-facing verdicts.
 
-mod alias;
+pub(crate) mod alias;
 pub(crate) mod auto_trait;
 pub(crate) mod cache;
 pub(crate) mod checker;

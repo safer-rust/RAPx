@@ -6,13 +6,8 @@
 //! [`AliasTree::resolve_local_to_root`] walks the forest to the root local,
 //! concatenating field paths, which the escape/encapsulation analysis uses to
 //! find *which* struct field a view came from.
-//!
-//! The view-vs-view (shared-XOR-mutable) aliasing check no longer lives here —
-//! it is flow-sensitive and walks the VM's current locals + allocation `parent`
-//! chain (`flow_xor_violation` in `vm/alias.rs`), so this static forest is not
-//! consulted for live-value grouping.
 
-use super::hazard as alias_hazard;
+use super::pointer_effect::pointer_result_source_arg;
 use crate::analysis::dataflow::pointer_flow::returned_raw_pointer_arg;
 use crate::analysis::dataflow::pointer_offset::PointerOffsetDirection;
 use crate::compat::MirTerminatorExt as _;
@@ -485,11 +480,11 @@ impl AliasTree {
         }
     }
 
-    pub(super) fn index_root(&self, local: Local) -> Local {
+    pub(crate) fn index_root(&self, local: Local) -> Local {
         self.index_roots.get(&local).copied().unwrap_or(local)
     }
 
-    pub(super) fn local_constant(&self, local: Local) -> Option<i128> {
+    pub(crate) fn local_constant(&self, local: Local) -> Option<i128> {
         self.constants.get(&local).copied()
     }
 
@@ -652,7 +647,7 @@ fn call_source_arg<'tcx>(
     args: &[rustc_span::Spanned<Operand<'tcx>>],
 ) -> Option<usize> {
     let callee = mir_utils::dep_callee_def_id(func)?;
-    if let Some(source_arg) = alias_hazard::pointer_result_source_arg(tcx, callee) {
+    if let Some(source_arg) = pointer_result_source_arg(tcx, callee) {
         return (source_arg < args.len()).then_some(source_arg);
     }
     let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();

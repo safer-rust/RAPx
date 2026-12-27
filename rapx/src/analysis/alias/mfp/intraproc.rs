@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use super::super::{FnAliasMap, FnAliasPairs};
 use super::transfer;
-use crate::analysis::alias::default::types::is_not_drop;
+use crate::analysis::value_kind::is_not_drop;
 
 /// Apply a function summary to the current state
 fn apply_function_summary<'tcx>(

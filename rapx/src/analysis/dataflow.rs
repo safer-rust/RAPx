@@ -1,4 +1,5 @@
 pub(crate) mod access;
+pub(crate) mod alias_tree;
 pub(crate) mod call;
 pub(crate) mod call_read;
 pub(crate) mod call_summary;
@@ -6,11 +7,16 @@ pub(crate) mod call_write;
 pub(crate) mod closure;
 pub mod debug;
 pub mod default;
+pub(crate) mod escape;
 pub mod graph;
+pub(crate) mod liveness;
 pub(crate) mod mir_effects;
+pub mod origin;
 pub(crate) mod pointer_copy;
+pub(crate) mod pointer_effect;
 pub(crate) mod pointer_flow;
 pub(crate) mod pointer_offset;
+pub(crate) mod shared_owner;
 
 // Preserve the public `dataflow::types` path after moving its definitions here.
 pub mod types {

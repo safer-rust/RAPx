@@ -4,7 +4,7 @@ use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 
-use crate::analysis::alias::default::types::{is_not_drop, kind};
+use crate::analysis::value_kind::{is_not_drop, kind};
 
 use super::PtsGraph;
 use super::slot::Slot;

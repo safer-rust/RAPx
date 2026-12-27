@@ -10,7 +10,7 @@ use rustc_middle::mir::{
 };
 use rustc_middle::ty::{Mutability, Ty, TyCtxt, TyKind, adjustment::PointerCoercion};
 
-use super::super::tree::AliasTree;
+use crate::analysis::dataflow::alias_tree::AliasTree;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::def_ids::{other_api, type_ids};

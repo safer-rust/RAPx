@@ -1,22 +1,10 @@
-pub mod default;
-pub(crate) mod hazard;
 pub mod mfp;
-pub mod observer;
-pub(crate) mod shared_owner;
-pub(crate) mod tree;
-#[cfg(not(rapx_ty_kind_ref))]
-use crate::compat::TyKindRef as _;
-use crate::util::mir_utils;
-use crate::util::source::get_fn_name_byid;
+pub mod mop;
 
-use super::super::Analysis;
+use crate::analysis::Analysis;
 use crate::compat::FxHashMap;
-use crate::compat::GenericArgsRef;
+use crate::util::source::get_fn_name_byid;
 use rustc_hir::def_id::DefId;
-use rustc_middle::{
-    mir::Local,
-    ty::{Ty, TyCtxt, TyKind},
-};
 use rustc_span::def_id::LOCAL_CRATE;
 use std::{collections::HashSet, fmt};
 
@@ -144,84 +132,6 @@ impl fmt::Display for FnAliasMapWrapper {
         }
         Ok(())
     }
-}
-
-/// Identity of a struct field that a place resolves to.
-#[derive(Clone, Debug)]
-pub struct FieldOrigin {
-    pub struct_def_id: DefId,
-    pub field_index: usize,
-    pub field_name: String,
-}
-
-/// Unwrap Ref / RawPtr / Adt layers to get the innermost ADT definition.
-pub fn adt_from_ty<'tcx>(ty: Ty<'tcx>) -> Option<(DefId, GenericArgsRef<'tcx>)> {
-    match ty.kind_ref() {
-        TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => adt_from_ty(*inner),
-        TyKind::Adt(adt, args) => Some((adt.did(), *args)),
-        _ => None,
-    }
-}
-
-/// If `local` (typically `1` = self) with `fields` in `def_id`'s body
-/// corresponds to a struct field, return its identity.
-/// Trace a multi-level field path (`self.node.ptr`, `self.mid.leaf.ptr`) down
-/// to the innermost raw-pointer field, so the encapsulation check targets
-/// `Inner::ptr` / `Leaf::ptr` rather than the intermediate `Outer::node` /
-/// `Outer::mid` field. Intermediate reference and ADT layers are dereferenced
-/// through; if the path ends without reaching a raw pointer, `None` is returned.
-fn resolve_field_origin_inner<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    root_ty: Ty<'tcx>,
-    fields: &[usize],
-) -> Option<FieldOrigin> {
-    let (mut struct_def_id, mut args) = adt_from_ty(root_ty)?;
-    for &idx in fields {
-        let adt = tcx.adt_def(struct_def_id);
-        let field = adt.all_fields().nth(idx)?;
-        let field_ty = mir_utils::field_ty(tcx, field, args);
-        if matches!(field_ty.kind(), TyKind::RawPtr(..)) {
-            return Some(FieldOrigin {
-                struct_def_id,
-                field_index: idx,
-                field_name: field.name.to_string(),
-            });
-        }
-        let (did, a) = adt_from_ty(field_ty)?;
-        struct_def_id = did;
-        args = a;
-    }
-    None
-}
-
-pub fn resolve_self_field_origin<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    local: usize,
-    fields: &[usize],
-) -> Option<FieldOrigin> {
-    if local != 1 || fields.is_empty() {
-        return None;
-    }
-    let body = tcx.optimized_mir(def_id);
-    let self_ty = body.local_decls[Local::from_usize(1)].ty;
-    resolve_field_origin_inner(tcx, self_ty, fields)
-}
-
-/// Like `resolve_self_field_origin` but uses the type of `local` instead
-/// of always `_1`.  For origins from call-site verification.
-pub fn resolve_any_field_origin<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    local: usize,
-    fields: &[usize],
-) -> Option<FieldOrigin> {
-    if fields.is_empty() {
-        return None;
-    }
-    let body = tcx.optimized_mir(def_id);
-    let self_ty = body.local_decls[Local::from_usize(local)].ty;
-    resolve_field_origin_inner(tcx, self_ty, fields)
 }
 
 /// AliasPair is used to store the alias relationships between two places.

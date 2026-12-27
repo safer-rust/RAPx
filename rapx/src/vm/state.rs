@@ -383,7 +383,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             self.tcx.lang_items().owned_box()
         } else {
-            crate::analysis::alias::shared_owner::shared_raw_owner_type(self.tcx, callee)
+            crate::analysis::dataflow::shared_owner::shared_raw_owner_type(self.tcx, callee)
         };
         if let Some(owner) = owner {
             self.begin_ownership_transfer(local, owner, callee);
