@@ -29,16 +29,6 @@ unsound_tests! {
     validcstring_std_unsound_10: "verify_units/valid_cstr/validcstring_std_unsound_subslice" => "unsound_subslice_cstr" => "ValidCString",
 }
 
-#[test]
-#[ignore = "bounded loop enumeration misses the interior NUL write"]
-fn validcstring_std_unsound_07() {
-    let output = run_with_args(
-        "verify_units/valid_cstr/validcstring_std_unsound_07",
-        CMD_VERIFY_TARGETED,
-    );
-    assert_unproved_exclusive(&output, "unsound_loop_writes_interior_nul", &["ValidCString"]);
-}
-
 unsound_weak_tests! {
     validcstring_std_unsound_09: "verify_units/valid_cstr/validcstring_std_unsound_09" => "unsound_from_ptr_suffix_without_nul" => "ValidCString",
 }

@@ -33,14 +33,6 @@ pub fn unknown_fnmut_writes_argument<F: FnMut(&mut u32)>(mut callback: F) {
 }
 
 #[rapx::verify]
-pub fn unsound_intrinsic_copy() {
-    let source = 0_u32;
-    let mut destination = 1_u32;
-    unsafe { std::intrinsics::copy_nonoverlapping(&source, &mut destination, 1); }
-    unsafe { need_nonzero(destination); }
-}
-
-#[rapx::verify]
 pub unsafe fn unsound_direct_intrinsic_copy(pointer: *mut u32) {
     unsafe { std::intrinsics::copy_nonoverlapping(pointer, pointer, 1) };
 }

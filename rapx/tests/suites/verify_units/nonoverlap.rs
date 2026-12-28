@@ -1,8 +1,4 @@
 // NonOverlap
-sound_tests! {
-    nonoverlap_sound_01: "verify_units/nonoverlap/nonoverlap_sound_01" => "sound_copy_nonoverlapping_adjacent",
-}
-
 sound_tests_multi! {
     // Returned references must not overlap when one of them is `&mut`.
     nonoverlap_sound_04: "verify_units/nonoverlap/nonoverlap_sound_04" => [

@@ -110,13 +110,6 @@ fn validptr_unsound_09() {
     assert_unproved(&output, "unsound_unsigned_not_selects_out_of_bounds_read", "ValidPtr");
 }
 
-#[test]
-#[ignore = "TODO: an unresolved callback preserves a stale pointer value"]
-fn validptr_unsound_10() {
-    let output = run_with_args("verify_units/validptr/validptr_unsound_10", CMD_VERIFY_TARGETED);
-    assert_unproved(&output, "unsound_callback_write_invalidates_pointer", "ValidPtr");
-}
-
 // A swap or copy must check its second pointer as well as its first.
 #[test]
 fn validptr_unsound_13() {

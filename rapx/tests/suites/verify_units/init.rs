@@ -91,15 +91,19 @@ fn init_std_unsound_11() {
 #[test]
 fn init_ctx_cases() {
     let output = run_with_args("verify_units/init/init_ctx_unsound_01", CMD_VERIFY_TARGETED);
+    let uninitialized = [
+        "unsound_literal_false",
+        "unsound_wrapper_runtime_flag",
+        "unsound_wrapper_literal_true",
+    ];
     assert_verdicts(&output, &[
         ("SOUND", &["maybe_init_slot", "sound_literal_true"]),
-        ("UNSOUND", &[
-            "unsound_literal_false",
-            "unsound_wrapper_runtime_flag",
-            "unsound_wrapper_literal_true",
-        ]),
+        ("UNSOUND", &uninitialized),
     ]);
-    assert_contain(&output, "Init | Failed");
+    for function in uninitialized {
+        let block = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(block, "Init | Failed");
+    }
 }
 
 // Pin Init while allowing other properties to fail at the same checkpoint.

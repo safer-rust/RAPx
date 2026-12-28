@@ -15,7 +15,6 @@ sound_tests! {
     align_sound_23: "verify_units/align/align_sound_23" => "sound_zst_trivial_alignment",
     align_sound_24: "verify_units/align/align_sound_24" => "sound_trait_bound_cross_cast",
     align_sound_25: "verify_units/align/align_sound_25" => "sound_contract_type_param_binds_concrete",
-    align_sound_26: "verify_units/align/align_sound_26" => "sound_contract_type_param_binds_generic",
 }
 
 sound_tests_multi! {
@@ -52,7 +51,6 @@ unsound_tests! {
     align_unsound_07: "verify_units/align/align_unsound_07"  => "unsound_scc_guard_only_on_one_branch" => "Align",
     align_unsound_14: "verify_units/align/align_unsound_14" => "unsound_repr_packed_field" => "Align",
     align_unsound_15: "verify_units/align/align_unsound_15" => "unsound_four_phase_scc_alignment" => "Align",
-    align_unsound_16: "verify_units/align/align_unsound_16" => "unsound_trait_bound_cross_cast" => "Align",
     align_unsound_17: "verify_units/align/align_unsound_17" => "unsound_contract_type_param_binds_generic" => "Align",
 }
 
@@ -85,7 +83,6 @@ fn align_extended_unsound_cases() {
         "Align | Failed",
     );
     assert_function_result(&output, "aligned_zst_address", "SOUND");
-    assert_contain(&output, "Align | Failed");
 }
 
 unsound_weak_tests! {

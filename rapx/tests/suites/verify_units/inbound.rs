@@ -100,13 +100,6 @@ unsound_tests_multi! {
     ],
 }
 
-#[test]
-#[ignore = "TODO: path-limit truncation currently reports Proved instead of Unknown"]
-fn inbound_unsound_13() {
-    let output = run_with_args("verify_units/inbound/inbound_unsound_13", CMD_VERIFY_TARGETED);
-    assert_unproved_exclusive(&output, "unsound_index_past_path_limit", &["InBound"]);
-}
-
 unsound_weak_tests! {
     inbound_std_unsound_02: "verify_units/inbound/inbound_std_unsound_02" => "unsound_std_copy_nonoverlapping_dst_unguarded" => "ValidPtr",
 }

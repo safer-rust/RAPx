@@ -21,7 +21,14 @@ fn invariant_unknown_01() {
 #[test]
 fn unsupported_mir_01() {
     let output = run_with_args("verify_units/vm/unsupported_mir_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [0, 4, 2]);
+    assert_verdicts(&output, &[
+        ("UNKNOWN", &["unknown_inline_asm_write", "unknown_external_call_without_mir"]),
+        ("UNSOUND", &[
+            "unknown_fnmut_writes_argument",
+            "unsound_direct_intrinsic_copy",
+            "unsound_direct_assume",
+        ]),
+    ]);
     assert_unproved(&output, "unsound_direct_intrinsic_copy", "NonOverlap");
     assert_unproved(&output, "unsound_direct_assume", "ValidNum");
     assert_contain(&output, "Unknown (unsupported MIR)");
@@ -37,31 +44,38 @@ fn unsupported_mir_01() {
     assert_contain(block, "MIR unavailable: external_clobber");
     assert_contain(block, "missing_mir:");
     let block = extract_block_after(&output, "function: unknown_fnmut_writes_argument");
-    assert_contain(block, "result: UNSOUND");
     assert_contain(block, "ValidNum | Failed");
 }
 
 #[test]
 fn closure_calls_01() {
     let output = run_with_args("verify_units/calls/closure_calls_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [10, 8, 0]);
-    for function in ["direct_closure", "direct_once_closure", "array_map_closure", "generic_bool_callback", "generic_callback_checked", "generic_readonly_callback", "generic_numeric_checked", "generic_field_callback_keeps_other"] {
-        assert_function_result(&output, function, "SOUND");
-    }
-    for function in ["array_map_generic", "array_simple_generic"] {
-        assert_function_result(&output, function, "SOUND");
-    }
-    assert_function_result(&output, "array_map_generic_bad", "UNSOUND");
-    assert_function_result(&output, "array_map_generic_first_bad", "UNSOUND");
-    assert_function_result(&output, "array_map_generic_stateful_bad", "UNSOUND");
-    assert_function_result(&output, "array_simple_generic_bad", "UNSOUND");
-    assert_function_result(&output, "generic_field_callback", "UNSOUND");
-    assert_function_result(&output, "generic_callback", "UNSOUND");
+    assert_verdicts(&output, &[
+        ("SOUND", &[
+            "direct_closure",
+            "direct_once_closure",
+            "array_map_closure",
+            "generic_bool_callback",
+            "generic_callback_checked",
+            "generic_readonly_callback",
+            "generic_numeric_checked",
+            "generic_field_callback_keeps_other",
+            "array_map_generic",
+            "array_simple_generic",
+        ]),
+        ("UNSOUND", &[
+            "array_map_generic_bad",
+            "array_map_generic_first_bad",
+            "array_map_generic_stateful_bad",
+            "array_simple_generic_bad",
+            "generic_field_callback",
+            "generic_callback",
+            "generic_numeric_callback",
+            "generic_once_callback",
+        ]),
+    ]);
     let callback = extract_block_after(&output, "function: generic_callback");
     assert_contain(callback, "ValidNum | Failed");
-    for function in ["generic_numeric_callback", "generic_once_callback"] {
-        assert_function_result(&output, function, "UNSOUND");
-    }
 }
 
 #[test]
@@ -305,16 +319,16 @@ fn intrinsic_flow_01() {
 #[test]
 fn tail_call_unsafe_checkpoint() {
     let output = run_with_args("verify_units/calls/tail_call_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [3, 4, 2]);
-    for name in ["sound_tail_call", "sound_tail_call_guarded", "sound_after_tail_helper"] {
-        assert_function_result(&output, name, "SOUND");
-    }
-    for name in ["unsound_tail_call", "unsound_tail_call_input", "unsound_after_tail_helper", "unsound_after_tail_write"] {
-        assert_function_result(&output, name, "UNSOUND");
-    }
-    for name in ["unknown_tail_fnptr", "unknown_indirect_call"] {
-        assert_function_result(&output, name, "UNKNOWN");
-    }
+    assert_verdicts(&output, &[
+        ("SOUND", &["sound_tail_call", "sound_tail_call_guarded", "sound_after_tail_helper"]),
+        ("UNSOUND", &[
+            "unsound_tail_call",
+            "unsound_tail_call_input",
+            "unsound_after_tail_helper",
+            "unsound_after_tail_write",
+        ]),
+        ("UNKNOWN", &["unknown_tail_fnptr", "unknown_indirect_call"]),
+    ]);
 }
 
 #[test]

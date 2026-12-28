@@ -415,6 +415,7 @@ include!("suites/verify_units/contracts_and_calls.rs");
 include!("suites/verify_units/ensures.rs");
 include!("suites/verify_units/target_selection.rs");
 include!("suites/verify_units/thread_safe.rs");
+include!("suites/verify_units/unsupported.rs");
 include!("suites/loop_annotations.rs");
 include!("suites/verify_cases.rs");
 include!("suites/perf.rs");
