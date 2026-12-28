@@ -72,11 +72,13 @@ pub(crate) enum StdAdtType {
     Box,
     BytePreservingIterAdapter,
     Cell,
+    ClampIndex,
     CStr,
     CString,
     IndexRange,
     RangeBound,
     Iter,
+    LastIndex,
     MappedMutexGuard,
     MaybeUninit,
     MutexGuard,
@@ -150,6 +152,8 @@ fn classify_type(
         "core::ops::index_range::IndexRange"
         | "std::ops::index_range::IndexRange"
         | "std::ops::IndexRange" => StdAdtType::IndexRange,
+        "core::index::Clamp" => StdAdtType::ClampIndex,
+        "core::index::Last" => StdAdtType::LastIndex,
         "core::ascii::ascii_char::AsciiChar" | "std::ascii::AsciiChar" => StdAdtType::AsciiChar,
         "alloc::sync::Arc" | "alloc::rcs::arc::Arc" | "std::sync::Arc" => StdAdtType::Arc,
         "alloc::rc::Rc" | "alloc::rcs::rc::Rc" | "std::rc::Rc" => StdAdtType::Rc,
@@ -239,6 +243,10 @@ type_predicates! {
     is_std_sync_primitive => SyncPrimitive,
     /// Whether this is the standard `IndexRange` type.
     is_index_range => IndexRange,
+    /// Whether this is `core::index::Clamp`, which moves an index into the slice.
+    is_clamp_index => ClampIndex,
+    /// Whether this is `core::index::Last`, which selects the last element.
+    is_last_index => LastIndex,
     /// Whether this is the standard range endpoint enum.
     is_range_bound => RangeBound,
 }

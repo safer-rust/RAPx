@@ -1,0 +1,6 @@
+[package]
+name = "std_trait_impl_01"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

@@ -422,7 +422,7 @@ impl PropertyChecker {
             size.div(&elem_sz)
         });
 
-        let selection = if VmExecutor::is_bound_pair(index_val.ty) {
+        let selection = if VmExecutor::index_depends_on_len(index_val.ty) {
             index_op
                 .place()
                 .and_then(|p| p.as_local())

@@ -34,7 +34,7 @@ pub(crate) type AndProperty<'tcx> = ir::AndProperty<Ty<'tcx>, DefId, Region<'tcx
 pub(crate) type OrProperty<'tcx> = ir::OrProperty<Ty<'tcx>, DefId, Region<'tcx>>;
 
 /// Contracts on a trait method are declared on the trait, even for a resolved impl.
-fn trait_method_or_self(tcx: TyCtxt<'_>, id: DefId) -> DefId {
+pub(crate) fn trait_method_or_self(tcx: TyCtxt<'_>, id: DefId) -> DefId {
     tcx.opt_associated_item(id)
         .and_then(|item| item.trait_item_def_id())
         .unwrap_or(id)

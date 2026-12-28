@@ -24,7 +24,7 @@ use crate::contract::{
     Property,
     attr::{CollectedProperties, get_struct_invariants_from_annotation, has_rapx_struct_invariant},
     loop_annotations::{CollectedLoops, LoopAnnotations},
-    registry::ContractRegistry,
+    registry::{ContractRegistry, trusted_trait_ensures},
 };
 use crate::target_filter;
 use crate::util::fn_info::get_adt_def_id_by_adt_method;
@@ -165,6 +165,22 @@ pub(crate) struct StructTarget<'tcx> {
 
     /// Methods selected for verification.
     pub function_targets: Vec<FunctionTarget<'tcx>>,
+}
+
+/// Whether `#[rapx::verify]` asks to check the body of this function.
+///
+/// The mark can be on the function or on its unsafe impl. The postconditions of
+/// a marked impl are proved by assuming that the unsafe calls in each method are
+/// valid, so those method bodies must be checked as well.
+fn is_marked_body(tcx: TyCtxt<'_>, id: LocalDefId) -> bool {
+    has_rapx_verify_attr(tcx, id)
+        || tcx
+            .trait_impl_of_assoc(id.to_def_id())
+            .and_then(DefId::as_local)
+            .is_some_and(|impl_id| {
+                has_rapx_verify_attr(tcx, impl_id)
+                    && !trusted_trait_ensures(tcx, id.to_def_id()).is_empty()
+            })
 }
 
 /// Select verification targets in scan or targeted mode.
@@ -355,9 +371,9 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
 
     /// Collect verification targets from a function body.
     ///
-    /// Targeted mode requires `#[rapx::verify]`. Scan mode first checks HIR
-    /// for unsafe operations, struct invariants, or trait obligations before
-    /// building the MIR target.
+    /// Targeted mode requires `#[rapx::verify]` on the function or on its
+    /// unsafe impl. Scan mode first checks HIR for unsafe operations, struct
+    /// invariants, or trait obligations before building the MIR target.
     fn visit_fn(
         &mut self,
         _: FnKind<'tcx>,
@@ -366,7 +382,7 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
         _: Span,
         id: LocalDefId,
     ) -> Self::Result {
-        if matches!(self.config.mode, VerifyMode::Targeted) && !has_rapx_verify_attr(self.tcx, id) {
+        if matches!(self.config.mode, VerifyMode::Targeted) && !is_marked_body(self.tcx, id) {
             return;
         }
 
