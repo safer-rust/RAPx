@@ -1,6 +1,6 @@
 //! Resolve preconditions and rebind contracts inherited from unsafe callees.
 
-use super::{SafetyFlowAnalysis, VerifyTargetCollector};
+use super::{SafetyFlowAnalysis, VerifyTargetCollector, is_marked_body};
 use crate::analysis::safety_flow::is_unsafe_fn;
 use crate::compat::MirTerminatorExt as _;
 use crate::contract::{
@@ -8,7 +8,7 @@ use crate::contract::{
     attr::{CollectedProperties, function_has_rapx_struct_invariant},
     registry::ContractRegistry,
 };
-use crate::util::mir_utils::{has_rapx_verify_attr, is_std_crate_def_id};
+use crate::util::mir_utils::is_std_crate_def_id;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use std::{collections::HashSet, sync::Arc};
@@ -339,7 +339,9 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     ) -> Arc<CollectedProperties<'tcx>> {
         let tcx = self.tcx;
         let declared = &mut self.contracts;
-        let is_std = is_std_crate_def_id(tcx, callee_def_id);
+        // A trait can be in the standard library while its impl is not.
+        let declaration = crate::contract::trait_method_or_self(tcx, callee_def_id);
+        let is_std = is_std_crate_def_id(tcx, declaration);
 
         self.fn_contract_cache
             .entry((callee_def_id, follow_chain))
@@ -372,7 +374,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             .is_some();
                         let is_verify_target = callee_def_id
                             .as_local()
-                            .is_some_and(|id| has_rapx_verify_attr(tcx, id));
+                            .is_some_and(|id| is_marked_body(tcx, id));
                         if is_unsafe_fn(tcx, callee_def_id)
                             && !is_intrinsic
                             && !has_json_entry
@@ -401,7 +403,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         .is_some();
                     let is_verify_target = callee_def_id
                         .as_local()
-                        .is_some_and(|id| has_rapx_verify_attr(tcx, id));
+                        .is_some_and(|id| is_marked_body(tcx, id));
                     let verified_body_has_no_obligations = follow_chain
                         && is_verify_target
                         && !function_has_rapx_struct_invariant(tcx, callee_def_id)

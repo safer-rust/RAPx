@@ -143,6 +143,37 @@ fn trait_unsound_verify() {
     assert_contain(&output, "result: SOUND");
 }
 
+// One mark on an unsafe impl checks the postconditions of a method and the
+// unsafe calls in its body.
+#[test]
+fn marked_impl_checks_bodies() {
+    let output = run_with_args(
+        "verify_units/trait_resolution/marked_impl_01",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_eq!(output.matches("NonNull | Proved").count(), 3);
+    assert_function_result(&output, "<Checked<'_> as First>::first", "SOUND");
+    assert_function_result(&output, "<Unchecked<'_> as First>::first", "UNSOUND");
+}
+
+// A method of a standard trait uses the trait's bundled contract, even if
+// the impl is in another crate.
+#[test]
+fn std_trait_impl_contract() {
+    let output = run_with_args(
+        "verify_units/trait_resolution/std_trait_impl_01",
+        &["verify", "--mode", "targeted"],
+    );
+    let alloc = |ty: &str| {
+        let method = format!("function: <{ty} as std::alloc::GlobalAlloc>::alloc");
+        extract_block_after(&output, &method)
+    };
+    assert_contain(alloc("Forward"), "ValidNum | Proved");
+    assert_contain(alloc("Forward"), "result: SOUND");
+    assert_contain(alloc("WrongLayout"), "ValidNum | Failed");
+    assert_contain(alloc("WrongLayout"), "result: UNSOUND");
+}
+
 #[test]
 fn contract_overloads() {
     let output = run_with_args("verify_units/contracts/overloads", CMD_VERIFY_TARGETED);

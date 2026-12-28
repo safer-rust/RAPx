@@ -442,6 +442,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         if !self.config.aggressive
             && is_unsafe_fn(self.tcx, def_id)
             && collector.declared_requires(def_id).is_empty()
+            && crate::contract::registry::get_std_contracts_from_json(self.tcx, def_id).is_none()
         {
             entry.missing_target_contract = true;
             Dashboard::skip(attempts.len());
