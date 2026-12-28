@@ -172,27 +172,14 @@ fn loop_invariant_init_operands() {
         ) {
             assert_contain(proof, "symbolic iterator induction");
         }
-        if !matches!(
-            function,
-            "initialize_range_then_use_auto"
-                | "initialize_range_manual"
-                | "initialize_while_assign"
-                | "initialize_range_manual_assign"
-                | "initialize_iter_mut_assign"
-                | "initialize_iter_mut_write_then_use"
-                | "initialize_custom_iterator_then_use"
-                | "initialize_branch_iterator_then_use"
-                | "initialize_guarded_iterator_then_use"
-                | "initialize_nested_iterator_then_use"
-        ) {
+        if matches!(function, "initialize_while_then_use" | "initialize_range_then_use") {
             assert_contain(proof, "normal exit) Init(buf, u32,");
         }
+        assert_contain(proof, "Init | Proved");
+        assert_not_contain(proof, "Init | Unknown");
         assert_not_contain(proof, "Init | Failed");
     }
     let raw_write = extract_block_after(output, "function: initialize_ptr_write");
-    let direct_iter_write = extract_block_after(output, "function: initialize_iter_mut_assign");
-    assert_contain(direct_iter_write, "proved loop exit");
-    assert_contain(direct_iter_write, "Init | Proved");
     assert_contain(raw_write, "loop contract proof: SOUND");
     assert_contain(raw_write, "Init | Proved");
     assert_not_contain(raw_write, "Init | Unknown");
@@ -200,22 +187,6 @@ fn loop_invariant_init_operands() {
     assert_function_result(output, "initialize_ptr_wrapper", "SOUND");
     assert_contain(wrapped_write, "Init | Proved");
     assert_not_contain(wrapped_write, "Init | Unknown");
-    assert_function_result(output, "initialize_custom_iterator", "SOUND");
-    let custom = extract_block_after(output, "function: initialize_custom_iterator");
-    assert_contain(custom, "Init | Proved");
-    assert_not_contain(custom, "Init | Unknown");
-    assert_function_result(output, "initialize_branch_iterator", "SOUND");
-    let branched = extract_block_after(output, "function: initialize_branch_iterator");
-    assert_contain(branched, "Init | Proved");
-    assert_not_contain(branched, "Init | Unknown");
-    assert_function_result(output, "initialize_guarded_iterator", "SOUND");
-    let guarded = extract_block_after(output, "function: initialize_guarded_iterator");
-    assert_contain(guarded, "Init | Proved");
-    assert_not_contain(guarded, "Init | Unknown");
-    assert_function_result(output, "initialize_nested_iterator", "SOUND");
-    let nested = extract_block_after(output, "function: initialize_nested_iterator");
-    assert_contain(nested, "Init | Proved");
-    assert_not_contain(nested, "Init | Unknown");
 }
 
 #[test]

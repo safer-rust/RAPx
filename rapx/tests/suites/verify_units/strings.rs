@@ -7,26 +7,40 @@ fn validcstring_std_sound_05() {
     assert_function_result(&output, "unsound_input_slice_mismatch", "UNSOUND");
 }
 
+sound_tests_multi! {
+    validcstring_std_sound_01: "verify_units/valid_cstr/validcstring_std_sound_01" => [
+        "sound_literal_bytes_with_nul",
+        "sound_variable_bytes_with_guard",
+        "sound_loop_builds_valid_c_string" => "LIKELY SOUND (with loop bound)",
+        "sound_subslice_cstr",
+    ],
+    validcstring_std_sound_03: "verify_units/valid_cstr/validcstring_std_sound_03" => [
+        "sound_static_from_ptr",
+        "sound_branch_selects_valid_source",
+        "sound_from_ptr_suffix_after_add",
+    ],
+}
+
 sound_tests! {
-    validcstring_std_sound_01: "verify_units/valid_cstr/validcstring_std_sound_01" => "sound_literal_bytes_with_nul",
-    validcstring_std_sound_02: "verify_units/valid_cstr/validcstring_std_sound_02" => "sound_variable_bytes_with_guard",
-    validcstring_std_sound_03: "verify_units/valid_cstr/validcstring_std_sound_03" => "sound_static_from_ptr",
-    validcstring_std_sound_04: "verify_units/valid_cstr/validcstring_std_sound_04" => "sound_branch_selects_valid_source",
     validcstring_std_sound_06: "verify_units/valid_cstr/validcstring_std_sound_06" => "sound_vec_with_nul_from_variables",
-    validcstring_std_sound_07: "verify_units/valid_cstr/validcstring_std_sound_07" => "sound_loop_builds_valid_c_string" => "LIKELY SOUND (with loop bound)",
-    validcstring_std_sound_08: "verify_units/valid_cstr/validcstring_std_sound_08" => "sound_from_ptr_suffix_after_add",
-    validcstring_std_sound_09: "verify_units/valid_cstr/validcstring_std_sound_subslice" => "sound_subslice_cstr",
+}
+
+unsound_tests_multi! {
+    validcstring_std_unsound_01: "verify_units/valid_cstr/validcstring_std_unsound_01" => [
+        "unsound_bytes_without_nul" => "ValidCString",
+        "unsound_bytes_with_interior_nul" => "ValidCString",
+        "unsound_input_slice_only_checks_last_nul" => "ValidCString",
+        "unsound_subslice_cstr" => "ValidCString",
+    ],
+    validcstring_std_unsound_03: "verify_units/valid_cstr/validcstring_std_unsound_03" => [
+        "unsound_static_from_ptr_without_nul" => "ValidCString",
+        "unsound_branch_mixes_valid_and_invalid" => "ValidCString",
+    ],
 }
 
 unsound_tests! {
-    validcstring_std_unsound_01: "verify_units/valid_cstr/validcstring_std_unsound_01" => "unsound_bytes_without_nul" => "ValidCString",
-    validcstring_std_unsound_02: "verify_units/valid_cstr/validcstring_std_unsound_02" => "unsound_bytes_with_interior_nul" => "ValidCString",
-    validcstring_std_unsound_03: "verify_units/valid_cstr/validcstring_std_unsound_03" => "unsound_static_from_ptr_without_nul" => "ValidCString",
-    validcstring_std_unsound_04: "verify_units/valid_cstr/validcstring_std_unsound_04" => "unsound_branch_mixes_valid_and_invalid" => "ValidCString",
-    validcstring_std_unsound_05: "verify_units/valid_cstr/validcstring_std_unsound_05" => "unsound_input_slice_only_checks_last_nul" => "ValidCString",
     validcstring_std_unsound_06: "verify_units/valid_cstr/validcstring_std_unsound_06" => "unsound_vec_with_variable_interior_nul" => "ValidCString",
     validcstring_std_unsound_08: "verify_units/valid_cstr/validcstring_std_unsound_08" => "unsound_nested_scc_switches_to_invalid" => "ValidCString",
-    validcstring_std_unsound_10: "verify_units/valid_cstr/validcstring_std_unsound_subslice" => "unsound_subslice_cstr" => "ValidCString",
 }
 
 unsound_weak_tests! {

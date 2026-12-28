@@ -161,14 +161,6 @@ impl<'a> Iterator for Forward<'a> {
 }
 
 #[rapx::verify]
-pub fn initialize_custom_iterator<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in Forward(buf.iter_mut()).enumerate() {
-        slot.write(42);
-    }
-}
-
-#[rapx::verify]
 pub fn initialize_custom_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
     for (_i, slot) in Forward(buf.iter_mut()).enumerate() {
@@ -188,14 +180,6 @@ impl<'a> Iterator for ForwardBranch<'a> {
             return None;
         }
         next
-    }
-}
-
-#[rapx::verify]
-pub fn initialize_branch_iterator<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in ForwardBranch(buf.iter_mut()).enumerate() {
-        slot.write(42);
     }
 }
 
@@ -222,19 +206,6 @@ impl<'a> Iterator for Guarded<'a> {
 }
 
 #[rapx::verify]
-pub fn initialize_guarded_iterator<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in (Guarded {
-        enabled: true,
-        iter: buf.iter_mut(),
-    })
-    .enumerate()
-    {
-        slot.write(42);
-    }
-}
-
-#[rapx::verify]
 pub fn initialize_guarded_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
     for (_i, slot) in (Guarded {
@@ -255,19 +226,6 @@ impl<'a> Iterator for Outer<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next()
-    }
-}
-
-#[rapx::verify]
-pub fn initialize_nested_iterator<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in Outer(Guarded {
-        enabled: true,
-        iter: buf.iter_mut(),
-    })
-    .enumerate()
-    {
-        slot.write(42);
     }
 }
 

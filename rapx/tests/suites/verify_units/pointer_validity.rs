@@ -6,26 +6,30 @@ sound_tests_multi! {
         "caller_with_contract",
         "sound_chained_propagation",
     ],
+    nonnull_sound_02: "verify_units/nonnull/nonnull_sound_02" => [
+        "sound_slice_as_ptr_branch",
+        "sound_intra_helper_from_ref",
+        "sound_scc_unrelated_state" => "LIKELY SOUND (with loop bound)",
+        "sound_raw_arg_guarded",
+        "sound_nonnull_wrapper_from_ref",
+        "sound_ref_cast_copy_chain",
+    ],
 }
 
 sound_tests! {
-    nonnull_sound_02: "verify_units/nonnull/nonnull_sound_02" => "sound_slice_as_ptr_branch",
-    nonnull_sound_03: "verify_units/nonnull/nonnull_sound_03" => "sound_intra_helper_from_ref",
-    nonnull_sound_04: "verify_units/nonnull/nonnull_sound_04" => "sound_scc_unrelated_state" => "LIKELY SOUND (with loop bound)",
-    nonnull_sound_05: "verify_units/nonnull/nonnull_sound_05" => "sound_raw_arg_guarded",
-    nonnull_sound_06: "verify_units/nonnull/nonnull_sound_06" => "sound_nonnull_wrapper_from_ref",
-    nonnull_sound_07: "verify_units/nonnull/nonnull_sound_07" => "sound_ref_cast_copy_chain",
     nonnull_sound_08: "verify_units/nonnull/nonnull_sound_08" => "sound_nonnull_identity_result",
     nonnull_sound_09: "verify_units/nonnull/nonnull_sound_09" => "sound_no_std_nonnull_round_trip",
 }
 
-unsound_tests! {
-    nonnull_unsound_01: "verify_units/nonnull/nonnull_unsound_01" => "unsound_explicit_null_constant" => "NonNull",
-    nonnull_unsound_02: "verify_units/nonnull/nonnull_unsound_02" => "unsound_raw_pointer_argument" => "NonNull",
-    nonnull_unsound_03: "verify_units/nonnull/nonnull_unsound_03" => "unsound_branch_selects_null" => "NonNull",
-    nonnull_unsound_04: "verify_units/nonnull/nonnull_unsound_04" => "unsound_scc_overwrites_with_null" => "NonNull",
-    nonnull_unsound_05: "verify_units/nonnull/nonnull_unsound_05" => "unsound_unrelated_guard" => "NonNull",
-    nonnull_unsound_06: "verify_units/nonnull/nonnull_unsound_06" => "unsound_nonnull_wrapper_from_null" => "NonNull",
+unsound_tests_multi! {
+    nonnull_unsound_01: "verify_units/nonnull/nonnull_unsound_01" => [
+        "unsound_explicit_null_constant" => "NonNull",
+        "unsound_raw_pointer_argument" => "NonNull",
+        "unsound_branch_selects_null" => "NonNull",
+        "unsound_scc_overwrites_with_null" => "NonNull",
+        "unsound_unrelated_guard" => "NonNull",
+        "unsound_nonnull_wrapper_from_null" => "NonNull",
+    ],
 }
 
 #[test]
