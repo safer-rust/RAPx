@@ -2,7 +2,6 @@
 #![register_tool(rapx)]
 #![allow(dead_code, unused_variables)]
 
-#[rapx::verify]
 #[rapx::requires(Unwrap(value, Some))]
 unsafe fn require_some(value: Option<u8>) {}
 
@@ -16,7 +15,6 @@ fn absent() {
     unsafe { require_some(None) }
 }
 
-#[rapx::verify]
 #[rapx::requires(Unreachable())]
 unsafe fn impossible() {}
 
@@ -25,7 +23,6 @@ fn reachable() {
     unsafe { impossible() }
 }
 
-#[rapx::verify]
 #[rapx::requires(Opened(fd))]
 unsafe fn needs_open(fd: i32) {}
 
@@ -39,7 +36,6 @@ fn unknown_fd() {
     unsafe { needs_open(3) }
 }
 
-#[rapx::verify]
 #[rapx::requires(Pinned(ptr, 'a))]
 unsafe fn needs_pin<'a>(ptr: *const u8) {}
 

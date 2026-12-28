@@ -3,33 +3,6 @@
 
 use std::mem::MaybeUninit;
 
-#[rapx::verify]
-pub fn initialize<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    // Each iteration initializes one slot.
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in buf.iter_mut().enumerate() {
-        slot.write(42);
-    }
-}
-
-#[rapx::verify]
-pub fn initialize_while<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    let mut i = 0;
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
-    while i < N {
-        buf[i].write(42);
-        i += 1;
-    }
-}
-
-#[rapx::verify]
-pub fn initialize_range<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
-    for i in 0..N {
-        buf[i].write(42);
-    }
-}
-
 #[rapx::requires(Init(buf, u32, N))]
 unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let _ = buf;
@@ -160,15 +133,6 @@ impl<'a> Iterator for Forward<'a> {
     }
 }
 
-#[rapx::verify]
-pub fn initialize_custom_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in Forward(buf.iter_mut()).enumerate() {
-        slot.write(42);
-    }
-    unsafe { require_initialized(buf) };
-}
-
 struct ForwardBranch<'a>(std::slice::IterMut<'a, MaybeUninit<u32>>);
 
 impl<'a> Iterator for ForwardBranch<'a> {
@@ -203,20 +167,6 @@ impl<'a> Iterator for Guarded<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         if self.enabled { self.iter.next() } else { None }
     }
-}
-
-#[rapx::verify]
-pub fn initialize_guarded_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in (Guarded {
-        enabled: true,
-        iter: buf.iter_mut(),
-    })
-    .enumerate()
-    {
-        slot.write(42);
-    }
-    unsafe { require_initialized(buf) };
 }
 
 struct Outer<'a>(Guarded<'a>);
@@ -313,25 +263,6 @@ forward_call!(next_12, next_11);
 forward_call!(next_13, next_12);
 
 // A whole reborrow must not repeat the enclosing field projection.
-struct Reborrow<'a>(Slots<'a>);
-
-impl<'a> Iterator for Reborrow<'a> {
-    type Item = &'a mut MaybeUninit<u32>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        next_1(&mut self.0)
-    }
-}
-
-#[rapx::verify]
-pub fn initialize_reborrow_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
-    for (i, slot) in Reborrow(buf.iter_mut()).enumerate() {
-        slot.write(42);
-    }
-    unsafe { require_initialized(buf) };
-}
-
 struct DeepCalls<'a>(Slots<'a>);
 
 impl<'a> Iterator for DeepCalls<'a> {

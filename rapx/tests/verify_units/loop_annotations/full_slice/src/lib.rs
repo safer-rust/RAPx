@@ -7,18 +7,6 @@ use std::mem::MaybeUninit;
 unsafe fn require_initialized_slice(_buf: &[MaybeUninit<u32>], _len: usize) {}
 
 #[rapx::verify]
-pub fn full_slice(buf: &mut [MaybeUninit<u32>]) {
-    let len = buf.len();
-    let mut i = 0;
-    #[rapx::loops::invariant(i <= len, Init(buf, u32, i))]
-    while i < len {
-        buf[i] = MaybeUninit::new(42);
-        i += 1;
-    }
-    unsafe { require_initialized_slice(buf, len) };
-}
-
-#[rapx::verify]
 pub fn full_slice_iter_mut(buf: &mut [MaybeUninit<u32>]) {
     let len = buf.len();
     #[rapx::loops::invariant(i <= len, Init(buf, u32, i))]

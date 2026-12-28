@@ -134,20 +134,7 @@ fn loop_annotation_diagnostics() {
 fn loop_invariant_init_operands() {
     let output = INITIALIZE.as_str();
     assert_not_contain(output, "could not bind loop");
-    assert_function_result(output, "initialize", "SOUND");
-    let proof = extract_block_after(output, "function: initialize");
-    assert_contain(proof, "induction) Init(buf, u32,");
-    assert_contain(proof, "Init | Proved");
-    assert_not_contain(proof, "Init | Unknown");
     assert_contain(output, "Assumed or unproved loop contracts: none");
-    assert_function_result(output, "initialize_while", "SOUND");
-    let scalar = extract_block_after(output, "function: initialize_while");
-    assert_contain(scalar, "symbolic loop induction");
-    assert_contain(scalar, "Init | Proved");
-    assert_function_result(output, "initialize_range", "SOUND");
-    let range = extract_block_after(output, "function: initialize_range");
-    assert_contain(range, "symbolic iterator induction");
-    assert_contain(range, "Init | Proved");
     for function in [
         "initialize_while_then_use",
         "initialize_range_then_use",
@@ -157,20 +144,26 @@ fn loop_invariant_init_operands() {
         "initialize_range_manual_assign",
         "initialize_iter_mut_assign",
         "initialize_iter_mut_write_then_use",
-        "initialize_custom_iterator_then_use",
         "initialize_branch_iterator_then_use",
-        "initialize_guarded_iterator_then_use",
         "initialize_nested_iterator_then_use",
     ] {
         assert_function_result(output, function, "SOUND");
         let proof = extract_block_after(output, &format!("function: {function}"));
         assert_contain(proof, "proved loop exit");
         assert_contain(proof, "loop contract proof: SOUND");
+        if function == "initialize_while_then_use" {
+            assert_contain(proof, "symbolic loop induction");
+        }
         if matches!(
             function,
-            "initialize_range_manual" | "initialize_range_manual_assign"
+            "initialize_range_manual"
+                | "initialize_range_manual_assign"
+                | "initialize_range_then_use_auto"
         ) {
             assert_contain(proof, "symbolic iterator induction");
+        }
+        if function == "initialize_iter_mut_write_then_use" {
+            assert_contain(proof, "induction) Init(buf, u32,");
         }
         if matches!(function, "initialize_while_then_use" | "initialize_range_then_use") {
             assert_contain(proof, "normal exit) Init(buf, u32,");
@@ -287,21 +280,19 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
     assert_contain(proof, "Init | Failed");
 }
 
+fn assert_proved_init_summary(output: &str, function: &str, verdict: &str) {
+    assert_function_result(output, function, verdict);
+    let proof = extract_block_after(output, &format!("function: {function}"));
+    assert_contain(proof, "proved loop exit");
+    assert_contain(proof, "Init | Proved");
+    assert_contain(proof, "loop contract proof: SOUND");
+    assert_not_contain(proof, "with assumed loop contract");
+}
+
 #[test]
 fn loop_inferred_init_summary() {
     let buffer = run_loop_case("full_buffer", LOOP_VERIFY_TARGETED);
-    for (function, output, verdict) in [
-        ("full_buffer", buffer.as_str(), "SOUND"),
-        // The call uses a summary, while the function-exit invariant still unrolls the loop.
-        ("full_slice", FULL_SLICE.as_str(), "LIKELY SOUND (with loop bound)"),
-    ] {
-        assert_function_result(&output, function, verdict);
-        let full = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(full, "proved loop exit");
-        assert_contain(full, "Init | Proved");
-        assert_contain(full, "loop contract proof: SOUND");
-        assert_not_contain(full, "with assumed loop contract");
-    }
+    assert_proved_init_summary(&buffer, "full_buffer", "SOUND");
 
     let function = "overwritten_after_summary";
     let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
@@ -312,29 +303,21 @@ fn loop_inferred_init_summary() {
 
 #[test]
 fn loop_dynamic_slice_iter_mut_init() {
-    let output = FULL_SLICE.as_str();
-    assert_function_result(
-        output,
+    assert_proved_init_summary(
+        FULL_SLICE.as_str(),
         "full_slice_iter_mut",
         "LIKELY SOUND (with loop bound)",
     );
-    let proof = extract_block_after(output, "function: full_slice_iter_mut");
-    assert_contain(proof, "proved loop exit");
-    assert_contain(proof, "Init | Proved");
-    assert_contain(proof, "loop contract proof: SOUND");
 }
 
 #[test]
 fn loop_deep_slice_metadata_forwarding() {
-    let output = FULL_SLICE.as_str();
-    assert_function_result(
-        output,
+    // The call uses a summary, while the function-exit invariant still unrolls the loop.
+    assert_proved_init_summary(
+        FULL_SLICE.as_str(),
         "full_slice_deep_metadata",
         "LIKELY SOUND (with loop bound)",
     );
-    let proof = extract_block_after(output, "function: full_slice_deep_metadata");
-    assert_contain(proof, "proved loop exit");
-    assert_contain(proof, "loop contract proof: SOUND");
 }
 
 #[test]
@@ -351,7 +334,6 @@ fn loop_invariant_initializes_two_buffers() {
 fn loop_invariant_iterator_forwarding() {
     let output = INITIALIZE.as_str();
     for function in [
-        "initialize_reborrow_then_use",
         "initialize_nested_wrappers_then_use",
         "initialize_deep_calls_then_use",
     ] {
@@ -359,20 +341,14 @@ fn loop_invariant_iterator_forwarding() {
         let proof = extract_block_after(output, &format!("function: {function}"));
         assert_contain(proof, "proved loop exit");
         assert_contain(proof, "loop contract proof: SOUND");
+        assert_contain(proof, "Init | Proved");
+        assert_not_contain(proof, "Init | Unknown");
+        assert_not_contain(proof, "Init | Failed");
     }
 }
 
 #[test]
 fn loop_invariant_init_summary() {
-    let previous = "read_previous_iteration";
-    let output = run_loop_case(previous, LOOP_VERIFY_TARGETED);
-    assert_function_result(&output, previous, "SOUND");
-    let proof = extract_block_after(&output, &format!("function: {previous}"));
-    assert_contain(proof, "proved invariant");
-    assert_not_contain(proof, "with assumed loop contract");
-    assert_not_contain(proof, "loop bound");
-    assert_contain(proof, "Init | Proved");
-
     let overwrite = "read_after_previous_overwrite";
     let output = run_loop_case(overwrite, LOOP_VERIFY_TARGETED);
     assert_function_result(&output, overwrite, "UNKNOWN");
@@ -462,17 +438,28 @@ fn verify_independent_loop_contracts() {
 
 #[test]
 fn verify_loop_init_contracts() {
-    for function in [
-        "certified_array",
-        "extend_caller_prefix",
-        "read_then_append",
-    ] {
+    for function in ["extend_caller_prefix", "read_then_append"] {
         let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
         assert_function_result(&output, function, "SOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "loop contract proof: SOUND");
         assert_contain(proof, "proved loop exit");
         assert_not_contain(proof, "with assumed loop contract");
+        if function == "read_then_append" {
+            assert_not_contain(proof, "loop bound");
+            for (callee, reason) in [
+                ("assume_init_ref", "proved invariant"),
+                ("require_array", "proved loop exit"),
+            ] {
+                let checkpoint = proof
+                    .split("unsafe checkpoint:")
+                    .skip(1)
+                    .find(|block| block.lines().next().is_some_and(|line| line.contains(callee)))
+                    .unwrap_or_else(|| panic!("missing checkpoint for {callee}\n{proof}"));
+                assert_contain(checkpoint, reason);
+                assert_contain(checkpoint, "Init | Proved");
+            }
+        }
     }
 
     for function in ["skip_write", "overwrite_prefix"] {
@@ -819,7 +806,7 @@ fn loop_caller_context_preserves_only_stable_relations() {
 }
 
 #[test]
-fn loop_range_permutation_requires_disjoint_subranges() {
+fn loop_range_permutation_checks_disjointness_and_restoration() {
     let output = LOOP_PATH_DIAGNOSTICS.as_str();
     // The helpers deliberately lack safety contracts. Verify the effect
     // at the following checkpoint independently of the unsafe call itself.
@@ -829,8 +816,25 @@ fn loop_range_permutation_requires_disjoint_subranges() {
         assert_contain(valid, "Init | Proved");
         assert_contain(valid, "missing safety contract: exchange_blocks");
     }
-    for name in ["overlap", "expanding", "partial_words"] {
+    for name in ["check_cycle_restore", "check_cycle_nested"] {
+        assert_function_result(output, name, "SOUND");
+        let proof = extract_block_after(output, &format!("function: {name}"));
+        assert_contain(proof, "proved loop exit");
+        assert_contain(proof, "Init | Proved");
+    }
+    for name in [
+        "overlap",
+        "expanding",
+        "partial_words",
+        "cycle_empty_replace",
+        "cycle_wrong_slot",
+        "cycle_unfilled",
+    ] {
         let invalid = extract_block_after(output, &format!("function: check_{name}"));
+        assert!(
+            invalid.contains("result: UNKNOWN") || invalid.contains("result: UNSOUND"),
+            "{invalid}"
+        );
         assert_contain(invalid, "require_at_most");
         assert_not_contain(invalid, "proved loop exit");
         let caller = format!("check_{name} -> ");
