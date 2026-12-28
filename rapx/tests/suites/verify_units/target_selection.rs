@@ -6,6 +6,8 @@ fn filter_by_module() {
         &["verify", "--mode", "targeted", "--module", "a"],
     );
     assert_contain(&output, "function: a::f");
+    assert_contain(&output, "function: <a::S as Call>::call");
+    assert_not_contain(&output, "function: <b::S as Call>::call");
     assert_not_contain(&output, "function: b::g");
     assert_not_contain(&output, "function: c::h");
 

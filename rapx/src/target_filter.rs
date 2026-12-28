@@ -64,9 +64,16 @@ pub(crate) fn module_path_matches(tcx: TyCtxt<'_>, def_id: DefId, filter: &str) 
                 .strip_prefix(&crate_prefix)
                 .is_some_and(|inner| inner == filter || inner.starts_with(&format!("{filter}::")))
     };
+    // A trait impl and its methods can print as `<Type as Trait>`, which does
+    // not start with a module. Match the enclosing module or the trait instead.
+    let impl_id = match tcx.def_kind(def_id) {
+        DefKind::Impl { of_trait: true } => Some(def_id),
+        _ => tcx.trait_impl_of_assoc(def_id),
+    };
     matches(&tcx.def_path_str(def_id))
-        || (matches!(tcx.def_kind(def_id), DefKind::Impl { .. })
-            && tcx.impl_opt_trait_ref(def_id).is_some_and(|trait_ref| {
-                matches(&tcx.def_path_str(trait_ref.skip_binder().def_id))
-            }))
+        || impl_id.is_some_and(|id| {
+            [tcx.parent(id), tcx.impl_trait_id(id)]
+                .iter()
+                .any(|&owner| matches(&tcx.def_path_str(owner)))
+        })
 }
