@@ -31,6 +31,10 @@ enum InlineStep<'tcx> {
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    pub(crate) fn set_extra_inline_depth(&mut self, depth: usize) {
+        self.path_state.inline.extra_inline_depth = depth;
+    }
+
     fn inline_feasibility(&self) -> SatResult {
         let solver = Solver::new();
         let safedrop = self.path_state.memory_events.is_some();
@@ -384,7 +388,9 @@ impl<'tcx> VmExecutor<'tcx> {
         caller_arg_locals: &[Option<Local>],
         dest: Local,
     ) -> bool {
-        if self.path_state.inline.inline_depth >= MAX_INLINE_DEPTH {
+        if self.path_state.inline.inline_depth
+            >= MAX_INLINE_DEPTH.saturating_add(self.path_state.inline.extra_inline_depth)
+        {
             // Keep an unknown return value and stop replaying this path after
             // the call; reachable checks report incomplete inlining.
             let dest_ty = self.frame_body().local_decls[dest].ty;
@@ -567,7 +573,10 @@ impl<'tcx> VmExecutor<'tcx> {
             let callee_local = Local::from_usize(i + 1);
             self.ensure_local_allocation(callee_local);
             let mut arg_val = arg_val.clone();
-            if let super::state::ValueSource::FieldBorrow { base, .. } = &mut arg_val.source {
+            if let super::state::ValueSource::FieldBorrow { base, fields } = &mut arg_val.source {
+                // The caller projection is already saved in arg_referent_fields.
+                // Subsequent reborrows start at the callee parameter.
+                fields.clear();
                 *base = callee_local;
             }
             if normalized_args.is_none()

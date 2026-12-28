@@ -139,6 +139,12 @@ fn loop_invariant_init_operands() {
         "initialize_range_manual",
         "initialize_while_assign",
         "initialize_range_manual_assign",
+        "initialize_iter_mut_assign",
+        "initialize_iter_mut_write_then_use",
+        "initialize_custom_iterator_then_use",
+        "initialize_branch_iterator_then_use",
+        "initialize_guarded_iterator_then_use",
+        "initialize_nested_iterator_then_use",
     ] {
         assert_successful_verdict(&output, function);
         let proof = extract_block_after(&output, &format!("function: {function}"));
@@ -156,12 +162,21 @@ fn loop_invariant_init_operands() {
                 | "initialize_range_manual"
                 | "initialize_while_assign"
                 | "initialize_range_manual_assign"
+                | "initialize_iter_mut_assign"
+                | "initialize_iter_mut_write_then_use"
+                | "initialize_custom_iterator_then_use"
+                | "initialize_branch_iterator_then_use"
+                | "initialize_guarded_iterator_then_use"
+                | "initialize_nested_iterator_then_use"
         ) {
             assert_contain(proof, "normal exit) Init(buf, u32,");
         }
         assert_not_contain(proof, "Init | Failed");
     }
     let raw_write = extract_block_after(&output, "function: initialize_ptr_write");
+    let direct_iter_write = extract_block_after(&output, "function: initialize_iter_mut_assign");
+    assert_contain(direct_iter_write, "proved loop exit");
+    assert_contain(direct_iter_write, "Init | Proved");
     assert_contain(raw_write, "loop contract proof: SOUND");
     assert_contain(raw_write, "Init | Proved");
     assert_not_contain(raw_write, "Init | Unknown");
@@ -188,6 +203,15 @@ fn loop_invariant_init_operands() {
 }
 
 #[test]
+fn loop_induction_survives_unrecognized_neighbor() {
+    let output = run_loop_case("multi_loop_fallback", LOOP_VERIFY_TARGETED);
+    let proof = extract_block_after(&output, "function: initialize_then_count");
+    assert_contain(proof, "loop contract proof: UNKNOWN");
+    assert_contain(proof, "symbolic iterator induction");
+    assert_contain(proof, "Init | Proved");
+}
+
+#[test]
 fn loop_invariant_init_iter_mut_requires_the_correct_write() {
     let output = run_loop_case(
         "initialize_negative",
@@ -209,6 +233,21 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
     let shortened = extract_block_after(&output, "function: shorten_range_manual");
     assert_contain(shortened, "normal exit) Init(buf, u32,");
     assert_contain(shortened, "Init | Unknown");
+    let skipped_iter = extract_block_after(&output, "function: skip_iter_mut_assign_then_use");
+    assert_contain(skipped_iter, "loop contract proof: UNKNOWN");
+    assert_contain(skipped_iter, "Init | Unknown");
+    let skipped_call = extract_block_after(&output, "function: skip_iter_mut_write_then_use");
+    assert_contain(skipped_call, "loop contract proof: UNKNOWN");
+    let clobbered = extract_block_after(&output, "function: clobber_other_iter_mut_assign");
+    assert_not_contain(clobbered, "result: SOUND");
+    let cross_loop =
+        extract_block_after(&output, "function: another_loop_tracks_the_written_buffer");
+    assert_not_contain(cross_loop, "result: SOUND");
+    assert_contain(cross_loop, "Init | Unknown");
+    let skipped_other = extract_block_after(&output, "function: two_buffers_skip_second_write");
+    assert_not_contain(skipped_other, "result: SOUND");
+    let unknown_value = extract_block_after(&output, "function: unknown_iter_mut_assign_then_use");
+    assert_contain(unknown_value, "loop contract proof: UNKNOWN");
     for function in [
         "skip_while",
         "write_other_while",
@@ -217,6 +256,7 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
         "skip_range",
         "skip_range_manual",
         "uninit_range_manual",
+        "uninit_iter_mut_assign",
         "unknown_value_range_manual",
         "first_only_range",
         "memory_gate_range",
@@ -266,7 +306,17 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
         &output,
         "custom_iterator_skips_slots (proof: UNKNOWN, assumed: no)",
     );
+    let skipped_after =
+        extract_block_after(&output, "function: custom_iterator_skips_slots_then_use");
+    assert_not_contain(skipped_after, "result: SOUND");
+    let forwarded_skip =
+        extract_block_after(&output, "function: custom_iterator_skips_forwarded_slot");
+    assert_not_contain(forwarded_skip, "result: SOUND");
+    assert_contain(forwarded_skip, "loop contract proof: UNKNOWN");
     assert_function_result(&output, "custom_iterator_stops_early", "UNKNOWN");
+    let stopped_after =
+        extract_block_after(&output, "function: custom_iterator_stops_early_then_use");
+    assert_not_contain(stopped_after, "result: SOUND");
     let stopped = extract_block_after(&output, "function: custom_iterator_stops_early");
     assert_contain(stopped, "Init | Unknown");
     assert_contain(
@@ -303,6 +353,58 @@ fn loop_inferred_init_summary() {
     let partial = extract_block_after(&output, &format!("function: {function}"));
     assert_contain(partial, "proved loop exit");
     assert_contain(partial, "Init | Unknown");
+}
+
+#[test]
+fn loop_dynamic_slice_iter_mut_init() {
+    let output = run_loop_case("full_slice", LOOP_VERIFY_TARGETED);
+    assert_function_result(
+        &output,
+        "full_slice_iter_mut",
+        "LIKELY SOUND (with loop bound)",
+    );
+    let proof = extract_block_after(&output, "function: full_slice_iter_mut");
+    assert_contain(proof, "proved loop exit");
+    assert_contain(proof, "Init | Proved");
+    assert_contain(proof, "loop contract proof: SOUND");
+}
+
+#[test]
+fn loop_deep_slice_metadata_forwarding() {
+    let output = run_loop_case("full_slice", LOOP_VERIFY_TARGETED);
+    assert_function_result(
+        &output,
+        "full_slice_deep_metadata",
+        "LIKELY SOUND (with loop bound)",
+    );
+    let proof = extract_block_after(&output, "function: full_slice_deep_metadata");
+    assert_contain(proof, "proved loop exit");
+    assert_contain(proof, "loop contract proof: SOUND");
+}
+
+#[test]
+fn loop_invariant_initializes_two_buffers() {
+    let output = run_loop_case("initialize", LOOP_VERIFY_TARGETED);
+    assert_function_result(&output, "initialize_two_buffers", "SOUND");
+    let proof = extract_block_after(&output, "function: initialize_two_buffers");
+    assert_contain(proof, "proved loop exit");
+    assert_contain(proof, "loop contract proof: SOUND");
+    assert_not_contain(proof, "Init | Unknown");
+}
+
+#[test]
+fn loop_invariant_iterator_forwarding() {
+    let output = run_loop_case("initialize", LOOP_VERIFY_TARGETED);
+    for function in [
+        "initialize_reborrow_then_use",
+        "initialize_nested_wrappers_then_use",
+        "initialize_deep_calls_then_use",
+    ] {
+        assert_function_result(&output, function, "SOUND");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "proved loop exit");
+        assert_contain(proof, "loop contract proof: SOUND");
+    }
 }
 
 #[test]
@@ -440,6 +542,8 @@ fn verify_loop_init_contracts() {
 #[test]
 fn loop_disjoint_indices_symbolic_return() {
     let output = run_loop_case("get_disjoint_unchecked_mut", LOOP_VERIFY_TARGETED);
+    assert_contain(&output, "Collected 1 function targets");
+    assert_contain(&output, "[1/1] Verifying get_disjoint_unchecked_mut");
     assert_function_result(&output, "get_disjoint_unchecked_mut", "SOUND");
     assert_contain(&output, "symbolic reference array");
     assert_contain(&output, "initialized array prefix");
@@ -466,6 +570,8 @@ fn loop_invariant_symbolic_range() {
         "get_disjoint_unchecked_mut",
         &["verify", "--mode", "targeted", "--array-length-limit", "2"],
     );
+    assert_contain(&output, "Collected 1 function targets");
+    assert_contain(&output, "[1/1] Verifying get_disjoint_unchecked_mut");
     assert_function_result(
         &output,
         "get_disjoint_unchecked_mut",

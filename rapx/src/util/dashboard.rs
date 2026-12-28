@@ -267,15 +267,6 @@ impl Dashboard {
             view.phase = "Analyzing targets";
         }
     }
-
-    /// Account for targets covered by a generic proof or skipped by policy.
-    pub(crate) fn skip(count: usize) {
-        if ENABLED.load(Ordering::Relaxed)
-            && let Some(view) = ACTIVE.lock().unwrap().as_mut()
-        {
-            view.finished += count;
-        }
-    }
 }
 
 impl Drop for Dashboard {

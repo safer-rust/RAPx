@@ -67,7 +67,7 @@ pub(crate) struct LoopProofStatus {
     /// The private Range cursor's start field is changed by `next`.
     exit_range_start: Option<Local>,
     /// The index induction checked each edge leaving the loop SCC.
-    index_direct_exit: bool,
+    direct_exit: bool,
     /// A range exchange whose storage premises must be checked in the caller's replay.
     exchange: Option<(BasicBlock, LoopRangeExchange)>,
     break_exits: Option<BreakExits>,
@@ -489,7 +489,7 @@ impl<'tcx> LoopPlan<'tcx> {
             }
             let normal = match valued {
                 Some((blocks, exit)) => Some((blocks.clone(), [*exit].into_iter().collect())),
-                None if proof.index_direct_exit => region.direct_exits(graph),
+                None if proof.direct_exit => region.direct_exits(graph),
                 None => clauses
                     .first()
                     .and_then(|source| source.site.loop_span)
@@ -1214,7 +1214,7 @@ fn scalar_expr<'tcx>(expr: &ContractExpr<'tcx>, graph: Option<&PathGraph<'tcx>>)
                         .is_some_and(|leaf| leaf.is_integral())
             })
         }),
-        ContractExpr::Const(_) => true,
+        ContractExpr::Const(_) | ContractExpr::ConstParam { .. } => true,
         ContractExpr::Unary { expr, .. } => scalar_expr(expr, graph),
         ContractExpr::Len(slice, method) => graph.is_some_and(|graph| {
             let ContractExpr::Place(place) = slice.as_ref() else {

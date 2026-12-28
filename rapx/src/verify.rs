@@ -433,11 +433,14 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn verify_function_group(
         &self,
         def_id: DefId,
-        mut attempts: Vec<(usize, FunctionAttempt<'tcx>)>,
+        mut attempts: Vec<FunctionAttempt<'tcx>>,
+        progress: usize,
         collector: &mut VerifyTargetCollector<'tcx>,
         target_count: usize,
     ) -> FunctionVerdicts<'tcx> {
         let target_path = self.tcx.def_path_str(def_id);
+        let started = std::time::Instant::now();
+        let task = Task::start(self.tcx, def_id, "preparing");
         let mut entry = FunctionVerdicts::default();
         if !self.config.aggressive
             && is_unsafe_fn(self.tcx, def_id)
@@ -445,7 +448,9 @@ impl<'tcx> VerifyDriver<'tcx> {
             && crate::contract::registry::get_std_contracts_from_json(self.tcx, def_id).is_none()
         {
             entry.missing_target_contract = true;
-            Dashboard::skip(attempts.len());
+            rap_info!(
+                "[rapx::verify] [{progress}/{target_count}] Skipping {target_path} (missing contract)"
+            );
             return entry;
         }
         let loop_errors = collector.collected_loops(def_id).errors.clone();
@@ -456,22 +461,12 @@ impl<'tcx> VerifyDriver<'tcx> {
                 crate::util::mir_utils::has_contract_attr(self.tcx, id, "rust_requires")
             })
         {
-            Dashboard::skip(attempts.len());
             attempts.clear();
         }
         let mut tried_generic = false;
         let mut attempts = attempts.into_iter();
-        while let Some((progress, FunctionAttempt { target, kind })) = attempts.next() {
+        while let Some(FunctionAttempt { target, kind }) = attempts.next() {
             let budget = TargetTimeBudget::new(self.config.target_timeout);
-            let task = Task::start(self.tcx, def_id, "preparing");
-            let instance = match kind {
-                FunctionAttemptKind::ArrayLength {
-                    parameter, length, ..
-                } => {
-                    format!(" ({parameter} = {length})")
-                }
-                _ => String::new(),
-            };
             let mut proved = false;
             let contract_first = matches!(kind, FunctionAttemptKind::ContractFirst);
             // Try all index types and lengths together before specializing either.
@@ -557,6 +552,14 @@ impl<'tcx> VerifyDriver<'tcx> {
                 // Try it before the concrete lengths on both dispatch paths.
                 let mut pending = fallbacks.into_iter();
                 while let Some(FunctionAttempt { target, kind }) = pending.next() {
+                    if let FunctionAttemptKind::ArrayLength {
+                        parameter, length, ..
+                    } = &kind
+                    {
+                        rap_info!(
+                            "[rapx::verify] Verifying {target_path} ({parameter} = {length})"
+                        );
+                    }
                     let exits = match kind {
                         FunctionAttemptKind::SymbolicArrayLength { fallbacks, .. }
                             if fallbacks != 0
@@ -607,7 +610,6 @@ impl<'tcx> VerifyDriver<'tcx> {
                                     for _ in pending.by_ref().take(fallbacks) {}
                                 } else {
                                     for _ in attempts.by_ref().take(fallbacks) {}
-                                    Dashboard::skip(fallbacks);
                                 }
                             }
                         }
@@ -634,15 +636,14 @@ impl<'tcx> VerifyDriver<'tcx> {
                     }
                 }
             }
-            rap_info!(
-                "[rapx::verify] [{progress}/{target_count}] Verifying {target_path}{instance} ({:.2}s)",
-                budget.elapsed().as_secs_f64()
-            );
             if proved {
-                Dashboard::skip(attempts.len());
                 break;
             }
         }
+        rap_info!(
+            "[rapx::verify] [{progress}/{target_count}] Verifying {target_path} ({:.2}s)",
+            started.elapsed().as_secs_f64()
+        );
         // Source diagnostics belong to the function, even when several instances ran.
         for diagnostic in &collector.declared_requires(def_id).diagnostics {
             entry.results.push(PropertyCheckResult {
@@ -683,39 +684,51 @@ impl<'tcx> VerifyDriver<'tcx> {
             VerifyTargetCollector::collect_all(self.tcx, Rc::clone(&self.config))
         });
 
-        let function_attempts = std::mem::take(&mut collector.function_attempts);
-        let target_count = function_attempts.len();
+        // Generic and concrete attempts contribute to one verdict per function.
+        let mut groups = indexmap::IndexMap::<DefId, Vec<_>>::new();
+        for attempt in std::mem::take(&mut collector.function_attempts) {
+            groups
+                .entry(attempt.target.def_id)
+                .or_default()
+                .push(attempt);
+        }
+        let target_count = groups.len();
         if let Some(dashboard) = &dashboard {
             dashboard.set_total(target_count);
         }
         rap_info!("[rapx::verify] Collected {target_count} function targets");
-        let mut groups = indexmap::IndexMap::<DefId, Vec<_>>::new();
-        for (index, attempt) in function_attempts.into_iter().enumerate() {
-            groups
-                .entry(attempt.target.def_id)
-                .or_default()
-                .push((index + 1, attempt));
-        }
+        let groups = groups.into_iter().enumerate();
         let tcx = self.tcx;
         let config = self.config.as_ref();
         let mut function_verdicts: FxHashMap<_, _> = if jobs == 1 {
             groups
-                .into_iter()
-                .map(|(def_id, targets)| {
+                .map(|(index, (def_id, targets))| {
                     (
                         def_id,
-                        self.verify_function_group(def_id, targets, &mut collector, target_count),
+                        self.verify_function_group(
+                            def_id,
+                            targets,
+                            index + 1,
+                            &mut collector,
+                            target_count,
+                        ),
                     )
                 })
                 .collect()
         } else {
-            crate::analysis::map_targets(jobs, groups, |(def_id, targets)| {
+            crate::analysis::map_targets(jobs, groups, |(index, (def_id, targets))| {
                 let config = Rc::new(config.clone());
                 let mut collector = VerifyTargetCollector::new(tcx, Rc::clone(&config));
                 let driver = VerifyDriver::new(tcx, config);
                 (
                     def_id,
-                    driver.verify_function_group(def_id, targets, &mut collector, target_count),
+                    driver.verify_function_group(
+                        def_id,
+                        targets,
+                        index + 1,
+                        &mut collector,
+                        target_count,
+                    ),
                 )
             })
             .into_iter()

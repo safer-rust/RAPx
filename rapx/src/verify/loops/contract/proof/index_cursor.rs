@@ -18,9 +18,9 @@ use crate::def_ids::{
 };
 
 use super::super::{LoopRegion, maybe_uninit_scalar, scalar_value, stable_buffer_bindings};
-use super::LoopVerifier;
 use super::cursors::checked_exit_havoc;
 use super::range::RangeIterator;
+use super::{DirectExitFrame, LoopVerifier};
 
 /// Keep loop-carried memory outside the initialized buffers and private iterator fixed.
 /// Pointer temporaries are accepted only when all their definitions trace to
@@ -242,19 +242,13 @@ pub(super) struct RangeCursor {
     buffers: Vec<Local>,
 }
 
-pub(super) struct IndexExitFrame {
-    pub(super) havoc: Vec<Local>,
-    pub(super) buffers: Vec<Local>,
-    pub(super) range_start: Option<Local>,
-}
-
 fn exit_frame(
     body: &rustc_middle::mir::Body<'_>,
     blocks: &FxHashSet<usize>,
     locals: &[Local],
     buffers: &[Local],
     range_start: Option<Local>,
-) -> Option<IndexExitFrame> {
+) -> Option<DirectExitFrame> {
     let mut writes: FxHashSet<_> = locals.iter().copied().collect();
     for &block in blocks {
         let data = &body.basic_blocks[BasicBlock::from_usize(block)];
@@ -278,7 +272,7 @@ fn exit_frame(
         // after the loop; dropping Range<usize> has no observable effect.
         checked_exit_havoc(body, blocks, [iterator].into_iter().collect(), &|_| true)?;
     }
-    Some(IndexExitFrame {
+    Some(DirectExitFrame {
         havoc,
         buffers: buffers.to_vec(),
         range_start,
@@ -286,13 +280,13 @@ fn exit_frame(
 }
 
 impl ScalarCursor {
-    pub(super) fn exit_frame(&self, body: &rustc_middle::mir::Body<'_>) -> Option<IndexExitFrame> {
+    pub(super) fn exit_frame(&self, body: &rustc_middle::mir::Body<'_>) -> Option<DirectExitFrame> {
         exit_frame(body, &self.blocks, &self.locals, &self.buffers, None)
     }
 }
 
 impl RangeCursor {
-    pub(super) fn exit_frame(&self, body: &rustc_middle::mir::Body<'_>) -> Option<IndexExitFrame> {
+    pub(super) fn exit_frame(&self, body: &rustc_middle::mir::Body<'_>) -> Option<DirectExitFrame> {
         exit_frame(
             body,
             &self.blocks,

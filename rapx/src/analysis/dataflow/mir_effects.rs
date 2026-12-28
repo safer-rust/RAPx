@@ -14,12 +14,10 @@ use rustc_middle::{
 
 use crate::{
     analysis::dataflow::call_write,
-    compat::{FxHashSet, MirTerminatorExt as _, Spanned, typing_env_post_analysis},
+    compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, Spanned, typing_env_post_analysis},
     def_ids::{diagnostic_api, intrinsic_api, lang_api, other_api, type_ids},
     util::mir_utils,
 };
-
-const MAX_CALL_DEPTH: usize = 12;
 
 /// Where a standard write API guarantees an initialized pointee on normal
 /// return. The VM still executes the call; consumers use this only to relate
@@ -64,6 +62,16 @@ pub(crate) fn owned_vec_iterator_call<'tcx>(
     } else {
         None
     }
+}
+
+pub(crate) fn is_std_slice_iterator_next(tcx: TyCtxt<'_>, func: &Operand<'_>) -> bool {
+    func.const_fn_def().is_some_and(|(callee, args)| {
+        lang_api::matches(tcx, callee, lang_api::LangItem::IteratorNext)
+            && args.types().next().is_some_and(|ty| {
+                ty.ty_adt_def()
+                    .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
+            })
+    })
 }
 
 pub(crate) fn initialized_write_location<'tcx>(
@@ -132,6 +140,28 @@ pub(crate) fn instantiated_body<'tcx>(
             EarlyBinder::bind(tcx, tcx.optimized_mir(instance.def_id()).clone()),
         )
         .ok()
+}
+
+/// Add a call edge only when it cannot close a cycle in the inspected graph.
+pub(crate) fn insert_acyclic_call(
+    calls: &mut FxHashMap<DefId, FxHashSet<DefId>>,
+    caller: DefId,
+    callee: DefId,
+) -> bool {
+    let mut reachable = vec![callee];
+    let mut seen = FxHashSet::default();
+    while let Some(next) = reachable.pop() {
+        if next == caller {
+            return false;
+        }
+        if seen.insert(next)
+            && let Some(children) = calls.get(&next)
+        {
+            reachable.extend(children.iter().copied());
+        }
+    }
+    calls.entry(caller).or_default().insert(callee);
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -449,7 +479,7 @@ fn inspect_call<'tcx>(
     private_args: &[Local],
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
-    let Some((callee, generic_args)) = func.const_fn_def() else {
+    let Some((callee, _)) = func.const_fn_def() else {
         return false;
     };
     // Slice `next` only moves the receiver's cursor and yields a borrow of
@@ -457,11 +487,7 @@ fn inspect_call<'tcx>(
     if policy == StoragePolicy::Private
         && private_args.contains(&Local::from_usize(1))
         && args.len() == 1
-        && lang_api::matches(tcx, callee, lang_api::LangItem::IteratorNext)
-        && generic_args.types().next().is_some_and(|ty| {
-            ty.ty_adt_def()
-                .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
-        })
+        && is_std_slice_iterator_next(tcx, func)
     {
         return true;
     }
@@ -540,7 +566,7 @@ fn inspect_instance<'tcx>(
     {
         return true;
     }
-    if stack.len() == MAX_CALL_DEPTH || !stack.insert(instance) {
+    if !stack.insert(instance) {
         return false;
     }
     let body = if policy == StoragePolicy::Private
@@ -1038,30 +1064,46 @@ fn is_slice_pointer(ty: Ty<'_>) -> bool {
 /// Recognize a forwarder of its sole slice argument's metadata, including
 /// copies, reborrows, and calls to other proven metadata forwarders.
 pub(crate) fn returns_slice_metadata(tcx: TyCtxt<'_>, callee: DefId) -> bool {
-    tcx.is_mir_available(callee)
-        && metadata_body(
-            tcx,
-            typing_env_post_analysis(tcx, callee),
-            tcx.optimized_mir(callee),
-            0,
-        )
+    if !tcx.is_mir_available(callee) {
+        return false;
+    }
+    let env = typing_env_post_analysis(tcx, callee);
+    let mut pending = vec![(callee, tcx.optimized_mir(callee).clone())];
+    let mut seen_instances = FxHashSet::default();
+    let mut calls = FxHashMap::default();
+    while let Some((owner, body)) = pending.pop() {
+        let Some(callees) = metadata_body(tcx, env, &body) else {
+            return false;
+        };
+        for instance in callees {
+            if !insert_acyclic_call(&mut calls, owner, instance.def_id()) {
+                return false;
+            }
+            if seen_instances.insert(instance) {
+                let Some(body) = instantiated_body(tcx, env, instance) else {
+                    return false;
+                };
+                pending.push((instance.def_id(), body));
+            }
+        }
+    }
+    true
 }
 
 fn metadata_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
     body: &Body<'tcx>,
-    depth: usize,
-) -> bool {
+) -> Option<Vec<Instance<'tcx>>> {
     use LengthValue::{Length, Slice};
-    if depth == MAX_CALL_DEPTH || body.arg_count != 1 || body.return_ty() != tcx.types.usize {
-        return false;
+    if body.arg_count != 1 || body.return_ty() != tcx.types.usize {
+        return None;
     }
     let Some(arg) = body.args_iter().next() else {
-        return false;
+        return None;
     };
     if !is_slice_pointer(body.local_decls[arg].ty) {
-        return false;
+        return None;
     }
     let mut values = vec![None; body.local_decls.len()];
     values[arg.as_usize()] = Some(Slice);
@@ -1070,13 +1112,14 @@ fn metadata_body<'tcx>(
     };
     let mut seen = FxHashSet::<BasicBlock>::default();
     let mut block = START_BLOCK;
+    let mut callees = Vec::new();
     while seen.insert(block) {
         let data = &body.basic_blocks[block];
         for statement in &data.statements {
             match &statement.kind {
                 StatementKind::Assign(assign) => {
                     let Some(dest) = assign.0.as_local() else {
-                        return false;
+                        return None;
                     };
                     values[dest.as_usize()] = match &assign.1 {
                         Rvalue::Use(operand, ..) => value(&values, operand),
@@ -1092,7 +1135,7 @@ fn metadata_body<'tcx>(
                         Rvalue::UnaryOp(UnOp::PtrMetadata, operand) => {
                             matches!(value(&values, operand), Some(Slice)).then_some(Length)
                         }
-                        _ => return false,
+                        _ => return None,
                     };
                 }
                 StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
@@ -1101,12 +1144,12 @@ fn metadata_body<'tcx>(
                 #[cfg(rapx_mir_storage_alloc)]
                 StatementKind::StorageAlloc(_) => {}
                 StatementKind::Nop => {}
-                _ => return false,
+                _ => return None,
             }
         }
         match &data.rapx_terminator().kind {
             TerminatorKind::Return => {
-                return matches!(values[RETURN_PLACE.as_usize()], Some(Length));
+                return matches!(values[RETURN_PLACE.as_usize()], Some(Length)).then_some(callees);
             }
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::Call {
@@ -1117,22 +1160,19 @@ fn metadata_body<'tcx>(
                 unwind,
                 ..
             } if !matches!(unwind, rustc_middle::mir::UnwindAction::Cleanup(_)) => {
-                let [arg] = &args[..] else { return false };
+                let [arg] = &args[..] else { return None };
                 let Some(dest) = destination.as_local() else {
-                    return false;
+                    return None;
                 };
-                if !matches!(value(&values, &arg.node), Some(Slice))
-                    || !resolve(tcx, env, func)
-                        .and_then(|instance| instantiated_body(tcx, env, instance))
-                        .is_some_and(|callee| metadata_body(tcx, env, &callee, depth + 1))
-                {
-                    return false;
+                if !matches!(value(&values, &arg.node), Some(Slice)) {
+                    return None;
                 }
+                callees.push(resolve(tcx, env, func)?);
                 values[dest.as_usize()] = Some(Length);
                 block = *next;
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
 }

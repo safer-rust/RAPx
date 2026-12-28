@@ -63,7 +63,7 @@ pub(crate) const LOCAL_CALLEE_BLOCK_LIMIT: usize = 32;
 pub(crate) const HINTED_CALLEE_BLOCK_LIMIT: usize = 128;
 
 /// Recursion depth bound for runtime MIR inlining; this caps Rust stack nesting.
-pub(crate) const MAX_INLINE_DEPTH: usize = 8;
+pub(crate) const MAX_INLINE_DEPTH: usize = 10;
 
 /// Fallback block visits when an instantiated array's length cannot be recovered.
 pub(crate) const MAX_INLINE_BLOCK_VISITS: usize = 8;

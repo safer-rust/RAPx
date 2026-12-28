@@ -48,8 +48,10 @@ pub(crate) struct InlineCtx<'tcx> {
     pub(super) pending_exchange: Option<super::range_exchange::PendingExchange<'tcx>>,
     /// Depth of a structurally proved exchange leaf already replayed as one effect.
     pub(super) exchange_leaf_depth: Option<usize>,
-    /// Recursive inlining depth, bounded by `MAX_INLINE_DEPTH`.
+    /// Recursive inlining depth, checked against the active call budget.
     pub inline_depth: usize,
+    /// Extra depth certified for an acyclic call graph.
+    pub extra_inline_depth: usize,
     /// The inlined callee has a generic-dependent constant call operand and an unresolved type argument.
     pub symbolic_generic_const_inline: bool,
     /// Whether a truncated inline stopped this path's MIR replay.

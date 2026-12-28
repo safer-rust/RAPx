@@ -10,6 +10,7 @@ use z3::ast::{Ast, Int};
 use super::state::{
     AllocBoundFact, AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
+use crate::compat::FxHashSet;
 use crate::def_ids::{diagnostic_api, type_ids};
 use crate::util::mir_utils;
 
@@ -311,10 +312,12 @@ fn iterator_endpoints(ty: Ty<'_>) -> Option<(usize, usize)> {
 pub(crate) struct SliceCursor {
     pub(crate) local: Local,
     pub(crate) custom_wrapper: bool,
+    pub(crate) borrowed_slice: bool,
     stride: Option<u64>,
     count: Option<usize>,
     fields: Vec<usize>,
     stable_fields: Vec<Vec<usize>>,
+    checked_call_depth: usize,
 }
 
 impl SliceCursor {
@@ -323,7 +326,7 @@ impl SliceCursor {
         caller: DefId,
         local: Local,
         ty: Ty<'tcx>,
-        check_wrapper: impl Fn(TyCtxt<'tcx>, DefId, usize) -> bool,
+        check_wrapper: impl Fn(TyCtxt<'tcx>, DefId, usize) -> Option<usize>,
     ) -> Option<Self> {
         let TyKind::Adt(def, args) = ty.kind() else {
             return None;
@@ -351,9 +354,14 @@ impl SliceCursor {
         // after the VM executes the loop edge.
         let mut custom_wrapper = false;
         let mut stable_fields = Vec::new();
-        for _ in 0..4 {
+        let mut checked_call_depth = 0;
+        let mut seen = FxHashSet::default();
+        loop {
             if iterator_endpoints(iter).is_some() {
                 break;
+            }
+            if !seen.insert(iter) {
+                return None;
             }
             let TyKind::Adt(wrapper, args) = iter.kind() else {
                 return None;
@@ -377,9 +385,7 @@ impl SliceCursor {
                 }
             }
             let (index, inner_ty) = inner?;
-            if !check_wrapper(tcx, wrapper.did(), index) {
-                return None;
-            }
+            checked_call_depth = checked_call_depth.max(check_wrapper(tcx, wrapper.did(), index)?);
             iter = inner_ty;
             fields.push(index);
             custom_wrapper = true;
@@ -410,11 +416,17 @@ impl SliceCursor {
         Some(Self {
             local,
             custom_wrapper,
+            borrowed_slice: !owned,
             stride,
             count,
             fields,
             stable_fields,
+            checked_call_depth,
         })
+    }
+
+    pub(crate) fn checked_call_depth(&self) -> usize {
+        self.checked_call_depth
     }
 }
 

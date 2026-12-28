@@ -1,8 +1,9 @@
 //! Locate slice cursors and restrict the writes permitted by cursor induction.
 
+use crate::contract::MirBase as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, Location, Place, ProjectionElem, Rvalue, StatementKind,
+    BasicBlock, Body, Local, Location, Operand, Place, ProjectionElem, Rvalue, StatementKind,
     TerminatorKind,
     visit::{MutatingUseContext, PlaceContext, Visitor},
 };
@@ -10,9 +11,11 @@ use rustc_middle::mir::{
 use crate::{
     analysis::dataflow::mir_effects::{
         body_writes_only_receiver_on_return, call_preserves_storage_on_return,
-        call_writes_only_receiver_on_return, initialized_write_location, instantiated_body,
+        call_writes_only_receiver_on_return, initialized_write_location, insert_acyclic_call,
+        instantiated_body, is_std_slice_iterator_next,
     },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
+    contract::{ContractExpr, Property, PropertyArg, PropertyKind},
     def_ids::{
         lang_api::{self, LangItem},
         type_ids,
@@ -22,24 +25,61 @@ use crate::{
 };
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 
-use super::super::LocalUse;
-use super::{LoopRegion, LoopVerifier, scalar_value};
+use super::super::{LocalUse, buffer_element, stable_buffer_bindings};
+use super::{DirectExitFrame, LoopRegion, LoopVerifier, maybe_uninit_scalar, scalar_value};
 
 pub(super) struct CursorLoop {
     pub(super) cursor: SliceCursor,
     pub(super) blocks: FxHashSet<usize>,
     pub(super) locals: FxHashSet<Local>,
     pub(super) mutates_external_storage: bool,
+    call_effects: FxHashMap<BasicBlock, CursorCallEffect>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorCallEffect {
+    Next,
+    InitializedWrite,
+    PreservesStorage,
+    ReceiverWrite,
+    Unknown,
+}
+
+fn cursor_call_effect<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+    args: &[crate::compat::Spanned<Operand<'tcx>>],
+) -> CursorCallEffect {
+    let Some((callee, _)) = func.const_fn_def() else {
+        return CursorCallEffect::Unknown;
+    };
+    if lang_api::matches(tcx, callee, LangItem::IteratorNext) {
+        CursorCallEffect::Next
+    } else if initialized_write_location(tcx, owner, body, func, args).is_some() {
+        CursorCallEffect::InitializedWrite
+    } else if call_preserves_storage_on_return(tcx, owner, func) {
+        CursorCallEffect::PreservesStorage
+    } else if call_writes_only_receiver_on_return(tcx, owner, func) {
+        CursorCallEffect::ReceiverWrite
+    } else {
+        CursorCallEffect::Unknown
+    }
 }
 
 /// The VM can generalize a cursor only after the verifier establishes that
 /// every reachable `next` body is finite and confined to the receiver.
-pub(super) fn checkable_slice_next(tcx: TyCtxt<'_>, wrapper: DefId, inner_field: usize) -> bool {
+pub(super) fn checkable_slice_next(
+    tcx: TyCtxt<'_>,
+    wrapper: DefId,
+    inner_field: usize,
+) -> Option<usize> {
     let Some(next) = tcx.lang_items().get(LangItem::IteratorNext) else {
-        return false;
+        return None;
     };
     let Some(iterator_trait) = tcx.trait_of_assoc(next) else {
-        return false;
+        return None;
     };
     let methods: Vec<_> = tcx
         .all_impls(iterator_trait)
@@ -53,15 +93,16 @@ pub(super) fn checkable_slice_next(tcx: TyCtxt<'_>, wrapper: DefId, inner_field:
         .filter_map(|impl_id| tcx.impl_item_implementor_ids(impl_id).get(&next).copied())
         .collect();
     let [method] = methods.as_slice() else {
-        return false;
+        return None;
     };
     if !tcx.is_mir_available(*method) {
-        return false;
+        return None;
     }
     let body = tcx.optimized_mir(*method);
-    acyclic_next_body(tcx, *method, body, &mut FxHashSet::default())
-        && body_writes_only_receiver_on_return(tcx, *method, body)
-        && wrapper_side_fields_are_read_only(body, inner_field)
+    let depth = acyclic_next_body(tcx, *method, body)?;
+    (body_writes_only_receiver_on_return(tcx, *method, body)
+        && wrapper_side_fields_are_read_only(body, inner_field))
+    .then_some(depth)
 }
 
 fn wrapper_side_fields_are_read_only(body: &Body<'_>, inner_field: usize) -> bool {
@@ -91,81 +132,168 @@ fn wrapper_side_fields_are_read_only(body: &Body<'_>, inner_field: usize) -> boo
     !uses.invalid
 }
 
-fn acyclic_next_body<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    owner: DefId,
-    body: &Body<'tcx>,
-    calls: &mut FxHashSet<DefId>,
-) -> bool {
-    if !calls.insert(owner) || calls.len() > 12 {
-        return false;
-    }
-    fn visit<'tcx>(
-        tcx: TyCtxt<'tcx>,
-        owner: DefId,
-        body: &Body<'tcx>,
-        block: BasicBlock,
-        calls: &mut FxHashSet<DefId>,
-        visiting: &mut FxHashSet<BasicBlock>,
-        done: &mut FxHashSet<BasicBlock>,
-    ) -> bool {
-        if done.contains(&block) {
-            return true;
-        }
-        if !visiting.insert(block) || body.basic_blocks[block].is_cleanup {
-            return false;
-        }
-        let term = body.basic_blocks[block].rapx_terminator();
-        if let TerminatorKind::Call { func, .. } = &term.kind {
-            let trusted_slice_next = func.const_fn_def().is_some_and(|(callee, args)| {
-                tcx.is_lang_item(callee, LangItem::IteratorNext)
-                    && args.types().next().is_some_and(|ty| {
-                        ty.ty_adt_def()
-                            .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
-                    })
-            });
-            if !trusted_slice_next {
-                let Some(instance) = resolve::resolve_callee_instance(tcx, owner, func) else {
-                    return false;
-                };
-                let Some(callee_body) =
-                    instantiated_body(tcx, typing_env_post_analysis(tcx, owner), instance)
-                else {
-                    return false;
-                };
-                if !acyclic_next_body(tcx, instance.def_id(), &callee_body, calls) {
-                    return false;
+fn acyclic_next_body<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, body: &Body<'tcx>) -> Option<usize> {
+    let mut pending = vec![(owner, body.clone())];
+    let mut seen_instances = FxHashSet::default();
+    let mut calls: FxHashMap<DefId, FxHashSet<DefId>> = FxHashMap::default();
+    while let Some((owner, body)) = pending.pop() {
+        let mut visiting = FxHashSet::default();
+        let mut done = FxHashSet::default();
+        let mut blocks = vec![(BasicBlock::from_usize(0), false)];
+        while let Some((block, leaving)) = blocks.pop() {
+            if leaving {
+                visiting.remove(&block);
+                done.insert(block);
+                continue;
+            }
+            if done.contains(&block) {
+                continue;
+            }
+            if !visiting.insert(block) || body.basic_blocks[block].is_cleanup {
+                return None;
+            }
+            let term = body.basic_blocks[block].rapx_terminator();
+            if let TerminatorKind::Call { func, .. } = &term.kind
+                && !is_std_slice_iterator_next(tcx, func)
+            {
+                let instance = resolve::resolve_callee_instance(tcx, owner, func)?;
+                let callee = instance.def_id();
+                if !insert_acyclic_call(&mut calls, owner, callee) {
+                    return None;
+                }
+                if seen_instances.insert(instance) {
+                    let env = typing_env_post_analysis(tcx, owner);
+                    pending.push((callee, instantiated_body(tcx, env, instance)?));
                 }
             }
+            let children: Vec<_> = term.successors().collect();
+            if children.is_empty() && !matches!(term.kind, TerminatorKind::Return) {
+                return None;
+            }
+            blocks.push((block, true));
+            blocks.extend(children.into_iter().map(|next| (next, false)));
         }
-        let children: Vec<_> = term.successors().collect();
-        if children.is_empty() && !matches!(term.kind, TerminatorKind::Return) {
-            return false;
-        }
-        if !children
-            .into_iter()
-            .all(|next| visit(tcx, owner, body, next, calls, visiting, done))
-        {
-            return false;
-        }
-        visiting.remove(&block);
-        done.insert(block);
-        true
     }
-    let checked = visit(
-        tcx,
-        owner,
-        body,
-        BasicBlock::from_usize(0),
-        calls,
-        &mut FxHashSet::default(),
-        &mut FxHashSet::default(),
-    );
-    calls.remove(&owner);
-    checked
+    Some(calls.len() + 1)
 }
 
 impl CursorLoop {
+    /// A borrowed slice cursor may export an Init fact after checked element
+    /// writes when replay matches every write to the buffer prefix.
+    pub(super) fn initialized_exit_frame<'tcx>(
+        &self,
+        graph: &super::super::PathGraph<'tcx>,
+        header: BasicBlock,
+        facts: &[&Property<'tcx>],
+    ) -> Option<(DirectExitFrame, FxHashSet<BasicBlock>)> {
+        if !self.cursor.borrowed_slice {
+            return None;
+        }
+        let body = graph.cfg.body();
+        let tcx = graph.tcx();
+        let mut buffers = FxHashSet::default();
+        let mut elements = FxHashSet::default();
+        for fact in facts
+            .iter()
+            .filter(|fact| fact.kind() == Some(PropertyKind::Init))
+        {
+            let [
+                PropertyArg::Expr(ContractExpr::Place(place)),
+                PropertyArg::Ty(element),
+                _,
+            ] = fact.args()
+            else {
+                return None;
+            };
+            if !place.projections.is_empty() {
+                return None;
+            }
+            let buffer = place.base.to_local();
+            if buffer_element(body, buffer) != Some(*element) {
+                return None;
+            }
+            buffers.insert(buffer);
+            elements.insert(*element);
+        }
+        if buffers.is_empty()
+            || !stable_buffer_bindings(body, &buffers.iter().copied().collect::<Vec<_>>())
+        {
+            return None;
+        }
+        let mut writes = FxHashSet::default();
+        for &index in &self.blocks {
+            let block = BasicBlock::from_usize(index);
+            let data = &body.basic_blocks[block];
+            if data.is_cleanup {
+                return None;
+            }
+            let mut projected = 0;
+            for statement in &data.statements {
+                match &statement.kind {
+                    StatementKind::Assign(assign) if assign.0.as_local().is_some() => {}
+                    StatementKind::Assign(assign) => {
+                        let element = maybe_uninit_scalar(assign.0.ty(&body.local_decls, tcx).ty)?;
+                        let Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) =
+                            &assign.1
+                        else {
+                            return None;
+                        };
+                        if !elements.contains(&element)
+                            || source.as_local().is_none_or(|local| {
+                                maybe_uninit_scalar(body.local_decls[local].ty) != Some(element)
+                            })
+                        {
+                            return None;
+                        }
+                        projected += 1;
+                        writes.insert(block);
+                    }
+                    StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::Nop => {}
+                    _ => return None,
+                }
+            }
+            if projected > 1 {
+                return None;
+            }
+            match &data.rapx_terminator().kind {
+                TerminatorKind::Goto { .. } if projected > 0 => {}
+                TerminatorKind::Goto { .. }
+                | TerminatorKind::SwitchInt { .. }
+                | TerminatorKind::Assert { .. }
+                    if projected == 0 => {}
+                TerminatorKind::Call { .. } if projected == 0 => {
+                    match self.call_effects.get(&block)? {
+                        CursorCallEffect::Next if block == header => {}
+                        CursorCallEffect::PreservesStorage => {}
+                        CursorCallEffect::InitializedWrite => {
+                            writes.insert(block);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if writes.is_empty() {
+            return None;
+        }
+        let mut havoc = self.locals.clone();
+        havoc.insert(self.cursor.local);
+        let havoc = checked_exit_havoc(body, &self.blocks, havoc, &|_| false)?;
+        let mut buffers: Vec<_> = buffers.into_iter().collect();
+        buffers.sort_unstable();
+        Some((
+            DirectExitFrame {
+                havoc,
+                buffers,
+                range_start: None,
+            },
+            writes,
+        ))
+    }
+
     /// A summary must not drop aggregates observed outside the loop or retain
     /// aliases to locals whose storage it havocs.
     pub(super) fn exit_havoc(&self, body: &Body<'_>) -> Option<Vec<Local>> {
@@ -285,6 +413,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     blocks: region.blocks,
                     locals: FxHashSet::default(),
                     mutates_external_storage: false,
+                    call_effects: FxHashMap::default(),
                 },
             );
         }
@@ -302,7 +431,21 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 for stmt in &data.statements {
                     match &stmt.kind {
                         StatementKind::Assign(assign) => {
-                            entry.locals.insert(assign.0.as_local()?);
+                            if let Some(local) = assign.0.as_local() {
+                                entry.locals.insert(local);
+                            } else if maybe_uninit_scalar(
+                                assign.0.ty(&body.local_decls, self.graph.tcx()).ty,
+                            )
+                            .is_some()
+                            {
+                                // The VM checks a direct element store. Its
+                                // destination is matched to each Init prefix
+                                // during replay, and no exit summary may
+                                // preserve unrelated storage.
+                                entry.mutates_external_storage = true;
+                            } else {
+                                return None;
+                            }
                         }
                         StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
                             entry.locals.insert(*local);
@@ -322,28 +465,23 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         target: Some(_),
                         ..
                     } => {
-                        let (callee, _) = func.const_fn_def()?;
-                        if lang_api::matches(self.graph.tcx(), callee, LangItem::IteratorNext) {
-                            let cursor = *headers.get(&block)?;
-                            if block != header {
-                                entry.locals.insert(cursor);
-                            }
-                        } else if initialized_write_location(
+                        let effect = cursor_call_effect(
                             self.graph.tcx(),
                             self.graph.def_id(),
                             body,
                             func,
                             args,
-                        )
-                        .is_some()
-                        {
+                        );
+                        entry.call_effects.insert(block, effect);
+                        if effect == CursorCallEffect::Next {
+                            let cursor = *headers.get(&block)?;
+                            if block != header {
+                                entry.locals.insert(cursor);
+                            }
+                        } else if effect == CursorCallEffect::InitializedWrite {
                             // Exit summaries cannot retain unrelated memory facts.
                             entry.mutates_external_storage = true;
-                        } else if !call_preserves_storage_on_return(
-                            self.graph.tcx(),
-                            self.graph.def_id(),
-                            func,
-                        ) {
+                        } else if effect != CursorCallEffect::PreservesStorage {
                             let Some(receiver) = private_numeric_receiver(
                                 self.graph.tcx(),
                                 body,
@@ -351,13 +489,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                                 args,
                                 destination.local,
                             )
-                            .filter(|_| {
-                                call_writes_only_receiver_on_return(
-                                    self.graph.tcx(),
-                                    self.graph.def_id(),
-                                    func,
-                                )
-                            }) else {
+                            .filter(|_| effect == CursorCallEffect::ReceiverWrite) else {
                                 log::debug!(
                                     "cannot isolate cursor loop call writes at {block:?}: {func:?}"
                                 );

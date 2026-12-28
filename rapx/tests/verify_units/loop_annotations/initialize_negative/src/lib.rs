@@ -80,6 +80,92 @@ pub fn uninit_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
 }
 
 #[rapx::verify]
+pub fn uninit_iter_mut_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = MaybeUninit::uninit();
+    }
+}
+
+#[rapx::verify]
+pub fn skip_iter_mut_assign_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in buf.iter_mut().enumerate() {
+        if i != 0 {
+            *slot = MaybeUninit::new(42);
+        }
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn skip_iter_mut_write_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in buf.iter_mut().enumerate() {
+        if i != 0 {
+            slot.write(42);
+        }
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+#[rapx::requires(Init(other, u32, N))]
+pub fn clobber_other_iter_mut_assign<const N: usize>(
+    buf: &mut [MaybeUninit<u32>; N],
+    other: &mut [MaybeUninit<u32>; N],
+) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = MaybeUninit::new(42);
+        other[i] = MaybeUninit::uninit();
+    }
+    unsafe { require_initialized(other) };
+}
+
+#[rapx::verify]
+pub fn another_loop_tracks_the_written_buffer<const N: usize>(
+    buf: &mut [MaybeUninit<u32>; N],
+    other: &mut [MaybeUninit<u32>; N],
+) {
+    #[rapx::loops::invariant(i <= N, Init(other, u32, 0))]
+    for (i, _slot) in other.iter_mut().enumerate() {}
+
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, _slot) in buf.iter_mut().enumerate() {
+        other[i].write(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn two_buffers_skip_second_write<const N: usize>(
+    buf: &mut [MaybeUninit<u32>; N],
+    other: &mut [MaybeUninit<u32>; N],
+) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i), Init(other, u32, i))]
+    for (i, slot) in buf.iter_mut().enumerate() {
+        slot.write(42);
+        if i != 0 {
+            other[i].write(43);
+        }
+    }
+    unsafe { require_initialized(other) };
+}
+
+#[rapx::verify]
+pub fn unknown_iter_mut_assign_then_use<const N: usize>(
+    buf: &mut [MaybeUninit<u32>; N],
+    value: MaybeUninit<u32>,
+) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = value;
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
 pub fn unknown_value_range_manual<const N: usize>(
     buf: &mut [MaybeUninit<u32>; N],
     value: MaybeUninit<u32>,
@@ -292,6 +378,47 @@ pub fn custom_iterator_skips_slots<const N: usize>(buf: &mut [MaybeUninit<u32>; 
     }
 }
 
+#[rapx::verify]
+pub fn custom_iterator_skips_slots_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in SkipOne(buf.iter_mut()).enumerate() {
+        slot.write(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
+type SkipSlots<'a> = std::slice::IterMut<'a, MaybeUninit<u32>>;
+
+#[inline(never)]
+fn forwarded_slot<'a>(iter: &mut SkipSlots<'a>) -> Option<&'a mut MaybeUninit<u32>> {
+    iter.next()
+}
+
+#[inline(never)]
+fn forwarded_slot_again<'a>(iter: &mut SkipSlots<'a>) -> Option<&'a mut MaybeUninit<u32>> {
+    forwarded_slot(iter)
+}
+
+struct SkipForwarded<'a>(SkipSlots<'a>);
+
+impl<'a> Iterator for SkipForwarded<'a> {
+    type Item = &'a mut MaybeUninit<u32>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()?;
+        forwarded_slot_again(&mut self.0)
+    }
+}
+
+#[rapx::verify]
+pub fn custom_iterator_skips_forwarded_slot<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for (i, slot) in SkipForwarded(buf.iter_mut()).enumerate() {
+        slot.write(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
 struct Disabled<'a> {
     enabled: bool,
     iter: std::slice::IterMut<'a, MaybeUninit<u32>>,
@@ -316,6 +443,20 @@ pub fn custom_iterator_stops_early<const N: usize>(buf: &mut [MaybeUninit<u32>; 
     {
         slot.write(42);
     }
+}
+
+#[rapx::verify]
+pub fn custom_iterator_stops_early_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    for (_i, slot) in (Disabled {
+        enabled: false,
+        iter: buf.iter_mut(),
+    })
+    .enumerate()
+    {
+        slot.write(42);
+    }
+    unsafe { require_initialized(buf) };
 }
 
 struct Flip<'a> {

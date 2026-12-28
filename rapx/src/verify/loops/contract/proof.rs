@@ -330,16 +330,60 @@ fn prove_with_return<'tcx>(
             .iter()
             .any(|result| result.result == CheckResult::Failed)
     {
-        if let Some(reachable_statuses) = verifier.prove_reachable_loop_invariants(
+        let reachable = verifier.prove_reachable_loop_invariants(
             annotations,
             matches!(mode, LoopProofMode::CalleeExits),
-        ) {
-            verifier.results.drain(..induction_results);
-            statuses = reachable_statuses;
-        } else if let Some(nested) = verifier.prove_nested_scalars(annotations) {
-            verifier.results.drain(..induction_results);
-            statuses = nested;
-        } else if matches!(mode, LoopProofMode::Reachable) {
+        );
+        let fallback = reachable.or_else(|| {
+            verifier.results.truncate(induction_results);
+            verifier.prove_nested_scalars(annotations)
+        });
+        let results = verifier.results.split_off(induction_results);
+        if let Some(proved) = fallback {
+            verifier
+                .results
+                .retain(|result| !proved.contains_key(&result.checkpoint.block));
+            verifier.results.extend(results);
+            statuses.extend(proved);
+        }
+        // An unsupported cursor in one loop must not prevent another
+        // loop from using the reachable-state induction proof.
+        let mut headers: Vec<_> = annotations.keys().copied().collect();
+        headers.sort_unstable();
+        for header in headers {
+            if budget.expired()
+                || statuses
+                    .get(&header)
+                    .is_some_and(|status| status.invariant || status.refuted)
+                || !verifier
+                    .results
+                    .iter()
+                    .any(|result| result.checkpoint.block == header && !result.result.is_proved())
+            {
+                continue;
+            }
+            let selected = [(header, annotations[&header].clone())]
+                .into_iter()
+                .collect();
+            let start = verifier.results.len();
+            let proof = verifier.prove_reachable_loop_invariants(
+                &selected,
+                matches!(mode, LoopProofMode::CalleeExits),
+            );
+            let results = verifier.results.split_off(start);
+            let Some(status) = proof.and_then(|mut statuses| statuses.remove(&header)) else {
+                continue;
+            };
+            if !status.invariant && !status.refuted {
+                continue;
+            }
+            verifier
+                .results
+                .retain(|result| result.checkpoint.block != header);
+            verifier.results.extend(results);
+            statuses.insert(header, status);
+        }
+        if matches!(mode, LoopProofMode::Reachable) {
             verifier.prove_numeric_cursor_obligations(annotations);
         }
     }
@@ -380,6 +424,14 @@ struct LoopVerifier<'a, 'tcx> {
     entry_init: Vec<Property<'tcx>>,
     ignored_control: FxHashSet<Location>,
     results: Vec<PropertyCheckResult<'tcx>>,
+}
+
+/// Locals and input buffers whose effects are accounted for by a proof of
+/// every direct edge leaving a loop SCC.
+struct DirectExitFrame {
+    havoc: Vec<Local>,
+    buffers: Vec<Local>,
+    range_start: Option<Local>,
 }
 
 type IndexedReads<'tcx> = FxHashMap<Location, Option<RelevantItem<'tcx>>>;
