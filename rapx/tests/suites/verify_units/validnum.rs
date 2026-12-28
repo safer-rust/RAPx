@@ -18,7 +18,6 @@ unsound_tests! {
     validnum_unsound_02: "verify_units/validnum/validnum_unsound_02" => "unsound_missing_nonzero_guard" => "ValidNum",
     validnum_unsound_03: "verify_units/validnum/validnum_unsound_03" => "unsound_partial_sum_guard" => "ValidNum",
     validnum_unsound_04: "verify_units/validnum/validnum_unsound_04" => "unsound_trait_bound_missing_size_limit" => "ValidNum",
-    validnum_unsound_07: "verify_units/validnum/validnum_unsound_07" => "unsound_trait_bound_size_limit" => "ValidNum",
     validnum_unsound_05: "verify_units/validnum/validnum_unsound_05" => "unsound_interval_inclusive_guard" => "ValidNum",
     validnum_ifelse_unsound_01: "verify_units/validnum/validnum_ifelse_unsound_01" => "unsound_sized_ifelse" => "ValidNum",
 }
@@ -29,6 +28,7 @@ fn validnum_invalid_divisor_unknown() {
         "verify_units/validnum/validnum_unsound_07",
         CMD_VERIFY_TARGETED,
     );
+    assert_unproved_exclusive(&output, "unsound_trait_bound_size_limit", &["ValidNum"]);
     assert_function_result(&output, "invalid_division_unknown", "UNKNOWN");
     assert_function_result(&output, "invalid_remainder_unknown", "UNKNOWN");
 }
@@ -78,7 +78,23 @@ fn call_summary_cases() {
         "verify_units/calls/call_summary_unsound",
         CMD_VERIFY_TARGETED,
     );
-    assert_result_counts(&output, [2, 11, 0]);
+    assert_verdicts(&output, &[
+        ("SOUND", &["copied_positive", "zero_count_copy"]),
+        ("UNSOUND", &[
+            "conditional_write",
+            "unconditional_write",
+            "aliased_write",
+            "reborrowed_write",
+            "ptr_write_in_helper",
+            "copied_zero",
+            "copied_zero_in_helper",
+            "aliased_write_noninlined",
+            "saturating_sub_zero",
+            "saturating_add_max",
+            "wrapping_sub_max",
+        ]),
+    ]);
+    assert_contain(extract_block_after(&output, "function: aliased_write_noninlined"), "ValidNum | Failed");
 }
 
 // A length above capacity should fail at Vec::set_len (#438).
@@ -99,14 +115,7 @@ fn vec_set_len_capacity() {
         .next()
         .unwrap();
     assert_contain(checkpoint, "ValidNum | Failed");
-}
 
-#[test]
-fn vec_set_len_capacity_raw_parts_control() {
-    let output = run_with_args(
-        "verify_units/validnum/vec_set_len_capacity",
-        CMD_VERIFY_TARGETED,
-    );
     assert_function_result(&output, "rebuild_with_raw_parts", "UNSOUND");
     let block = extract_block_after(&output, "function: rebuild_with_raw_parts");
     assert_contain(block, "Allocated | Failed");

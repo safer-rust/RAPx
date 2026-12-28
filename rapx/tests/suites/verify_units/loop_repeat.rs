@@ -40,76 +40,47 @@ fn loop_repeat_threshold_repeat1_all() {
 #[test]
 fn loop_repeat_threshold_repeat2_all() {
     let output = run_with_args("verify_units/loop_repeat/loop_repeat_threshold", CMD_VERIFY_REPEAT_2);
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_align", &["Align"]);
-    assert_unproved_exclusive(
-        &output,
-        "repeat1_sound_repeat2_unsound_nonnull",
-        &["NonNull"],
-    );
-    assert_unproved_exclusive(
-        &output,
-        "repeat1_sound_repeat2_unsound_allocated",
-        &["Allocated"],
-    );
-    assert_unproved_exclusive(
-        &output,
-        "repeat1_sound_repeat2_unsound_validptr",
-        &["ValidPtr"],
-    );
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_deref", &["Deref"]);
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_init", &["Init"]);
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_typed", &["Typed"]);
-    assert_unproved_exclusive(
-        &output,
-        "repeat1_sound_repeat2_unsound_inbound_counter",
-        &["InBound"],
-    );
-    assert_unproved_exclusive(
-        &output,
-        "repeat1_sound_repeat2_unsound_validnum_counter",
-        &["ValidNum"],
-    );
-    assert_unproved_exclusive(
-        &output,
-        "repeat1_sound_repeat2_unsound_validnum_parity_oscillation",
-        &["ValidNum"],
-    );
+    assert_repeat_failures(&output);
 }
 
 #[test]
 fn loop_repeat_threshold_auto_cases() {
     let output = run_with_args("verify_units/loop_repeat/loop_repeat_threshold", CMD_VERIFY_TARGETED);
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_align", &["Align"]);
+    assert_repeat_failures(&output);
+}
+
+fn assert_repeat_failures(output: &str) {
+    assert_unproved_exclusive(output, "repeat1_sound_repeat2_unsound_align", &["Align"]);
     assert_unproved_exclusive(
-        &output,
+        output,
         "repeat1_sound_repeat2_unsound_nonnull",
         &["NonNull"],
     );
     assert_unproved_exclusive(
-        &output,
+        output,
         "repeat1_sound_repeat2_unsound_allocated",
         &["Allocated"],
     );
     assert_unproved_exclusive(
-        &output,
+        output,
         "repeat1_sound_repeat2_unsound_validptr",
         &["ValidPtr"],
     );
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_deref", &["Deref"]);
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_init", &["Init"]);
-    assert_unproved_exclusive(&output, "repeat1_sound_repeat2_unsound_typed", &["Typed"]);
+    assert_unproved_exclusive(output, "repeat1_sound_repeat2_unsound_deref", &["Deref"]);
+    assert_unproved_exclusive(output, "repeat1_sound_repeat2_unsound_init", &["Init"]);
+    assert_unproved_exclusive(output, "repeat1_sound_repeat2_unsound_typed", &["Typed"]);
     assert_unproved_exclusive(
-        &output,
+        output,
         "repeat1_sound_repeat2_unsound_inbound_counter",
         &["InBound"],
     );
     assert_unproved_exclusive(
-        &output,
+        output,
         "repeat1_sound_repeat2_unsound_validnum_counter",
         &["ValidNum"],
     );
     assert_unproved_exclusive(
-        &output,
+        output,
         "repeat1_sound_repeat2_unsound_validnum_parity_oscillation",
         &["ValidNum"],
     );

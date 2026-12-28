@@ -194,12 +194,8 @@ fn assert_property_failed(block: &str, property: &str, function: &str) {
         line.contains(&format!("{property}("))
             && (line.contains(" | Failed") || line.contains(" | Unknown"))
     });
-    let matches_hazard = block.contains(&format!("[hazard] {property} | Failed"))
-        || block.contains(&format!("[hazard] {property} | Unknown"));
-    let matches_option = block.contains(&format!("[option] {property} | Failed"))
-        || block.contains(&format!("[option] {property} | Unknown"));
     assert!(
-        matches_plain || matches_with_args || matches_hazard || matches_option,
+        matches_plain || matches_with_args,
         "Expected {property} | Failed/Unknown for {function}\nBlock:\n{block}"
     );
 }
@@ -213,16 +209,6 @@ fn assert_function_result(output: &str, function: &str, result_pat: &str) {
     );
 }
 
-fn assert_successful_verdict(output: &str, function: &str) {
-    assert_contain(output, &format!("function: {function}"));
-    let block = extract_block_after(output, &format!("function: {function}"));
-    assert!(
-        block.contains("result: SOUND") || block.contains("result: LIKELY SOUND"),
-        "Expected SOUND or LIKELY SOUND for {function}\nBlock:\n{block}"
-    );
-}
-
-/// Like assert_unproved_exclusive but expects a different result string (e.g. "HAZARD").
 fn assert_unproved_exclusive_with_result(
     output: &str,
     function: &str,
@@ -326,26 +312,26 @@ const CMD_VERIFY_REPEAT_2: &[&str] = &[
     "--aggressive",
 ];
 
-macro_rules! verify_sound {
-    ($dir:literal, $func:literal) => {{
-        let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-        $crate::assert_successful_verdict(&output, $func);
-    }};
-}
-
-macro_rules! verify_unsound {
-    ($dir:literal, $func:literal, $prop:literal) => {{
-        let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-        $crate::assert_unproved_exclusive(&output, $func, &[$prop]);
-    }};
-}
-
+// One verification per fixture. Require SOUND unless a bound is explicit.
 macro_rules! sound_tests {
-    ($($name:ident: $dir:literal => $func:literal),* $(,)?) => {
+    ($($name:ident: $dir:literal => $func:literal $(=> $expected:literal)?),* $(,)?) => {
+        sound_tests_multi! { $($name: $dir => [$func $(=> $expected)?]),* }
+    };
+}
+
+macro_rules! sound_tests_multi {
+    (@check $output:ident, $func:literal) => {
+        assert_function_result(&$output, $func, "SOUND");
+    };
+    (@check $output:ident, $func:literal => $expected:literal) => {
+        assert_function_result(&$output, $func, $expected);
+    };
+    ($($name:ident: $dir:literal => [$($func:literal $(=> $expected:literal)?),+ $(,)?]),* $(,)?) => {
         $(
             #[test]
             fn $name() {
-                verify_sound!($dir, $func);
+                let output = run_with_args($dir, CMD_VERIFY_TARGETED);
+                $(sound_tests_multi!(@check output, $func $(=> $expected)?);)+
             }
         )*
     };
@@ -353,63 +339,17 @@ macro_rules! sound_tests {
 
 macro_rules! unsound_tests {
     ($($name:ident: $dir:literal => $func:literal => $prop:literal),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                verify_unsound!($dir, $func, $prop);
-            }
-        )*
+        unsound_tests_multi! { $($name: $dir => [$func => $prop]),* }
     };
 }
 
-/// Declare one test per entry that runs `verify` once on `dir` and asserts
-/// every listed function's checked paths pass. Use for a fixture holding several sound
-/// functions, so it is verified once instead of once per function.
-macro_rules! sound_tests_multi {
-    ($($name:ident: $dir:literal => [$($func:literal),+ $(,)?]),+ $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-                $(
-                    $crate::assert_successful_verdict(&output, $func);
-                )+
-            }
-        )+
-    };
-}
-
-/// Declare one test per entry that runs `verify` once on `dir` and asserts
-/// every listed function is UNSOUND with the given property as its only
-/// unproved one. Use for a fixture holding several unsound functions sharing
-/// one property.
 macro_rules! unsound_tests_multi {
-    ($($name:ident: $dir:literal => [$($func:literal => $prop:literal),+ $(,)?]),+ $(,)?) => {
+    ($($name:ident: $dir:literal => [$($func:literal => $prop:literal),+ $(,)?]),* $(,)?) => {
         $(
             #[test]
             fn $name() {
-                let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-                $(
-                    $crate::assert_unproved_exclusive(&output, $func, &[$prop]);
-                )+
-            }
-        )+
-    };
-}
-
-macro_rules! verify_unsound_hazard {
-    ($dir:literal, $func:literal, $prop:literal) => {{
-        let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-        $crate::assert_unproved_exclusive_with_result(&output, $func, &[$prop], "UNSOUND");
-    }};
-}
-
-macro_rules! unsound_hazard_tests {
-    ($($name:ident: $dir:literal => $func:literal => $prop:literal),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                verify_unsound_hazard!($dir, $func, $prop);
+                let output = run_with_args($dir, CMD_VERIFY_TARGETED);
+                $(assert_unproved_exclusive(&output, $func, &[$prop]);)+
             }
         )*
     };
@@ -421,12 +361,12 @@ macro_rules! unsound_hazard_tests {
 /// cascade, e.g. an unannotated raw-pointer field fails `NonNull`/`ValidPtr`/
 /// `Align`/`Alias` together).
 macro_rules! unsound_weak_tests {
-    ($($name:ident: $dir:literal => $func:literal => $prop:literal),* $(,)?) => {
+    ($($name:ident: $dir:literal => $($func:literal)|+ => $prop:literal),* $(,)?) => {
         $(
             #[test]
             fn $name() {
                 let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
-                $crate::assert_unproved(&output, $func, $prop);
+                $(assert_unproved(&output, $func, $prop);)+
             }
         )*
     };

@@ -15,7 +15,14 @@ sound_tests! {
 #[test]
 fn subslice_transmute_layout_cases() {
     let output = run_with_args("verify_units/subslice_transmute/subslice_transmute_unsound", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [3, 2, 0]);
+    assert_verdicts(&output, &[
+        ("SOUND", &[
+            "align_without_contract_u32",
+            "align_without_contract_u16",
+            "align_without_contract_u8",
+        ]),
+        ("UNSOUND", &["align_without_contract_generic", "unsound_align_to_bool_from_bytes"]),
+    ]);
     assert_contain(&output, "SubsliceTransmute | Failed");
     // The three views it returns are otherwise valid at exit.
     assert_unproved_exclusive(&output, "align_without_contract_generic", &["SubsliceTransmute"]);

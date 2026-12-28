@@ -13,7 +13,7 @@ sound_tests! {
     validcstring_std_sound_03: "verify_units/valid_cstr/validcstring_std_sound_03" => "sound_static_from_ptr",
     validcstring_std_sound_04: "verify_units/valid_cstr/validcstring_std_sound_04" => "sound_branch_selects_valid_source",
     validcstring_std_sound_06: "verify_units/valid_cstr/validcstring_std_sound_06" => "sound_vec_with_nul_from_variables",
-    validcstring_std_sound_07: "verify_units/valid_cstr/validcstring_std_sound_07" => "sound_loop_builds_valid_c_string",
+    validcstring_std_sound_07: "verify_units/valid_cstr/validcstring_std_sound_07" => "sound_loop_builds_valid_c_string" => "LIKELY SOUND (with loop bound)",
     validcstring_std_sound_08: "verify_units/valid_cstr/validcstring_std_sound_08" => "sound_from_ptr_suffix_after_add",
     validcstring_std_sound_09: "verify_units/valid_cstr/validcstring_std_sound_subslice" => "sound_subslice_cstr",
 }
@@ -45,23 +45,25 @@ unsound_weak_tests! {
 
 // ValidString
 sound_tests! {
-    validstring_std_sound_01: "verify_units/valid_string/validstring_std_sound_01" => "sound_valid_utf8_literal",
-    validstring_std_sound_02: "verify_units/valid_string/validstring_std_sound_01" => "sound_utf8_suffix",
-    validstring_std_sound_03: "verify_units/valid_string/validstring_std_sound_01" => "sound_utf8_iter",
-    validstring_std_sound_04: "verify_units/valid_string/validstring_std_sound_01" => "sound_path_constrained_utf8_len",
     string_as_ptr_sound_01: "verify_units/validptr/string_as_ptr_sound_01" => "sound_string_as_ptr",
 }
 
-unsound_tests! {
-    validstring_std_unsound_01: "verify_units/valid_string/validstring_std_unsound_01" => "unsound_invalid_utf8_literal" => "ValidString",
-    validstring_std_unsound_02: "verify_units/valid_string/validstring_std_unsound_01" => "unsound_truncated_utf8" => "ValidString",
-    validstring_std_unsound_03: "verify_units/valid_string/validstring_std_unsound_01" => "unsound_truncated_utf8_iter" => "ValidString",
-    validstring_std_unsound_04: "verify_units/valid_string/validstring_std_unsound_01" => "unsound_path_constrained_utf8_len" => "ValidString",
+sound_tests_multi! {
+    validstring_std_sound_01: "verify_units/valid_string/validstring_std_sound_01" => [
+        "sound_valid_utf8_literal",
+        "sound_utf8_suffix",
+        "sound_utf8_iter",
+        "sound_path_constrained_utf8_len",
+    ],
 }
 
 #[test]
 fn validstring_contract_range() {
     let output = run_with_args("verify_units/valid_string/validstring_std_unsound_01", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "unsound_invalid_utf8_literal", &["ValidString"]);
+    assert_unproved_exclusive(&output, "unsound_truncated_utf8", &["ValidString"]);
+    assert_unproved_exclusive(&output, "unsound_truncated_utf8_iter", &["ValidString"]);
+    assert_unproved_exclusive(&output, "unsound_path_constrained_utf8_len", &["ValidString"]);
     assert_function_result(&output, "unproved_utf8_extension", "UNKNOWN");
     assert_property_failed(extract_block_after(&output, "function: unproved_utf8_extension"), "ValidString", "unproved_utf8_extension");
     assert_function_result(&output, "ambiguous_utf8_len", "UNKNOWN");

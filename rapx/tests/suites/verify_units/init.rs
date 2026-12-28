@@ -5,7 +5,7 @@ sound_tests! {
     init_std_sound_03: "verify_units/init/init_std_sound_03" => "sound_branch_local_init",
     init_std_sound_04: "verify_units/init/init_std_sound_04" => "sound_intra_helper_initializes",
     init_std_sound_05: "verify_units/init/init_std_sound_05" => "sound_loop_initializes_slice",
-    init_std_sound_06: "verify_units/init/init_std_sound_06" => "sound_len_bound_loop_initializes_slice",
+    init_std_sound_06: "verify_units/init/init_std_sound_06" => "sound_len_bound_loop_initializes_slice" => "LIKELY SOUND (with loop bound)",
 }
 
 sound_tests_multi! {
@@ -39,24 +39,17 @@ fn byte_view_integer_parameter() {
         "verify_units/init/byte_view_integer_parameter",
         CMD_VERIFY_TARGETED,
     );
+    assert_function_result(&output, "native_bytes_sum", "SOUND");
     assert_function_result(&output, "byte_sum", "SOUND");
-}
-
-sound_tests! {
-    byte_view_integer_parameter_control: "verify_units/init/byte_view_integer_parameter" => "native_bytes_sum",
 }
 
 #[test]
 fn loop_ptr_write_init() {
     let output = run_with_args("verify_units/init/loop_ptr_write_init", CMD_VERIFY_TARGETED);
-    assert_successful_verdict(&output, "fill_two_with_ptr_write");
+    assert_function_result(&output, "fill_two_with_ptr_write", "LIKELY SOUND (with loop bound)");
     assert_function_result(&output, "fill_two_in_reverse_order", "SOUND");
-}
 
-#[test]
-fn loop_ptr_write_init_control() {
-    let output = run_with_args("verify_units/init/loop_ptr_write_init", CMD_VERIFY_TARGETED);
-    assert_successful_verdict(&output, "fill_two_with_maybe_uninit_write");
+    assert_function_result(&output, "fill_two_with_maybe_uninit_write", "LIKELY SOUND (with loop bound)");
 }
 
 unsound_tests! {
@@ -102,7 +95,14 @@ fn init_std_unsound_11() {
 #[test]
 fn init_ctx_cases() {
     let output = run_with_args("verify_units/init/init_ctx_unsound_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [2, 3, 0]);
+    assert_verdicts(&output, &[
+        ("SOUND", &["maybe_init_slot", "sound_literal_true"]),
+        ("UNSOUND", &[
+            "unsound_literal_false",
+            "unsound_wrapper_runtime_flag",
+            "unsound_wrapper_literal_true",
+        ]),
+    ]);
     assert_contain(&output, "Init | Failed");
 }
 

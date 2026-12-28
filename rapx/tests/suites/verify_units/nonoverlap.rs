@@ -34,7 +34,7 @@ fn nonoverlap_sound_02() {
         "sound_zero_copy_same_pointer",
         "sound_symbolic_disjoint_copy",
     ] {
-        assert_successful_verdict(&output, function);
+        assert_function_result(&output, function, "SOUND");
     }
     for function in [
         "sound_projected_ranges",
@@ -70,7 +70,7 @@ fn nonoverlap_sound_03() {
         "sound_forward_some",
         "sound_live_slices",
     ] {
-        assert_successful_verdict(&output, function);
+        assert_function_result(&output, function, "SOUND");
     }
     assert_function_result(&output, "sound_forward_symbolic_indices", "SOUND");
 }
@@ -114,10 +114,18 @@ fn nonoverlap_unsound_05() {
 #[test]
 fn manually_drop_reinit_cases() {
     let output = run_with_args("verify_units/init/manually_drop_reinit", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [3, 3, 0]);
-    assert_function_result(&output, "unsound_branch_drop_then_use", "UNSOUND");
-    assert_function_result(&output, "sound_moved_payload_stays_allocated", "SOUND");
-    assert_function_result(&output, "reject_released_box_storage", "UNSOUND");
+    assert_verdicts(&output, &[
+        ("SOUND", &[
+            "sound_reinitialize_after_drop",
+            "sound_reinitialize_box_after_drop",
+            "sound_moved_payload_stays_allocated",
+        ]),
+        ("UNSOUND", &[
+            "unsound_double_drop_box",
+            "unsound_branch_drop_then_use",
+            "reject_released_box_storage",
+        ]),
+    ]);
     let proof = extract_block_after(&output, "function: reject_released_box_storage");
     assert_contain(proof, "Allocated | Failed");
 }

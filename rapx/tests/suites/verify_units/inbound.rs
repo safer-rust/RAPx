@@ -15,12 +15,11 @@ sound_tests! {
     inbound_sound_03: "verify_units/inbound/inbound_sound_03" => "sound_get_unchecked_generic",
     inbound_sound_04: "verify_units/inbound/inbound_sound_04" => "sound_copy_nonoverlapping_one",
     inbound_sound_05: "verify_units/inbound/inbound_sound_05" => "sound_intra_slice_add_guarded",
-    inbound_sound_06: "verify_units/inbound/inbound_sound_06" => "sound_scc_loop_index_guard",
+    inbound_sound_06: "verify_units/inbound/inbound_sound_06" => "sound_scc_loop_index_guard" => "LIKELY SOUND (with loop bound)",
     inbound_std_sound_01: "verify_units/inbound/inbound_std_sound_01" => "sound_std_get_unchecked",
     inbound_std_sound_02: "verify_units/inbound/inbound_std_sound_02" => "sound_std_copy_nonoverlapping",
     inbound_sound_07: "verify_units/inbound/inbound_sound_07"  => "sound_scalar_index_guard",
     inbound_sound_08: "verify_units/inbound/inbound_sound_08"  => "sound_range_index_guard",
-    inbound_sound_09: "verify_units/inbound/inbound_sound_09"  => "sound_std_get_unchecked_sliceindex",
     inbound_sound_10: "verify_units/inbound/inbound_sound_10" => "sound_std_range_get_unchecked",
     inbound_sound_11: "verify_units/inbound/inbound_sound_11" => "sound_vec_from_raw_parts_inbound",
     // `index - 1` is in bounds when `index >= 1` and `InBound(data, index)`
@@ -44,9 +43,9 @@ sound_tests_multi! {
         "sound_raw_slice_at",
         "sound_index_array_elements",
         "sound_range_array_clone",
-        "sound_disjoint_indices",
+        "sound_disjoint_indices" => "LIKELY SOUND (with loop bound)",
         "sound_raw_slice_range",
-        "sound_disjoint_ranges",
+        "sound_disjoint_ranges" => "LIKELY SOUND (with loop bound)",
         "sound_inclusive_range_array",
         "sound_copy_range_array",
         "sound_copy_inclusive_range_array",
@@ -92,8 +91,13 @@ unsound_tests! {
     inbound_std_unsound_01: "verify_units/inbound/inbound_std_unsound_01" => "unsound_std_get_unchecked_wrong_guard" => "InBound",
     inbound_unsound_10: "verify_units/inbound/inbound_unsound_10" => "unsound_scalar_index_wrong_guard" => "InBound",
     inbound_unsound_11: "verify_units/inbound/inbound_unsound_11" => "unsound_range_index_missing_end_guard" => "InBound",
-    inbound_unsound_12: "verify_units/inbound/inbound_unsound_12" => "unsound_std_range_missing_end_guard" => "InBound",
-    inbound_unsound_inverted_range: "verify_units/inbound/inbound_unsound_12" => "unsound_std_range_inverted" => "InBound",
+}
+
+unsound_tests_multi! {
+    inbound_unsound_12: "verify_units/inbound/inbound_unsound_12" => [
+        "unsound_std_range_missing_end_guard" => "InBound",
+        "unsound_std_range_inverted" => "InBound",
+    ],
 }
 
 #[test]

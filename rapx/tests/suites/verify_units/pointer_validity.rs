@@ -11,7 +11,7 @@ sound_tests_multi! {
 sound_tests! {
     nonnull_sound_02: "verify_units/nonnull/nonnull_sound_02" => "sound_slice_as_ptr_branch",
     nonnull_sound_03: "verify_units/nonnull/nonnull_sound_03" => "sound_intra_helper_from_ref",
-    nonnull_sound_04: "verify_units/nonnull/nonnull_sound_04" => "sound_scc_unrelated_state",
+    nonnull_sound_04: "verify_units/nonnull/nonnull_sound_04" => "sound_scc_unrelated_state" => "LIKELY SOUND (with loop bound)",
     nonnull_sound_05: "verify_units/nonnull/nonnull_sound_05" => "sound_raw_arg_guarded",
     nonnull_sound_06: "verify_units/nonnull/nonnull_sound_06" => "sound_nonnull_wrapper_from_ref",
     nonnull_sound_07: "verify_units/nonnull/nonnull_sound_07" => "sound_ref_cast_copy_chain",
@@ -39,12 +39,17 @@ sound_tests! {
     validptr_sound_01: "verify_units/validptr/validptr_sound_01" => "sound_zst_dangling_valid_for_any_len",
     validptr_sound_02: "verify_units/validptr/validptr_sound_02" => "sound_stack_array_full_range",
     validptr_sound_03: "verify_units/validptr/validptr_sound_03" => "sound_slice_suffix_guarded",
-    validptr_sound_04: "verify_units/validptr/validptr_sound_04" => "sound_scc_each_slice_element",
+    validptr_sound_04: "verify_units/validptr/validptr_sound_04" => "sound_scc_each_slice_element" => "LIKELY SOUND (with loop bound)",
     validptr_sound_05: "verify_units/validptr/validptr_sound_05" => "sound_signed_suffix_guarded",
     validptr_sound_06: "verify_units/validptr/validptr_sound_06" => "sound_signed_division_selects_in_bounds_read",
     validptr_sound_08: "verify_units/validptr/validptr_sound_08" => "sound_array_chunks",
-    validptr_sound_09_halves: "verify_units/validptr/validptr_sound_09" => "sound_halves_after_constant_division",
-    validptr_sound_09_inline_const: "verify_units/validptr/validptr_sound_09" => "sound_inline_const_divisor",
+}
+
+sound_tests_multi! {
+    validptr_sound_09: "verify_units/validptr/validptr_sound_09" => [
+        "sound_halves_after_constant_division",
+        "sound_inline_const_divisor",
+    ],
 }
 
 #[test]

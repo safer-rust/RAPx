@@ -225,29 +225,74 @@ fn intrinsic_coverage_01() {
 #[test]
 fn intrinsic_effects_01() {
     let output = run_with_args("verify_units/vm/intrinsic_effects_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [8, 3, 1]);
+    assert_verdicts(&output, &[
+        ("SOUND", &[
+            "sound_after_write_bytes",
+            "sound_after_zero_count_write_bytes",
+            "sound_after_array_fill",
+            "sound_raw_eq_same_pointer",
+            "sound_raw_eq_equal_values",
+            "sound_after_exact_div",
+            "sound_after_float_to_int",
+            "sound_after_typed_swap",
+        ]),
+        ("UNSOUND", &[
+            "unsound_after_write_bytes",
+            "unsound_after_array_fill",
+            "unsound_after_typed_swap",
+        ]),
+        ("UNKNOWN", &["unknown_after_symbolic_write_bytes"]),
+    ]);
     assert_not_contain(&output, "Numeric expression in ");
-    assert_function_result(&output, "sound_after_array_fill", "SOUND");
-    assert_function_result(&output, "unsound_after_array_fill", "UNSOUND");
     let block = extract_block_after(&output, "function: unknown_after_symbolic_write_bytes");
     assert_contain(block, "Unknown (unsupported call effect)");
     assert_contain(block, "unsupported_effect: 1");
     let block = extract_block_after(&output, "function: unsound_after_write_bytes");
     assert_contain(block, "bb1 -> need_nonzero");
     assert_contain(block, "ValidNum | Failed");
-    assert_function_result(&output, "sound_after_float_to_int", "SOUND");
 }
 
 #[test]
 fn intrinsic_flow_01() {
     let output = run_with_args("verify_units/vm/intrinsic_flow_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [19, 12, 1]);
-    assert_function_result(&output, "sound_thread_local_mut_write", "SOUND");
-    assert_function_result(&output, "unsound_thread_local_mut_write", "UNSOUND");
-    assert_function_result(&output, "unsound_thread_local_mut_initial", "UNSOUND");
-    assert_function_result(&output, "sound_thread_local_mut_inlined_write", "SOUND");
-    assert_function_result(&output, "unsound_thread_local_mut_inlined_write", "UNSOUND");
-    assert_function_result(&output, "sound_thread_local_wide_value", "SOUND");
+    assert_verdicts(&output, &[
+        ("SOUND", &[
+            "sound_repeated_array_field",
+            "sound_symbolic_repeated_array_field",
+            "sound_thread_local_value",
+            "sound_thread_local_wide_value",
+            "sound_thread_local_mut_write",
+            "sound_thread_local_mut_inlined_write",
+            "sound_unrelated_black_box",
+            "sound_black_box_value",
+            "sound_inline_write_bytes",
+            "sound_direct_intrinsic_copy",
+            "sound_repeated_array_read",
+            "sound_large_repeated_array_read",
+            "sound_large_symbolic_array_read",
+            "sound_reassigned_repeated_array",
+            "sound_repeated_array_reference",
+            "sound_symbolic_array_write",
+            "sound_array_overwrite",
+            "sound_explicit_array_read",
+            "sound_symbolic_array_read",
+        ]),
+        ("UNSOUND", &[
+            "unsound_repeated_array_field",
+            "unsound_thread_local_value",
+            "unsound_thread_local_mut_write",
+            "unsound_thread_local_mut_initial",
+            "unsound_thread_local_mut_inlined_write",
+            "unsound_black_box_value",
+            "unsound_inline_write_bytes",
+            "unsound_direct_intrinsic_copy",
+            "unsound_symbolic_array_write",
+            "unsound_repeated_array_read",
+            "unsound_array_overwrite",
+            "unsound_symbolic_array_read",
+        ]),
+        ("UNKNOWN", &["unknown_volatile_store_wrapper"]),
+    ]);
     // The NonVolatile placeholder only applies to the contract on the copy.
     let copy = extract_block_after(&output, "function: sound_direct_intrinsic_copy");
     assert_contain(copy, "NonVolatile | Proved");
@@ -275,7 +320,10 @@ fn tail_call_unsafe_checkpoint() {
 #[test]
 fn rvalue_rare_sound_01() {
     let output = run_with_args("verify_units/vm/rvalue_rare_sound_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [2, 2, 0]);
+    assert_verdicts(&output, &[
+        ("SOUND", &["sound_thread_local_ref", "sound_wrap_unsafe_binder"]),
+        ("UNSOUND", &["unsound_wrap_unsafe_binder", "unsound_scalar_deref_zero"]),
+    ]);
     assert_not_contain(&output, "verifier crashed");
 }
 

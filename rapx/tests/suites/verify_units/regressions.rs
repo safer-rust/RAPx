@@ -1,14 +1,10 @@
 #[test]
-fn ptr_from_raw_pointer_argument() {
+fn shared_owner_contracts() {
     let output = run_with_args("verify_units/contracts/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "raw_pointer_argument", "UNSOUND");
     let raw = extract_block_after(&output, "function: raw_pointer_argument");
     assert_contain(raw, "PtrFrom | Failed");
-}
 
-#[test]
-fn shared_owner_strong_count_contracts() {
-    let output = run_with_args("verify_units/contracts/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     for function in ["rc_new_roundtrip", "arc_new_roundtrip", "rc_count_roundtrip", "arc_count_roundtrip"] {
         assert_function_result(&output, function, "SOUND");
         let block = extract_block_after(&output, &format!("function: {function}"));
@@ -19,27 +15,15 @@ fn shared_owner_strong_count_contracts() {
         let block = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(block, "ValidNum | Failed");
     }
-}
 
-#[test]
-fn ptr_from_rc_reference_argument() {
-    let output = run_with_args("verify_units/contracts/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     let borrowed = extract_block_after(&output, "function: rc_reference_argument");
     assert_contain(borrowed, "PtrFrom | Proved");
-    assert_not_contain(borrowed, "result: UNSOUND");
-}
+    assert_function_result(&output, "rc_reference_argument", "UNKNOWN");
 
-#[test]
-fn ptr_from_reused_raw_with_other_share() {
-    let output = run_with_args("verify_units/contracts/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "reused_raw_with_other_share", "UNSOUND");
     let reused = extract_block_after(&output, "function: reused_raw_with_other_share");
     assert_contain(reused, "PtrFrom | Failed");
-}
 
-#[test]
-fn custom_owner_count_contract() {
-    let output = run_with_args("verify_units/contracts/ptr_from_shared_owner_01", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "custom_owner_contract", "SOUND");
     let block = extract_block_after(&output, "function: custom_owner_contract");
     assert_contain(block, "ValidNum | Proved");
@@ -196,7 +180,66 @@ fn alias_unsound_27() {
 #[test]
 fn pointer_slot_origin_cases() {
     let output = run_with_args("verify_units/vm/pointer_slot_origin_01", CMD_VERIFY_TARGETED);
-    assert_result_counts(&output, [27, 19, 6]);
+    assert_verdicts(&output, &[
+        ("SOUND", &[
+            "sound_pointer_slot_roundtrip",
+            "sound_guarded_pointer_slot_read",
+            "sound_pointer_slot_raw_write",
+            "sound_distinct_symbolic_slot_write",
+            "sound_nested_pointer_slot",
+            "sound_nested_repeated_pointer_slot",
+            "sound_nested_guarded_pointer_slot",
+            "sound_nested_guarded_both_indices",
+            "sound_nested_distinct_column_write",
+            "sound_three_dimensional_pointer_slot",
+            "sound_boxed_nested_pointer_slot",
+            "sound_nested_other_row_reassigned",
+            "sound_nested_scalar_write",
+            "sound_nested_scalar_initial",
+            "sound_nested_scalar_guarded",
+            "sound_raw_scalar_array_write",
+            "sound_raw_struct_field_write",
+            "sound_raw_struct_field_preserves_sibling",
+            "sound_raw_boxed_struct_field_write",
+            "sound_raw_borrowed_struct_field_write",
+            "sound_exposed_struct_field_write",
+            "sound_exposed_transmuted_field_write",
+            "sound_replaced_pair_in_helper",
+            "sound_replaced_inner_in_helper",
+            "sound_replaced_struct_field",
+            "sound_replaced_whole_struct",
+            "sound_boxed_pointer_slot_roundtrip",
+        ]),
+        ("UNSOUND", &[
+            "unsound_raw_pointer_slot_write",
+            "unsound_raw_scalar_array_write",
+            "unsound_raw_struct_field_write",
+            "unsound_raw_boxed_struct_field_write",
+            "unsound_raw_borrowed_struct_field_write",
+            "unsound_exposed_struct_field_write",
+            "unsound_aliased_raw_parameters",
+            "unsound_exposed_transmuted_field_write",
+            "unsound_replaced_pair_in_helper",
+            "unsound_replaced_inner_in_helper",
+            "unsound_replaced_struct_field",
+            "unsound_replaced_whole_struct",
+            "unsound_nested_scalar_overwrite",
+            "unsound_nested_scalar_row_reassigned",
+            "unsound_nested_scalar_array_reassigned",
+            "unsound_nested_pointer_slot",
+            "unsound_nested_array_reassigned",
+            "unsound_pointer_slot_overwrite",
+            "unsound_pointer_array_reassigned",
+        ]),
+        ("UNKNOWN", &[
+            "unsound_guarded_pointer_slot_read",
+            "unsound_nested_other_row",
+            "unsound_nested_row_reassigned",
+            "unknown_external_pointer_slot",
+            "unsound_pointer_array_alias_overwrite",
+            "InvalidBucket::new",
+        ]),
+    ]);
     assert_contain(&output, "Allocated | Failed");
     assert_contain(&output, "ValidNum | Failed");
 }

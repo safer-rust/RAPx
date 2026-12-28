@@ -46,14 +46,6 @@ unsound_weak_tests! {
     alive_unsound_04: "verify_units/alive/alive_unsound_04" => "use_after_free" => "Alive",
 }
 
-// A caller with `Alive(ptr, 'a)` calling a callee that requires
-// `Alive(ptr, 'static)` is a lifetime widening — the returned reference claims
-// a longer region than the source guarantees. `Alive` fails with no
-// use-after-free (the memory is never freed).
-unsound_weak_tests! {
-    alive_unsound_05: "verify_units/alive/alive_unsound_05" => "widen" => "Alive",
-}
-
 #[test]
 fn alive_unsound_06() {
     let output = run_with_args("verify_units/alive/alive_unsound_06", CMD_VERIFY_TARGETED);
@@ -104,7 +96,7 @@ sound_tests_multi! {
         "sound_first_chunk_mut",
         "sound_first_or_len",
         "sound_option_param",
-        "sound_option_from_get",
+        "sound_option_from_get" => "LIKELY SOUND (with mono limit)",
         "sound_split_view",
         "sound_received_slices",
         "sound_ends",
@@ -120,10 +112,6 @@ unsound_tests_multi! {
         "unsound_shared_ref_to_local" => "Alive",
         "unsound_ref_to_local_in_tuple" => "Alive",
     ],
-    alive_unsound_09: "verify_units/alive/alive_unsound_09" => [
-        "unsound_refs_to_local_in_array" => "Alive",
-        "unsound_written_refs_to_local" => "Alive",
-    ],
     alive_unsound_11: "verify_units/alive/alive_unsound_11" => [
         "unsound_first_chunk_of_local" => "Alive",
         "unsound_split_first_of_local" => "Alive",
@@ -136,9 +124,13 @@ unsound_tests_multi! {
     ],
 }
 
-// A slice in a returned array has the `[T]` invariants of a returned slice.
-unsound_weak_tests! {
-    alive_unsound_09_slices: "verify_units/alive/alive_unsound_09" => "unsound_slices_of_local_in_array" => "Allocated",
+#[test]
+fn alive_unsound_09() {
+    let output = run_with_args("verify_units/alive/alive_unsound_09", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "unsound_refs_to_local_in_array", &["Alive"]);
+    assert_unproved_exclusive(&output, "unsound_written_refs_to_local", &["Alive"]);
+    // Returned slices also have the invariants of their element storage.
+    assert_unproved(&output, "unsound_slices_of_local_in_array", "Allocated");
 }
 
 // A reference that the VM loses track of is not taken for a received one.
@@ -149,9 +141,14 @@ fn alive_unsound_10() {
     assert_function_result(&output, "unsound_stored_ref", "UNKNOWN");
 }
 
+// A caller with `Alive(ptr, 'a)` calling a callee that requires
+// `Alive(ptr, 'static)` is a lifetime widening — the returned reference claims
+// a longer region than the source guarantees. `Alive` fails with no
+// use-after-free (the memory is never freed).
 #[test]
 fn alive_reference_requires_explicit_lifetime() {
     let output = run_with_args("verify_units/alive/alive_unsound_05", CMD_VERIFY_TARGETED);
+    assert_unproved(&output, "widen", "Alive");
     for (name, verdict) in [
         ("static_reference", "Proved"),
         ("borrowed_reference", "Failed"),

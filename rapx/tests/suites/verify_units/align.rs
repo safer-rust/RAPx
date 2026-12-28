@@ -1,15 +1,15 @@
 // Align
 sound_tests! {
     align_sound_01: "verify_units/align/align_sound_01"  => "sound_named_contract_binds_callsite_arg",
-    align_sound_02: "verify_units/align/align_sound_02"  => "sound_enum_paths_inside_scc",
-    align_sound_03: "verify_units/align/align_sound_03"  => "sound_scc_selects_aligned_source",
-    align_sound_04: "verify_units/align/align_sound_04"  => "sound_scc_computes_aligned_offset",
-    align_sound_05: "verify_units/align/align_sound_05"  => "sound_nested_scc_controller",
-    align_sound_06: "verify_units/align/align_sound_06"  => "sound_iteration_count_switches_aligned_offsets",
-    align_sound_07: "verify_units/align/align_sound_07"  => "sound_unrelated_scc_does_not_pollute_align",
-    align_sound_08: "verify_units/align/align_sound_08"  => "sound_unrelated_nested_scc_with_bad_scratch",
-    align_sound_09: "verify_units/align/align_sound_09"  => "sound_pre_scc_guard_with_scc_offsets",
-    align_sound_10: "verify_units/align/align_sound_10" => "sound_scc_internal_noise_ignored",
+    align_sound_02: "verify_units/align/align_sound_02"  => "sound_enum_paths_inside_scc" => "LIKELY SOUND (with loop bound)",
+    align_sound_03: "verify_units/align/align_sound_03"  => "sound_scc_selects_aligned_source" => "LIKELY SOUND (with loop bound)",
+    align_sound_04: "verify_units/align/align_sound_04"  => "sound_scc_computes_aligned_offset" => "LIKELY SOUND (with loop bound)",
+    align_sound_05: "verify_units/align/align_sound_05"  => "sound_nested_scc_controller" => "LIKELY SOUND (with loop bound)",
+    align_sound_06: "verify_units/align/align_sound_06"  => "sound_iteration_count_switches_aligned_offsets" => "LIKELY SOUND (with loop bound)",
+    align_sound_07: "verify_units/align/align_sound_07"  => "sound_unrelated_scc_does_not_pollute_align" => "LIKELY SOUND (with loop bound)",
+    align_sound_08: "verify_units/align/align_sound_08"  => "sound_unrelated_nested_scc_with_bad_scratch" => "LIKELY SOUND (with loop bound)",
+    align_sound_09: "verify_units/align/align_sound_09"  => "sound_pre_scc_guard_with_scc_offsets" => "LIKELY SOUND (with loop bound)",
+    align_sound_10: "verify_units/align/align_sound_10" => "sound_scc_internal_noise_ignored" => "LIKELY SOUND (with loop bound)",
     align_sound_11: "verify_units/align/align_sound_11" => "sound_helper_with_conjunctive_guard",
     align_sound_12: "verify_units/align/align_sound_12" => "sound_nested_if_before_helper",
     align_sound_13: "verify_units/align/align_sound_13" => "sound_helper_return_paths_all_aligned",
@@ -53,12 +53,12 @@ unsound_tests! {
     align_unsound_15: "verify_units/align/align_unsound_15" => "unsound_four_phase_scc_alignment" => "Align",
     align_unsound_16: "verify_units/align/align_unsound_16" => "unsound_trait_bound_cross_cast" => "Align",
     align_unsound_17: "verify_units/align/align_unsound_17" => "unsound_contract_type_param_binds_generic" => "Align",
-    align_unsound_18: "verify_units/align/align_unsound_18" => "unsound_unbounded_generic_cross_cast" => "Align",
 }
 
 #[test]
 fn align_extended_unsound_cases() {
     let output = run_with_args("verify_units/align/align_unsound_18", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "unsound_unbounded_generic_cross_cast", &["Align"]);
     assert_function_result(&output, "unsound_vec_u8_buffer_alignment", "UNSOUND");
     let wide = extract_block_after(&output, "function: unsound_wide_call_argument");
     assert_contain(wide, "Align | Failed");

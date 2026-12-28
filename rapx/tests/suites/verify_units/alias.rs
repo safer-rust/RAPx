@@ -15,43 +15,39 @@ sound_tests! {
     alias_sound_14: "verify_units/alias/alias_sound_14" => "as_bytes_sound",
     alias_sound_15: "verify_units/alias/alias_sound_15" => "sound_split_shared_dead_then_mut",
     alias_sound_16: "verify_units/alias/alias_sound_16" => "sound_two_independent_fields",
-    // `split_at_mut_unchecked` keeps two disjoint `&mut` views live; zero-sized
-    // elements never overlap; a view derived from `s` does not conflict with
-    // `s` itself.
-    alias_sound_17_split: "verify_units/alias/alias_sound_17" => "sound_split_mut_disjoint",
-    alias_sound_17_split_reversed: "verify_units/alias/alias_sound_17" => "sound_split_mut_disjoint_reversed",
-    alias_sound_17_zst_overlap: "verify_units/alias/alias_sound_17" => "sound_split_mut_zst_overlap",
-    alias_sound_17_view_then_parent: "verify_units/alias/alias_sound_17" => "sound_mut_view_then_parent",
-    alias_sound_23_mut_write: "verify_units/alias/alias_unsound_23" => "sound_write_through_mut",
-    alias_sound_23_unsafe_cell_write: "verify_units/alias/alias_unsound_23" => "sound_write_through_unsafe_cell",
-    alias_sound_23_cell_write: "verify_units/alias/alias_unsound_23" => "sound_write_through_cell",
-    alias_sound_23_zst_write: "verify_units/alias/alias_unsound_23" => "sound_zero_sized_write_through_shared",
-    alias_sound_23_zero_count_copy: "verify_units/alias/alias_unsound_23" => "sound_zero_count_copy_through_shared",
-    alias_sound_23_swap_mut_slices: "verify_units/alias/alias_unsound_23" => "sound_swap_two_mut_slices",
-    alias_sound_23_cell_slice_mut_view: "verify_units/alias/alias_unsound_23" => "sound_mut_view_through_cell_slice",
-    alias_sound_23_zst_mut_view: "verify_units/alias/alias_unsound_23" => "sound_zero_sized_mut_view_through_shared",
-    // A shared view re-borrowed from `x: &'a str` and returned as `&'a str`
-    // keeps the same region, so the escape is lifetime-safe.
     lifetime_escape_sound_01: "verify_units/alive/lifetime_escape_sound_01" => "return_longer",
-    // The same for a `&mut` view re-borrowed from `s: &'a mut [T]`.
     lifetime_escape_sound_02: "verify_units/alive/lifetime_escape_sound_02" => "same_region_mut",
-    // Views returned in a tuple: each field keeps the region of its source.
-    lifetime_escape_sound_03: "verify_units/alive/lifetime_escape_sound_03" => "split_bounded",
-    lifetime_escape_sound_03_two_sources: "verify_units/alive/lifetime_escape_sound_03" => "two_sources",
-    // A view re-borrowed from a local sub-slice keeps its parameter's region.
-    lifetime_escape_sound_04: "verify_units/alive/lifetime_escape_sound_04" => "subslice_bounded",
-    lifetime_escape_sound_04_mut: "verify_units/alive/lifetime_escape_sound_04" => "subslice_mut_bounded",
-    // Views returned in `Some`, also in a tuple inside it, and a view in an
-    // element that is not returned.
-    lifetime_escape_sound_06: "verify_units/alive/lifetime_escape_sound_06" => "first_chunk_bounded",
-    lifetime_escape_sound_06_tuple: "verify_units/alive/lifetime_escape_sound_06" => "split_first_bounded",
-    lifetime_escape_sound_06_other: "verify_units/alive/lifetime_escape_sound_06" => "returns_the_other_element",
+}
+
+sound_tests_multi! {
+    // Disjoint mutable views, zero-sized elements, and a parent used after its view.
+    alias_sound_17: "verify_units/alias/alias_sound_17" => [
+        "sound_split_mut_disjoint",
+        "sound_split_mut_disjoint_reversed",
+        "sound_split_mut_zst_overlap",
+        "sound_mut_view_then_parent",
+    ],
+    // Tuple fields retain the lifetimes of their respective sources.
+    lifetime_escape_sound_03: "verify_units/alive/lifetime_escape_sound_03" => [
+        "split_bounded",
+        "two_sources",
+    ],
+    // Reborrowing a local subslice retains the parameter lifetime.
+    lifetime_escape_sound_04: "verify_units/alive/lifetime_escape_sound_04" => [
+        "subslice_bounded",
+        "subslice_mut_bounded",
+    ],
+    lifetime_escape_sound_06: "verify_units/alive/lifetime_escape_sound_06" => [
+        "first_chunk_bounded",
+        "split_first_bounded",
+        "returns_the_other_element",
+    ],
 }
 
 #[test]
 fn alias_sound_03() {
     let output = run_with_args("verify_units/alias/alias_sound_03", CMD_VERIFY_TARGETED);
-    assert_successful_verdict(&output, "sound_box_from_raw_consumes_pointer");
+    assert_function_result(&output, "sound_box_from_raw_consumes_pointer", "SOUND");
     assert_function_result(&output, "take_pair", "SOUND");
     let pair = extract_block_after(&output, "function: take_pair");
     // Each Box::from_raw carries its own hazard even without a wrapper annotation.
@@ -104,7 +100,7 @@ unsound_weak_tests! {
     alias_unsound_09: "verify_units/alias/alias_unsound_09" => "unsound_cstring_from_raw_then_raw_write" => "Alias",
 }
 
-unsound_hazard_tests! {
+unsound_tests! {
     alias_unsound_03: "verify_units/alias/alias_unsound_03" => "unsound_vec_push_while_raw_slice_live" => "Alias",
     alias_unsound_04: "verify_units/alias/alias_unsound_04" => "unsound_box_from_raw_then_raw_write" => "Alias",
     alias_unsound_10: "verify_units/alias/alias_unsound_10" => "unsound_cstr_from_ptr_then_raw_mutation" => "Alias",
@@ -112,13 +108,6 @@ unsound_hazard_tests! {
     alias_unsound_16: "verify_units/alias/alias_unsound_16" => "unsound_vec_reserve_while_raw_slice_live" => "Alias",
     alias_unsound_18: "verify_units/alias/alias_unsound_18" => "as_bytes_mut_unsound" => "Alias",
     alias_unsound_19: "verify_units/alias/alias_unsound_19" => "as_bytes_mut_ptr_missing_alias" => "Alias",
-    alias_unsound_23: "verify_units/alias/alias_unsound_23" => "unsound_const_slice_then_cast_write" => "Alias",
-    alias_unsound_23_shared_swap: "verify_units/alias/alias_unsound_23" => "unsound_swap_through_shared" => "WriteAccess",
-    alias_unsound_23_shared_write: "verify_units/alias/alias_unsound_23" => "unsound_write_through_shared" => "WriteAccess",
-    alias_unsound_23_shared_direct_write: "verify_units/alias/alias_unsound_23" => "unsound_direct_write_through_shared" => "WriteAccess",
-    alias_unsound_23_local_shared_write: "verify_units/alias/alias_unsound_23" => "unsound_local_shared_write" => "WriteAccess",
-    alias_unsound_23_nonzero_copy: "verify_units/alias/alias_unsound_23" => "unsound_nonzero_copy_through_shared" => "WriteAccess",
-    alias_unsound_23_shared_mut_view: "verify_units/alias/alias_unsound_23" => "unsound_mut_view_through_shared_borrow" => "WriteAccess",
     alias_unsound_29: "verify_units/alias/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
 }
 
@@ -137,16 +126,13 @@ unsound_weak_tests! {
     lifetime_escape_unsound_04: "verify_units/alive/lifetime_escape_unsound_04" => "extend_mut_view" => "Alias",
     // The same escape when the views are returned in a tuple, as in
     // `split_at_unchecked`: both fields, and only the second field.
-    lifetime_escape_unsound_05: "verify_units/alive/lifetime_escape_unsound_05" => "split_unbounded" => "Alias",
-    lifetime_escape_unsound_05_second: "verify_units/alive/lifetime_escape_unsound_05" => "split_second_unbounded" => "Alias",
+    lifetime_escape_unsound_05: "verify_units/alive/lifetime_escape_unsound_05" => "split_unbounded" | "split_second_unbounded" => "Alias",
     // The same escape when the view is re-borrowed from a local sub-slice
     // (`rest`) of the parameter, as in `align_to`.
-    lifetime_escape_unsound_06: "verify_units/alive/lifetime_escape_unsound_06" => "subslice_unbounded" => "Alias",
-    lifetime_escape_unsound_06_mut: "verify_units/alive/lifetime_escape_unsound_06" => "subslice_mut_unbounded" => "Alias",
+    lifetime_escape_unsound_06: "verify_units/alive/lifetime_escape_unsound_06" => "subslice_unbounded" | "subslice_mut_unbounded" => "Alias",
     // The same escape when the view is returned in `Some`, as in
     // `first_chunk`, also in a tuple inside it.
-    lifetime_escape_unsound_07: "verify_units/alive/lifetime_escape_unsound_07" => "first_chunk_unbounded" => "Alias",
-    lifetime_escape_unsound_07_tuple: "verify_units/alive/lifetime_escape_unsound_07" => "split_first_unbounded" => "Alias",
+    lifetime_escape_unsound_07: "verify_units/alive/lifetime_escape_unsound_07" => "first_chunk_unbounded" | "split_first_unbounded" => "Alias",
 }
 
 unsound_tests_multi! {
@@ -165,7 +151,7 @@ unsound_tests_multi! {
 
 // A property proved without the conditional `ensures` of `get_unchecked_mut`
 // stays proved when they are added for `Alias`.
-unsound_hazard_tests! {
+unsound_tests! {
     alias_unsound_32: "verify_units/alias/alias_unsound_32" => "unsound_shared_element" => "Alias",
 }
 
@@ -431,4 +417,24 @@ fn alias_reference_views() {
     let block = extract_block_after(&output, "function: exceeds_parent");
     assert_contain(block, "ValidPtr | Failed");
     assert_contain(block, "[hazard] Alias | Unknown");
+}
+
+#[test]
+fn alias_unsound_23() {
+    let output = run_with_args("verify_units/alias/alias_unsound_23", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "sound_write_through_mut", "SOUND");
+    assert_function_result(&output, "sound_write_through_unsafe_cell", "SOUND");
+    assert_function_result(&output, "sound_write_through_cell", "SOUND");
+    assert_function_result(&output, "sound_zero_sized_write_through_shared", "SOUND");
+    assert_function_result(&output, "sound_zero_count_copy_through_shared", "SOUND");
+    assert_function_result(&output, "sound_swap_two_mut_slices", "SOUND");
+    assert_function_result(&output, "sound_mut_view_through_cell_slice", "SOUND");
+    assert_function_result(&output, "sound_zero_sized_mut_view_through_shared", "SOUND");
+    assert_unproved_exclusive(&output, "unsound_const_slice_then_cast_write", &["Alias"]);
+    assert_unproved_exclusive(&output, "unsound_swap_through_shared", &["WriteAccess"]);
+    assert_unproved_exclusive(&output, "unsound_write_through_shared", &["WriteAccess"]);
+    assert_unproved_exclusive(&output, "unsound_direct_write_through_shared", &["WriteAccess"]);
+    assert_unproved_exclusive(&output, "unsound_local_shared_write", &["WriteAccess"]);
+    assert_unproved_exclusive(&output, "unsound_nonzero_copy_through_shared", &["WriteAccess"]);
+    assert_unproved_exclusive(&output, "unsound_mut_view_through_shared_borrow", &["WriteAccess"]);
 }
