@@ -18,6 +18,13 @@ sound_tests_multi! {
         "sound_write_init_maybe_uninit_into_slice",
         "sound_write_uninit_into_maybe_uninit_field",
     ],
+    init_std_sound_10: "verify_units/init/init_std_sound_10" => [
+        "sound_swap",
+        "sound_copy_through_scratch",
+        "sound_copy_new_into_slice",
+        "sound_copy_uninit_next_to_pointer",
+        "sound_restored_after_uninit_copy",
+    ],
 }
 
 #[test]
@@ -70,6 +77,13 @@ unsound_tests_multi! {
     ],
     init_std_unsound_20: "verify_units/init/init_std_unsound_20" => [
         "unsound_uninit_array_chunks" => "Init",
+    ],
+    init_std_unsound_22: "verify_units/init/init_std_unsound_22" => [
+        "unsound_copy_uninit_into_local" => "Init",
+        "unsound_copy_spare_capacity" => "Init",
+        "unsound_copy_uninit_twice" => "Init",
+        "unsound_copy_uninit_over_aliased_pointer" => "Init",
+        "unsound_partly_restored" => "Init",
     ],
 }
 

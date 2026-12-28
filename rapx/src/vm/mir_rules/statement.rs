@@ -651,11 +651,14 @@ pub(crate) fn exec_assign<'tcx>(
         // pointer variable.
         let mut proj = place.projection.iter();
         if matches!(proj.next().map(|p| p.kind()), Some(ProjectionElem::Deref)) {
-            if (uninit_source || inner_uninit_source || inner_uninit_aggregate)
-                && let Some(pointer) = state.local_value(place.local).cloned()
-            {
+            if let Some(pointer) = state.local_value(place.local).cloned() {
                 let value_ty = place.ty(state.frame_body(), state.tcx).ty;
-                state.mark_uninit_write(&pointer, value_ty);
+                let one = state.int(1);
+                if uninit_source || inner_uninit_source || inner_uninit_aggregate {
+                    state.mark_uninit_write(&pointer, value_ty, &one);
+                } else if value.facts.init {
+                    state.mark_init_write(&pointer, value_ty, &one);
+                }
             }
             let field_indices: Vec<usize> = proj
                 .filter_map(|p| match p.kind() {

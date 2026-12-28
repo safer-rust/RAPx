@@ -448,7 +448,16 @@ impl<'tcx> VmExecutor<'tcx> {
         if path.is_empty() {
             self.invalidate_indexed_array(local);
             self.invalidate_field_descendants(local, &[]);
+            // A write deferred by an inlined callee is replayed after the callee
+            // marked the storage.
+            let uninit = !value.facts.init
+                && self
+                    .local_alloc_id(local)
+                    .is_some_and(|id| self.content(id).facts.may_be_uninit);
             self.set_local(local, value);
+            if uninit && let Some(id) = self.local_alloc_id(local) {
+                self.content_mut(id).facts.may_be_uninit = true;
+            }
         } else {
             self.invalidate_field_descendants(local, &path);
             self.set_field_value(local, path, value);
