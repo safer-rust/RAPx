@@ -81,11 +81,9 @@ fn array_length_limit_two() {
 }
 
 #[test]
-fn copy_uninit_unknown_01() {
-    let output = run_with_args("verify_units/init/copy_uninit_unknown_01", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "copy_uninit_into_slice", "UNKNOWN");
-    assert_contain(&output, "Init | Unknown (unsupported call effect)");
-    assert_contain(&output, "unsupported_effect:");
+fn copy_uninit_unsound_01() {
+    let output = run_with_args("verify_units/init/copy_uninit_unsound_01", CMD_VERIFY_TARGETED);
+    assert_unproved_exclusive(&output, "copy_uninit_into_slice", &["Init"]);
 }
 
 #[test]

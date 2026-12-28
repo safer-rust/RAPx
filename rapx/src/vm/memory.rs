@@ -19,7 +19,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::def_ids::type_ids;
+use crate::def_ids::{lang_api, type_ids};
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::{mir_scan, mir_utils};
 use rustc_abi::{BackendRepr, VariantIdx};
@@ -28,8 +28,9 @@ use rustc_middle::{
     mir::{Local, Operand, Place, ProjectionElem},
     ty::{IntTy, Mutability, Ty, TyKind, UintTy},
 };
+use safety_tags::spec::NonOverlap;
 use z3::{
-    FuncDecl, Sort,
+    FuncDecl, SatResult, Solver, Sort,
     ast::{Array, Ast, Bool, Int},
 };
 
@@ -400,16 +401,14 @@ impl<'tcx> VmExecutor<'tcx> {
                             .local_value(Local::from_usize(i + 1))
                             .is_some_and(|value| value.z3_term == target.z3_term)
                 });
-        let slice_target = target
-            .provenance
-            .as_ref()
-            .is_some_and(|prov| self.alloc(prov.alloc_id).slice_len().is_some());
         let allocated_target = target.provenance.as_ref().is_some_and(|prov| {
             let alloc = self.alloc(prov.alloc_id);
-            matches!(&alloc.kind, AllocKind::Object | AllocKind::Slice { .. })
-                && alloc.element_ty.as_ty() == Some(pointee_ty)
-                && (matches!(&alloc.kind, AllocKind::Slice { .. })
-                    || prov.offset.simplify().as_u64() == Some(0))
+            alloc.element_ty.as_ty() == Some(pointee_ty)
+                && match &alloc.kind {
+                    AllocKind::Slice { .. } | AllocKind::External { .. } => true,
+                    AllocKind::Object => prov.offset.simplify().as_u64() == Some(0),
+                    _ => false,
+                }
         });
         let scratch_target_ty = target.provenance.as_ref().and_then(|prov| {
             let alloc = self.alloc(prov.alloc_id);
@@ -443,39 +442,30 @@ impl<'tcx> VmExecutor<'tcx> {
                     .as_ref()
                     .and_then(|prov| self.load_value(prov.alloc_id, pointee_ty, &[]).cloned())
             });
-        let source_initialized = source.provenance.as_ref().is_some_and(|prov| {
-            let content = self.content(prov.alloc_id);
-            let maybe_uninit = self
-                .alloc(prov.alloc_id)
-                .element_ty
-                .as_ty()
-                .is_some_and(|ty| {
-                    matches!(ty.kind_ref(), TyKind::Adt(def, _)
-                        if type_ids::is_maybe_uninit_type(def.did()))
-                });
-            (content.facts.init && !maybe_uninit)
-                || self.initialized_prefix_covers(prov, pointee_ty, &count.z3_term)
-        }) || source_value.as_ref().is_some_and(|value| {
-            value.facts.init && (source.provenance.is_none() || concrete_count == Some(1))
-        });
-        if (slice_target || scratch_target) && !source_initialized {
+        let Some(source_initialized) =
+            self.copy_source_initialized(source, source_value.as_ref(), pointee_ty, &count.z3_term)
+        else {
             self.record_unsupported_effect("CopyMemory source initialization unavailable");
             return;
-        }
+        };
         let mut copied = if concrete_count == Some(1) {
             source_value.unwrap_or_else(|| VmValue::new(Int::fresh_const("copy_value"), pointee_ty))
         } else {
             VmValue::new(Int::fresh_const("copy_value"), pointee_ty)
         };
-        copied.facts.init |= source_initialized;
+        copied.facts.init = source_initialized;
         copied.facts.received |= received;
         if scratch_target {
             let alloc_id = target.provenance.as_ref().unwrap().alloc_id;
             self.forget_memory_values(alloc_id);
-            if concrete_count == Some(1) && scratch_target_ty == Some(pointee_ty) {
+            if !source_initialized {
+                self.content_mut(alloc_id).facts.inner_uninit = true;
+            } else if concrete_count == Some(1) && scratch_target_ty == Some(pointee_ty) {
                 self.store_value(alloc_id, pointee_ty, Vec::new(), copied);
-                self.content_mut(alloc_id).facts.init = true;
-                self.content_mut(alloc_id).facts.written_pointee_ty = Some(pointee_ty);
+                let facts = &mut self.content_mut(alloc_id).facts;
+                facts.init = true;
+                facts.inner_uninit = false;
+                facts.written_pointee_ty = Some(pointee_ty);
             } else {
                 self.content_mut(alloc_id).copied_prefix =
                     Some((pointee_ty, count.z3_term.clone()));
@@ -488,6 +478,60 @@ impl<'tcx> VmExecutor<'tcx> {
         if concrete_count == Some(1) {
             self.write_through_pointer(target, Vec::new(), copied);
         }
+        // An untyped copy may also copy uninitialized memory.
+        if !source_initialized {
+            self.mark_uninit_write(target, pointee_ty, &count.z3_term);
+            return;
+        }
+        self.mark_init_write(target, pointee_ty, &count.z3_term);
+        if let Some(prov) = &target.provenance
+            && matches!(self.alloc(prov.alloc_id).kind, AllocKind::External { .. })
+            && prov.offset.simplify().as_u64() == Some(0)
+        {
+            self.content_mut(prov.alloc_id).copied_prefix =
+                Some((pointee_ty, count.z3_term.clone()));
+        }
+    }
+
+    /// Whether the `count` values of `ty` that a copy reads through `source` are
+    /// initialized, `None` when nothing is known about the payload of a
+    /// `MaybeUninit` slot. An untyped copy accepts either state.
+    fn copy_source_initialized(
+        &self,
+        source: &VmValue<'tcx>,
+        value: Option<&VmValue<'tcx>>,
+        ty: Ty<'tcx>,
+        count: &Int,
+    ) -> Option<bool> {
+        let value_init = value.is_some_and(|value| value.facts.init);
+        let Some(prov) = &source.provenance else {
+            return value_init.then_some(true);
+        };
+        let facts = &self.content(prov.alloc_id).facts;
+        if facts.may_be_uninit {
+            return Some(false);
+        }
+        let single = count.simplify().as_u64() == Some(1);
+        if single && value_init || self.initialized_prefix_covers(prov, ty, count) {
+            return Some(true);
+        }
+        let Some(slot_ty) = self.alloc(prov.alloc_id).element_ty.as_ty().filter(|slot| {
+            matches!(slot.kind_ref(), TyKind::Adt(def, _) if type_ids::is_maybe_uninit_type(def.did()))
+        }) else {
+            return Some(facts.init);
+        };
+        if facts.inner_uninit || crate::def_ids::strips_to_maybe_uninit(ty) {
+            return Some(false);
+        }
+        // `MaybeUninit::new` stores its payload in the `ManuallyDrop` field.
+        let payload = self.load_value(prov.alloc_id, slot_ty, &[0])?;
+        (single
+            && prov.offset.simplify().as_u64() == Some(0)
+            && payload.facts.init
+            && matches!(payload.ty.kind_ref(), TyKind::Adt(def, args)
+                if lang_api::matches(self.tcx, def.did(), lang_api::LangItem::ManuallyDrop)
+                    && args.type_at(0) == ty))
+        .then_some(true)
     }
 
     /// Check a typed access against a guaranteed initialized prefix. Matching
@@ -817,26 +861,128 @@ impl<'tcx> VmExecutor<'tcx> {
         true
     }
 
-    /// A possibly uninitialized `value_ty` written through `pointer` may leave
-    /// the pointee uninitialized, unless that location is declared
-    /// `MaybeUninit`: the storage element type is, or a `MaybeUninit` field is
-    /// written through a pointer of the storage element type.
-    pub(crate) fn mark_uninit_write(&mut self, pointer: &VmValue<'tcx>, value_ty: Ty<'tcx>) {
+    /// `count` possibly uninitialized values of `value_ty` written through
+    /// `pointer` may leave the pointee uninitialized in every view of its
+    /// storage, and in other raw storage that they may overlap, unless that
+    /// location is declared `MaybeUninit`: the storage element type is, or a
+    /// `MaybeUninit` field is written through a pointer of the storage element
+    /// type.
+    pub(crate) fn mark_uninit_write(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        value_ty: Ty<'tcx>,
+        count: &Int,
+    ) {
         let Some(alloc_id) = pointer.provenance_alloc_id() else {
             return;
         };
-        let mut storage_ty = self.alloc(alloc_id).element_ty.as_ty();
-        while let Some(TyKind::Array(inner, _)) = storage_ty.map(|ty| ty.kind_ref()) {
-            storage_ty = Some(*inner);
+        let root = self.root_alloc(alloc_id);
+        let written = Int::mul(&[count, &self.size_sym(value_ty)]);
+        let roots: Vec<_> = (0..self.path_state.mem_units.len())
+            .map(AllocId)
+            .filter(|&id| {
+                id == root
+                    || self.alloc(id).parent.is_none()
+                        && self.raw_write_may_reach(pointer, root, &written, id)
+            })
+            .collect();
+        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
+            if !roots.contains(&self.root_alloc(id)) {
+                continue;
+            }
+            let mut storage_ty = self.alloc(id).element_ty.as_ty();
+            while let Some(TyKind::Array(inner, _)) = storage_ty.map(|ty| ty.kind_ref()) {
+                storage_ty = Some(*inner);
+            }
+            let declared_maybe_uninit = storage_ty.is_some_and(|ty| {
+                crate::def_ids::strips_to_maybe_uninit(ty)
+                    || (crate::def_ids::strips_to_maybe_uninit(value_ty)
+                        && mir_utils::pointee_ty(pointer.ty) == Some(ty))
+            });
+            if !declared_maybe_uninit {
+                self.content_mut(id).facts.may_be_uninit = true;
+            }
         }
-        let declared_maybe_uninit = storage_ty.is_some_and(|ty| {
-            crate::def_ids::strips_to_maybe_uninit(ty)
-                || (crate::def_ids::strips_to_maybe_uninit(value_ty)
-                    && mir_utils::pointee_ty(pointer.ty) == Some(ty))
+    }
+
+    /// `count` initialized values of `value_ty` written through `pointer` leave
+    /// the pointee initialized again once they cover all of its known storage.
+    pub(crate) fn mark_init_write(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        value_ty: Ty<'tcx>,
+        count: &Int,
+    ) {
+        let Some(alloc_id) = pointer
+            .provenance_alloc_id()
+            .filter(|&id| self.content(id).facts.may_be_uninit)
+        else {
+            return;
+        };
+        let written = Int::mul(&[count, &self.size_sym(value_ty)]);
+        let regions = match (&self.alloc(alloc_id).kind, &self.alloc(alloc_id).element_ty) {
+            (AllocKind::Object, ElementTy::Typed(ty)) => {
+                let ty = *ty;
+                vec![(self.alloc(alloc_id).base.clone(), self.size_sym(ty))]
+            }
+            (AllocKind::External { .. }, _) => self.bounded_regions(alloc_id),
+            _ => Vec::new(),
+        };
+        let covered = regions.iter().all(|(address, size)| {
+            self.path_implies(&address.eq(&pointer.z3_term))
+                && self.path_implies(&size.le(&written))
         });
-        if !declared_maybe_uninit {
-            self.content_mut(alloc_id).facts.may_be_uninit = true;
+        if regions.is_empty() || !covered {
+            return;
         }
+        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
+            if id == alloc_id || self.root_alloc(id) == alloc_id {
+                self.content_mut(id).facts.may_be_uninit = false;
+            }
+        }
+    }
+
+    /// Two raw pointers from the caller can point to the same memory, so
+    /// `bytes` written through `pointer` into `root` may also change the ranges
+    /// that contracts allow the function to access in `other`.
+    fn raw_write_may_reach(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        root: AllocId,
+        bytes: &Int,
+        other: AllocId,
+    ) -> bool {
+        if [root, other]
+            .iter()
+            .any(|&id| !matches!(self.alloc(id).kind, AllocKind::External { .. }))
+        {
+            return false;
+        }
+        let regions = self.bounded_regions(other);
+        regions.is_empty()
+            || regions.iter().any(|(address, size)| {
+                let solver = Solver::new();
+                self.assert_overlap_query(&solver);
+                solver.assert(
+                    NonOverlap::check_regions(self, &pointer.z3_term, bytes, address, size).not(),
+                );
+                crate::solver::check(&solver) != SatResult::Unsat
+            })
+    }
+
+    /// The address and byte size of each bound recorded on an allocation.
+    fn bounded_regions(&mut self, alloc_id: AllocId) -> Vec<(Int, Int)> {
+        let bounds = self.alloc(alloc_id).bounds.clone();
+        bounds
+            .into_iter()
+            .map(|bound| match bound {
+                AllocBoundFact::Bytes { address, size } => (address, size),
+                AllocBoundFact::Object { address, ty, len } => {
+                    let len = len.unwrap_or_else(|| self.int(1));
+                    (address, Int::mul(&[&len, &self.size_sym(ty)]))
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn swap_memory_values(
@@ -846,6 +992,13 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> bool {
         self.track_copy(left, right);
         self.track_copy(right, left);
+        if [left, right].iter().any(|pointer| {
+            pointer
+                .provenance_alloc_id()
+                .is_some_and(|id| self.content(id).facts.may_be_uninit)
+        }) {
+            return false;
+        }
         if let Some((left_local, right_local)) = self
             .find_local_by_address(&left.z3_term)
             .zip(self.find_local_by_address(&right.z3_term))
