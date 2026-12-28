@@ -260,6 +260,23 @@ fn deslopify_bogus() {
         "[deslopify] contradictory_bounds contains unreachable blocks",
     );
     assert_contain(&output, "return 99;");
+    assert_contain(&output, "long_suffix contains unreachable blocks");
+    assert_contain(&output, "return 97;");
+    assert_contain(&output, "large_bypass contains unreachable blocks");
+    assert_contain(&output, "return 98;");
+    assert_contain(&output, "both_prefixes_impossible contains unreachable blocks");
+    assert_contain(&output, "return 96;");
+    assert_contain(&output, "pruned_before_target contains unreachable blocks");
+    assert_contain(&output, "return 95;");
+    assert_contain(&output, "cfg_before_target contains unreachable blocks");
+    assert_contain(&output, "return 94;");
+    assert_contain(&output, "repeated_gate_before_target contains unreachable blocks");
+    assert_contain(&output, "return 93;");
+    assert_not_contain(&output, "prefixes_disagree contains unreachable blocks");
+    assert_not_contain(&output, "rewritten_input contains unreachable blocks");
+    assert_not_contain(&output, "signed_prefix contains unreachable blocks");
+    assert_not_contain(&output, "prefix_written_through_borrow contains unreachable blocks");
+    assert_not_contain(&output, "truncated_prefixes contains unreachable blocks");
     assert_not_contain(&output, "feasible_bounds contains unreachable blocks");
     assert_contain(&output, "generic_constant_branch contains unreachable blocks");
     assert_not_contain(&output, "generic_size_branch contains unreachable blocks");
@@ -274,9 +291,9 @@ fn deslopify_bogus() {
     assert_not_contain(&output, "cfg_negated contains unreachable blocks");
     assert_not_contain(&output, "cfg_combined contains unreachable blocks");
     assert_contain(&output, "cfg_and_dead contains unreachable blocks");
-    assert_eq!(output.matches("contains unreachable blocks").count(), 9);
+    assert_eq!(output.matches("contains unreachable blocks").count(), 15);
     assert!(
-        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 10 unreachable blocks"),
+        output.contains("[deslopify] 0 redundant fields, 0 unused functions, 0 parameters, 16 unreachable blocks"),
         "{output}"
     );
 }

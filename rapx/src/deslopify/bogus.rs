@@ -52,14 +52,15 @@ fn block_items<'tcx>(
     items
 }
 
-/// Replay shared path prefixes once, stopping before the last block.
+/// Replay a prefix up to entry to its final block. None means unknown.
+/// Only a resolved, non-macro switch may certify a prefix as infeasible.
 fn states_before_block<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &'tcx Body<'tcx>,
     path: &[usize],
     cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'tcx>>>,
-) -> Vec<VmExecutor<'tcx>> {
+) -> Option<Vec<VmExecutor<'tcx>>> {
     let cached_len = (1..=path.len())
         .rev()
         .find(|&len| cache.contains_key(&path[..len]));
@@ -82,15 +83,28 @@ fn states_before_block<'tcx>(
         (initial, 0)
     };
     for index in start..path.len() - 1 {
+        let term = body.basic_blocks[BasicBlock::from_usize(path[index])].rapx_terminator();
+        // A call can expand into a large trace or drop the normal continuation.
+        if matches!(
+            term.kind,
+            TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. }
+        ) {
+            return None;
+        }
         let items = block_items(def_id, body, path[index], path[index + 1]);
         states =
             VmExecutor::execute_items(states, &items, CleanupPolicy::RetainSelected).into_states();
+        if states.is_empty() {
+            return (matches!(term.kind, TerminatorKind::SwitchInt { .. })
+                && !term.source_info.span.from_expansion())
+            .then_some(states);
+        }
         if cache.len() >= DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT {
             cache.clear();
         }
         cache.insert(path[..=index + 1].to_vec(), states.clone());
     }
-    states
+    Some(states)
 }
 
 /// Prove a CFG edge infeasible under every enumerated prefix reaching its source.
@@ -103,52 +117,44 @@ fn edge_is_unreachable<'tcx>(
     to: usize,
     cache: &mut FxHashMap<Vec<usize>, Vec<VmExecutor<'tcx>>>,
 ) -> bool {
+    let items = block_items(def_id, body, from, to);
+    let span = body.basic_blocks[BasicBlock::from_usize(from)]
+        .rapx_terminator()
+        .source_info
+        .span;
     let mut examined = false;
     for path in prefixes {
-        for (position, &block) in path.iter().enumerate() {
-            if block != from {
-                continue;
-            }
-            // Calls can expand into arbitrarily large VM traces; leave their edges unproved.
-            if path[..=position].iter().any(|&bb| {
-                matches!(
-                    body.basic_blocks[BasicBlock::from_usize(bb)]
-                        .rapx_terminator()
-                        .kind,
-                    TerminatorKind::Call { .. } | TerminatorKind::TailCall { .. }
-                )
-            }) {
-                return false;
-            }
+        let Some(states) = states_before_block(tcx, def_id, body, path, cache) else {
+            return false;
+        };
+        if states.is_empty() {
+            continue;
+        }
+        let states = if path.last() == Some(&from) {
             examined = true;
-            let states = states_before_block(tcx, def_id, body, &path[..=position], cache);
-            if states.is_empty() {
-                return false;
-            }
-            let items = block_items(def_id, body, from, to);
             let outcome = VmExecutor::execute_items(states, &items, CleanupPolicy::RetainSelected);
-            let states = outcome.states();
             // A macro-expanded branch may lose its value relation in the VM.
-            let span = body.basic_blocks[BasicBlock::from_usize(from)]
-                .rapx_terminator()
-                .source_info
-                .span;
-            if states.is_empty() && span.from_expansion() {
+            if outcome.states().is_empty() && span.from_expansion() {
                 return false;
             }
-            for state in states {
-                let diagnostics = state.diagnostics();
-                if state.execution_status() != ExecutionStatus::Complete
-                    || !diagnostics.unsupported_effects().is_empty()
-                    || !diagnostics.missing_mir().is_empty()
-                {
-                    return false;
-                }
-                let solver = Solver::new();
-                state.assert_path_constraints(&solver);
-                if crate::solver::check(&solver) != SatResult::Unsat {
-                    return false;
-                }
+            outcome.into_states()
+        } else {
+            // The path filter stopped early. Prove the prefix itself impossible
+            // without assuming anything about the target or its outgoing edge.
+            states
+        };
+        for state in &states {
+            let diagnostics = state.diagnostics();
+            if state.execution_status() != ExecutionStatus::Complete
+                || !diagnostics.unsupported_effects().is_empty()
+                || !diagnostics.missing_mir().is_empty()
+            {
+                return false;
+            }
+            let solver = Solver::new();
+            state.assert_path_constraints(&solver);
+            if crate::solver::check(&solver) != SatResult::Unsat {
+                return false;
             }
         }
     }
@@ -360,83 +366,64 @@ pub(super) fn report(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
     }
     let mut graph = PathGraph::new(tcx, def_id);
     graph.find_scc();
-    // VM proofs from bounded prefixes are excluded in and after loops.
-    let mut loop_affected = FxHashSet::default();
-    let mut pending = Vec::new();
-    for block in &graph.cfg.blocks {
-        if !block.scc.is_trivial() {
-            pending.push(block.scc.enter);
-            pending.extend(block.scc.nodes.iter().copied());
-        }
-    }
-    while let Some(bb) = pending.pop() {
-        if loop_affected.insert(bb) {
-            pending.extend(graph.cfg.blocks[bb].next.iter().copied());
-        }
-    }
-    let has_vm_candidate = body.basic_blocks.iter_enumerated().any(|(bb, data)| {
-        matches!(
-            data.rapx_terminator().kind,
-            TerminatorKind::SwitchInt { .. }
-        ) && !loop_affected.contains(&bb.as_usize())
-    });
-    let prefixes = if has_vm_candidate {
-        let budget = TargetTimeBudget::new(DESLOPIFY_BOGUS_ENUMERATION_SECS);
-        let tree = PathEnumerator::new(&graph, false)
-            .with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT)
-            .with_time_budget(Some(budget))
-            .stop_on_truncation()
-            .enumerate_paths_repeat(0);
-        if tree.is_truncated() {
-            if budget.expired() {
-                rap_warn!(
-                    "[deslopify] path enumeration timed out for {}; checking constant branches only",
-                    tcx.def_path_str(def_id)
-                );
-            }
-            Vec::new()
-        } else {
-            tree.to_vecs()
-        }
-    } else {
-        Vec::new()
-    };
-    let mut reached = FxHashSet::default();
-    for path in &prefixes {
-        reached.extend(path.iter().copied());
-    }
 
     crate::solver::with_solver_context(Some(DESLOPIFY_BOGUS_Z3_TIMEOUT_MS), || {
         let mut prefix_cache = FxHashMap::default();
-        let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
+        let mut enumeration_time = std::time::Duration::ZERO;
         let mut impossible_edges = FxHashSet::default();
         let definitions = constant_definitions(body);
-        for (from, block) in graph.cfg.blocks.iter().enumerate() {
-            let constant_target = definitions
+        for (bb, data) in body.basic_blocks.iter_enumerated() {
+            let from = bb.as_usize();
+            let block = graph.cfg_block(from);
+            if block.is_cleanup
+                || block.next.len() < 2
+                || !matches!(
+                    data.rapx_terminator().kind,
+                    TerminatorKind::SwitchInt { .. }
+                )
+            {
+                continue;
+            }
+            let successors = block
+                .next
+                .iter()
+                .copied()
+                .filter(|&to| !graph.is_cleanup_block(to));
+            // Constant switches need no prefix proof, even in or after loops.
+            if let Some(target) = definitions
                 .as_ref()
-                .and_then(|defs| constant_switch_target(tcx, def_id, body, defs, from));
-            for &to in &block.next {
-                incoming[to].push(from);
-                if !block.is_cleanup
-                    && !graph.cfg.blocks[to].is_cleanup
-                    && block.next.len() > 1
-                    && (constant_target.is_some_and(|target| target != to)
-                        || (!loop_affected.contains(&from)
-                            && reached.contains(&from)
-                            && edge_is_unreachable(
-                                tcx,
-                                def_id,
-                                body,
-                                &prefixes,
-                                from,
-                                to,
-                                &mut prefix_cache,
-                            )))
-                {
+                .and_then(|defs| constant_switch_target(tcx, def_id, body, defs, from))
+            {
+                impossible_edges.extend(successors.filter(|&to| to != target).map(|to| (from, to)));
+                continue;
+            }
+
+            let budget =
+                TargetTimeBudget::resume(DESLOPIFY_BOGUS_ENUMERATION_SECS, enumeration_time);
+            if budget.expired() {
+                continue;
+            }
+            let prefixes = PathEnumerator::new(&graph, false)
+                .with_path_limit(DESLOPIFY_BOGUS_PATH_LIMIT)
+                .with_time_budget(Some(budget))
+                .stop_on_truncation()
+                .enumerate_acyclic_prefixes(bb, &impossible_edges);
+            enumeration_time = budget.elapsed();
+            if budget.expired() {
+                rap_warn!(
+                    "[deslopify] path enumeration timed out for {}; checking remaining constant branches only",
+                    tcx.def_path_str(def_id)
+                );
+                continue;
+            }
+            let Some(prefixes) = prefixes else { continue };
+            for to in successors {
+                if edge_is_unreachable(tcx, def_id, body, &prefixes, from, to, &mut prefix_cache) {
                     impossible_edges.insert((from, to));
                 }
             }
         }
+        let incoming = body.basic_blocks.predecessors();
         // Require an incoming edge before propagating unreachability; optimized MIR
         // may retain isolated blocks that have no corresponding source branch.
         let mut unreachable = FxHashSet::default();
@@ -446,8 +433,10 @@ pub(super) fn report(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
                 if graph.cfg.blocks[bb].is_cleanup || unreachable.contains(&bb) {
                     continue;
                 }
-                if !incoming[bb].is_empty()
-                    && incoming[bb].iter().all(|&from| {
+                let preds = &incoming[BasicBlock::from_usize(bb)];
+                if !preds.is_empty()
+                    && preds.iter().all(|pred| {
+                        let from = pred.as_usize();
                         unreachable.contains(&from) || impossible_edges.contains(&(from, bb))
                     })
                 {
@@ -486,8 +475,11 @@ pub(super) fn report(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
                 if cfg_blocks.contains(&bb) {
                     continue;
                 }
-                let follows_cfg_arm = !incoming[bb].is_empty()
-                    && incoming[bb].iter().all(|from| cfg_blocks.contains(from));
+                let preds = &incoming[BasicBlock::from_usize(bb)];
+                let follows_cfg_arm = !preds.is_empty()
+                    && preds
+                        .iter()
+                        .all(|from| cfg_blocks.contains(&from.as_usize()));
                 if follows_cfg_arm {
                     cfg_blocks.insert(bb);
                     changed = true;
