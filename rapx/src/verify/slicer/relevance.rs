@@ -47,22 +47,22 @@ impl RelevantPlaces {
     }
 
     pub(super) fn apply_loop_step(&mut self, step: &LoopContractStep<'_>) {
-        self.locals.retain(|local| !step.havoc.contains(local));
+        self.locals.retain(|local| !step.havoc().contains(local));
         self.places.retain(|place| {
             !place
                 .local()
-                .is_some_and(|local| step.havoc.contains(&local))
+                .is_some_and(|local| step.havoc().contains(&local))
         });
-        if let Some(local) = step.initialized_array {
+        if let Some(local) = step.initialized_array() {
             self.insert_local(local);
         }
-        if let Some(iterator) = step.range_start {
+        if let Some(iterator) = step.range_start() {
             self.insert_local(iterator);
         }
-        for &local in &step.buffers {
+        for &local in step.buffers() {
             self.insert_local(local);
         }
-        if let Some(exchange) = &step.exchange {
+        if let Some(exchange) = step.exchange() {
             use crate::vm::LoopRangeExchange;
             let inputs: &[_] = match exchange {
                 LoopRangeExchange::Chunks { left, right, count } => &[*left, *right, *count],
@@ -78,21 +78,21 @@ impl RelevantPlaces {
                 self.insert_local(local);
             }
         }
-        for exit in &step.valued_exits {
+        for exit in step.valued_exits() {
             for &local in &exit.result.inputs {
-                if !step.havoc.contains(&local) {
+                if !step.havoc().contains(&local) {
                     self.insert_local(local);
                 }
             }
         }
         for fact in step
-            .facts
+            .facts()
             .iter()
-            .chain(step.valued_exits.iter().flat_map(|exit| &exit.facts))
+            .chain(step.valued_exits().iter().flat_map(|exit| &exit.facts))
         {
             let inputs = Self::from_property(fact);
             for local in inputs.locals {
-                if !step.havoc.contains(&local) {
+                if !step.havoc().contains(&local) {
                     self.insert_local(local);
                 }
             }

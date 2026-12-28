@@ -56,6 +56,8 @@ pub(crate) struct InlineCtx<'tcx> {
     pub inline_truncated: bool,
     /// Caller referent local for each inlined callee argument.
     pub arg_referents: Vec<Option<Local>>,
+    /// Exact field projection borrowed from each caller referent.
+    pub arg_referent_fields: Vec<Option<Vec<usize>>>,
     /// `(caller local, field path, value)` writes replayed after frame restoration.
     pub deferred_field_writes: Vec<(Local, Vec<usize>, VmValue<'tcx>)>,
     /// Alternative VM states produced by inline branches.
@@ -101,6 +103,7 @@ pub(crate) struct SavedCallerFrame<'tcx> {
     pub(crate) postcondition_args: Vec<crate::contract::place::CallArgBinding>,
     /// Caller frame's argument referents restored on return.
     pub(crate) arg_referents: Vec<Option<Local>>,
+    pub(crate) arg_referent_fields: Vec<Option<Vec<usize>>>,
     /// Caller frame's pending field writes restored on return.
     pub(crate) deferred_writes: Vec<(Local, Vec<usize>, VmValue<'tcx>)>,
 }

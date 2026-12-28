@@ -177,6 +177,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     pub(crate) fn verify_checkpoints(
         tcx: TyCtxt<'tcx>,
         target: &'target FunctionTarget<'tcx>,
+        graph: Option<&crate::analysis::path::graph::PathGraph<'tcx>>,
         allow_repeat: usize,
         config: Rc<VerifyConfig>,
         cache: &mut VmCache<'tcx>,
@@ -215,14 +216,30 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 checkpoint.block.as_usize(),
             ));
             let inliner = inliner.get_or_insert_with(|| {
-                let mut paths = PathInliner::new_with_body(
-                    tcx,
-                    Rc::clone(&config),
-                    target.def_id,
-                    allow_repeat,
-                    target.body,
-                    target.callee_bodies.clone(),
-                    Some(cache.budget),
+                let mut paths = graph.map_or_else(
+                    || {
+                        PathInliner::new_with_body(
+                            tcx,
+                            Rc::clone(&config),
+                            target.def_id,
+                            allow_repeat,
+                            target.body,
+                            target.callee_bodies.clone(),
+                            Some(cache.budget),
+                        )
+                    },
+                    |graph| {
+                        PathInliner::new_with_graph(
+                            tcx,
+                            Rc::clone(&config),
+                            target.def_id,
+                            allow_repeat,
+                            target.body,
+                            target.callee_bodies.clone(),
+                            Some(cache.budget),
+                            graph.clone(),
+                        )
+                    },
                 );
                 if let Some((_, latch)) = induction {
                     paths.stop_at_backedges(&[latch]);
@@ -265,14 +282,31 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             {
                 let mut bounded = (*config).clone();
                 bounded.postfix_repeat = PostfixRepeat::Fixed(allow_repeat);
-                let mut fallback = PathInliner::new_with_body(
-                    tcx,
-                    Rc::new(bounded),
-                    target.def_id,
-                    allow_repeat,
-                    target.body,
-                    target.callee_bodies.clone(),
-                    Some(cache.budget),
+                let bounded = Rc::new(bounded);
+                let mut fallback = graph.map_or_else(
+                    || {
+                        PathInliner::new_with_body(
+                            tcx,
+                            Rc::clone(&bounded),
+                            target.def_id,
+                            allow_repeat,
+                            target.body,
+                            target.callee_bodies.clone(),
+                            Some(cache.budget),
+                        )
+                    },
+                    |graph| {
+                        PathInliner::new_with_graph(
+                            tcx,
+                            Rc::clone(&bounded),
+                            target.def_id,
+                            allow_repeat,
+                            target.body,
+                            target.callee_bodies.clone(),
+                            Some(cache.budget),
+                            graph.clone(),
+                        )
+                    },
                 );
                 let fallback = Self::from_inliner(
                     tcx,

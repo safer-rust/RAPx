@@ -148,13 +148,7 @@ impl<'tcx> LoopPlan<'tcx> {
             frame_entry: 0,
             kind: LoopAnnotationKind::Exit,
             proved: true,
-            havoc: Vec::new(),
-            buffers: Vec::new(),
-            facts: Vec::new(),
-            initialized_array: None,
-            range_start: None,
-            exchange: Some(exchange),
-            valued_exits: Vec::new(),
+            effect: LoopStepEffect::Exchange(exchange),
         };
         for exit in exits {
             plan.exits.insert((header.as_usize(), exit), step.clone());

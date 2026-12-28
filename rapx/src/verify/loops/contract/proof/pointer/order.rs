@@ -4,6 +4,7 @@
 
 use super::super::{builder, entry_paths_to, field_bound, link_payload_field};
 use super::*;
+use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
 use crate::compat::FxHashMap;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::{AggregateKind, START_BLOCK};
@@ -215,14 +216,8 @@ fn only_clears<'tcx>(
                 let Some((callee, _)) = func.const_fn_def() else {
                     return false;
                 };
-                if lang_api::matches(tcx, callee, LangItem::IteratorNext)
-                    && args.first().is_some_and(|arg| {
-                        arg.node
-                            .ty(&body.local_decls, tcx)
-                            .peel_refs()
-                            .ty_adt_def()
-                            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()))
-                    })
+                if owned_vec_iterator_call(tcx, body, func, args)
+                    == Some(OwnedVecIteratorCall::Next)
                 {
                     continue;
                 }

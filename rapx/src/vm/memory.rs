@@ -548,7 +548,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 &offset.rem(&stride),
             ));
         };
-        self.path_implies(&safety_tags::spec::Init::check_prefix(self, len, &index, count))
+        self.path_implies(&safety_tags::spec::Init::check_prefix(
+            self, len, &index, count,
+        ))
     }
 
     /// Copy a prefix into raw allocator storage without initializing spare capacity.
@@ -751,6 +753,67 @@ impl<'tcx> VmExecutor<'tcx> {
 
         self.forget_loop_buffer(root);
         self.content_mut(root).copied_prefix = Some((element, next));
+        true
+    }
+
+    /// Snapshot a proved prefix before a call updates the buffer's memory model.
+    pub(crate) fn loop_prefix_snapshot(&self, buffer: Local, element: Ty<'tcx>) -> Option<Int> {
+        let value = self.local_value(buffer)?;
+        let prov = value.provenance.as_ref()?;
+        let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        if offset.as_u64() != Some(0) {
+            return None;
+        }
+        Some(
+            self.content(root)
+                .copied_prefix
+                .as_ref()
+                .filter(|(ty, _)| *ty == element)
+                .map_or_else(|| self.int(0), |(_, count)| count.clone()),
+        )
+    }
+
+    /// Extend a proved prefix when a completed write returns a reference to
+    /// the next element in the same buffer.
+    pub(crate) fn advance_loop_initialized_prefix_at(
+        &mut self,
+        buffer: Local,
+        written: &VmValue<'tcx>,
+        element: Ty<'tcx>,
+        prefix: &Int,
+    ) -> bool {
+        let Some(buffer_value) = self.local_value(buffer) else {
+            return false;
+        };
+        let Some(length) = self.len_from_value(buffer_value) else {
+            return false;
+        };
+        let Some(buffer_prov) = buffer_value.provenance.as_ref() else {
+            return false;
+        };
+        let (root, buffer_offset) =
+            self.storage_location(buffer_prov.alloc_id, &buffer_prov.offset);
+        if !matches!(written.ty.kind_ref(), TyKind::Ref(_, inner, Mutability::Mut) | TyKind::RawPtr(inner, Mutability::Mut) if *inner == element)
+        {
+            return false;
+        }
+        let Some(result_prov) = written.provenance.as_ref() else {
+            return false;
+        };
+        let (written_root, written_offset) =
+            self.storage_location(result_prov.alloc_id, &result_prov.offset);
+        let stride = self.size_sym_read(element);
+        if root != written_root
+            || buffer_offset.as_u64() != Some(0)
+            || !stride.as_u64().is_some_and(|bytes| bytes > 0)
+        {
+            return false;
+        }
+        if !self.path_implies(&(prefix.lt(&length) & written_offset.eq(&(prefix * &stride)))) {
+            return false;
+        }
+        self.forget_loop_buffer(root);
+        self.content_mut(root).copied_prefix = Some((element, prefix + self.int(1)));
         true
     }
 
@@ -2525,17 +2588,20 @@ impl<'tcx> VmExecutor<'tcx> {
                 let param = Local::from_usize(i + 1);
                 self.local_value(param)
                     .filter(|arg| arg.z3_term == pointer.z3_term)
-                    .and_then(|_| *referent)
+                    .and_then(|_| referent.map(|local| (i, local)))
             });
-        if let Some(local) = caller_referent {
-            let path = match &pointer.source {
-                super::state::ValueSource::FieldBorrow { fields, .. } => {
-                    let mut full = fields.clone();
-                    full.extend(path);
-                    full
-                }
-                _ => path,
+        if let Some((index, local)) = caller_referent {
+            let Some(prefix) = self
+                .path_state
+                .inline
+                .arg_referent_fields
+                .get(index)
+                .and_then(Option::as_ref)
+            else {
+                self.record_unsupported_effect("missing inline borrow projection");
+                return false;
             };
+            let path: Vec<_> = prefix.iter().chain(&path).copied().collect();
             let wrote_object = path.is_empty()
                 && pointer.provenance.as_ref().is_some_and(|prov| {
                     self.alloc(prov.alloc_id).is_raw_storage()

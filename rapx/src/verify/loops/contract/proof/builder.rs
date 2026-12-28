@@ -122,7 +122,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         check_link_goals(links, receiver, &endpoints)?;
         let (bounds, snapshots) = length_bounds(body, numbers, receiver, count, iter, &writes)?;
         let incoming = self.entry_paths(header)?;
-        let cursor = SliceCursor::new(tcx, target.def_id, iter, body.local_decls[iter].ty)?;
+        let cursor = SliceCursor::new(
+            tcx,
+            target.def_id,
+            iter,
+            body.local_decls[iter].ty,
+            super::cursors::checkable_slice_next,
+        )?;
         for mut state in self.replay_loop_entries(Some(&incoming)).ok()? {
             if state.execution_status() != ExecutionStatus::Complete || self.cache.budget.expired()
             {

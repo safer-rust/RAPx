@@ -521,6 +521,21 @@ impl<'tcx> VmExecutor<'tcx> {
             .into_iter()
             .map(|local| local.filter(|local| local.as_usize() < caller_local_count))
             .collect();
+        let inline_arg_referent_fields: Vec<Option<Vec<usize>>> = arg_values
+            .iter()
+            .zip(&inline_arg_referents)
+            .enumerate()
+            .map(|(index, (value, referent))| {
+                referent.map(|_| match &value.source {
+                    super::state::ValueSource::FieldBorrow { base, fields }
+                        if caller_arg_locals.get(index).copied().flatten() != Some(*base) =>
+                    {
+                        fields.clone()
+                    }
+                    _ => Vec::new(),
+                })
+            })
+            .collect();
         let caller_referents = inline_arg_referents.clone();
         // Whole-place reborrow referents, resolved from the *caller's* MIR
         // before the body is switched to the callee (used to propagate the
@@ -540,6 +555,10 @@ impl<'tcx> VmExecutor<'tcx> {
         let saved_inline_arg_referents = std::mem::replace(
             &mut self.path_state.inline.arg_referents,
             inline_arg_referents,
+        );
+        let saved_inline_arg_referent_fields = std::mem::replace(
+            &mut self.path_state.inline.arg_referent_fields,
+            inline_arg_referent_fields,
         );
         let saved_deferred_field_writes =
             std::mem::take(&mut self.path_state.inline.deferred_field_writes);
@@ -716,6 +735,7 @@ impl<'tcx> VmExecutor<'tcx> {
             state.path_state.current_frame = frame.clone();
             let writes = std::mem::take(&mut state.path_state.inline.deferred_field_writes);
             state.path_state.inline.arg_referents = saved_inline_arg_referents.clone();
+            state.path_state.inline.arg_referent_fields = saved_inline_arg_referent_fields.clone();
             state.path_state.inline.deferred_field_writes = saved_deferred_field_writes.clone();
             state.replay_deferred_writes(writes);
             let mut val = return_val.unwrap();
@@ -1185,35 +1205,14 @@ impl<'tcx> VmExecutor<'tcx> {
                     )
                 });
             if let Some(referent) = outer_referent {
-                let mut path = path;
-                // Restore a field-borrow prefix only when the outer field type identifies it uniquely.
-                if let Some(outer_ty) = self
-                    .frame_body()
-                    .local_decls
-                    .get(referent)
-                    .map(|decl| decl.ty)
-                    && mir_utils::projected_field_ty(self.tcx, outer_ty, &path) != Some(value.ty)
-                    && let TyKind::Adt(adt, _) = outer_ty.peel_refs().kind()
-                    && !adt.is_enum()
-                {
-                    let mut match_path = None;
-                    for index in 0..adt.non_enum_variant().fields.len() {
-                        let candidate: Vec<_> =
-                            std::iter::once(index).chain(path.iter().copied()).collect();
-                        if mir_utils::projected_field_ty(self.tcx, outer_ty, &candidate)
-                            == Some(value.ty)
-                        {
-                            if match_path.is_some() {
-                                match_path = None;
-                                break;
-                            }
-                            match_path = Some(candidate);
-                        }
-                    }
-                    if let Some(candidate) = match_path {
-                        path = candidate;
-                    }
-                }
+                let Some(prefix) = arg_idx
+                    .and_then(|i| self.path_state.inline.arg_referent_fields.get(i))
+                    .and_then(Option::as_ref)
+                else {
+                    self.record_unsupported_effect("missing inline borrow projection");
+                    continue;
+                };
+                let path: Vec<_> = prefix.iter().chain(&path).copied().collect();
                 self.path_state
                     .inline
                     .deferred_field_writes

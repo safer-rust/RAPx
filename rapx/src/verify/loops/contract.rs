@@ -35,8 +35,8 @@ use crate::{
     def_ids::{other_api, type_ids},
     verify::checkpoint::Checkpoint,
     vm::{
-        LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, RelevantItem,
-        ValuedLoopExit,
+        LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, LoopStepEffect,
+        RelevantItem, ValuedLoopExit,
     },
 };
 
@@ -210,13 +210,13 @@ impl<'tcx> LoopPlan<'tcx> {
                 frame_entry: 0,
                 kind: LoopAnnotationKind::Invariant,
                 proved: true,
-                havoc,
-                buffers: Vec::new(),
-                facts,
-                initialized_array: None,
-                range_start: Some(iterator),
-                exchange: None,
-                valued_exits: Vec::new(),
+                effect: LoopStepEffect::Facts {
+                    havoc,
+                    buffers: Vec::new(),
+                    facts,
+                    range_start: Some(iterator),
+                    valued_exits: Vec::new(),
+                },
             };
             return Some((
                 abstract_graph,
@@ -331,13 +331,13 @@ impl<'tcx> LoopPlan<'tcx> {
                     frame_entry: 0,
                     kind: LoopAnnotationKind::Invariant,
                     proved,
-                    havoc,
-                    buffers,
-                    facts,
-                    initialized_array: None,
-                    range_start: None,
-                    exchange: None,
-                    valued_exits: Vec::new(),
+                    effect: LoopStepEffect::Facts {
+                        havoc,
+                        buffers,
+                        facts,
+                        range_start: None,
+                        valued_exits: Vec::new(),
+                    },
                 };
                 abstract_graph.refresh_scc();
                 return Some((
@@ -381,13 +381,10 @@ impl<'tcx> LoopPlan<'tcx> {
                     frame_entry: 0,
                     kind: LoopAnnotationKind::Exit,
                     proved: true,
-                    havoc: summary.havoc.clone(),
-                    buffers: Vec::new(),
-                    facts: Vec::new(),
-                    initialized_array: Some(summary.array),
-                    range_start: None,
-                    exchange: None,
-                    valued_exits: Vec::new(),
+                    effect: LoopStepEffect::InitializedArray {
+                        havoc: summary.havoc.clone(),
+                        array: summary.array,
+                    },
                 };
                 plan.exits.insert((header.as_usize(), exit), step);
                 abstract_graph
@@ -412,16 +409,16 @@ impl<'tcx> LoopPlan<'tcx> {
                         frame_entry: 0,
                         kind: LoopAnnotationKind::Exit,
                         proved: true,
-                        havoc: summary.havoc.clone(),
-                        buffers: Vec::new(),
-                        facts: indices
-                            .iter()
-                            .map(|&index| candidates[index].clone())
-                            .collect(),
-                        initialized_array: None,
-                        range_start: None,
-                        exchange: None,
-                        valued_exits: Vec::new(),
+                        effect: LoopStepEffect::Facts {
+                            havoc: summary.havoc.clone(),
+                            buffers: Vec::new(),
+                            facts: indices
+                                .iter()
+                                .map(|&index| candidates[index].clone())
+                                .collect(),
+                            range_start: None,
+                            valued_exits: Vec::new(),
+                        },
                     };
                     plan.exits.insert((header.as_usize(), exit), step);
                 }
@@ -438,13 +435,7 @@ impl<'tcx> LoopPlan<'tcx> {
                     frame_entry: 0,
                     kind: LoopAnnotationKind::Exit,
                     proved: true,
-                    havoc: Vec::new(),
-                    buffers: Vec::new(),
-                    facts: Vec::new(),
-                    initialized_array: None,
-                    range_start: None,
-                    exchange: Some(exchange.clone()),
-                    valued_exits: Vec::new(),
+                    effect: LoopStepEffect::Exchange(exchange.clone()),
                 };
                 plan.exits
                     .insert((header.as_usize(), exit.as_usize()), step);
@@ -545,13 +536,13 @@ impl<'tcx> LoopPlan<'tcx> {
                 frame_entry: 0,
                 kind: LoopAnnotationKind::Exit,
                 proved: true,
-                havoc,
-                buffers,
-                facts,
-                initialized_array: None,
-                range_start: None,
-                exchange: None,
-                valued_exits,
+                effect: LoopStepEffect::Facts {
+                    havoc,
+                    buffers,
+                    facts,
+                    range_start: None,
+                    valued_exits,
+                },
             };
             for &exit in &exits {
                 plan.exits.insert((header.as_usize(), exit), step.clone());

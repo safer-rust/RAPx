@@ -26,6 +26,7 @@ mod trait_ensurance;
 pub(crate) use self::target::PrepareTargets;
 pub(crate) use crate::analysis::dataflow::call_summary;
 
+use crate::analysis::path::graph::PathGraph;
 use crate::limit::TargetTimeBudget;
 use std::rc::Rc;
 
@@ -119,6 +120,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn run_repeat_rounds(
         &self,
         target: &FunctionTarget<'tcx>,
+        graph: Option<&PathGraph<'tcx>>,
         max_repeat: usize,
         budget: TargetTimeBudget,
         progress: &VerifyProgress,
@@ -133,6 +135,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 let (results, round_limits, complete) = FunctionVerifier::verify_checkpoints(
                     self.tcx,
                     target,
+                    graph,
                     repeat,
                     Rc::clone(&self.config),
                     &mut cache,
@@ -166,6 +169,17 @@ impl<'tcx> VerifyDriver<'tcx> {
             verdict.limits.timed_out = true;
             return verdict;
         }
+        let graph = (!target.loop_annotations.is_empty()
+            || !loop_errors.is_empty()
+            || target.all_checkpoints().next().is_some())
+        .then(|| {
+            let mut graph = target.body.map_or_else(
+                || PathGraph::new(self.tcx, target.def_id),
+                |body| PathGraph::new_with_body(self.tcx, target.def_id, body),
+            );
+            graph.find_scc();
+            graph
+        });
         let (mut all_results, proofs, loop_exit) =
             if target.loop_annotations.is_empty() && loop_errors.is_empty() {
                 (Vec::new(), LoopProofStatuses::default(), None)
@@ -174,6 +188,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
                     verify_loop_contracts(
                         self.tcx,
+                        graph.as_ref().expect("loop proof graph"),
                         target,
                         loop_errors,
                         self.config.path_limit(),
@@ -190,6 +205,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         let proofs = if !limits.timed_out {
             self.run_repeat_rounds(
                 target,
+                graph.as_ref(),
                 max_repeat,
                 budget,
                 progress,

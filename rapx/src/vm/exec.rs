@@ -88,7 +88,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.record_unsupported_effect("loop summary replayed in the wrong function");
             return;
         }
-        if let Some(exchange) = &step.exchange {
+        if let super::LoopStepEffect::Exchange(exchange) = &step.effect {
             if let Err(reason) = self.apply_range_exchange(exchange) {
                 self.record_unsupported_effect(reason);
             }
@@ -100,11 +100,31 @@ impl<'tcx> VmExecutor<'tcx> {
             );
             return;
         }
-        for &local in &step.havoc {
+        let (havoc, buffers, facts, range_start) = match &step.effect {
+            super::LoopStepEffect::Facts {
+                havoc,
+                buffers,
+                facts,
+                range_start,
+                ..
+            } => (havoc, buffers.as_slice(), facts.as_slice(), *range_start),
+            super::LoopStepEffect::InitializedArray { havoc, array } => {
+                for &local in havoc {
+                    let ty = self.frame_body().local_decls[local].ty;
+                    self.havoc_loop_value(local, &[], ty);
+                }
+                if !self.apply_local_array_initialization(*array) {
+                    self.record_unsupported_effect("could not replay local array initialization");
+                }
+                return;
+            }
+            super::LoopStepEffect::Exchange(_) => unreachable!(),
+        };
+        for &local in havoc {
             let ty = self.frame_body().local_decls[local].ty;
             self.havoc_loop_value(local, &[], ty);
         }
-        if let Some(iterator) = step.range_start {
+        if let Some(iterator) = range_start {
             self.havoc_loop_value(iterator, &[0], self.tcx.types.usize);
             // The arbitrary iteration uses index bounds for its memory effects.
             let constraints = &mut self.path_state.constraints;
@@ -113,7 +133,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .extend(constraints.symbolic_index_bounds.iter().cloned());
         }
 
-        for &local in &step.buffers {
+        for &local in buffers {
             let Some(id) = self
                 .local_value(local)
                 .and_then(VmValue::provenance_alloc_id)
@@ -124,18 +144,11 @@ impl<'tcx> VmExecutor<'tcx> {
             self.forget_loop_buffer(id);
         }
 
-        if let Some(local) = step.initialized_array {
-            if !self.apply_local_array_initialization(local) {
-                self.record_unsupported_effect("could not replay local array initialization");
-            }
-            return;
-        }
-
         let solver = z3::Solver::new();
         self.assert_path_constraints(&solver);
         solver.push();
         let mut conditions = Vec::new();
-        for property in &step.facts {
+        for property in facts {
             if property.kind() == Some(crate::contract::PropertyKind::Init) {
                 continue;
             }
@@ -153,7 +166,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 for condition in conditions {
                     self.push_path_constraint(condition);
                 }
-                for property in &step.facts {
+                for property in facts {
                     if property.kind() == Some(crate::contract::PropertyKind::Init)
                         && !self.assume_loop_initialized_prefix(property)
                     {
@@ -241,11 +254,14 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     fn replay_valued_loop_exits(&mut self, step: &super::LoopContractStep<'tcx>) {
-        if step.valued_exits.is_empty() || !self.execution_status().can_continue() {
+        let super::LoopStepEffect::Facts { valued_exits, .. } = &step.effect else {
+            return;
+        };
+        if valued_exits.is_empty() || !self.execution_status().can_continue() {
             return;
         }
         let mut branches = Vec::new();
-        for exit in &step.valued_exits {
+        for exit in valued_exits {
             let mut branch = self.clone();
             let conditions = exit
                 .facts
@@ -517,8 +533,36 @@ impl<'tcx> VmExecutor<'tcx> {
                 })
             })
             .collect();
+        let arg_referent_fields: Vec<Option<Vec<usize>>> = param_sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                arg_referents[index].map(|_| {
+                    let value = projected
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .or_else(|| source.and_then(|local| self.local_value(local)));
+                    match args.get(index) {
+                        Some(CallArg::Field { fields, .. }) => return fields.clone(),
+                        _ => {}
+                    }
+                    match value.map(|value| &value.source) {
+                        Some(ValueSource::FieldBorrow { base, fields })
+                            if *source != Some(*base) =>
+                        {
+                            fields.clone()
+                        }
+                        _ => Vec::new(),
+                    }
+                })
+            })
+            .collect();
         let saved_referents =
             std::mem::replace(&mut self.path_state.inline.arg_referents, arg_referents);
+        let saved_referent_fields = std::mem::replace(
+            &mut self.path_state.inline.arg_referent_fields,
+            arg_referent_fields,
+        );
         let saved_writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
         let callee_body = body.map_or_else(|| self.tcx.optimized_mir(callee), |body| body.body);
         let mut generic_layouts = Vec::new();
@@ -710,6 +754,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     })
                     .collect(),
                 arg_referents: saved_referents,
+                arg_referent_fields: saved_referent_fields,
                 deferred_writes: saved_writes,
             });
     }
@@ -744,11 +789,13 @@ impl<'tcx> VmExecutor<'tcx> {
             Some(saved) => {
                 self.path_state.current_frame = saved.frame;
                 self.path_state.inline.arg_referents = saved.arg_referents;
+                self.path_state.inline.arg_referent_fields = saved.arg_referent_fields;
                 self.path_state.inline.deferred_field_writes = saved.deferred_writes;
                 Some(saved.postcondition_args)
             }
             None => {
                 self.path_state.inline.arg_referents.clear();
+                self.path_state.inline.arg_referent_fields.clear();
                 None
             }
         };

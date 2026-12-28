@@ -13,12 +13,100 @@ use rustc_middle::{
 };
 
 use crate::{
+    analysis::dataflow::call_write,
     compat::{FxHashSet, MirTerminatorExt as _, Spanned, typing_env_post_analysis},
-    def_ids::{diagnostic_api, intrinsic_api, lang_api, other_api},
+    def_ids::{diagnostic_api, intrinsic_api, lang_api, other_api, type_ids},
     util::mir_utils,
 };
 
 const MAX_CALL_DEPTH: usize = 12;
+
+/// Where a standard write API guarantees an initialized pointee on normal
+/// return. The VM still executes the call; consumers use this only to relate
+/// its write to a caller-owned location.
+#[derive(Clone, Copy)]
+pub(crate) enum InitializedWriteLocation {
+    ReturnedRef,
+    PointerArg(usize),
+}
+
+/// Standard owned-Vec iterator calls whose normal-return effects are modeled
+/// by the VM as an ownership transfer or a cursor advance. A caller must
+/// still establish that the owned value is private to its proof.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedVecIteratorCall {
+    IntoIter,
+    Next,
+}
+
+pub(crate) fn owned_vec_iterator_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> Option<OwnedVecIteratorCall> {
+    let (callee, _) = func.const_fn_def()?;
+    let [receiver] = args else { return None };
+    let ty = receiver.node.ty(&body.local_decls, tcx);
+    if lang_api::matches(tcx, callee, lang_api::LangItem::IntoIterIntoIter)
+        && ty
+            .ty_adt_def()
+            .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
+    {
+        Some(OwnedVecIteratorCall::IntoIter)
+    } else if lang_api::matches(tcx, callee, lang_api::LangItem::IteratorNext)
+        && ty
+            .peel_refs()
+            .ty_adt_def()
+            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()))
+    {
+        Some(OwnedVecIteratorCall::Next)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn initialized_write_location<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> Option<InitializedWriteLocation> {
+    let (callee, _) = func.const_fn_def()?;
+    if other_api::is_maybe_uninit_write(tcx, callee) {
+        Some(InitializedWriteLocation::ReturnedRef)
+    } else if tcx
+        .get_diagnostic_name(callee)
+        .is_some_and(|name| name.as_str() == "ptr_write")
+        || other_api::raw_pointer_method_name(tcx, callee)
+            .is_some_and(|name| name.as_str() == "write")
+    {
+        Some(InitializedWriteLocation::PointerArg(0))
+    } else {
+        // The existing MIR write analysis can establish a whole-element
+        // write through a wrapper. Restrict this transfer to integer pointees
+        // (every bit pattern is valid) and calls whose other effects are
+        // confined to that receiver.
+        let first = args.first()?;
+        let TyKind::RawPtr(element, rustc_middle::ty::Mutability::Mut) =
+            first.node.ty(body, tcx).kind_ref()
+        else {
+            return None;
+        };
+        if !matches!(element.kind(), TyKind::Int(_) | TyKind::Uint(_))
+            || !call_writes_only_receiver_on_return(tcx, caller, func)
+        {
+            return None;
+        }
+        let size = mir_utils::layout_of_ty(tcx, caller, *element)?.size.bytes() as i128;
+        (size > 0
+            && call_write::nonempty_call_writes(tcx, caller, body, func, args, |_| None)
+                .get(&0)
+                .is_some_and(|written| *written >= size))
+        .then_some(InitializedWriteLocation::PointerArg(0))
+    }
+}
 
 fn resolve<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -137,6 +225,25 @@ pub(crate) fn call_writes_only_receiver_on_return<'tcx>(
         false,
         &[Local::from_usize(1)],
         &mut FxHashSet::default(),
+    )
+}
+
+/// Inspect a known method body when the caller has already resolved its
+/// implementation. Only writes through the receiver are allowed to return.
+pub(crate) fn body_writes_only_receiver_on_return<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+    body: &Body<'tcx>,
+) -> bool {
+    inspect_body(
+        tcx,
+        typing_env_post_analysis(tcx, method),
+        body,
+        StoragePolicy::Private,
+        false,
+        &[Local::from_usize(1)],
+        &mut FxHashSet::default(),
+        None,
     )
 }
 
@@ -342,9 +449,22 @@ fn inspect_call<'tcx>(
     private_args: &[Local],
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
-    let Some((callee, _)) = func.const_fn_def() else {
+    let Some((callee, generic_args)) = func.const_fn_def() else {
         return false;
     };
+    // Slice `next` only moves the receiver's cursor and yields a borrow of
+    // the element. Its element storage is not written on normal return.
+    if policy == StoragePolicy::Private
+        && private_args.contains(&Local::from_usize(1))
+        && args.len() == 1
+        && lang_api::matches(tcx, callee, lang_api::LangItem::IteratorNext)
+        && generic_args.types().next().is_some_and(|ty| {
+            ty.ty_adt_def()
+                .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
+        })
+    {
+        return true;
+    }
     if lang_api::is_panic_family(tcx, callee)
         || lang_api::matches(tcx, callee, lang_api::LangItem::PanicImpl)
     {

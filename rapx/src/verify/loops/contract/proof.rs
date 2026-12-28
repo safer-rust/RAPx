@@ -9,9 +9,9 @@ mod field_bound;
 mod nested;
 pub(in crate::verify) use nested::prove_in_context;
 mod permutation;
-mod window;
 mod pointer;
 mod range;
+mod window;
 pub(in crate::verify) use range::preserves_source_storage;
 mod reachable;
 pub(in crate::verify) mod scalar;
@@ -55,7 +55,7 @@ use crate::{
         report::{CheckResult, PropertyCheckResult, UnknownReason},
         target::FunctionTarget,
     },
-    vm::{LoopContractStep, LoopProofTarget, RelevantItem, VmExecutor},
+    vm::{LoopContractStep, LoopProofTarget, LoopStepEffect, RelevantItem, VmExecutor},
 };
 
 use super::valued_exits::ValuedExits;
@@ -68,6 +68,7 @@ use super::{
 
 pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     tcx: TyCtxt<'tcx>,
+    graph: &PathGraph<'tcx>,
     target: &FunctionTarget<'tcx>,
     annotation_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
     path_limit: usize,
@@ -94,13 +95,8 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
     if target.loop_annotations.is_empty() {
         return (results, LoopProofStatuses::default(), None);
     }
-    let mut graph = target.body.map_or_else(
-        || PathGraph::new(tcx, target.def_id),
-        |body| PathGraph::new_with_body(tcx, target.def_id, body),
-    );
-    graph.find_scc();
     let (proofs, mut statuses, returned) = prove_with_return(
-        &graph,
+        graph,
         target.body,
         &target.loop_annotations,
         &target.caller_requires,
@@ -123,7 +119,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
             return None;
         }
         let status = statuses.get_mut(&proof.header)?;
-        let exit = builder::direct_return(&graph, target, proof)?;
+        let exit = builder::direct_return(graph, target, proof)?;
         status.invariant = true;
         Some(exit)
     });
@@ -133,7 +129,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
         && status.invariant
         && !status.refuted
     {
-        status.slice_walk = super::slice_walk::prove_accesses(&graph, target, header).is_some();
+        status.slice_walk = super::slice_walk::prove_accesses(graph, target, header).is_some();
     }
     (results, statuses, exit)
 }
@@ -639,13 +635,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             frame_entry: 0,
             kind: LoopAnnotationKind::Invariant,
             proved: false,
-            havoc,
-            buffers: buffers.clone(),
-            facts: invariants.clone(),
-            initialized_array: None,
-            range_start: None,
-            exchange: None,
-            valued_exits: Vec::new(),
+            effect: LoopStepEffect::Facts {
+                havoc,
+                buffers: buffers.clone(),
+                facts: invariants.clone(),
+                range_start: None,
+                valued_exits: Vec::new(),
+            },
         };
         // Preserve lengths and other stable scalars from each real entry.
         // The loop step still replaces written scalars and buffer contents.
@@ -990,7 +986,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     Some(&selected),
                     &[goal],
                     Some(head),
-                    &head.buffers,
+                    head.buffers(),
                     prefixes,
                     false,
                 );
@@ -1177,13 +1173,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             frame_entry: 0,
                             kind: LoopAnnotationKind::Invariant,
                             proved: false,
-                            havoc: Vec::new(),
-                            buffers: Vec::new(),
-                            facts,
-                            initialized_array: None,
-                            range_start: None,
-                            exchange: None,
-                            valued_exits: Vec::new(),
+                            effect: LoopStepEffect::Facts {
+                                havoc: Vec::new(),
+                                buffers: Vec::new(),
+                                facts,
+                                range_start: None,
+                                valued_exits: Vec::new(),
+                            },
                         }),
                     );
                 }

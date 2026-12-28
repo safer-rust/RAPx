@@ -39,7 +39,8 @@ pub(crate) use integer::u128_term;
 pub(crate) use iterator::{ByteOrder, CursorStorage, SliceCursor};
 pub(crate) use range_exchange::transfer_chunks;
 pub(crate) use relevant_item::{
-    LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, RelevantItem, ValuedLoopExit,
+    LoopContractStep, LoopProofTarget, LoopRangeExchange, LoopResult, LoopStepEffect, RelevantItem,
+    ValuedLoopExit,
 };
 
 use rustc_hir::def_id::DefId;

@@ -5,9 +5,9 @@
 use super::super::slice_bounds::loop_scalar_writes;
 use super::{
     FxHashMap, FxHashSet, LoopAnnotationKind, LoopAnnotations, LoopContractStep, LoopProofStatus,
-    LoopProofStatuses, LoopProofTarget, LoopRegion, LoopVerifier, PathGraph, ProofGoal,
-    RelevantItem, TargetTimeBudget, WHOLE_CFG_PATH_DEPTH_LIMIT, check_contract_state, numeric_fact,
-    scalar,
+    LoopProofStatuses, LoopProofTarget, LoopRegion, LoopStepEffect, LoopVerifier, PathGraph,
+    ProofGoal, RelevantItem, TargetTimeBudget, WHOLE_CFG_PATH_DEPTH_LIMIT, check_contract_state,
+    numeric_fact, scalar,
 };
 use crate::compat::MirTerminatorExt as _;
 use crate::proof::replay::CachedGoal;
@@ -38,7 +38,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         )?;
         for (block, repeated, path) in &proof.checked {
             let step = &proof.steps[block];
-            for fact in &step.facts {
+            for fact in step.facts() {
                 self.record(
                     &step.target,
                     if *repeated { "backedge" } else { "first entry" },
@@ -85,7 +85,7 @@ fn holds<'tcx>(
     states.iter().all(|(state, cache)| {
         state.execution_status() == ExecutionStatus::Complete
             && state.current_def_id() == graph.def_id()
-            && step.facts.iter().all(|fact| {
+            && step.facts().iter().all(|fact| {
                 check_contract_state(Some(graph), state, cache, fact, true, true).is_proved()
             })
     })
@@ -238,13 +238,13 @@ pub(super) fn induction_steps<'tcx>(
                 frame_entry: 0,
                 kind: LoopAnnotationKind::Invariant,
                 proved: false,
-                havoc,
-                buffers: Vec::new(),
-                facts,
-                initialized_array: None,
-                range_start: None,
-                exchange: None,
-                valued_exits: Vec::new(),
+                effect: LoopStepEffect::Facts {
+                    havoc,
+                    buffers: Vec::new(),
+                    facts,
+                    range_start: None,
+                    valued_exits: Vec::new(),
+                },
             },
         );
         work.push(header);

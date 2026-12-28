@@ -58,6 +58,13 @@ pub(crate) fn is_maybe_uninit_assume_init_ref(tcx: TyCtxt<'_>, id: DefId) -> boo
         && is_maybe_uninit_method(tcx, id)
 }
 
+/// Standard `MaybeUninit::write` initializes only its mutable receiver.
+pub(crate) fn is_maybe_uninit_write(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.opt_item_name(id)
+        .is_some_and(|name| name.as_str() == "write")
+        && is_maybe_uninit_method(tcx, id)
+}
+
 fn is_maybe_uninit_method(tcx: TyCtxt<'_>, id: DefId) -> bool {
     is_std_api(tcx, id)
         && tcx.inherent_impl_of_assoc(id).is_some_and(|impl_id| {

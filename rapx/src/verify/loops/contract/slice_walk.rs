@@ -8,8 +8,8 @@ use super::proof::scalar::{private_operand, scalar_storage_is_private};
 use super::slice_origins::{SliceOrigins, is_mut_slice};
 use super::{
     LoopAnnotationKind, LoopAnnotations, LoopContractStep, LoopPlan, LoopProofStatuses,
-    LoopProofTarget, LoopRegion, PathGraph, PropertyKind, binding_is_live, numeric_fact,
-    scalar_value, slice_bounds, supported_facts,
+    LoopProofTarget, LoopRegion, LoopStepEffect, PathGraph, PropertyKind, binding_is_live,
+    numeric_fact, scalar_value, slice_bounds, supported_facts,
 };
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::contract::type_invariants::build_type_invariants_for_fn_params;
@@ -288,13 +288,13 @@ impl<'tcx> LoopPlan<'tcx> {
             frame_entry: 0,
             kind: LoopAnnotationKind::Invariant,
             proved: true,
-            havoc: slice_bounds::loop_scalar_writes(graph, &region)?,
-            buffers: Vec::new(),
-            facts: supported_facts(graph, annotations.get(&header)?)?,
-            initialized_array: None,
-            range_start: None,
-            exchange: None,
-            valued_exits: Vec::new(),
+            effect: LoopStepEffect::Facts {
+                havoc: slice_bounds::loop_scalar_writes(graph, &region)?,
+                buffers: Vec::new(),
+                facts: supported_facts(graph, annotations.get(&header)?)?,
+                range_start: None,
+                valued_exits: Vec::new(),
+            },
         };
         let mut cfg = graph.clone();
         for &block in &region.blocks {

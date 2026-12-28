@@ -95,6 +95,28 @@ impl<'tcx> PathInliner<'tcx> {
             None => PathGraph::new(tcx, def_id),
         };
         caller_graph.find_scc();
+        Self::new_with_graph(
+            tcx,
+            config,
+            def_id,
+            allow_repeat,
+            body,
+            callee_bodies,
+            budget,
+            caller_graph,
+        )
+    }
+
+    pub(crate) fn new_with_graph(
+        tcx: TyCtxt<'tcx>,
+        config: Rc<VerifyConfig>,
+        def_id: DefId,
+        allow_repeat: usize,
+        body: Option<&'tcx Body<'tcx>>,
+        callee_bodies: CalleeBodies<'tcx>,
+        budget: Option<TargetTimeBudget>,
+        caller_graph: PathGraph<'tcx>,
+    ) -> Self {
         let mut call_index = CallSiteIndex::new(
             tcx,
             Rc::clone(&config),

@@ -1,20 +1,23 @@
 //! Prove invariants by concrete replay or by induction over slice cursors.
 
 use crate::contract::MirBase as _;
-use rustc_middle::mir::{BasicBlock, START_BLOCK, TerminatorKind};
-use z3::{SatResult, Solver};
+use rustc_hir::def_id::DefId;
+use rustc_middle::{
+    mir::{BasicBlock, Body, Local, START_BLOCK, TerminatorKind},
+    ty::{Ty, TyCtxt},
+};
+use z3::{SatResult, Solver, ast::Int};
 
-use crate::analysis::dataflow::mir_effects::call_preserves_storage_on_return;
+use crate::analysis::dataflow::mir_effects::{
+    InitializedWriteLocation, call_preserves_storage_on_return, initialized_write_location,
+    owned_vec_iterator_call,
+};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::contract::{
     ContractExpr, Property, PropertyArg, PropertyKind,
     loop_annotations::{LoopAnnotationKind, LoopAnnotations},
-};
-use crate::def_ids::{
-    lang_api::{self, LangItem},
-    type_ids,
 };
 use crate::proof::{cache::PropertyCache, replay::ProofGoal};
 use crate::util::mir_utils::eval_array_len;
@@ -26,10 +29,10 @@ use crate::vm::{
 use super::cursors::numeric_struct_fields;
 use super::{
     CheckResult, LoopProofStatus, LoopProofStatuses, LoopProofTarget, LoopVerifier,
-    check_contract_state, index_fact, init_buffer, loop_proof_predicate,
+    check_contract_state, index_fact, loop_proof_predicate,
 };
 
-use super::super::{CursorExits, cursor_exit_candidates};
+use super::super::{CursorExits, buffer_element, cursor_exit_candidates};
 
 // Quantified index hypotheses are needed for induction and exit obligations.
 // Exploring branches without them conservatively visits more paths and keeps
@@ -50,6 +53,71 @@ struct ExitProof<'tcx> {
     summary: CursorExits,
 }
 
+enum WriteWitness<'tcx> {
+    ReturnedRef(Local),
+    InputPointer(VmValue<'tcx>),
+}
+
+/// The pre-call prefix and write location needed by the `Init` induction step.
+/// Call execution and its memory effects remain in the ordinary VM.
+struct PendingInitWrite<'tcx> {
+    witness: WriteWitness<'tcx>,
+    prefixes: Vec<(Local, Ty<'tcx>, Int)>,
+}
+
+impl<'tcx> PendingInitWrite<'tcx> {
+    fn capture(
+        tcx: TyCtxt<'tcx>,
+        caller: DefId,
+        body: &Body<'tcx>,
+        term: &TerminatorKind<'tcx>,
+        state: &VmExecutor<'tcx>,
+        init_buffers: &FxHashSet<(Local, Ty<'tcx>)>,
+    ) -> Option<Self> {
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = term
+        else {
+            return None;
+        };
+        let witness = match initialized_write_location(tcx, caller, body, func, args)? {
+            InitializedWriteLocation::ReturnedRef => {
+                WriteWitness::ReturnedRef(destination.as_local()?)
+            }
+            InitializedWriteLocation::PointerArg(index) => {
+                let local = args.get(index)?.node.place()?.as_local()?;
+                WriteWitness::InputPointer(state.local_value(local)?.clone())
+            }
+        };
+        let prefixes = init_buffers
+            .iter()
+            .filter_map(|&(buffer, element)| {
+                state
+                    .loop_prefix_snapshot(buffer, element)
+                    .map(|prefix| (buffer, element, prefix))
+            })
+            .collect();
+        Some(Self { witness, prefixes })
+    }
+
+    fn apply(&self, state: &mut VmExecutor<'tcx>) {
+        if state.execution_status() != ExecutionStatus::Complete {
+            return;
+        }
+        let written = match &self.witness {
+            WriteWitness::ReturnedRef(local) => state.local_value(*local).cloned(),
+            WriteWitness::InputPointer(value) => Some(value.clone()),
+        };
+        let Some(written) = written else { return };
+        for (buffer, element, prefix) in &self.prefixes {
+            state.advance_loop_initialized_prefix_at(*buffer, &written, *element, prefix);
+        }
+    }
+}
+
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     /// Replay scalar entry prefixes only when normal calls have checked
     /// effects. In particular, VM drop replay does not execute arbitrary
@@ -65,19 +133,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             if call_preserves_storage_on_return(tcx, self.graph.def_id(), func) {
                 continue;
             }
-            let (def_id, _) = func.const_fn_def()?;
-            let [receiver] = &args[..] else { return None };
-            let ty = receiver.node.ty(&body.local_decls, tcx);
-            let vec_constructor = lang_api::matches(tcx, def_id, LangItem::IntoIterIntoIter)
-                && ty
-                    .ty_adt_def()
-                    .is_some_and(|adt| type_ids::is_std_vec(adt.did()));
-            let vec_next = lang_api::matches(tcx, def_id, LangItem::IteratorNext)
-                && ty
-                    .peel_refs()
-                    .ty_adt_def()
-                    .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()));
-            if !vec_constructor && !vec_next {
+            if owned_vec_iterator_call(tcx, body, func, args).is_none() {
                 log::debug!("cannot replay numeric entry call with unchecked effects: {func:?}");
                 return None;
             }
@@ -187,9 +243,10 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         } else if !inductive {
                             return None;
                         }
-                    } else if fact.kind() != Some(PropertyKind::ValidNum)
-                        && init_buffer(fact, body).is_none()
-                    {
+                    } else if !matches!(
+                        fact.kind(),
+                        Some(PropertyKind::ValidNum | PropertyKind::Init)
+                    ) {
                         return None;
                     }
                     facts.push(fact);
@@ -204,8 +261,28 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 }
             }
         }
+        let init_buffers: FxHashSet<_> = obligations
+            .values()
+            .flat_map(|facts| facts.iter())
+            .filter_map(|fact| {
+                let [
+                    PropertyArg::Expr(ContractExpr::Place(place)),
+                    PropertyArg::Ty(element),
+                    _,
+                ] = fact.args()
+                else {
+                    return None;
+                };
+                let buffer = place.base.to_local();
+                (fact.kind() == Some(PropertyKind::Init)
+                    && place.projections.is_empty()
+                    && buffer_element(body, buffer) == Some(*element))
+                .then_some((buffer, *element))
+            })
+            .collect();
         let cursors = if inductive {
-            self.slice_cursor_loops(obligations.keys().copied())?
+            let candidate = self.slice_cursor_loops(obligations.keys().copied());
+            candidate?
         } else if has_index_fact {
             FxHashMap::default()
         } else {
@@ -401,13 +478,45 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     exit_proofs.remove(&export?);
                     continue;
                 };
-                let states = VmExecutor::execute_items_with_budget(
+                let pending_write = PendingInitWrite::capture(
+                    self.graph.tcx(),
+                    self.graph.def_id(),
+                    body,
+                    &term.kind,
+                    &state,
+                    &init_buffers,
+                );
+                let mut states = VmExecutor::execute_items_with_budget(
                     vec![state.clone()],
                     &items,
                     CleanupPolicy::NormalOnly,
                     Some(self.cache.budget),
                 )
                 .into_states();
+                if let Some(cursor) = cursors.get(&block)
+                    && cursor.cursor.custom_wrapper
+                {
+                    let TerminatorKind::Call { destination, .. } = &term.kind else {
+                        return None;
+                    };
+                    if states.is_empty()
+                        || states.iter().any(|after| {
+                            after.execution_status() != ExecutionStatus::Complete
+                                || !state.preserves_slice_next_transition(
+                                    after,
+                                    &cursor.cursor,
+                                    destination.local,
+                                )
+                        })
+                    {
+                        return None;
+                    }
+                }
+                if let Some(pending_write) = pending_write {
+                    for state in &mut states {
+                        pending_write.apply(state);
+                    }
+                }
                 // Empty outcomes establish coverage only when the selected
                 // switch outcome was pruned by a known discriminant.
                 if states.is_empty() && !matches!(term.kind, TerminatorKind::SwitchInt { .. }) {

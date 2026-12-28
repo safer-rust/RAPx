@@ -310,9 +310,11 @@ fn iterator_endpoints(ty: Ty<'_>) -> Option<(usize, usize)> {
 /// An iterator whose traversal state can be generalized at a loop header.
 pub(crate) struct SliceCursor {
     pub(crate) local: Local,
+    pub(crate) custom_wrapper: bool,
     stride: Option<u64>,
     count: Option<usize>,
     fields: Vec<usize>,
+    stable_fields: Vec<Vec<usize>>,
 }
 
 impl SliceCursor {
@@ -321,11 +323,12 @@ impl SliceCursor {
         caller: DefId,
         local: Local,
         ty: Ty<'tcx>,
+        check_wrapper: impl Fn(TyCtxt<'tcx>, DefId, usize) -> bool,
     ) -> Option<Self> {
         let TyKind::Adt(def, args) = ty.kind() else {
             return None;
         };
-        let (iter, count, fields) = if diagnostic_api::is_enumerate(tcx, def.did()) {
+        let (mut iter, count, mut fields) = if diagnostic_api::is_enumerate(tcx, def.did()) {
             let fields = &def.non_enum_variant().fields;
             let (index, field) = fields
                 .iter()
@@ -342,12 +345,54 @@ impl SliceCursor {
         } else {
             (ty, None, Vec::new())
         };
+        // A local wrapper can expose the same slice cursor when exactly one
+        // field holds the iterator and other fields are stable scalars.
+        // Every normal `next` outcome is checked against the cursor transition
+        // after the VM executes the loop edge.
+        let mut custom_wrapper = false;
+        let mut stable_fields = Vec::new();
+        for _ in 0..4 {
+            if iterator_endpoints(iter).is_some() {
+                break;
+            }
+            let TyKind::Adt(wrapper, args) = iter.kind() else {
+                return None;
+            };
+            if !wrapper.did().is_local()
+                || !wrapper.is_struct()
+                || !mir_utils::trivial_drop(tcx, caller, iter)
+            {
+                return None;
+            }
+            let wrapper_fields = &wrapper.non_enum_variant().fields;
+            let mut inner = None;
+            for (index, field) in wrapper_fields.iter().enumerate() {
+                let field_ty = mir_utils::field_ty(tcx, field, args);
+                if field_ty.is_bool() || field_ty.is_integral() {
+                    let mut path = fields.clone();
+                    path.push(index);
+                    stable_fields.push(path);
+                } else if inner.replace((index, field_ty)).is_some() {
+                    return None;
+                }
+            }
+            let (index, inner_ty) = inner?;
+            if !check_wrapper(tcx, wrapper.did(), index) {
+                return None;
+            }
+            iter = inner_ty;
+            fields.push(index);
+            custom_wrapper = true;
+        }
         let TyKind::Adt(def, args) = iter.kind() else {
             return None;
         };
         let elem = args.types().next()?;
         let owned = type_ids::is_std_vec_into_iter(def.did());
         iterator_endpoints(iter)?;
+        if custom_wrapper && owned {
+            return None;
+        }
         let stride = mir_utils::layout_of_ty(tcx, caller, elem).map(|layout| layout.size.bytes());
         if owned {
             let scalar = elem.is_integral() || elem.is_bool() || elem.is_unit();
@@ -364,9 +409,11 @@ impl SliceCursor {
         }
         Some(Self {
             local,
+            custom_wrapper,
             stride,
             count,
             fields,
+            stable_fields,
         })
     }
 }
@@ -379,6 +426,84 @@ pub(crate) struct CursorStorage {
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    /// Check one normal `Iterator::next` outcome against the generalized slice
+    /// cursor. The caller must check every outcome of the call.
+    pub(crate) fn preserves_slice_next_transition(
+        &self,
+        after: &Self,
+        cursor: &SliceCursor,
+        result: Local,
+    ) -> bool {
+        let Some(stride) = cursor.stride.filter(|stride| *stride > 0) else {
+            return false;
+        };
+        let (Some((alloc, old_ptr, old_end, _)), Some((new_alloc, new_ptr, new_end, _))) = (
+            self.slice_cursor_span(cursor),
+            after.slice_cursor_span(cursor),
+        ) else {
+            return false;
+        };
+        if alloc != new_alloc || !after.path_implies(&new_end.eq(&old_end)) {
+            return false;
+        }
+        for path in &cursor.stable_fields {
+            let (Some(old), Some(new)) = (
+                self.field_value(cursor.local, path),
+                after.field_value(cursor.local, path),
+            ) else {
+                return false;
+            };
+            if !after.path_implies(&new.z3_term.eq(&old.z3_term)) {
+                return false;
+            }
+        }
+        let old_count = cursor
+            .count
+            .and_then(|index| self.field_value(cursor.local, &[index]));
+        let new_count = cursor
+            .count
+            .and_then(|index| after.field_value(cursor.local, &[index]));
+        if cursor.count.is_some() && (old_count.is_none() || new_count.is_none()) {
+            return false;
+        }
+        let Some(discriminant) = after.local_value(result).and_then(VmValue::discriminant) else {
+            return false;
+        };
+        if after.path_implies(&discriminant.eq(0)) {
+            after.path_implies(&(old_ptr.eq(&old_end) & new_ptr.eq(&old_ptr)))
+                && old_count
+                    .zip(new_count)
+                    .is_none_or(|(old, new)| after.path_implies(&new.z3_term.eq(&old.z3_term)))
+        } else if after.path_implies(&discriminant.eq(1)) {
+            let payload_path: &[usize] = if cursor.count.is_some() {
+                &[0, 1]
+            } else {
+                &[0]
+            };
+            let Some(payload) = after.field_value(result, payload_path) else {
+                return false;
+            };
+            let Some(provenance) = payload.provenance.as_ref() else {
+                return false;
+            };
+            let (payload_alloc, payload_offset) =
+                after.storage_location(provenance.alloc_id, &provenance.offset);
+            let stride = after.int(stride);
+            payload_alloc == alloc
+                && after.path_implies(
+                    &(old_ptr.lt(&old_end)
+                        & (&old_ptr + &stride).le(&old_end)
+                        & new_ptr.eq(&old_ptr + &stride)
+                        & payload_offset.eq(&old_ptr)),
+                )
+                && old_count
+                    .zip(new_count)
+                    .is_none_or(|(old, new)| after.path_implies(&new.z3_term.eq(&old.z3_term + 1)))
+        } else {
+            false
+        }
+    }
+
     /// Lift the initialized cursor to an arbitrary position in its original range.
     pub(crate) fn generalize_slice_cursor(
         &mut self,

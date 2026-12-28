@@ -51,22 +51,83 @@ pub(crate) struct ValuedLoopExit<'tcx> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LoopStepEffect<'tcx> {
+    Facts {
+        havoc: Vec<Local>,
+        /// Mutable buffer parameters whose backing contents the loop may change.
+        buffers: Vec<Local>,
+        facts: Vec<Property<'tcx>>,
+        /// The private range iterator whose start is fresh at an arbitrary visit.
+        range_start: Option<Local>,
+        valued_exits: Vec<ValuedLoopExit<'tcx>>,
+    },
+    InitializedArray {
+        havoc: Vec<Local>,
+        array: Local,
+    },
+    Exchange(LoopRangeExchange),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LoopContractStep<'tcx> {
     pub(crate) target: LoopProofTarget,
     /// Entry block of the call frame in the composed path.
     pub(crate) frame_entry: usize,
     pub(crate) kind: LoopAnnotationKind,
     pub(crate) proved: bool,
-    pub(crate) havoc: Vec<Local>,
-    /// Mutable buffer parameters whose backing contents the loop may change.
-    pub(crate) buffers: Vec<Local>,
-    pub(crate) facts: Vec<Property<'tcx>>,
-    /// A private local array proved fully initialized on this exit.
-    pub(crate) initialized_array: Option<Local>,
-    /// The private range iterator whose start is fresh at an arbitrary visit.
-    pub(crate) range_start: Option<Local>,
-    pub(crate) exchange: Option<LoopRangeExchange>,
-    pub(crate) valued_exits: Vec<ValuedLoopExit<'tcx>>,
+    pub(crate) effect: LoopStepEffect<'tcx>,
+}
+
+impl<'tcx> LoopContractStep<'tcx> {
+    pub(crate) fn havoc(&self) -> &[Local] {
+        match &self.effect {
+            LoopStepEffect::Facts { havoc, .. }
+            | LoopStepEffect::InitializedArray { havoc, .. } => havoc,
+            LoopStepEffect::Exchange(_) => &[],
+        }
+    }
+
+    pub(crate) fn facts(&self) -> &[Property<'tcx>] {
+        match &self.effect {
+            LoopStepEffect::Facts { facts, .. } => facts,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn buffers(&self) -> &[Local] {
+        match &self.effect {
+            LoopStepEffect::Facts { buffers, .. } => buffers,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn valued_exits(&self) -> &[ValuedLoopExit<'tcx>] {
+        match &self.effect {
+            LoopStepEffect::Facts { valued_exits, .. } => valued_exits,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn initialized_array(&self) -> Option<Local> {
+        match &self.effect {
+            LoopStepEffect::InitializedArray { array, .. } => Some(*array),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn exchange(&self) -> Option<&LoopRangeExchange> {
+        match &self.effect {
+            LoopStepEffect::Exchange(exchange) => Some(exchange),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn range_start(&self) -> Option<Local> {
+        match &self.effect {
+            LoopStepEffect::Facts { range_start, .. } => *range_start,
+            _ => None,
+        }
+    }
 }
 
 /// One relevant item kept from the backward slice.

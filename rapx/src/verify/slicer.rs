@@ -110,7 +110,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
             step.proved
                 && step.target.def_id == callee
                 && tree.is_inlined_call_edge(site, step.frame_entry)
-                && matches!(&step.exchange,
+                && matches!(step.exchange(),
                     Some(crate::vm::LoopRangeExchange::RestoredElements { cursor, .. })
                         if cursor.as_usize().checked_sub(1) == Some(argument))
         })
@@ -508,7 +508,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
                         .loop_plan
                         .exits
                         .values()
-                        .any(|step| step.exchange.is_some())
+                        .any(|step| step.exchange().is_some())
                     {
                         items.push(RelevantItem::ExchangeGuard {
                             def_id,
@@ -521,7 +521,7 @@ impl<'tcx> BackwardSlicer<'tcx> {
                         relevant.apply_loop_step(step);
                         if visitor.loop_plan.projects_continuation() {
                             for (local, decl) in body.local_decls.iter_enumerated() {
-                                if scalar_value(decl.ty) && !step.havoc.contains(&local) {
+                                if scalar_value(decl.ty) && !step.havoc().contains(&local) {
                                     relevant.insert_local(local);
                                 }
                             }

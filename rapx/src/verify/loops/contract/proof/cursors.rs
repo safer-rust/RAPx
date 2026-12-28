@@ -1,5 +1,6 @@
 //! Locate slice cursors and restrict the writes permitted by cursor induction.
 
+use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
     BasicBlock, Body, Local, Location, Place, ProjectionElem, Rvalue, StatementKind,
     TerminatorKind,
@@ -8,14 +9,15 @@ use rustc_middle::mir::{
 
 use crate::{
     analysis::dataflow::mir_effects::{
-        call_preserves_storage_on_return, call_writes_only_receiver_on_return,
+        body_writes_only_receiver_on_return, call_preserves_storage_on_return,
+        call_writes_only_receiver_on_return, initialized_write_location, instantiated_body,
     },
-    compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
+    compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     def_ids::{
         lang_api::{self, LangItem},
         type_ids,
     },
-    util::mir_utils,
+    util::{mir_utils, resolve},
     vm::SliceCursor,
 };
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
@@ -27,12 +29,149 @@ pub(super) struct CursorLoop {
     pub(super) cursor: SliceCursor,
     pub(super) blocks: FxHashSet<usize>,
     pub(super) locals: FxHashSet<Local>,
+    pub(super) mutates_external_storage: bool,
+}
+
+/// The VM can generalize a cursor only after the verifier establishes that
+/// every reachable `next` body is finite and confined to the receiver.
+pub(super) fn checkable_slice_next(tcx: TyCtxt<'_>, wrapper: DefId, inner_field: usize) -> bool {
+    let Some(next) = tcx.lang_items().get(LangItem::IteratorNext) else {
+        return false;
+    };
+    let Some(iterator_trait) = tcx.trait_of_assoc(next) else {
+        return false;
+    };
+    let methods: Vec<_> = tcx
+        .all_impls(iterator_trait)
+        .filter(|&impl_id| {
+            tcx.impl_trait_ref(impl_id)
+                .skip_binder()
+                .self_ty()
+                .ty_adt_def()
+                .is_some_and(|adt| adt.did() == wrapper)
+        })
+        .filter_map(|impl_id| tcx.impl_item_implementor_ids(impl_id).get(&next).copied())
+        .collect();
+    let [method] = methods.as_slice() else {
+        return false;
+    };
+    if !tcx.is_mir_available(*method) {
+        return false;
+    }
+    let body = tcx.optimized_mir(*method);
+    acyclic_next_body(tcx, *method, body, &mut FxHashSet::default())
+        && body_writes_only_receiver_on_return(tcx, *method, body)
+        && wrapper_side_fields_are_read_only(body, inner_field)
+}
+
+fn wrapper_side_fields_are_read_only(body: &Body<'_>, inner_field: usize) -> bool {
+    struct SideFieldUse {
+        inner_field: usize,
+        invalid: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for SideFieldUse {
+        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
+            if place.local != Local::from_usize(1) || !context.is_use() {
+                return;
+            }
+            match place.projection.as_ref() {
+                [ProjectionElem::Deref, ProjectionElem::Field(index, _), ..]
+                    if index.as_usize() == self.inner_field => {}
+                [ProjectionElem::Deref, ProjectionElem::Field(_, _)]
+                    if !context.is_mutating_use() && !context.may_observe_address() => {}
+                _ => self.invalid = true,
+            }
+        }
+    }
+    let mut uses = SideFieldUse {
+        inner_field,
+        invalid: false,
+    };
+    uses.visit_body(body);
+    !uses.invalid
+}
+
+fn acyclic_next_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    body: &Body<'tcx>,
+    calls: &mut FxHashSet<DefId>,
+) -> bool {
+    if !calls.insert(owner) || calls.len() > 12 {
+        return false;
+    }
+    fn visit<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        owner: DefId,
+        body: &Body<'tcx>,
+        block: BasicBlock,
+        calls: &mut FxHashSet<DefId>,
+        visiting: &mut FxHashSet<BasicBlock>,
+        done: &mut FxHashSet<BasicBlock>,
+    ) -> bool {
+        if done.contains(&block) {
+            return true;
+        }
+        if !visiting.insert(block) || body.basic_blocks[block].is_cleanup {
+            return false;
+        }
+        let term = body.basic_blocks[block].rapx_terminator();
+        if let TerminatorKind::Call { func, .. } = &term.kind {
+            let trusted_slice_next = func.const_fn_def().is_some_and(|(callee, args)| {
+                tcx.is_lang_item(callee, LangItem::IteratorNext)
+                    && args.types().next().is_some_and(|ty| {
+                        ty.ty_adt_def()
+                            .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
+                    })
+            });
+            if !trusted_slice_next {
+                let Some(instance) = resolve::resolve_callee_instance(tcx, owner, func) else {
+                    return false;
+                };
+                let Some(callee_body) =
+                    instantiated_body(tcx, typing_env_post_analysis(tcx, owner), instance)
+                else {
+                    return false;
+                };
+                if !acyclic_next_body(tcx, instance.def_id(), &callee_body, calls) {
+                    return false;
+                }
+            }
+        }
+        let children: Vec<_> = term.successors().collect();
+        if children.is_empty() && !matches!(term.kind, TerminatorKind::Return) {
+            return false;
+        }
+        if !children
+            .into_iter()
+            .all(|next| visit(tcx, owner, body, next, calls, visiting, done))
+        {
+            return false;
+        }
+        visiting.remove(&block);
+        done.insert(block);
+        true
+    }
+    let checked = visit(
+        tcx,
+        owner,
+        body,
+        BasicBlock::from_usize(0),
+        calls,
+        &mut FxHashSet::default(),
+        &mut FxHashSet::default(),
+    );
+    calls.remove(&owner);
+    checked
 }
 
 impl CursorLoop {
     /// A summary must not drop aggregates observed outside the loop or retain
     /// aliases to locals whose storage it havocs.
     pub(super) fn exit_havoc(&self, body: &Body<'_>) -> Option<Vec<Local>> {
+        if self.mutates_external_storage || self.cursor.custom_wrapper {
+            return None;
+        }
         // Finishing an owning cursor can drop its remaining elements and
         // deallocate the Vec buffer. The slice exit summary models neither.
         if body.local_decls[self.cursor.local]
@@ -135,7 +274,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 self.graph.def_id(),
                 local,
                 body.local_decls[local].ty,
-            )?;
+                checkable_slice_next,
+            );
+            let cursor = cursor?;
             let region = LoopRegion::new(self.graph, header)?;
             loops.insert(
                 header,
@@ -143,6 +284,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     cursor,
                     blocks: region.blocks,
                     locals: FxHashSet::default(),
+                    mutates_external_storage: false,
                 },
             );
         }
@@ -186,6 +328,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             if block != header {
                                 entry.locals.insert(cursor);
                             }
+                        } else if initialized_write_location(
+                            self.graph.tcx(),
+                            self.graph.def_id(),
+                            body,
+                            func,
+                            args,
+                        )
+                        .is_some()
+                        {
+                            // Exit summaries cannot retain unrelated memory facts.
+                            entry.mutates_external_storage = true;
                         } else if !call_preserves_storage_on_return(
                             self.graph.tcx(),
                             self.graph.def_id(),

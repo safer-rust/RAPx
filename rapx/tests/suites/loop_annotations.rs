@@ -80,7 +80,8 @@ fn loop_annotation_diagnostics() {
     let args = ["verify", "--mode", "scan"];
     let output = run_loop_case("count_up_and_down", &args);
     for phase in ["first entry", "backedge"] {
-        let headers: std::collections::HashSet<_> = output.lines()
+        let headers: std::collections::HashSet<_> = output
+            .lines()
             .filter_map(|line| line.split_once("loop contracts(bb"))
             .filter_map(|(_, clause)| clause.split_once(&format!(", {phase}) ValidNum(")))
             .map(|(header, _)| header)
@@ -115,13 +116,99 @@ fn loop_annotation_diagnostics() {
 
 #[test]
 fn loop_invariant_init_operands() {
+    let output = run_loop_case("initialize", LOOP_VERIFY_TARGETED);
+    assert_not_contain(&output, "could not bind loop");
+    assert_function_result(&output, "initialize", "SOUND");
+    let proof = extract_block_after(&output, "function: initialize");
+    assert_contain(proof, "induction) Init(buf, u32,");
+    assert_contain(proof, "Init | Proved");
+    assert_not_contain(proof, "Init | Unknown");
+    assert_contain(&output, "Assumed or unproved loop contracts: none");
+    let raw_write = extract_block_after(&output, "function: initialize_ptr_write");
+    assert_contain(raw_write, "loop contract proof: SOUND");
+    assert_contain(raw_write, "Init | Proved");
+    assert_not_contain(raw_write, "Init | Unknown");
+    let wrapped_write = extract_block_after(&output, "function: initialize_ptr_wrapper");
+    assert_function_result(&output, "initialize_ptr_wrapper", "SOUND");
+    assert_contain(wrapped_write, "Init | Proved");
+    assert_not_contain(wrapped_write, "Init | Unknown");
+    assert_function_result(&output, "initialize_custom_iterator", "SOUND");
+    let custom = extract_block_after(&output, "function: initialize_custom_iterator");
+    assert_contain(custom, "Init | Proved");
+    assert_not_contain(custom, "Init | Unknown");
+    assert_function_result(&output, "initialize_branch_iterator", "SOUND");
+    let branched = extract_block_after(&output, "function: initialize_branch_iterator");
+    assert_contain(branched, "Init | Proved");
+    assert_not_contain(branched, "Init | Unknown");
+    assert_function_result(&output, "initialize_guarded_iterator", "SOUND");
+    let guarded = extract_block_after(&output, "function: initialize_guarded_iterator");
+    assert_contain(guarded, "Init | Proved");
+    assert_not_contain(guarded, "Init | Unknown");
+    assert_function_result(&output, "initialize_nested_iterator", "SOUND");
+    let nested = extract_block_after(&output, "function: initialize_nested_iterator");
+    assert_contain(nested, "Init | Proved");
+    assert_not_contain(nested, "Init | Unknown");
+}
+
+#[test]
+fn loop_invariant_init_iter_mut_requires_the_correct_write() {
     let output = run_loop_case(
-        "initialize",
+        "initialize_negative",
         &["verify", "--mode", "targeted", "--array-length-limit", "2"],
     );
-    assert_not_contain(&output, "could not bind loop");
-    assert_contain(&output, "first entry) Init(buf, u32,");
-    assert_contain(&output, "backedge) Init(buf, u32,");
+    for function in ["skip_first", "write_other"] {
+        assert_function_result(&output, function, "UNKNOWN");
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "Init | Unknown");
+        assert_contain(
+            &output,
+            &format!("{function} (proof: UNKNOWN, assumed: no)"),
+        );
+    }
+    let raw_write = extract_block_after(&output, "function: write_other_ptr");
+    assert_contain(raw_write, "Init | Unknown");
+    assert_contain(raw_write, "loop contract proof: UNKNOWN");
+    assert_contain(&output, "write_other_ptr (proof: UNKNOWN, assumed: no)");
+    let wrapped_write = extract_block_after(&output, "function: write_other_wrapper");
+    assert_function_result(&output, "write_other_wrapper", "UNKNOWN");
+    assert_contain(wrapped_write, "Init | Unknown");
+    assert_contain(&output, "write_other_wrapper (proof: UNKNOWN, assumed: no)");
+    assert_function_result(&output, "clear_earlier_slot", "UNKNOWN");
+    let extra_write = extract_block_after(&output, "function: clear_earlier_slot");
+    assert_contain(extra_write, "Init | Unknown");
+    assert_contain(&output, "clear_earlier_slot (proof: UNKNOWN, assumed: no)");
+    assert_function_result(&output, "corrupt_prefix", "UNKNOWN");
+    let corrupt = extract_block_after(&output, "function: corrupt_prefix");
+    assert_contain(corrupt, "Init | Unknown");
+    assert_contain(&output, "corrupt_prefix (proof: UNKNOWN, assumed: no)");
+    assert_function_result(&output, "overwrite_with_uninit", "UNKNOWN");
+    let overwritten = extract_block_after(&output, "function: overwrite_with_uninit");
+    assert_contain(overwritten, "Init | Unknown");
+    assert_contain(
+        &output,
+        "overwrite_with_uninit (proof: UNKNOWN, assumed: no)",
+    );
+    assert_function_result(&output, "custom_iterator_skips_slots", "UNKNOWN");
+    let skipped = extract_block_after(&output, "function: custom_iterator_skips_slots");
+    assert_contain(skipped, "Init | Unknown");
+    assert_contain(
+        &output,
+        "custom_iterator_skips_slots (proof: UNKNOWN, assumed: no)",
+    );
+    assert_function_result(&output, "custom_iterator_stops_early", "UNKNOWN");
+    let stopped = extract_block_after(&output, "function: custom_iterator_stops_early");
+    assert_contain(stopped, "Init | Unknown");
+    assert_contain(
+        &output,
+        "custom_iterator_stops_early (proof: UNKNOWN, assumed: no)",
+    );
+    assert_function_result(&output, "custom_iterator_changes_config", "UNKNOWN");
+    let changing = extract_block_after(&output, "function: custom_iterator_changes_config");
+    assert_contain(changing, "Init | Unknown");
+    assert_contain(
+        &output,
+        "custom_iterator_changes_config (proof: UNKNOWN, assumed: no)",
+    );
 }
 
 #[test]
@@ -287,11 +374,16 @@ fn loop_disjoint_indices_symbolic_return() {
     assert_contain(&output, "initialized array prefix");
     assert_contain(&output, "NonOverlap | Proved");
     assert_contain(&output, "Assumed or unproved loop contracts: none");
-    let lines: Vec<_> = output.lines()
-        .filter(|line| line.contains("[rapx::verify] [") && line.contains("get_disjoint_unchecked_mut"))
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| {
+            line.contains("[rapx::verify] [") && line.contains("get_disjoint_unchecked_mut")
+        })
         .collect();
     assert_eq!(lines.len(), 1, "{output}");
-    let (_, duration) = lines[0].split_once("Verifying get_disjoint_unchecked_mut (").unwrap();
+    let (_, duration) = lines[0]
+        .split_once("Verifying get_disjoint_unchecked_mut (")
+        .unwrap();
     let (seconds, _) = duration.split_once("s)").unwrap();
     assert!(seconds.parse::<f64>().unwrap() >= 0.0);
     assert_not_contain(&output, "Still working on");
@@ -600,7 +692,9 @@ fn loop_callee_bounds_require_all_call_paths() {
     assert_function_result(&output, "split_at_unknown_sum", "UNSOUND");
     // One caller, two distinct calls to the same forwarding function.
     assert_eq!(
-        output.matches("split_at_distinct_sites -> split_cursors (entry ").count(),
+        output
+            .matches("split_at_distinct_sites -> split_cursors (entry ")
+            .count(),
         1
     );
     assert_function_result(&output, "split_at_distinct_sites", "UNSOUND");
@@ -631,16 +725,21 @@ fn loop_range_permutation_requires_disjoint_subranges() {
         assert_contain(invalid, "require_at_most");
         assert_not_contain(invalid, "proved loop exit");
         let caller = format!("check_{name} -> ");
-        assert!(!output.lines().any(|line| {
-            line.contains(&caller) && line.contains("proved range permutation")
-        }));
+        assert!(
+            !output.lines().any(|line| {
+                line.contains(&caller) && line.contains("proved range permutation")
+            })
+        );
     }
 }
 
 #[test]
 fn loop_unreachable_entry_requires_every_prefix_to_be_refuted() {
     let output = loop_path_diagnostics();
-    assert_contain(&output, "excluded_countdown refuted every incoming path to countdown");
+    assert_contain(
+        &output,
+        "excluded_countdown refuted every incoming path to countdown",
+    );
     assert_function_result(&output, "excluded_countdown", "SOUND");
     assert_not_contain(&output, "mixed_countdown refuted every incoming path");
     assert_function_result(&output, "mixed_countdown", "UNSOUND");
