@@ -377,14 +377,15 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     pub(crate) fn record_raw_owner_return(&mut self, local: Local, callee: DefId) {
-        let owner = if other_api::is_box_method(self.tcx, callee, &["into_raw"]) {
-            if !self.bind_raw_box_base(local) {
-                return;
-            }
-            self.tcx.lang_items().owned_box()
-        } else {
-            crate::analysis::dataflow::shared_owner::shared_raw_owner_type(self.tcx, callee)
-        };
+        let owner =
+            if other_api::box_method(self.tcx, callee) == Some(other_api::BoxMethod::IntoRaw) {
+                if !self.bind_raw_box_base(local) {
+                    return;
+                }
+                self.tcx.lang_items().owned_box()
+            } else {
+                crate::analysis::dataflow::shared_owner::shared_raw_owner_type(self.tcx, callee)
+            };
         if let Some(owner) = owner {
             self.begin_ownership_transfer(local, owner, callee);
         }
@@ -396,7 +397,7 @@ impl<'tcx> VmExecutor<'tcx> {
         args: &[crate::compat::Spanned<rustc_middle::mir::Operand<'tcx>>],
     ) -> Option<AllocId> {
         use rustc_middle::ty::TyKind;
-        if !other_api::is_box_method(self.tcx, callee, &["leak"]) {
+        if other_api::box_method(self.tcx, callee) != Some(other_api::BoxMethod::Leak) {
             return None;
         }
         let [arg] = args else { return None };

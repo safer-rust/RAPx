@@ -47,12 +47,11 @@ pub(crate) fn is_manually_drop_drop(tcx: TyCtxt<'_>, callee: Option<DefId>) -> b
 
 /// Whether `callee` is the `ptr_offset_from` or `ptr_offset_from_unsigned` intrinsic.
 pub(crate) fn is_intrinsic_ptr_offset_from(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    intrinsic_api::intrinsic_name(tcx, callee).is_some_and(|name| {
-        matches!(
-            name.as_str(),
-            "ptr_offset_from" | "ptr_offset_from_unsigned"
-        )
-    })
+    use intrinsic_api::Intrinsic;
+    matches!(
+        intrinsic_api::identify(tcx, callee),
+        Some(Intrinsic::PtrOffsetFrom | Intrinsic::PtrOffsetFromUnsigned)
+    )
 }
 
 /// Whether `callee` is a diagnostic-item pointer write API.
@@ -61,8 +60,7 @@ pub(crate) fn is_ptr_write(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
 }
 
 pub(crate) fn is_ptr_write_bytes(tcx: TyCtxt<'_>, callee: DefId) -> bool {
-    tcx.get_diagnostic_name(callee)
-        .is_some_and(|name| name.as_str() == "ptr_write_bytes")
+    diagnostic_api::is_ptr_write_bytes(tcx, callee)
         || intrinsic_api::intrinsic_name(tcx, Some(callee))
             .is_some_and(|name| name.as_str() == "write_bytes")
 }

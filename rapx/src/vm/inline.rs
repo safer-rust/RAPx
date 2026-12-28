@@ -119,7 +119,7 @@ impl<'tcx> VmExecutor<'tcx> {
         args: Vec<Int>,
     ) -> Option<Int> {
         if args.is_empty()
-            && crate::def_ids::other_api::is_vec_method(self.tcx, method, "capacity")
+            && crate::def_ids::other_api::is_vec_capacity(self.tcx, method)
             && let Some(capacity) = self.eval_vec_capacity(&receiver)
         {
             return Some(capacity);

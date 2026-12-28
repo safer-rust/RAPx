@@ -3606,9 +3606,7 @@ impl<'tcx> VmExecutor<'tcx> {
                             return None;
                         };
                         (int_val == Some(0)
-                            && self
-                                .tcx
-                                .is_diagnostic_item(rustc_span::sym::Option, adt.did())
+                            && crate::def_ids::diagnostic_api::is_option(self.tcx, adt.did())
                             && matches!(args.type_at(0).kind(), TyKind::Ref(..)))
                         .then_some(0)
                     });

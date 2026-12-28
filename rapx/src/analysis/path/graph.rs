@@ -784,7 +784,7 @@ impl<'tcx> PathGraph<'tcx> {
             && let Some(callee) = mir_utils::dep_callee_def_id(func)
         {
             let dest = destination.local.as_usize();
-            if self.tcx().def_path_str(callee).ends_with("::branch")
+            if crate::def_ids::lang_api::is_try_branch(self.tcx(), callee)
                 && let Some(source) = args.first().and_then(|arg| arg.node.place())
             {
                 let source_local = source.local.as_usize();
@@ -792,19 +792,14 @@ impl<'tcx> PathGraph<'tcx> {
                 if let TyKind::Adt(adt, _) = source_ty.kind()
                     && let Some(value) = cs.consts.get(&source_local).copied()
                 {
-                    let branch = if self
-                        .tcx()
-                        .is_diagnostic_item(rustc_span::sym::Option, adt.did())
+                    let branch = if crate::def_ids::diagnostic_api::is_option(self.tcx(), adt.did())
                     {
                         match value {
                             0 => Some(1),
                             1 => Some(0),
                             _ => None,
                         }
-                    } else if self
-                        .tcx()
-                        .is_diagnostic_item(rustc_span::sym::Result, adt.did())
-                    {
+                    } else if crate::def_ids::diagnostic_api::is_result(self.tcx(), adt.did()) {
                         (value <= 1).then_some(value)
                     } else {
                         None

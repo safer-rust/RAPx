@@ -5,7 +5,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, GenericArgsRef};
 use crate::def_ids::{
-    diagnostic_api, intrinsic_api,
+    intrinsic_api,
     lang_api::{self, LangItem},
     type_ids,
 };
@@ -56,18 +56,14 @@ pub(crate) fn dep_callee_def_id(func: &Operand<'_>) -> Option<DefId> {
     Some(*def_id)
 }
 
-/// Whether `def_id` is `core::ptr::drop_in_place`.
-pub(crate) fn is_drop_in_place(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    diagnostic_api::is_drop_in_place(tcx, def_id)
-}
-
 /// Whether `def_id` is a diverging call target: a `panic*` lang item or the
 /// `unreachable`/`abort` intrinsics.
 fn is_diverging_call(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     crate::def_ids::lang_api::is_panic_family(tcx, def_id)
-        || intrinsic_api::intrinsic_name(tcx, Some(def_id)).is_some_and(|name| {
-            name == rustc_span::sym::unreachable || name == rustc_span::sym::abort
-        })
+        || matches!(
+            intrinsic_api::identify(tcx, Some(def_id)),
+            Some(intrinsic_api::Intrinsic::Unreachable | intrinsic_api::Intrinsic::Abort)
+        )
 }
 
 /// Whether a `SwitchInt`'s non-`otherwise` targets all lead straight to
@@ -125,36 +121,7 @@ pub(crate) fn rvalue_runtime_checks_value(rvalue: &Rvalue<'_>) -> Option<u64> {
     None
 }
 
-/// The range struct a `DefId` denotes.
-pub(crate) enum RangeKind {
-    RangeTo,
-    RangeFrom,
-    Range,
-    RangeInclusive,
-    Other,
-}
-
-/// Classify a `DefId` as one of the `core::ops::Range*` structs, or as its
-/// `Copy` counterpart in `core::range`, which has the same field layout.
-pub(crate) fn range_kind(tcx: TyCtxt<'_>, def_id: DefId) -> RangeKind {
-    if lang_api::matches(tcx, def_id, LangItem::RangeTo) {
-        RangeKind::RangeTo
-    } else if lang_api::matches(tcx, def_id, LangItem::RangeFrom)
-        || lang_api::matches(tcx, def_id, LangItem::RangeFromCopy)
-    {
-        RangeKind::RangeFrom
-    } else if lang_api::matches(tcx, def_id, LangItem::RangeInclusiveStruct)
-        || lang_api::matches(tcx, def_id, LangItem::RangeInclusiveCopy)
-    {
-        RangeKind::RangeInclusive
-    } else if lang_api::matches(tcx, def_id, LangItem::Range)
-        || lang_api::matches(tcx, def_id, LangItem::RangeCopy)
-    {
-        RangeKind::Range
-    } else {
-        RangeKind::Other
-    }
-}
+pub(crate) use crate::def_ids::lang_api::{RangeKind, range_kind};
 
 /// Build a partially-monomorphized [`Instance`] for `def_id`, replacing one
 /// type parameter and leaving the others as parameters.
@@ -1526,7 +1493,7 @@ pub fn collect_all_const_bytes_worklist<'tcx>(
                     continue;
                 }
                 if dep_callee_def_id(func).is_some_and(|d| {
-                    tcx.is_diagnostic_item(Symbol::intern("box_assume_init_into_vec_unsafe"), d)
+                    crate::def_ids::diagnostic_api::is_box_assume_init_into_vec(tcx, d)
                 }) && let Some(box_op) = args.first()
                     && let Operand::Copy(p) | Operand::Move(p) = &box_op.node
                     && p.projection.is_empty()

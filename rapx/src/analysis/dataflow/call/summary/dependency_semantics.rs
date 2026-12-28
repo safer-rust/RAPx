@@ -30,7 +30,7 @@ impl VerifierCallSemantics {
         other_api::is_atomic_update_method(tcx, callee)
             && !tcx.fn_sig(callee).skip_binder().safety().is_unsafe()
             // A callback can touch memory beyond the atomic receiver.
-            && tcx.item_name(callee).as_str() != "fetch_update"
+            && !other_api::is_atomic_fetch_update(tcx, callee)
     }
 }
 
@@ -59,7 +59,7 @@ impl CallSemantics for VerifierCallSemantics {
     }
 
     fn skip_mir_dependencies(&self, tcx: TyCtxt<'_>, callee: DefId) -> bool {
-        helpers::is_drop_in_place(tcx, callee)
+        def_ids::diagnostic_api::is_drop_in_place(tcx, callee)
     }
 
     fn preserve_all_return_args(&self, tcx: TyCtxt<'_>, callee: DefId) -> bool {

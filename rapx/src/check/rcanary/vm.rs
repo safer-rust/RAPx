@@ -299,9 +299,7 @@ fn is_constant_format_constructor<'tcx>(
     func: &Operand<'tcx>,
 ) -> bool {
     resolve_callee_def_id(tcx, caller, func).is_some_and(|callee| {
-        matches!(tcx.crate_name(callee.krate).as_str(), "core" | "std")
-            && tcx.def_path_str(callee).contains("fmt::Arguments::")
-            && matches!(tcx.item_name(callee).as_str(), "new_const" | "from_str")
+        crate::def_ids::other_api::is_constant_format_constructor(tcx, callee)
     })
 }
 
@@ -323,9 +321,7 @@ fn is_raw_pointer_discard<'tcx>(
         return false;
     }
     resolve_callee_def_id(tcx, caller, func).is_some_and(|callee| {
-        diagnostic_api::is_drop(tcx, callee)
-            || (matches!(tcx.crate_name(callee.krate).as_str(), "core" | "std")
-                && tcx.def_path_str(callee).ends_with("::mem::forget"))
+        diagnostic_api::is_drop(tcx, callee) || diagnostic_api::is_mem_forget(tcx, callee)
     })
 }
 

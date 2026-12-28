@@ -317,20 +317,9 @@ fn stable_query(tcx: TyCtxt<'_>, callee: DefId) -> bool {
     {
         return true;
     }
-    if intrinsic_api::intrinsic_name(tcx, Some(callee))
-        .is_some_and(|name| name.as_str() == "transmute")
-    {
+    if intrinsic_api::identify(tcx, Some(callee)) == Some(intrinsic_api::Intrinsic::Transmute) {
         return true;
     }
-    tcx.crate_name(callee.krate).as_str() == "core"
-        && tcx
-            .opt_associated_item(callee)
-            .is_some_and(|item| item.name().as_str() == "offset_from_unsigned")
-        && tcx
-            .fn_sig(callee)
-            .skip_binder()
-            .inputs()
-            .skip_binder()
-            .first()
-            .is_some_and(|ty| matches!(ty.kind(), TyKind::RawPtr(..)))
+    def_ids::other_api::raw_pointer_method(tcx, callee)
+        == Some(def_ids::other_api::RawPointerMethod::OffsetFromUnsigned)
 }

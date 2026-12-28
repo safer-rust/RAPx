@@ -79,7 +79,7 @@ impl Elements {
         else {
             return None;
         };
-        let method = other_api::raw_pointer_method_name(graph.tcx(), func.const_fn_def()?.0)?;
+        let method = other_api::raw_pointer_method(graph.tcx(), func.const_fn_def()?.0)?;
         let dest = destination.as_local()?;
         if self.carries(dest) {
             return None;
@@ -87,35 +87,32 @@ impl Elements {
         let arg = |i: usize| args.get(i)?.node.place()?.as_local();
         let pos = self.offsets.get(&arg(0)?)?.clone();
         let inside = || pos.ge(0) & pos.lt(len);
-        match method.as_str() {
-            "add" | "sub" => {
+        use other_api::RawPointerMethod::*;
+        match method {
+            Add | Sub => {
                 let op = &args.get(1)?.node;
                 if !scalar::private_operand(graph.cfg.body(), op) {
                     return None;
                 }
                 let n = vm.value_of_operand(op).z3_term;
-                let index = if method.as_str() == "add" {
-                    &pos + n
-                } else {
-                    &pos - n
-                };
+                let index = if method == Add { &pos + n } else { &pos - n };
                 if !vm.path_implies(&(pos.ge(0) & pos.le(len) & index.ge(0) & index.le(len))) {
                     return None;
                 }
                 self.offsets.insert(dest, index);
             }
-            "read" => {
+            Read => {
                 if self.removed.is_some() || !vm.path_implies(&inside()) {
                     return None;
                 }
                 self.removed = Some((pos, dest));
             }
-            "replace" | "write" => {
+            Replace | Write => {
                 let (hole, holder) = self.removed.take()?;
                 if holder != arg(1)? {
                     return None;
                 }
-                if method.as_str() == "replace" {
+                if method == Replace {
                     if !vm.path_implies(&(inside() & pos.eq(&hole).not())) {
                         return None;
                     }
@@ -126,7 +123,7 @@ impl Elements {
             }
             _ => return None,
         }
-        Some(method.as_str() == "read")
+        Some(method == Read)
     }
 
     fn restored_at(&self, entry: &Self, vm: &VmExecutor<'_>) -> Option<()> {

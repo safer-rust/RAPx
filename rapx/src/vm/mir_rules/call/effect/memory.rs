@@ -210,16 +210,11 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(callee) = mir_utils::dep_callee_def_id(func) else {
             return false;
         };
-        let Some(name) = crate::def_ids::intrinsic_api::intrinsic_name(self.tcx, Some(callee))
-        else {
-            return false;
-        };
-        let add = if name.as_str().starts_with("atomic_xadd") {
-            true
-        } else if name.as_str().starts_with("atomic_xsub") {
-            false
-        } else {
-            return false;
+        use crate::def_ids::intrinsic_api::{Intrinsic, identify};
+        let add = match identify(self.tcx, Some(callee)) {
+            Some(Intrinsic::AtomicXadd) => true,
+            Some(Intrinsic::AtomicXsub) => false,
+            _ => return false,
         };
         let Some(pointer) = args.get(pointer_arg) else {
             return false;

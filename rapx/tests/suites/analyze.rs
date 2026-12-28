@@ -170,6 +170,8 @@ fn path_1() {
     assert_contain(&output, "Path [0, 3, 4, 6, 7]");
     assert_contain(&output, "Path [0, 2, 4, 5, 7]");
     assert_eq!(path_count_for(&output, "example"), 2);
+    // Only Try::branch can infer the return discriminant from the input variant.
+    assert_eq!(path_count_for(&output, "custom_branch"), 3);
 }
 
 #[test]

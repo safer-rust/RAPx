@@ -21,7 +21,7 @@ use crate::{
         ContractExpr, ContractPlace, Property, PropertyArg, PropertyKind, RelOp,
         attr::instantiated_invariants, place::projected_ty,
     },
-    def_ids::{diagnostic_api, other_api, type_ids},
+    def_ids::{diagnostic_api, other_api},
     limit::TargetTimeBudget,
     util::mir_utils,
     vm::outcome::ExecutionStatus,
@@ -582,18 +582,13 @@ fn followed_link_call<'tcx>(
     let local = arg.node.place()?.as_local()?;
     match locals.get(&local)? {
         LocalValue::EntryLinkPayload
-            if tcx.item_name(callee).as_str() == "as_ptr"
-                && tcx.inherent_impl_of_assoc(callee).is_some_and(|imp| {
-                    tcx.type_of(imp)
-                        .instantiate_identity()
-                        .skip_norm_wip()
-                        .ty_adt_def()
-                        .is_some_and(|adt| type_ids::is_std_nonnull(adt.did()))
-                }) =>
+            if other_api::non_null_method(tcx, callee) == Some(other_api::NonNullMethod::AsPtr) =>
         {
             Some(LocalValue::EntryLinkRaw)
         }
-        LocalValue::EntryLinkRaw if other_api::is_box_method(tcx, callee, &["from_raw"]) => {
+        LocalValue::EntryLinkRaw
+            if other_api::box_method(tcx, callee) == Some(other_api::BoxMethod::FromRaw) =>
+        {
             Some(LocalValue::EntryLinkBox)
         }
         _ => None,

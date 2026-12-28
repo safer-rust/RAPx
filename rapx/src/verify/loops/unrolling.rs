@@ -697,8 +697,7 @@ fn exact_range_repeat<'tcx>(
             )
             .unwrap_or(false);
         let is_next = resolve::resolve_callee_def_id(tcx, def_id, func)
-            .and_then(|callee| tcx.opt_item_name(callee))
-            .is_some_and(|name| name.as_str() == "next");
+            .is_some_and(|callee| crate::def_ids::lang_api::is_iterator_next(tcx, callee));
         if !receiver_is_range || !is_next {
             continue;
         }

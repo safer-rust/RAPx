@@ -55,7 +55,7 @@ fn cursor_call_effect<'tcx>(
     let Some((callee, _)) = func.const_fn_def() else {
         return CursorCallEffect::Unknown;
     };
-    if lang_api::matches(tcx, callee, LangItem::IteratorNext) {
+    if lang_api::is_iterator_next(tcx, callee) {
         CursorCallEffect::Next
     } else if initialized_write_location(tcx, owner, body, func, args).is_some() {
         CursorCallEffect::InitializedWrite
@@ -390,7 +390,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 return None;
             };
             let (callee, _) = func.const_fn_def()?;
-            if !lang_api::matches(self.graph.tcx(), callee, LangItem::IteratorNext) {
+            if !lang_api::is_iterator_next(self.graph.tcx(), callee) {
                 return None;
             }
             let [argument] = &args[..] else {

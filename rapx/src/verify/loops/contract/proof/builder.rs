@@ -55,7 +55,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         else {
             return None;
         };
-        if !lang_api::matches(tcx, func.const_fn_def()?.0, LangItem::IteratorNext)
+        if !lang_api::is_iterator_next(tcx, func.const_fn_def()?.0)
             || reentered_from_outside(self.graph, header)
         {
             return None;
@@ -381,7 +381,7 @@ fn builder_step<'a, 'tcx>(
                 let root = *borrows.get(&args.first()?.node.place()?.as_local()?)?;
                 if edge[0] == path[0]
                     && args.len() == 1
-                    && lang_api::matches(tcx, func.const_fn_def()?.0, LangItem::IteratorNext)
+                    && lang_api::is_iterator_next(tcx, func.const_fn_def()?.0)
                     && type_ids::is_std_vec_into_iter(body.local_decls[root].ty.ty_adt_def()?.did())
                 {
                     iterator = Some(root);
@@ -644,30 +644,31 @@ pub(super) fn append_effect<'tcx>(
                 let origin = match *locals.get(&src)? {
                     Other
                         if !allocated
-                            && other_api::is_box_method(tcx, callee, &["new"])
+                            && other_api::box_method(tcx, callee)
+                                == Some(other_api::BoxMethod::New)
                             && endpoints.values().any(|t| *t == body.local_decls[src].ty) =>
                     {
                         allocated = true;
                         Boxed
                     }
-                    Boxed if other_api::is_box_method(tcx, callee, &["leak"]) => Leaked,
+                    Boxed
+                        if other_api::box_method(tcx, callee)
+                            == Some(other_api::BoxMethod::Leak) =>
+                    {
+                        Leaked
+                    }
                     Leaked
                         if type_ids::is_std_nonnull(ty.ty_adt_def()?.did())
                             && tcx.crate_name(callee.krate).as_str() == "core"
-                            && tcx.item_name(callee).as_str() == "from"
+                            && crate::def_ids::diagnostic_api::is_from(tcx, callee)
                             && mir_utils::pointee_ty(ty)
                                 == mir_utils::pointee_ty(body.local_decls[src].ty) =>
                     {
                         Fresh
                     }
                     Borrow
-                        if tcx.inherent_impl_of_assoc(callee).is_some_and(|id| {
-                            tcx.type_of(id)
-                                .instantiate_identity()
-                                .skip_norm_wip()
-                                .ty_adt_def()
-                                .is_some_and(|adt| type_ids::is_std_nonnull(adt.did()))
-                        }) && tcx.item_name(callee).as_str() == "as_mut" =>
+                        if other_api::non_null_method(tcx, callee)
+                            == Some(other_api::NonNullMethod::AsMut) =>
                     {
                         Node
                     }

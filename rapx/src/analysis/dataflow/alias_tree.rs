@@ -813,12 +813,13 @@ fn raw_pointer_offset_method(
     tcx: TyCtxt<'_>,
     callee: DefId,
 ) -> Option<(PointerOffsetDirection, bool)> {
+    use crate::def_ids::other_api::{RawPointerMethod::*, raw_pointer_method};
     use PointerOffsetDirection::{Backward, Forward};
-    match crate::def_ids::other_api::raw_pointer_method_name(tcx, callee)?.as_str() {
-        "add" | "offset" => Some((Forward, false)),
-        "sub" => Some((Backward, false)),
-        "byte_add" | "byte_offset" => Some((Forward, true)),
-        "byte_sub" => Some((Backward, true)),
+    match raw_pointer_method(tcx, callee)? {
+        Add | Offset => Some((Forward, false)),
+        Sub => Some((Backward, false)),
+        ByteAdd | ByteOffset => Some((Forward, true)),
+        ByteSub => Some((Backward, true)),
         _ => None,
     }
 }

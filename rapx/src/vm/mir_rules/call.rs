@@ -148,10 +148,11 @@ pub(super) fn exec_call<'tcx>(
     };
     let leaked_box = callee.and_then(|id| state.box_leak_source(id, args));
     let drop_call = if callee.is_some_and(|id| diagnostic_api::is_drop(state.tcx, id))
-        || callee.is_some_and(|id| state.tcx.def_path_str(id).contains("::ptr::drop_glue"))
-    {
+        || callee.is_some_and(|id| {
+            def_ids::lang_api::matches(state.tcx, id, def_ids::lang_api::LangItem::DropGlue)
+        }) {
         Some(DropCall::Value)
-    } else if callee.is_some_and(|id| mir_utils::is_drop_in_place(state.tcx, id))
+    } else if callee.is_some_and(|id| diagnostic_api::is_drop_in_place(state.tcx, id))
         || def_ids::is_manually_drop_drop(state.tcx, callee)
     {
         Some(DropCall::Pointee)
@@ -234,10 +235,7 @@ pub(super) fn exec_call<'tcx>(
             state.record_typed_value_use(provenance, ty, local);
         }
         if diagnostic_api::is_ptr_write(state.tcx, callee) {
-            let write_bytes = state
-                .tcx
-                .get_diagnostic_name(callee)
-                .is_some_and(|name| name.as_str() == "ptr_write_bytes");
+            let write_bytes = diagnostic_api::is_ptr_write_bytes(state.tcx, callee);
             let count = if write_bytes {
                 arg_values
                     .get(2)

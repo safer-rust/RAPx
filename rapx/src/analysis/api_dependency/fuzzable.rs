@@ -1,12 +1,12 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::def_ids::lang_api::{self, LangItem};
+use crate::def_ids::type_ids;
 use crate::limit::FUZZABLE_MAX_DEPTH;
 use crate::util::mir_utils;
 use rustc_attr_ir::AttributeKind;
 use rustc_attr_ir::find_attr;
 use rustc_middle::ty::{self, Ty, TyCtxt, TyKind};
-use rustc_span::sym;
 use rustc_type_ir::TypeVisitable;
 
 fn is_fuzzable_std_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bool {
@@ -15,25 +15,11 @@ fn is_fuzzable_std_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bo
             if lang_api::matches(tcx, def.did(), LangItem::String) {
                 return true;
             }
-            if tcx.is_diagnostic_item(sym::Vec, def.did())
+            (type_ids::is_std_vec(def.did()) || type_ids::is_std_arc(def.did()))
                 && is_fuzzable_ty(args.type_at(0), tcx, depth + 1)
-            {
-                return true;
-            }
-            if tcx.is_diagnostic_item(sym::Arc, def.did())
-                && is_fuzzable_ty(args.type_at(0), tcx, depth + 1)
-            {
-                return true;
-            }
-            false
         }
         _ => false,
     }
-}
-
-fn is_non_fuzzable_std_ty(ty: Ty<'_>) -> bool {
-    let name = format!("{}", ty);
-    name.as_str() == "core::alloc::LayoutError"
 }
 
 fn ty_contains_region<'tcx>(ty: Ty<'tcx>) -> bool {
@@ -85,7 +71,10 @@ pub fn is_fuzzable_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>, depth: usize) -> bo
         return true;
     }
 
-    if is_non_fuzzable_std_ty(ty) {
+    if ty
+        .ty_adt_def()
+        .is_some_and(|adt| type_ids::is_layout_error(tcx, adt.did()))
+    {
         return false;
     }
 

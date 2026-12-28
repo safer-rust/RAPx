@@ -229,7 +229,7 @@ impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
             return None;
         };
         let [receiver] = &args[..] else { return None };
-        if !lang_api::matches(tcx, func.const_fn_def()?.0, LangItem::IteratorNext) {
+        if !lang_api::is_iterator_next(tcx, func.const_fn_def()?.0) {
             return None;
         }
 

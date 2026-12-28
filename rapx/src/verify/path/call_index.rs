@@ -266,7 +266,9 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 };
                 // The VM call records the Box source before entering MIR and
                 // attaches its raw ownership to the returned mutable reference.
-                if crate::def_ids::other_api::is_box_method(self.tcx, callee, &["leak"]) {
+                if crate::def_ids::other_api::box_method(self.tcx, callee)
+                    == Some(crate::def_ids::other_api::BoxMethod::Leak)
+                {
                     continue;
                 }
                 if let [receiver] = &args[..]
@@ -424,10 +426,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     && self.tcx.is_mir_available(base_callee)
                     && (callee == base_callee
                         || !crate::analysis::safety_flow::is_unsafe_fn(self.tcx, base_callee));
-                let range_next = self
-                    .tcx
-                    .opt_item_name(callee)
-                    .is_some_and(|name| name.as_str() == "next")
+                let range_next = lang_api::is_iterator_next(self.tcx, callee)
                     && get_adt_self_ty(self.tcx, callee).is_some_and(|ty| {
                         matches!(ty.kind(), TyKind::Adt(adt, _)
                         if matches!(

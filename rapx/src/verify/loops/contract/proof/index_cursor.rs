@@ -12,10 +12,7 @@ use crate::analysis::dataflow::mir_effects::{
 };
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::contract::{ContractExpr, Property, PropertyArg, PropertyKind};
-use crate::def_ids::{
-    lang_api::{self, LangItem},
-    other_api,
-};
+use crate::def_ids::{lang_api, other_api};
 
 use super::super::{LoopRegion, maybe_uninit_scalar, scalar_value, stable_buffer_bindings};
 use super::cursors::checked_exit_havoc;
@@ -159,9 +156,9 @@ fn loop_memory_frame<'tcx>(
             TerminatorKind::Call { func, args, .. }
                 if private_iterator.is_some()
                     && block == BasicBlock::from_usize(region.header)
-                    && func.const_fn_def().is_some_and(|(callee, _)| {
-                        lang_api::matches(tcx, callee, LangItem::IteratorNext)
-                    })
+                    && func
+                        .const_fn_def()
+                        .is_some_and(|(callee, _)| lang_api::is_iterator_next(tcx, callee))
                     && matches!(&args[..], [receiver] if receiver.node.place()
                         .and_then(|place| place.as_local())
                         .is_some_and(|local| aliases.contains(&local))) => {}

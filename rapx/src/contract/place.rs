@@ -241,7 +241,7 @@ pub(crate) fn option_payload<'tcx>(
     let TyKind::Adt(adt, args) = ty.peel_refs().kind() else {
         return None;
     };
-    if !tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did()) {
+    if !crate::def_ids::diagnostic_api::is_option(tcx, adt.did()) {
         return None;
     }
     let (variant_index, variant) = adt

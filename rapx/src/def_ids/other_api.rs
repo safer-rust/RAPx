@@ -15,16 +15,41 @@ use crate::def_ids::lang_api;
 
 use super::{diagnostic_api, is_std_api, type_ids};
 
-pub(crate) fn raw_pointer_method_name(tcx: TyCtxt<'_>, id: DefId) -> Option<rustc_span::Symbol> {
-    if tcx.crate_name(id.krate).as_str() != "core"
-        || !tcx
-            .type_of(tcx.inherent_impl_of_assoc(id)?)
-            .skip_binder()
-            .is_raw_ptr()
-    {
-        return None;
-    }
-    tcx.opt_item_name(id)
+// Each method family checks its receiver separately after the name lookup.
+macro_rules! method_names {
+    ($kind:ident { $($variant:ident => $name:literal,)+ }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum $kind { $($variant,)+ }
+
+        impl $kind {
+            fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+method_names! { RawPointerMethod {
+    Add => "add",
+    Sub => "sub",
+    Offset => "offset",
+    OffsetFromUnsigned => "offset_from_unsigned",
+    ByteAdd => "byte_add",
+    ByteSub => "byte_sub",
+    ByteOffset => "byte_offset",
+    Read => "read",
+    Write => "write",
+    Replace => "replace",
+}}
+
+pub(crate) fn raw_pointer_method(tcx: TyCtxt<'_>, id: DefId) -> Option<RawPointerMethod> {
+    let method = RawPointerMethod::from_name(tcx.opt_item_name(id)?.as_str())?;
+    let owner = tcx.inherent_impl_of_assoc(id)?;
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    (tcx.crate_name(id.krate).as_str() == "core" && ty.is_raw_ptr()).then_some(method)
 }
 
 /// The inherent array method `[T; N]::map`.
@@ -44,36 +69,38 @@ pub(crate) fn is_array_map(tcx: TyCtxt<'_>, id: DefId) -> bool {
         })
 }
 
-/// Standard constructors that build a MaybeUninit value without accessing external storage.
+method_names! { MaybeUninitMethod {
+    New => "new",
+    Uninit => "uninit",
+    AssumeInit => "assume_init",
+    AssumeInitRef => "assume_init_ref",
+    Write => "write",
+}}
+
+pub(crate) fn maybe_uninit_method(tcx: TyCtxt<'_>, id: DefId) -> Option<MaybeUninitMethod> {
+    let method = MaybeUninitMethod::from_name(tcx.opt_item_name(id)?.as_str())?;
+    let owner = tcx.inherent_impl_of_assoc(id)?;
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    (is_std_api(tcx, id)
+        && ty
+            .ty_adt_def()
+            .is_some_and(|adt| type_ids::is_maybe_uninit_type(adt.did())))
+    .then_some(method)
+}
+
 pub(crate) fn is_maybe_uninit_constructor(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    tcx.opt_item_name(id)
-        .is_some_and(|name| matches!(name.as_str(), "new" | "uninit"))
-        && is_maybe_uninit_method(tcx, id)
+    matches!(
+        maybe_uninit_method(tcx, id),
+        Some(MaybeUninitMethod::New | MaybeUninitMethod::Uninit)
+    )
 }
 
-/// Standard borrowing conversion from MaybeUninit<T> to &T.
 pub(crate) fn is_maybe_uninit_assume_init_ref(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    tcx.opt_item_name(id)
-        .is_some_and(|name| name.as_str() == "assume_init_ref")
-        && is_maybe_uninit_method(tcx, id)
+    maybe_uninit_method(tcx, id) == Some(MaybeUninitMethod::AssumeInitRef)
 }
 
-/// Standard `MaybeUninit::write` initializes only its mutable receiver.
 pub(crate) fn is_maybe_uninit_write(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    tcx.opt_item_name(id)
-        .is_some_and(|name| name.as_str() == "write")
-        && is_maybe_uninit_method(tcx, id)
-}
-
-fn is_maybe_uninit_method(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    is_std_api(tcx, id)
-        && tcx.inherent_impl_of_assoc(id).is_some_and(|impl_id| {
-            tcx.type_of(impl_id)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .ty_adt_def()
-                .is_some_and(|adt| type_ids::is_maybe_uninit_type(adt.did()))
-        })
+    maybe_uninit_method(tcx, id) == Some(MaybeUninitMethod::Write)
 }
 
 /// Standard `Vec::insert` and `Vec::remove`, whose index is the second argument.
@@ -111,7 +138,11 @@ pub(crate) fn is_string_from_utf8_lossy(tcx: TyCtxt<'_>, did: DefId) -> bool {
 }
 
 /// An inherent method on the standard Vec type.
-pub(crate) fn is_vec_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
+pub(crate) fn is_vec_capacity(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_vec_method(tcx, did, "capacity")
+}
+
+fn is_vec_method(tcx: TyCtxt<'_>, did: DefId, name: &str) -> bool {
     is_std_api(tcx, did)
         && tcx
             .opt_item_name(did)
@@ -195,26 +226,34 @@ pub fn is_ub_check(tcx: TyCtxt<'_>, callee: DefId) -> bool {
         || path.contains("ub_checks::maybe_is_nonoverlapping")
 }
 
-/// Identify an inherent method on the compiler's standard Box type.
-pub(crate) fn is_box_method(tcx: TyCtxt<'_>, did: DefId, names: &[&str]) -> bool {
-    if !tcx
-        .opt_item_name(did)
-        .is_some_and(|name| names.contains(&name.as_str()))
-    {
-        return false;
-    }
-    let Some(impl_id) = tcx.inherent_impl_of_assoc(did) else {
-        return false;
-    };
-    let self_ty = tcx.type_of(impl_id).instantiate_identity().skip_norm_wip();
-    matches!(self_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_box(adt.did()))
+method_names! { BoxMethod {
+    New => "new",
+    NewIn => "new_in",
+    Leak => "leak",
+    IntoRaw => "into_raw",
+    FromRaw => "from_raw",
+    FromRawIn => "from_raw_in",
+    FromNonNull => "from_non_null",
+    FromNonNullIn => "from_non_null_in",
+}}
+
+pub(crate) fn box_method(tcx: TyCtxt<'_>, id: DefId) -> Option<BoxMethod> {
+    let method = BoxMethod::from_name(tcx.opt_item_name(id)?.as_str())?;
+    let owner = tcx.inherent_impl_of_assoc(id)?;
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    (ty.ty_adt_def()
+        .is_some_and(|adt| type_ids::is_std_box(adt.did())))
+    .then_some(method)
 }
 
 /// Identify standard `Box::new` and `Box::new_in`. Dependency slicing keeps
 /// all inputs, and constructor modeling avoids treating the input as a
 /// pre-existing raw owner pointer.
 pub fn is_box_new(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    is_box_method(tcx, did, &["new", "new_in"])
+    matches!(
+        box_method(tcx, did),
+        Some(BoxMethod::New | BoxMethod::NewIn)
+    )
 }
 
 /// Identify the standard Global Box destructor method, distinct from drop glue.
@@ -247,15 +286,14 @@ pub(crate) fn uses_default_global_allocator(tcx: TyCtxt<'_>) -> bool {
 
 /// The Box class reclaimed from the first argument of a raw reconstruction.
 pub(crate) fn box_raw_reconstruction(tcx: TyCtxt<'_>, did: DefId) -> Option<DefId> {
-    if is_box_method(
-        tcx,
-        did,
-        &[
-            "from_raw",
-            "from_raw_in",
-            "from_non_null",
-            "from_non_null_in",
-        ],
+    if matches!(
+        box_method(tcx, did),
+        Some(
+            BoxMethod::FromRaw
+                | BoxMethod::FromRawIn
+                | BoxMethod::FromNonNull
+                | BoxMethod::FromNonNullIn
+        )
     ) {
         tcx.lang_items().owned_box()
     } else {
@@ -263,22 +301,25 @@ pub(crate) fn box_raw_reconstruction(tcx: TyCtxt<'_>, did: DefId) -> Option<DefI
     }
 }
 
-/// Identify `NonNull::dangling` for its default constructor result model.
-/// Unlike an arbitrary `NonNull<T>`, its result is aligned for `T`
-/// and has no allocation provenance; the type invariant only guarantees non-nullness.
+method_names! { NonNullMethod {
+    AsPtr => "as_ptr",
+    AsRef => "as_ref",
+    AsMut => "as_mut",
+    NewUnchecked => "new_unchecked",
+    Dangling => "dangling",
+}}
+
+pub(crate) fn non_null_method(tcx: TyCtxt<'_>, id: DefId) -> Option<NonNullMethod> {
+    let method = NonNullMethod::from_name(tcx.opt_item_name(id)?.as_str())?;
+    let owner = tcx.inherent_impl_of_assoc(id)?;
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    (ty.ty_adt_def()
+        .is_some_and(|adt| type_ids::is_std_nonnull(adt.did())))
+    .then_some(method)
+}
+
 pub fn is_nonnull_dangling(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    if !tcx
-        .opt_item_name(did)
-        .is_some_and(|name| name.as_str() == "dangling")
-    {
-        return false;
-    }
-    let Some(impl_id) = tcx.inherent_impl_of_assoc(did) else {
-        return false;
-    };
-    let self_ty = tcx.type_of(impl_id).instantiate_identity().skip_norm_wip();
-    matches!(self_ty.kind(), TyKind::Adt(adt, _)
-        if type_ids::is_std_nonnull(adt.did()))
+    non_null_method(tcx, did) == Some(NonNullMethod::Dangling)
         && tcx
             .fn_sig(did)
             .skip_binder()
@@ -315,6 +356,12 @@ pub fn is_drop_fn(tcx: TyCtxt<'_>, target: DefId) -> bool {
     diagnostic_api::is_drop(tcx, target)
         || diagnostic_api::is_drop_in_place(tcx, target)
         || is_manually_drop(tcx, target)
+}
+
+pub(crate) fn is_atomic_fetch_update(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.opt_item_name(did)
+        .is_some_and(|name| name.as_str() == "fetch_update")
+        && is_atomic_update_method(tcx, did)
 }
 
 /// Identify standard `Atomic*` methods that update their stored value.
@@ -435,7 +482,15 @@ pub(crate) fn is_slice_split_at_mut(tcx: TyCtxt<'_>, id: DefId) -> bool {
     is_slice_method(tcx, id, "split_at_mut")
 }
 
-pub(crate) fn is_slice_method(tcx: TyCtxt<'_>, id: DefId, method: &str) -> bool {
+pub(crate) fn is_slice_len(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_slice_method(tcx, did, "len")
+}
+
+pub(crate) fn is_slice_as_mut_ptr(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    is_slice_method(tcx, did, "as_mut_ptr")
+}
+
+fn is_slice_method(tcx: TyCtxt<'_>, id: DefId, method: &str) -> bool {
     tcx.crate_name(id.krate).as_str() == "core"
         && tcx
             .opt_item_name(id)
@@ -449,4 +504,31 @@ pub(crate) fn is_slice_method(tcx: TyCtxt<'_>, id: DefId, method: &str) -> bool 
                 TyKind::Slice(_)
             )
         })
+}
+
+pub(crate) fn is_constant_format_constructor(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    matches!(tcx.crate_name(did.krate).as_str(), "core" | "std")
+        && matches!(tcx.item_name(did).as_str(), "new_const" | "from_str")
+        && tcx.def_path_str(did).contains("fmt::Arguments::")
+}
+
+/// A trait call carries Self in its first type argument. For a resolved impl
+/// method the first argument can be the element type instead.
+pub(crate) fn is_slice_iterator_next<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: DefId,
+    first_type: Option<Ty<'tcx>>,
+) -> bool {
+    if !lang_api::is_iterator_next(tcx, did) {
+        return false;
+    }
+    let receiver = if lang_api::matches(tcx, did, lang_api::LangItem::IteratorNext) {
+        first_type
+    } else {
+        tcx.impl_of_assoc(did)
+            .map(|owner| tcx.type_of(owner).instantiate_identity().skip_norm_wip())
+    };
+    receiver
+        .and_then(|ty| ty.ty_adt_def())
+        .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
 }

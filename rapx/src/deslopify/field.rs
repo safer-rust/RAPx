@@ -9,7 +9,6 @@ use crate::util::dashboard::Task;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind, TypeFlags, TypeVisitableExt};
-use rustc_span::sym;
 
 pub(super) fn collect(tcx: TyCtxt<'_>) -> FxHashMap<DefId, Vec<Access>> {
     let mut fields = FxHashMap::default();
@@ -73,7 +72,7 @@ fn reportable_field_type<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, mut ty: Ty<'tcx>
             if Some(allocator.did()) != tcx.lang_items().global_alloc_ty() {
                 return false;
             }
-        } else if !tcx.is_diagnostic_item(sym::Option, did) {
+        } else if !crate::def_ids::diagnostic_api::is_option(tcx, did) {
             return false;
         }
         ty = args.type_at(0);

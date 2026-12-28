@@ -93,13 +93,15 @@ impl PropertyChecker {
         let vm_state = enriched.as_ref().unwrap_or(vm_state);
         // The library contract names Arg_0 so backward slicing keeps the
         // vector construction; the actual requirement is lane mask validity.
-        if intrinsic_api::intrinsic_name(vm_state.tcx, query.callee)
-            .is_some_and(|name| matches!(name.as_str(), "simd_reduce_all" | "simd_reduce_any"))
-        {
+        use intrinsic_api::Intrinsic;
+        let intrinsic = intrinsic_api::identify(vm_state.tcx, query.callee);
+        if matches!(
+            intrinsic,
+            Some(Intrinsic::SimdReduceAll | Intrinsic::SimdReduceAny)
+        ) {
             return self.check_simd_reduction_mask(vm_state, query);
         }
-        if intrinsic_api::intrinsic_name(vm_state.tcx, query.callee)
-            .is_some_and(|name| name.as_str() == "float_to_int_unchecked")
+        if intrinsic == Some(Intrinsic::FloatToIntUnchecked)
             && let (Some(input), Some(dest)) = (query.args.first(), query.destination)
             && call_summary::constant_float_to_int(
                 vm_state.tcx,

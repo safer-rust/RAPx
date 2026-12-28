@@ -235,8 +235,8 @@ fn trace_pointer_offset<'tcx>(
             continue;
         }
         let callee = mir_utils::dep_callee_def_id(func)?;
-        let intrinsic = intrinsic_api::intrinsic_name(tcx, Some(callee))
-            .is_some_and(|name| name.as_str() == "arith_offset");
+        let intrinsic = intrinsic_api::identify(tcx, Some(callee))
+            == Some(intrinsic_api::Intrinsic::ArithOffset);
         let nested = if intrinsic {
             PointerOffset {
                 base: 0,

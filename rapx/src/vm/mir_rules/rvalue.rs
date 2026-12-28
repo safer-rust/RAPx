@@ -652,13 +652,9 @@ pub(crate) fn eval_cast<'tcx>(
     if matches!(kind, CastKind::Transmute)
         && src_ty.is_integral()
         && let TyKind::Adt(option, args) = cast_ty.kind()
-        && state
-            .tcx
-            .is_diagnostic_item(rustc_span::sym::Option, option.did())
+        && crate::def_ids::diagnostic_api::is_option(state.tcx, option.did())
         && let TyKind::Adt(nonzero, inner) = args.type_at(0).kind()
-        && state
-            .tcx
-            .is_diagnostic_item(rustc_span::sym::NonZero, nonzero.did())
+        && crate::def_ids::diagnostic_api::is_nonzero(state.tcx, nonzero.did())
         && inner.type_at(0) == src_ty
     {
         // The standard Option<NonZero<T>> niche encodes None as zero and

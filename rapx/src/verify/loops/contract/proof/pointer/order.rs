@@ -109,7 +109,7 @@ fn strictly_newer<'tcx>(
         }
         let allocates = body.basic_blocks.iter().any(|bb| {
             matches!(&bb.rapx_terminator().kind, TerminatorKind::Call { func, .. }
-                if func.const_fn_def().is_some_and(|(id, _)| other_api::is_box_method(tcx, id, &["new"])))
+                if func.const_fn_def().is_some_and(|(id, _)| other_api::box_method(tcx, id) == Some(other_api::BoxMethod::New)))
         });
         if !allocates {
             if !only_clears(tcx, body, owner, object) {
@@ -223,7 +223,7 @@ fn only_clears<'tcx>(
                 }
                 if tcx.inherent_impl_of_assoc(callee).is_some_and(|id| {
                     tcx.type_of(id).instantiate_identity().skip_norm_wip() == owner
-                }) || other_api::is_box_method(tcx, callee, &["from_raw"])
+                }) || other_api::box_method(tcx, callee) == Some(other_api::BoxMethod::FromRaw)
                     || diagnostic_api::is_drop(tcx, callee)
                     || call_preserves_storage_on_return(tcx, did, func)
                     || crate::analysis::dataflow::mir_effects::call_reborrows_without_writing(

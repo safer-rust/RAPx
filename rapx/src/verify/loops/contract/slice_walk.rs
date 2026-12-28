@@ -181,7 +181,7 @@ pub(super) fn prove_accesses<'tcx>(
                     return None;
                 }
                 if !inside {
-                    if other_api::is_slice_method(tcx, id, "as_mut_ptr") {
+                    if other_api::is_slice_as_mut_ptr(tcx, id) {
                         let receiver = args.first()?.node.place()?.as_local()?;
                         let input = origins.direct_input(body, receiver)?;
                         if !inputs.insert(input)
@@ -190,13 +190,13 @@ pub(super) fn prove_accesses<'tcx>(
                         {
                             return None;
                         }
-                    } else if !other_api::is_slice_method(tcx, id, "len")
+                    } else if !other_api::is_slice_len(tcx, id)
                         && !other_api::is_slice_split_at_mut(tcx, id)
                     {
                         return None;
                     }
-                } else if other_api::raw_pointer_method_name(tcx, id)
-                    .is_some_and(|name| name.as_str() == "add")
+                } else if other_api::raw_pointer_method(tcx, id)
+                    == Some(other_api::RawPointerMethod::Add)
                 {
                     if !offsets.remove(&block) {
                         return None;

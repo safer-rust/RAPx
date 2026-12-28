@@ -150,8 +150,8 @@ impl<'tcx> UnsafeApis<'tcx> {
         let TyKind::FnDef(did, _) = self.typeck.expr_ty(callee).kind_ref() else {
             return None;
         };
-        if intrinsic_api::intrinsic_name(self.tcx, Some(*did))
-            .is_some_and(|name| name.as_str() == "transmute")
+        if intrinsic_api::identify(self.tcx, Some(*did))
+            == Some(intrinsic_api::Intrinsic::Transmute)
         {
             let [argument] = args else {
                 return None;
@@ -165,15 +165,13 @@ impl<'tcx> UnsafeApis<'tcx> {
             )
             .map(|replacement| ("transmute", replacement));
         }
-        if self.tcx.lang_items().sized_trait()?.krate != did.krate {
-            return None;
-        }
-        let path = self.tcx.def_path(*did).to_string_no_crate_verbose();
-        match (path.trim_start_matches("::"), args) {
-            ("mem::zeroed", []) => {
+        use crate::def_ids::diagnostic_api::{MemoryApi::*, memory_api};
+        let api = memory_api(self.tcx, *did)?;
+        match (api, args) {
+            (Zeroed, []) => {
                 zero_value(self.tcx, self.typeck.expr_ty(expr)).map(|value| ("zeroed", value))
             }
-            ("ptr::replace", [reference, value]) => {
+            (Replace, [reference, value]) => {
                 self.reference(reference, true)?;
                 let local = self.borrowed_local(reference)?;
                 // Extending the mutable borrow across a call or an access to its source can change borrow checking.
@@ -191,7 +189,7 @@ impl<'tcx> UnsafeApis<'tcx> {
                     ),
                 ))
             }
-            ("ptr::swap", [left, right]) => {
+            (Swap, [left, right]) => {
                 let ty = self.reference(left, true)?;
                 if self.reference(right, true)? != ty
                     || self.borrowed_local(left)? == self.borrowed_local(right)?
@@ -207,7 +205,7 @@ impl<'tcx> UnsafeApis<'tcx> {
                     ),
                 ))
             }
-            ("ptr::read" | "ptr::read_unaligned", [reference]) => {
+            (Read | ReadUnaligned, [reference]) => {
                 let ty = self.reference(reference, false)?;
                 if !self
                     .tcx
@@ -215,14 +213,14 @@ impl<'tcx> UnsafeApis<'tcx> {
                 {
                     return None;
                 }
-                let api = if path.ends_with("read_unaligned") {
+                let api = if api == ReadUnaligned {
                     "ptr::read_unaligned"
                 } else {
                     "ptr::read"
                 };
                 Some((api, format!("*({})", self.source(reference)?)))
             }
-            ("ptr::write" | "ptr::write_unaligned", [reference, value]) => {
+            (Write | WriteUnaligned, [reference, value]) => {
                 let ty = self.reference(reference, true)?;
                 let local = self.borrowed_local(reference)?;
                 if !self
@@ -233,7 +231,7 @@ impl<'tcx> UnsafeApis<'tcx> {
                 {
                     return None;
                 }
-                let api = if path.ends_with("write_unaligned") {
+                let api = if api == WriteUnaligned {
                     "ptr::write_unaligned"
                 } else {
                     "ptr::write"
@@ -247,12 +245,12 @@ impl<'tcx> UnsafeApis<'tcx> {
                     ),
                 ))
             }
-            ("slice::raw::from_raw_parts" | "slice::raw::from_raw_parts_mut", [reference, len]) => {
+            (SliceFromRawParts | SliceFromRawPartsMut, [reference, len]) => {
                 if !matches!(len.kind, ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(value, _) if value.get() == 1))
                 {
                     return None;
                 }
-                let mutable = path.ends_with("_mut");
+                let mutable = api == SliceFromRawPartsMut;
                 self.reference(reference, mutable)?;
                 let (api, safe) = if mutable {
                     ("slice::from_raw_parts_mut", "from_mut")

@@ -11,6 +11,82 @@ pub(crate) fn intrinsic_name(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<S
     crate::compat::intrinsic_symbol(tcx, callee)
 }
 
+/// Intrinsics matched directly by analysis and verification. Other intrinsics
+/// still have an identity and may have a name-based entry in the effect registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Intrinsic {
+    Assume,
+    UbChecks,
+    PtrMetadata,
+    PtrOffsetFrom,
+    PtrOffsetFromUnsigned,
+    Abort,
+    AbortImmediate,
+    AssertInhabited,
+    SaturatingAdd,
+    SaturatingSub,
+    SelectUnpredictable,
+    CallerLocation,
+    BlackBox,
+    Offset,
+    ArithOffset,
+    UncheckedAdd,
+    UncheckedSub,
+    UncheckedMul,
+    ConstEvalSelect,
+    SizeOf,
+    AlignOf,
+    Transmute,
+    TransmuteUnchecked,
+    SimdReduceAll,
+    SimdReduceAny,
+    FloatToIntUnchecked,
+    AddWithOverflow,
+    SubWithOverflow,
+    Unreachable,
+    AtomicXadd,
+    AtomicXsub,
+    Other,
+}
+
+pub(crate) fn identify(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<Intrinsic> {
+    use Intrinsic::*;
+    Some(match intrinsic_name(tcx, callee)?.as_str() {
+        "assume" => Assume,
+        "ub_checks" => UbChecks,
+        "ptr_metadata" => PtrMetadata,
+        "ptr_offset_from" => PtrOffsetFrom,
+        "ptr_offset_from_unsigned" => PtrOffsetFromUnsigned,
+        "abort" => Abort,
+        "abort_immediate" => AbortImmediate,
+        "assert_inhabited" => AssertInhabited,
+        "saturating_add" => SaturatingAdd,
+        "saturating_sub" => SaturatingSub,
+        "select_unpredictable" => SelectUnpredictable,
+        "caller_location" => CallerLocation,
+        "black_box" => BlackBox,
+        "offset" => Offset,
+        "arith_offset" => ArithOffset,
+        "unchecked_add" => UncheckedAdd,
+        "unchecked_sub" => UncheckedSub,
+        "unchecked_mul" => UncheckedMul,
+        "const_eval_select" => ConstEvalSelect,
+        "size_of" => SizeOf,
+        "align_of" => AlignOf,
+        "transmute" => Transmute,
+        "transmute_unchecked" => TransmuteUnchecked,
+        "simd_reduce_all" => SimdReduceAll,
+        "simd_reduce_any" => SimdReduceAny,
+        "float_to_int_unchecked" => FloatToIntUnchecked,
+        "add_with_overflow" => AddWithOverflow,
+        "sub_with_overflow" => SubWithOverflow,
+        "unreachable" => Unreachable,
+        name if name.starts_with("atomic_xadd") => AtomicXadd,
+        name if name.starts_with("atomic_xsub") => AtomicXsub,
+        _ => Other,
+    })
+}
+
 pub fn is_intrinsic(tcx: TyCtxt<'_>, callee: DefId) -> bool {
     tcx.intrinsic(callee).is_some()
 }

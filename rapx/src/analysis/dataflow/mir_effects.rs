@@ -52,7 +52,7 @@ pub(crate) fn owned_vec_iterator_call<'tcx>(
             .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
     {
         Some(OwnedVecIteratorCall::IntoIter)
-    } else if lang_api::matches(tcx, callee, lang_api::LangItem::IteratorNext)
+    } else if lang_api::is_iterator_next(tcx, callee)
         && ty
             .peel_refs()
             .ty_adt_def()
@@ -64,13 +64,9 @@ pub(crate) fn owned_vec_iterator_call<'tcx>(
     }
 }
 
-pub(crate) fn is_std_slice_iterator_next(tcx: TyCtxt<'_>, func: &Operand<'_>) -> bool {
+pub(crate) fn is_std_slice_iterator_next<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> bool {
     func.const_fn_def().is_some_and(|(callee, args)| {
-        lang_api::matches(tcx, callee, lang_api::LangItem::IteratorNext)
-            && args.types().next().is_some_and(|ty| {
-                ty.ty_adt_def()
-                    .is_some_and(|adt| type_ids::is_std_iter_or_itermut(adt.did()))
-            })
+        other_api::is_slice_iterator_next(tcx, callee, args.types().next())
     })
 }
 
@@ -84,11 +80,8 @@ pub(crate) fn initialized_write_location<'tcx>(
     let (callee, _) = func.const_fn_def()?;
     if other_api::is_maybe_uninit_write(tcx, callee) {
         Some(InitializedWriteLocation::ReturnedRef)
-    } else if tcx
-        .get_diagnostic_name(callee)
-        .is_some_and(|name| name.as_str() == "ptr_write")
-        || other_api::raw_pointer_method_name(tcx, callee)
-            .is_some_and(|name| name.as_str() == "write")
+    } else if diagnostic_api::is_plain_ptr_write(tcx, callee)
+        || other_api::raw_pointer_method(tcx, callee) == Some(other_api::RawPointerMethod::Write)
     {
         Some(InitializedWriteLocation::PointerArg(0))
     } else {
@@ -502,26 +495,27 @@ fn inspect_call<'tcx>(
     {
         return true;
     }
-    if let Some(intrinsic) = intrinsic_api::intrinsic_name(tcx, Some(callee)) {
-        return match intrinsic.as_str() {
-            "assume"
-            | "ub_checks"
-            | "ptr_metadata"
-            | "ptr_offset_from"
-            | "ptr_offset_from_unsigned"
-            | "abort"
-            | "abort_immediate"
-            | "assert_inhabited"
-            | "saturating_add"
-            | "saturating_sub"
-            | "select_unpredictable" => true,
-            "caller_location" => policy != StoragePolicy::Private,
-            "black_box" => policy == StoragePolicy::ReferentAccess,
-            "offset" | "arith_offset" | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
+    if let Some(intrinsic) = intrinsic_api::identify(tcx, Some(callee)) {
+        use intrinsic_api::Intrinsic::*;
+        return match intrinsic {
+            Assume
+            | UbChecks
+            | PtrMetadata
+            | PtrOffsetFrom
+            | PtrOffsetFromUnsigned
+            | Abort
+            | AbortImmediate
+            | AssertInhabited
+            | SaturatingAdd
+            | SaturatingSub
+            | SelectUnpredictable => true,
+            CallerLocation => policy != StoragePolicy::Private,
+            BlackBox => policy == StoragePolicy::ReferentAccess,
+            Offset | ArithOffset | UncheckedAdd | UncheckedSub | UncheckedMul => {
                 policy != StoragePolicy::Preserve && policy != StoragePolicy::Private
             }
             // Runtime verification follows the runtime callback of the intrinsic.
-            "const_eval_select" => args.get(2).is_some_and(|runtime| {
+            ConstEvalSelect => args.get(2).is_some_and(|runtime| {
                 inspect_call(tcx, env, &runtime.node, &[], policy, may_unwind, &[], stack)
             }),
             _ => false,

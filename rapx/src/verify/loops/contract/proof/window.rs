@@ -443,10 +443,10 @@ impl Segment {
                     ]);
                     *swapped = true;
                     None
-                } else if let Some(method) = other_api::raw_pointer_method_name(tcx, id) {
-                    let offset = match method.as_str() {
-                        "add" => arg(0)? + arg(1)?,
-                        "sub" => arg(0)? - arg(1)?,
+                } else if let Some(method) = other_api::raw_pointer_method(tcx, id) {
+                    let offset = match method {
+                        other_api::RawPointerMethod::Add => arg(0)? + arg(1)?,
+                        other_api::RawPointerMethod::Sub => arg(0)? - arg(1)?,
                         _ => return None,
                     };
                     obligations.extend([offset.ge(&*lo), offset.le(&*hi)]);

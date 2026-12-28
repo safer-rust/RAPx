@@ -2,7 +2,6 @@
 
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::UnwindAction;
-use rustc_span::sym;
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -18,6 +17,7 @@ use crate::{
 };
 
 use super::{array, *};
+use crate::def_ids::other_api;
 
 pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
     graph: &PathGraph<'tcx>,
@@ -172,7 +172,7 @@ fn iteration(
     if !body.local_decls[option]
         .ty
         .ty_adt_def()
-        .is_some_and(|def| tcx.is_diagnostic_item(sym::Option, def.did()))
+        .is_some_and(|def| crate::def_ids::diagnostic_api::is_option(tcx, def.did()))
     {
         return None;
     }
@@ -331,7 +331,10 @@ fn iteration(
                 let left = get(step, &left.node, &values)?;
                 let right = get(step, &right.node, &values)?;
                 let value = match (left, right) {
-                    (Value::Base(base), Value::Index) if array::raw_method(tcx, id, "add") => {
+                    (Value::Base(base), Value::Index)
+                        if other_api::raw_pointer_method(tcx, id)
+                            == Some(other_api::RawPointerMethod::Add) =>
+                    {
                         Value::Chunk(base)
                     }
                     (Value::Chunk(a), Value::Chunk(b))

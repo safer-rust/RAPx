@@ -1289,15 +1289,17 @@ fn box_operation<'a, 'tcx>(
     let destination = destination.as_local()?;
     let input_ty = source.node.ty(&body.local_decls, tcx);
     let output_ty = body.local_decls[destination].ty;
-    let nonnull_impl = tcx
-        .inherent_impl_of_assoc(callee)
-        .is_some_and(|id| is_nonnull(tcx.type_of(id).instantiate_identity().skip_norm_wip()));
-    let operation = if nonnull_impl && call_preserves_storage_on_return(tcx, caller, func) {
-        match tcx.item_name(callee).as_str() {
-            "as_ptr" | "new_unchecked" if !input_ty.is_ref() && !output_ty.is_ref() => {
+    use other_api::{BoxMethod, NonNullMethod};
+    let operation = if let Some(method) = other_api::non_null_method(tcx, callee)
+        && call_preserves_storage_on_return(tcx, caller, func)
+    {
+        match method {
+            NonNullMethod::AsPtr | NonNullMethod::NewUnchecked
+                if !input_ty.is_ref() && !output_ty.is_ref() =>
+            {
                 BoxOperation::PointerView
             }
-            "as_ref"
+            NonNullMethod::AsRef
                 if matches!(input_ty.kind(), TyKind::Ref(_, _, Mutability::Not))
                     && matches!(output_ty.kind(), TyKind::Ref(_, _, Mutability::Not)) =>
             {
@@ -1305,14 +1307,14 @@ fn box_operation<'a, 'tcx>(
             }
             _ => return None,
         }
-    } else if other_api::is_box_method(tcx, callee, &["new"]) {
-        BoxOperation::Allocate
-    } else if other_api::is_box_method(tcx, callee, &["into_raw"]) {
-        BoxOperation::IntoRaw
-    } else if other_api::is_box_method(tcx, callee, &["leak"]) {
-        BoxOperation::Leak
-    } else if other_api::is_box_method(tcx, callee, &["from_raw"]) {
-        BoxOperation::FromRaw
+    } else if let Some(method) = other_api::box_method(tcx, callee) {
+        match method {
+            BoxMethod::New => BoxOperation::Allocate,
+            BoxMethod::IntoRaw => BoxOperation::IntoRaw,
+            BoxMethod::Leak => BoxOperation::Leak,
+            BoxMethod::FromRaw => BoxOperation::FromRaw,
+            _ => return None,
+        }
     } else if matches!(input_ty.kind(), TyKind::Ref(_, _, Mutability::Mut))
         && is_nonnull(output_ty)
         && mir_utils::pointee_ty(input_ty) == mir_utils::pointee_ty(output_ty)

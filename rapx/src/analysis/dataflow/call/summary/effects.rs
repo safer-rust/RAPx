@@ -17,7 +17,8 @@ use crate::def_ids::type_ids;
 use crate::{
     analysis::dataflow::pointer_copy,
     def_ids::{
-        canonical_std_def_path, intrinsic_api,
+        canonical_std_def_path,
+        intrinsic_api::{self, Intrinsic},
         lang_api::{self, LangItem},
         nomir_api, other_api,
     },
@@ -580,10 +581,9 @@ fn eff_wrapping_sub(_: &EffCtx<'_, '_>) -> Vec<CallEffect> {
 
 fn eff_with_overflow(ctx: &EffCtx<'_, '_>) -> Vec<CallEffect> {
     let callee = mir_utils::dep_callee_def_id(ctx.func);
-    let intrinsic = intrinsic_api::intrinsic_name(ctx.tcx, callee);
-    let op = match intrinsic.as_ref().map(|name| name.as_str()) {
-        Some("add_with_overflow") => OverflowOp::Add,
-        Some("sub_with_overflow") => OverflowOp::Sub,
+    let op = match intrinsic_api::identify(ctx.tcx, callee) {
+        Some(Intrinsic::AddWithOverflow) => OverflowOp::Add,
+        Some(Intrinsic::SubWithOverflow) => OverflowOp::Sub,
         _ => OverflowOp::Mul,
     };
     vec![CallEffect::ReturnWithOverflow {
@@ -654,12 +654,11 @@ fn layout_constant_effect<'tcx>(
 ) -> Option<CallEffect> {
     let ty = layout_call_ty(func)?;
     let callee = mir_utils::dep_callee_def_id(func)?;
-    let intrinsic = intrinsic_api::intrinsic_name(tcx, Some(callee));
-    let intrinsic = intrinsic.as_ref().map(|name| name.as_str());
-    let is_align = tcx.is_diagnostic_item(rustc_span::Symbol::intern("mem_align_of"), callee)
-        || intrinsic == Some("align_of");
-    let is_size = tcx.is_diagnostic_item(rustc_span::Symbol::intern("mem_size_of"), callee)
-        || intrinsic == Some("size_of");
+    let intrinsic = intrinsic_api::identify(tcx, Some(callee));
+    let is_align = crate::def_ids::diagnostic_api::is_mem_align_of(tcx, callee)
+        || intrinsic == Some(Intrinsic::AlignOf);
+    let is_size = crate::def_ids::diagnostic_api::is_mem_size_of(tcx, callee)
+        || intrinsic == Some(Intrinsic::SizeOf);
     if !is_size && !is_align {
         return None;
     }

@@ -80,7 +80,7 @@ pub(super) fn slice_parts<'a, 'tcx>(
     };
     let callee = mir_utils::dep_callee_def_id(func)?;
     if !crate::def_ids::diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee)
-        && !tcx.is_diagnostic_item(rustc_span::Symbol::intern("slice_from_raw_parts"), callee)
+        && !crate::def_ids::diagnostic_api::is_slice_from_raw_parts(tcx, callee)
     {
         return None;
     }

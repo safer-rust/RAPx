@@ -1508,10 +1508,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 } if memory => {
                     let (callee, _) = func.const_fn_def()?;
                     let dest = destination.as_local()?;
-                    if other_api::is_maybe_uninit_constructor(tcx, callee)
+                    if let Some(
+                        method @ (other_api::MaybeUninitMethod::New
+                        | other_api::MaybeUninitMethod::Uninit),
+                    ) = other_api::maybe_uninit_method(tcx, callee)
                         && maybe_uninit_scalar(body.local_decls[dest].ty).is_some()
                     {
-                        let initialized = tcx.opt_item_name(callee)?.as_str() == "new";
+                        let initialized = method == other_api::MaybeUninitMethod::New;
                         wrappers.insert(dest, initialized);
                     } else if returns_slice_metadata(tcx, callee) {
                         let [arg] = &args[..] else { return None };

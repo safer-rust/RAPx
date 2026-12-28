@@ -4,14 +4,13 @@
 use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{Mutability, Ty, TyCtxt};
-use rustc_span::sym;
 use z3::ast::Ast as _;
 
 use crate::{
     analysis::dataflow::mir_effects::call_reborrows_without_writing,
     analysis::path::graph::ExactRange,
     contract::{ContractPlace, loop_annotations::local_init_array},
-    def_ids::{intrinsic_api, type_ids},
+    def_ids::{intrinsic_api, other_api},
     limit::{SCC_MAX_DEPTH, SCC_MAX_PATH_LEN},
 };
 
@@ -49,7 +48,7 @@ pub(super) fn returned_prefix<'tcx>(
         .indices()
         .filter_map(|block| {
             let (id, _, dest, _) = call(body, block)?;
-            (graph.tcx().is_diagnostic_item(sym::maybe_uninit_uninit, id)
+            (crate::def_ids::diagnostic_api::is_maybe_uninit_uninit(graph.tcx(), id)
                 && local_init_array(body.local_decls[dest].ty) == Some((*element, *len)))
             .then_some(dest)
         })
@@ -131,7 +130,7 @@ pub(super) fn prove<'tcx>(
     let TyKind::Adt(option, _) = body.local_decls[item].ty.kind() else {
         return None;
     };
-    if !tcx.is_diagnostic_item(sym::Option, option.did()) {
+    if !crate::def_ids::diagnostic_api::is_option(tcx, option.did()) {
         return None;
     }
     let dispatch_data = &body.basic_blocks[dispatch];
@@ -173,7 +172,7 @@ pub(super) fn prove<'tcx>(
     uses.read_only.extend([item, discr]);
     uses.locations.extend([terminator(body, header), discr_loc]);
     let (construct, _) = defining_call(body, array)?;
-    if !tcx.is_diagnostic_item(sym::maybe_uninit_uninit, call(body, construct)?.0) {
+    if !crate::def_ids::diagnostic_api::is_maybe_uninit_uninit(tcx, call(body, construct)?.0) {
         return None;
     }
     uses.locations.insert(terminator(body, construct));
@@ -187,7 +186,7 @@ pub(super) fn prove<'tcx>(
             let [access, value] = args else { return None };
             let access = access.node.place()?.as_local()?;
             let access_ty = body.local_decls[access].ty;
-            (raw_method(tcx, id, "write")
+            (other_api::raw_pointer_method(tcx, id) == Some(other_api::RawPointerMethod::Write)
                 && is_pointer_to(tcx, access_ty, stored_element)
                 && tcx.erase_and_anonymize_regions(value.node.ty(body, tcx))
                     == tcx.erase_and_anonymize_regions(stored_element))
@@ -242,7 +241,8 @@ pub(super) fn prove<'tcx>(
             else {
                 return None;
             };
-            (maybe_uninit_method(tcx, id, "assume_init")
+            (other_api::maybe_uninit_method(tcx, id)
+                == Some(other_api::MaybeUninitMethod::AssumeInit)
                 && source.as_local() == Some(array)
                 && dominates(body, terminator(body, dispatch), loc)
                 && body.basic_blocks.dominators().dominates(none, loc.block)
@@ -498,8 +498,7 @@ enum AddressValue {
 /// must themselves implement a known address operation, with matching stride.
 fn address_operation(tcx: TyCtxt<'_>, callee: DefId, op: AddressOperation, depth: usize) -> bool {
     if op == AddressOperation::Offset
-        && intrinsic_api::intrinsic_name(tcx, Some(callee))
-            .is_some_and(|name| name.as_str() == "offset")
+        && intrinsic_api::identify(tcx, Some(callee)) == Some(intrinsic_api::Intrinsic::Offset)
     {
         return true;
     }
@@ -745,30 +744,4 @@ pub(super) fn returns_before(body: &Body<'_>, block: BasicBlock, after: Location
 fn is_pointer_to<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, element: Ty<'tcx>) -> bool {
     matches!(ty.kind_ref(), TyKind::RawPtr(inner, Mutability::Mut)
         if tcx.erase_and_anonymize_regions(*inner) == tcx.erase_and_anonymize_regions(element))
-}
-
-pub(super) fn raw_method(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
-    tcx.crate_name(id.krate) == sym::core
-        && tcx.item_name(id).as_str() == name
-        && tcx.inherent_impl_of_assoc(id).is_some_and(|owner| {
-            matches!(
-                tcx.type_of(owner)
-                    .instantiate_identity()
-                    .skip_norm_wip()
-                    .kind(),
-                TyKind::RawPtr(..)
-            )
-        })
-}
-
-fn maybe_uninit_method(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
-    tcx.crate_name(id.krate) == sym::core
-        && tcx.item_name(id).as_str() == name
-        && tcx.inherent_impl_of_assoc(id).is_some_and(|owner| {
-            tcx.type_of(owner)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .ty_adt_def()
-                .is_some_and(|adt| type_ids::is_maybe_uninit_type(adt.did()))
-        })
 }

@@ -569,17 +569,11 @@ impl<'tcx> VmExecutor<'tcx> {
             } if destination.as_local().is_some()
                 && (inlined_call
                     || func.const_fn_def().is_some_and(|(callee, _)| {
-                        crate::def_ids::intrinsic_api::intrinsic_name(self.tcx, Some(callee))
-                            .is_some_and(|name| {
-                                matches!(
-                                    name.as_str(),
-                                    "offset"
-                                        | "arith_offset"
-                                        | "size_of"
-                                        | "align_of"
-                                        | "transmute_unchecked"
-                                )
-                            })
+                        use crate::def_ids::intrinsic_api::{Intrinsic::*, identify};
+                        matches!(
+                            identify(self.tcx, Some(callee)),
+                            Some(Offset | ArithOffset | SizeOf | AlignOf | TransmuteUnchecked)
+                        )
                     })) => {}
             _ => return false,
         }
