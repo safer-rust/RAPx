@@ -217,9 +217,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             AnalysisKind::Mir => {
                 ShowMir::new(tcx).start();
             }
-            AnalysisKind::DotMir => {
-                ShowMir::new(tcx).start_generate_dot();
-            }
         },
 
         Commands::Verify(args) => {

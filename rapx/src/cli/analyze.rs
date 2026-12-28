@@ -64,6 +64,4 @@ pub enum AnalysisKind {
     },
     /// print the MIR of the crate
     Mir,
-    /// print the MIR of the crate in dot format
-    DotMir,
 }

@@ -4,7 +4,6 @@
 pub mod log;
 pub mod dashboard;
 pub(crate) mod def_use;
-pub(crate) mod draw_dot;
 pub(crate) mod fn_info;
 pub mod fs;
 pub(crate) mod mir_scan;
