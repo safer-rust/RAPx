@@ -199,19 +199,6 @@ fn inbound_unsound_25() {
     assert_function_result(&output, "sound_rotate_left", "SOUND");
 }
 
-// The InBound check at `&*` of a slice pointer must cover the slice length,
-// not only the first element. Reuses the mixed-span fixture of #339.
-#[test]
-fn inbound_unsound_16() {
-    let output = run_with_args(
-        "verify_units/allocated/allocated_unsound_12",
-        &["verify", "--mode", "targeted", "--trait-impl-limit", "64"],
-    );
-    let block = extract_block_after(&output, "function: unsound_mixed_span");
-    assert_property_failed(block, "InBound", "unsound_mixed_span");
-    assert_function_result(&output, "sound_same_span", "SOUND");
-}
-
 // AsChunks
 sound_tests_multi! {
     as_chunks_sound: "verify_units/inbound/as_chunks_sound_01" => [

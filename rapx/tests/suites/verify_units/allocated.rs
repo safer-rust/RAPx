@@ -61,6 +61,8 @@ fn allocated_unsound_12() {
     );
     let block = extract_block_after(&output, "function: unsound_mixed_span");
     assert_property_failed(block, "Allocated", "unsound_mixed_span");
+    // The dereference must check the full slice length, including the last element.
+    assert_property_failed(block, "InBound", "unsound_mixed_span");
     assert!(
         block.contains("result: UNSOUND") || block.contains("result: UNKNOWN"),
         "Expected the mixed span to remain unproved\n{block}"

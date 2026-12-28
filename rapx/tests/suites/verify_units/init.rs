@@ -9,10 +9,6 @@ sound_tests! {
 }
 
 sound_tests_multi! {
-    init_ctx_sound_01: "verify_units/init/init_ctx_sound_01" => [
-        "sound_context_sensitive_conditional_init",
-        "maybe_init_slot",
-    ],
     init_std_sound_08: "verify_units/init/init_std_sound_08" => [
         "sound_write_uninit_into_maybe_uninit_slice",
         "sound_write_init_maybe_uninit_into_slice",

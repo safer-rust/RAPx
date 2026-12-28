@@ -129,6 +129,8 @@ fn slice_index_generic_verify() {
     }
     // Not proved generically: the result comes from the instances.
     assert_function_result(&output, "misaligned_generic", "UNSOUND");
+    let misaligned = extract_block_after(&output, "function: misaligned_generic");
+    assert_contain(misaligned, "Align | Failed");
     let mixed = extract_block_after(&output, "function: mixed_span");
     assert_contain(mixed, "mono limit");
     // A projection has no alignment unless a fact names it.
