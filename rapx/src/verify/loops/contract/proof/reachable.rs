@@ -1,10 +1,13 @@
-//! Prove invariants by concrete replay or by induction over slice cursors.
+//! Prove invariants by concrete replay or by induction over loop cursors.
 
 use crate::contract::MirBase as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Body, Local, START_BLOCK, TerminatorKind},
-    ty::{Ty, TyCtxt},
+    mir::{
+        BasicBlock, Body, Local, Operand, ProjectionElem, Rvalue, START_BLOCK, StatementKind,
+        TerminatorKind,
+    },
+    ty::{Mutability, Ty, TyCtxt},
 };
 use z3::{SatResult, Solver, ast::Int};
 
@@ -26,13 +29,40 @@ use crate::vm::{
     state::VmValue,
 };
 
-use super::cursors::numeric_struct_fields;
+use super::cursors::{CursorLoop, numeric_struct_fields};
+use super::index_cursor::{IndexExitFrame, RangeCursor, ScalarCursor};
 use super::{
-    CheckResult, LoopProofStatus, LoopProofStatuses, LoopProofTarget, LoopVerifier,
+    CheckResult, LoopProofStatus, LoopProofStatuses, LoopProofTarget, LoopRegion, LoopVerifier,
     check_contract_state, index_fact, loop_proof_predicate,
 };
 
-use super::super::{CursorExits, buffer_element, cursor_exit_candidates};
+use super::super::{
+    CursorExits, buffer_element, cursor_exit_candidates, exit_candidates, exit_goals,
+    maybe_uninit_scalar,
+};
+
+enum InductionCursor {
+    Slice(CursorLoop),
+    Scalar(ScalarCursor),
+    Range(RangeCursor),
+}
+
+impl InductionCursor {
+    fn blocks(&self) -> &FxHashSet<usize> {
+        match self {
+            Self::Slice(cursor) => &cursor.blocks,
+            Self::Scalar(cursor) => &cursor.blocks,
+            Self::Range(cursor) => &cursor.blocks,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum InductionStorage {
+    Slice(CursorStorage),
+    Scalar,
+    Range(Int),
+}
 
 // Quantified index hypotheses are needed for induction and exit obligations.
 // Exploring branches without them conservatively visits more paths and keeps
@@ -51,6 +81,7 @@ fn proof_state<'a, 'tcx>(
 struct ExitProof<'tcx> {
     candidates: Vec<Property<'tcx>>,
     summary: CursorExits,
+    index_frame: Option<IndexExitFrame>,
 }
 
 enum WriteWitness<'tcx> {
@@ -101,6 +132,62 @@ impl<'tcx> PendingInitWrite<'tcx> {
             })
             .collect();
         Some(Self { witness, prefixes })
+    }
+
+    /// A direct indexed assignment is a completed initialized write only
+    /// when the ordinary VM has established initialization of its source.
+    fn capture_assignment(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        block: BasicBlock,
+        state: &mut VmExecutor<'tcx>,
+        init_buffers: &FxHashSet<(Local, Ty<'tcx>)>,
+    ) -> Option<Self> {
+        let data = &body.basic_blocks[block];
+        if !matches!(data.rapx_terminator().kind, TerminatorKind::Goto { .. }) {
+            return None;
+        }
+        let mut stores = data.statements.iter().filter_map(|statement| {
+            let StatementKind::Assign(assign) = &statement.kind else {
+                return None;
+            };
+            let (place, value) = &**assign;
+            (!place.projection.is_empty()).then_some((place, value))
+        });
+        let (place, value) = stores.next()?;
+        let &(buffer, element) = init_buffers
+            .iter()
+            .find(|&&(buffer, _)| place.local == buffer)?;
+        if stores.next().is_some()
+            || !matches!(
+                &place.projection[..],
+                [ProjectionElem::Deref, ProjectionElem::Index(_)]
+            )
+            || maybe_uninit_scalar(place.ty(&body.local_decls, tcx).ty) != Some(element)
+        {
+            return None;
+        }
+        let Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) = value else {
+            return None;
+        };
+        let source = source.as_local()?;
+        if maybe_uninit_scalar(body.local_decls[source].ty) != Some(element) {
+            return None;
+        }
+        let id = state
+            .address_of_place(&source.into())?
+            .provenance_alloc_id()?;
+        let facts = &state.content(id).facts;
+        if !facts.init || facts.may_be_uninit || facts.inner_uninit {
+            return None;
+        }
+        let prefix = state.loop_prefix_snapshot(buffer, element)?;
+        let mut written = state.address_of_place(place)?;
+        written.ty = Ty::new_ptr(tcx, element, Mutability::Mut);
+        Some(Self {
+            witness: WriteWitness::InputPointer(written),
+            prefixes: vec![(buffer, element, prefix)],
+        })
     }
 
     fn apply(&self, state: &mut VmExecutor<'tcx>) {
@@ -219,6 +306,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         for (&header, clauses) in annotations {
             let mut facts = Vec::new();
             for clause in clauses {
+                if clause.site.name == LoopAnnotationKind::Exit {
+                    continue;
+                }
                 if clause.site.name != LoopAnnotationKind::Invariant {
                     return None;
                 }
@@ -281,26 +371,64 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             })
             .collect();
         let cursors = if inductive {
-            let candidate = self.slice_cursor_loops(obligations.keys().copied());
-            candidate?
+            let mut cursors = FxHashMap::default();
+            let mut slice_headers = Vec::new();
+            for (&header, facts) in &obligations {
+                if let Some(scalar) = self.scalar_cursor(header, facts) {
+                    cursors.insert(header, InductionCursor::Scalar(scalar));
+                } else if let Some(range) = self.range_cursor(header, facts) {
+                    cursors.insert(header, InductionCursor::Range(range));
+                } else {
+                    slice_headers.push(header);
+                }
+            }
+            if !slice_headers.is_empty() {
+                cursors.extend(
+                    self.slice_cursor_loops(slice_headers.into_iter())?
+                        .into_iter()
+                        .map(|(header, cursor)| (header, InductionCursor::Slice(cursor))),
+                );
+            }
+            cursors
         } else if has_index_fact {
             FxHashMap::default()
         } else {
             return None;
         };
         let mut exit_proofs = FxHashMap::default();
-        for (&header, cursor) in cursors.iter().filter(|_| export_cursor_exits) {
+        for (&header, cursor) in &cursors {
             // Only collapse outer loops. Their exact replay already visits each
             // possible nested exit with the enclosing loop's abstract state.
-            if cursors
-                .iter()
-                .any(|(&outer, entry)| outer != header && entry.blocks.contains(&header.as_usize()))
-            {
+            if cursors.iter().any(|(&outer, entry)| {
+                outer != header && entry.blocks().contains(&header.as_usize())
+            }) {
                 continue;
             }
-            let candidates = cursor_exit_candidates(&annotations[&header]);
+            let (candidates, frame) = match cursor {
+                InductionCursor::Slice(cursor) if export_cursor_exits => (
+                    cursor_exit_candidates(&annotations[&header]),
+                    cursor.exit_havoc(body).map(|havoc| (havoc, None)),
+                ),
+                InductionCursor::Scalar(_) | InductionCursor::Range(_) => {
+                    let frame = match cursor {
+                        InductionCursor::Scalar(cursor) => cursor.exit_frame(body),
+                        InductionCursor::Range(cursor) => cursor.exit_frame(body),
+                        _ => unreachable!(),
+                    };
+                    let complete_region = LoopRegion::new(self.graph, header)
+                        .and_then(|region| region.direct_exits(self.graph));
+                    if complete_region.is_none() {
+                        continue;
+                    }
+                    (
+                        exit_candidates(&annotations[&header], self.graph),
+                        frame.map(|frame| (frame.havoc.clone(), Some(frame))),
+                    )
+                }
+                _ => continue,
+            };
             if !candidates.is_empty()
-                && let Some(havoc) = cursor.exit_havoc(body)
+                && let Some((havoc, index_frame)) = frame
             {
                 exit_proofs.insert(
                     header,
@@ -310,6 +438,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             havoc,
                             facts: FxHashMap::default(),
                         },
+                        index_frame,
                     },
                 );
             }
@@ -334,7 +463,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             pending.push((
                 START_BLOCK,
                 state,
-                Vec::<(BasicBlock, CursorStorage)>::new(),
+                Vec::<(BasicBlock, InductionStorage)>::new(),
                 Vec::new(),
                 false,
             ));
@@ -408,25 +537,54 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 
             if let Some(entry) = cursors.get(&block) {
                 if let Some((_, storage)) = active.iter().find(|(header, _)| *header == block) {
-                    if !state.preserves_slice_cursor(&entry.cursor, storage) {
-                        log::debug!("cursor shape was not preserved at {block:?}");
-                        return None;
+                    match (entry, storage) {
+                        (InductionCursor::Slice(entry), InductionStorage::Slice(storage)) => {
+                            if !state.preserves_slice_cursor(&entry.cursor, storage) {
+                                log::debug!("cursor shape was not preserved at {block:?}");
+                                return None;
+                            }
+                        }
+                        (InductionCursor::Range(entry), InductionStorage::Range(end)) => {
+                            let current = state.field_value(entry.iterator, &[1])?;
+                            if !state.path_implies(&current.z3_term.eq(end)) {
+                                return None;
+                            }
+                        }
+                        (InductionCursor::Scalar(_), InductionStorage::Scalar) => {}
+                        _ => return None,
                     }
                     continue;
                 }
-                for &local in &entry.locals {
-                    let ty = body.local_decls[local].ty;
-                    let term = state.fresh_integer_input("loop_local", ty);
-                    state.write_local_path(local, Vec::new(), VmValue::new(term, ty));
-                    if let Some(fields) = numeric_struct_fields(self.graph.tcx(), ty) {
-                        for (index, field) in fields.into_iter().enumerate() {
-                            state.havoc_loop_value(local, &[index], field);
+                let storage = match entry {
+                    InductionCursor::Slice(entry) => {
+                        for &local in &entry.locals {
+                            let ty = body.local_decls[local].ty;
+                            let term = state.fresh_integer_input("loop_local", ty);
+                            state.write_local_path(local, Vec::new(), VmValue::new(term, ty));
+                            if let Some(fields) = numeric_struct_fields(self.graph.tcx(), ty) {
+                                for (index, field) in fields.into_iter().enumerate() {
+                                    state.havoc_loop_value(local, &[index], field);
+                                }
+                            }
                         }
+                        InductionStorage::Slice(state.generalize_slice_cursor(&entry.cursor)?)
                     }
-                }
-                let Some(storage) = state.generalize_slice_cursor(&entry.cursor) else {
-                    log::debug!("cannot generalize cursor at {block:?}");
-                    return None;
+                    InductionCursor::Scalar(entry) => {
+                        for &local in &entry.locals {
+                            let ty = body.local_decls[local].ty;
+                            state.havoc_loop_value(local, &[], ty);
+                        }
+                        InductionStorage::Scalar
+                    }
+                    InductionCursor::Range(entry) => {
+                        for &local in &entry.locals {
+                            let ty = body.local_decls[local].ty;
+                            state.havoc_loop_value(local, &[], ty);
+                        }
+                        let end = state.field_value(entry.iterator, &[1])?.z3_term.clone();
+                        state.havoc_loop_value(entry.iterator, &[0], self.graph.tcx().types.usize);
+                        InductionStorage::Range(end)
+                    }
                 };
                 let (initialized, predicates) = obligations
                     .get(&block)?
@@ -452,7 +610,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let term = body.basic_blocks[block].rapx_terminator();
             for next in term.successors() {
                 let export = active.iter().find_map(|(header, _)| {
-                    (!cursors[header].blocks.contains(&next.as_usize())
+                    (!cursors[header].blocks().contains(&next.as_usize())
                         && exit_proofs.contains_key(header))
                     .then_some(*header)
                 });
@@ -465,7 +623,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 let edge = [block.as_usize(), next.as_usize()];
                 let items = if cursors
                     .values()
-                    .any(|cursor| cursor.blocks.contains(&edge[0]))
+                    .any(|cursor| cursor.blocks().contains(&edge[0]))
                 {
                     self.entry_items(&edge)
                 } else {
@@ -485,7 +643,16 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     &term.kind,
                     &state,
                     &init_buffers,
-                );
+                )
+                .or_else(|| {
+                    PendingInitWrite::capture_assignment(
+                        self.graph.tcx(),
+                        body,
+                        block,
+                        &mut state,
+                        &init_buffers,
+                    )
+                });
                 let mut states = VmExecutor::execute_items_with_budget(
                     vec![state.clone()],
                     &items,
@@ -493,7 +660,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     Some(self.cache.budget),
                 )
                 .into_states();
-                if let Some(cursor) = cursors.get(&block)
+                if let Some(InductionCursor::Slice(cursor)) = cursors.get(&block)
                     && cursor.cursor.custom_wrapper
                 {
                     let TerminatorKind::Call { destination, .. } = &term.kind else {
@@ -554,7 +721,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 }
                 if replay {
                     let mut parent = active.clone();
-                    parent.retain(|(header, _)| cursors[header].blocks.contains(&next.as_usize()));
+                    parent
+                        .retain(|(header, _)| cursors[header].blocks().contains(&next.as_usize()));
                     pending.extend(states.into_iter().map(|state| {
                         (next, state, parent.clone(), hypotheses.clone(), generalized)
                     }));
@@ -567,9 +735,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 
         for (&header, proof) in &mut exit_proofs {
             let cursor = &cursors[&header];
-            for &block in &cursor.blocks {
+            for &block in cursor.blocks() {
                 for &next in &self.graph.cfg_block(block).next {
-                    if !cursor.blocks.contains(&next) {
+                    if !cursor.blocks().contains(&next) {
+                        if matches!(
+                            body.basic_blocks[BasicBlock::from(next)]
+                                .rapx_terminator()
+                                .kind,
+                            TerminatorKind::Unreachable
+                        ) {
+                            continue;
+                        }
                         proof.summary.facts.entry(next).or_default();
                     }
                 }
@@ -579,10 +755,52 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let mut headers: Vec<_> = obligations.into_iter().collect();
         headers.sort_by_key(|(header, _)| *header);
         for (header, facts) in headers {
+            let mut index_exit = None;
+            if let Some(proof) = exit_proofs.get(&header)
+                && let Some(frame) = &proof.index_frame
+            {
+                let mut intersection: FxHashSet<_> = (0..proof.candidates.len()).collect();
+                for indices in proof.summary.facts.values() {
+                    intersection.retain(|index| indices.contains(index));
+                }
+                let mut proved: Vec<_> = intersection.into_iter().collect();
+                proved.sort_unstable();
+                for goal in exit_goals(&annotations[&header]) {
+                    let Some(index) = proof
+                        .candidates
+                        .iter()
+                        .position(|candidate| candidate == goal)
+                    else {
+                        return None;
+                    };
+                    if !proved.contains(&index) {
+                        return None;
+                    }
+                }
+                index_exit = Some((proved, frame));
+            } else if exit_goals(&annotations[&header]).next().is_some() {
+                return None;
+            }
             let target = LoopProofTarget {
                 def_id: self.graph.def_id(),
                 header,
             };
+            if let Some((indices, _)) = &index_exit {
+                for goal in exit_goals(&annotations[&header]) {
+                    if indices
+                        .iter()
+                        .any(|&index| &exit_proofs[&header].candidates[index] == goal)
+                    {
+                        self.record(
+                            &target,
+                            "normal exit",
+                            "symbolic loop induction".into(),
+                            goal,
+                            CheckResult::ProvedByRule,
+                        );
+                    }
+                }
+            }
             for fact in facts {
                 self.record(
                     &target,
@@ -592,7 +810,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         "reachable states"
                     },
                     if inductive {
-                        "symbolic iterator induction"
+                        if matches!(cursors.get(&header), Some(InductionCursor::Scalar(_))) {
+                            "symbolic loop induction"
+                        } else {
+                            "symbolic iterator induction"
+                        }
                     } else {
                         "complete concrete replay"
                     }
@@ -605,8 +827,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 header,
                 LoopProofStatus {
                     invariant: true,
+                    exit_facts: index_exit
+                        .as_ref()
+                        .map_or_else(Vec::new, |(facts, _)| facts.clone()),
+                    proved_writes: index_exit
+                        .as_ref()
+                        .map(|(_, frame)| (frame.havoc.clone(), frame.buffers.clone())),
+                    exit_range_start: index_exit.as_ref().and_then(|(_, frame)| frame.range_start),
+                    index_direct_exit: index_exit.is_some(),
                     cursor_exits: exit_proofs
                         .remove(&header)
+                        .filter(|proof| proof.index_frame.is_none())
                         .filter(|proof| proof.summary.facts.values().any(|facts| !facts.is_empty()))
                         .map(|proof| proof.summary),
                     ..LoopProofStatus::default()

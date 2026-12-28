@@ -64,6 +64,10 @@ pub(crate) struct LoopProofStatus {
     pub(in crate::verify) initialized_array_at: Option<BasicBlock>,
     /// Write footprint validated by the independent memory proof.
     proved_writes: Option<(Vec<Local>, Vec<Local>)>,
+    /// The private Range cursor's start field is changed by `next`.
+    exit_range_start: Option<Local>,
+    /// The index induction checked each edge leaving the loop SCC.
+    index_direct_exit: bool,
     /// A range exchange whose storage premises must be checked in the caller's replay.
     exchange: Option<(BasicBlock, LoopRangeExchange)>,
     break_exits: Option<BreakExits>,
@@ -483,12 +487,13 @@ impl<'tcx> LoopPlan<'tcx> {
             if checkpoint.is_some_and(|checkpoint| region.blocks.contains(&checkpoint)) {
                 continue;
             }
-            let Some(loop_span) = clauses.first().and_then(|source| source.site.loop_span) else {
-                continue;
-            };
             let normal = match valued {
                 Some((blocks, exit)) => Some((blocks.clone(), [*exit].into_iter().collect())),
-                None => region.normal_exits(graph, loop_span),
+                None if proof.index_direct_exit => region.direct_exits(graph),
+                None => clauses
+                    .first()
+                    .and_then(|source| source.site.loop_span)
+                    .and_then(|span| region.normal_exits(graph, span)),
             };
             let Some((blocks, exits)) = normal else {
                 continue;
@@ -540,7 +545,7 @@ impl<'tcx> LoopPlan<'tcx> {
                     havoc,
                     buffers,
                     facts,
-                    range_start: None,
+                    range_start: proof.exit_range_start,
                     valued_exits,
                 },
             };
@@ -626,6 +631,28 @@ impl LoopRegion {
             return None;
         }
         Some(Self { blocks, header })
+    }
+
+    /// An index proof checks every outgoing SCC edge. The first block outside
+    /// the SCC is the replay continuation, including a direct `break` tail.
+    fn direct_exits(&self, graph: &PathGraph<'_>) -> Option<(FxHashSet<usize>, FxHashSet<usize>)> {
+        let body = graph.cfg.body();
+        let mut exits = FxHashSet::default();
+        for &block in &self.blocks {
+            for &next in &graph.cfg_block(block).next {
+                if !self.blocks.contains(&next) {
+                    let target = &body.basic_blocks[BasicBlock::from(next)];
+                    if matches!(target.rapx_terminator().kind, TerminatorKind::Unreachable) {
+                        continue;
+                    }
+                    if target.is_cleanup {
+                        return None;
+                    }
+                    exits.insert(next);
+                }
+            }
+        }
+        (!exits.is_empty()).then(|| (self.blocks.clone(), exits))
     }
 
     /// Recover the normal exits of a source loop. An SCC omits the blocks
@@ -1023,6 +1050,66 @@ fn exit_candidates<'tcx>(
                     add(Property::new_atom(
                         PropertyKind::Init,
                         vec![target.clone(), ty.clone(), PropertyArg::Expr(bound.clone())],
+                    ));
+                }
+            }
+        }
+    }
+    // A cursor stored in an aggregate (such as Range.start) is not a
+    // standalone scalar invariant. It can still yield a whole-buffer Init
+    // candidate when a numeric invariant names the same cursor and a stable
+    // bound. The exit proof checks the candidate on every normal edge.
+    let all_invariants: Vec<_> = clauses
+        .iter()
+        .filter(|clause| clause.site.name == LoopAnnotationKind::Invariant)
+        .flat_map(|clause| &clause.properties)
+        .collect();
+    for numeric in &all_invariants {
+        if numeric.kind() != Some(PropertyKind::ValidNum) {
+            continue;
+        }
+        let [PropertyArg::Predicates(predicates)] = numeric.args() else {
+            continue;
+        };
+        for predicate in predicates {
+            if !matches!(predicate.op, RelOp::Le | RelOp::Ge | RelOp::Eq) {
+                continue;
+            }
+            let (index, bound) = match (&predicate.lhs, &predicate.rhs) {
+                (ContractExpr::Place(place), bound) if !place.projections.is_empty() => {
+                    (&predicate.lhs, bound)
+                }
+                (bound, ContractExpr::Place(place)) if !place.projections.is_empty() => {
+                    (&predicate.rhs, bound)
+                }
+                _ => continue,
+            };
+            if !scalar_expr(bound, Some(graph)) {
+                continue;
+            }
+            for init in &all_invariants {
+                let [
+                    PropertyArg::Expr(ContractExpr::Place(target)),
+                    PropertyArg::Ty(element),
+                    PropertyArg::Expr(count),
+                ] = init.args()
+                else {
+                    continue;
+                };
+                if init.kind() == Some(PropertyKind::Init)
+                    && target.projections.is_empty()
+                    && count == index
+                    && target.local_base().and_then(|local| {
+                        buffer_element(graph.cfg.body(), Local::from_usize(local))
+                    }) == Some(*element)
+                {
+                    add(Property::new_atom(
+                        PropertyKind::Init,
+                        vec![
+                            init.args()[0].clone(),
+                            init.args()[1].clone(),
+                            PropertyArg::Expr(bound.clone()),
+                        ],
                     ));
                 }
             }

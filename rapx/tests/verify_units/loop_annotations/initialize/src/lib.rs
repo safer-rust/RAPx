@@ -13,6 +13,91 @@ pub fn initialize<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
 }
 
 #[rapx::verify]
+pub fn initialize_while<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    while i < N {
+        buf[i].write(42);
+        i += 1;
+    }
+}
+
+#[rapx::verify]
+pub fn initialize_range<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for i in 0..N {
+        buf[i].write(42);
+    }
+}
+
+#[rapx::requires(Init(buf, u32, N))]
+unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let _ = buf;
+}
+
+#[rapx::verify]
+pub fn initialize_while_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    while i < N {
+        buf[i].write(42);
+        i += 1;
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn initialize_range_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    for i in 0..N {
+        buf[i].write(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn initialize_range_then_use_auto<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for i in 0..N {
+        buf[i].write(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn initialize_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    while let Some(i) = range.next() {
+        buf[i].write(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn initialize_while_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    while i < N {
+        buf[i] = MaybeUninit::new(42);
+        i += 1;
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn initialize_range_manual_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    while let Some(i) = range.next() {
+        buf[i] = MaybeUninit::new(42);
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
 pub fn initialize_ptr_write<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
     for (_i, slot) in buf.iter_mut().enumerate() {

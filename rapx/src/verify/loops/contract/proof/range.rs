@@ -204,9 +204,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 }
 
 /// The range bounds and the only local that Iterator::next mutates.
-struct RangeIterator<'a, 'tcx> {
+pub(super) struct RangeIterator<'a, 'tcx> {
     item: Local,
-    local: Local,
+    pub(super) local: Local,
     start: &'a Operand<'tcx>,
     end: &'a Operand<'tcx>,
     end_locals: Vec<Local>,
@@ -214,7 +214,7 @@ struct RangeIterator<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
-    fn recognize(graph: &'a PathGraph<'tcx>, header: BasicBlock) -> Option<Self> {
+    pub(super) fn recognize(graph: &'a PathGraph<'tcx>, header: BasicBlock) -> Option<Self> {
         let body = graph.cfg.body();
         let tcx = graph.tcx();
         let data = &body.basic_blocks[header];
@@ -270,41 +270,82 @@ impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
             return None;
         }
 
-        // Follow the iterator's definition through IntoIterator and its input.
+        // A `for` loop moves the Range through IntoIterator. A manual `next`
+        // loop can use the directly constructed Range instead.
         let (init, value) = assignment(body, iterator)?;
-        let Rvalue::Use(source, ..) = value else {
+        let dominators = body.basic_blocks.dominators();
+        let region = LoopRegion::new(graph, header)?;
+        if !dominators.is_reachable(header) {
             return None;
-        };
-        let converted = source.place()?.as_local()?;
-        let (conversion, destination, input) = body
-            .basic_blocks
-            .iter_enumerated()
-            .filter_map(|(block, data)| {
-                let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    target: Some(destination_block),
-                    ..
-                } = &data.rapx_terminator().kind
-                else {
+        }
+        let (source, value) = match value {
+            aggregate @ Rvalue::Aggregate(..) => {
+                if iterator.as_usize() <= body.arg_count
+                    || init.block == header
+                    || region.blocks.contains(&init.block.as_usize())
+                    || !dominators.dominates(init.block, header)
+                {
                     return None;
-                };
-                let [input] = &args[..] else { return None };
-                (destination.as_local() == Some(converted)
-                    && lang_api::matches(tcx, func.const_fn_def()?.0, LangItem::IntoIterIntoIter))
-                .then_some((
-                    Location {
-                        block,
-                        statement_index: data.statements.len(),
-                    },
-                    *destination_block,
-                    input.node.place()?.as_local()?,
-                ))
-            })
-            .exactly_one()
-            .ok()?;
-        let (source, value) = assignment(body, input)?;
+                }
+                private.locals.insert(iterator);
+                private.locations.insert(init);
+                (init, aggregate)
+            }
+            Rvalue::Use(operand, ..) => {
+                let converted = operand.place()?.as_local()?;
+                let (conversion, destination, input) = body
+                    .basic_blocks
+                    .iter_enumerated()
+                    .filter_map(|(block, data)| {
+                        let TerminatorKind::Call {
+                            func,
+                            args,
+                            destination,
+                            target: Some(destination_block),
+                            ..
+                        } = &data.rapx_terminator().kind
+                        else {
+                            return None;
+                        };
+                        let [input] = &args[..] else { return None };
+                        (destination.as_local() == Some(converted)
+                            && lang_api::matches(
+                                tcx,
+                                func.const_fn_def()?.0,
+                                LangItem::IntoIterIntoIter,
+                            ))
+                        .then_some((
+                            Location {
+                                block,
+                                statement_index: data.statements.len(),
+                            },
+                            *destination_block,
+                            input.node.place()?.as_local()?,
+                        ))
+                    })
+                    .exactly_one()
+                    .ok()?;
+                let (source, aggregate) = assignment(body, input)?;
+                if [source, conversion, init]
+                    .iter()
+                    .any(|loc| loc.block == header || region.blocks.contains(&loc.block.as_usize()))
+                    || !dominators.dominates(source.block, conversion.block)
+                    || !dominators.dominates(destination, init.block)
+                    || !dominators.dominates(conversion.block, init.block)
+                    || !dominators.dominates(init.block, header)
+                {
+                    return None;
+                }
+                for local in [iterator, converted, input] {
+                    if !private.locals.insert(local) || local.as_usize() <= body.arg_count {
+                        return None;
+                    }
+                }
+                private.locations.extend([source, conversion, init]);
+                (source, aggregate)
+            }
+            _ => return None,
+        };
         let Rvalue::Aggregate(kind, operands) = value else {
             return None;
         };
@@ -312,26 +353,6 @@ impl<'a, 'tcx> RangeIterator<'a, 'tcx> {
             return None;
         }
         let (start, end) = operands.iter().collect_tuple()?;
-        let dominators = body.basic_blocks.dominators();
-        let region = LoopRegion::new(graph, header)?;
-        if [source, conversion, init]
-            .iter()
-            .any(|loc| loc.block == header || region.blocks.contains(&loc.block.as_usize()))
-            || !dominators.is_reachable(header)
-            || !dominators.dominates(source.block, conversion.block)
-            || !dominators.dominates(destination, init.block)
-            || !dominators.dominates(conversion.block, init.block)
-            || !dominators.dominates(init.block, header)
-        {
-            return None;
-        }
-
-        for local in [iterator, converted, input] {
-            if !private.locals.insert(local) || local.as_usize() <= body.arg_count {
-                return None;
-            }
-        }
-        private.locations.extend([source, conversion, init]);
         // The body can execute arbitrary operations, but no other MIR operation
         // may observe or change the iterator or any of its temporary aliases.
         private.visit_body(body);

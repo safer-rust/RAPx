@@ -124,6 +124,43 @@ fn loop_invariant_init_operands() {
     assert_contain(proof, "Init | Proved");
     assert_not_contain(proof, "Init | Unknown");
     assert_contain(&output, "Assumed or unproved loop contracts: none");
+    assert_function_result(&output, "initialize_while", "SOUND");
+    let scalar = extract_block_after(&output, "function: initialize_while");
+    assert_contain(scalar, "symbolic loop induction");
+    assert_contain(scalar, "Init | Proved");
+    assert_function_result(&output, "initialize_range", "SOUND");
+    let range = extract_block_after(&output, "function: initialize_range");
+    assert_contain(range, "symbolic iterator induction");
+    assert_contain(range, "Init | Proved");
+    for function in [
+        "initialize_while_then_use",
+        "initialize_range_then_use",
+        "initialize_range_then_use_auto",
+        "initialize_range_manual",
+        "initialize_while_assign",
+        "initialize_range_manual_assign",
+    ] {
+        assert_successful_verdict(&output, function);
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "proved loop exit");
+        assert_contain(proof, "loop contract proof: SOUND");
+        if matches!(
+            function,
+            "initialize_range_manual" | "initialize_range_manual_assign"
+        ) {
+            assert_contain(proof, "symbolic iterator induction");
+        }
+        if !matches!(
+            function,
+            "initialize_range_then_use_auto"
+                | "initialize_range_manual"
+                | "initialize_while_assign"
+                | "initialize_range_manual_assign"
+        ) {
+            assert_contain(proof, "normal exit) Init(buf, u32,");
+        }
+        assert_not_contain(proof, "Init | Failed");
+    }
     let raw_write = extract_block_after(&output, "function: initialize_ptr_write");
     assert_contain(raw_write, "loop contract proof: SOUND");
     assert_contain(raw_write, "Init | Proved");
@@ -156,6 +193,40 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
         "initialize_negative",
         &["verify", "--mode", "targeted", "--array-length-limit", "2"],
     );
+    assert_function_result(&output, "early_break_while_then_use", "UNSOUND");
+    let broken_exit = extract_block_after(&output, "function: early_break_while_then_use");
+    assert_contain(broken_exit, "normal exit) Init(buf, u32,");
+    assert_contain(broken_exit, "Init | Failed");
+    assert_function_result(&output, "early_break_range", "UNKNOWN");
+    let broken_range = extract_block_after(&output, "function: early_break_range");
+    assert_contain(broken_range, "normal exit) Init(buf, u32,");
+    assert_contain(broken_range, "Init | Unknown");
+    assert_function_result(&output, "early_break_range_manual", "UNKNOWN");
+    let manual_break = extract_block_after(&output, "function: early_break_range_manual");
+    assert_contain(manual_break, "normal exit) Init(buf, u32,");
+    assert_contain(manual_break, "Init | Unknown");
+    assert_function_result(&output, "shorten_range_manual", "UNKNOWN");
+    let shortened = extract_block_after(&output, "function: shorten_range_manual");
+    assert_contain(shortened, "normal exit) Init(buf, u32,");
+    assert_contain(shortened, "Init | Unknown");
+    for function in [
+        "skip_while",
+        "write_other_while",
+        "first_only_while",
+        "memory_gate_while",
+        "skip_range",
+        "skip_range_manual",
+        "uninit_range_manual",
+        "unknown_value_range_manual",
+        "first_only_range",
+        "memory_gate_range",
+    ] {
+        assert_function_result(&output, function, "UNKNOWN");
+        assert_contain(
+            &output,
+            &format!("{function} (proof: UNKNOWN, assumed: no)"),
+        );
+    }
     for function in ["skip_first", "write_other"] {
         assert_function_result(&output, function, "UNKNOWN");
         let proof = extract_block_after(&output, &format!("function: {function}"));

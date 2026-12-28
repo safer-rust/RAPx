@@ -365,7 +365,7 @@ struct LoopScope<'a, 'tcx> {
     kind: LoopAnnotationKind,
 }
 
-impl LoopScope<'_, '_> {
+impl<'tcx> LoopScope<'_, 'tcx> {
     fn local(&self, name: &str) -> Result<Option<Local>, String> {
         let Self {
             body,
@@ -388,6 +388,20 @@ impl LoopScope<'_, '_> {
         }
         visible_local(body, scope, name)
     }
+
+    fn integer_field(&self, expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
+        let (field, ty) = place::parse_local_place(self.tcx, expr, |name| {
+            let id = self.local(name).ok().flatten()?;
+            Some((id, self.body.local_decls[id].ty))
+        })
+        .ok_or("cannot resolve integer field at the loop head")?;
+        if field.projections.contains(&ContractProjection::Deref) {
+            return Err("mem(x) is supported in NonOverlap loop invariants".into());
+        }
+        ty.is_integral()
+            .then_some(ContractExpr::Place(field))
+            .ok_or_else(|| "expected an integer field at the loop head".into())
+    }
 }
 
 impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
@@ -401,6 +415,9 @@ impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
             ..
         } = *self;
         let term = unparen(term);
+        if matches!(term, Expr::Field(_)) {
+            return self.integer_field(term);
+        }
         if !matches!(term, Expr::Path(_)) {
             return integer_literal(term);
         }
@@ -492,18 +509,7 @@ impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
     fn operand(&self, expr: &Expr) -> Result<ContractExpr<'tcx>, String> {
         let Self { tcx, body, .. } = *self;
         if matches!(expr, Expr::Field(_)) {
-            let (field, ty) = place::parse_local_place(tcx, expr, |name| {
-                let id = self.local(name).ok().flatten()?;
-                Some((id, body.local_decls[id].ty))
-            })
-            .ok_or("cannot resolve integer field at the loop head")?;
-            if field.projections.contains(&ContractProjection::Deref) {
-                return Err("mem(x) is supported in NonOverlap loop invariants".into());
-            }
-            return ty
-                .is_integral()
-                .then_some(ContractExpr::Place(field))
-                .ok_or_else(|| "expected an integer field at the loop head".into());
+            return self.integer_field(expr);
         }
         if let Expr::MethodCall(call) = expr
             && call.method == "len"

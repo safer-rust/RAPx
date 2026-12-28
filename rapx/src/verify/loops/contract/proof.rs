@@ -6,6 +6,7 @@ mod builder;
 mod cursors;
 mod element_cycle;
 mod field_bound;
+mod index_cursor;
 mod nested;
 pub(in crate::verify) use nested::prove_in_context;
 mod permutation;

@@ -3,6 +3,179 @@
 
 use std::mem::MaybeUninit;
 
+#[rapx::requires(Init(buf, u32, N))]
+unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let _ = buf;
+}
+
+#[rapx::verify]
+pub fn early_break_while_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    while i < N {
+        if i == 1 {
+            break;
+        }
+        buf[i].write(42);
+        i += 1;
+    }
+    unsafe { require_initialized(buf) };
+}
+
+#[rapx::verify]
+pub fn early_break_range<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    for i in 0..N {
+        if i == 1 {
+            break;
+        }
+        buf[i].write(42);
+    }
+}
+
+#[rapx::verify]
+pub fn skip_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    while let Some(i) = range.next() {
+        if i != 0 {
+            buf[i] = MaybeUninit::new(42);
+        }
+    }
+}
+
+#[rapx::verify]
+pub fn early_break_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    while let Some(i) = range.next() {
+        if i == 1 {
+            break;
+        }
+        buf[i].write(42);
+    }
+}
+
+#[rapx::verify]
+pub fn shorten_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    #[rapx::loops::ensures(Init(buf, u32, N))]
+    while let Some(i) = range.next() {
+        buf[i].write(42);
+        range.end = 0;
+    }
+}
+
+#[rapx::verify]
+pub fn uninit_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    while let Some(i) = range.next() {
+        buf[i] = MaybeUninit::uninit();
+    }
+}
+
+#[rapx::verify]
+pub fn unknown_value_range_manual<const N: usize>(
+    buf: &mut [MaybeUninit<u32>; N],
+    value: MaybeUninit<u32>,
+) {
+    let mut range = 0..N;
+    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    while let Some(i) = range.next() {
+        buf[i] = value;
+    }
+}
+
+#[rapx::verify]
+pub fn skip_while<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    while i < N {
+        if i != 0 {
+            buf[i].write(42);
+        }
+        i += 1;
+    }
+}
+
+#[rapx::verify]
+pub fn write_other_while<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut other = [MaybeUninit::<u32>::uninit(); N];
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    while i < N {
+        other[i].write(42);
+        i += 1;
+    }
+}
+
+#[rapx::verify]
+pub fn first_only_while<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut first = true;
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    while i < N {
+        if first {
+            buf[i].write(42);
+        }
+        first = false;
+        i += 1;
+    }
+}
+
+#[rapx::verify]
+pub fn memory_gate_while<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut gate = [0u8; N];
+    let mut i = 0;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    while i < N {
+        if i == 0 || gate[i - 1] == 0 {
+            buf[i].write(42);
+        }
+        gate[i] = 1;
+        i += 1;
+    }
+}
+
+#[rapx::verify]
+pub fn skip_range<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for i in 0..N {
+        if i != 0 {
+            buf[i].write(42);
+        }
+    }
+}
+
+#[rapx::verify]
+pub fn first_only_range<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut first = true;
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for i in 0..N {
+        if first {
+            buf[i].write(42);
+        }
+        first = false;
+    }
+}
+
+#[rapx::verify]
+pub fn memory_gate_range<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
+    let mut gate = [0u8; N];
+    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    for i in 0..N {
+        if i == 0 || gate[i - 1] == 0 {
+            buf[i].write(42);
+        }
+        gate[i] = 1;
+    }
+}
+
 #[rapx::verify]
 pub fn skip_first<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
