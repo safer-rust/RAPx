@@ -20,7 +20,7 @@ use crate::{
     verify::{
         checkpoint::CheckpointLocation,
         loops::contract::binding_is_live,
-        report::{CheckResult, PropertyCheckResult},
+        report::{CheckResult, ExitKind, Obligation, PropertyCheckResult},
         target::FunctionTarget,
     },
 };
@@ -114,7 +114,7 @@ pub(in crate::verify) fn preserved_exit_invariants<'tcx>(
                             block,
                         },
                         checkpoint_index: block.as_usize(),
-                        callee_name: format!("invariants({block:?})"),
+                        obligation: Obligation::Exit(ExitKind::Invariant),
                         path_desc: "shared slice invariant preserved by MIR effects".into(),
                         property: property.clone(),
                         result: CheckResult::ProvedByRule,

@@ -31,11 +31,7 @@ fn shared_owner_contracts() {
 
 #[test]
 fn vm_state_precision_01() {
-    let modes: [&[&str]; 2] = [
-        CMD_VERIFY_TARGETED,
-        &["verify", "--mode", "targeted", "--", "--release"],
-    ];
-    for mode in modes {
+    for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
         let output = run_with_args("verify_units/vm/vm_state_precision_01", mode);
         for function in ["boxed_zero_sound", "boxed_scalar_sound", "constant_big_sound", "maximum_constant_sound", "shifted_big_sound", "shifted_twice_big_sound", "literal_big_sound"] {
             assert_function_result(&output, function, "SOUND");
@@ -82,8 +78,7 @@ fn init_std_unsound_21() {
 
 #[test]
 fn validptr_unsound_11() {
-    let release = &["verify", "--mode", "targeted", "--", "--release"];
-    for mode in [CMD_VERIFY_TARGETED, release.as_slice()] {
+    for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
         let output = run_with_args("verify_units/validptr/validptr_unsound_11", mode);
         assert_function_result(&output, "input_drop_read", "UNSOUND");
         assert_contain(&output, "ValidPtr | Failed");
@@ -100,11 +95,7 @@ fn init_std_sound_09() {
 
 #[test]
 fn vm_numeric_semantics_01() {
-    let modes: [&[&str]; 2] = [
-        CMD_VERIFY_TARGETED,
-        &["verify", "--mode", "targeted", "--", "--release"],
-    ];
-    for mode in modes {
+    for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
         let output = run_with_args("verify_units/vm/vm_numeric_semantics_01", mode);
         assert_result_counts(&output, [23, 23, 0]);
         for case in [
@@ -146,11 +137,7 @@ fn vm_numeric_semantics_01() {
 
 #[test]
 fn vm_integer_domain_01() {
-    let modes: [&[&str]; 2] = [
-        CMD_VERIFY_TARGETED,
-        &["verify", "--mode", "targeted", "--", "--release"],
-    ];
-    for mode in modes {
+    for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
         let output = run_with_args("verify_units/vm/vm_integer_domain_01", mode);
         assert_result_counts(&output, [5, 2, 0]);
         for case in [

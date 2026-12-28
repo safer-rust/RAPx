@@ -315,7 +315,8 @@ pub(crate) struct SliceCursor {
     pub(crate) borrowed_slice: bool,
     stride: Option<u64>,
     count: Option<usize>,
-    fields: Vec<usize>,
+    start_path: Vec<usize>,
+    end_path: Vec<usize>,
     stable_fields: Vec<Vec<usize>>,
     checked_call_depth: usize,
 }
@@ -356,9 +357,9 @@ impl SliceCursor {
         let mut stable_fields = Vec::new();
         let mut checked_call_depth = 0;
         let mut seen = FxHashSet::default();
-        loop {
-            if iterator_endpoints(iter).is_some() {
-                break;
+        let (start, end) = loop {
+            if let Some(endpoints) = iterator_endpoints(iter) {
+                break endpoints;
             }
             if !seen.insert(iter) {
                 return None;
@@ -389,13 +390,12 @@ impl SliceCursor {
             iter = inner_ty;
             fields.push(index);
             custom_wrapper = true;
-        }
+        };
         let TyKind::Adt(def, args) = iter.kind() else {
             return None;
         };
         let elem = args.types().next()?;
         let owned = type_ids::is_std_vec_into_iter(def.did());
-        iterator_endpoints(iter)?;
         if custom_wrapper && owned {
             return None;
         }
@@ -413,13 +413,18 @@ impl SliceCursor {
         {
             return None;
         }
+        let mut start_path = fields.clone();
+        let mut end_path = fields;
+        start_path.push(start);
+        end_path.push(end);
         Some(Self {
             local,
             custom_wrapper,
             borrowed_slice: !owned,
             stride,
             count,
-            fields,
+            start_path,
+            end_path,
             stable_fields,
             checked_call_depth,
         })
@@ -523,8 +528,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<CursorStorage> {
         if self.cursor_is_zero_sized(cursor) {
             let storage = self.zst_cursor_state(cursor)?;
-            let (_, end_path) = self.cursor_field_paths(cursor)?;
-            let ty = self.field_value(cursor.local, &end_path)?.ty;
+            let ty = self.field_value(cursor.local, &cursor.end_path)?.ty;
             let remaining = self.fresh_integer_input("iterator_remaining", self.tcx.types.usize);
             self.push_path_constraint(remaining.le(&storage.end));
             // ZST iteration leaves the aligned pointer fixed and changes the
@@ -532,19 +536,16 @@ impl<'tcx> VmExecutor<'tcx> {
             // uses an integer representative for this wrapping distance.
             let mut end = VmValue::new(&storage.start + remaining, ty);
             end.facts.init = true;
-            self.write_local_path(cursor.local, end_path, end);
+            self.write_local_path(cursor.local, cursor.end_path.clone(), end);
             return Some(storage);
         }
+        if let Some(count) = cursor.count
+            && !self.path_implies(&self.field_value(cursor.local, &[count])?.z3_term.eq(0))
+        {
+            return None;
+        }
         if cursor.stride.is_none() {
-            if cursor.count.is_some_and(|count| {
-                !self
-                    .field_value(cursor.local, &[count])
-                    .is_some_and(|v| self.path_implies(&v.z3_term.eq(0)))
-            }) {
-                return None;
-            }
             let (storage, stride, mut ptr) = self.symbolic_cursor_state(cursor)?;
-            let (path, _) = self.cursor_field_paths(cursor)?;
             let index = self.fresh_integer_input("iterator_index", self.tcx.types.usize);
             self.push_path_constraint(index.le(&storage.end - &storage.start));
             let displacement = &index * &stride;
@@ -556,7 +557,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 index: &storage.start + &index,
                 stride,
             });
-            self.write_local_path(cursor.local, path, ptr);
+            self.write_local_path(cursor.local, cursor.start_path.clone(), ptr);
             if let Some(count) = cursor.count {
                 self.set_field_value(
                     cursor.local,
@@ -568,12 +569,8 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let (alloc, start, end, ptr) = self.slice_cursor_span(cursor)?;
         let bytes = &end - &start;
-        let ty = self.frame_body().local_decls[cursor.local].ty;
-        let owned = ty
-            .ty_adt_def()
-            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()));
         if self.alloc(alloc).has_unbounded_size()
-            && !(owned && self.has_bounded_range(alloc, &ptr.z3_term, &bytes))
+            && (cursor.borrowed_slice || !self.has_bounded_range(alloc, &ptr.z3_term, &bytes))
         {
             return None;
         }
@@ -582,11 +579,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if !self.path_implies(&ptr.provenance.as_ref()?.offset.rem(&stride).eq(0)) {
             return None;
         }
-        if cursor.count.is_some_and(|count| {
-            !self
-                .field_value(cursor.local, &[count])
-                .is_some_and(|value| self.path_implies(&value.z3_term.eq(0)))
-        }) || !self.path_implies(
+        if !self.path_implies(
             &(start.ge(0)
                 & start.le(&end)
                 & end.le(self.allocation_size(alloc))
@@ -607,8 +600,7 @@ impl<'tcx> VmExecutor<'tcx> {
             index: actual_index,
             stride,
         });
-        let (path, _) = self.cursor_field_paths(cursor)?;
-        self.set_field_value(cursor.local, path, ptr);
+        self.set_field_value(cursor.local, cursor.start_path.clone(), ptr);
         if let Some(count) = cursor.count {
             self.set_field_value(
                 cursor.local,
@@ -684,8 +676,7 @@ impl<'tcx> VmExecutor<'tcx> {
         cursor: &SliceCursor,
     ) -> Option<(CursorStorage, Int, VmValue<'tcx>)> {
         let (alloc, start_offset, end_offset, ptr) = self.slice_cursor_span(cursor)?;
-        let (_, end_path) = self.cursor_field_paths(cursor)?;
-        let end = self.field_value(cursor.local, &end_path)?;
+        let end = self.field_value(cursor.local, &cursor.end_path)?;
         let ptr_prov = ptr.provenance.as_ref()?;
         let end_prov = end.provenance.as_ref()?;
         let Some(OffsetKind::Element {
@@ -712,11 +703,7 @@ impl<'tcx> VmExecutor<'tcx> {
         // Vec iteration uses the recorded initialized byte range. For a shared
         // slice, relate both cursor offsets to the original allocation, even
         // when the iterator was created from a borrowed prefix.
-        let owned = self.frame_body().local_decls[cursor.local]
-            .ty
-            .ty_adt_def()
-            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()));
-        let bounded = if owned {
+        let bounded = if !cursor.borrowed_slice {
             ptr_prov.alloc_id == alloc
                 && end_prov.alloc_id == alloc
                 && self.has_bounded_range(alloc, &ptr.z3_term, &bytes)
@@ -745,8 +732,7 @@ impl<'tcx> VmExecutor<'tcx> {
     // For a ZST cursor, keep the fixed pointer and the bound on remaining
     // elements in place of its start and end byte offsets.
     fn zst_cursor_state(&self, cursor: &SliceCursor) -> Option<CursorStorage> {
-        let (path, _) = self.cursor_field_paths(cursor)?;
-        let ptr = self.field_value(cursor.local, &path)?;
+        let ptr = self.field_value(cursor.local, &cursor.start_path)?;
         let alloc = self.root_alloc(ptr.provenance_alloc_id()?);
         if self.allocation_is_dead(alloc) {
             return None;
@@ -762,9 +748,8 @@ impl<'tcx> VmExecutor<'tcx> {
         &self,
         cursor: &SliceCursor,
     ) -> Option<(AllocId, Int, Int, &VmValue<'tcx>)> {
-        let (start_path, end_path) = self.cursor_field_paths(cursor)?;
-        let start = self.field_value(cursor.local, &start_path)?;
-        let end = self.field_value(cursor.local, &end_path)?;
+        let start = self.field_value(cursor.local, &cursor.start_path)?;
+        let end = self.field_value(cursor.local, &cursor.end_path)?;
         let start_prov = start.provenance.as_ref()?;
         let end_prov = end.provenance.as_ref()?;
         let (alloc, start_offset) = self.storage_location(start_prov.alloc_id, &start_prov.offset);
@@ -775,16 +760,5 @@ impl<'tcx> VmExecutor<'tcx> {
             end_offset,
             start,
         ))
-    }
-
-    fn cursor_field_paths(&self, cursor: &SliceCursor) -> Option<(Vec<usize>, Vec<usize>)> {
-        let root = self.frame_body().local_decls[cursor.local].ty;
-        let ty = mir_utils::projected_field_ty(self.tcx, root, &cursor.fields)?;
-        let (start_index, end_index) = iterator_endpoints(ty)?;
-        let mut start = cursor.fields.clone();
-        let mut end = cursor.fields.clone();
-        start.push(start_index);
-        end.push(end_index);
-        Some((start, end))
     }
 }

@@ -16,10 +16,7 @@ use crate::{
     },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{ContractExpr, Property, PropertyArg, PropertyKind},
-    def_ids::{
-        lang_api::{self, LangItem},
-        type_ids,
-    },
+    def_ids::lang_api::{self, LangItem},
     util::{mir_utils, resolve},
     vm::SliceCursor,
 };
@@ -302,11 +299,7 @@ impl CursorLoop {
         }
         // Finishing an owning cursor can drop its remaining elements and
         // deallocate the Vec buffer. The slice exit summary models neither.
-        if body.local_decls[self.cursor.local]
-            .ty
-            .ty_adt_def()
-            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()))
-        {
+        if !self.cursor.borrowed_slice {
             return None;
         }
         let mut havoc = self.locals.clone();

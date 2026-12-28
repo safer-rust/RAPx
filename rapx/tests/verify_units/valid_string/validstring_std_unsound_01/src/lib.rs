@@ -4,6 +4,7 @@
 
 // UNSOUND: the byte string literal is not valid UTF-8 (0xFF / 0xFE are invalid
 // lead bytes).
+#[allow(invalid_from_utf8_unchecked)] // Exercise RAPx on this deliberately invalid literal.
 #[rapx::verify]
 pub fn unsound_invalid_utf8_literal() -> usize {
     let s = unsafe { std::str::from_utf8_unchecked(b"\xFF\xFE") };

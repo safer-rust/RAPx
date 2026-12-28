@@ -35,6 +35,26 @@ impl VerificationLimits {
 
 pub(crate) use crate::proof::result::{CheckResult, Soundness, UnknownReason};
 
+/// The two exit checks apply different preservation and liveness rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ExitKind {
+    Invariant,
+    Postcondition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Obligation {
+    Checkpoint(String),
+    Exit(ExitKind),
+    Loop(LoopContract),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum LoopContract {
+    Annotation(String),
+    Clause { phase: &'static str, clause: String },
+}
+
 /// Result for one property on a path to a checkpoint or function exit.
 #[derive(Clone, Debug)]
 pub(crate) struct PropertyCheckResult<'tcx> {
@@ -48,6 +68,5 @@ pub(crate) struct PropertyCheckResult<'tcx> {
     pub result: CheckResult,
     /// Human-readable path description.
     pub path_desc: String,
-    /// Callee name or synthetic obligation label.
-    pub callee_name: String,
+    pub(super) obligation: Obligation,
 }

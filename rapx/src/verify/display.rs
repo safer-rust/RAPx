@@ -14,8 +14,12 @@ use crate::compat::FxHashMap;
 use crate::contract::{ContractKind, Property, PropertyKind};
 
 use super::{
-    checkpoint::CheckpointLocation,
-    report::{CheckResult, PropertyCheckResult, Soundness, UnknownReason, VerificationLimits},
+    FunctionResults,
+    report::{
+        CheckResult, ExitKind, LoopContract, Obligation, PropertyCheckResult, Soundness,
+        UnknownReason,
+    },
+    verdict::{Assessment, FunctionVerdict, Verdict},
 };
 
 type CountEntry = (
@@ -152,87 +156,64 @@ pub(crate) fn dedup_compound_props<'a, 'tcx>(
     out
 }
 
-/// Print checkpoint results and return the non-optional failed and unknown counts.
-pub(crate) fn emit_results_counts_and_checkpoints<'tcx>(
-    all_results: &[PropertyCheckResult<'tcx>],
-) -> (usize, usize) {
-    let failed = all_results
-        .iter()
-        .filter(|r| {
-            r.property.contract_kind() != ContractKind::Option_ && r.result == CheckResult::Failed
-        })
-        .count();
-    let unknown = all_results
-        .iter()
-        .filter(|r| {
-            r.property.contract_kind() != ContractKind::Option_
-                && matches!(r.result, CheckResult::Unknown(_))
-        })
-        .count();
-
-    let mut groups: IndexMap<(usize, CheckpointLocation, String), Vec<&PropertyCheckResult<'_>>> =
-        IndexMap::new();
-    for r in all_results {
-        groups
-            .entry((r.checkpoint_index, r.checkpoint, r.callee_name.clone()))
-            .or_default()
-            .push(r);
-    }
-
-    let exit_sections = [
-        ("invariants(", "invariants"),
-        ("postconditions(", "postconditions"),
-        ("loop contracts(", "loop contracts"),
-    ];
-    let checkpoint_groups: Vec<_> = groups
-        .iter()
-        .filter(|((_, _, name), _)| {
-            !exit_sections
-                .iter()
-                .any(|(prefix, _)| name.starts_with(prefix))
-        })
-        .collect();
-
-    if !checkpoint_groups.is_empty() {
-        rap_info!("  --- unsafe checkpoints ---");
-        for ((index, checkpoint, callee_name), results) in &checkpoint_groups {
-            rap_info!(
-                "      unsafe checkpoint: bb{} -> {callee_name} (#{index})",
-                checkpoint.block.as_usize(),
-            );
-            emit_property_rows(results);
+impl LoopContract {
+    fn label(&self, block: rustc_middle::mir::BasicBlock) -> String {
+        match self {
+            Self::Annotation(kind) => format!("({kind} annotation)"),
+            Self::Clause { phase: "", clause } => format!("({block:?}) {clause}"),
+            Self::Clause { phase, clause } => format!("({block:?}, {phase}) {clause}"),
         }
     }
+}
 
-    for (prefix, title) in exit_sections {
-        let exit_groups: Vec<_> = groups
-            .iter()
-            .filter(|((_, _, name), _)| name.starts_with(prefix))
-            .collect();
-        if exit_groups.is_empty() {
+fn emit_checkpoints(results: &[PropertyCheckResult<'_>]) {
+    let mut checkpoints = IndexMap::new();
+    let mut invariants = IndexMap::new();
+    let mut postconditions = IndexMap::new();
+    let mut loops = IndexMap::new();
+    for row in results {
+        let group = match &row.obligation {
+            Obligation::Checkpoint(_) => &mut checkpoints,
+            Obligation::Exit(ExitKind::Invariant) => &mut invariants,
+            Obligation::Exit(ExitKind::Postcondition) => &mut postconditions,
+            Obligation::Loop(_) => &mut loops,
+        };
+        group
+            .entry((row.checkpoint_index, row.checkpoint, &row.obligation))
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    for (title, groups) in [
+        ("unsafe checkpoints", checkpoints),
+        ("invariants", invariants),
+        ("postconditions", postconditions),
+        ("loop contracts", loops),
+    ] {
+        if groups.is_empty() {
             continue;
         }
         rap_info!("  --- {title} ---");
-        for ((_, checkpoint, name), results) in exit_groups {
-            if prefix == "loop contracts(" {
-                if let Some(contract) =
-                    name.strip_prefix(&format!("{prefix}{:?}) ", checkpoint.block))
-                {
-                    rap_info!("      {contract} at {:?}", checkpoint.block);
-                    for row in results {
+        for ((index, checkpoint, obligation), rows) in groups {
+            let block = checkpoint.block;
+            match obligation {
+                Obligation::Checkpoint(name) => {
+                    rap_info!("      unsafe checkpoint: {block:?} -> {name} (#{index})")
+                }
+                Obligation::Exit(_) => rap_info!("      checkpoint {block:?}:"),
+                Obligation::Loop(LoopContract::Clause { phase: "", clause }) => {
+                    rap_info!("      {clause} at {block:?}");
+                    for row in rows {
                         rap_info!("        {:<11} | {}", row.path_desc, row.result.label());
                     }
                     continue;
                 }
-                rap_info!("      {name}");
-            } else {
-                rap_info!("      checkpoint bb{}:", checkpoint.block.as_usize());
+                Obligation::Loop(contract) => {
+                    rap_info!("      loop contracts{}", contract.label(block))
+                }
             }
-            emit_property_rows(results);
+            emit_property_rows(&rows);
         }
     }
-
-    (failed, unknown)
 }
 
 /// One entry per reported target, after merging generic and concrete attempts.
@@ -284,47 +265,56 @@ impl VerificationSummary {
 }
 
 /// Print one function's heading and verification results.
-pub(super) fn emit_verify_summary<'tcx>(
+pub(super) fn emit_verify_summary(
     target_path: &str,
-    all_results: &[PropertyCheckResult<'tcx>],
-    generic_failures: &[PropertyCheckResult<'tcx>],
-    limits: VerificationLimits,
+    results: &FunctionResults<'_>,
+    verdict: FunctionVerdict,
     summary: &mut VerificationSummary,
 ) {
     rap_info!("============================================================");
     rap_info!("[rapx::verify] function: {target_path}");
     rap_info!("============================================================");
-    if !generic_failures.is_empty() {
-        rap_warn!("  --- failures recorded before the generic attempt timed out ---");
-        rap_warn!("  These findings are unconfirmed for concrete instances.");
-        emit_results_counts_and_checkpoints(generic_failures);
+    match verdict {
+        FunctionVerdict::MissingContract => {
+            summary.unknown += 1;
+            rap_warn!("  result: UNKNOWN (missing target safety contract)");
+        }
+        FunctionVerdict::NoProperties => {
+            summary.sound += 1;
+            rap_info!("  result: SOUND (no properties to check)");
+        }
+        FunctionVerdict::Checked(assessment) => {
+            if !results.generic_failures.is_empty() {
+                rap_warn!("  --- failures recorded before the generic attempt timed out ---");
+                rap_warn!("  These findings are unconfirmed for concrete instances.");
+                emit_checkpoints(&results.generic_failures);
+            }
+            emit_results_and_verdict(target_path, &results.results, assessment, summary);
+        }
     }
-    emit_results_and_verdict(target_path, all_results, limits, summary);
     rap_info!("");
 }
 
-/// Print checkpoint results, the overall verdict, and any unknown diagnostics.
-pub(super) fn emit_results_and_verdict<'tcx>(
+pub(super) fn emit_results_and_verdict(
     target_path: &str,
-    all_results: &[PropertyCheckResult<'tcx>],
-    limits: VerificationLimits,
+    all_results: &[PropertyCheckResult<'_>],
+    assessment: Assessment,
     summary: &mut VerificationSummary,
 ) {
-    let (failed, mut unknown) = emit_results_counts_and_checkpoints(all_results);
-    let mut loop_results = 0;
-    let mut loop_unknown = 0;
-    let mut loop_failed = false;
+    emit_checkpoints(all_results);
+    let limits = assessment.limits;
     let mut unproved = IndexMap::new();
     for result in all_results {
-        let Some(contract) = result.callee_name.strip_prefix("loop contracts(") else {
+        let Obligation::Loop(contract) = &result.obligation else {
             continue;
         };
-        loop_results += 1;
-        if result.property.contract_kind() == ContractKind::Option_ || result.result.is_proved() {
+        if result
+            .required_soundness()
+            .is_none_or(|status| status == Soundness::Sound)
+        {
             continue;
         }
-        loop_unknown += usize::from(matches!(result.result, CheckResult::Unknown(_)));
-        loop_failed |= result.result == CheckResult::Failed;
+        let contract = contract.label(result.checkpoint.block);
         let label = if let CheckResult::Unknown(UnknownReason::UnsupportedEffect(details)) =
             &result.result
             && !details.is_empty()
@@ -335,19 +325,13 @@ pub(super) fn emit_results_and_verdict<'tcx>(
         };
         *unproved.entry((contract, label)).or_insert(0usize) += 1;
     }
-    let loop_proof = if loop_failed {
-        "UNSOUND"
-    } else if loop_unknown > 0 {
-        "UNKNOWN"
-    } else if loop_results > 0 {
-        "SOUND"
-    } else {
-        "not reported"
+    let loop_proof = match assessment.loop_proof {
+        Some(Soundness::Failed) => "UNSOUND",
+        Some(Soundness::Unknown) => "UNKNOWN",
+        Some(Soundness::Sound) => "SOUND",
+        None => "not reported",
     };
-    if loop_results > 0 && loop_results < all_results.len() {
-        // An inconclusive proof is separate from the mixed safety verdict.
-        // A demonstrated contract violation still fails the function.
-        unknown -= loop_unknown;
+    if assessment.mixed {
         if unproved.is_empty() {
             rap_info!("  loop contract proof: {loop_proof}");
         } else {
@@ -370,54 +354,64 @@ pub(super) fn emit_results_and_verdict<'tcx>(
             } else {
                 String::new()
             };
-            summary
-                .loops
-                .push(format!("  ({contract}: {reason}{times}"));
+            summary.loops.push(format!("  {contract}: {reason}{times}"));
         }
     }
     summary.timed_out += usize::from(limits.timed_out);
-    if limits.timed_out && failed == 0 {
-        summary.unknown += 1;
-        rap_warn!("  result: UNKNOWN (target timeout, {unknown} unproved)");
-    } else if failed == 0 && unknown == 0 {
-        let mut labels = Vec::new();
-        if limits.loop_bounded {
-            labels.push("loop bound");
-        } else if limits.path_limited {
-            labels.push("path limit");
-        }
-        if limits.mono_limited {
-            labels.push("mono limit");
-        }
-        if limits.array_length_limited {
-            labels.push("array length limit");
-        }
-        if limits.assumed_loop_contract {
-            labels.push("assumed loop contract");
-        }
-        if labels.is_empty() {
+    match assessment.verdict {
+        Verdict::Sound => {
             summary.sound += 1;
             rap_info!(green, "  result: SOUND");
-        } else {
+        }
+        Verdict::LikelySound => {
+            let mut labels = Vec::new();
+            if limits.loop_bounded {
+                labels.push("loop bound");
+            } else if limits.path_limited {
+                labels.push("path limit");
+            }
+            if limits.mono_limited {
+                labels.push("mono limit");
+            }
+            if limits.array_length_limited {
+                labels.push("array length limit");
+            }
+            if limits.assumed_loop_contract {
+                labels.push("assumed loop contract");
+            }
             let limits = labels.join(", ");
             summary.limited.push(format!("{target_path} ({limits})"));
             rap_warn!("  result: LIKELY SOUND (with {limits})");
         }
-    } else if failed > 0 {
-        summary.unsound += 1;
-        rap_warn!("  result: UNSOUND ({failed} failed, {unknown} unknown)");
-        if limits.timed_out {
-            rap_warn!("  verification incomplete: target timeout");
+        Verdict::Unsound { failed, unknown } => {
+            summary.unsound += 1;
+            rap_warn!("  result: UNSOUND ({failed} failed, {unknown} unknown)");
+            if limits.timed_out {
+                rap_warn!("  verification incomplete: target timeout");
+            }
         }
-    } else {
-        summary.unknown += 1;
-        rap_warn!("  result: UNKNOWN ({unknown} unproved)");
+        Verdict::Unknown { unproved } => {
+            summary.unknown += 1;
+            if limits.timed_out {
+                rap_warn!("  result: UNKNOWN (target timeout, {unproved} unproved)");
+            } else {
+                rap_warn!("  result: UNKNOWN ({unproved} unproved)");
+            }
+        }
     }
 
     let mut unsupported = Vec::new();
+    let mut categories = std::collections::BTreeMap::<&str, usize>::new();
     for item in all_results {
         if let CheckResult::Unknown(reason) = &item.result {
             reason.unsupported_details(&mut unsupported);
+            let mut item_categories = Vec::new();
+            reason.categories(&mut item_categories);
+            item_categories.sort_unstable();
+            item_categories.dedup();
+            for category in item_categories {
+                *categories.entry(category).or_default() += 1;
+            }
         }
     }
     unsupported.sort();
@@ -426,18 +420,6 @@ pub(super) fn emit_results_and_verdict<'tcx>(
         rap_info!("  unsupported operations:");
         for detail in unsupported {
             rap_info!("    - {detail}");
-        }
-    }
-    let mut categories = std::collections::BTreeMap::<&str, usize>::new();
-    for item in all_results {
-        if let CheckResult::Unknown(reason) = &item.result {
-            let mut item_categories = Vec::new();
-            reason.categories(&mut item_categories);
-            item_categories.sort_unstable();
-            item_categories.dedup();
-            for category in item_categories {
-                *categories.entry(category).or_default() += 1;
-            }
         }
     }
     if !categories.is_empty() {
@@ -462,8 +444,8 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
     for (path_desc, props) in &path_groups {
         let verdict = props
             .iter()
-            .filter(|r| r.property.contract_kind() != ContractKind::Option_)
-            .fold(Soundness::Sound, |acc, r| acc.join(r.result.soundness()));
+            .filter_map(|r| r.required_soundness())
+            .fold(Soundness::Sound, Soundness::join);
         rap_info!("        path {path_desc} | {}:", verdict.label());
         let mut counts: Vec<CountEntry> = Vec::new();
         for r in props.iter() {

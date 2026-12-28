@@ -1,5 +1,3 @@
-const LOOP_VERIFY_TARGETED: &[&str] = &["verify", "--mode", "targeted"];
-
 fn loop_fixture(case: &str) -> String {
     format!("verify_units/loop_annotations/{case}")
 }
@@ -9,27 +7,22 @@ fn run_loop_case(case: &str, args: &[&str]) -> String {
 }
 
 // Share reports only within this test process and the same verification mode.
-use std::sync::LazyLock;
-
 static INITIALIZE: LazyLock<String> =
-    LazyLock::new(|| run_loop_case("initialize", LOOP_VERIFY_TARGETED));
+    LazyLock::new(|| run_loop_case("initialize", CMD_VERIFY_STANDARD));
 static FULL_SLICE: LazyLock<String> =
-    LazyLock::new(|| run_loop_case("full_slice", LOOP_VERIFY_TARGETED));
-static EXACT_LOOP_EXIT: LazyLock<String> =
-    LazyLock::new(|| run_loop_case("exact_loop_exit", LOOP_VERIFY_TARGETED));
-const LOOP_RELEASE: &[&str] = &["verify", "--mode", "targeted", "--", "--release"];
-static EXACT_LOOP_EXIT_RELEASE: LazyLock<String> =
-    LazyLock::new(|| run_loop_case("exact_loop_exit", LOOP_RELEASE));
-static LOOP_PATH_DIAGNOSTICS: LazyLock<String> = LazyLock::new(|| {
-    run_with_log(&loop_fixture("exact_loop_exit"), LOOP_RELEASE, Some("verify::path:DEBUG"))
+    LazyLock::new(|| run_loop_case("full_slice", CMD_VERIFY_STANDARD));
+// Path diagnostics include the normal report used by the verdict assertions.
+static EXACT_LOOP_EXIT: LazyLock<String> = LazyLock::new(|| {
+    run_with_log(
+        &loop_fixture("exact_loop_exit"),
+        CMD_VERIFY_STANDARD,
+        Some("verify::path:DEBUG"),
+    )
 });
 
 #[test]
 fn loop_reference_array_return() {
-    let output = run_loop_case(
-        "reference_array_return",
-        &["verify", "--mode", "targeted", "--", "--release"],
-    );
+    let output = run_loop_case("reference_array_return", CMD_VERIFY_STANDARD);
     assert_contain(
         &output,
         "Targets: 9, SOUND: 6, LIKELY SOUND: 0, UNSOUND: 3, UNKNOWN: 0",
@@ -184,7 +177,7 @@ fn loop_invariant_init_operands() {
 
 #[test]
 fn loop_induction_survives_unrecognized_neighbor() {
-    let output = run_loop_case("multi_loop_fallback", LOOP_VERIFY_TARGETED);
+    let output = run_loop_case("multi_loop_fallback", CMD_VERIFY_STANDARD);
     let proof = extract_block_after(&output, "function: initialize_then_count");
     assert_contain(proof, "loop contract proof: UNKNOWN");
     assert_contain(proof, "symbolic iterator induction");
@@ -291,11 +284,11 @@ fn assert_proved_init_summary(output: &str, function: &str, verdict: &str) {
 
 #[test]
 fn loop_inferred_init_summary() {
-    let buffer = run_loop_case("full_buffer", LOOP_VERIFY_TARGETED);
+    let buffer = run_loop_case("full_buffer", CMD_VERIFY_STANDARD);
     assert_proved_init_summary(&buffer, "full_buffer", "SOUND");
 
     let function = "overwritten_after_summary";
-    let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
+    let output = run_loop_case(function, CMD_VERIFY_STANDARD);
     let partial = extract_block_after(&output, &format!("function: {function}"));
     assert_contain(partial, "proved loop exit");
     assert_contain(partial, "Init | Unknown");
@@ -350,7 +343,7 @@ fn loop_invariant_iterator_forwarding() {
 #[test]
 fn loop_invariant_init_summary() {
     let overwrite = "read_after_previous_overwrite";
-    let output = run_loop_case(overwrite, LOOP_VERIFY_TARGETED);
+    let output = run_loop_case(overwrite, CMD_VERIFY_STANDARD);
     assert_function_result(&output, overwrite, "UNKNOWN");
     let proof = extract_block_after(&output, &format!("function: {overwrite}"));
     assert_contain(proof, "assumed invariant");
@@ -361,7 +354,7 @@ fn loop_invariant_init_summary() {
     );
     assert_contain(&output, "Init(buf, u32, 3): Unknown");
 
-    let output = run_loop_case("rebound_buffer", LOOP_VERIFY_TARGETED);
+    let output = run_loop_case("rebound_buffer", CMD_VERIFY_STANDARD);
     let rebound = extract_block_after(&output, "function: rebound_buffer");
     assert_not_contain(rebound, "assumed invariant");
     assert_contain(rebound, "Init |");
@@ -373,7 +366,7 @@ fn loop_inferred_facts_on_break_exits() {
         ("multi_exit_condition_or_break", "condition_or_break"),
         ("two_breaks", "two_breaks"),
     ] {
-        let output = run_loop_case(case, LOOP_VERIFY_TARGETED);
+        let output = run_loop_case(case, CMD_VERIFY_STANDARD);
         assert_function_result(&output, function, "SOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "proved loop exit");
@@ -439,7 +432,7 @@ fn verify_independent_loop_contracts() {
 #[test]
 fn verify_loop_init_contracts() {
     for function in ["extend_caller_prefix", "read_then_append"] {
-        let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
+        let output = run_loop_case(function, CMD_VERIFY_STANDARD);
         assert_function_result(&output, function, "SOUND");
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "loop contract proof: SOUND");
@@ -463,7 +456,7 @@ fn verify_loop_init_contracts() {
     }
 
     for function in ["skip_write", "overwrite_prefix"] {
-        let output = run_loop_case(function, LOOP_VERIFY_TARGETED);
+        let output = run_loop_case(function, CMD_VERIFY_STANDARD);
         assert_function_result(&output, function, "LIKELY SOUND (with loop bound)");
         assert_contain(&output, "loop contract proof: UNKNOWN");
         assert_contain(
@@ -473,7 +466,7 @@ fn verify_loop_init_contracts() {
     }
 
     let reading = "read_at_prefix_end";
-    let output = run_loop_case(reading, LOOP_VERIFY_TARGETED);
+    let output = run_loop_case(reading, CMD_VERIFY_STANDARD);
     assert_function_result(&output, reading, "UNKNOWN");
     let proof = extract_block_after(&output, &format!("function: {reading}"));
     assert_contain(proof, "loop read is not covered by the initialized prefix");
@@ -483,7 +476,7 @@ fn verify_loop_init_contracts() {
 
 #[test]
 fn loop_disjoint_indices_symbolic_return() {
-    let output = run_loop_case("get_disjoint_unchecked_mut", LOOP_VERIFY_TARGETED);
+    let output = run_loop_case("get_disjoint_unchecked_mut", CMD_VERIFY_STANDARD);
     assert_contain(&output, "Collected 1 function targets");
     assert_contain(&output, "[1/1] Verifying get_disjoint_unchecked_mut");
     assert_function_result(&output, "get_disjoint_unchecked_mut", "SOUND");
@@ -599,7 +592,7 @@ fn loop_invariant_runtime_range_bound() {
 
 #[test]
 fn loop_proves_requested_chunk_exchange_from_mir() {
-    let output = EXACT_LOOP_EXIT_RELEASE.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     let copied = extract_block_after(output, "function: copied_chunks");
     assert_contain(copied, "mem equality | Proved");
     let false_entry = extract_block_after(output, "function: false_entry");
@@ -669,7 +662,7 @@ fn loop_checks_marked_break_exits_separately() {
 
 #[test]
 fn loop_exit_effect_with_auto_repeat() {
-    let output = run_loop_case("delayed_loop_write", LOOP_VERIFY_TARGETED);
+    let output = run_loop_case("delayed_loop_write", CMD_VERIFY_STANDARD);
     assert_function_result(&output, "delayed_loop_write", "UNKNOWN");
     let delayed = extract_block_after(&output, "function: delayed_loop_write");
     assert_contain(delayed, "proved loop exit");
@@ -689,14 +682,14 @@ fn loop_exit_effect_with_auto_repeat() {
         ("check_inside_loop", "LIKELY SOUND (with loop bound)"),
         ("check_before_loop_effect", "SOUND"),
     ] {
-        let output = run_loop_case(name, LOOP_VERIFY_TARGETED);
+        let output = run_loop_case(name, CMD_VERIFY_STANDARD);
         assert_function_result(&output, name, verdict);
         let block = extract_block_after(&output, &format!("function: {name}"));
         assert_contain(block, "proved invariant");
         assert_contain(block, "ValidNum | Proved");
     }
 
-    let output = run_loop_case("loop_effect_before_check", LOOP_VERIFY_TARGETED);
+    let output = run_loop_case("loop_effect_before_check", CMD_VERIFY_STANDARD);
     let effect_before_check = extract_block_after(&output, "function: loop_effect_before_check");
     assert_not_contain(effect_before_check, "assumed invariant");
     assert_contain(effect_before_check, "ValidNum | Failed");
@@ -704,7 +697,7 @@ fn loop_exit_effect_with_auto_repeat() {
 
 #[test]
 fn loop_slice_permutation_preserves_initialization_only() {
-    let output = EXACT_LOOP_EXIT_RELEASE.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     for name in ["permute_prefixes", "permute_three"] {
         assert_function_result(output, name, "SOUND");
         let proof = extract_block_after(output, &format!("function: {name}"));
@@ -723,7 +716,7 @@ fn loop_slice_permutation_preserves_initialization_only() {
 
 #[test]
 fn loop_cursor_copy_and_enclosing_block() {
-    let output = EXACT_LOOP_EXIT_RELEASE.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     // The cursors start equal. The checkpoint becomes reachable only after
     // a backedge, when the old temporary must no longer constrain read.
     let cursor = extract_block_after(output, "function: cursor_after_backedge");
@@ -737,7 +730,7 @@ fn loop_cursor_copy_and_enclosing_block() {
 
 #[test]
 fn mutable_slice_iteration_checks_all_borrows() {
-    let output = EXACT_LOOP_EXIT_RELEASE.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     assert_function_result(output, "compact_by", "SOUND");
     let proof = extract_block_after(output, "function: compact_by");
     assert_eq!(proof.matches("unsafe checkpoint:").count(), 7, "{proof}");
@@ -771,7 +764,7 @@ fn mutable_slice_iteration_checks_all_borrows() {
 
 #[test]
 fn loop_nested_scalar_induction() {
-    let output = EXACT_LOOP_EXIT_RELEASE.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     let valid = extract_block_after(output, "function: nested_scalar_bounds");
     assert_contain(valid, "scalar induction");
     assert_function_result(output, "nested_scalar_bounds", "SOUND");
@@ -782,7 +775,7 @@ fn loop_nested_scalar_induction() {
 
 #[test]
 fn loop_callee_bounds_require_all_call_paths() {
-    let output = LOOP_PATH_DIAGNOSTICS.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     assert_contain(output, "split_at_checked_sum -> split_cursors (entry ");
     assert_not_contain(output, "split_at_unknown_sum -> split_cursors (entry ");
     assert_function_result(output, "split_at_unknown_sum", "UNSOUND");
@@ -798,7 +791,7 @@ fn loop_callee_bounds_require_all_call_paths() {
 
 #[test]
 fn loop_caller_context_preserves_only_stable_relations() {
-    let output = LOOP_PATH_DIAGNOSTICS.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     assert_contain(output, " ordered_arguments -> advance_between (entry ");
     assert_not_contain(output, "unordered_arguments -> advance_between (entry ");
     assert_contain(output, "bounded_count -> countdown (entry ");
@@ -807,7 +800,7 @@ fn loop_caller_context_preserves_only_stable_relations() {
 
 #[test]
 fn loop_range_permutation_checks_disjointness_and_restoration() {
-    let output = LOOP_PATH_DIAGNOSTICS.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     // The helpers deliberately lack safety contracts. Verify the effect
     // at the following checkpoint independently of the unsafe call itself.
     for name in ["blocks", "whole_words"] {
@@ -848,7 +841,7 @@ fn loop_range_permutation_checks_disjointness_and_restoration() {
 
 #[test]
 fn loop_unreachable_entry_requires_every_prefix_to_be_refuted() {
-    let output = LOOP_PATH_DIAGNOSTICS.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     assert_contain(
         output,
         "excluded_countdown refuted every incoming path to countdown",
@@ -860,7 +853,7 @@ fn loop_unreachable_entry_requires_every_prefix_to_be_refuted() {
 
 #[test]
 fn loop_word_copy_requires_whole_elements() {
-    let output = EXACT_LOOP_EXIT_RELEASE.as_str();
+    let output = EXACT_LOOP_EXIT.as_str();
     assert_function_result(output, "copy_whole_words", "SOUND");
     assert_function_result(output, "copy_generic_words", "SOUND");
     assert_function_result(output, "copy_words_via_scratch", "SOUND");

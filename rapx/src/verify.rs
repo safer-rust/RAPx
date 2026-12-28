@@ -22,6 +22,7 @@ mod report;
 mod slicer;
 mod target;
 mod trait_ensurance;
+mod verdict;
 
 pub(crate) use self::target::PrepareTargets;
 pub(crate) use crate::analysis::dataflow::call_summary;
@@ -46,7 +47,7 @@ use self::{
     },
     marker_trait::MarkerTraitVerifier,
     progress::VerifyProgress,
-    report::{CheckResult, PropertyCheckResult, VerificationLimits},
+    report::{CheckResult, ExitKind, Obligation, PropertyCheckResult, VerificationLimits},
     target::{FunctionAttempt, FunctionAttemptKind, FunctionTarget, VerifyTargetCollector},
     trait_ensurance::TraitEnsuranceKind,
 };
@@ -54,9 +55,8 @@ use crate::analysis::Analysis;
 use crate::analysis::safety_flow::is_unsafe_fn;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
-    ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
-    PropertyArg, PropertyKind, loop_annotations::LoopAnnotationKind,
-    registry::instantiate_trait_ensures,
+    ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
+    PropertyKind, loop_annotations::LoopAnnotationKind, registry::instantiate_trait_ensures,
 };
 use crate::util::dashboard::{Dashboard, Task};
 
@@ -69,7 +69,7 @@ pub(crate) struct VerifyDriver<'tcx> {
 }
 
 #[derive(Default)]
-struct FunctionVerdicts<'tcx> {
+struct FunctionResults<'tcx> {
     results: Vec<PropertyCheckResult<'tcx>>,
     generic_failures: Vec<PropertyCheckResult<'tcx>>,
     has_obligations: bool,
@@ -78,12 +78,13 @@ struct FunctionVerdicts<'tcx> {
     limits: VerificationLimits,
 }
 
-impl FunctionVerdicts<'_> {
+impl FunctionResults<'_> {
     fn all_required_proved(&self) -> bool {
         !self.results.is_empty()
             && self.results.iter().all(|result| {
-                result.property.contract_kind() == ContractKind::Option_
-                    || result.result.is_proved()
+                result
+                    .required_soundness()
+                    .is_none_or(|status| status == report::Soundness::Sound)
             })
     }
 }
@@ -162,10 +163,10 @@ impl<'tcx> VerifyDriver<'tcx> {
         budget: TargetTimeBudget,
         progress: &VerifyProgress,
         exits: ExitVerification,
-    ) -> FunctionVerdicts<'tcx> {
+    ) -> FunctionResults<'tcx> {
         // The generic attempt shares this target's budget.
         if budget.expired() {
-            let mut verdict = FunctionVerdicts::default();
+            let mut verdict = FunctionResults::default();
             verdict.limits.timed_out = true;
             return verdict;
         }
@@ -338,7 +339,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                         block: rustc_middle::mir::START_BLOCK,
                     },
                     checkpoint_index: 0,
-                    callee_name: "function rust_ensures".into(),
+                    obligation: Obligation::Checkpoint("function rust_ensures".into()),
                     path_desc: message.clone(),
                     property: Property::new_simple(PropertyKind::Unknown),
                     result: CheckResult::Unknown(report::UnknownReason::UnsupportedMir(vec![
@@ -370,7 +371,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             && target.static_mut_checks.is_empty()
             && target.invariants.is_empty();
 
-        FunctionVerdicts {
+        FunctionResults {
             results: all_results,
             generic_failures: Vec::new(),
             has_obligations: !no_obligations,
@@ -419,7 +420,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                         block: proof.block,
                     },
                     checkpoint_index: proof.block.as_usize(),
-                    callee_name: format!("invariants({:?})", proof.block),
+                    obligation: Obligation::Exit(ExitKind::Invariant),
                     path_desc: "symbolic reference array".into(),
                     property,
                     result: CheckResult::ProvedByRule,
@@ -437,11 +438,11 @@ impl<'tcx> VerifyDriver<'tcx> {
         progress: usize,
         collector: &mut VerifyTargetCollector<'tcx>,
         target_count: usize,
-    ) -> FunctionVerdicts<'tcx> {
+    ) -> FunctionResults<'tcx> {
         let target_path = self.tcx.def_path_str(def_id);
         let started = std::time::Instant::now();
         let task = Task::start(self.tcx, def_id, "preparing");
-        let mut entry = FunctionVerdicts::default();
+        let mut entry = FunctionResults::default();
         if !self.config.aggressive
             && is_unsafe_fn(self.tcx, def_id)
             && collector.declared_requires(def_id).is_empty()
@@ -535,8 +536,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     entry
                         .generic_failures
                         .extend(verdict.results.into_iter().filter(|result| {
-                            result.property.contract_kind() != ContractKind::Option_
-                                && result.result == CheckResult::Failed
+                            result.required_soundness() == Some(report::Soundness::Failed)
                         }));
                 }
             }
@@ -652,7 +652,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     block: rustc_middle::mir::START_BLOCK,
                 },
                 checkpoint_index: 0,
-                callee_name: "function requires".into(),
+                obligation: Obligation::Checkpoint("function requires".into()),
                 path_desc: diagnostic.display(self.tcx),
                 property: Property::new_atom(PropertyKind::Unknown, Vec::new()),
                 result: CheckResult::Unknown(report::UnknownReason::MissingContract(
@@ -700,7 +700,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         let groups = groups.into_iter().enumerate();
         let tcx = self.tcx;
         let config = self.config.as_ref();
-        let mut function_verdicts: FxHashMap<_, _> = if jobs == 1 {
+        let mut function_results: FxHashMap<_, _> = if jobs == 1 {
             groups
                 .map(|(index, (def_id, targets))| {
                     (
@@ -737,7 +737,7 @@ impl<'tcx> VerifyDriver<'tcx> {
 
         drop(dashboard);
         let mut summary = VerificationSummary::default();
-        let mut ordered: Vec<DefId> = function_verdicts.keys().copied().collect();
+        let mut ordered: Vec<DefId> = function_results.keys().copied().collect();
         ordered.sort_by_cached_key(|&def_id| {
             (
                 tcx.def_span(def_id).source_callsite().lo(),
@@ -745,50 +745,11 @@ impl<'tcx> VerifyDriver<'tcx> {
             )
         });
         for def_id in ordered {
-            let FunctionVerdicts {
-                results: all_results,
-                generic_failures,
-                has_obligations,
-                missing_target_contract,
-                limits,
-                ..
-            } = function_verdicts.remove(&def_id).unwrap();
-            let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
-
-            if missing_target_contract {
-                summary.unknown += 1;
-                rap_info!("============================================================");
-                rap_info!("[rapx::verify] function: {target_path}");
-                rap_info!("============================================================");
-                rap_warn!("  result: UNKNOWN (missing target safety contract)");
-                rap_info!("");
-                continue;
+            let results = function_results.remove(&def_id).unwrap();
+            if let Some(verdict) = results.verdict() {
+                let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
+                emit_verify_summary(&target_path, &results, verdict, &mut summary);
             }
-
-            if all_results.is_empty()
-                && generic_failures.is_empty()
-                && !limits.has_coverage_limit()
-                && !limits.assumed_loop_contract
-                && !limits.timed_out
-            {
-                if !has_obligations {
-                    summary.sound += 1;
-                    rap_info!("============================================================");
-                    rap_info!("[rapx::verify] function: {target_path}");
-                    rap_info!("============================================================");
-                    rap_info!("  result: SOUND (no properties to check)");
-                    rap_info!("");
-                }
-                continue;
-            }
-
-            emit_verify_summary(
-                &target_path,
-                &all_results,
-                &generic_failures,
-                limits,
-                &mut summary,
-            );
         }
 
         let marker_verifier = MarkerTraitVerifier::new(self.tcx);
@@ -889,7 +850,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     emit_results_and_verdict(
                         &self.tcx.def_path_str(item.def_id),
                         &results,
-                        limits,
+                        verdict::Assessment::new(&results, limits),
                         &mut summary,
                     );
                 }

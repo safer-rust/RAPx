@@ -30,9 +30,8 @@ fn alias_03_mop() {
 #[test]
 fn alias_04_mop() {
     let output = run_with_args("analyze/alias/alias_4", CMD_ANALYZE_ALIAS);
-    let has_either = (output.contains("(0,1.1)") && output.contains("(0,1.0)"))
-        || (output.contains("(0,1.0)") && output.contains("(0,1.1)"));
-    assert!(has_either, "Missing alias field variations\nFull output:\n{}", output);
+    assert_contain(&output, "(0,1.1)");
+    assert_contain(&output, "(0,1.0)");
 }
 
 #[test]
@@ -108,9 +107,8 @@ fn alias_03_mfp() {
 #[test]
 fn alias_04_mfp() {
     let output = run_with_args("analyze/alias/alias_4", CMD_ANALYZE_ALIAS_MFP);
-    let has_either = (output.contains("(0,1.1)") && output.contains("(0,1.0)"))
-        || (output.contains("(0,1.0)") && output.contains("(0,1.1)"));
-    assert!(has_either, "Missing alias field variations\nFull output:\n{}", output);
+    assert_contain(&output, "(0,1.1)");
+    assert_contain(&output, "(0,1.0)");
 }
 
 #[test]
@@ -302,8 +300,8 @@ fn callgraph_dynamic_dispatch() {
 
 #[test]
 fn adg_bug_regression() {
-    // This test pass if don't panic (e.g., stack overflow) during ADG construction and resolution.
-    let _ = run_with_args("analyze/adg/adg_bug_regression", CMD_ANALYZE_ADG);
+    let output = run_with_args("analyze/adg/adg_bug_regression", CMD_ANALYZE_ADG);
+    assert_contain(&output, "Cov API/Cov GAPI/#API/#GAPI:");
 }
 
 #[test]

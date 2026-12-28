@@ -8,7 +8,10 @@ use super::{
     reentered_from_outside,
 };
 use crate::{
-    analysis::path::graph::PathGraph,
+    analysis::{
+        dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call},
+        path::graph::PathGraph,
+    },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
     contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp},
     def_ids::{
@@ -17,7 +20,11 @@ use crate::{
     },
     proof::result::CheckResult,
     util::mir_utils,
-    verify::{checkpoint::CheckpointLocation, report::PropertyCheckResult, target::FunctionTarget},
+    verify::{
+        checkpoint::CheckpointLocation,
+        report::{ExitKind, Obligation, PropertyCheckResult},
+        target::FunctionTarget,
+    },
     vm::{LoopProofTarget, SliceCursor, outcome::ExecutionStatus},
 };
 use rustc_middle::{
@@ -51,11 +58,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let header = target.header;
         let tcx = self.graph.tcx();
         let body = self.graph.cfg.body();
-        let TerminatorKind::Call { func, .. } = &body.basic_blocks[header].rapx_terminator().kind
+        let TerminatorKind::Call { func, args, .. } =
+            &body.basic_blocks[header].rapx_terminator().kind
         else {
             return None;
         };
-        if !lang_api::is_iterator_next(tcx, func.const_fn_def()?.0)
+        if owned_vec_iterator_call(tcx, body, func, args)? != OwnedVecIteratorCall::Next
             || reentered_from_outside(self.graph, header)
         {
             return None;
@@ -64,7 +72,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let [path] = paths.as_slice() else {
             return None;
         };
-        let (iter, receiver, call, writes) = builder_step(tcx, body, path)?;
+        let (iter, receiver, call, writes) = builder_step(header, body, path)?;
         let ty = body.local_decls[receiver].ty;
         let TyKind::Adt(adt, args) = ty.kind() else {
             return None;
@@ -286,7 +294,7 @@ pub(super) fn link_target<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'t
 // Require an unambiguous Some edge, with only the yielded item passed to
 // the receiver. All loop temporaries are single-assignment on this path.
 fn builder_step<'a, 'tcx>(
-    tcx: TyCtxt<'tcx>,
+    header: BasicBlock,
     body: &'a Body<'tcx>,
     path: &[usize],
 ) -> Option<(Local, Local, &'a Operand<'tcx>, StepWrites)> {
@@ -379,11 +387,7 @@ fn builder_step<'a, 'tcx>(
                     return None;
                 }
                 let root = *borrows.get(&args.first()?.node.place()?.as_local()?)?;
-                if edge[0] == path[0]
-                    && args.len() == 1
-                    && lang_api::is_iterator_next(tcx, func.const_fn_def()?.0)
-                    && type_ids::is_std_vec_into_iter(body.local_decls[root].ty.ty_adt_def()?.did())
-                {
+                if edge[0] == header.as_usize() {
                     iterator = Some(root);
                     next_result = Some(dest);
                 } else if args.len() == 2
@@ -785,13 +789,13 @@ pub(super) fn direct_return<'tcx>(
         return None;
     }
 
-    let return_result = |property, section| PropertyCheckResult {
+    let return_result = |property| PropertyCheckResult {
         checkpoint: CheckpointLocation {
             caller: target.def_id,
             block,
         },
         checkpoint_index: block.as_usize(),
-        callee_name: format!("{section}({block:?})"),
+        obligation: Obligation::Exit(ExitKind::Invariant),
         path_desc: format!("loop {header:?} exhausted, accumulator moved to return"),
         property,
         result: CheckResult::ProvedByRule,
@@ -811,7 +815,7 @@ pub(super) fn direct_return<'tcx>(
             }
             place.base = PlaceBase::Local(receiver.as_usize());
             check_link_goals(&[Property::Atom(expected)], receiver, &endpoints)?;
-            Some(return_result(property.clone(), "invariants"))
+            Some(return_result(property.clone()))
         })
         .collect();
     let checked = checked?;

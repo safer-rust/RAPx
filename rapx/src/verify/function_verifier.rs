@@ -36,7 +36,9 @@ use super::{
     config::{PostfixRepeat, VerifyConfig},
     loops::contract::{LoopCheckpoint, LoopProofStatuses},
     path::PathInliner,
-    report::{CheckResult, PropertyCheckResult, UnknownReason, VerificationLimits},
+    report::{
+        CheckResult, ExitKind, Obligation, PropertyCheckResult, UnknownReason, VerificationLimits,
+    },
     slicer::BackwardSlicer,
     target::FunctionTarget,
 };
@@ -399,7 +401,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 property: Property::new_simple(crate::contract::PropertyKind::Unknown),
                 result: CheckResult::Unknown(UnknownReason::UnresolvedUnsafeCall),
                 path_desc: String::new(),
-                callee_name: checkpoint.callee_name(self.tcx),
+                obligation: Obligation::Checkpoint(checkpoint.callee_name(self.tcx)),
             });
             return;
         }
@@ -453,7 +455,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 property: property.clone(),
                 result,
                 path_desc,
-                callee_name: checkpoint.callee_name(self.tcx),
+                obligation: Obligation::Checkpoint(checkpoint.callee_name(self.tcx)),
             });
         }
     }
@@ -475,7 +477,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             &self.target.invariants,
             &entry_facts,
             !is_constructor,
-            "invariants",
+            ExitKind::Invariant,
             budget,
         )
     }
@@ -516,7 +518,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 &ensures,
                 &entry_facts,
                 false,
-                "postconditions",
+                ExitKind::Postcondition,
                 budget,
             ));
         }
@@ -529,7 +531,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         invariants: &[Property<'tcx>],
         entry_facts: &[Property<'tcx>],
         check_unwind: bool,
-        label: &str,
+        kind: ExitKind,
         budget: TargetTimeBudget,
     ) -> Vec<PropertyCheckResult<'tcx>> {
         let mut results = Vec::new();
@@ -564,7 +566,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 let stable: Vec<_> = invariants
                     .iter()
                     .map(|invariant| {
-                        label == "invariants"
+                        kind == ExitKind::Invariant
                             && entry_facts.contains(invariant)
                             && is_preserved_slice_ref_invariant(
                                 self.tcx,
@@ -582,7 +584,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         .iter()
                         .copied()
                         .filter(|&index| {
-                            label != "invariants"
+                            kind != ExitKind::Invariant
                                 || type_invariant_subject(&invariants[index]).is_none_or(|local| {
                                     type_invariant_subject_live(
                                         self.tcx,
@@ -677,7 +679,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                             property: invariants[property_index].clone(),
                             result,
                             path_desc: path_desc.clone(),
-                            callee_name: format!("{label}(bb{})", checkpoint.block.as_usize()),
+                            obligation: Obligation::Exit(kind),
                         });
                     }
                 }

@@ -3,6 +3,7 @@ use fs4::fs_std::FileExt;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 
 fn project_path(dir: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -97,6 +98,12 @@ fn run_with_log(dir: &str, args: &[&str], log: Option<&str>) -> String {
         .expect("Failed to execute cargo rapx");
 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "cargo rapx {args:?} in {dir} failed ({})\nstdout:\n{}\nstderr:\n{stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+    );
     assert_no_parse_error(&stderr);
     stderr
 }
@@ -286,6 +293,7 @@ const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
 const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan", "--aggressive"];
 
 // ── Verify backend ──────────────────────────────────────────────
+const CMD_VERIFY_STANDARD: &[&str] = &["verify", "--mode", "targeted"];
 const CMD_VERIFY_TARGETED: &[&str] = &["verify", "--mode", "targeted", "--aggressive"];
 const CMD_VERIFY_REPEAT_0: &[&str] = &[
     "verify",
@@ -378,16 +386,6 @@ macro_rules! check_contain_test {
         fn $name() {
             let output = run_with_args($dir, $cmd);
             assert_contain(&output, $pattern);
-        }
-    };
-}
-
-macro_rules! check_not_contain_test {
-    ($name:ident, $dir:literal, $cmd:ident, $pattern:literal) => {
-        #[test]
-        fn $name() {
-            let output = run_with_args($dir, $cmd);
-            assert_not_contain(&output, $pattern);
         }
     };
 }

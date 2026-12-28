@@ -1,8 +1,6 @@
 [package]
-name = "uaf_false_6"
+name = "safe_drop_patterns"
 version = "0.1.0"
 edition = "2024"
-
-[dependencies]
 
 [workspace]

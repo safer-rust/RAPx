@@ -53,7 +53,7 @@ use crate::{
         checkpoint::CheckpointLocation,
         display::fmt_contract_call,
         replay::VmCache,
-        report::{CheckResult, PropertyCheckResult, UnknownReason},
+        report::{CheckResult, LoopContract, Obligation, PropertyCheckResult, UnknownReason},
         target::FunctionTarget,
     },
     vm::{LoopContractStep, LoopProofTarget, LoopStepEffect, RelevantItem, VmExecutor},
@@ -87,7 +87,7 @@ pub(in crate::verify) fn verify_loop_contracts<'tcx>(
                 block: BasicBlock::from(0_usize),
             },
             checkpoint_index: 0,
-            callee_name: format!("loop contracts({kind} annotation)"),
+            obligation: Obligation::Loop(LoopContract::Annotation(kind.to_string())),
             path_desc: tcx.sess.source_map().span_to_diagnostic_string(*span),
             property: Property::new_simple(crate::contract::PropertyKind::Unknown),
             result: unknown(&format!("could not bind loop {kind}: {message}")),
@@ -1126,7 +1126,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     fn check_paths(
         &mut self,
         target: &LoopProofTarget,
-        phase: &str,
+        phase: &'static str,
         paths: Option<&[LoopProofPath<'tcx>]>,
         obligations: &[&Property<'tcx>],
         head: Option<&LoopContractStep<'tcx>>,
@@ -1676,19 +1676,13 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     fn record(
         &mut self,
         target: &LoopProofTarget,
-        phase: &str,
+        phase: &'static str,
         path_desc: String,
         property: &Property<'tcx>,
         result: CheckResult,
     ) {
-        let callee_name = if self.report_results {
-            let clause = fmt_contract_call(self.graph.tcx(), property, None, Some(target.def_id));
-            if phase.is_empty() {
-                // Group compact results by contract. The row label carries the phase.
-                format!("loop contracts({:?}) {clause}", target.header)
-            } else {
-                format!("loop contracts({:?}, {phase}) {clause}", target.header)
-            }
+        let clause = if self.report_results {
+            fmt_contract_call(self.graph.tcx(), property, None, Some(target.def_id))
         } else {
             String::new()
         };
@@ -1698,7 +1692,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 block: target.header,
             },
             checkpoint_index: target.header.as_usize(),
-            callee_name,
+            obligation: Obligation::Loop(LoopContract::Clause { phase, clause }),
             path_desc,
             property: property.clone(),
             result,
