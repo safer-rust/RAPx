@@ -97,6 +97,20 @@ fn slice_index_get_unchecked_verify() {
         assert_contain(block, "SliceOffset | Failed");
         assert_contain(block, "result: UNSOUND");
     }
+    for name in ["clamp_element", "clamp_range", "clamp_inclusive"] {
+        let block = call(name, "get_unchecked");
+        assert_contain(block, "InBound | Proved");
+        assert_contain(block, "SliceOffset | Proved");
+        assert_contain(block, "result: SOUND");
+    }
+    assert_function_result(&output, "last", "SOUND");
+    for name in ["last_of_empty", "clamp_empty", "clamp_reversed"] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "InBound | Failed");
+    }
+    // The result is only wrong for an end past the slice.
+    assert_function_result(&output, "wrong_clamp", "UNKNOWN");
     let block = call("past_end", "get_unchecked");
     assert_contain(block, "InBound | Failed");
     assert_contain(block, "result: UNSOUND");

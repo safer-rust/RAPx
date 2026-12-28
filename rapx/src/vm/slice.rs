@@ -451,6 +451,13 @@ impl<'tcx> VmExecutor<'tcx> {
             })
     }
 
+    /// Whether the slice length is needed to tell what this index selects.
+    pub(crate) fn index_depends_on_len(ty: Ty<'tcx>) -> bool {
+        Self::is_bound_pair(ty)
+            || matches!(ty.kind(), TyKind::Adt(def, _)
+                if type_ids::is_clamp_index(def.did()) || type_ids::is_last_index(def.did()))
+    }
+
     /// Both data-carrying variants share one usize field. Keep the tag
     /// separate so the MIR match and the contract read the same input.
     pub(super) fn materialize_bound_pair(&mut self, local: Local, ty: Ty<'tcx>) {
@@ -504,6 +511,48 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(slice::bound_pair(self, bound(0)?, bound(1)?, limit))
     }
 
+    /// `Clamp` replaces each endpoint of its inner index by the largest valid
+    /// one if it is too big. `Last` is the largest valid element index.
+    fn clamped_selection(
+        &self,
+        ty: Ty<'tcx>,
+        local: Local,
+        path: &[usize],
+        limit: &Int,
+    ) -> Option<SliceSelection<Int>> {
+        let TyKind::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        // `len - 1` wraps for an empty slice, so no element index is valid.
+        let (_, usize_max, ..) = self.integer_limits(self.tcx.types.usize)?;
+        let is_empty = limit.eq(self.int(0));
+        let last = is_empty.ite(&usize_max, &(limit - self.int(1)));
+        if type_ids::is_last_index(def.did()) {
+            return Some(SliceSelection::Element(last));
+        }
+        let inner = args.type_at(0);
+        let kind = match self.slice_index_kind(inner)? {
+            // Only the endpoints are read, not the iterator state.
+            SliceIndexKind::RangeInclusiveIter => SliceIndexKind::RangeInclusive,
+            kind => kind,
+        };
+        let max = match kind {
+            SliceIndexKind::Element
+            | SliceIndexKind::RangeInclusive
+            | SliceIndexKind::RangeToInclusive => &last,
+            _ => limit,
+        };
+        slice::normalize(self, kind, |i| {
+            let mut path = path.to_vec();
+            path.push(0);
+            if kind != SliceIndexKind::Element {
+                path.push(i);
+            }
+            let value = &self.field_value(local, &path)?.z3_term;
+            Some(value.le(max).ite(value, max))
+        })
+    }
+
     /// Keep a known start when the slice length cannot be resolved. A
     /// slice result still needs its expected length before it can be proved.
     pub(crate) fn slice_index_parts(
@@ -512,8 +561,8 @@ impl<'tcx> VmExecutor<'tcx> {
         index_local: Local,
         limit: Option<&Int>,
     ) -> Option<(Int, Option<Int>)> {
-        let selection = if Self::is_bound_pair(index.ty) {
-            self.bound_pair_selection(index_local, &[], limit?)?
+        let selection = if Self::index_depends_on_len(index.ty) {
+            self.slice_selection_at(index.ty, &index.z3_term, index_local, &[], limit?)?
         } else {
             let kind = self.slice_index_kind(index.ty)?;
             let read = |i| self.index_field(index_local, &[], i);
@@ -526,9 +575,7 @@ impl<'tcx> VmExecutor<'tcx> {
             selection
         };
         let len = slice::output_len(self, &selection, limit);
-        let SliceSelection::Range { start, .. } = selection else {
-            return None;
-        };
+        let (SliceSelection::Element(start) | SliceSelection::Range { start, .. }) = selection;
         Some((start, len))
     }
 
@@ -575,6 +622,9 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<SliceSelection<Int>> {
         if Self::is_bound_pair(ty) {
             return self.bound_pair_selection(local, path, limit);
+        }
+        if Self::index_depends_on_len(ty) {
+            return self.clamped_selection(ty, local, path, limit);
         }
         self.slice_selection_with(ty, term, |i| self.index_field(local, path, i))
     }
