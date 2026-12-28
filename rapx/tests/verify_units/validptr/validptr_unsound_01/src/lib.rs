@@ -14,3 +14,13 @@ pub fn unsound_non_zst_dangling_not_allocated() {
         require_valid_ptr_one(ptr);
     }
 }
+
+// UNSOUND: the one-past pointer is allocated as provenance but not dereferenceable.
+#[rapx::verify]
+pub fn unsound_one_past_requires_one_element(data: &[u32]) {
+    let ptr = unsafe { data.as_ptr().add(data.len()) };
+
+    unsafe {
+        require_valid_ptr_one(ptr);
+    }
+}

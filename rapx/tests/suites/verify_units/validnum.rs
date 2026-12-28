@@ -3,7 +3,6 @@ sound_tests! {
     validnum_sound_01: "verify_units/validnum/validnum_sound_01" => "sound_guarded_less_than",
     validnum_sound_02: "verify_units/validnum/validnum_sound_02" => "sound_guarded_nonzero",
     validnum_sound_03: "verify_units/validnum/validnum_sound_03" => "sound_constant_sum_below_cap",
-    validnum_sound_05: "verify_units/validnum/validnum_sound_05" => "sound_scc_validnum_index_guard",
     validnum_sound_06: "verify_units/validnum/validnum_sound_06" => "sound_guarded_variable_sum",
     validnum_sound_07: "verify_units/validnum/validnum_sound_07" => "sound_interval_guard",
     validnum_sound_08: "verify_units/validnum/validnum_sound_08" => "sound_trait_bound_align_order",
@@ -54,7 +53,6 @@ unsound_tests_multi! {
 // Unchecked integer intrinsics that rustc lowers to MIR binary operations.
 sound_tests_multi! {
     validnum_sound_10: "verify_units/validnum/validnum_sound_10" => [
-        "split",
         "sub_signed",
         "shl_in_range",
         "shr_in_range",

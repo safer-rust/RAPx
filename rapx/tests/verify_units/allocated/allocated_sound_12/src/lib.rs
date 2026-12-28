@@ -1,21 +1,9 @@
 #![feature(register_tool)]
 #![register_tool(rapx)]
-#![feature(core_intrinsics)]
-#![allow(dead_code, internal_features)]
+#![allow(dead_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::intrinsics::unchecked_sub;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
-
-// SOUND: `<[T]>::split_at_unchecked`. Both views in the returned tuple point
-// into `s`, which outlives the call.
-#[rapx::verify]
-#[rapx::requires(ValidNum(mid, "[0,s.len()]"))]
-pub unsafe fn split_param<'a>(s: &'a [u32], mid: usize) -> (&'a [u32], &'a [u32]) {
-    let len = s.len();
-    let ptr = s.as_ptr();
-    unsafe { (from_raw_parts(ptr, mid), from_raw_parts(ptr.add(mid), unchecked_sub(len, mid))) }
-}
 
 // SOUND: the view of `local` is only read inside the function. The returned
 // tuple holds a view of `s` and a copied integer.

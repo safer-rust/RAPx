@@ -371,14 +371,6 @@ impl<'a> Iterator for SkipOne<'a> {
 }
 
 #[rapx::verify]
-pub fn custom_iterator_skips_slots<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
-    for (i, slot) in SkipOne(buf.iter_mut()).enumerate() {
-        slot.write(42);
-    }
-}
-
-#[rapx::verify]
 pub fn custom_iterator_skips_slots_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
     for (i, slot) in SkipOne(buf.iter_mut()).enumerate() {
@@ -429,19 +421,6 @@ impl<'a> Iterator for Disabled<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.enabled { self.iter.next() } else { None }
-    }
-}
-
-#[rapx::verify]
-pub fn custom_iterator_stops_early<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in (Disabled {
-        enabled: false,
-        iter: buf.iter_mut(),
-    })
-    .enumerate()
-    {
-        slot.write(42);
     }
 }
 

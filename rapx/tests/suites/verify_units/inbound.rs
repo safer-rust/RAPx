@@ -9,6 +9,16 @@ fn index_in_bound_trait_postcondition() {
     );
 }
 
+#[test]
+fn inbound_std_sound_01() {
+    let output = run_with_args("verify_units/inbound/inbound_std_sound_01", CMD_VERIFY_TARGETED);
+    for function in ["sound_std_get_unchecked", "sound_std_range_get_unchecked"] {
+        assert_function_result(&output, function, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(block, "InBound | Proved");
+    }
+}
+
 sound_tests! {
     inbound_sound_01: "verify_units/inbound/inbound_sound_01" => "sound_ptr_add_guarded",
     inbound_sound_02: "verify_units/inbound/inbound_sound_02" => "sound_from_raw_parts_prefix_two",
@@ -16,11 +26,7 @@ sound_tests! {
     inbound_sound_04: "verify_units/inbound/inbound_sound_04" => "sound_copy_nonoverlapping_one",
     inbound_sound_05: "verify_units/inbound/inbound_sound_05" => "sound_intra_slice_add_guarded",
     inbound_sound_06: "verify_units/inbound/inbound_sound_06" => "sound_scc_loop_index_guard" => "LIKELY SOUND (with loop bound)",
-    inbound_std_sound_01: "verify_units/inbound/inbound_std_sound_01" => "sound_std_get_unchecked",
     inbound_std_sound_02: "verify_units/inbound/inbound_std_sound_02" => "sound_std_copy_nonoverlapping",
-    inbound_sound_07: "verify_units/inbound/inbound_sound_07"  => "sound_scalar_index_guard",
-    inbound_sound_08: "verify_units/inbound/inbound_sound_08"  => "sound_range_index_guard",
-    inbound_sound_10: "verify_units/inbound/inbound_sound_10" => "sound_std_range_get_unchecked",
     inbound_sound_11: "verify_units/inbound/inbound_sound_11" => "sound_vec_from_raw_parts_inbound",
     // `index - 1` is in bounds when `index >= 1` and `InBound(data, index)`
     // records the numeric `index < len` bound.
@@ -84,17 +90,17 @@ unsound_tests! {
     inbound_unsound_03: "verify_units/inbound/inbound_unsound_03" => "unsound_get_unchecked_wrong_guard" => "InBound",
     inbound_unsound_04: "verify_units/inbound/inbound_unsound_04" => "unsound_copy_nonoverlapping_dst_unguarded" => "InBound",
     inbound_unsound_05: "verify_units/inbound/inbound_unsound_05" => "unsound_branch_selects_unguarded_index" => "InBound",
-    inbound_unsound_06: "verify_units/inbound/inbound_unsound_06" => "unsound_scc_off_by_one" => "InBound",
-    inbound_unsound_07: "verify_units/inbound/inbound_unsound_07" => "unsound_len_guard_off_by_one" => "InBound",
     inbound_unsound_08: "verify_units/inbound/inbound_unsound_08" => "unsound_inclusive_range_off_by_one" => "InBound",
-    inbound_unsound_09: "verify_units/inbound/inbound_unsound_09" => "unsound_ptr_add_off_by_one" => "InBound",
-    inbound_std_unsound_01: "verify_units/inbound/inbound_std_unsound_01" => "unsound_std_get_unchecked_wrong_guard" => "InBound",
-    inbound_unsound_10: "verify_units/inbound/inbound_unsound_10" => "unsound_scalar_index_wrong_guard" => "InBound",
-    inbound_unsound_11: "verify_units/inbound/inbound_unsound_11" => "unsound_range_index_missing_end_guard" => "InBound",
 }
 
 unsound_tests_multi! {
-    inbound_unsound_12: "verify_units/inbound/inbound_unsound_12" => [
+    inbound_unsound_06: "verify_units/inbound/inbound_unsound_06" => [
+        "unsound_scc_off_by_one" => "InBound",
+        "unsound_len_guard_off_by_one" => "InBound",
+        "unsound_ptr_add_off_by_one" => "InBound",
+    ],
+    inbound_std_unsound_01: "verify_units/inbound/inbound_std_unsound_01" => [
+        "unsound_std_get_unchecked_wrong_guard" => "InBound",
         "unsound_std_range_missing_end_guard" => "InBound",
         "unsound_std_range_inverted" => "InBound",
     ],

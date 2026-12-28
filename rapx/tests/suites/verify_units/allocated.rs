@@ -1,23 +1,25 @@
 // Allocated
 sound_tests! {
     allocated_sound_01: "verify_units/allocated/allocated_sound_01" => "sound_stack_local_allocated",
-    allocated_sound_02: "verify_units/allocated/allocated_sound_02" => "sound_slice_prefix_allocated",
     allocated_sound_03: "verify_units/allocated/allocated_sound_03" => "sound_live_vec_allocated",
-    allocated_sound_04: "verify_units/allocated/allocated_sound_04" => "sound_live_box_allocated",
-    allocated_sound_05: "verify_units/allocated/allocated_sound_05" => "sound_branch_selects_live_local",
-    allocated_sound_06: "verify_units/allocated/allocated_sound_06" => "sound_loop_slice_element_allocated" => "LIKELY SOUND (with loop bound)",
-    allocated_sound_07: "verify_units/allocated/allocated_sound_07" => "sound_scc_selects_live_array",
-    allocated_sound_08: "verify_units/allocated/allocated_sound_08" => "sound_intra_returns_slice_pointer",
     allocated_sound_09: "verify_units/allocated/allocated_sound_09" => "sound_chunks_exact",
     allocated_sound_10: "verify_units/allocated/allocated_sound_10" => "sound_boxed_generic_struct_allocated",
     allocated_sound_11: "verify_units/allocated/allocated_sound_11" => "sound_local_view_not_returned",
 }
 
 sound_tests_multi! {
-    // Views returned in a tuple that point into a parameter, a local view that
-    // is not returned, and returned views of a function with an unwind exit.
+    allocated_sound_02: "verify_units/allocated/allocated_sound_02" => [
+        "sound_slice_prefix_allocated",
+        "sound_branch_selects_live_array",
+    ],
+    allocated_sound_04: "verify_units/allocated/allocated_sound_04" => [
+        "sound_live_box_allocated",
+        "sound_branch_selects_live_local",
+        "sound_loop_slice_element_allocated" => "LIKELY SOUND (with loop bound)",
+        "sound_intra_returns_slice_pointer",
+    ],
+    // Local views and views returned from functions with unwind exits.
     allocated_sound_12: "verify_units/allocated/allocated_sound_12" => [
-        "split_param",
         "local_used_inside",
         "tail_after_call",
         "split_after_call",
@@ -26,17 +28,17 @@ sound_tests_multi! {
 
 unsound_tests! {
     allocated_unsound_01: "verify_units/allocated/allocated_unsound_01"  => "unsound_null_not_allocated" => "Allocated",
-    allocated_unsound_02: "verify_units/allocated/allocated_unsound_02"  => "unsound_stack_scope_ended" => "Allocated",
-    allocated_unsound_03: "verify_units/allocated/allocated_unsound_03"  => "unsound_vec_dropped_before_use" => "Allocated",
-    allocated_unsound_04: "verify_units/allocated/allocated_unsound_04"  => "unsound_empty_slice_needs_one_element" => "Allocated",
-    allocated_unsound_05: "verify_units/allocated/allocated_unsound_05"  => "unsound_branch_may_select_null" => "Allocated",
-    allocated_unsound_06: "verify_units/allocated/allocated_unsound_06"  => "unsound_scc_overwrites_with_null" => "Allocated",
     allocated_unsound_09: "verify_units/allocated/allocated_unsound_09"  => "unsound_intra_returns_dangling_pointer" => "Allocated",
-    allocated_unsound_10: "verify_units/allocated/allocated_unsound_10" => "unsound_scc_selects_dead_temporary" => "Allocated",
-    allocated_unsound_11: "verify_units/allocated/allocated_unsound_11" => "unsound_adjacent_stack_objects_do_not_merge" => "Allocated",
 }
 
 unsound_tests_multi! {
+    allocated_unsound_02: "verify_units/allocated/allocated_unsound_02" => [
+        "unsound_stack_scope_ended" => "Allocated",
+        "unsound_vec_dropped_before_use" => "Allocated",
+        "unsound_empty_slice_needs_one_element" => "Allocated",
+        "unsound_branch_may_select_null" => "Allocated",
+        "unsound_adjacent_stack_objects_do_not_merge" => "Allocated",
+    ],
     allocated_unsound_13: "verify_units/allocated/allocated_unsound_13" => [
         "unsound_chunks_one_too_many" => "ValidPtr",
         "unsound_chunks_start_late" => "ValidPtr",

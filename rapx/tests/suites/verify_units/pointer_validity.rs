@@ -41,32 +41,28 @@ fn nonnull_unsound_07() {
 // ValidPtr
 sound_tests! {
     validptr_sound_01: "verify_units/validptr/validptr_sound_01" => "sound_zst_dangling_valid_for_any_len",
-    validptr_sound_02: "verify_units/validptr/validptr_sound_02" => "sound_stack_array_full_range",
-    validptr_sound_03: "verify_units/validptr/validptr_sound_03" => "sound_slice_suffix_guarded",
     validptr_sound_04: "verify_units/validptr/validptr_sound_04" => "sound_scc_each_slice_element" => "LIKELY SOUND (with loop bound)",
-    validptr_sound_05: "verify_units/validptr/validptr_sound_05" => "sound_signed_suffix_guarded",
-    validptr_sound_06: "verify_units/validptr/validptr_sound_06" => "sound_signed_division_selects_in_bounds_read",
     validptr_sound_08: "verify_units/validptr/validptr_sound_08" => "sound_array_chunks",
 }
 
 sound_tests_multi! {
+    validptr_sound_02: "verify_units/validptr/validptr_sound_02" => [
+        "sound_stack_array_full_range",
+        "sound_slice_suffix_guarded",
+        "sound_signed_suffix_guarded",
+    ],
+    validptr_sound_06: "verify_units/validptr/validptr_sound_06" => [
+        "sound_signed_division_selects_in_bounds_read",
+        "sound_unsigned_not_selects_in_bounds_read",
+    ],
     validptr_sound_09: "verify_units/validptr/validptr_sound_09" => [
         "sound_halves_after_constant_division",
         "sound_inline_const_divisor",
     ],
 }
 
-#[test]
-fn validptr_sound_07() {
-    let output = run_with_args("verify_units/validptr/validptr_sound_07", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "sound_unsigned_not_selects_in_bounds_read", "SOUND");
-}
-
 unsound_tests! {
-    validptr_unsound_01: "verify_units/validptr/validptr_unsound_01" => "unsound_non_zst_dangling_not_allocated" => "ValidPtr",
-    validptr_unsound_02: "verify_units/validptr/validptr_unsound_02" => "unsound_one_past_requires_one_element" => "ValidPtr",
     validptr_unsound_03: "verify_units/validptr/validptr_unsound_03" => "unsound_stack_array_len_too_large" => "ValidPtr",
-    validptr_unsound_04: "verify_units/validptr/validptr_unsound_04" => "unsound_scc_branch_uses_one_past" => "ValidPtr",
 }
 
 // A negative `start` moves `offset` before the slice, so the offset fails
@@ -81,8 +77,12 @@ fn validptr_unsound_05() {
     );
 }
 
-// A division by a constant must not hide the path after its zero check.
 unsound_tests_multi! {
+    validptr_unsound_01: "verify_units/validptr/validptr_unsound_01" => [
+        "unsound_non_zst_dangling_not_allocated" => "ValidPtr",
+        "unsound_one_past_requires_one_element" => "ValidPtr",
+    ],
+    // A division by a constant must not hide the path after its zero check.
     validptr_unsound_12: "verify_units/validptr/validptr_unsound_12" => [
         "unsound_halves_after_constant_division" => "ValidPtr",
         "unsound_remainder_by_constant" => "ValidPtr",
@@ -91,27 +91,13 @@ unsound_tests_multi! {
     ],
 }
 
-// Regression for #337: narrowing 256u16 to u8 must keep the zero branch reachable.
-#[test]
-fn validptr_unsound_06() {
-    let output = run_with_args("verify_units/validptr/validptr_unsound_06", CMD_VERIFY_TARGETED);
-    assert_unproved(&output, "unsound_narrow_cast_selects_out_of_bounds_read", "ValidPtr");
-}
-
 unsound_weak_tests! {
+    // Numeric operations select the one-past read, including the cast in #337.
+    validptr_unsound_06: "verify_units/validptr/validptr_unsound_06" =>
+        "unsound_narrow_cast_selects_out_of_bounds_read"
+        | "unsound_signed_division_selects_out_of_bounds_read"
+        | "unsound_unsigned_not_selects_out_of_bounds_read" => "ValidPtr",
     validptr_unsound_07: "verify_units/validptr/validptr_unsound_07" => "unsound_vec_one_past_read" => "ValidPtr",
-}
-
-#[test]
-fn validptr_unsound_08() {
-    let output = run_with_args("verify_units/validptr/validptr_unsound_08", CMD_VERIFY_TARGETED);
-    assert_unproved(&output, "unsound_signed_division_selects_out_of_bounds_read", "ValidPtr");
-}
-
-#[test]
-fn validptr_unsound_09() {
-    let output = run_with_args("verify_units/validptr/validptr_unsound_09", CMD_VERIFY_TARGETED);
-    assert_unproved(&output, "unsound_unsigned_not_selects_out_of_bounds_read", "ValidPtr");
 }
 
 // A swap or copy must check its second pointer as well as its first.

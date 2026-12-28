@@ -17,6 +17,25 @@ sound_tests! {
     lifetime_escape_sound_02: "verify_units/alive/lifetime_escape_sound_02" => "same_region_mut",
 }
 
+#[test]
+fn lifetime_escape_sound_03() {
+    let output = run_with_args("verify_units/alive/lifetime_escape_sound_03", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "split_bounded", "SOUND");
+    assert_function_result(&output, "two_sources", "SOUND");
+
+    let split = extract_block_after(&output, "function: split_bounded");
+    let subtraction = split
+        .split("unsafe checkpoint:")
+        .find(|check| check.contains("::unchecked_sub"))
+        .expect("missing unchecked_sub checkpoint");
+    assert_contain(subtraction, "ValidNum | Proved");
+    let (_, returned) = split
+        .split_once("--- invariants ---")
+        .expect("missing return invariants");
+    assert_contain(returned, "Allocated | Proved");
+    assert_contain(returned, "Alive | Proved");
+}
+
 sound_tests_multi! {
     // Disjoint mutable views, zero-sized elements, and a parent used after its view.
     alias_sound_17: "verify_units/alias/alias_sound_17" => [
@@ -24,11 +43,6 @@ sound_tests_multi! {
         "sound_split_mut_disjoint_reversed",
         "sound_split_mut_zst_overlap",
         "sound_mut_view_then_parent",
-    ],
-    // Tuple fields retain the lifetimes of their respective sources.
-    lifetime_escape_sound_03: "verify_units/alive/lifetime_escape_sound_03" => [
-        "split_bounded",
-        "two_sources",
     ],
     // Reborrowing a local subslice retains the parameter lifetime.
     lifetime_escape_sound_04: "verify_units/alive/lifetime_escape_sound_04" => [

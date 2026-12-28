@@ -16,3 +16,12 @@ pub fn sound_slice_prefix_allocated(data: &[u32]) {
         }
     }
 }
+
+// Both branches select live arrays covering the full two-element access.
+#[rapx::verify]
+pub fn sound_branch_selects_live_array(choose_left: bool) {
+    let left = [1_u32, 2];
+    let right = [3_u32, 4];
+    let ptr = if choose_left { left.as_ptr() } else { right.as_ptr() };
+    unsafe { require_two_allocated_u32(ptr) };
+}

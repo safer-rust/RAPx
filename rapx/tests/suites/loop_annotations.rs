@@ -254,69 +254,37 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
             &format!("{function} (proof: UNKNOWN, assumed: no)"),
         );
     }
-    for function in ["skip_first", "write_other"] {
+    for function in [
+        "skip_first",
+        "write_other",
+        "write_other_wrapper",
+        "clear_earlier_slot",
+        "corrupt_prefix",
+        "overwrite_with_uninit",
+        "custom_iterator_changes_config",
+    ] {
         assert_function_result(&output, function, "UNKNOWN");
         let proof = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(proof, "Init | Unknown");
-        assert_contain(
-            &output,
-            &format!("{function} (proof: UNKNOWN, assumed: no)"),
-        );
+        assert_contain(&output, &format!("{function} (proof: UNKNOWN, assumed: no)"));
     }
-    let raw_write = extract_block_after(&output, "function: write_other_ptr");
-    assert_contain(raw_write, "Init | Unknown");
-    assert_contain(raw_write, "loop contract proof: UNKNOWN");
-    assert_contain(&output, "write_other_ptr (proof: UNKNOWN, assumed: no)");
-    let wrapped_write = extract_block_after(&output, "function: write_other_wrapper");
-    assert_function_result(&output, "write_other_wrapper", "UNKNOWN");
-    assert_contain(wrapped_write, "Init | Unknown");
-    assert_contain(&output, "write_other_wrapper (proof: UNKNOWN, assumed: no)");
-    assert_function_result(&output, "clear_earlier_slot", "UNKNOWN");
-    let extra_write = extract_block_after(&output, "function: clear_earlier_slot");
-    assert_contain(extra_write, "Init | Unknown");
-    assert_contain(&output, "clear_earlier_slot (proof: UNKNOWN, assumed: no)");
-    assert_function_result(&output, "corrupt_prefix", "UNKNOWN");
-    let corrupt = extract_block_after(&output, "function: corrupt_prefix");
-    assert_contain(corrupt, "Init | Unknown");
-    assert_contain(&output, "corrupt_prefix (proof: UNKNOWN, assumed: no)");
-    assert_function_result(&output, "overwrite_with_uninit", "UNKNOWN");
-    let overwritten = extract_block_after(&output, "function: overwrite_with_uninit");
-    assert_contain(overwritten, "Init | Unknown");
-    assert_contain(
-        &output,
-        "overwrite_with_uninit (proof: UNKNOWN, assumed: no)",
-    );
-    assert_function_result(&output, "custom_iterator_skips_slots", "UNKNOWN");
-    let skipped = extract_block_after(&output, "function: custom_iterator_skips_slots");
-    assert_contain(skipped, "Init | Unknown");
-    assert_contain(
-        &output,
-        "custom_iterator_skips_slots (proof: UNKNOWN, assumed: no)",
-    );
-    let skipped_after =
-        extract_block_after(&output, "function: custom_iterator_skips_slots_then_use");
-    assert_not_contain(skipped_after, "result: SOUND");
-    let forwarded_skip =
-        extract_block_after(&output, "function: custom_iterator_skips_forwarded_slot");
-    assert_not_contain(forwarded_skip, "result: SOUND");
-    assert_contain(forwarded_skip, "loop contract proof: UNKNOWN");
-    assert_function_result(&output, "custom_iterator_stops_early", "UNKNOWN");
-    let stopped_after =
-        extract_block_after(&output, "function: custom_iterator_stops_early_then_use");
-    assert_not_contain(stopped_after, "result: SOUND");
-    let stopped = extract_block_after(&output, "function: custom_iterator_stops_early");
-    assert_contain(stopped, "Init | Unknown");
-    assert_contain(
-        &output,
-        "custom_iterator_stops_early (proof: UNKNOWN, assumed: no)",
-    );
-    assert_function_result(&output, "custom_iterator_changes_config", "UNKNOWN");
-    let changing = extract_block_after(&output, "function: custom_iterator_changes_config");
-    assert_contain(changing, "Init | Unknown");
-    assert_contain(
-        &output,
-        "custom_iterator_changes_config (proof: UNKNOWN, assumed: no)",
-    );
+    // A later use of the buffer has its own verdict, separate from the loop proof.
+    for function in [
+        "write_other_ptr",
+        "custom_iterator_skips_slots_then_use",
+        "custom_iterator_skips_forwarded_slot",
+        "custom_iterator_stops_early_then_use",
+    ] {
+        let proof = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(proof, "Init | Unknown");
+        assert_contain(proof, "loop contract proof: UNKNOWN");
+        assert_contain(&output, &format!("{function} (proof: UNKNOWN, assumed: no)"));
+        assert_not_contain(proof, "result: SOUND");
+    }
+    let stopped = "custom_iterator_stops_early_then_use";
+    assert_function_result(&output, stopped, "UNSOUND");
+    let proof = extract_block_after(&output, &format!("function: {stopped}"));
+    assert_contain(proof, "Init | Failed");
 }
 
 #[test]

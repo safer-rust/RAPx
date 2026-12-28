@@ -5,22 +5,45 @@
 #[rapx::requires(InBound(_ptr, u32, 1), kind = "precond")]
 unsafe fn require_scc_inbound(_ptr: *const u32) {}
 
-// UNSOUND: loop guard `i < data.len()` does not imply `i + 1 < data.len()`.
-// At the final iteration (i = data.len() - 1), `ptr.wrapping_add(i + 1)` points
-// one element past the end of the allocation — an off-by-one bug.
-//
-// The SMT can symbolically reason about the arithmetic relationship between
-// the guard variable `i` and the access index `i + 1`, so this violation is
-// detectable regardless of loop-unrolling depth.
-//
-// Category 1 (static): single-round expansion already catches the off-by-one
-// through the callee contract InBound check.
+// The final iteration checks a one-past pointer.
 #[rapx::verify]
 pub fn unsound_scc_off_by_one(data: &[u32]) {
     let ptr = data.as_ptr();
     let mut i = 0usize;
     while i < data.len() {
         let current = ptr.wrapping_add(i + 1);
+        unsafe {
+            require_scc_inbound(current);
+        }
+        i += 1;
+    }
+}
+
+// The length guard delays the failing iteration until at least ten elements.
+#[rapx::verify]
+pub fn unsound_len_guard_off_by_one(data: &[u32]) {
+    let len = data.len();
+    if len < 10 {
+        return;
+    }
+    let ptr = data.as_ptr();
+    let mut i = 0usize;
+    while i < len {
+        let current = ptr.wrapping_add(i + 1);
+        unsafe {
+            require_scc_inbound(current);
+        }
+        i += 1;
+    }
+}
+
+// Unlike wrapping_add, add also checks the offset itself.
+#[rapx::verify]
+pub fn unsound_ptr_add_off_by_one(data: &[u32]) {
+    let ptr = data.as_ptr();
+    let mut i = 0usize;
+    while i < data.len() {
+        let current = unsafe { ptr.add(i + 1) };
         unsafe {
             require_scc_inbound(current);
         }
