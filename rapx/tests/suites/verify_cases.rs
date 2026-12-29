@@ -62,6 +62,8 @@ fn linked_list_rawptr() {
     assert_contain(push, "path [0, 1, 2, 3, 4, 6, 7] | SOUND");
     assert_contain(push, "checkpoint bb9:");
     assert_not_contain(push, "loop induction");
+    assert_contain(push, "[hazard] Writable | Proved");
+    assert_not_contain(push, "[hazard] Alias");
     let from_vec = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
     assert_contain(from_vec, "exhausted, accumulator moved to return");
     // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still

@@ -434,30 +434,34 @@ pub(crate) fn check_alias_vm<'tcx>(
     let nonnull_ref = query
         .callee
         .and_then(|callee| pointer_flow::nonnull_ref_return(vm_state.tcx, callee));
-    // A `&mut` needs a pointer that may write. The type of the parameter it
-    // points into does not tell: `s.as_ptr().cast_mut()` is read-only even when
-    // `s` is a `&mut`. Calls such as `from_raw_parts_mut` check `Writable`.
+    let producer = query
+        .callee
+        .and_then(|callee| pointer_effect::alias_producer(vm_state.tcx, callee));
+    // Creating a mutable view requires write permission over its range,
+    // even if the caller never writes through the resulting reference.
     let slice_len = query
         .callee
         .filter(|callee| diagnostic_api::is_slice_from_raw_parts_mut(vm_state.tcx, *callee))
         .and_then(|_| query.args.get(1))
         .map(|len| vm_state.value_of_operand(len).z3_term);
-    let writable =
-        if query.is_mut_ref || nonnull_ref == Some(Mutability::Mut) || slice_len.is_some() {
-            vm_state
-                .callsite_contract_target_expr(&query.args, target)
-                .map_or(Some(true), |pointer| {
-                    vm_state.permits_write(&pointer, slice_len.as_ref(), query.caller)
-                })
-        } else {
-            Some(true)
-        };
+    let writable = if let Some(AliasProducer::View(HazardKind::UniqueView, source)) = producer {
+        query.args.get(source).and_then(|arg| {
+            let pointer = vm_state.value_of_operand(arg);
+            vm_state.permits_write(&pointer, slice_len.as_ref(), query.caller)
+        })
+    } else if query.is_mut_ref || nonnull_ref == Some(Mutability::Mut) || slice_len.is_some() {
+        vm_state
+            .callsite_contract_target_expr(&query.args, target)
+            .and_then(|pointer| vm_state.permits_write(&pointer, slice_len.as_ref(), query.caller))
+    } else {
+        Some(true)
+    };
     if writable == Some(false) {
         return VmAliasResult::Failed(
             "&mut through a shared reference writes immutable data".into(),
         );
     }
-    match check_alias_exclusivity(vm_state, query, target, nonnull_ref) {
+    match check_alias_exclusivity(vm_state, query, target, nonnull_ref, producer) {
         VmAliasResult::Proved if writable.is_none() => VmAliasResult::Unknown,
         result => result,
     }
@@ -468,9 +472,10 @@ fn check_alias_exclusivity<'tcx>(
     query: &QueryContext<'tcx>,
     target: &ContractExpr<'tcx>,
     nonnull_ref: Option<Mutability>,
+    producer: Option<AliasProducer>,
 ) -> VmAliasResult {
-    let callee = match query.callee {
-        Some(c) => c,
+    match query.callee {
+        Some(_) => {}
         None => {
             let Some(origin_arg) = query.args.first() else {
                 return VmAliasResult::Unknown;
@@ -756,7 +761,7 @@ fn check_alias_exclusivity<'tcx>(
         return VmAliasResult::Proved;
     }
 
-    let Some(producer) = pointer_effect::alias_producer(vm_state.tcx, callee) else {
+    let Some(producer) = producer else {
         return VmAliasResult::Unknown;
     };
 

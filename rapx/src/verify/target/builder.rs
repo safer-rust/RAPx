@@ -9,8 +9,8 @@ use crate::analysis::dataflow::{
 use crate::analysis::safety_flow::{is_drop_impl, is_unsafe_fn};
 use crate::compat::{FxHashMap, MirTerminatorExt as _};
 use crate::contract::{
-    self, ContractExpr, ContractKind, ContractPlace, NumericPredicate, PlaceBase, Property,
-    PropertyArg, PropertyKind, RelOp, UnaryOp,
+    self, ContractExpr, ContractKind, ContractPlace, MirBase as _, NumericPredicate, PlaceBase,
+    Property, PropertyArg, PropertyKind, RelOp, UnaryOp,
     attr::{bind_alive_regions, get_struct_invariants_from_annotation},
     resolve::int_type_min_max,
     type_invariants::build_type_invariants_for_fn_params,
@@ -146,6 +146,7 @@ fn call_writable_properties<'tcx>(
     callee: DefId,
     func: &Operand<'tcx>,
     arg_count: usize,
+    requires: &[Property<'tcx>],
 ) -> Vec<Property<'tcx>> {
     if VerifierCallSemantics::has_atomic_write_permission(tcx, callee) {
         return Vec::new();
@@ -166,11 +167,19 @@ fn call_writable_properties<'tcx>(
             .unwrap_or_default(),
         );
     }
-    // A call that returns `&mut` from a raw-pointer argument
-    // (`slice::from_raw_parts_mut`) reborrows it like `&mut *p`, so it needs
-    // write permission even before it writes.
+    // Alias checks write permission when constructing a mutable view.
+    // Keep actual writes above, and cover views lacking a matching Alias.
     if let Some(AliasProducer::View(HazardKind::UniqueView, source_arg)) =
         alias_producer(tcx, callee)
+        && !requires.iter().any(|property| {
+            let [PropertyArg::Expr(ContractExpr::Place(place))] = property.args() else {
+                return false;
+            };
+            property.kind() == Some(PropertyKind::Alias)
+                && property.contract_kind() != ContractKind::Option_
+                && place.projections.is_empty()
+                && place.base.to_local() == PlaceBase::Arg(source_arg).to_local()
+        })
     {
         writes.insert(source_arg);
     }
@@ -348,6 +357,14 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         let mir = self.tcx.optimized_mir(def_id);
         for checkpoint in &mut checkpoints {
             let data = &mir.basic_blocks[checkpoint.block];
+            let requires = if checkpoint.requires.is_empty() {
+                checkpoint
+                    .callee
+                    .and_then(|callee| callee_requires.get(&callee))
+                    .map_or(&[][..], |contract| contract.properties.as_slice())
+            } else {
+                &checkpoint.requires
+            };
             let write_checks = match data
                 .statements
                 .get(checkpoint.stmt_index)
@@ -364,7 +381,14 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         TerminatorKind::Call { func, args, .. }
                         | TerminatorKind::TailCall { func, args, .. },
                         Some(callee),
-                    ) => call_writable_properties(self.tcx, def_id, callee, func, args.len()),
+                    ) => call_writable_properties(
+                        self.tcx,
+                        def_id,
+                        callee,
+                        func,
+                        args.len(),
+                        requires,
+                    ),
                     _ => Vec::new(),
                 },
             };
@@ -372,11 +396,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                 continue;
             }
             if checkpoint.requires.is_empty() {
-                checkpoint.requires = checkpoint
-                    .callee
-                    .and_then(|callee| callee_requires.get(&callee))
-                    .map(|contract| contract.properties.clone())
-                    .unwrap_or_default();
+                checkpoint.requires = requires.to_vec();
             }
             checkpoint.requires.extend(write_checks);
         }

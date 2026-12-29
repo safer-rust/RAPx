@@ -121,3 +121,37 @@ pub fn sound_zero_sized_mut_view_through_shared(s: &mut [()]) {
         *x = ();
     }
 }
+
+// The source of a mutable view need not be the first argument.
+#[rapx::requires(Alias(p))]
+unsafe fn view<'a>(_: usize, p: *mut u32) -> &'a mut u32 {
+    unsafe { &mut *p }
+}
+
+#[rapx::verify]
+fn view_from_shared(s: &u32) {
+    let _ = unsafe { view(1, std::ptr::from_ref(s).cast_mut()) };
+}
+
+#[rapx::requires(NonNull(p))]
+unsafe fn view_without_alias<'a>(p: *mut u32) -> &'a mut u32 {
+    unsafe { &mut *p }
+}
+
+#[rapx::verify]
+fn unchecked_view_from_shared(s: &u32) {
+    let _ = unsafe { view_without_alias(std::ptr::from_ref(s).cast_mut()) };
+}
+
+#[rapx::requires(Alias(p))]
+unsafe fn view_and_write<'a>(p: *mut u32, q: *mut u32) -> &'a mut u32 {
+    unsafe {
+        *q = 2;
+        &mut *p
+    }
+}
+
+#[rapx::verify]
+fn write_other_through_shared(s: &mut u32, q: &u32) {
+    let _ = unsafe { view_and_write(s, std::ptr::from_ref(q).cast_mut()) };
+}

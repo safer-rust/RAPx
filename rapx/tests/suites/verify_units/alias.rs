@@ -452,5 +452,21 @@ fn alias_unsound_23() {
     assert_unproved_exclusive(&output, "unsound_direct_write_through_shared", &["Writable"]);
     assert_unproved_exclusive(&output, "unsound_local_shared_write", &["Writable"]);
     assert_unproved_exclusive(&output, "unsound_nonzero_copy_through_shared", &["Writable"]);
-    assert_unproved_exclusive(&output, "unsound_mut_view_through_shared_borrow", &["Writable"]);
+    assert_unproved_exclusive(&output, "unsound_mut_view_through_shared_borrow", &["Alias"]);
+    for (name, result) in [
+        ("unsound_mut_view_through_shared_borrow", "Failed"),
+        ("view_from_shared", "Failed"),
+        ("sound_mut_view_through_cell_slice", "Proved"),
+        ("sound_zero_sized_mut_view_through_shared", "Proved"),
+    ] {
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, &format!("[hazard] Alias | {result}"));
+        assert_not_contain(block, "[hazard] Writable");
+    }
+    for name in ["unchecked_view_from_shared", "write_other_through_shared"] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "[hazard] Writable | Failed");
+        assert_not_contain(block, "[hazard] Writable | Proved");
+    }
 }

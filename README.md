@@ -48,6 +48,10 @@ require write permission. It checks the pointer's recorded read-only flag
 and the byte ranges allowed by each enclosing shared borrow. Zero-byte
 writes pass. A known restriction takes precedence over an unresolved range.
 
+When a call creates a mutable reference, a mandatory `Alias` check on the
+source pointer includes write permission. RAPx reports this once under
+`Alias`. Actual writes by the call still have their own `Writable` checks.
+
 A pointer with no recorded restrictions passes this check even when its
 origin is unknown. `Writable` alone does not establish ownership, allocation
 validity, alignment, or the absence of conflicting live aliases.
