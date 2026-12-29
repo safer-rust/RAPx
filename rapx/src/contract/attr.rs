@@ -5,7 +5,6 @@ use crate::compat::GenericArgsRef;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::fn_info::{get_adt_def_id_by_adt_method, self_adt_args};
-use crate::util::mir_utils::has_contract_attr;
 use rustc_attr_ir::Attribute;
 use rustc_hir::{
     ItemKind,
@@ -39,6 +38,7 @@ pub(super) fn declaration_attrs(tcx: TyCtxt<'_>, source: DefId) -> &[Attribute] 
 
 pub(crate) fn is_named_contract_attr(attr: &Attribute, name: &str) -> bool {
     crate::compat::contract_attr_matches(attr, &[], name)
+        || (name == "invariant" && crate::compat::contract_attr_matches(attr, &[name], "any"))
         || crate::compat::attribute_path_matches(attr, &[Symbol::intern(name)])
 }
 
@@ -88,6 +88,23 @@ pub(crate) fn has_requirement(attr: &Attribute) -> bool {
         || crate::compat::contract_attr_matches(attr, &[], "rust_requires")
 }
 
+// safety-tags 0.11.1 accepts scoped any only on requires. Use the same
+// property grammar for both invariant spellings, keeping the original span.
+fn parse_source_attr(text: &str, name: &str) -> syn::Result<Option<AttrProperty>> {
+    if name == "invariant"
+        && let Some((kind, attr)) = safety_tags::syntax::scoped_attribute(text, &[name])?
+        && kind == "any"
+    {
+        let syn::Meta::List(list) = attr.meta else {
+            return Ok(None);
+        };
+        let args = list.tokens;
+        let normalized = quote::quote!(#[rapx::invariant(any(#args))]);
+        return parse_contract_attr(&normalized.to_string(), name);
+    }
+    parse_contract_attr(text, name)
+}
+
 /// Parse matching attributes and retain diagnostics for attributes that fail to parse.
 fn parse_named_attrs<'tcx>(
     attrs: impl IntoIterator<Item = &'tcx Attribute>,
@@ -104,7 +121,7 @@ fn parse_named_attrs<'tcx>(
         };
         let span = crate::compat::tool_attribute_span(attr);
         let attr_str = crate::compat::attribute_to_string(attr);
-        let error = match parse_contract_attr(attr_str.as_str(), attr_name) {
+        let error = match parse_source_attr(&attr_str, attr_name) {
             Ok(Some(property)) => return Some(Ok((span, attr_str, property))),
             Ok(None) => "expected a property call".into(),
             Err(err) => err.to_string(),
@@ -280,7 +297,9 @@ pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -
     let Some(local_def_id) = struct_def_id.as_local() else {
         return false;
     };
-    has_contract_attr(tcx, local_def_id, "invariant")
+    tcx.hir_attrs(tcx.local_def_id_to_hir_id(local_def_id))
+        .iter()
+        .any(|attr| is_named_contract_attr(attr, "invariant"))
 }
 
 /// Check whether a function's owning struct declares a RAPx invariant.
