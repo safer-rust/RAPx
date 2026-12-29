@@ -299,20 +299,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// An unresolved associated output may still require slice metadata.
     fn slice_output_is_slice(&self, ty: Ty<'tcx>) -> Option<bool> {
-        let mut pointee = mir_utils::pointee_ty(ty)?;
-        if matches!(pointee.kind(), TyKind::Alias(..)) {
-            pointee = self
-                .tcx
-                .try_normalize_erasing_regions(
-                    crate::compat::typing_env_post_analysis(
-                        self.tcx,
-                        self.path_state.current_frame.typing_owner(),
-                    ),
-                    rustc_type_ir::Unnormalized::dummy(pointee),
-                )
-                .ok()?;
-        }
-        match pointee.kind() {
+        match self.resolve_alias(mir_utils::pointee_ty(ty)?).kind() {
             TyKind::Slice(_) | TyKind::Str => Some(true),
             TyKind::Alias(..) => None,
             _ => Some(false),

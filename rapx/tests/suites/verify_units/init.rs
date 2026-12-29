@@ -22,6 +22,14 @@ sound_tests_multi! {
         "sound_copy_uninit_next_to_pointer",
         "sound_restored_after_uninit_copy",
     ],
+    init_std_sound_11: "verify_units/init/init_std_sound_11" => [
+        "sound_write_valid_bool",
+        "sound_write_through_wrapper",
+        "sound_write_byte_into_byte_field",
+        "sound_copy_bytes_into_integers",
+        "sound_write_byte_next_to_pointer",
+        "sound_swap_chars_in_chunks",
+    ],
 }
 
 #[test]
@@ -76,6 +84,15 @@ unsound_tests_multi! {
         "unsound_copy_uninit_twice" => "Init",
         "unsound_copy_uninit_over_aliased_pointer" => "Init",
         "unsound_partly_restored" => "Init",
+    ],
+    init_std_unsound_23: "verify_units/init/init_std_unsound_23" => [
+        "unsound_write_invalid_bool" => "Init",
+        "unsound_write_byte_into_generic" => "Init",
+        "unsound_write_byte_into_bool_field" => "Init",
+        "unsound_write_through_byte_view" => "Init",
+        "unsound_copy_bytes_into_bools" => "Init",
+        "unsound_copy_bytes_over_bool_field" => "Init",
+        "unsound_write_byte_over_aliased_pointer" => "Init",
     ],
 }
 

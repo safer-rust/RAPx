@@ -1,6 +1,7 @@
 //! Symbolic memory model for the VM.
 
 pub(crate) mod range;
+mod valid_write;
 mod whole_copy;
 
 fn array_read(array: &Array, index: &Int) -> Int {
@@ -496,6 +497,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if let Some(prov) = &target.provenance {
             self.forget_memory_values(prov.alloc_id);
         }
+        self.mark_invalid_write(target, &copied, &count.z3_term);
         if concrete_count == Some(1) {
             self.write_through_pointer(target, Vec::new(), copied);
         }
@@ -887,17 +889,11 @@ impl<'tcx> VmExecutor<'tcx> {
         value_ty: Ty<'tcx>,
         count: &Int,
     ) {
-        let Some(alloc_id) = pointer.provenance_alloc_id() else {
-            return;
-        };
-        let root = self.root_alloc(alloc_id);
         let written = Int::mul(&[count, &self.size_sym(value_ty)]);
         let roots: Vec<_> = (0..self.path_state.mem_units.len())
             .map(AllocId)
             .filter(|&id| {
-                id == root
-                    || self.alloc(id).parent.is_none()
-                        && self.raw_write_may_reach(pointer, root, &written, id)
+                self.alloc(id).parent.is_none() && self.write_may_reach(pointer, &written, id)
             })
             .collect();
         for id in (0..self.path_state.mem_units.len()).map(AllocId) {
@@ -927,10 +923,9 @@ impl<'tcx> VmExecutor<'tcx> {
         value_ty: Ty<'tcx>,
         count: &Int,
     ) {
-        let Some(alloc_id) = pointer
-            .provenance_alloc_id()
-            .filter(|&id| self.content(id).facts.may_be_uninit)
-        else {
+        let Some(alloc_id) = pointer.provenance_alloc_id().filter(|&id| {
+            self.content(id).facts.may_be_uninit && self.stays_valid(id, pointer, None, count)
+        }) else {
             return;
         };
         let written = Int::mul(&[count, &self.size_sym(value_ty)]);
@@ -954,6 +949,14 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.content_mut(id).facts.may_be_uninit = false;
             }
         }
+    }
+
+    /// Whether `bytes` written through `pointer` may change the storage `root`.
+    fn write_may_reach(&mut self, pointer: &VmValue<'tcx>, bytes: &Int, root: AllocId) -> bool {
+        pointer.provenance_alloc_id().is_some_and(|id| {
+            let written = self.root_alloc(id);
+            written == root || self.raw_write_may_reach(pointer, written, bytes, root)
+        })
     }
 
     /// Two raw pointers from the caller can point to the same memory, so
@@ -1055,6 +1058,10 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         self.forget_memory_values(left_prov.alloc_id);
         self.forget_memory_values(right_prov.alloc_id);
+        for pointer in [left, right] {
+            let value = VmValue::new(Int::fresh_const("swap_value"), ty);
+            self.mark_invalid_write(pointer, &value, &self.int(1));
+        }
         true
     }
 

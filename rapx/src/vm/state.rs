@@ -140,7 +140,8 @@ pub(crate) struct ContentFacts<'tcx> {
     pub moved_out_owner: Option<AllocId>,
     /// Whether the allocation contains a readable value.
     pub init: bool,
-    /// Whether some explored branch may leave this allocation uninitialized.
+    /// Whether some explored branch may leave this allocation uninitialized or
+    /// with an invalid value of its type.
     pub may_be_uninit: bool,
     /// Whether the inner `T` is still uninitialized after `MaybeUninit::uninit`.
     pub inner_uninit: bool,

@@ -45,15 +45,17 @@ impl<'tcx> VmExecutor<'tcx> {
                 if self.apply_strong_count_atomic_update(args, *pointer_arg, dest, func) {
                     return;
                 }
-                let Some(prov) = args
+                let Some((pointer, prov)) = args
                     .get(*pointer_arg)
-                    .and_then(|value| value.provenance.as_ref())
+                    .and_then(|value| Some((value, value.provenance.as_ref()?)))
                 else {
                     self.record_unsupported("atomic operation target");
                     return;
                 };
                 self.forget_memory_values(prov.alloc_id);
                 let ty = self.frame_body().local_decls[dest].ty;
+                let new = VmValue::new(Int::fresh_const("atomic_rmw_new"), ty);
+                self.mark_invalid_write(pointer, &new, &self.int(1));
                 let old = Int::fresh_const("atomic_rmw_old");
                 self.set_local(dest, VmValue::new(old, ty));
             }
