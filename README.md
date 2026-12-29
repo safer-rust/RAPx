@@ -41,6 +41,12 @@ Verification reports mark cleanup checkpoints with `[unwind]` in the heading.
 Within paths, `*` marks each MIR cleanup block. For example, `[0, 8*, 9*]`
 enters cleanup at `bb8`. Parentheses group the blocks of a loop induction step.
 
+Path results show the alternatives in `any(...)` and group conditions that
+must hold together in parentheses. Calls with different arguments appear on
+separate lines. A count such as `(x2)` marks identical checks with the same
+result on that path. For proved formulas longer than 80 characters, `...`
+replaces whole terms. Failed and unknown formulas remain unabridged.
+
 ### Write permission
 
 RAPx generates `[hazard] Writable` for raw pointer writes and calls that
@@ -63,6 +69,24 @@ For verification, omitting a loop invariant has the same effect as writing
 and on every backedge. If it cannot prove a loop summary, it can still check
 bounded paths and reports the loop bound when it limits coverage. Explicit
 invariants add proof obligations.
+
+For a single loop whose condition compares `usize` values, RAPx can try
+both upper and lower bounds. For example, starting at zero and incrementing
+by one in `while i != limit` can establish `i <= limit`. If a candidate
+fails, RAPx rechecks the remaining bounds without it. These inferred bounds
+apply only to scalar checks inside the loop. Bounds can refer to fields
+of scalar tuples, including nested fields such as `limits.1.0`. Each
+backedge must preserve the bound even if the loop writes to that field.
+When a call or indirect write may change a borrowed tuple field, numeric
+induction forgets its value and keeps facts about disjoint fields. Taking
+a raw address or borrowing the whole tuple disables this fallback.
+
+For a raw pointer loop that saves a successor before releasing the current
+node, RAPx checks which facts hold for both the initial pointer and the
+saved successor on the non-null branch. It also checks that the successor
+survives the release. A recognized acyclicity predicate must follow the
+same field from the same starting point. For private links, RAPx can also
+prove that each link points to a newer allocation.
 
 For a loop that consumes a `Vec`, RAPx can prove that a private accumulator
 satisfies its struct invariants on return. It checks the initial constructor,

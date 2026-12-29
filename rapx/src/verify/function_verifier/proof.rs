@@ -15,10 +15,11 @@ use crate::analysis::path::{
     PathTree,
     graph::{PathEnumerator, PathGraph},
 };
-use crate::analysis::recursive::traversal::{self, links};
+use crate::analysis::recursive::traversal;
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
 use crate::def_ids;
 use crate::proof::alias::slice::{self, SliceUse, SliceWriteOverlap};
+use crate::proof::loops::{bound_links, query_binding};
 use crate::proof::{
     checker::PropertyChecker,
     replay::{CachedGoal, ProofGoal},
@@ -34,65 +35,6 @@ use crate::verify::{
 
 use super::FunctionVerifier;
 use crate::vm::{VmExecutor, query_context::QueryContext, session::CleanupPolicy};
-
-fn query_binding<'a, 'tcx>(
-    tcx: TyCtxt<'tcx>,
-    property: &'a Property<'tcx>,
-) -> Option<(DefId, Vec<&'a contract::ContractPlace>)> {
-    let args = safety_tags::spec::ValidNumArgs::from_property(property)?;
-    let [condition] = args.condition else {
-        return None;
-    };
-    let contract::ContractExpr::MethodCall {
-        method,
-        receiver,
-        args,
-    } = &condition.lhs
-    else {
-        return None;
-    };
-    if condition.op != contract::RelOp::Eq
-        || !matches!(condition.rhs, contract::ContractExpr::Const(1))
-        || !crate::vm::inline::pointer_query(tcx, *method)
-    {
-        return None;
-    }
-    let places = std::iter::once(receiver.as_ref())
-        .chain(args)
-        .map(|arg| match arg {
-            contract::ContractExpr::Place(place) if place.base == contract::PlaceBase::Local(1) => {
-                Some(place)
-            }
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((*method, places))
-}
-
-/// Map the predicate's MIR endpoints to the caller's fields in argument order.
-fn bound_links(
-    tcx: TyCtxt<'_>,
-    method: DefId,
-    places: &[&contract::ContractPlace],
-) -> Option<links::Links<usize>> {
-    let shape = links::infer(tcx, method)?;
-    let [head, tail] = shape.ends.map(|p| {
-        if let [receiver] = places
-            && receiver.projections.is_empty()
-        {
-            return links::field(p);
-        }
-        let arg = p.as_local()?.as_usize().checked_sub(1)?;
-        match places.get(arg)?.projections.as_slice() {
-            [contract::ContractProjection::Field { index }] => Some(*index),
-            _ => None,
-        }
-    });
-    Some(links::Links {
-        ends: [head?, tail?],
-        edges: shape.edges,
-    })
-}
 
 /// This rule is only used for an identical fact established at entry.
 pub(super) fn preserves_pointer_query<'tcx>(

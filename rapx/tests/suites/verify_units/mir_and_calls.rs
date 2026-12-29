@@ -309,7 +309,8 @@ fn intrinsic_flow_01() {
     ]);
     // The NonVolatile placeholder only applies to the contract on the copy.
     let copy = extract_block_after(&output, "function: sound_direct_intrinsic_copy");
-    assert_contain(copy, "NonVolatile | Proved");
+    assert_contain(copy, "NonVolatile(src, T, count) | Proved");
+    assert_contain(copy, "NonVolatile(dst, T, count) | Proved");
     let block = extract_block_after(&output, "function: unknown_volatile_store_wrapper");
     assert_contain(block, "  unsupported operations:");
     assert_contain(block, "volatile_store");

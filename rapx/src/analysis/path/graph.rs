@@ -183,6 +183,8 @@ pub struct PathGraph<'tcx> {
 struct ReachabilityFacts {
     /// Statement assignments and recognized value origins, indexed by MIR block.
     block_info: Vec<BlockFacts>,
+    /// Defining block for locals assigned exactly once by a statement.
+    unique_defs: Vec<Option<usize>>,
     /// Enum discriminant sources and variant counts used to resolve switch branches.
     disc_info: DiscriminantInfo,
     /// Maps an aggregate field ID to the local used to initialize it.
@@ -202,6 +204,13 @@ fn build_function_info<'tcx>(
 ) -> ReachabilityFacts {
     let basicblocks = &body.basic_blocks;
     let mut block_info = Vec::new();
+    let mut unique_defs = vec![None; body.local_decls.len()];
+    let mut defined = vec![false; body.local_decls.len()];
+    defined[1..body.arg_count + 1].fill(true);
+    let mut define = |dest: usize, block: Option<usize>| {
+        unique_defs[dest] = if defined[dest] { None } else { block };
+        defined[dest] = true;
+    };
     let mut disc_info = DiscriminantInfo::default();
     let mut aggregate_field_sources: FxHashMap<usize, usize> = FxHashMap::default();
     let mut field_projection_source: FxHashMap<usize, usize> = FxHashMap::default();
@@ -246,6 +255,7 @@ fn build_function_info<'tcx>(
                     // nor its discriminant, including for global origin lookup.
                     continue;
                 }
+                define(dest, place.projection.is_empty().then_some(i));
                 if !info.assigned_locals.contains(&dest) {
                     info.assigned_locals.push(dest);
                 }
@@ -480,6 +490,17 @@ fn build_function_info<'tcx>(
             }
         }
 
+        // A call result or a resumed yield also overwrites its destination,
+        // but neither provides a statement origin we can follow.
+        if let TerminatorKind::Call { destination, .. }
+        | TerminatorKind::Yield {
+            resume_arg: destination,
+            ..
+        } = &bb.rapx_terminator().kind
+            && let Some(local) = destination.as_local()
+        {
+            define(local.as_usize(), None);
+        }
         block_info.push(info);
     }
 
@@ -488,8 +509,10 @@ fn build_function_info<'tcx>(
         cast_chains.remove(&dest);
     }
 
+    field_projection_source.retain(|dest, _| unique_defs[*dest].is_some());
     ReachabilityFacts {
         block_info,
+        unique_defs,
         disc_info,
         aggregate_field_sources,
         field_projection_source,
@@ -960,17 +983,13 @@ impl<'tcx> PathGraph<'tcx> {
             if let Some(&field) = self.facts.field_projection_source.get(&cur) {
                 return field;
             }
-            let mut next: Option<usize> = None;
-            for info in &self.facts.block_info {
-                if let Some(&src) = info.origin.get(&cur).and_then(LocalOrigin::as_copy) {
-                    next = Some(src);
-                    break;
-                }
-            }
-            match next {
-                Some(src) => cur = src,
-                None => return cur,
-            }
+            // A loop-carried local may only be a copy on entry. Treating
+            // that initial source as its permanent identity can make a
+            // later exit comparison appear to compare a value to itself.
+            let Some(&src) = self.unique_origin(cur).and_then(LocalOrigin::as_copy) else {
+                return cur;
+            };
+            cur = src;
         }
     }
 
@@ -1415,21 +1434,8 @@ impl<'tcx> PathGraph<'tcx> {
 
     /// Only use a global origin when the MIR local has a single definition.
     fn unique_origin(&self, local: usize) -> Option<&LocalOrigin> {
-        let mut origin = None;
-        for info in &self.facts.block_info {
-            for &assigned in &info.assigned_locals {
-                if assigned == local {
-                    if origin.is_some() {
-                        return None;
-                    }
-                    origin = info.origin.get(&local);
-                    if origin.is_none() {
-                        return None;
-                    }
-                }
-            }
-        }
-        origin
+        let block = (*self.facts.unique_defs.get(local)?)?;
+        self.facts.block_info[block].origin.get(&local)
     }
 
     /// Recursively resolve a local's value through constraint copies,

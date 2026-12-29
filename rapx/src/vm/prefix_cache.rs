@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Local},
+    mir::{BasicBlock, Local, Place},
     ty::Ty,
 };
 
@@ -26,7 +26,7 @@ pub(crate) enum PrefixItemKey<'tcx> {
     LoopBufferWrite(Local, Local, Ty<'tcx>, bool),
     LoopBufferLen(Local, Local),
     LoopBufferRead(Local, Local, Ty<'tcx>),
-    LoopScalarLoad(Local),
+    LoopScalarLoad(Place<'tcx>),
     /// Function, MIR block, and statement index.
     Statement(DefId, BasicBlock, usize),
     /// Function, MIR block, and selected successor.

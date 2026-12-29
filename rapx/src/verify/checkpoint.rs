@@ -12,11 +12,11 @@ use crate::util::{mir_utils::pointee_ty, name::get_cleaned_def_path_name};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Local, Location, Operand, Place},
-    ty::{Ty, TyCtxt},
+    ty::TyCtxt,
 };
 
 use crate::contract::{
-    ContractExpr, ContractKind, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
+    ContractExpr, ContractPlace, PlaceBase, Property, PropertyArg, PropertyKind,
 };
 
 /// MIR block containing a verification checkpoint.
@@ -181,7 +181,11 @@ impl<'tcx> Checkpoints<'tcx> {
                         block: site.location.block,
                         args: vec![Operand::Copy(Place::from(site.pointer))],
                         kind: CheckpointKind::RawPtrDeref,
-                        requires: raw_ptr_deref_requirements(ty, site.access),
+                        requires: crate::contract::raw_ptr_deref_requirements(
+                            ContractPlace::arg(0),
+                            ty,
+                            site.access,
+                        ),
                         is_mut_ref: site.access == RawPtrAccess::MutRef,
                         destination: site.destination,
                         stmt_index: site.location.statement_index,
@@ -199,48 +203,6 @@ impl<'tcx> Checkpoints<'tcx> {
         }
         result
     }
-}
-
-fn raw_ptr_deref_requirements<'tcx>(
-    pointee: Ty<'tcx>,
-    access: RawPtrAccess,
-) -> Vec<Property<'tcx>> {
-    let target = PropertyArg::Expr(ContractExpr::Place(ContractPlace {
-        base: PlaceBase::Arg(0),
-        projections: vec![],
-    }));
-    let ty = PropertyArg::Ty(pointee);
-    let count = PropertyArg::Expr(ContractExpr::Const(1));
-    let range_args = || vec![target.clone(), ty.clone(), count.clone()];
-
-    let is_ref = matches!(access, RawPtrAccess::SharedRef | RawPtrAccess::MutRef);
-    let mut properties = Vec::new();
-    if is_ref {
-        properties.push(Property::new_atom(PropertyKind::Init, range_args()));
-        properties.push(Property::new_atom(
-            PropertyKind::NonNull,
-            vec![target.clone()],
-        ));
-    }
-    properties.extend([
-        Property::new_atom(PropertyKind::Allocated, range_args()),
-        Property::new_atom(PropertyKind::InBound, range_args()),
-        Property::new_atom(PropertyKind::Align, vec![target.clone(), ty.clone()]),
-    ]);
-    if access == RawPtrAccess::Write {
-        let mut writable = Property::new_atom(PropertyKind::WriteAccess, vec![target.clone()]);
-        writable.set_contract_kind(ContractKind::Hazard);
-        properties.push(writable);
-    }
-    if is_ref {
-        let mut alias = Property::new_atom(PropertyKind::Alias, vec![target.clone()]);
-        alias.set_contract_kind(ContractKind::Hazard);
-        properties.push(alias);
-    }
-    if access == RawPtrAccess::Read {
-        properties.push(Property::new_atom(PropertyKind::Typed, vec![target, ty]));
-    }
-    properties
 }
 
 fn static_mut_checkpoint<'tcx>(

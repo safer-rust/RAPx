@@ -1,4 +1,4 @@
-//! Project a loop proof onto scalars whose storage the function never exposes.
+//! Project a loop proof onto scalars, forgetting values exposed to indirect writes.
 //!
 //! Opaque calls and memory reads may produce any value of the destination type.
 //! This projection proves numeric obligations only. It cannot justify discarding
@@ -6,7 +6,8 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, Location, Operand, Rvalue, StatementKind, TerminatorKind, visit::Visitor,
+    BasicBlock, Body, Location, Operand, Place, Rvalue, StatementKind, TerminatorKind,
+    visit::Visitor,
 };
 use rustc_middle::ty::TyCtxt;
 
@@ -53,6 +54,44 @@ pub(crate) fn replay<'tcx>(
         return None;
     }
 
+    replay_scalars(tcx, def_id, body, path, head, checkpoint, &[])
+}
+
+/// Only for checking numeric obligations. Other callers still require
+/// private storage because they may reuse the resulting state at an exit.
+pub(super) fn numeric_items<'tcx>(
+    graph: &PathGraph<'tcx>,
+    path: &[usize],
+    head: Option<&LoopContractStep<'tcx>>,
+    exposed: &[Place<'tcx>],
+) -> Option<Vec<RelevantItem<'tcx>>> {
+    replay_scalars(
+        graph.tcx(),
+        graph.def_id(),
+        graph.cfg.body(),
+        path,
+        head,
+        None,
+        exposed,
+    )
+}
+
+fn replay_scalars<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    body: &Body<'tcx>,
+    path: &[usize],
+    head: Option<&LoopContractStep<'tcx>>,
+    checkpoint: Option<usize>,
+    exposed: &[Place<'tcx>],
+) -> Option<Vec<RelevantItem<'tcx>>> {
+    let forget_exposed = |items: &mut Vec<_>| {
+        items.extend(
+            exposed
+                .iter()
+                .map(|&dest| RelevantItem::LoopScalarLoad { dest }),
+        );
+    };
     let mut items: Vec<_> = head
         .cloned()
         .map(RelevantItem::LoopContract)
@@ -76,6 +115,9 @@ pub(crate) fn replay<'tcx>(
             match &stmt.kind {
                 StatementKind::Assign(assign) => {
                     let (dest, value) = &**assign;
+                    if dest.is_indirect() {
+                        forget_exposed(&mut items);
+                    }
                     if !scalar_place(body, dest) {
                         if scalar_value(body.local_decls[dest.local].ty) {
                             return None;
@@ -90,9 +132,7 @@ pub(crate) fn replay<'tcx>(
                             statement_index: stmt_index,
                         },
                     ) {
-                        items.push(RelevantItem::LoopScalarLoad {
-                            dest: dest.as_local()?,
-                        });
+                        items.push(RelevantItem::LoopScalarLoad { dest: *dest });
                         continue;
                     }
                 }
@@ -124,6 +164,9 @@ pub(crate) fn replay<'tcx>(
                 target: Some(target),
                 ..
             } if *target == next => {
+                // Even a call with no reference arguments could use a
+                // reference saved by an earlier call.
+                forget_exposed(&mut items);
                 if !scalar_place(body, destination) {
                     if scalar_value(body.local_decls[destination.local].ty) {
                         return None;
@@ -156,9 +199,7 @@ pub(crate) fn replay<'tcx>(
                             | CallEffect::ReturnBoundedArithmetic { .. }])
                     ) || scalar_call_uses_only_local_storage(tcx, def_id, func));
                 if !scalar_call {
-                    items.push(RelevantItem::LoopScalarLoad {
-                        dest: destination.as_local()?,
-                    });
+                    items.push(RelevantItem::LoopScalarLoad { dest: *destination });
                     continue;
                 }
             }

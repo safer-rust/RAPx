@@ -12,6 +12,7 @@ pub(crate) mod type_invariants;
 
 pub(crate) use safety_tags::{ContractKind, PropertyKind, is_static_lifetime_ident, spec};
 
+use crate::analysis::safety_flow::RawPtrAccess;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::Local,
@@ -52,4 +53,45 @@ impl MirBase for PlaceBase {
             PlaceBase::Local(n) => Local::from_usize(*n),
         }
     }
+}
+
+/// The checkpoint and its induction proof must agree on the accessed range.
+pub(crate) fn raw_ptr_deref_requirements<'tcx>(
+    place: ContractPlace,
+    pointee: Ty<'tcx>,
+    access: RawPtrAccess,
+) -> Vec<Property<'tcx>> {
+    let target = PropertyArg::Expr(ContractExpr::Place(place));
+    let ty = PropertyArg::Ty(pointee);
+    let count = PropertyArg::Expr(ContractExpr::Const(1));
+    let range_args = || vec![target.clone(), ty.clone(), count.clone()];
+
+    let is_ref = matches!(access, RawPtrAccess::SharedRef | RawPtrAccess::MutRef);
+    let mut properties = Vec::new();
+    if is_ref {
+        properties.push(Property::new_atom(PropertyKind::Init, range_args()));
+        properties.push(Property::new_atom(
+            PropertyKind::NonNull,
+            vec![target.clone()],
+        ));
+    }
+    properties.extend([
+        Property::new_atom(PropertyKind::Allocated, range_args()),
+        Property::new_atom(PropertyKind::InBound, range_args()),
+        Property::new_atom(PropertyKind::Align, vec![target.clone(), ty.clone()]),
+    ]);
+    if access == RawPtrAccess::Write {
+        let mut writable = Property::new_atom(PropertyKind::WriteAccess, vec![target.clone()]);
+        writable.set_contract_kind(ContractKind::Hazard);
+        properties.push(writable);
+    }
+    if is_ref {
+        let mut alias = Property::new_atom(PropertyKind::Alias, vec![target.clone()]);
+        alias.set_contract_kind(ContractKind::Hazard);
+        properties.push(alias);
+    }
+    if access == RawPtrAccess::Read {
+        properties.push(Property::new_atom(PropertyKind::Typed, vec![target, ty]));
+    }
+    properties
 }

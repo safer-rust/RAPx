@@ -24,7 +24,7 @@ use super::state::{
 };
 
 impl<'tcx> VmExecutor<'tcx> {
-    /// Materialize a struct parameter or a modeled constructor result.
+    /// Materialize a struct or tuple parameter or a modeled constructor result.
     pub(crate) fn materialize_struct(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
         let local_idx = local.as_usize();
@@ -520,29 +520,26 @@ impl<'tcx> VmExecutor<'tcx> {
         ))
     }
 
-    /// Materialize fields across the nested ADT.
+    /// Give each field a stable symbolic value across repeated reads.
     fn materialize_fields(&mut self, local: Local, ty: Ty<'tcx>) {
         self.materialize_fields_inner(local, Vec::new(), ty);
     }
 
-    /// `prefix` locates the current ADT within the local.
+    /// `prefix` locates the current aggregate within the local.
     fn materialize_fields_inner(&mut self, local: Local, prefix: Vec<usize>, ty: Ty<'tcx>) {
-        let TyKind::Adt(adt_def, substs) = ty.kind() else {
-            return;
-        };
-        if prefix.len() >= MAX_FIELD_DEPTH || adt_def.is_enum() {
+        if prefix.len() >= MAX_FIELD_DEPTH
+            || !matches!(ty.kind(), TyKind::Adt(..) | TyKind::Tuple(_))
+        {
             return;
         }
-        let variant = adt_def.non_enum_variant();
-        for (idx, field_def) in variant.fields.iter().enumerate() {
-            let field_ty: Ty<'tcx> = mir_utils::field_ty(self.tcx, field_def, substs);
+        for (idx, field_ty) in self.aggregate_field_tys(ty).into_iter().enumerate() {
             let mut path = prefix.clone();
             path.push(idx);
             if self.init_ptr_field(local, path.clone(), field_ty) {
                 continue;
             }
-            if let TyKind::Adt(inner_adt, _) = field_ty.kind()
-                && !inner_adt.is_enum()
+            if matches!(field_ty.kind(), TyKind::Tuple(_))
+                || matches!(field_ty.kind(), TyKind::Adt(inner, _) if !inner.is_enum())
             {
                 self.materialize_fields_inner(local, path, field_ty);
                 continue;

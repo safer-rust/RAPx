@@ -58,6 +58,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         }
                         self.assert_value_invariants(local);
                     }
+                    TyKind::Tuple(fields) if !fields.is_empty() => self.materialize_struct(local),
                     TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),
                     TyKind::Ref(..) => {
                         self.init_reference_param(local);

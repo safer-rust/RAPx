@@ -1,0 +1,9 @@
+[package]
+name = "raw_cursor_inference"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+safety-tags = "0.11.6"
+
+[workspace]

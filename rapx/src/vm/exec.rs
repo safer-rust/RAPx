@@ -376,8 +376,11 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             RelevantItem::LoopScalarLoad { dest } => {
                 self.path_state.diagnostics.active_mir = None;
-                let ty = self.frame_body().local_decls[*dest].ty;
-                self.havoc_loop_value(*dest, &[], ty);
+                let fields = crate::util::mir_utils::direct_fields(dest.as_ref())
+                    .expect("scalar replay only emits direct field projections");
+                let path: Vec<_> = fields.iter().map(|field| field.as_usize()).collect();
+                let ty = dest.ty(&self.frame_body().local_decls, self.tcx).ty;
+                self.havoc_loop_value(dest.local, &path, ty);
                 true
             }
             RelevantItem::LoopBufferLen { buffer, dest } => {

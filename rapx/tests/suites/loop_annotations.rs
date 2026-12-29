@@ -21,6 +21,68 @@ static EXACT_LOOP_EXIT: LazyLock<String> = LazyLock::new(|| {
 });
 
 #[test]
+fn loop_inferred_scalar_bounds() {
+    let output = run_loop_case("inferred_bounds", CMD_VERIFY_TARGETED);
+    for (name, bound) in [
+        ("implicit", "limit"),
+        ("empty", "limit"),
+        ("stable_field", "pair.0"),
+        ("nested", "bound.1.0"),
+    ] {
+        assert_function_result(&output, name, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        for phase in ["first entry", "backedge"] {
+            assert_contain(block, &format!("inferred {phase}) ValidNum(mut i <= {bound})"));
+        }
+        assert_not_contain(block, &format!("mut i >= {bound}"));
+        assert_contain(block, "proved invariant at");
+    }
+    assert_function_result(&output, "overshoot", "UNSOUND");
+    let overshoot = extract_block_after(&output, "function: overshoot");
+    assert_not_contain(overshoot, "inferred backedge");
+    assert_contain(overshoot, "ValidNum | Failed");
+    assert_function_result(&output, "repeated_read", "SOUND");
+    assert_function_result(&output, "distinct_fields", "UNSOUND");
+    assert_function_result(&output, "wrong_field", "UNSOUND");
+    let wrong = extract_block_after(&output, "function: wrong_field");
+    assert_contain(wrong, "inferred backedge) ValidNum(mut i <= pair.0)");
+    assert_not_contain(wrong, "mut i <= pair.1");
+    for name in ["dependent", "direct_copy", "projected_copy", "changed_field"] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "ValidNum | Failed");
+        assert_not_contain(block, "inferred backedge");
+    }
+    assert_function_result(&output, "declared", "UNSOUND");
+    let declared = extract_block_after(&output, "function: declared");
+    assert_contain(declared, "first entry) ValidNum(mut i >= limit)");
+    assert_contain(declared, "| Failed");
+}
+
+#[test]
+fn loop_borrowed_tuple_fields() {
+    let output = run_loop_case("field_borrows", CMD_VERIFY_TARGETED);
+    for (name, field) in [
+        ("via_other", "pair.0"),
+        ("sibling_store", "pair.0"),
+        ("nested_other", "pair.1.0"),
+    ] {
+        assert_function_result(&output, name, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, &format!("inferred backedge) ValidNum(mut i <= mut {field})"));
+        assert_contain(block, "proved invariant at");
+    }
+    for name in [
+        "via_ref", "via_raw", "via_direct", "same_store", "entire", "choose", "nested_parent",
+    ] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_not_contain(block, "inferred backedge");
+        assert_contain(block, "ValidNum | Failed");
+    }
+}
+
+#[test]
 fn loop_invariant_alternatives() {
     let output = run_loop_case("loop_any", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "switch_branch", "SOUND");
@@ -722,7 +784,8 @@ fn loop_slice_permutation_preserves_initialization_only() {
         assert_function_result(output, name, "SOUND");
         let proof = extract_block_after(output, &format!("function: {name}"));
         assert_contain(proof, "proved loop exit");
-        assert_contain(proof, "Init | Proved");
+        assert_contain(proof, "Init(a, u32, a.len()) | Proved");
+        assert_contain(proof, "Init(b, u32, b.len()) | Proved");
     }
     let extra = extract_block_after(output, "function: permutation_extra_store");
     assert_contain(extra, "with loop bound");

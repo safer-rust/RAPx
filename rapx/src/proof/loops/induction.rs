@@ -3,6 +3,7 @@
 
 use crate::contract::MirBase as _;
 mod builder;
+mod candidates;
 mod cursors;
 mod element_cycle;
 mod field_bound;
@@ -14,7 +15,7 @@ mod permutation;
 mod pointer;
 mod range;
 mod traversal;
-pub(crate) use links::preserves_links;
+pub(crate) use links::{bound_links, preserves_links, query_binding};
 mod window;
 pub(crate) use range::preserves_source_storage;
 pub(crate) use traversal::preserves_traversal;
@@ -328,27 +329,34 @@ pub(crate) fn prove_with_return<'tcx>(
             verifier.prove_numeric_cursor_obligations(annotations);
         }
     }
-    // Try auxiliary pointer induction only after discharging the annotated
-    // goals. Never assume a conjecture or use one to elide loop iterations.
+    // Auxiliary hypotheses never replace an unproved user obligation.
     if matches!(mode, LoopProofMode::Reachable) && !budget.expired() {
         for (&header, clauses) in annotations {
-            if !statuses
-                .get(&header)
-                .is_some_and(|s| s.invariant && s.checkpoint_induction.is_none())
-                || !clauses
-                    .iter()
-                    .flat_map(|c| &c.properties)
-                    .all(|p| p.kind() == Some(PropertyKind::ValidNum))
+            let Some(status) = statuses.get_mut(&header) else {
+                continue;
+            };
+            if status.refuted
+                || status.checkpoint_induction.is_some()
+                || !clauses.iter().all(|c| {
+                    c.site.name == LoopAnnotationKind::Invariant
+                        && c.properties.iter().all(|p| numeric_fact(graph, p))
+                })
+                || (!status.invariant && clauses.iter().any(|c| !c.properties.is_empty()))
             {
                 continue;
             }
+            let target = LoopProofTarget {
+                def_id: graph.def_id(),
+                header,
+            };
             if let Some(goals) = verifier.link_candidates(header) {
-                let target = LoopProofTarget {
-                    def_id: graph.def_id(),
-                    header,
-                };
                 let incoming = verifier.entry_paths(header);
-                verifier.verify_pointer_invariants(&target, &goals, incoming.as_deref(), true);
+                verifier.prove_candidates(goals, |v, facts| {
+                    v.verify_pointer_invariants(&target, facts, incoming.as_deref());
+                });
+            }
+            if annotations.len() == 1 && body.is_none() && returned.is_none() {
+                status.inferred_bounds = verifier.infer_bounds(&target, clauses);
             }
         }
     }
@@ -442,12 +450,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         } else {
             self.entry_paths(header)
         };
-        let (pointer_invariants_proved, max_backedges) = self.verify_pointer_invariants(
-            &induction,
-            &pointer_invariants,
-            entry_paths.as_deref(),
-            false,
-        );
+        let (pointer_invariants_proved, max_backedges) =
+            self.verify_pointer_invariants(&induction, &pointer_invariants, entry_paths.as_deref());
         let field_invariants_proved =
             self.verify_field_invariants(&induction, &field_invariants, entry_paths.as_deref());
         if self.results[first_independent_result..]
@@ -1094,6 +1098,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             && obligations
                 .iter()
                 .all(|fact| numeric_fact(self.graph, fact));
+        let exposed = std::cell::LazyCell::new(|| {
+            crate::analysis::dataflow::loop_access::exposed_scalar_fields(self.graph.cfg.body())
+        });
         let replay_index_entry = obligations.iter().any(|fact| index_fact(fact));
         let mut projected = false;
         for (prefix, path) in prefixes
@@ -1113,9 +1120,15 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                             .flatten()
                     })
                     .or_else(|| {
-                        let items = project_scalars
-                            .then(|| scalar::items(self.graph, &path.blocks, head))
-                            .flatten()?;
+                        if !project_scalars {
+                            return None;
+                        }
+                        let items = scalar::numeric_items(
+                            self.graph,
+                            &path.blocks,
+                            head,
+                            exposed.as_deref()?,
+                        )?;
                         projected_path = true;
                         Some(items)
                     })
@@ -1527,7 +1540,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                                         block,
                                         statement_index,
                                     },
-                                    Some(RelevantItem::LoopScalarLoad { dest }),
+                                    Some(RelevantItem::LoopScalarLoad { dest: dest.into() }),
                                 );
                             }
                         }

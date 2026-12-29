@@ -36,7 +36,9 @@
 use crate::analysis::path::graph::PathGraph;
 use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::contract::{ContractExpr, NumericPredicate, Property, PropertyArg, PropertyKind, RelOp};
+use crate::contract::{
+    ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind, RelOp,
+};
 use crate::util::{mir_utils, resolve};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -462,6 +464,126 @@ enum NumericTerm {
     Local(Local),
     /// Concrete integer constant.
     Const(i128),
+}
+
+/// Preserve field identity in proof candidates. The unrolling planner's
+/// local-only NumericTerm cannot distinguish two fields of one tuple.
+#[derive(Clone, Debug, PartialEq)]
+enum BoundOperand {
+    Place(ContractPlace),
+    Const(u128),
+}
+
+impl BoundOperand {
+    fn expr<'tcx>(&self) -> ContractExpr<'tcx> {
+        match self {
+            Self::Place(place) => ContractExpr::Place(place.clone()),
+            Self::Const(value) => ContractExpr::Const(*value),
+        }
+    }
+}
+
+/// A possible relation at the loop head. The comparison itself is a hint,
+/// never evidence that the relation holds before or after an iteration.
+#[derive(Clone, Debug)]
+pub(crate) struct ScalarBound {
+    lhs: BoundOperand,
+    op: RelOp,
+    rhs: BoundOperand,
+}
+
+impl ScalarBound {
+    pub(crate) fn property<'tcx>(&self) -> Property<'tcx> {
+        Property::from_numeric_predicates(vec![NumericPredicate::new(
+            self.lhs.expr(),
+            self.op,
+            self.rhs.expr(),
+        )])
+    }
+}
+
+/// Follow header temporaries back to the scalar values at the start of the
+/// iteration. Only direct fields of scalar tuples can be refreshed by havoc.
+fn header_comparison<'tcx>(
+    graph: &PathGraph<'tcx>,
+    header: BasicBlock,
+) -> Option<(BoundOperand, BoundOperand)> {
+    let body = graph.cfg.body();
+    let data = &body.basic_blocks[header];
+    let TerminatorKind::SwitchInt { discr, .. } = &data.rapx_terminator().kind else {
+        return None;
+    };
+    let cond = discr.place()?.as_local()?;
+    let (index, value) = data
+        .statements
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, stmt)| {
+            let StatementKind::Assign(pair) = &stmt.kind else {
+                return None;
+            };
+            (pair.0.as_local() == Some(cond)).then_some((index, &pair.1))
+        })?;
+    let (_, operands) = comparison_operands(value)?;
+    let operand = |arg: &Operand<'tcx>| {
+        if !arg.ty(&body.local_decls, graph.tcx()).is_usize() {
+            return None;
+        }
+        let Some(place) = arg.place() else {
+            let n = operand_const_i128(graph.tcx(), graph.def_id(), arg)?;
+            return Some(BoundOperand::Const(n.try_into().ok()?));
+        };
+        let mut local = place.local;
+        let mut fields = mir_utils::direct_fields(place.as_ref())?;
+        for stmt in data.statements[..index].iter().rev() {
+            let StatementKind::Assign(pair) = &stmt.kind else {
+                continue;
+            };
+            if pair.0.local != local {
+                continue;
+            }
+            let Rvalue::Use(src, ..) = &pair.1 else {
+                return None;
+            };
+            pair.0.as_local()?;
+            let src = src.place()?;
+            let mut prefix = mir_utils::direct_fields(src.as_ref())?;
+            prefix.append(&mut fields);
+            fields = prefix;
+            local = src.local;
+        }
+        if !super::loop_access::scalar_value(body.local_decls[local].ty) {
+            return None;
+        }
+        Some(BoundOperand::Place(ContractPlace::local(
+            local.as_usize(),
+            fields.iter().map(|f| f.as_usize()).collect(),
+        )))
+    };
+    Some((operand(&operands.0)?, operand(&operands.1)?))
+}
+
+pub(crate) fn header_bounds(graph: &PathGraph<'_>, header: BasicBlock) -> Vec<ScalarBound> {
+    let Some((lhs, rhs)) = header_comparison(graph, header) else {
+        return Vec::new();
+    };
+    if lhs == rhs
+        || matches!(
+            (&lhs, &rhs),
+            (BoundOperand::Const(_), BoundOperand::Const(_))
+        )
+    {
+        return Vec::new();
+    }
+    [RelOp::Le, RelOp::Ge]
+        .into_iter()
+        .map(|op| ScalarBound {
+            lhs: lhs.clone(),
+            op,
+            rhs: rhs.clone(),
+        })
+        .collect()
 }
 
 /// A MIR comparison that feeds a boolean branch.
@@ -1112,12 +1234,9 @@ fn plain_copy_source(rvalue: &Rvalue<'_>) -> Option<Local> {
     place.projection.is_empty().then_some(place.local)
 }
 
-/// Extract a simple comparison from an rvalue.
-fn comparison_fact<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    rvalue: &Rvalue<'tcx>,
-) -> Option<ComparisonFact> {
+fn comparison_operands<'a, 'tcx>(
+    rvalue: &'a Rvalue<'tcx>,
+) -> Option<(BinOp, &'a (Operand<'tcx>, Operand<'tcx>))> {
     let Rvalue::BinaryOp(op, operands) = rvalue else {
         return None;
     };
@@ -1127,8 +1246,18 @@ fn comparison_fact<'tcx>(
     ) {
         return None;
     }
+    Some((*op, operands))
+}
+
+/// Extract a simple comparison from an rvalue.
+fn comparison_fact<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    rvalue: &Rvalue<'tcx>,
+) -> Option<ComparisonFact> {
+    let (op, operands) = comparison_operands(rvalue)?;
     Some(ComparisonFact {
-        op: *op,
+        op,
         lhs: numeric_term_from_operand(tcx, def_id, &operands.0)?,
         rhs: numeric_term_from_operand(tcx, def_id, &operands.1)?,
     })

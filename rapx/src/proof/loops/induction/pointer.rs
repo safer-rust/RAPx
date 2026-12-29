@@ -182,7 +182,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         target: &LoopProofTarget,
         invariants: &[Property<'tcx>],
         incoming: Option<&[Vec<usize>]>,
-        inferred: bool,
     ) -> (bool, Option<usize>) {
         if invariants.is_empty() {
             return (true, None);
@@ -317,35 +316,16 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 )
             };
             all_proved &= result.is_proved() && backedge.is_proved();
-            if inferred && !(result.is_proved() && backedge.is_proved()) {
-                crate::rap_debug!(
-                    "candidate loop {:?} {:?} at {:?}: entry {:?}, backedge {:?}",
-                    target.def_id,
-                    property.kind(),
-                    target.header,
-                    result,
-                    backedge
-                );
-                continue;
-            }
             self.record(
                 target,
-                if inferred {
-                    "inferred first entry"
-                } else {
-                    "first entry"
-                },
+                super::candidates::ENTRY,
                 "incoming paths".into(),
                 property,
                 result,
             );
             self.record(
                 target,
-                if inferred {
-                    "inferred backedge"
-                } else {
-                    "backedge"
-                },
+                super::candidates::BACKEDGE,
                 if copied_ownership && backedge.is_proved() {
                     "ownership from entry contract"
                 } else if copied_field && backedge.is_proved() {

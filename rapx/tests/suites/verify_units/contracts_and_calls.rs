@@ -199,11 +199,11 @@ fn variant_and_resource_contracts() {
         ("unknown_fd", "UNKNOWN", "Opened | Unknown"),
         ("missing_pointee", "UNSOUND", "Pinned | Failed"),
         ("unknown_pin", "UNKNOWN", "Pinned | Unknown"),
-        ("met_option", "SOUND", "Or | Proved"),
-        ("unmet_option", "UNSOUND", "Or | Failed"),
-        ("size_suffices", "SOUND", "Or | Proved"),
-        ("copy_suffices", "SOUND", "Or | Proved"),
-        ("neither_suffices", "UNKNOWN", "Or | Unknown"),
+        ("met_option", "SOUND", "any(Size(T, 1): Option, Unreachable()) | Proved"),
+        ("unmet_option", "UNSOUND", "any(Size(T, 1): Option, Unreachable()) | Failed"),
+        ("size_suffices", "SOUND", "any(Size(T, 0): Option, Trait(T, Copy): Option) | Proved"),
+        ("copy_suffices", "SOUND", "any(Size(T, 0): Option, Trait(T, Copy): Option) | Proved"),
+        ("neither_suffices", "UNKNOWN", "any(Size(T, 0): Option, Trait(T, Copy): Option) | Unknown"),
         ("mutation_hazard", "UNKNOWN", "[hazard] ValidString | Unknown"),
     ] {
         assert_function_result(&output, name, result);
@@ -297,14 +297,14 @@ fn rust_struct_invariants() {
     let built = extract_block_after(&output, "function: Count::build");
     assert_contain(built, "exhausted, accumulator moved to return");
     let broken = extract_block_after(&output, "function: Path::broken");
-    assert_contain(broken, "NoRepeats | Proved");
-    assert_contain(broken, "Connected | Failed");
+    assert_contain(broken, "NoRepeats(first) | Proved");
+    assert_contain(broken, "Connected(last, first) | Failed");
     let cycle = extract_block_after(&output, "function: List::close_cycle");
-    assert_contain(cycle, "Acyclic | Unknown");
+    assert_contain(cycle, "Acyclic(head) | Unknown");
     assert_contain(&output, "unsupported Rust invariant `ResetHistory`");
-    assert_contain(&output, "Acyclic | Failed");
-    assert_contain(&output, "Distinct | Failed");
-    assert_contain(&output, "Positive | Failed");
+    assert_contain(&output, "Acyclic(head) | Failed");
+    assert_contain(&output, "Distinct(self) | Failed");
+    assert_contain(&output, "Positive(value) | Failed");
     assert_contain(&output, "must start with an uppercase letter");
     assert_contain(&output, "cannot resolve Rust invariant `missing`");
     assert_contain(&output, "signature mismatch for Rust invariant `check`");

@@ -6,8 +6,8 @@ mod slice_walk;
 mod valued_exits;
 
 pub(crate) use induction::{
-    LoopProofMode, direct_return, preserves_links, preserves_source_storage, preserves_traversal,
-    prove_in_context, prove_loop_contracts, prove_with_return,
+    LoopProofMode, bound_links, direct_return, preserves_links, preserves_source_storage,
+    preserves_traversal, prove_in_context, prove_loop_contracts, prove_with_return, query_binding,
     scalar::replay as replay_scalar_checkpoint,
 };
 pub(crate) use slice_walk::prove_accesses;
@@ -46,6 +46,9 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct LoopProofStatus {
     pub(crate) invariant: bool,
+    /// Auxiliary facts certified at entry and on every backedge. Only the
+    /// scalar checkpoint plan consumes these, never the exit summary.
+    inferred_bounds: Vec<crate::analysis::dataflow::loop_sensitivity::ScalarBound>,
     /// Typed slice access with no loop-carried pointers or element reads.
     slice_walk: bool,
     /// Indices of candidate facts proved on every normal exit.
@@ -277,9 +280,21 @@ impl<'tcx> LoopPlan<'tcx> {
                 if outside && !preserve_entry {
                     continue;
                 }
-                let Some(facts) = supported_facts(graph, clauses) else {
-                    continue;
+                let inferred = status.filter(|proof| {
+                    kind == LoopCheckpoint::Scalar && !outside && !proof.inferred_bounds.is_empty()
+                });
+                let mut facts = match supported_facts(graph, clauses) {
+                    Some(facts) => facts,
+                    None if inferred.is_some()
+                        && clauses.iter().all(|c| c.properties.is_empty()) =>
+                    {
+                        Vec::new()
+                    }
+                    None => continue,
                 };
+                if let Some(proof) = inferred {
+                    facts.extend(proof.inferred_bounds.iter().map(|bound| bound.property()));
+                }
                 let mut buffers: Vec<_> = facts
                     .iter()
                     .filter_map(|fact| init_buffer(fact, body))
@@ -292,7 +307,7 @@ impl<'tcx> LoopPlan<'tcx> {
                 let Some(prefix) = region.iteration_prefix(graph, checkpoint, outside) else {
                     continue;
                 };
-                let proved = status.is_some_and(|proof| proof.invariant);
+                let proved = inferred.is_some() || status.is_some_and(|proof| proof.invariant);
                 let havoc = if preserve_entry {
                     let dominators = body.basic_blocks.dominators();
                     if !proved

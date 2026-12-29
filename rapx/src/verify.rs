@@ -340,7 +340,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     },
                     is_cleanup: false,
                     checkpoint_index: 0,
-                    obligation: Obligation::Checkpoint("function rust_ensures".into()),
+                    obligation: Obligation::Checkpoint("function rust_ensures".into(), None),
                     path_desc: message.clone(),
                     property: Property::new_simple(PropertyKind::Unknown),
                     result: CheckResult::Unknown(report::UnknownReason::UnsupportedMir(vec![
@@ -671,7 +671,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 },
                 is_cleanup: false,
                 checkpoint_index: 0,
-                obligation: Obligation::Checkpoint("function requires".into()),
+                obligation: Obligation::Checkpoint("function requires".into(), None),
                 path_desc: diagnostic.display(self.tcx),
                 property: Property::new_atom(PropertyKind::Unknown, Vec::new()),
                 result: CheckResult::Unknown(report::UnknownReason::MissingContract(
@@ -767,7 +767,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             let results = function_results.remove(&def_id).unwrap();
             if let Some(verdict) = results.verdict() {
                 let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
-                emit_verify_summary(&target_path, &results, verdict, &mut summary);
+                emit_verify_summary(self.tcx, &target_path, &results, verdict, &mut summary);
             }
         }
 
@@ -842,6 +842,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 });
                 limits.timed_out |= budget.expired();
                 emit_results_and_verdict(
+                    self.tcx,
                     &self.tcx.def_path_str(item.def_id),
                     &results,
                     verdict::Assessment::new(&results, limits),

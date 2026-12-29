@@ -22,15 +22,6 @@ use super::{
     verdict::{Assessment, FunctionVerdict, Verdict},
 };
 
-type CountEntry = (
-    Option<PropertyKind>,
-    Option<(String, Vec<String>)>,
-    bool,
-    bool,
-    CheckResult,
-    usize,
-);
-
 /// Render a function path with trait bounds on its generic parameters.
 pub(crate) fn fmt_fn_path_with_bounds(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let path = tcx.def_path_str(def_id);
@@ -180,14 +171,14 @@ impl LoopContract {
     }
 }
 
-fn emit_checkpoints(results: &[PropertyCheckResult<'_>]) {
+fn emit_checkpoints<'tcx>(tcx: TyCtxt<'tcx>, results: &[PropertyCheckResult<'tcx>]) {
     let mut checkpoints = IndexMap::new();
     let mut invariants = IndexMap::new();
     let mut postconditions = IndexMap::new();
     let mut loops = IndexMap::new();
     for row in results {
         let group = match &row.obligation {
-            Obligation::Checkpoint(_) => &mut checkpoints,
+            Obligation::Checkpoint(..) => &mut checkpoints,
             Obligation::Exit(ExitKind::Invariant) => &mut invariants,
             Obligation::Exit(ExitKind::Postcondition) => &mut postconditions,
             Obligation::Loop(_) => &mut loops,
@@ -216,7 +207,7 @@ fn emit_checkpoints(results: &[PropertyCheckResult<'_>]) {
             let block = checkpoint.block;
             let unwind = if is_cleanup { " [unwind]" } else { "" };
             match obligation {
-                Obligation::Checkpoint(name) => {
+                Obligation::Checkpoint(name, _) => {
                     rap_info!("      unsafe checkpoint: {block:?}{unwind} -> {name} (#{index})")
                 }
                 Obligation::Exit(_) => rap_info!("      checkpoint {block:?}{unwind}:"),
@@ -231,7 +222,11 @@ fn emit_checkpoints(results: &[PropertyCheckResult<'_>]) {
                     rap_info!("      loop contracts{}", contract.label(block))
                 }
             }
-            emit_property_rows(&rows);
+            let function = match obligation {
+                Obligation::Checkpoint(_, Some(callee)) => *callee,
+                _ => checkpoint.caller,
+            };
+            emit_property_rows(&rows, &ReportNames::for_definition(tcx, function));
         }
     }
 }
@@ -285,9 +280,10 @@ impl VerificationSummary {
 }
 
 /// Print one function's heading and verification results.
-pub(super) fn emit_verify_summary(
+pub(super) fn emit_verify_summary<'tcx>(
+    tcx: TyCtxt<'tcx>,
     target_path: &str,
-    results: &FunctionResults<'_>,
+    results: &FunctionResults<'tcx>,
     verdict: FunctionVerdict,
     summary: &mut VerificationSummary,
 ) {
@@ -307,21 +303,22 @@ pub(super) fn emit_verify_summary(
             if !results.generic_failures.is_empty() {
                 rap_warn!("  --- failures recorded before the generic attempt timed out ---");
                 rap_warn!("  These findings are unconfirmed for concrete instances.");
-                emit_checkpoints(&results.generic_failures);
+                emit_checkpoints(tcx, &results.generic_failures);
             }
-            emit_results_and_verdict(target_path, &results.results, assessment, summary);
+            emit_results_and_verdict(tcx, target_path, &results.results, assessment, summary);
         }
     }
     rap_info!("");
 }
 
-pub(super) fn emit_results_and_verdict(
+pub(super) fn emit_results_and_verdict<'tcx>(
+    tcx: TyCtxt<'tcx>,
     target_path: &str,
-    all_results: &[PropertyCheckResult<'_>],
+    all_results: &[PropertyCheckResult<'tcx>],
     assessment: Assessment,
     summary: &mut VerificationSummary,
 ) {
-    emit_checkpoints(all_results);
+    emit_checkpoints(tcx, all_results);
     let limits = assessment.limits;
     let mut unproved = IndexMap::new();
     for result in all_results {
@@ -450,8 +447,104 @@ pub(super) fn emit_results_and_verdict(
     }
 }
 
+const PROVED_FORMULA_LIMIT: usize = 80;
+
+fn fit_formula(result: &CheckResult, render: impl Fn(usize) -> String) -> String {
+    let full = render(usize::MAX);
+    if !result.is_proved() || full.chars().count() <= PROVED_FORMULA_LIMIT {
+        return full;
+    }
+    let short = render(PROVED_FORMULA_LIMIT);
+    if short.chars().count() <= PROVED_FORMULA_LIMIT {
+        short
+    } else {
+        "...".into()
+    }
+}
+
+/// Reserve space for the closing parenthesis and any omitted siblings.
+/// Render whole terms so commas in types and expressions are never split.
+fn formula_group<T>(
+    tag: &str,
+    parts: &[T],
+    limit: usize,
+    render: impl Fn(&T, usize) -> String,
+) -> String {
+    let mut text = format!("{tag}(");
+    let mut remaining = limit.saturating_sub(tag.chars().count() + 2);
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            text.push_str(", ");
+            remaining = remaining.saturating_sub(2);
+        }
+        let reserve = if index + 1 < parts.len() {
+            ", ...".len()
+        } else {
+            0
+        };
+        let available = remaining.saturating_sub(reserve);
+        let term = render(part, available);
+        let len = term.chars().count();
+        if len > available {
+            text.push_str("...");
+            break;
+        }
+        text.push_str(&term);
+        remaining -= len;
+    }
+    text.push(')');
+    text
+}
+
+/// Render alternatives with their conjunctions intact, including nested roles.
+fn formula<'tcx>(property: &Property<'tcx>, names: &ReportNames<'tcx>, limit: usize) -> String {
+    if let Some(origin) = property.origin() {
+        return if origin.args.is_empty() {
+            origin.name.clone()
+        } else {
+            formula_group(&origin.name, &origin.args, limit, |arg, _| arg.clone())
+        };
+    }
+    let (tag, parts) = match property {
+        Property::Atom(atom) => {
+            let args = property.report_args(|e| e.render(names), |arg| names.argument(arg));
+            // A nested atom is one whole term. Only shorten its argument
+            // list when the atom itself exceeds the full line budget.
+            if atom.kind == PropertyKind::WriteAccess {
+                return formula_group(WRITABLE, &args, limit, |arg, _| arg.clone());
+            }
+            if args.is_empty() {
+                return format!("{:?}()", atom.kind);
+            }
+            let call = property.format_call(&args);
+            if limit != usize::MAX && call.chars().count() > PROVED_FORMULA_LIMIT {
+                return formula_group(&format!("{:?}", atom.kind), &args, limit, |arg, _| {
+                    arg.clone()
+                });
+            }
+            return call;
+        }
+        Property::And(and) => ("", &and.conjuncts),
+        Property::Or(or) => ("any", &or.disjuncts),
+    };
+    let parts = dedup_compound_props(parts.iter());
+    formula_group(tag, &parts, limit, |child, available| {
+        let (prefix, suffix) = match child.contract_kind() {
+            ContractKind::Option_ => ("", ": Option"),
+            ContractKind::Hazard => ("[hazard] ", ""),
+            _ => ("", ""),
+        };
+        let call = formula(
+            child,
+            names,
+            available.saturating_sub(prefix.len() + suffix.len()),
+        );
+        format!("{prefix}{call}{suffix}")
+    })
+}
+
 /// Print the properties grouped by path, combining repeated report rows.
-pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
+fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &ReportNames<'tcx>) {
     let path_groups: Vec<(&str, Vec<_>)> = {
         let mut map: FxHashMap<&str, Vec<_>> = FxHashMap::default();
         for r in results.iter() {
@@ -467,76 +560,62 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
             .filter_map(|r| r.required_soundness())
             .fold(Soundness::Sound, Soundness::join);
         rap_info!("        path {path_desc} | {}:", verdict.label());
-        let mut counts: Vec<CountEntry> = Vec::new();
-        for r in props.iter() {
-            let result = r.result.clone();
-            let is_hazard = r.property.contract_kind() == ContractKind::Hazard;
-            let is_option = r.property.contract_kind() == ContractKind::Option_;
-            if let Some(origin) = r.property.origin() {
-                // Combine only primitives from the same compound invocation.
-                let key = (origin.name.clone(), origin.args.clone());
-                if let Some(entry) = counts.iter_mut().find(|(_, o, h, opt, _, _)| {
-                    o.as_ref() == Some(&key) && *h == is_hazard && *opt == is_option
+        let mut counts: Vec<(&Property<'tcx>, CheckResult, usize)> = Vec::new();
+        for row in props {
+            let property = &row.property;
+            // A compound call expands into several obligations. Combine their
+            // verdicts, but count ordinary rows only for identical formulas.
+            if let Some(origin) = property.origin() {
+                if let Some((_, result, _)) = counts.iter_mut().find(|(other, _, _)| {
+                    other.origin() == Some(origin)
+                        && other.contract_kind() == property.contract_kind()
                 }) {
-                    entry.4 = entry.4.clone().and(result);
-                } else {
-                    counts.push((None, Some(key), is_hazard, is_option, result, 1usize));
+                    *result = result.clone().and(row.result.clone());
+                    continue;
                 }
-            } else {
-                if let Some(entry) = counts.iter_mut().find(|(k, o, h, opt, res, _)| {
-                    *k == r.property.kind()
-                        && o.is_none()
-                        && *h == is_hazard
-                        && *opt == is_option
-                        && *res == result
-                }) {
-                    entry.5 += 1;
-                } else {
-                    counts.push((
-                        r.property.kind(),
-                        None,
-                        is_hazard,
-                        is_option,
-                        result,
-                        1usize,
-                    ));
-                }
+            } else if let Some((_, _, count)) = counts
+                .iter_mut()
+                .find(|(other, result, _)| *other == property && *result == row.result)
+            {
+                *count += 1;
+                continue;
             }
+            counts.push((property, row.result.clone(), 1));
         }
         let n = counts.len();
-        for (i, (kind, origin, is_hazard, is_option, result, count)) in counts.iter().enumerate() {
-            let is_last = i + 1 == n;
-            let conn = if n > 1 {
-                if is_last { "└── " } else { "├── " }
-            } else {
+        for (i, (property, result, count)) in counts.iter().enumerate() {
+            let conn = if n == 1 {
                 ""
-            };
-            let name = if let Some((name, args)) = origin {
-                let same_name_with_other_args = counts.iter().any(|(_, other, _, _, _, _)| {
-                    other.as_ref().is_some_and(|(other_name, other_args)| {
-                        other_name == name && other_args != args
-                    })
-                });
-                if same_name_with_other_args {
-                    format!("{}({})", name, args.join(", "))
-                } else {
-                    name.clone()
-                }
+            } else if i + 1 == n {
+                "└── "
             } else {
-                match kind {
-                    Some(PropertyKind::LoopEntryRangeEq) => "mem equality".to_string(),
-                    Some(PropertyKind::WriteAccess) => WRITABLE.to_string(),
-                    Some(PropertyKind::NonOverlapPrefix) => "NonOverlap".to_string(),
-                    Some(k) => format!("{k:?}"),
-                    None => "Or".to_string(),
-                }
+                "├── "
             };
-            let tag = if *is_hazard {
-                format!("[hazard] {name}")
-            } else if *is_option {
-                format!("[option] {name}")
-            } else {
-                name
+            let ambiguous =
+                counts
+                    .iter()
+                    .any(|(other, _, _)| match (other.origin(), property.origin()) {
+                        (Some(a), Some(b)) => a.name == b.name && a.args != b.args,
+                        (None, None) => {
+                            other.kind() == property.kind() && other.args() != property.args()
+                        }
+                        _ => false,
+                    });
+            let invariant = matches!(props[0].obligation, Obligation::Exit(ExitKind::Invariant));
+            let detailed = || fit_formula(result, |limit| formula(property, names, limit));
+            let name = match (property.origin(), property.kind()) {
+                (Some(origin), _) if !invariant && !ambiguous => origin.name.clone(),
+                (Some(_), _) | (_, None) => detailed(),
+                (_, Some(_)) if ambiguous => detailed(),
+                (_, Some(PropertyKind::LoopEntryRangeEq)) => "mem equality".to_string(),
+                (_, Some(PropertyKind::WriteAccess)) => WRITABLE.to_string(),
+                (_, Some(PropertyKind::NonOverlapPrefix)) => "NonOverlap".to_string(),
+                (_, Some(kind)) => format!("{kind:?}"),
+            };
+            let tag = match property.contract_kind() {
+                ContractKind::Hazard => format!("[hazard] {name}"),
+                ContractKind::Option_ => format!("[option] {name}"),
+                _ => name,
             };
             let mut line = format!("          {conn}{tag} | {}", result.label());
             if *count > 1 {
@@ -603,6 +682,31 @@ impl VerificationSummary {
                 self.unknown += 1;
                 rap_warn!("      result: UNKNOWN ({reason})");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_long_proved_formulas_are_abbreviated() {
+        let render = |result: CheckResult, size: usize| {
+            let parts = ["字段".to_owned(), "x".repeat(size)];
+            fit_formula(&result, |limit| {
+                formula_group("any", &parts, limit, |arg, _| arg.clone())
+            })
+        };
+        let exact = render(CheckResult::ProvedByRule, 71);
+        assert_eq!(exact.chars().count(), 80);
+        assert!(!exact.contains("..."));
+        assert_eq!(render(CheckResult::ProvedBySmt, 72), "any(字段, ...)");
+        for result in [
+            CheckResult::Failed,
+            CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+        ] {
+            assert_eq!(render(result, 72), format!("any(字段, {})", "x".repeat(72)));
         }
     }
 }

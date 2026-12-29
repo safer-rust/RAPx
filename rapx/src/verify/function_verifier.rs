@@ -404,7 +404,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 property: Property::new_simple(crate::contract::PropertyKind::Unknown),
                 result: CheckResult::Unknown(UnknownReason::UnresolvedUnsafeCall),
                 path_desc: String::new(),
-                obligation: Obligation::Checkpoint(checkpoint.callee_name(self.tcx)),
+                obligation: Obligation::Checkpoint(
+                    checkpoint.callee_name(self.tcx),
+                    checkpoint.callee,
+                ),
             });
             return;
         }
@@ -459,7 +462,10 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 property: property.clone(),
                 result,
                 path_desc,
-                obligation: Obligation::Checkpoint(checkpoint.callee_name(self.tcx)),
+                obligation: Obligation::Checkpoint(
+                    checkpoint.callee_name(self.tcx),
+                    checkpoint.callee,
+                ),
             });
         }
     }

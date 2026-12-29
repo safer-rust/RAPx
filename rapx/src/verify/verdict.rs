@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn obligation_kind_controls_loop_verdict() {
-        let call = Obligation::Checkpoint("loop contracts(bb1)".into());
+        let call = Obligation::Checkpoint("loop contracts(bb1)".into(), None);
         let exit = Obligation::Exit(ExitKind::Invariant);
         let contract = Obligation::Loop(LoopContract::Annotation("invariant".into()));
         let assess = |rows: &[(&Obligation, Option<Soundness>)]| {
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn failure_precedes_timeout_and_coverage_limits() {
-        let call = Obligation::Checkpoint("read".into());
+        let call = Obligation::Checkpoint("read".into(), None);
         let assess = |status, timed_out| {
             let limits = VerificationLimits {
                 path_limited: true,

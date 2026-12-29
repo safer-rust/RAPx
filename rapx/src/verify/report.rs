@@ -44,7 +44,7 @@ pub(super) enum ExitKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Obligation {
-    Checkpoint(String),
+    Checkpoint(String, Option<rustc_hir::def_id::DefId>),
     Exit(ExitKind),
     Loop(LoopContract),
 }

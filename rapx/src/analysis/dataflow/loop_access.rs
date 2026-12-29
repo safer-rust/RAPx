@@ -45,6 +45,36 @@ pub(crate) fn scalar_value(ty: Ty<'_>) -> bool {
         || matches!(ty.kind(), TyKind::Tuple(fields) if fields.iter().all(scalar_value))
 }
 
+/// Every iteration can observe a reference created on another path.
+/// Restrict the projection to direct tuple fields. A raw address or a
+/// borrow of the entire scalar still requires ordinary memory replay.
+pub(crate) fn exposed_scalar_fields<'tcx>(body: &Body<'tcx>) -> Option<Vec<Place<'tcx>>> {
+    let mut fields = Vec::new();
+    for data in body.basic_blocks.iter() {
+        for statement in &data.statements {
+            let StatementKind::Assign(assign) = &statement.kind else {
+                continue;
+            };
+            let (Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place)) = &assign.1 else {
+                continue;
+            };
+            if !scalar_value(body.local_decls[place.local].ty) {
+                continue;
+            }
+            if matches!(&assign.1, Rvalue::RawPtr(..))
+                || place.projection.is_empty()
+                || !scalar_place(body, place)
+            {
+                return None;
+            }
+            if !fields.contains(place) {
+                fields.push(*place);
+            }
+        }
+    }
+    Some(fields)
+}
+
 /// Track direct writes only. No storage in the footprint may be addressed,
 /// even outside the loop, because the VM must replace every observable value.
 pub(crate) fn footprint_with_reads<'tcx>(

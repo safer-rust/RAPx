@@ -1,6 +1,6 @@
-//! Strict allocation order for private pointer fields. A field that starts empty
-//! and is only ever cleared or filled with a fresh allocation points forward in
-//! allocation time. Releasing its source cannot invalidate any later target.
+//! A saved successor must survive the current release. A traversal invariant
+//! can establish this directly. For private fields, a strict allocation order
+//! inferred from all writes is another sufficient condition.
 
 mod raw;
 
@@ -19,11 +19,12 @@ fn mentions(ty: Ty<'_>, id: DefId) -> bool {
     })
 }
 
-fn strictly_newer<'tcx>(
+fn successor_survives_release<'tcx>(
     graph: &PathGraph<'tcx>,
     owner: Ty<'tcx>,
     object: Ty<'tcx>,
     field: usize,
+    acyclic: bool,
     limit: usize,
     budget: TargetTimeBudget,
 ) -> Option<()> {
@@ -34,6 +35,31 @@ fn strictly_newer<'tcx>(
     let TyKind::Adt(adt, object_args) = object.kind() else {
         return None;
     };
+    let raw = mir_utils::projected_field_ty(tcx, object, &[field])?.is_raw_ptr();
+    let link = |ty: Ty<'tcx>| {
+        if raw {
+            matches!(&ty.kind(), TyKind::RawPtr(t, Mutability::Mut) if *t == object)
+        } else {
+            builder::link_target(tcx, ty) == Some(object)
+        }
+    };
+    if !container.is_struct()
+        || !adt.is_struct()
+        || budget.expired()
+        || adt.has_dtor(tcx)
+        || adt.non_enum_variant().fields.iter().any(|f| {
+            let ty = mir_utils::field_ty(tcx, f, object_args);
+            !matches!(ty.kind(), TyKind::Param(_)) && !link(ty)
+        })
+        || !other_api::uses_default_global_allocator(tcx)
+    {
+        return None;
+    }
+    // A proved traversal excludes revisiting a released allocation even
+    // when the list was built in an order unrelated to allocation time.
+    if raw && acyclic {
+        return Some(());
+    }
     for def in [owner.ty_adt_def()?, object.ty_adt_def()?] {
         if !def.is_struct()
             || !def.did().is_local()
@@ -46,23 +72,6 @@ fn strictly_newer<'tcx>(
         {
             return None;
         }
-    }
-    let raw = mir_utils::projected_field_ty(tcx, object, &[field])?.is_raw_ptr();
-    let link = |ty: Ty<'tcx>| {
-        if raw {
-            matches!(&ty.kind(), TyKind::RawPtr(t, Mutability::Mut) if *t == object)
-        } else {
-            builder::link_target(tcx, ty) == Some(object)
-        }
-    };
-    if adt.has_dtor(tcx)
-        || adt.non_enum_variant().fields.iter().any(|f| {
-            let ty = mir_utils::field_ty(tcx, f, object_args);
-            !matches!(ty.kind(), TyKind::Param(_)) && !link(ty)
-        })
-        || !other_api::uses_default_global_allocator(tcx)
-    {
-        return None;
     }
     let endpoints: FxHashMap<_, _> = container
         .non_enum_variant()
@@ -471,8 +480,16 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         // Establish the head facts from the input field at entry and from
         // the successor's field invariants on the backedge.
         let inferred;
+        let implicit = raw && invariants.is_empty();
+        let mut acyclic = false;
         let invariants = if raw {
-            inferred = self.raw_link_fact(initial, cursor, object, field)?;
+            let source = copied_place_source(
+                body,
+                initial,
+                &ContractPlace::local(cursor.as_usize(), vec![]),
+            )?;
+            inferred = self.cursor_invariant(&source, cursor, object, field)?;
+            acyclic = self.acyclic_at_entry(&source, field);
             if invariants.is_empty() {
                 std::slice::from_ref(&inferred)
             } else {
@@ -487,16 +504,22 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             self.check_optional_links(header, cursor, initial, object, field, invariants)?;
             invariants
         };
-        strictly_newer(
+        successor_survives_release(
             graph,
             owner.peel_refs(),
             object,
             field,
+            acyclic,
             self.path_limit,
             self.cache.budget,
         )?;
         for invariant in invariants {
-            for phase in ["first entry", "backedge"] {
+            let phases = if implicit {
+                ["inferred first entry", "inferred backedge"]
+            } else {
+                ["first entry", "backedge"]
+            };
+            for phase in phases {
                 self.record(
                     target,
                     "",

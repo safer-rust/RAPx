@@ -62,102 +62,148 @@ pub(super) fn check_guard<'tcx>(
 }
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
-    pub(super) fn raw_link_fact(
+    /// Only an unconditional predicate on the same root and forward edge
+    /// certifies that a successor cannot return to an already freed node.
+    pub(super) fn acyclic_at_entry(&self, source: &ContractPlace, field: usize) -> bool {
+        use crate::analysis::recursive::traversal;
+        use crate::proof::loops::{bound_links, query_binding};
+
+        let tcx = self.graph.tcx();
+        let [ContractProjection::Field { index }] = source.projections.as_slice() else {
+            return false;
+        };
+        self.function_requires.iter().any(|fact| {
+            if fact.contract_kind() != ContractKind::Precond {
+                return false;
+            }
+            let Some((method, places)) = query_binding(tcx, fact) else {
+                return false;
+            };
+            if let Some(shape) = bound_links(tcx, method, &places) {
+                return shape.ends[0] == *index && shape.edges[1] == field;
+            }
+            matches!(places.as_slice(), [root] if *root == source)
+                && traversal::infer(tcx, method).is_some_and(|summary| {
+                    summary.on_null && !summary.on_repeat && summary.field == field
+                })
+        })
+    }
+
+    pub(super) fn cursor_invariant(
         &self,
-        initial: &Operand<'tcx>,
+        source: &ContractPlace,
         cursor: Local,
         object: Ty<'tcx>,
         field: usize,
     ) -> Option<Property<'tcx>> {
+        let local = ContractPlace::local(cursor.as_usize(), vec![]);
+        let mut candidates = guarded_facts(self.function_requires, source, &local, object);
         let facts = instantiated_invariants(self.graph.tcx(), self.graph.def_id(), object);
-        let source = copied_place_source(
-            self.graph.cfg.body(),
-            initial,
-            &ContractPlace::local(cursor.as_usize(), vec![]),
-        )?;
-        let goal = |fact: &Property<'tcx>, expected: &ContractPlace| {
-            let (place, mut property) = safety_tags::ir::split_property_place(fact)?;
-            if &place != expected || !nullable_node(&property, object) {
-                return None;
-            }
-            // Compound origins render the original field, even after rebinding.
-            // Expose the expanded predicates on the actual cursor instead.
-            crate::contract::place::strip_origin(&mut property);
-            safety_tags::ir::map_property_places(&mut property, &mut |p| {
-                p.base = PlaceBase::Local(cursor.as_usize())
-            });
-            Some(property)
-        };
-        let head = self
-            .function_requires
-            .iter()
-            .find_map(|p| goal(p, &source))?;
-        // Struct invariant operands are relative to the implicit receiver.
-        let next = ContractPlace::local(1, vec![field]);
-        facts.iter().find_map(|p| goal(p, &next))?;
-        Some(head)
+        let successor = ContractPlace::local(1, vec![field]);
+        let backedge = guarded_facts(&facts, &successor, &local, object);
+
+        // The loop assigns the saved field directly to the cursor. Its facts
+        // do not depend on other candidates, so one intersection suffices.
+        candidates.retain(|p| backedge.contains(p));
+        // Use the same read contract as the checkpoint, plus the ownership
+        // needed to reclaim the object with Box::from_raw.
+        use PropertyKind as K;
+        let pointer = PropertyArg::Expr(ContractExpr::Place(local.clone()));
+        let mut required = crate::contract::raw_ptr_deref_requirements(
+            local,
+            object,
+            crate::analysis::safety_flow::RawPtrAccess::Read,
+        );
+        required.push(Property::new_atom(K::Owning, vec![pointer.clone()]));
+        if !required.iter().all(|p| candidates.contains(p)) {
+            return None;
+        }
+        // Only these facts are used across the release. Other properties
+        // may depend on the storage that has just been freed.
+        candidates.retain(|p| required.contains(p));
+        candidates.push(Property::new_atom(K::NonNull, vec![pointer.clone()]));
+        Some(Property::new_or(vec![
+            Property::new_atom(K::Null, vec![pointer]),
+            Property::conjunction(candidates),
+        ]))
     }
 }
 
-// Keep the nullable alternative intact. A node contains a pointer field,
-// so the zero-size alternative of ValidPtr cannot apply.
-fn nullable_node<'tcx>(property: &Property<'tcx>, node: Ty<'tcx>) -> bool {
-    use PropertyKind as K;
-    let mut plain = true;
-    property.visit_atoms(&mut |atom| {
-        plain &= atom.contract_kind == ContractKind::Precond
-            && (atom.kind == K::Size
-                || matches!(
+/// Collect independent facts about a copied place on the non-null edge.
+/// Conjunctions contribute all facts. A disjunction contributes only facts
+/// common to every feasible alternative. None means an impossible branch.
+fn guarded_facts<'tcx>(
+    facts: &[Property<'tcx>],
+    source: &ContractPlace,
+    cursor: &ContractPlace,
+    object: Ty<'tcx>,
+) -> Vec<Property<'tcx>> {
+    fn collect<'tcx>(p: &Property<'tcx>, object: Ty<'tcx>) -> Option<Vec<Property<'tcx>>> {
+        use PropertyKind as K;
+        match p {
+            Property::And(and) => {
+                let mut facts = Vec::new();
+                for child in &and.conjuncts {
+                    facts.extend(collect(child, object)?);
+                }
+                Some(facts)
+            }
+            Property::Or(or) => {
+                let mut branches = or.disjuncts.iter().filter_map(|p| collect(p, object));
+                let mut facts = branches.next()?;
+                for branch in branches {
+                    facts.retain(|p| branch.contains(p));
+                }
+                Some(facts)
+            }
+            Property::Atom(atom) => {
+                if atom.contract_kind != ContractKind::Precond {
+                    return Some(vec![]);
+                }
+                // A struct containing the loaded raw pointer cannot have size zero.
+                if matches!((atom.kind, atom.args.as_slice()),
+                    (K::Size, [PropertyArg::Ty(t), PropertyArg::Expr(ContractExpr::Const(0))]) if *t == object)
+                {
+                    return None;
+                }
+                if !matches!(
                     atom.args.first(),
                     Some(PropertyArg::Expr(ContractExpr::Place(_)))
-                ));
-    });
-    if !plain {
-        return false;
+                ) {
+                    return Some(vec![]);
+                }
+                if atom.kind == K::Null {
+                    return None;
+                }
+                let mut args = atom.args.clone();
+                if matches!(atom.kind, K::Allocated | K::InBound)
+                    && matches!(args.as_slice(), [_, PropertyArg::Ty(_)])
+                {
+                    args.push(PropertyArg::Expr(ContractExpr::Const(1)));
+                }
+                Some(vec![Property::new_atom(atom.kind, args)])
+            }
+        }
     }
-    let Property::Or(or) = property else {
-        return false;
-    };
-    let ([null, Property::And(live)] | [Property::And(live), null]) = &or.disjuncts[..] else {
-        return false;
-    };
-    if null.kind() != Some(K::Null) || live.conjuncts.len() != 5 {
-        return false;
-    }
-    let has = |kind| {
-        live.conjuncts
-            .iter()
-            .any(|p| p.kind() == Some(kind) && is_link_fact(p, node))
-    };
-    has(K::Align)
-        && has(K::Typed)
-        && has(K::Owning)
-        && live.conjuncts.iter().any(|p| p.kind() == Some(K::NonNull))
-        && live.conjuncts.iter().any(|p| valid_node_access(p, node))
-}
 
-// Match the access clause of ValidPtr for exactly one element.
-fn valid_node_access<'tcx>(p: &Property<'tcx>, node: Ty<'tcx>) -> bool {
-    use PropertyKind as K;
-    let Property::Or(or) = p else { return false };
-    let [size, Property::And(access)] = &or.disjuncts[..] else {
-        return false;
-    };
-    if size.kind() != Some(K::Size)
-        || !matches!(size.args(), [PropertyArg::Ty(t), PropertyArg::Expr(ContractExpr::Const(0))] if *t == node)
-        || access.conjuncts.len() != 2
-    {
-        return false;
+    let mut out = Vec::new();
+    for fact in facts {
+        let Some((place, mut property)) = safety_tags::ir::split_property_place(fact) else {
+            continue;
+        };
+        if &place != source {
+            continue;
+        }
+        safety_tags::ir::map_property_places(&mut property, &mut |p| *p = cursor.clone());
+        if let Some(guaranteed) = collect(&property, object) {
+            for p in guaranteed {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
     }
-    let allocated = access
-        .conjuncts
-        .iter()
-        .any(|p| p.kind() == Some(K::Allocated) && is_link_fact(p, node));
-    let in_bound = access.conjuncts.iter().any(|p| {
-        p.kind() == Some(K::InBound)
-            && matches!(p.args(), [_, PropertyArg::Ty(t), PropertyArg::Expr(ContractExpr::Const(1))] if *t == node)
-    });
-    allocated && in_bound
+    out
 }
 
 /// Structural implication only. Every possible source branch must establish

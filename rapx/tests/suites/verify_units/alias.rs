@@ -32,8 +32,10 @@ fn lifetime_escape_sound_03() {
     let (_, returned) = split
         .split_once("--- invariants ---")
         .expect("missing return invariants");
-    assert_contain(returned, "Allocated | Proved");
-    assert_contain(returned, "Alive | Proved");
+    for part in ["return.0", "return.1"] {
+        assert_contain(returned, &format!("Allocated({part}, T, {part}.len()) | Proved"));
+        assert_contain(returned, &format!("Alive({part}) | Proved"));
+    }
 }
 
 sound_tests_multi! {

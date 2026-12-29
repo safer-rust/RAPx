@@ -584,6 +584,34 @@ fn local_snippet<'tcx>(
     tcx.sess.source_map().span_to_snippet(span).ok()
 }
 
+impl<'tcx> ReportNames<'tcx> {
+    pub(crate) fn for_definition(tcx: TyCtxt<'tcx>, id: DefId) -> Self {
+        if tcx.def_kind(id) == DefKind::Struct {
+            return Self(tcx, Some(id), None);
+        }
+        let owner = crate::util::fn_info::get_adt_def_id_by_adt_method(tcx, id)
+            .filter(|owner| tcx.def_kind(*owner) == DefKind::Struct);
+        Self(tcx, owner, Some(id))
+    }
+
+    /// Bare fields in struct contracts are bound to the receiver or return place.
+    pub(crate) fn argument(&self, arg: &PropertyArg<'_>) -> String {
+        if let Some(owner) = self.1
+            && self.0.def_kind(owner) == DefKind::Struct
+            && let PropertyArg::Expr(ContractExpr::Place(place)) = arg
+            && matches!(place.local_base(), Some(0 | 1))
+            && matches!(
+                place.projections.as_slice(),
+                [super::ContractProjection::Field { .. }]
+            )
+            && let Some(name) = place::field_name_from_place(self.0, owner, place)
+        {
+            return name;
+        }
+        arg.render(self)
+    }
+}
+
 /// Resolve a call-site argument expression to its display form, following the
 /// compound parameter's declared role so internal placeholders (e.g. `Arg_0` from a
 /// JSON contract) render as the actual parameter name.
@@ -591,14 +619,7 @@ pub(super) fn compound_arg(tcx: TyCtxt<'_>, def_id: DefId, param_ty: &str, expr:
     match param_ty {
         "Ptr" => {
             let arg = parse_target_arg(tcx, def_id, expr);
-            // For a resolved field place, show the field name (e.g. `ptr` in
-            // `self.ptr`) rather than the internal `arg1.0` form.
-            if let Some(ContractExpr::Place(place)) = arg.expr()
-                && let Some(name) = super::place::field_name_from_place(tcx, def_id, place)
-            {
-                return name;
-            }
-            arg.render(&ReportNames(tcx, None, Some(def_id)))
+            ReportNames::for_definition(tcx, def_id).argument(&arg)
         }
         "Ty" => parse_type(tcx, def_id, expr, "compound")
             .map(|ty| ty.to_string())

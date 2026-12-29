@@ -241,7 +241,8 @@ fn assert_unproved_exclusive_with_result(
             if prefix.contains("[hazard]") || prefix.contains("[option]") {
                 continue;
             }
-            let prop = prefix.rsplit(' ').next().unwrap_or("");
+            let name = prefix.split_once('(').map_or(prefix, |(name, _)| name);
+            let prop = name.split_whitespace().last().unwrap_or("");
             if !prop.is_empty() && prop != "Unknown" {
                 actual.push(prop);
             }

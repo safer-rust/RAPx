@@ -2,7 +2,7 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BasicBlock, Local, Location},
+    mir::{BasicBlock, Local, Location, Place},
     ty::Ty,
 };
 
@@ -154,9 +154,9 @@ pub(crate) enum RelevantItem<'tcx> {
         index: Local,
         element: Ty<'tcx>,
     },
-    /// A scalar loaded through a checked shared reference.
+    /// Replace a scalar local or tuple field by a fresh value.
     LoopScalarLoad {
-        dest: Local,
+        dest: Place<'tcx>,
     },
     /// Read metadata from a stable buffer during loop proof replay.
     LoopBufferLen {

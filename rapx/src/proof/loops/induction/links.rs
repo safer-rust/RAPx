@@ -3,8 +3,9 @@
 //! overwritten, and neither boundary node may be released.
 use super::{deref_field, field_bound};
 use crate::{
-    analysis::recursive::traversal::links::Links,
+    analysis::recursive::traversal::links::{self, Links},
     compat::{FxHashMap, MirTerminatorExt as _},
+    contract::{self, Property},
     def_ids::{
         diagnostic_api,
         other_api::{self, BoxMethod},
@@ -20,6 +21,65 @@ use rustc_middle::{
     },
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
+
+pub(crate) fn query_binding<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    property: &'a Property<'tcx>,
+) -> Option<(DefId, Vec<&'a contract::ContractPlace>)> {
+    let args = safety_tags::spec::ValidNumArgs::from_property(property)?;
+    let [condition] = args.condition else {
+        return None;
+    };
+    let contract::ContractExpr::MethodCall {
+        method,
+        receiver,
+        args,
+    } = &condition.lhs
+    else {
+        return None;
+    };
+    if condition.op != contract::RelOp::Eq
+        || !matches!(condition.rhs, contract::ContractExpr::Const(1))
+        || !crate::vm::inline::pointer_query(tcx, *method)
+    {
+        return None;
+    }
+    let places = std::iter::once(receiver.as_ref())
+        .chain(args)
+        .map(|arg| match arg {
+            contract::ContractExpr::Place(place) if place.base == contract::PlaceBase::Local(1) => {
+                Some(place)
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((*method, places))
+}
+
+/// Map the predicate's MIR endpoints to the caller's fields in argument order.
+pub(crate) fn bound_links(
+    tcx: TyCtxt<'_>,
+    method: DefId,
+    places: &[&contract::ContractPlace],
+) -> Option<links::Links<usize>> {
+    let shape = links::infer(tcx, method)?;
+    let [head, tail] = shape.ends.map(|p| {
+        if let [receiver] = places
+            && receiver.projections.is_empty()
+        {
+            return links::field(p);
+        }
+        let arg = p.as_local()?.as_usize().checked_sub(1)?;
+        match places.get(arg)?.projections.as_slice() {
+            [contract::ContractProjection::Field { index }] => Some(*index),
+            _ => None,
+        }
+    });
+    Some(links::Links {
+        ends: [head?, tail?],
+        edges: shape.edges,
+    })
+}
 
 const NULL: usize = 0;
 const FRESH: usize = 5;

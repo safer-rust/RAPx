@@ -398,12 +398,12 @@ pub(super) fn bind_invariant<'tcx>(
     use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
     let ty = tcx.type_of(owner).skip_binder();
     let method = || super::resolve::resolve_inherent_method(tcx, ty, name);
-    let (predicate, fields) = match source {
+    let (predicate, fields) = match &source {
         InvariantSource::Method => (method(), vec![]),
         InvariantSource::Named => (module_predicate(tcx, owner, name).or_else(method), vec![]),
-        InvariantSource::Tag(id, args) if args == ["self"] => (Some(id), vec![]),
+        InvariantSource::Tag(id, args) if *args == ["self"] => (Some(*id), vec![]),
         InvariantSource::Tag(id, args) => (
-            Some(id),
+            Some(*id),
             args.iter()
                 .map(|arg| {
                     super::place::resolve_next_field(tcx, ty, arg)
@@ -476,6 +476,10 @@ pub(super) fn bind_invariant<'tcx>(
         RelOp::Eq,
         ContractExpr::Const(1),
     )]);
-    fact.set_origin(name.to_owned(), vec![]);
+    let args = match source {
+        InvariantSource::Tag(_, args) => args,
+        _ => Vec::new(),
+    };
+    fact.set_origin(name.to_owned(), args);
     Ok(fact)
 }
