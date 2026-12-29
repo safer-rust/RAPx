@@ -8,6 +8,7 @@ use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{Ty, TyKind};
 use z3::ast::{Ast, Int};
 
+use crate::analysis::dataflow::pointer_flow::{LocalSource, local_source};
 use crate::limit::TargetTimeBudget;
 use crate::{analysis::path::CallArg, compat::FxHashSet, def_ids::type_ids, vm::RelevantItem};
 
@@ -505,7 +506,12 @@ impl<'tcx> VmExecutor<'tcx> {
                     };
                     referent
                         .or_else(|| {
-                            self.find_copy_root(arg_local).filter(|root| {
+                            let LocalSource::Copy(root) =
+                                local_source(self.frame_body(), arg_local)?
+                            else {
+                                return None;
+                            };
+                            Some(root).filter(|root| {
                                 self.local_value(*root).is_some_and(|source| {
                                     value
                                         .provenance_alloc_id()
@@ -613,27 +619,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 continue;
             };
             let caller_local = *caller_local;
-            let mut source_locals: Vec<(Local, Vec<usize>)> = Vec::new();
-            let mut seen: FxHashSet<(Local, Vec<usize>)> = FxHashSet::default();
-            let mut stack = vec![(caller_local, Vec::new())];
-            while let Some((cur, prefix)) = stack.pop() {
-                if !seen.insert((cur, prefix.clone())) {
-                    continue;
-                }
-                source_locals.push((cur, prefix.clone()));
-                if let Some(r) = self.find_whole_borrow_referent(cur) {
-                    stack.push((r, prefix.clone()));
-                }
-                if let Some((r, fields)) = self.find_field_reborrow_referent(cur) {
-                    let mut new_prefix = prefix.clone();
-                    new_prefix.extend(fields);
-                    stack.push((r, new_prefix));
-                }
-                if let Some(c) = self.find_copy_root(cur) {
-                    stack.push((c, prefix.clone()));
-                }
-            }
-            for (src, prefix) in source_locals {
+            let mut seen = FxHashSet::default();
+            let mut src = caller_local;
+            let mut prefix = Vec::new();
+            while seen.insert(src) {
                 let keys: Vec<Vec<usize>> = self
                     .field_paths(src)
                     .into_iter()
@@ -656,6 +645,16 @@ impl<'tcx> VmExecutor<'tcx> {
                             arg_fields.push((i + 1, stripped, fv));
                         }
                     }
+                }
+                match local_source(self.frame_body(), src) {
+                    Some(LocalSource::Borrow(base) | LocalSource::Copy(base)) => src = base,
+                    Some(LocalSource::Fields(base, mut fields)) => {
+                        // Tracing backwards discovers the innermost projection first.
+                        fields.append(&mut prefix);
+                        prefix = fields;
+                        src = base;
+                    }
+                    None => break,
                 }
             }
         }

@@ -62,7 +62,25 @@ pub(crate) fn dependencies<'tcx>(
 ) -> CallDependencies {
     let arg_count = args.len();
     let Some(callee) = crate::util::mir_utils::dep_callee_def_id(func) else {
-        return CallDependencies::fallback(arg_count);
+        // An indirect call can change a relevant slot even when its return
+        // value is unused. Any argument can supply the replacement value.
+        let mut deps = CallDependencies::fallback(arg_count);
+        let env = crate::compat::typing_env_post_analysis(tcx, caller);
+        for (i, arg) in args.iter().enumerate() {
+            match arg.node.ty(body, tcx).kind() {
+                TyKind::Bool
+                | TyKind::Char
+                | TyKind::Int(_)
+                | TyKind::Uint(_)
+                | TyKind::Float(_) => {}
+                TyKind::Ref(_, ty, Mutability::Not) if ty.is_freeze(tcx, env) => {}
+                _ => deps.write_args.push(i),
+            }
+        }
+        if !deps.write_args.is_empty() {
+            deps.write_inputs = deps.return_depends_on_args.clone();
+        }
+        return deps;
     };
     if let Some(summary) = semantics.special_dependencies(tcx, caller, callee, func, args, body) {
         return summary;

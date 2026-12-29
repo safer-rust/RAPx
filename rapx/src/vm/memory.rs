@@ -41,6 +41,27 @@ use super::state::{
 };
 use super::{ByteOrder, integer, value::InteriorMutabilityScope};
 
+impl MemoryContent<'_> {
+    fn clear_write_evidence(&mut self) {
+        self.facts.moved_out_owner = None;
+        self.facts.cstr_trusted.clear();
+        self.facts.utf8_trusted.clear();
+        self.typed_facts.clear();
+        self.copied_prefix = None;
+        self.facts.written_pointee_ty = None;
+    }
+
+    pub(super) fn forget_values(&mut self) {
+        self.clear_write_evidence();
+        self.element_facts = Default::default();
+        self.values.clear();
+        self.indexed_elements.clear();
+        self.indexed_elements_modified = true;
+        self.clear_byte_writes();
+        self.facts.subslice_transmute_to = None;
+    }
+}
+
 impl<'tcx> VmExecutor<'tcx> {
     /// Translate a view-relative byte offset to its backing allocation.
     pub(crate) fn storage_location(&self, alloc_id: AllocId, offset: &Int) -> (AllocId, Int) {
@@ -681,41 +702,34 @@ impl<'tcx> VmExecutor<'tcx> {
         true
     }
 
-    pub(crate) fn forget_memory_values(&mut self, alloc_id: AllocId) {
-        let root = self.root_alloc(alloc_id);
-        self.content_mut(root).dropped_values.clear();
-        self.clear_write_evidence(root);
-        let aliases: Vec<_> = (0..self.path_state.mem_units.len())
-            .map(AllocId)
-            .filter(|id| self.root_alloc(*id) == root)
-            .collect();
-        for id in aliases {
-            let content = self.content_mut(id);
-            content.element_facts = Default::default();
-            content.values.clear();
-            content.indexed_elements.clear();
-            content.indexed_elements_modified = true;
-            content.copied_prefix = None;
-            content.facts.written_pointee_ty = None;
-            content.clear_byte_writes();
-            content.facts.cstr_trusted.clear();
-            content.facts.utf8_trusted.clear();
-            content.facts.subslice_transmute_to = None;
+    /// Invalidate every view of the same backing storage in one pass.
+    fn for_each_content_view(
+        &mut self,
+        id: AllocId,
+        mut visit: impl FnMut(&mut MemoryContent<'tcx>),
+    ) {
+        let root = self.root_alloc(id);
+        for view in (0..self.path_state.mem_units.len()).map(AllocId) {
+            if self.root_alloc(view) == root {
+                visit(self.content_mut(view));
+            }
         }
+    }
+
+    pub(crate) fn forget_memory_values(&mut self, id: AllocId) {
+        let root = self.root_alloc(id);
+        self.content_mut(root).dropped_values.clear();
+        self.for_each_content_view(root, |content| content.forget_values());
     }
 
     /// Forget content facts for the backing storage and every view of it.
     /// Allocation metadata, such as liveness and extent, survives the loop.
     pub(super) fn forget_loop_buffer(&mut self, id: AllocId) {
-        let root = self.root_alloc(id);
-        self.forget_memory_values(root);
-        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
-            if self.root_alloc(id) == root {
-                let content = self.content_mut(id);
-                content.facts = Default::default();
-                content.dropped_values.clear();
-            }
-        }
+        self.for_each_content_view(id, |content| {
+            content.forget_values();
+            content.facts = Default::default();
+            content.dropped_values.clear();
+        });
     }
 
     /// Check initialization of an indexed read using the same typed prefix
@@ -1044,27 +1058,8 @@ impl<'tcx> VmExecutor<'tcx> {
         true
     }
 
-    pub(crate) fn clear_write_evidence(&mut self, alloc_id: AllocId) {
-        let root = self.root_alloc(alloc_id);
-        let aliases: crate::compat::FxHashSet<_> = (0..self.path_state.mem_units.len())
-            .map(AllocId)
-            .filter(|id| self.root_alloc(*id) == root)
-            .collect();
-        for id in aliases {
-            self.content_mut(id).facts.moved_out_owner = None;
-            self.content_mut(id).facts.cstr_trusted.clear();
-            self.path_state.mem_units[id.0].content.typed_facts.clear();
-            self.path_state.mem_units[id.0].content.copied_prefix = None;
-            self.path_state.mem_units[id.0]
-                .content
-                .facts
-                .written_pointee_ty = None;
-            self.path_state.mem_units[id.0]
-                .content
-                .facts
-                .utf8_trusted
-                .clear();
-        }
+    pub(crate) fn clear_write_evidence(&mut self, id: AllocId) {
+        self.for_each_content_view(id, |content| content.clear_write_evidence());
     }
 
     pub(crate) fn write_provenance_allocation(

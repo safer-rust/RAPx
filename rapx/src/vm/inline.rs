@@ -3,10 +3,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
-    mir::{
-        BasicBlock, Body, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind, Terminator,
-        TerminatorKind,
-    },
+    mir::{BasicBlock, Body, Local, Operand, Place, Terminator, TerminatorKind},
     ty::{EarlyBinder, Instance, Ty, TyKind},
 };
 use z3::ast::{Ast, Bool, Int};
@@ -1232,100 +1229,11 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Resolve a direct mutable borrow or a whole-place reborrow back to its
-    /// referent local. Used to
-    /// propagate the referent's materialized field values into an inlined
-    /// callee when the reborrow temp's own forward assignment was pruned from
-    /// the slice (so its value is still the stack-address default and
-    /// `find_local_by_address` can only self-match).  Deliberately excludes
-    /// field reborrows (`&mut (*_x).field`) — those address a subfield, whose
-    /// value is tracked separately, so propagating the whole struct's fields
-    /// would be wrong (BTreeMap's `NodeRef` handles).
     pub(crate) fn find_whole_borrow_referent(&self, local: Local) -> Option<Local> {
-        for bb in self.frame_body().basic_blocks.iter() {
-            for stmt in &bb.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (dest, rvalue) = &**assign;
-                    if dest.local == local
-                        && dest.projection.is_empty()
-                        && let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = rvalue
-                        && ((place.projection.is_empty()
-                            && matches!(
-                                self.frame_body().local_decls[local].ty.kind(),
-                                TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut)
-                                    | TyKind::RawPtr(_, rustc_middle::ty::Mutability::Mut)
-                            ))
-                            || (place.projection.len() == 1
-                                && matches!(place.projection[0].kind(), ProjectionElem::Deref)))
-                    {
-                        return Some(place.local);
-                    }
-                }
-            }
+        use crate::analysis::dataflow::pointer_flow::{LocalSource, local_source};
+        match local_source(self.frame_body(), local)? {
+            LocalSource::Borrow(base) => Some(base),
+            _ => None,
         }
-        None
-    }
-
-    /// Resolve a *field* reborrow (`_7 = &mut (*_x).field`, projection
-    /// `[Deref, Field(..)*]`) back to its referent local plus the field path.
-    pub(crate) fn find_field_reborrow_referent(&self, local: Local) -> Option<(Local, Vec<usize>)> {
-        for bb in self.frame_body().basic_blocks.iter() {
-            for stmt in &bb.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (dest, rvalue) = &**assign;
-                    if dest.local == local
-                        && dest.projection.is_empty()
-                        && let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = rvalue
-                    {
-                        let mut proj = place.projection.iter();
-                        if !matches!(proj.next().map(|p| p.kind()), Some(ProjectionElem::Deref)) {
-                            continue;
-                        }
-                        let mut fields = Vec::new();
-                        for p in proj {
-                            if let ProjectionElem::Field(f, _) = p.kind() {
-                                fields.push(f.as_usize());
-                            } else {
-                                fields.clear();
-                                break;
-                            }
-                        }
-                        if !fields.is_empty() {
-                            return Some((place.local, fields));
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Resolve a whole-place copy root: `_x = copy _y` / `_x = move _y` (no
-    /// projection) traces `_x` back to `_y`. Used to recover a value parameter's
-    /// materialized fields when the optimizer inserted a copy temporary between
-    /// the caller's argument and the inlined callee's parameter (e.g.
-    /// `get_ext`'s `_2 = copy _1` before `NonZero::get(move _2)`), so that
-    /// `handle_callee_entry`'s field collection can follow the copy chain to the
-    /// local that actually carries the fields.
-    pub(crate) fn find_copy_root(&self, local: Local) -> Option<Local> {
-        for bb in self.frame_body().basic_blocks.iter() {
-            for stmt in &bb.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (dest, rvalue) = &**assign;
-                    if dest.local == local && dest.projection.is_empty() {
-                        let op = match rvalue {
-                            Rvalue::Use(op, ..) => Some(op),
-                            _ => None,
-                        };
-                        if let Some(Operand::Copy(p) | Operand::Move(p)) = op
-                            && p.projection.is_empty()
-                        {
-                            return Some(p.local);
-                        }
-                    }
-                }
-            }
-        }
-        None
     }
 }

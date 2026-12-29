@@ -239,21 +239,20 @@ impl<'tcx> VmExecutor<'tcx> {
         let alloc_id = *self.path_state.current_frame.local_alloc.get(&local)?;
         let view_ty = self.frame_body().local_decls[local].ty;
         self.load_value(alloc_id, view_ty, path).or_else(|| {
-            let mut candidates = vec![path.to_vec()];
-            for position in (0..path.len()).rev() {
-                if path[position] == ARRAY_INDEX_MAX {
-                    continue;
-                }
-                let alternatives = candidates.clone();
-                for mut candidate in alternatives {
-                    candidate[position] = ARRAY_INDEX_MAX;
-                    if let Some(value) = self.load_value(alloc_id, view_ty, &candidate) {
-                        return Some(value);
-                    }
-                    candidates.push(candidate);
-                }
-            }
-            None
+            // Match only materialized repeats. Preserve the previous priority:
+            // an exact outer index beats a wildcard regardless of inner indices.
+            self.content(alloc_id)
+                .values
+                .iter()
+                .filter(|((ty, key), _)| {
+                    *ty == view_ty
+                        && key.len() == path.len()
+                        && key.iter().zip(path).all(|(stored, requested)| {
+                            stored == requested || *stored == ARRAY_INDEX_MAX
+                        })
+                })
+                .min_by_key(|((_, key), _)| key)
+                .map(|(_, value)| value)
         })
     }
 

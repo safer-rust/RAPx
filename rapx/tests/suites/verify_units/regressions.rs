@@ -77,6 +77,14 @@ fn init_std_unsound_21() {
 }
 
 #[test]
+fn validptr_unsound_10() {
+    for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
+        let output = run_with_args("verify_units/validptr/validptr_unsound_10", mode);
+        assert_unproved(&output, "unsound_callback_write_invalidates_pointer", "ValidPtr");
+    }
+}
+
+#[test]
 fn validptr_unsound_11() {
     for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
         let output = run_with_args("verify_units/validptr/validptr_unsound_11", mode);

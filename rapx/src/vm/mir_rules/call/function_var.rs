@@ -157,24 +157,25 @@ impl<'tcx> VmExecutor<'tcx> {
                 );
             }
         }
-        affected = affected.into_iter().map(|id| self.root_alloc(id)).collect();
-        affected.sort_by_key(|id| id.0);
-        affected.dedup();
-        for id in affected {
-            let may_drop = !borrowed.contains(&id);
-            if may_drop {
-                self.alloc_mut(id).function_var_may_free = true;
+        let roots: FxHashSet<_> = affected.into_iter().map(|id| self.root_alloc(id)).collect();
+        // Visit each view once even when the callback can reach many roots.
+        for view in (0..self.path_state.mem_units.len()).map(AllocId) {
+            let root = self.root_alloc(view);
+            if !roots.contains(&root) {
+                continue;
             }
-            self.forget_memory_values(id);
-            for alias in 0..self.path_state.mem_units.len() {
-                let alias = AllocId(alias);
-                if self.root_alloc(alias) == id {
-                    let alloc = self.alloc_mut(alias);
-                    alloc.owning = None;
-                    if may_drop {
-                        alloc.liveness = None;
-                    }
+            let may_drop = !borrowed.contains(&root);
+            if view == root {
+                self.content_mut(root).dropped_values.clear();
+                if may_drop {
+                    self.alloc_mut(root).function_var_may_free = true;
                 }
+            }
+            self.content_mut(view).forget_values();
+            let alloc = self.alloc_mut(view);
+            alloc.owning = None;
+            if may_drop {
+                alloc.liveness = None;
             }
         }
 

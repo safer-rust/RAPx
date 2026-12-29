@@ -199,15 +199,11 @@ pub(crate) fn trace_source_arg<'tcx>(
     if !seen.insert(local) {
         return None;
     }
-    let index = local.as_usize();
-    if index > 0 && index <= body.arg_count {
-        return Some(index - 1);
-    }
     let follow = |local| trace_source_arg(tcx, body, local, &mut seen.clone(), depth);
     unique_source(
         body,
         local,
-        depth,
+        mir_utils::arg_of_local(local, body.arg_count),
         |value| {
             let operand = match value {
                 Rvalue::Use(op, _) | Rvalue::Cast(CastKind::BoxDerefTransmute, op, _) => op,
@@ -228,8 +224,9 @@ pub(crate) fn trace_source_arg<'tcx>(
             follow(mir_utils::operand_mir_place(operand)?.local)
         },
         |func, args| {
+            let remaining = depth.checked_sub(1)?;
             let callee = mir_utils::dep_callee_def_id(func)?;
-            let index = return_source_arg_with_depth(tcx, callee, depth - 1)?;
+            let index = return_source_arg_with_depth(tcx, callee, remaining)?;
             follow(mir_utils::operand_mir_place(&args.get(index)?.node)?.local)
         },
     )
@@ -254,17 +251,11 @@ pub(super) fn trace_returned_ref<'tcx>(
     if !seen.insert(local) {
         return None;
     }
-    let index = local.as_usize();
-    if index > 0
-        && index <= body.arg_count
-        && matches!(body.local_decls[local].ty.kind(), TyKind::Ref(..))
-    {
-        return Some(index - 1);
-    }
     unique_source(
         body,
         local,
-        depth,
+        mir_utils::arg_of_local(local, body.arg_count)
+            .filter(|_| matches!(body.local_decls[local].ty.kind(), TyKind::Ref(..))),
         |value| match value {
             Rvalue::Ref(_, _, place)
                 if place.projection.first() == Some(&ProjectionElem::Deref) =>
@@ -289,6 +280,7 @@ pub(super) fn trace_returned_ref<'tcx>(
             _ => None,
         },
         |func, args| {
+            let remaining = depth.checked_sub(1)?;
             let callee = mir_utils::dep_callee_def_id(func)?;
             if !tcx.is_mir_available(callee) {
                 return None;
@@ -299,17 +291,17 @@ pub(super) fn trace_returned_ref<'tcx>(
                 callee_body,
                 rustc_middle::mir::RETURN_PLACE,
                 &mut HashSet::new(),
-                depth - 1,
+                remaining,
             )?;
             let arg_local = args
                 .get(arg_index)
                 .and_then(|arg| operand_local(&arg.node))?;
             match body.local_decls[arg_local].ty.kind() {
                 TyKind::Ref(..) => {
-                    trace_returned_ref(tcx, body, arg_local, &mut seen.clone(), depth - 1)
+                    trace_returned_ref(tcx, body, arg_local, &mut seen.clone(), remaining)
                 }
                 TyKind::RawPtr(..) => {
-                    trace_source_arg(tcx, body, arg_local, &mut HashSet::new(), depth - 1)
+                    trace_source_arg(tcx, body, arg_local, &mut HashSet::new(), remaining)
                 }
                 _ => None,
             }
@@ -326,25 +318,21 @@ pub(super) fn operand_local(operand: &Operand<'_>) -> Option<Local> {
     }
 }
 
-/// Merge only agreeing whole-local definitions. The two tracing policies
-/// differ in which projections, casts and reborrows preserve the source.
-fn unique_source<'tcx>(
+/// Merge only agreeing whole-local definitions, including a parameter's
+/// incoming value. An unresolved assignment or call invalidates the result.
+fn unique_source<'tcx, T: PartialEq>(
     body: &Body<'tcx>,
     local: Local,
-    depth: usize,
-    assignment: impl Fn(&Rvalue<'tcx>) -> Option<usize>,
-    call: impl Fn(&Operand<'tcx>, &[crate::compat::Spanned<Operand<'tcx>>]) -> Option<usize>,
-) -> Option<usize> {
-    let mut source = None;
+    mut source: Option<T>,
+    assignment: impl Fn(&Rvalue<'tcx>) -> Option<T>,
+    call: impl Fn(&Operand<'tcx>, &[crate::compat::Spanned<Operand<'tcx>>]) -> Option<T>,
+) -> Option<T> {
     let mut merge = |candidate| {
-        if source
-            .replace(candidate)
-            .is_some_and(|old| old != candidate)
-        {
-            None
-        } else {
-            Some(())
+        if source.as_ref().is_some_and(|old| old != &candidate) {
+            return None;
         }
+        source = Some(candidate);
+        Some(())
     };
     for data in body.basic_blocks.iter() {
         for stmt in &data.statements {
@@ -354,17 +342,69 @@ fn unique_source<'tcx>(
                 merge(assignment(&assign.1)?)?;
             }
         }
-        if depth > 0
-            && let TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                ..
-            } = &data.rapx_terminator().kind
+        if let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &data.rapx_terminator().kind
             && destination.as_local() == Some(local)
         {
             merge(call(func, args)?)?;
         }
     }
     source
+}
+
+/// A single MIR step used when a sliced call needs fields of a caller local.
+#[derive(PartialEq)]
+pub(crate) enum LocalSource {
+    Copy(Local),
+    Borrow(Local),
+    Fields(Local, Vec<usize>),
+}
+
+/// A parameter already has an incoming value. A later assignment alone
+/// cannot establish its source on all paths.
+pub(crate) fn local_source(body: &Body<'_>, local: Local) -> Option<LocalSource> {
+    if mir_utils::arg_of_local(local, body.arg_count).is_some() {
+        return None;
+    }
+    unique_source(
+        body,
+        local,
+        None,
+        |value| {
+            let place = match value {
+                Rvalue::Use(op, ..) => return operand_local(op).map(LocalSource::Copy),
+                Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => place,
+                _ => return None,
+            };
+            if place.projection.is_empty() {
+                return matches!(
+                    body.local_decls[local].ty.kind(),
+                    TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut)
+                        | TyKind::RawPtr(_, rustc_middle::ty::Mutability::Mut)
+                )
+                .then_some(LocalSource::Borrow(place.local));
+            }
+            let mut projection = place.projection.iter();
+            if !matches!(projection.next()?.kind(), ProjectionElem::Deref) {
+                return None;
+            }
+            let mut fields = Vec::new();
+            for elem in projection {
+                let ProjectionElem::Field(index, _) = elem.kind() else {
+                    return None;
+                };
+                fields.push(index.as_usize());
+            }
+            Some(if fields.is_empty() {
+                LocalSource::Borrow(place.local)
+            } else {
+                LocalSource::Fields(place.local, fields)
+            })
+        },
+        |_, _| None,
+    )
 }

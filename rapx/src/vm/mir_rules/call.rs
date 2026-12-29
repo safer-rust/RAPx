@@ -360,9 +360,9 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Forget observations that an unknown implementation may invalidate.
-    /// A mutable borrow of an entire integer leaves an arbitrary valid integer.
+    /// A whole scalar slot can be replaced by a fresh value without provenance.
     /// More complex writes require an effect model to continue replay.
-    fn abstract_trait_argument(&mut self, arg: &VmValue<'tcx>) -> bool {
+    fn abstract_call_argument(&mut self, arg: &VmValue<'tcx>) -> bool {
         match arg.ty.kind_ref() {
             TyKind::Ref(_, ty, rustc_hir::Mutability::Not) => {
                 let env = crate::compat::typing_env_post_analysis(
@@ -383,7 +383,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 true
             }
-            TyKind::Ref(_, ty, rustc_hir::Mutability::Mut) if ty.is_integral() => {
+            TyKind::Ref(_, ty, rustc_hir::Mutability::Mut)
+                if ty.is_integral() || ty.is_raw_ptr() =>
+            {
                 let Some(local) = self.find_local_by_address(&arg.z3_term) else {
                     return false;
                 };
@@ -396,7 +398,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     return false;
                 }
                 self.forget_memory_values(id);
-                let term = self.fresh_integer_input("trait_write", *ty);
+                let term = if ty.is_raw_ptr() {
+                    Int::fresh_const("callback_pointer")
+                } else {
+                    self.fresh_integer_input("trait_write", *ty)
+                };
                 self.set_local(local, VmValue::new(term, *ty));
                 true
             }
@@ -601,7 +607,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 self.path_state.diagnostics.abstract_trait_call = Some(method);
                 for arg in arg_values {
-                    if !self.abstract_trait_argument(arg) {
+                    if !self.abstract_call_argument(arg) {
                         self.record_unsupported_effect(&format!(
                             "unmodeled writes by safe trait method {}",
                             self.tcx.def_path_str(method)
@@ -701,6 +707,12 @@ impl<'tcx> VmExecutor<'tcx> {
                         ));
                     } else if !crate::def_ids::lang_api::is_panic_exit(self.tcx, callee) {
                         self.record_missing_mir(callee);
+                    }
+                } else {
+                    for arg in arg_values {
+                        if !self.abstract_call_argument(arg) {
+                            self.record_unsupported_effect("unmodeled indirect call writes");
+                        }
                     }
                 }
                 self.set_opaque_return(destination);
