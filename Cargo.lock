@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "rapx"
-version = "0.11.1"
+version = "0.11.8"
 dependencies = [
  "annotate-snippets",
  "anyhow",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "rapx-contracts"
-version = "0.11.1"
+version = "0.11.8"
 dependencies = [
  "quote",
  "syn 2.0.119",
