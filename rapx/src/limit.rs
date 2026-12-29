@@ -20,7 +20,7 @@
 /// CLI flag.
 pub(crate) const PATH_LIMIT: usize = 256;
 
-/// Maximum complete paths checked for unreachable code in one function.
+/// Maximum entry prefixes checked per candidate branch in deslopify.
 pub(crate) const DESLOPIFY_BOGUS_PATH_LIMIT: usize = 32;
 
 /// Time budget for enumerating paths in one deslopify function.
@@ -213,8 +213,13 @@ pub(crate) struct TargetTimeBudget {
 
 impl TargetTimeBudget {
     pub(crate) fn new(seconds: u64) -> Self {
+        Self::resume(seconds, Duration::ZERO)
+    }
+
+    /// Resume a shared budget without charging unrelated work between searches.
+    pub(crate) fn resume(seconds: u64, elapsed: Duration) -> Self {
         Self {
-            started: Instant::now(),
+            started: Instant::now() - elapsed,
             seconds,
         }
     }

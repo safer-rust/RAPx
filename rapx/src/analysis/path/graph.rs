@@ -1695,6 +1695,8 @@ pub struct PathEnumerator<'g, 'tcx> {
     coverage_targets: FxHashSet<usize>,
     /// Checkpoint where this enumeration may stop without an Alias suffix.
     terminal_target: Option<usize>,
+    /// Only follow edges leading to the requested acyclic prefix endpoint.
+    prefix_edges: Option<FxHashSet<(usize, usize)>>,
     covered_prefixes: FxHashSet<Vec<usize>>,
     stop_on_truncation: bool,
 }
@@ -1714,6 +1716,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             bounded_headers: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
             terminal_target: None,
+            prefix_edges: None,
             covered_prefixes: FxHashSet::default(),
             stop_on_truncation: false,
         }
@@ -1799,6 +1802,57 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     /// SCC regions are flattened into a bounded set of finite paths.
     pub fn enumerate_paths(&mut self) -> PathTree {
         self.enumerate_paths_repeat(0)
+    }
+
+    /// Cover entry-to-target paths without exploring bypasses.
+    /// A loop on the way to the target would require reasoning about later visits.
+    /// A prefix ending before the target includes the first transition rejected
+    /// by the local path filter. The caller must prove that prefix infeasible.
+    pub(crate) fn enumerate_acyclic_prefixes(
+        mut self,
+        target: BasicBlock,
+        impossible: &FxHashSet<(usize, usize)>,
+    ) -> Option<Vec<Vec<usize>>> {
+        let predecessors = self.graph.cfg.body().basic_blocks.predecessors();
+        let mut edges = FxHashSet::default();
+        let mut reaches = vec![false; self.graph.cfg.blocks.len()];
+        reaches[target.as_usize()] = true;
+        let mut pending = vec![target];
+        while let Some(bb) = pending.pop() {
+            let to = bb.as_usize();
+            if self.time_budget.is_some_and(TargetTimeBudget::expired)
+                || !self.graph.cfg_block(to).scc.is_trivial()
+            {
+                return None;
+            }
+            for &pred in &predecessors[bb] {
+                let from = pred.as_usize();
+                if impossible.contains(&(from, to)) {
+                    continue;
+                }
+                // Check raw MIR so that a missing CFG edge cannot silently
+                // remove a possible incoming state from the proof.
+                if pred == bb || !self.graph.cfg_block(from).next.contains(&to) {
+                    return None;
+                }
+                edges.insert((from, to));
+                if !reaches[from] {
+                    reaches[from] = true;
+                    pending.push(pred);
+                }
+            }
+        }
+        if !reaches[0] {
+            return None;
+        }
+
+        self.prefix_edges = Some(edges);
+        self.terminal_target = Some(target.as_usize());
+        let tree = self.enumerate_paths();
+        if tree.is_empty() || tree.is_truncated() || tree.is_loop_bounded() {
+            return None;
+        }
+        Some(tree.to_vecs())
     }
 
     /// Enumerate paths allowing each SCC postfix segment to repeat
@@ -2206,8 +2260,26 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 tree.mark_truncated();
                 break;
             }
+            if self
+                .prefix_edges
+                .as_ref()
+                .is_some_and(|edges| !edges.contains(&(current, next)))
+            {
+                continue;
+            }
             let mut next_constraints = cs.clone();
             if !self.check_transition(current, next, &mut next_constraints) {
+                // A heuristic rejection is not a proof. Keep the rejected edge
+                // for symbolic replay and charge it to the same prefix limit.
+                if self.prefix_edges.is_some() {
+                    if depth >= WHOLE_CFG_PATH_DEPTH_LIMIT || self.coverage_limit_reached(tree) {
+                        tree.mark_truncated();
+                        break;
+                    }
+                    path.push(next);
+                    self.record_path(tree, path);
+                    path.pop();
+                }
                 continue;
             }
             path.push(next);
