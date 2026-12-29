@@ -213,3 +213,20 @@ fn variant_and_resource_contracts() {
         );
     }
 }
+
+#[test]
+fn contract_pointee_types() {
+    let output = run_with_args("verify_units/contracts/pointee_types", CMD_VERIFY_TARGETED);
+    for name in ["implicit_alignment", "explicit_alignment", "too_short"] {
+        assert_function_result(&output, name, "UNSOUND");
+    }
+    assert_function_result(&output, "zst", "SOUND");
+    assert_function_result(&output, "reference", "SOUND");
+    assert_function_result(&output, "bad_target", "UNKNOWN");
+    assert_contain(&output, "Cannot infer the pointee type for Align(x)");
+    let compound = extract_block_after(&output, "function: compound_types");
+    for tag in ["Ptr2Ref", "Ptr2RefUninit", "Drop"] {
+        assert_contain(compound, &format!("{tag} | Proved"));
+        assert_contain(compound, &format!("[hazard] {tag} |"));
+    }
+}

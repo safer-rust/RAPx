@@ -561,6 +561,9 @@ impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
     }
     fn pointee(&self, ty: &Expr, actual: Ty<'tcx>, tag: &str) -> Result<Ty<'tcx>, String> {
         let Self { tcx, def_id, .. } = *self;
+        if matches!(unparen(ty), Expr::Infer(_)) {
+            return Ok(actual);
+        }
         let name = identifier(ty)?;
         let actual_named = actual
             .ty_adt_def()
@@ -593,7 +596,11 @@ impl<'tcx> BindLoop<Ty<'tcx>, DefId> for LoopScope<'_, 'tcx> {
             return Err(format!("expected a reference or pointer for `{name}`"));
         }
         let ty = unparen(ty);
-        let ty = if let Some(element) = array_element {
+        let ty = if matches!(ty, Expr::Infer(_)) {
+            array_element
+                .or_else(|| mir_utils::pointee_ty(body.local_decls[id].ty))
+                .ok_or("cannot infer Init element type")?
+        } else if let Some(element) = array_element {
             if !matches_array_element(tcx, def_id, ty, element) {
                 return Err("Init element type does not match the local array".into());
             }

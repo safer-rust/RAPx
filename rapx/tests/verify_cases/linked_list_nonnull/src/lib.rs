@@ -5,13 +5,13 @@
 use std::ptr::NonNull;
 use std::marker::PhantomData;
 
-#[rapx::invariant(Align(unwrap_if_some(prev), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(prev), Node))]
-#[rapx::invariant(Typed(unwrap_if_some(prev), Node))]
+#[rapx::invariant(Align(unwrap_if_some(prev)))]
+#[rapx::invariant(Allocated(unwrap_if_some(prev)))]
+#[rapx::invariant(Typed(unwrap_if_some(prev)))]
 #[rapx::invariant(Owning(unwrap_if_some(prev)))]
-#[rapx::invariant(Align(unwrap_if_some(next), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(next), Node))]
-#[rapx::invariant(Typed(unwrap_if_some(next), Node))]
+#[rapx::invariant(Align(unwrap_if_some(next)))]
+#[rapx::invariant(Allocated(unwrap_if_some(next)))]
+#[rapx::invariant(Typed(unwrap_if_some(next)))]
 #[rapx::invariant(Owning(unwrap_if_some(next)))]
 struct Node<T> {
     value: T,
@@ -19,13 +19,13 @@ struct Node<T> {
     next: Option<NonNull<Node<T>>>,
 }
 
-#[rapx::invariant(Align(unwrap_if_some(head), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(head), Node))]
-#[rapx::invariant(Typed(unwrap_if_some(head), Node))]
+#[rapx::invariant(Align(unwrap_if_some(head)))]
+#[rapx::invariant(Allocated(unwrap_if_some(head)))]
+#[rapx::invariant(Typed(unwrap_if_some(head)))]
 #[rapx::invariant(Owning(unwrap_if_some(head)))]
-#[rapx::invariant(Align(unwrap_if_some(tail), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(tail), Node))]
-#[rapx::invariant(Typed(unwrap_if_some(tail), Node))]
+#[rapx::invariant(Align(unwrap_if_some(tail)))]
+#[rapx::invariant(Allocated(unwrap_if_some(tail)))]
+#[rapx::invariant(Typed(unwrap_if_some(tail)))]
 #[rapx::invariant(Owning(unwrap_if_some(tail)))]
 struct LinkedList<T> {
     head: Option<NonNull<Node<T>>>,
@@ -158,7 +158,7 @@ impl<T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         let mut current = self.head;
         unsafe {
-            #[rapx::loops::invariant(Typed(unwrap_if_some(current), Node))]
+            #[rapx::loops::invariant(Typed(unwrap_if_some(current)))]
             while let Some(node) = current {
                 current = node.as_ref().next;
                 Box::from_raw(node.as_ptr());

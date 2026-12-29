@@ -4,7 +4,7 @@
 
 use std::ptr::NonNull;
 
-#[rapx::invariant(Deref(ptr, u8, capacity))]
+#[rapx::invariant(Deref(ptr, _, capacity))]
 #[rapx::invariant(Align(ptr, usize))]
 #[rapx::invariant(Owning(ptr))]
 #[rapx::invariant(ValidNum(offset <= capacity))]

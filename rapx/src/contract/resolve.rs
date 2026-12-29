@@ -222,6 +222,9 @@ pub(crate) fn parse_type<'tcx>(
     expr: &Expr,
     sp: &str,
 ) -> Option<Ty<'tcx>> {
+    if let Some(target) = safety_tags::bind::projection_arg(expr, "pointee") {
+        return place::pointee(tcx, def_id, target);
+    }
     if let Expr::Path(path) = expr
         && path.qself.is_none()
         && path.path.segments.len() == 2
@@ -489,8 +492,7 @@ impl<'tcx> safety_tags::bind::Signature<Ty<'tcx>, DefId, Region<'tcx>> for Signa
         parse_target_arg(self.tcx, self.def_id, expr)
     }
     fn pointee(&self, expr: &Expr) -> Option<Ty<'tcx>> {
-        let (_, _, ty) = place::parse_expr_into_local_and_ty(self.tcx, self.def_id, expr)?;
-        crate::util::mir_utils::pointee_ty(ty)
+        place::pointee(self.tcx, self.def_id, expr)
     }
     fn compound(&self, name: &str, exprs: &[Expr]) -> Option<Vec<Property<'tcx>>> {
         super::attr::expand_compound(self.tcx, self.def_id, name, exprs)

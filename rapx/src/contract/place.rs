@@ -166,6 +166,29 @@ pub(crate) fn parse_contract_place<'tcx>(
         .or_else(|| parse_named_place(expr))
 }
 
+/// Resolve the pointer after projecting the contract target. For iter(xs)
+/// each element is itself a pointer, so peel the container first.
+pub(super) fn pointee<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, expr: &Expr) -> Option<Ty<'tcx>> {
+    use crate::def_ids::type_ids;
+
+    let ty = if let Some(container) = projection_arg(expr, "iter") {
+        let (_, ty) = typed_contract_place(tcx, def_id, container)?;
+        let ty = ty.peel_refs();
+        let ty = match ty.kind_ref() {
+            TyKind::Adt(adt, args) if type_ids::is_std_box(adt.did()) => args.type_at(0),
+            _ => ty,
+        };
+        match ty.kind_ref() {
+            TyKind::Array(elem, _) | TyKind::Slice(elem) => *elem,
+            TyKind::Adt(adt, args) if type_ids::is_std_vec(adt.did()) => args.type_at(0),
+            _ => return None,
+        }
+    } else {
+        typed_contract_place(tcx, def_id, expr)?.1
+    };
+    mir_utils::pointee_ty(ty)
+}
+
 pub(super) fn typed_contract_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,

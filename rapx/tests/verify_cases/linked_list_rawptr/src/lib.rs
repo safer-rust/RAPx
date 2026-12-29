@@ -4,16 +4,16 @@
 
 use std::marker::PhantomData;
 
-#[rapx::invariant::any(Null(prev), (Align(prev, Node), ValidPtr(prev, Node), Typed(prev, Node), Owning(prev)))]
-#[rapx::invariant::any(Null(next), (Align(next, Node), ValidPtr(next, Node), Typed(next, Node), Owning(next)))]
+#[rapx::invariant::any(Null(prev), (Align(prev), ValidPtr(prev), Typed(prev), Owning(prev)))]
+#[rapx::invariant::any(Null(next), (Align(next), ValidPtr(next), Typed(next), Owning(next)))]
 struct Node<T> {
     value: T,
     prev: *mut Node<T>,
     next: *mut Node<T>,
 }
 
-#[rapx::invariant::any(Null(head), (Align(head, Node), ValidPtr(head, Node), Typed(head, Node), Owning(head)))]
-#[rapx::invariant::any(Null(tail), (Align(tail, Node), ValidPtr(tail, Node), Typed(tail, Node), Owning(tail)))]
+#[rapx::invariant::any(Null(head), (Align(head), ValidPtr(head), Typed(head), Owning(head)))]
+#[rapx::invariant::any(Null(tail), (Align(tail), ValidPtr(tail), Typed(tail), Owning(tail)))]
 struct LinkedList<T> {
     head: *mut Node<T>,
     tail: *mut Node<T>,
