@@ -126,6 +126,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if !self.is_received(value) {
             self.clear_received_memory(pointer);
         }
+        self.mark_invalid_write(pointer, value, &self.int(1));
     }
 
     /// Track a copy from the memory behind `source` to the memory behind

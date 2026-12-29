@@ -115,6 +115,22 @@ impl<'tcx> VmExecutor<'tcx> {
         self.path_state.current_frame.current_def_id
     }
 
+    /// The type that an associated type stands for, if this frame knows it.
+    pub(crate) fn resolve_alias(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        if !matches!(ty.kind(), TyKind::Alias(..)) {
+            return ty;
+        }
+        self.tcx
+            .try_normalize_erasing_regions(
+                crate::compat::typing_env_post_analysis(
+                    self.tcx,
+                    self.path_state.current_frame.typing_owner(),
+                ),
+                rustc_type_ir::Unnormalized::dummy(ty),
+            )
+            .unwrap_or(ty)
+    }
+
     pub(crate) fn local_alloc_id(&self, local: Local) -> Option<AllocId> {
         self.path_state
             .current_frame
@@ -451,12 +467,14 @@ impl<'tcx> VmExecutor<'tcx> {
             self.invalidate_field_descendants(local, &[]);
             // A write deferred by an inlined callee is replayed after the callee
             // marked the storage.
-            let uninit = !value.facts.init
-                && self
-                    .local_alloc_id(local)
-                    .is_some_and(|id| self.content(id).facts.may_be_uninit);
+            let ty = self.frame_body().local_decls[local].ty;
+            let marked = self
+                .local_alloc_id(local)
+                .is_some_and(|id| self.content(id).facts.may_be_uninit)
+                && !(value.facts.init
+                    && self.accepts_write(ty, &self.int(0), value.ty, Some(&value), &self.int(1)));
             self.set_local(local, value);
-            if uninit && let Some(id) = self.local_alloc_id(local) {
+            if marked && let Some(id) = self.local_alloc_id(local) {
                 self.content_mut(id).facts.may_be_uninit = true;
             }
         } else {

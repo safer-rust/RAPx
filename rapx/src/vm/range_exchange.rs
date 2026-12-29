@@ -588,10 +588,9 @@ impl<'tcx> VmExecutor<'tcx> {
         !visit.0
     }
 
+    /// Replay a call that exchanges two chunks. An exchange starts here if the
+    /// chunks are parts of stored values, which one chunk alone can break.
     pub(super) fn replay_exchange_leaf(&mut self) -> Result<(), &'static str> {
-        if self.path_state.inline.pending_exchange.is_none() {
-            return Ok(());
-        }
         let body = self.frame_body();
         if body.arg_count != 2 || !is_byte_exchange_body(body) {
             return Ok(());
@@ -611,12 +610,25 @@ impl<'tcx> VmExecutor<'tcx> {
         if chunk_type(left).is_none() || chunk_type(left) != chunk_type(right) {
             return Ok(());
         }
-        let (left, right) = self
+        let continues = self.path_state.inline.pending_exchange.is_some();
+        let chunks = self
             .local_value(left)
             .cloned()
-            .zip(self.local_value(right).cloned())
-            .ok_or("mem exchange continuation needs both chunk references")?;
-        self.exchange_range(left, right, self.int(1))?;
+            .zip(self.local_value(right).cloned());
+        let replayed = match chunks {
+            Some((left, right))
+                if !continues && self.keeps_valid(&left) && self.keeps_valid(&right) =>
+            {
+                return Ok(());
+            }
+            Some((left, right)) => self.exchange_range(left, right, self.int(1)),
+            None => Err("mem exchange continuation needs both chunk references"),
+        };
+        // Without an earlier chunk, the writes of the call can still be replayed.
+        if replayed.is_err() && !continues {
+            return Ok(());
+        }
+        replayed?;
         self.path_state.inline.exchange_leaf_depth = Some(self.path_state.caller_frames.len());
         self.set_local(RETURN_PLACE, VmValue::new(self.int(0), self.tcx.types.unit));
         Ok(())
