@@ -111,7 +111,7 @@ fn hashmap() {
 #[test]
 fn bump_allocator() {
     let output = run_with_args("verify_cases/bump_allocator", CMD_VERIFY_TARGETED);
-    assert_function_result(&output, "BumpAllocator::new", "LIKELY SOUND (with loop bound)");
+    assert_function_result(&output, "BumpAllocator::new", "SOUND");
     assert_function_result(&output, "BumpAllocator::alloc", "SOUND");
     let alloc = extract_block_after(&output, "function: BumpAllocator::alloc");
     assert_contain(alloc, "InBound | Proved");

@@ -1691,6 +1691,7 @@ pub struct PathEnumerator<'g, 'tcx> {
     exact_ranges: FxHashMap<usize, ExactRange>,
     backedge_bounds: FxHashMap<usize, usize>,
     loop_bounded: bool,
+    bounded_headers: FxHashSet<usize>,
     coverage_targets: FxHashSet<usize>,
     /// Checkpoint where this enumeration may stop without an Alias suffix.
     terminal_target: Option<usize>,
@@ -1710,6 +1711,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             exact_ranges: FxHashMap::default(),
             backedge_bounds: FxHashMap::default(),
             loop_bounded: false,
+            bounded_headers: FxHashSet::default(),
             coverage_targets: FxHashSet::default(),
             terminal_target: None,
             covered_prefixes: FxHashSet::default(),
@@ -1806,13 +1808,19 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     /// Enumeration uses the configured path limit to bound the result and
     /// marks the tree truncated when that bound is reached.
     pub fn enumerate_paths_repeat(&mut self, postfix_repeat: usize) -> PathTree {
-        self.enumerate_paths_from(0, postfix_repeat)
+        self.enumerate_paths_from(0, postfix_repeat, |_| false)
     }
 
-    pub(crate) fn enumerate_paths_from(&mut self, start: usize, postfix_repeat: usize) -> PathTree {
+    pub(crate) fn enumerate_paths_from(
+        &mut self,
+        start: usize,
+        postfix_repeat: usize,
+        mut unreachable: impl FnMut(usize) -> bool,
+    ) -> PathTree {
         let mut tree = PathTree::new();
         self.path_count = 0;
         self.loop_bounded = false;
+        self.bounded_headers.clear();
 
         if start >= self.graph.cfg.blocks.len() {
             return tree;
@@ -1829,7 +1837,11 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         if self.time_budget.is_some_and(TargetTimeBudget::expired) {
             tree.mark_truncated();
         }
-        if self.loop_bounded {
+        if self
+            .bounded_headers
+            .iter()
+            .any(|&header| !unreachable(header))
+        {
             tree.mark_loop_bounded();
         }
 
@@ -2103,6 +2115,11 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         if is_scc {
             let scc = self.sort_scc_tree(&scc_info);
             let segments = self.find_scc_paths_repeat(current, &scc, postfix_repeat);
+            // A nested cut also requires reaching this outer SCC. Keep each
+            // entry separate until the caller can check its MIR prefixes.
+            if std::mem::take(&mut self.loop_bounded) {
+                self.bounded_headers.insert(current);
+            }
 
             if segments.is_empty() {
                 self.record_path(tree, path);

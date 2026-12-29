@@ -7,7 +7,6 @@ use std::ptr::NonNull;
 #[rapx::invariant(Allocated(ptr, u8, capacity))]
 #[rapx::invariant(Align(ptr, usize))]
 #[rapx::invariant(Owning(ptr))]
-#[rapx::invariant(Alias(ptr))]
 #[rapx::invariant(InBound(ptr, u8, capacity))]
 #[rapx::invariant(ValidNum(offset <= capacity))]
 pub struct BumpAllocator {

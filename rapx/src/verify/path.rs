@@ -261,6 +261,15 @@ impl<'tcx> PathInliner<'tcx> {
             .iter()
             .filter(|location| location.caller == self.def_id)
             .map(|location| location.block.as_usize());
+        let composer = PathComposer::new(
+            &self.call_index,
+            &self.entry_bodies,
+            self.allow_repeat,
+            self.config.path_limit(),
+            &mut self.callee_paths,
+            self.budget,
+            summarize_callees,
+        );
         let caller_paths = PathEnumerator::new(
             abstract_graph.unwrap_or(&self.caller_graph),
             abstract_graph.is_some(),
@@ -279,22 +288,15 @@ impl<'tcx> PathInliner<'tcx> {
                 .iter()
                 .map(|(&header, &bound)| (header, bound)),
         )
-        .enumerate_paths_from(plan.entry_block(), self.allow_repeat);
+        .enumerate_paths_from(plan.entry_block(), self.allow_repeat, |header| {
+            composer.unreachable_loop(0, header)
+        });
         if self.budget.is_some_and(TargetTimeBudget::expired) {
             let mut tree = PathTree::new();
             tree.mark_truncated();
             return tree;
         }
-        let mut tree = PathComposer::new(
-            &self.call_index,
-            &self.entry_bodies,
-            self.allow_repeat,
-            self.config.path_limit(),
-            &mut self.callee_paths,
-            self.budget,
-            summarize_callees,
-        )
-        .compose(&caller_paths, plan);
+        let mut tree = composer.compose(&caller_paths, plan);
         if !self.budget.is_some_and(TargetTimeBudget::expired) {
             self.call_index.attach_metadata(&mut tree);
         }
@@ -527,7 +529,9 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                     .iter()
                     .map(|(&header, &range)| (header, range)),
             )
-            .enumerate_paths_repeat(self.allow_repeat)
+            .enumerate_paths_from(0, self.allow_repeat, |header| {
+                self.unreachable_loop(entry, header)
+            })
         };
         self.truncated |= local_paths.is_truncated();
         if local_paths.is_loop_bounded() {

@@ -96,7 +96,7 @@ impl<'tcx> CallSiteIndex<'tcx> {
             .unwrap_or_else(|| self.tcx.optimized_mir(def_id))
     }
 
-    fn typing_owner(&self, block: usize) -> DefId {
+    pub(super) fn typing_owner(&self, block: usize) -> DefId {
         let (def_id, local) = self.blocks[block];
         self.bodies
             .get(&(block - local))

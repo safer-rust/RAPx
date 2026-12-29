@@ -1,4 +1,4 @@
-//! Prove numeric facts at a specific call entry, independently of the
+//! Prove call-entry facts and branch infeasibility independently of the
 //! bounded paths used for checkpoint replay.
 
 use super::{DefId, PathComposer, PathGraph};
@@ -48,9 +48,67 @@ impl<'tcx> PathComposer<'_, 'tcx> {
         entry: usize,
         budget: TargetTimeBudget,
     ) -> Option<Vec<VmExecutor<'tcx>>> {
+        self.prefix_states(entry, None, budget)
+    }
+
+    /// Only discard a bound when an obligatory branch on the way to
+    /// the first header visit is impossible. Never use sampled loop paths.
+    pub(super) fn unreachable_loop(&self, mut entry: usize, header: usize) -> bool {
+        let Some(budget) = self.budget else {
+            return false;
+        };
+        let index = self.call_index;
+        let mut site = BasicBlock::from_usize(header);
+        while !budget.expired() {
+            let body = index.body(entry);
+            if body.basic_blocks.get(site).is_none() {
+                return false;
+            }
+            let preds = body.basic_blocks.predecessors();
+            let dom = body.basic_blocks.dominators();
+            // Backedges dominated by the site cannot lead to its first visit.
+            while site != START_BLOCK && !budget.expired() {
+                let mut incoming = preds[site]
+                    .iter()
+                    .copied()
+                    .filter(|&p| dom.is_reachable(p) && !dom.dominates(site, p));
+                let Some(pred) = incoming.next() else { break };
+                if incoming.next().is_some() {
+                    break;
+                }
+                if matches!(
+                    body.basic_blocks[pred].rapx_terminator().kind,
+                    TerminatorKind::SwitchInt { .. }
+                ) {
+                    if crate::solver::with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+                        self.prefix_states(entry, Some((pred, site)), budget)
+                            .is_some_and(|states| states.is_empty())
+                    }) {
+                        return true;
+                    }
+                    break;
+                }
+                site = pred;
+            }
+            let Some(binding) = index.bindings.get(&entry) else {
+                break;
+            };
+            let local = index.blocks()[binding.call_block].1;
+            site = BasicBlock::from_usize(local);
+            entry = binding.call_block - local;
+        }
+        false
+    }
+
+    fn prefix_states(
+        &self,
+        entry: usize,
+        edge: Option<(BasicBlock, BasicBlock)>,
+        budget: TargetTimeBudget,
+    ) -> Option<Vec<VmExecutor<'tcx>>> {
         let index = self.call_index;
         let tcx = index.tcx();
-        let prefixes = self.call_prefixes(entry, budget)?;
+        let prefixes = self.call_prefixes(entry, edge, budget)?;
         let root = index.blocks()[0].0;
         let root_body = index
             .has_body_override(0)
@@ -99,39 +157,66 @@ impl<'tcx> PathComposer<'_, 'tcx> {
     fn call_prefixes(
         &self,
         entry: usize,
+        edge: Option<(BasicBlock, BasicBlock)>,
         budget: TargetTimeBudget,
     ) -> Option<Vec<Vec<RelevantItem<'tcx>>>> {
         let index = self.call_index;
         let mut chain = Vec::new();
+        if let Some((block, succ)) = edge {
+            let guard = RelevantItem::Terminator {
+                def_id: index.blocks()[entry].0,
+                block,
+                global_block: Some(entry + block.as_usize()),
+                switch_succ: Some(succ),
+            };
+            chain.push((entry, block, guard));
+        }
         let mut frame = entry;
         while frame != 0 {
-            let call = index.bindings.get(&frame)?.call_block;
+            let binding = index.bindings.get(&frame)?;
+            let call = binding.call_block;
             let parent = call - index.blocks()[call].1;
             if parent >= frame {
                 return None;
             }
-            chain.push((parent, call, frame));
-            frame = parent;
-        }
-        let mut prefixes = vec![Vec::new()];
-        for (parent, call, child) in chain.into_iter().rev() {
-            let caller = index.blocks()[parent].0;
-            let callee = index.blocks()[child].0;
-            let mir = index.body(parent);
             let site = BasicBlock::from_usize(call - parent);
             let TerminatorKind::Call { func, args, .. } =
-                &mir.basic_blocks[site].rapx_terminator().kind
+                &index.body(parent).basic_blocks[site].rapx_terminator().kind
             else {
                 return None;
             };
+            let callee = index.blocks()[frame].0;
+            // A trait call may name the trait method in MIR. Only replay
+            // through a concrete implementation selected for this call.
             if func.const_fn_def()?.0 != callee
-                || args.len() != index.body(child).arg_count
+                && (edge.is_none()
+                    || crate::util::resolve::resolve_callee_def_id(
+                        index.tcx(),
+                        index.typing_owner(parent),
+                        func,
+                    )? != callee)
+            {
+                return None;
+            }
+            if args.len() != index.body(frame).arg_count
                 || args
                     .iter()
                     .any(|a| a.node.place().is_some_and(|p| p.as_local().is_none()))
             {
                 return None;
             }
+            let enter = RelevantItem::CalleeEntry {
+                callee,
+                body: self.entry_bodies.get(&frame).copied(),
+                args: binding.args.clone(),
+            };
+            chain.push((parent, site, enter));
+            frame = parent;
+        }
+        let mut prefixes = vec![Vec::new()];
+        for (parent, site, last) in chain.into_iter().rev() {
+            let caller = index.blocks()[parent].0;
+            let mir = index.body(parent);
             let preds = mir.basic_blocks.predecessors();
             let mut pending = vec![vec![site]];
             let mut next = Vec::new();
@@ -190,11 +275,7 @@ impl<'tcx> PathComposer<'_, 'tcx> {
                         });
                     }
                 }
-                segment.push(RelevantItem::CalleeEntry {
-                    callee,
-                    body: self.entry_bodies.get(&child).copied(),
-                    args: index.bindings[&child].args.clone(),
-                });
+                segment.push(last.clone());
                 for prefix in &prefixes {
                     if next.len() >= self.limit {
                         return None;

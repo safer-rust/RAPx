@@ -85,3 +85,14 @@ fn assert_repeat_failures(output: &str) {
         &["ValidNum"],
     );
 }
+
+#[test]
+fn loop_repeat_guarded_entries() {
+    let output = run_with_args("verify_units/loop_repeat/guarded_loops", CMD_VERIFY_REPEAT_1);
+    for function in ["disabled", "local_guard"] {
+        assert_function_result(&output, function, "SOUND");
+    }
+    for function in ["enabled", "conditional", "mixed"] {
+        assert_function_result(&output, function, "LIKELY SOUND (with loop bound)");
+    }
+}
