@@ -110,9 +110,8 @@ fn check_uaf_false_02() {
 }
 
 #[test]
-#[ignore = "SafeDrop reports use-after-free when collecting borrowed Vec elements"]
 fn check_uaf_false_03() {
-    assert_safedrop_clean("check/uaf/uaf_false_3", &["no_alias_here"]);
+    assert_safedrop_clean("check/uaf/uaf_false_3", &["no_alias_here", "use_replacement_after_realloc"]);
 }
 
 #[test]

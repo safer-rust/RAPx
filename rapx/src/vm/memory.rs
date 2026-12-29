@@ -2911,28 +2911,32 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return false;
         }
-        let frames = std::iter::once(&self.path_state.current_frame).chain(
+        let mut frames = std::iter::once(&self.path_state.current_frame).chain(
             self.path_state
                 .caller_frames
                 .iter()
                 .map(|saved| &saved.frame),
         );
+        if frames.any(|frame| frame.local_alloc.values().any(|&slot| slot == id)) {
+            return false;
+        }
+
+        // Inline callers park their frame outside caller_frames, but their
+        // materialized reference views still live in the shared memory state.
         let mut aliases = Vec::new();
-        for frame in frames {
-            for (&local, &slot) in &frame.local_alloc {
-                if slot == id {
-                    return false;
-                }
-                let Some(reference) = self.frame_local_value(frame, local) else {
-                    continue;
-                };
-                if matches!(reference.ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+        for (index, unit) in self.path_state.mem_units.iter().enumerate() {
+            if unit.allocation.dead || index == id.0 {
+                continue;
+            }
+            for ((view, fields), reference) in &unit.content.values {
+                if fields.is_empty()
+                    && matches!(reference.ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
                     && mir_utils::pointee_ty(reference.ty) == Some(ty)
                     && reference.provenance.as_ref().is_some_and(|other| {
                         other.alloc_id == id && other.offset.simplify().as_u64() == Some(0)
                     })
                 {
-                    aliases.push((slot, self.frame_local_ty(frame, local)));
+                    aliases.push((AllocId(index), *view));
                 }
             }
         }

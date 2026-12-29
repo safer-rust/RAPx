@@ -1218,11 +1218,17 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.record_unsupported_effect("missing inline borrow projection");
                     continue;
                 };
-                let path: Vec<_> = prefix.iter().chain(&path).copied().collect();
+                let outer_path = prefix.iter().chain(&path).copied().collect();
+                // The restored frame may read this field before it returns.
+                // Its parameter stores the pointee's fields relative to the
+                // borrow, while the outer caller needs the full projection.
+                if !path.is_empty() {
+                    self.write_local_path(local, path, value.clone());
+                }
                 self.path_state
                     .inline
                     .deferred_field_writes
-                    .push((referent, path, value));
+                    .push((referent, outer_path, value));
             } else {
                 self.write_local_path(local, path, value);
             }
