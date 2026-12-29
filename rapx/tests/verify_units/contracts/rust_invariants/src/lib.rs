@@ -535,3 +535,84 @@ impl Chain {
         }
     }
 }
+
+tag!(BothNull<Element>(left: *mut Element, right: *mut Element) -> bool {
+    left.is_null() && right.is_null()
+});
+
+#[rapx::invariant(BothNull(left, right))]
+struct Ends {
+    left: *mut Step,
+    right: *mut Step,
+}
+
+impl Ends {
+    #[rapx::verify]
+    fn empty() -> Self {
+        Self {
+            left: std::ptr::null_mut(),
+            right: std::ptr::null_mut(),
+        }
+    }
+
+    #[rapx::verify]
+    fn bad() -> Self {
+        Self {
+            left: Box::into_raw(Box::new(Step {
+                forward: std::ptr::null_mut(),
+                back: std::ptr::null_mut(),
+            })),
+            right: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[rapx::invariant(BothNull(left, right))]
+struct MixedEnds {
+    left: *mut Step,
+    right: *mut Link,
+}
+
+impl MixedEnds {
+    #[rapx::verify]
+    fn empty() -> Self {
+        Self {
+            left: std::ptr::null_mut(),
+            right: std::ptr::null_mut(),
+        }
+    }
+}
+
+tag!(Unbound<T>(n: usize) -> bool {
+    n == 0
+});
+
+#[rapx::invariant(Unbound(n))]
+struct UnusedType {
+    n: usize,
+}
+
+impl UnusedType {
+    #[rapx::verify]
+    fn zero() -> Self {
+        Self { n: 0 }
+    }
+}
+
+tag!(NeedsCopy<T: Copy>(ptr: *mut T) -> bool {
+    ptr.is_null()
+});
+
+#[rapx::invariant(NeedsCopy(ptr))]
+struct NonCopyNode {
+    ptr: *mut Step,
+}
+
+impl NonCopyNode {
+    #[rapx::verify]
+    fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+        }
+    }
+}

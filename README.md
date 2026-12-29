@@ -82,6 +82,17 @@ struct Buffer {
 }
 ```
 
+With safety-tags 0.11.6 or later, module-level predicates can declare type
+parameters. RAPx infers them from the field types and checks the declared
+bounds. For example, both fields in `BothNull(head, tail)` must point to
+the same type.
+
+```rust
+tag!(BothNull<T>(head: *mut T, tail: *mut T) -> bool {
+    head.is_null() && tail.is_null()
+});
+```
+
 You can also refer to a method directly with
 `#[rapx::invariant(self.valid())]`. RAPx analyzes the
 predicate’s MIR. Unsupported operations and unresolved pointer traversals

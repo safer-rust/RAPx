@@ -269,6 +269,11 @@ fn rust_struct_invariants() {
         ("WrongType::new", "UNKNOWN"),
         ("Chain::empty", "SOUND"),
         ("Chain::bad_len", "UNSOUND"),
+        ("Ends::empty", "SOUND"),
+        ("Ends::bad", "UNSOUND"),
+        ("MixedEnds::empty", "UNKNOWN"),
+        ("UnusedType::zero", "UNKNOWN"),
+        ("NonCopyNode::empty", "UNKNOWN"),
         ("Path::broken", "UNSOUND"),
         ("Path::forget_tail", "UNKNOWN"),
         ("Pair::right_is_null", "SOUND"),
@@ -283,6 +288,12 @@ fn rust_struct_invariants() {
     }
     assert_contain(&output, "`Ordered`: expected fn(usize, usize) -> bool");
     assert_contain(&output, "`Ordered`: expected fn(usize, usize, bool) -> bool");
+    for tag in ["BothNull", "Unbound", "NeedsCopy"] {
+        assert_contain(
+            &output,
+            &format!("signature mismatch for Rust invariant `{tag}`"),
+        );
+    }
     let built = extract_block_after(&output, "function: Count::build");
     assert_contain(built, "exhausted, accumulator moved to return");
     let broken = extract_block_after(&output, "function: Path::broken");

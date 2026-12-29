@@ -200,6 +200,13 @@ impl<'tcx> VmExecutor<'tcx> {
             .inputs()
             .skip_binder()[0];
         let same_receiver = values[0].ty == input_ty
+            || (input_ty.is_raw_ptr()
+                && crate::contract::generic_tag_matches(
+                    self.tcx,
+                    self.path_state.current_frame.typing_owner(),
+                    method,
+                    &values.iter().map(|v| v.ty).collect::<Vec<_>>(),
+                ))
             || matches!((values[0].ty.kind(), input_ty.kind()),
                 (TyKind::Ref(_, actual, _), TyKind::Ref(_, expected, _)) if actual == expected);
         let receiver_ref = if same_receiver {

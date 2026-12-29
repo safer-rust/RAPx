@@ -322,6 +322,70 @@ pub(super) enum InvariantSource {
     Tag(DefId, Vec<String>),
 }
 
+/// Infer all type arguments together so repeated parameters must agree.
+/// Recheck the concrete signature and bounds in the caller's environment.
+pub(crate) fn generic_tag_matches<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    predicate: DefId,
+    actual: &[Ty<'tcx>],
+) -> bool {
+    use rustc_infer::infer::TyCtxtInferExt;
+    use rustc_infer::traits::{Obligation, ObligationCause};
+    use rustc_middle::ty::{GenericParamDefKind, TypeVisitableExt, TypingMode};
+    use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
+    let params = tcx.generics_of(predicate);
+    if tcx.def_kind(predicate) != DefKind::Fn
+        || params.own_params.is_empty()
+        || params
+            .own_params
+            .iter()
+            .any(|p| !matches!(p.kind, GenericParamDefKind::Type { .. }))
+    {
+        return false;
+    }
+    let infcx = tcx.infer_ctxt().build(TypingMode::PostAnalysis);
+    let args = infcx.fresh_args_for_item(rustc_span::DUMMY_SP, predicate);
+    let sig = tcx.fn_sig(predicate).instantiate(tcx, args).skip_norm_wip();
+    let inputs = sig.inputs().skip_binder();
+    let env = tcx.param_env(owner);
+    let cause = ObligationCause::dummy();
+    if inputs.len() != actual.len()
+        || !inputs.iter().zip(actual).all(|(&formal, &field)| {
+            crate::compat::infer_types_equal(&infcx, &cause, env, formal, field)
+        })
+    {
+        return false;
+    }
+    let args = infcx.deeply_resolve_ignoring_regions(args);
+    if args.has_infer()
+        || tcx
+            .fn_sig(predicate)
+            .instantiate(tcx, args)
+            .skip_norm_wip()
+            .inputs()
+            .skip_binder()
+            != actual
+    {
+        return false;
+    }
+    tcx.clauses_of(predicate)
+        .instantiate(tcx, args)
+        .clauses
+        .iter()
+        .all(|clause| {
+            let obligation = Obligation::new(
+                tcx,
+                cause.clone(),
+                env,
+                clause.skip_norm_wip().as_predicate(),
+            );
+            infcx
+                .evaluate_obligation(&obligation)
+                .is_ok_and(|result| result.must_apply_modulo_regions())
+        })
+}
+
 /// Bind a read-only predicate on the value being constructed or on the receiver.
 /// Keep it as a method-call expression so field reads see the current heap.
 pub(super) fn bind_invariant<'tcx>(
@@ -352,20 +416,20 @@ pub(super) fn bind_invariant<'tcx>(
         predicate.ok_or_else(|| format!("cannot resolve Rust invariant `{name}` on {ty}"))?;
     let sig = tcx.fn_sig(predicate).skip_binder();
     let inputs = sig.inputs().skip_binder();
+    let generic = !tcx.generics_of(predicate).own_params.is_empty();
     let matches_input = if fields.is_empty() {
-        matches!(inputs, [arg] if matches!(arg.kind_ref(), TyKind::Ref(_, inner, Mutability::Not) if *inner == ty))
+        !generic
+            && matches!(inputs, [arg] if matches!(arg.kind_ref(), TyKind::Ref(_, inner, Mutability::Not) if *inner == ty))
     } else {
-        inputs.len() == fields.len()
-            && inputs
-                .iter()
-                .zip(&fields)
-                .all(|(arg, (_, expected))| arg == expected && (scalar(*arg) || arg.is_raw_ptr()))
+        let actual: Vec<_> = fields.iter().map(|&(_, ty)| ty).collect();
+        actual.iter().all(|&ty| scalar(ty) || ty.is_raw_ptr())
+            && if generic {
+                generic_tag_matches(tcx, owner, predicate, &actual)
+            } else {
+                inputs == actual.as_slice()
+            }
     };
-    if !matches_input
-        || !sig.output().skip_binder().is_bool()
-        || sig.safety() != Safety::Safe
-        || !tcx.generics_of(predicate).own_params.is_empty()
-    {
+    if !matches_input || !sig.output().skip_binder().is_bool() || sig.safety() != Safety::Safe {
         let expected = if fields.is_empty() {
             format!("&{ty}")
         } else {

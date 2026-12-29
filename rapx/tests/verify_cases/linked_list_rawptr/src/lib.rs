@@ -12,6 +12,21 @@ struct Node<T> {
     next: *mut Node<T>,
 }
 
+// The first repeated node would have a different predecessor on its
+// second visit, so checking prev also rules out cycles.
+safety_tags::tag!(AcyclicDoublyLinked<T>(head: *mut Node<T>, tail: *mut Node<T>) -> bool {
+    let mut previous = std::ptr::null_mut();
+    let mut current = head;
+    while !current.is_null() {
+        if unsafe { (*current).prev } != previous {
+            return false;
+        }
+        previous = current;
+        current = unsafe { (*current).next };
+    }
+    previous == tail
+});
+
 #[rapx::invariant::any(Null(head), (Align(head), ValidPtr(head), Typed(head), Owning(head)))]
 #[rapx::invariant::any(Null(tail), (Align(tail), ValidPtr(tail), Typed(tail), Owning(tail)))]
 #[rapx::invariant(AcyclicDoublyLinked(head, tail))]
@@ -23,21 +38,6 @@ struct LinkedList<T> {
 }
 
 impl<T> LinkedList<T> {
-    // The first repeated node would have a different predecessor on its
-    // second visit, so checking prev also rules out cycles.
-    safety_tags::tag!(AcyclicDoublyLinked(head: *mut Node<T>, tail: *mut Node<T>) -> bool {
-        let mut previous = std::ptr::null_mut();
-        let mut current = head;
-        while !current.is_null() {
-            if unsafe { (*current).prev } != previous {
-                return false;
-            }
-            previous = current;
-            current = unsafe { (*current).next };
-        }
-        previous == tail
-    });
-
     #[rapx::verify]
     pub fn new() -> Self {
         LinkedList {

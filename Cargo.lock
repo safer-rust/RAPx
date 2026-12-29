@@ -702,9 +702,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safety-tags"
-version = "0.11.5"
+version = "0.11.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0a45e137dcc30f018eb9afcd473b54f88653c5fe55b2f255609ac58b22f03c"
+checksum = "cc68113c1a897817eeed201a6cf2ef76dfd8c127e04034c0774bd2c539353e1f"
 dependencies = [
  "quote",
  "safety-tags-macros",
@@ -716,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "safety-tags-macros"
-version = "0.11.5"
+version = "0.11.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36b5b47abd3f11bb88f314ff3f327216205c8d19682ba29aee291ea819ff7524"
+checksum = "02aa2851da3ca934ab27385d1b9a897fd642236926b94283680c41fc626c4d58"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -728,9 +728,9 @@ dependencies = [
 
 [[package]]
 name = "safety-tags-syntax"
-version = "0.11.5"
+version = "0.11.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b2d41e825b7e5b193b7902c2c3d38430e763ab20998f703202d44555c70c713"
+checksum = "9f39d17e39805bb6e657edcbd3f69989aa028e3c5320df6cde08cb9d294d1c52"
 dependencies = [
  "quote",
  "syn 2.0.119",

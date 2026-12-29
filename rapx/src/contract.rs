@@ -7,7 +7,7 @@ pub(crate) mod place;
 pub(crate) mod registry;
 pub(crate) mod resolve;
 mod rust_predicate;
-pub(crate) use rust_predicate::RustPredicate;
+pub(crate) use rust_predicate::{RustPredicate, generic_tag_matches};
 pub(crate) mod type_invariants;
 
 pub(crate) use safety_tags::{ContractKind, PropertyKind, is_static_lifetime_ident, spec};
