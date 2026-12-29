@@ -434,6 +434,10 @@ fn alias_reference_views() {
 #[test]
 fn alias_unsound_23() {
     let output = run_with_args("verify_units/alias/alias_unsound_23", CMD_VERIFY_TARGETED);
+    let cell = extract_block_after(&output, "function: sound_write_through_unsafe_cell");
+    assert_contain(cell, "[hazard] Writable | Proved");
+    let shared = extract_block_after(&output, "function: unsound_direct_write_through_shared");
+    assert_contain(shared, "[hazard] Writable | Failed");
     assert_function_result(&output, "sound_write_through_mut", "SOUND");
     assert_function_result(&output, "sound_write_through_unsafe_cell", "SOUND");
     assert_function_result(&output, "sound_write_through_cell", "SOUND");
@@ -443,10 +447,10 @@ fn alias_unsound_23() {
     assert_function_result(&output, "sound_mut_view_through_cell_slice", "SOUND");
     assert_function_result(&output, "sound_zero_sized_mut_view_through_shared", "SOUND");
     assert_unproved_exclusive(&output, "unsound_const_slice_then_cast_write", &["Alias"]);
-    assert_unproved_exclusive(&output, "unsound_swap_through_shared", &["WriteAccess"]);
-    assert_unproved_exclusive(&output, "unsound_write_through_shared", &["WriteAccess"]);
-    assert_unproved_exclusive(&output, "unsound_direct_write_through_shared", &["WriteAccess"]);
-    assert_unproved_exclusive(&output, "unsound_local_shared_write", &["WriteAccess"]);
-    assert_unproved_exclusive(&output, "unsound_nonzero_copy_through_shared", &["WriteAccess"]);
-    assert_unproved_exclusive(&output, "unsound_mut_view_through_shared_borrow", &["WriteAccess"]);
+    assert_unproved_exclusive(&output, "unsound_swap_through_shared", &["Writable"]);
+    assert_unproved_exclusive(&output, "unsound_write_through_shared", &["Writable"]);
+    assert_unproved_exclusive(&output, "unsound_direct_write_through_shared", &["Writable"]);
+    assert_unproved_exclusive(&output, "unsound_local_shared_write", &["Writable"]);
+    assert_unproved_exclusive(&output, "unsound_nonzero_copy_through_shared", &["Writable"]);
+    assert_unproved_exclusive(&output, "unsound_mut_view_through_shared_borrow", &["Writable"]);
 }

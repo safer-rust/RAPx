@@ -7,6 +7,7 @@ use crate::contract::{Property, resolve::ReportNames};
 use crate::util::{mir_utils::collect_return_block_indices, name::short_fn_name};
 use crate::verify::{
     config::VerifyConfig,
+    display::fmt_checkpoint_property,
     path::PathInliner,
     trait_ensurance::{MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind},
 };
@@ -230,11 +231,10 @@ impl<'tcx> PrepareTargets<'tcx> {
             for property in crate::verify::display::dedup_compound_props(site.requires.iter()) {
                 rap_info!(
                     "          - {}",
-                    property.display_for_report(&ReportNames(
-                        self.tcx,
-                        target.owner_struct_def_id,
-                        site.callee,
-                    ))
+                    fmt_checkpoint_property(
+                        property,
+                        &ReportNames(self.tcx, target.owner_struct_def_id, site.callee),
+                    )
                 );
             }
         }
@@ -268,11 +268,14 @@ impl<'tcx> PrepareTargets<'tcx> {
                     for property in crate::verify::display::dedup_compound_props(requires.iter()) {
                         rap_info!(
                             "          - {}",
-                            property.display_for_report(&ReportNames(
-                                self.tcx,
-                                target.owner_struct_def_id,
-                                Some(unsafe_callee_def_id),
-                            ))
+                            fmt_checkpoint_property(
+                                property,
+                                &ReportNames(
+                                    self.tcx,
+                                    target.owner_struct_def_id,
+                                    Some(unsafe_callee_def_id)
+                                ),
+                            )
                         );
                     }
                 }

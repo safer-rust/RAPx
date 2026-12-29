@@ -21,8 +21,8 @@ use safety_tags::spec::{Owning, PtrFrom};
 use super::PropertyChecker;
 
 impl PropertyChecker {
-    /// Reject a write through a pointer derived from a shared reference.
-    pub(super) fn check_write_access<'tcx>(
+    /// Check write permission for the requested range, including interior mutability.
+    pub(super) fn check_writable<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,

@@ -436,13 +436,13 @@ pub(crate) fn check_alias_vm<'tcx>(
         .and_then(|callee| pointer_flow::nonnull_ref_return(vm_state.tcx, callee));
     // A `&mut` needs a pointer that may write. The type of the parameter it
     // points into does not tell: `s.as_ptr().cast_mut()` is read-only even when
-    // `s` is a `&mut`. Calls such as `from_raw_parts_mut` check `WriteAccess`.
+    // `s` is a `&mut`. Calls such as `from_raw_parts_mut` check `Writable`.
     let slice_len = query
         .callee
         .filter(|callee| diagnostic_api::is_slice_from_raw_parts_mut(vm_state.tcx, *callee))
         .and_then(|_| query.args.get(1))
         .map(|len| vm_state.value_of_operand(len).z3_term);
-    let write_access =
+    let writable =
         if query.is_mut_ref || nonnull_ref == Some(Mutability::Mut) || slice_len.is_some() {
             vm_state
                 .callsite_contract_target_expr(&query.args, target)
@@ -452,13 +452,13 @@ pub(crate) fn check_alias_vm<'tcx>(
         } else {
             Some(true)
         };
-    if write_access == Some(false) {
+    if writable == Some(false) {
         return VmAliasResult::Failed(
             "&mut through a shared reference writes immutable data".into(),
         );
     }
     match check_alias_exclusivity(vm_state, query, target, nonnull_ref) {
-        VmAliasResult::Proved if write_access.is_none() => VmAliasResult::Unknown,
+        VmAliasResult::Proved if writable.is_none() => VmAliasResult::Unknown,
         result => result,
     }
 }

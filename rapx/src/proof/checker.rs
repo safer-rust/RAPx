@@ -57,7 +57,7 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         Init => PropertyChecker::check_init,
         Typed => PropertyChecker::check_typed,
         Alias => PropertyChecker::check_alias,
-        WriteAccess => PropertyChecker::check_write_access,
+        PropertyKind::WriteAccess => PropertyChecker::check_writable,
         Owning => PropertyChecker::check_owning,
         PtrFrom => PropertyChecker::check_ptr_from,
         Alive => PropertyChecker::check_alive,

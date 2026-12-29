@@ -68,7 +68,7 @@ pub(super) fn safe_predicate_calls<'tcx>(
 }
 
 /// Internal write check derived from MIR/call effects, not a user contract.
-fn write_access_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> Property<'tcx> {
+fn writable_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> Property<'tcx> {
     let arg = |index| {
         PropertyArg::Expr(ContractExpr::Place(ContractPlace {
             base: PlaceBase::Arg(index),
@@ -140,7 +140,7 @@ fn unchecked_binop_requirement<'tcx>(tcx: TyCtxt<'tcx>, op: BinOp, ty: Ty<'tcx>)
 }
 
 /// Determine pointer arguments written by a call, including MIR wrappers.
-fn call_write_access_properties<'tcx>(
+fn call_writable_properties<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     callee: DefId,
@@ -220,7 +220,7 @@ fn call_write_access_properties<'tcx>(
                         .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
                         .map(|_| 2)
                 });
-            write_access_property(pointer_arg, count_arg)
+            writable_property(pointer_arg, count_arg)
         })
         .collect()
 }
@@ -355,7 +355,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             {
                 Some(StatementKind::Intrinsic(intrinsic)) => match &**intrinsic {
                     NonDivergingIntrinsic::CopyNonOverlapping(_) => {
-                        vec![write_access_property(1, Some(2))]
+                        vec![writable_property(1, Some(2))]
                     }
                     _ => Vec::new(),
                 },
@@ -364,7 +364,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         TerminatorKind::Call { func, args, .. }
                         | TerminatorKind::TailCall { func, args, .. },
                         Some(callee),
-                    ) => call_write_access_properties(self.tcx, def_id, callee, func, args.len()),
+                    ) => call_writable_properties(self.tcx, def_id, callee, func, args.len()),
                     _ => Vec::new(),
                 },
             };

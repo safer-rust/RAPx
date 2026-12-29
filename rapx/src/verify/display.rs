@@ -102,6 +102,20 @@ fn insert_bounds_into_path(path: &str, param_bounds: &FxHashMap<String, Vec<Stri
     result
 }
 
+// safety-tags 0.11.6 calls this internal obligation WriteAccess.
+const WRITABLE: &str = "Writable";
+
+pub(super) fn fmt_checkpoint_property<'tcx>(
+    property: &Property<'tcx>,
+    names: &ReportNames<'tcx>,
+) -> String {
+    if property.kind() == Some(PropertyKind::WriteAccess) {
+        let args = property.report_args(|e| e.render(names), |a| a.render(names));
+        return format!("{WRITABLE}({})", args.join(", "));
+    }
+    property.display_for_report(names)
+}
+
 pub(crate) fn fmt_contract_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     property: &Property<'tcx>,
@@ -505,6 +519,7 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
             } else {
                 match kind {
                     Some(PropertyKind::LoopEntryRangeEq) => "mem equality".to_string(),
+                    Some(PropertyKind::WriteAccess) => WRITABLE.to_string(),
                     Some(PropertyKind::NonOverlapPrefix) => "NonOverlap".to_string(),
                     Some(k) => format!("{k:?}"),
                     None => "Or".to_string(),

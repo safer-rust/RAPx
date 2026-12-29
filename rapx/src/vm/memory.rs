@@ -311,7 +311,8 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(merged)
     }
 
-    /// Check whether the requested write may use all its bytes. A count from
+    /// Check this pointer's recorded read-only and shared-borrow restrictions.
+    /// An unrestricted value passes even if its origin is unknown. A count from
     /// a memory operation counts pointee elements; a slice length is metadata.
     pub(crate) fn permits_write(
         &self,
@@ -319,7 +320,7 @@ impl<'tcx> VmExecutor<'tcx> {
         count: Option<&Int>,
         caller: DefId,
     ) -> Option<bool> {
-        use safety_tags::spec::WriteAccess;
+        use safety_tags::spec::WriteAccess as Writable;
         let is_zero = |term: &Int| self.path_implies(&term.eq(&self.int(0)));
         if count.is_some_and(is_zero) {
             return Some(true);
@@ -345,7 +346,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let start = (&pointer.z3_term - &scope.base).simplify();
                 let contained = ranges
                     .iter()
-                    .map(|range| WriteAccess::within(self, &start, size, range))
+                    .map(|range| Writable::within(self, &start, size, range))
                     .collect::<Vec<_>>();
                 let allowed = size.eq(self.int(0)) | Bool::or(&contained);
                 if self.path_implies(&allowed) {
@@ -354,7 +355,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.path_implies(&allowed.not()).then_some(false)
                 }
             });
-        WriteAccess::check(
+        Writable::check(
             size.as_ref().is_some_and(is_zero),
             pointer.facts.read_only,
             scopes,

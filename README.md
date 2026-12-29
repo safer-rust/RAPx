@@ -41,6 +41,17 @@ In verification paths, `*` marks a MIR cleanup block and `[unwind]` marks
 a path through cleanup. For example, `[0, 8*, 9*] [unwind]` enters cleanup
 at `bb8`. Parentheses group the blocks of a loop induction step.
 
+### Write permission
+
+RAPx generates `[hazard] Writable` for raw pointer writes and calls that
+require write permission. It checks the pointer's recorded read-only flag
+and the byte ranges allowed by each enclosing shared borrow. Zero-byte
+writes pass. A known restriction takes precedence over an unresolved range.
+
+A pointer with no recorded restrictions passes this check even when its
+origin is unknown. `Writable` alone does not establish ownership, allocation
+validity, alignment, or the absence of conflicting live aliases.
+
 ### Loop invariants
 
 For verification, omitting a loop invariant has the same effect as writing
