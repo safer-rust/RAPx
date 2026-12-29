@@ -63,6 +63,14 @@ pub(crate) fn memory_api(tcx: TyCtxt<'_>, did: DefId) -> Option<MemoryApi> {
     })
 }
 
+pub(crate) fn is_ptr_null_mut(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("ptr_null_mut"), did)
+}
+
+pub(crate) fn is_ptr_is_null(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(Symbol::intern("ptr_is_null"), did)
+}
+
 pub fn is_ptr_read(tcx: TyCtxt<'_>, did: DefId) -> bool {
     use MemoryApi::*;
     matches!(

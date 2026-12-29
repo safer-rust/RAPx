@@ -828,6 +828,14 @@ fn exit_goals<'a, 'tcx>(
 }
 
 fn numeric_fact<'tcx>(graph: &PathGraph<'tcx>, fact: &Property<'tcx>) -> bool {
+    let group = match fact {
+        Property::Or(or) => Some(&or.disjuncts),
+        Property::And(and) => Some(&and.conjuncts),
+        Property::Atom(_) => None,
+    };
+    if let Some(children) = group {
+        return !children.is_empty() && children.iter().all(|p| numeric_fact(graph, p));
+    }
     matches!(fact.args(), [PropertyArg::Predicates(preds)]
         if fact.kind() == Some(PropertyKind::ValidNum)
             && preds.iter().all(|pred| scalar_expr(&pred.lhs, Some(graph)) && scalar_expr(&pred.rhs, Some(graph))))

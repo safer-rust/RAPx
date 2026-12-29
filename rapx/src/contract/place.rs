@@ -414,7 +414,7 @@ fn resolve_projection_from_struct_ident<'tcx>(
     Some((base_local, field_indices, current_ty))
 }
 
-fn resolve_next_field<'tcx>(
+pub(super) fn resolve_next_field<'tcx>(
     tcx: TyCtxt<'tcx>,
     base_ty: Ty<'tcx>,
     field_name: &str,

@@ -230,3 +230,39 @@ fn contract_pointee_types() {
         assert_contain(compound, &format!("[hazard] {tag} |"));
     }
 }
+
+#[test]
+fn rust_struct_invariants() {
+    let output = run_with_args("verify_units/contracts/rust_invariants", CMD_VERIFY_TARGETED);
+    for (function, result) in [
+        ("Buffer::new", "SOUND"),
+        ("Buffer::invalid", "UNSOUND"),
+        ("Buffer::reset", "SOUND"),
+        ("Buffer::break_bound", "UNSOUND"),
+        ("Buffer::unchanged", "SOUND"),
+        ("Count::zero", "UNSOUND"),
+        ("Count::one", "SOUND"),
+        ("Never::new", "UNSOUND"),
+        ("Missing::new", "UNKNOWN"),
+        ("Bad::new", "UNKNOWN"),
+        ("List::new", "SOUND"),
+        ("List::singleton", "SOUND"),
+        ("List::cyclic", "UNSOUND"),
+        ("List::from_raw", "UNKNOWN"),
+        ("List::len", "SOUND"),
+        ("List::replace", "UNKNOWN"),
+        ("Malformed::new", "UNKNOWN"),
+        ("Pair::duplicate", "UNSOUND"),
+        ("Counter::zero", "UNSOUND"),
+        ("Counter::one", "SOUND"),
+        ("Lowercase::one", "UNKNOWN"),
+    ] {
+        assert_function_result(&output, function, result);
+    }
+    assert_contain(&output, "Acyclic | Failed");
+    assert_contain(&output, "Distinct | Failed");
+    assert_contain(&output, "Positive | Failed");
+    assert_contain(&output, "must start with an uppercase letter");
+    assert_contain(&output, "cannot resolve Rust invariant `missing`");
+    assert_contain(&output, "signature mismatch for Rust invariant `check`");
+}

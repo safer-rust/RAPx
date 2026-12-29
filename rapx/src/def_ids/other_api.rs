@@ -440,12 +440,36 @@ pub(crate) fn is_string_vec_ref(ty: rustc_middle::ty::Ty<'_>) -> bool {
                 && args.type_at(0).ty_adt_def().is_some_and(|adt| type_ids::is_std_string(adt.did()))))
 }
 
-pub(crate) fn is_default_string_set(tcx: TyCtxt<'_>, ty: rustc_middle::ty::Ty<'_>) -> bool {
-    matches!(ty.kind(), TyKind::Adt(adt, args)
-        if is_std_api(tcx, adt.did()) && tcx.item_name(adt.did()).as_str() == "HashSet"
-            && args.type_at(0).ty_adt_def().is_some_and(|adt| type_ids::is_std_string(adt.did()))
-            && args.type_at(1).ty_adt_def().is_some_and(|hasher|
-                is_std_api(tcx, hasher.did()) && tcx.item_name(hasher.did()).as_str() == "RandomState"))
+pub(crate) fn is_default_string_set<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    default_set_key(tcx, ty).is_some_and(|key| {
+        key.ty_adt_def()
+            .is_some_and(|adt| type_ids::is_std_string(adt.did()))
+    })
+}
+
+pub(crate) fn pointer_set_pointee<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    match &default_set_key(tcx, ty)?.kind() {
+        TyKind::RawPtr(inner, _) if inner.ty_adt_def().is_some_and(|adt| adt.is_struct()) => {
+            Some(*inner)
+        }
+        _ => None,
+    }
+}
+
+fn default_set_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    match ty.kind() {
+        TyKind::Adt(adt, args)
+            if is_std_api(tcx, adt.did())
+                && tcx.item_name(adt.did()).as_str() == "HashSet"
+                && args.type_at(1).ty_adt_def().is_some_and(|hasher| {
+                    is_std_api(tcx, hasher.did())
+                        && tcx.item_name(hasher.did()).as_str() == "RandomState"
+                }) =>
+        {
+            Some(args.type_at(0))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn borrowed_string_set_api(tcx: TyCtxt<'_>, did: DefId) -> Option<BorrowedStringSetApi> {

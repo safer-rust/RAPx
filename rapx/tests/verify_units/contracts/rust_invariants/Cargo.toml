@@ -1,0 +1,9 @@
+[package]
+name = "rust_invariants"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+safety-tags = "0.11.4"
+
+[workspace]

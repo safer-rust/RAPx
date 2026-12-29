@@ -21,6 +21,26 @@ static EXACT_LOOP_EXIT: LazyLock<String> = LazyLock::new(|| {
 });
 
 #[test]
+fn loop_invariant_alternatives() {
+    let output = run_loop_case("loop_any", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "switch_branch", "SOUND");
+    let report = extract_block_after(&output, "function: switch_branch");
+    assert_contain(report, "backedge) Or(ValidNum(");
+    assert_function_result(&output, "neither_branch", "UNSOUND");
+    let drop_fn = "<Chain<T> as std::ops::Drop>::drop";
+    assert_function_result(&output, drop_fn, "SOUND");
+    let report = extract_block_after(&output, &format!("function: {drop_fn}"));
+    assert_contain(report, "loop induction at");
+    for method in ["changed_cursor", "excessive_extent"] {
+        let report = extract_block_after(&output, &format!("function: Chain::<T>::{method}"));
+        assert_contain(report, "Or(Null(mut current)");
+        assert_not_contain(report, "loop induction at");
+        assert_not_contain(report, "loop contract proof: SOUND");
+    }
+    assert_contain(&output, "Allocated(mut current, Link<T>, 2)");
+}
+
+#[test]
 fn loop_reference_array_return() {
     let output = run_loop_case("reference_array_return", CMD_VERIFY_STANDARD);
     assert_contain(

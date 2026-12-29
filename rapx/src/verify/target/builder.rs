@@ -415,7 +415,10 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
         }
 
         // Methods inherit struct invariants as entry facts.
-        caller_requires.extend(struct_invariants.clone());
+        if crate::util::fn_info::get_type(self.tcx, def_id) == crate::util::fn_info::FnKind::Method
+        {
+            caller_requires.extend(struct_invariants.clone());
+        }
 
         // Destructors may dismantle struct invariants.
         if is_drop_impl(self.tcx, def_id) {

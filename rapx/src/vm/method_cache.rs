@@ -208,7 +208,7 @@ fn stable_local_query(tcx: TyCtxt<'_>, method: DefId) -> bool {
 }
 
 /// Accept local or external method MIR only when its result is a stable read.
-pub(super) fn stable_contract_query(tcx: TyCtxt<'_>, method: DefId) -> bool {
+pub(crate) fn stable_contract_query(tcx: TyCtxt<'_>, method: DefId) -> bool {
     if !matches!(tcx.def_kind(method), DefKind::Fn | DefKind::AssocFn)
         || !tcx.is_mir_available(method)
     {
@@ -216,6 +216,16 @@ pub(super) fn stable_contract_query(tcx: TyCtxt<'_>, method: DefId) -> bool {
     }
     let sig = tcx.fn_sig(method).skip_binder();
     let inputs = sig.inputs().skip_binder();
+    if let [arg] = inputs
+        && matches!(arg.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool)
+        && sig.output().skip_binder().is_bool()
+        && method.is_local()
+        && crate::compat::get_all_attrs(tcx, method)
+            .iter()
+            .any(|a| crate::compat::contract_attr_matches(a, &[], "tag"))
+    {
+        return stable_query_body(tcx, method);
+    }
     if inputs.is_empty()
         || !matches!(inputs[0].kind(), TyKind::Ref(_, pointee, rustc_middle::ty::Mutability::Not) if matches!(pointee.kind(), TyKind::Adt(..)))
         || inputs[1..]

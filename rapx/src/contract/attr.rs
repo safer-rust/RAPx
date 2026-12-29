@@ -299,7 +299,10 @@ pub(crate) fn has_rapx_struct_invariant(tcx: TyCtxt<'_>, struct_def_id: DefId) -
     };
     tcx.hir_attrs(tcx.local_def_id_to_hir_id(local_def_id))
         .iter()
-        .any(|attr| is_named_contract_attr(attr, "invariant"))
+        .any(|attr| {
+            is_named_contract_attr(attr, "invariant")
+                || crate::compat::contract_attr_matches(attr, &[], "rust_invariant")
+        })
 }
 
 /// Check whether a function's owning struct declares a RAPx invariant.
@@ -350,43 +353,141 @@ pub(crate) fn get_struct_invariants_from_annotation<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
 ) -> Vec<Property<'tcx>> {
+    struct_invariants(tcx, def_id).properties
+}
+
+pub(crate) fn struct_invariants<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> CollectedProperties<'tcx> {
     let struct_def_id = if tcx.def_kind(def_id) == DefKind::Struct {
         def_id
     } else if let Some(struct_def_id) = get_adt_def_id_by_adt_method(tcx, def_id) {
         struct_def_id
     } else {
-        return Vec::new();
+        return CollectedProperties::default();
     };
     let Some(local_def_id) = struct_def_id.as_local() else {
-        return Vec::new();
+        return CollectedProperties::default();
     };
 
     let item = tcx.hir_expect_item(local_def_id);
     if !matches!(item.kind, ItemKind::Struct(..)) {
-        return Vec::new();
+        return CollectedProperties::default();
     }
 
-    let collected = collect_properties_with_diagnostics(
-        tcx,
-        crate::compat::get_all_attrs(tcx, struct_def_id),
-        def_id,
-        AttributeKind::Invariant,
-    );
-    for diagnostic in &collected.diagnostics {
-        rap_error!("{}", diagnostic.display(tcx));
+    use super::rust_predicate::InvariantSource;
+    let mut collected = CollectedProperties::default();
+    let mut tags = Vec::new();
+    for attr in crate::compat::get_all_attrs(tcx, struct_def_id) {
+        let rust = crate::compat::contract_attr_matches(attr, &[], "rust_invariant");
+        if !rust && !is_named_contract_attr(attr, "invariant") {
+            continue;
+        }
+        if !rust && !crate::compat::contract_attr_matches(attr, &[], "invariant") {
+            tags.push(attr);
+            continue;
+        }
+        let text = crate::compat::attribute_to_string(attr);
+        let parsed = safety_tags::syntax::scoped_attribute(&text, &[])
+            .ok()
+            .flatten();
+        let expr = parsed.and_then(|(_, attr)| attr.parse_args::<Expr>().ok());
+        let (name, source) = match expr {
+            Some(Expr::Call(ref call))
+                if !rust
+                    && let Expr::Path(path) = call.func.as_ref()
+                    && let Some(ident) = path.path.get_ident() =>
+            {
+                let name = ident.to_string();
+                // Existing primitive and compound tags keep their declared semantics.
+                if safety_tags::spec::find_spec(&name).is_some()
+                    || find_compound(struct_def_id.krate, &name).is_some()
+                {
+                    tags.push(attr);
+                    continue;
+                }
+                let binding = super::rust_predicate::project_tag(tcx, struct_def_id, &name);
+                let id = match binding {
+                    Ok(None) => {
+                        tags.push(attr);
+                        continue;
+                    }
+                    Ok(Some(id)) => id,
+                    Err(message) => {
+                        collected.diagnostics.push(ContractDiagnostic {
+                            span: crate::compat::tool_attribute_span(attr),
+                            message,
+                        });
+                        continue;
+                    }
+                };
+                let arg = call.args.first().and_then(|arg| match arg {
+                    Expr::Path(p) if call.args.len() == 1 => p.path.get_ident(),
+                    _ => None,
+                });
+                let Some(arg) = arg else {
+                    collected.diagnostics.push(ContractDiagnostic {
+                        span: crate::compat::tool_attribute_span(attr),
+                        message: format!("project tag `{name}` expects self or one field"),
+                    });
+                    continue;
+                };
+                (name, InvariantSource::Tag(id, arg.to_string()))
+            }
+            Some(Expr::MethodCall(call))
+                if call.args.is_empty()
+                    && call.turbofish.is_none()
+                    && matches!(call.receiver.as_ref(), Expr::Path(p) if p.path.is_ident("self")) =>
+            {
+                (call.method.to_string(), InvariantSource::Method)
+            }
+            Some(Expr::Path(p)) if rust && p.path.get_ident().is_some() => (
+                p.path.get_ident().unwrap().to_string(),
+                InvariantSource::Named,
+            ),
+            _ if !rust => {
+                tags.push(attr);
+                continue;
+            }
+            _ => {
+                collected.diagnostics.push(ContractDiagnostic {
+                    span: crate::compat::tool_attribute_span(attr),
+                    message:
+                        "expected rust_invariant(predicate) or rust_invariant(self.predicate())"
+                            .into(),
+                });
+                continue;
+            }
+        };
+        // Static helpers have neither a receiver nor a constructed value.
+        if def_id != struct_def_id
+            && crate::util::fn_info::get_type(tcx, def_id) == crate::util::fn_info::FnKind::Fn
+        {
+            continue;
+        }
+        match super::rust_predicate::bind_invariant(tcx, struct_def_id, def_id, &name, source) {
+            Ok(fact) => collected.properties.push(fact),
+            Err(message) => collected.diagnostics.push(ContractDiagnostic {
+                span: crate::compat::tool_attribute_span(attr),
+                message,
+            }),
+        }
     }
-    let mut invariants = collected.properties;
+    let ordinary = collect_properties_with_diagnostics(tcx, tags, def_id, AttributeKind::Invariant);
+    collected.properties.extend(ordinary.properties);
+    collected.diagnostics.extend(ordinary.diagnostics);
     // A lifetime in a struct invariant names the struct's generics, even when
     // the parsing context is an associated function without that lifetime. The
     // function knows it as the lifetime that its impl gives to the struct.
     let self_args = self_adt_args(tcx, def_id);
-    for inv in &mut invariants {
+    for inv in &mut collected.properties {
         bind_alive_regions(tcx, struct_def_id, inv);
         if let Some(args) = self_args {
             instantiate_alive_regions(inv, args);
         }
     }
-    invariants
+    collected
 }
 
 /// Bind `Alive(p, 'a)` region idents in a contract to `Region`s, resolving `'a`

@@ -1,0 +1,6 @@
+[package]
+name = "raw_cursor_cycle"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

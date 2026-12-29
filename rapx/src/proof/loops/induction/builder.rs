@@ -15,6 +15,7 @@ use crate::{
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
     contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp},
     def_ids::{
+        diagnostic_api,
         lang_api::{self, LangItem},
         other_api, type_ids,
     },
@@ -449,6 +450,12 @@ pub(super) fn append_effect<'tcx>(
     let mut allocated = false;
     let mut borrowed = false;
     let mut published = false;
+    // Raw links are eligible only for the private allocation-order proof.
+    let raw = forward_field.is_some()
+        && endpoints.keys().any(|&index| {
+            mir_utils::projected_field_ty(tcx, body.local_decls[root].ty, &[index])
+                .is_some_and(|ty| ty.is_raw_ptr())
+        });
     let field = |p: &Place<'tcx>| deref_field(p).filter(|_| p.local == root);
     for (pos, &index) in path.iter().enumerate() {
         let data = &body.basic_blocks[BasicBlock::from_usize(index)];
@@ -492,9 +499,11 @@ pub(super) fn append_effect<'tcx>(
                     count = increment;
                 } else if source.as_local().is_some()
                     && locals.get(&source.local) == Some(&Link)
-                    && link_target(tcx, dst_ty).is_some()
+                    && (link_target(tcx, dst_ty).is_some() || (raw && dst_ty.is_raw_ptr()))
                     && deref_field(dest).is_some()
-                    && (dest.local == root || locals.get(&dest.local) == Some(&Node))
+                    && (dest.local == root
+                        || locals.get(&dest.local) == Some(&Node)
+                        || (raw && !published && locals.get(&dest.local) == Some(&Endpoint)))
                 {
                     if dest.local == root {
                         published = true;
@@ -622,6 +631,22 @@ pub(super) fn append_effect<'tcx>(
                 destination,
                 target: Some(target),
                 ..
+            } if raw
+                && Some(*target) == next
+                && args.is_empty()
+                && diagnostic_api::is_ptr_null_mut(tcx, func.const_fn_def()?.0) =>
+            {
+                let dst = destination.as_local()?;
+                if dst == root || locals.insert(dst, EmptyLink).is_some() {
+                    return None;
+                }
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(target),
+                ..
             } if Some(*target) == next && args.len() == 1 => {
                 let callee = func.const_fn_def()?.0;
                 let src = args[0].node.place()?.as_local()?;
@@ -631,6 +656,14 @@ pub(super) fn append_effect<'tcx>(
                 }
                 let ty = body.local_decls[dst].ty;
                 let origin = match *locals.get(&src)? {
+                    Endpoint if raw && diagnostic_api::is_ptr_is_null(tcx, callee) => Tag,
+                    Boxed
+                        if raw
+                            && other_api::box_method(tcx, callee)
+                                == Some(other_api::BoxMethod::IntoRaw) =>
+                    {
+                        Link
+                    }
                     Other
                         if !allocated
                             && other_api::box_method(tcx, callee)

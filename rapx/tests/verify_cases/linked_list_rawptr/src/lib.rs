@@ -1,4 +1,4 @@
-#![feature(register_tool)]
+#![feature(register_tool, stmt_expr_attributes)]
 #![register_tool(rapx)]
 #![allow(unused)]
 
@@ -105,6 +105,10 @@ impl<T> LinkedList<T> {
     pub fn clear(&mut self) {
         let mut current = self.head;
         unsafe {
+            #[rapx::loops::invariant::any(
+                Null(current),
+                (Align(current), ValidPtr(current), Typed(current), Owning(current))
+            )]
             while !current.is_null() {
                 let next = (*current).next;
                 drop(Box::from_raw(current));
@@ -170,9 +174,14 @@ impl<T: Copy> LinkedList<T> {
 }
 
 impl<T> Drop for LinkedList<T> {
+    #[rapx::verify]
     fn drop(&mut self) {
         let mut current = self.head;
         unsafe {
+            #[rapx::loops::invariant::any(
+                Null(current),
+                (Align(current), ValidPtr(current), Typed(current), Owning(current))
+            )]
             while !current.is_null() {
                 let next = (*current).next;
                 drop(Box::from_raw(current));

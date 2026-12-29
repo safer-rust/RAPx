@@ -37,6 +37,29 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 - For `check` and `verify`, use `--jobs N` for parallel analysis or `--progress dashboard` for live progress.
 - Run `cargo rapx verify --aggressive` to check unannotated unsafe APIs with unconstrained inputs.
 
+### Project-defined struct invariants
+
+With the `rapx` tool registered, use the Rust predicate form of
+`safety_tags::tag!` in the struct’s module or inherent impl. This form
+requires safety-tags 0.11.4 or later.
+
+```rust
+use safety_tags::tag;
+
+tag!(Positive(value: usize) -> bool { value > 0 });
+
+#[rapx::invariant(Positive(value))]
+struct Counter {
+    value: usize,
+}
+```
+
+Use `Tag(self)` for a method taking `&self` or `Tag(field)` for a function
+taking one scalar or raw pointer field by value. You can also refer to a
+method directly with `#[rapx::invariant(self.valid())]`. RAPx analyzes the
+predicate’s MIR. Unsupported operations and unresolved pointer traversals
+can yield `UNKNOWN`. See the [verification examples](rapx/tests/verify_units/contracts/rust_invariants/src/lib.rs).
+
 ## Quick Start
 
 Install the Z3 development library (5.5 recommended) and `pkg-config`.

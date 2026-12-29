@@ -28,7 +28,7 @@ impl Kind {
 }
 
 /// Decode the call representation used by safety-tags for slicing and
-/// rebinding. Only free functions are predicates. Rust methods are AssocFn.
+/// rebinding of scalar preconditions and postconditions.
 pub(crate) enum RustPredicate<'a, 'tcx> {
     Requires {
         function: DefId,
@@ -58,7 +58,14 @@ impl<'a, 'tcx> RustPredicate<'a, 'tcx> {
             return None;
         }
         let function = *method;
-        if tcx.def_kind(function) != DefKind::Fn {
+        // Struct queries need receiver binding (including borrowing an owned
+        // return place), even when spelled as a free function.
+        if tcx.def_kind(function) != DefKind::Fn
+            || super::attr::declaration_attrs(tcx, function)
+                .iter()
+                .any(|attr| crate::compat::contract_attr_matches(attr, &[], "tag"))
+            || matches!(tcx.fn_sig(function).skip_binder().inputs().skip_binder(), [ty] if ty.peel_refs().ty_adt_def().is_some() || ty.is_raw_ptr())
+        {
             return None;
         }
         match property.contract_kind() {
@@ -171,6 +178,15 @@ fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize) ->
     true
 }
 
+fn module_predicate(tcx: TyCtxt<'_>, target: DefId, name: &str) -> Option<DefId> {
+    let module = tcx.parent_module_from_def_id(target.as_local()?);
+    tcx.module_children_local(module.to_local_def_id())
+        .iter()
+        .filter(|child| child.ident.as_str() == name)
+        .filter_map(|child| child.res.opt_def_id())
+        .find(|&id| tcx.def_kind(id) == DefKind::Fn && tcx.parent(id) == module.to_def_id())
+}
+
 pub(super) fn bind<'tcx>(
     tcx: TyCtxt<'tcx>,
     target: DefId,
@@ -183,19 +199,10 @@ pub(super) fn bind<'tcx>(
         .parse_args::<syn::Ident>()
         .map_err(|_| "expected a predicate function name")?
         .to_string();
-    let local = target
-        .as_local()
-        .ok_or("expected a local contract target")?;
     if tcx.def_kind(target) != DefKind::Fn {
         return Err("Rust predicates currently require a free function".into());
     }
-    let module = tcx.parent_module_from_def_id(local);
-    let predicate = tcx
-        .module_children_local(module.to_local_def_id())
-        .iter()
-        .filter(|child| child.ident.as_str() == name)
-        .filter_map(|child| child.res.opt_def_id())
-        .find(|&id| tcx.def_kind(id) == DefKind::Fn && tcx.parent(id) == module.to_def_id())
+    let predicate = module_predicate(tcx, target, &name)
         .ok_or_else(|| format!("no function `{name}` in the target module"))?;
     // For expression macros, show the source attribute in the proof report.
     let label = if span.from_expansion() && name.starts_with("__rapx_rust_") {
@@ -252,4 +259,147 @@ pub(super) fn bind<'tcx>(
     );
     property.set_origin(label, Vec::new());
     Ok(property)
+}
+
+/// Resolve tags declared next to a struct or in its own inherent impls.
+/// Only explicit attributes participate, regardless of the generated function name.
+pub(super) fn project_tag(
+    tcx: TyCtxt<'_>,
+    owner: DefId,
+    name: &str,
+) -> Result<Option<DefId>, String> {
+    let Some(local) = owner.as_local() else {
+        return Ok(None);
+    };
+    let module = tcx.parent_module_from_def_id(local);
+    let functions = tcx
+        .module_children_local(module.to_local_def_id())
+        .iter()
+        .filter_map(|child| child.res.opt_def_id())
+        .filter(|&id| {
+            id.is_local() && tcx.def_kind(id) == DefKind::Fn && tcx.parent(id) == module.to_def_id()
+        });
+    let associated = tcx
+        .inherent_impls(owner)
+        .iter()
+        .copied()
+        .filter(|&id| {
+            id.is_local() && tcx.type_of(id).skip_binder() == tcx.type_of(owner).skip_binder()
+        })
+        .flat_map(|id| tcx.associated_items(id).in_definition_order())
+        .map(|item| item.def_id)
+        .filter(|&id| tcx.def_kind(id) == DefKind::AssocFn);
+    let mut found = None;
+    for id in functions.chain(associated) {
+        for attr in super::attr::declaration_attrs(tcx, id) {
+            if !crate::compat::contract_attr_matches(attr, &[], "tag") {
+                continue;
+            }
+            let text = crate::compat::attribute_to_string(attr);
+            let tag = safety_tags::syntax::scoped_attribute(&text, &[])
+                .ok()
+                .flatten()
+                .and_then(|(_, attr)| attr.parse_args::<syn::Ident>().ok());
+            if !tag.is_some_and(|id| id == name) {
+                continue;
+            }
+            if !name.starts_with(char::is_uppercase) {
+                return Err(format!(
+                    "project tag `{name}` must start with an uppercase letter"
+                ));
+            }
+            if found.replace(id).is_some() {
+                return Err(format!("ambiguous project tag `{name}`"));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(super) enum InvariantSource {
+    Method,
+    Named,
+    Tag(DefId, String),
+}
+
+/// Bind a read-only predicate on the value being constructed or on the receiver.
+/// Keep it as a method-call expression so field reads see the current heap.
+pub(super) fn bind_invariant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    context: DefId,
+    name: &str,
+    source: InvariantSource,
+) -> Result<Property<'tcx>, String> {
+    use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
+    let ty = tcx.type_of(owner).skip_binder();
+    let method = || super::resolve::resolve_inherent_method(tcx, ty, name);
+    let (predicate, field) = match source {
+        InvariantSource::Method => (method(), None),
+        InvariantSource::Named => (module_predicate(tcx, owner, name).or_else(method), None),
+        InvariantSource::Tag(id, arg) if arg == "self" => (Some(id), None),
+        InvariantSource::Tag(id, arg) => (
+            Some(id),
+            Some(
+                super::place::resolve_next_field(tcx, ty, &arg)
+                    .ok_or_else(|| format!("unknown field `{arg}` for project tag `{name}`"))?,
+            ),
+        ),
+    };
+    let predicate =
+        predicate.ok_or_else(|| format!("cannot resolve Rust invariant `{name}` on {ty}"))?;
+    let sig = tcx.fn_sig(predicate).skip_binder();
+    let matches_input = match (field, sig.inputs().skip_binder()) {
+        (Some((_, expected)), [arg]) => *arg == expected && (scalar(*arg) || arg.is_raw_ptr()),
+        (None, [arg]) => {
+            matches!(arg.kind_ref(), TyKind::Ref(_, inner, Mutability::Not) if *inner == ty)
+        }
+        _ => false,
+    };
+    if !matches_input
+        || !sig.output().skip_binder().is_bool()
+        || sig.safety() != Safety::Safe
+        || !tcx.generics_of(predicate).own_params.is_empty()
+    {
+        let expected = field.map_or_else(|| format!("&{ty}"), |(_, field_ty)| field_ty.to_string());
+        return Err(format!(
+            "signature mismatch for Rust invariant `{name}`: expected fn({expected}) -> bool"
+        ));
+    }
+    if !predicate.is_local()
+        || super::attr::declaration_attrs(tcx, predicate)
+            .iter()
+            .any(super::attr::has_requirement)
+        || !(crate::vm::inline::pointer_query(tcx, predicate)
+            || (crate::vm::method_cache::stable_contract_query(tcx, predicate)
+                && !rustc_data_structures::graph::is_cyclic(
+                    &tcx.optimized_mir(predicate).basic_blocks,
+                )))
+    {
+        return Err(format!(
+            "unsupported Rust invariant `{name}`: expected a supported read-only query"
+        ));
+    }
+    let constructor = get_type(tcx, context) == FnKind::Constructor;
+    let mut fields = if constructor && wrapped_self_variant(tcx, context).is_some() {
+        vec![0]
+    } else {
+        vec![]
+    };
+    if let Some((index, _)) = field {
+        fields.push(index);
+    }
+    let receiver = ContractPlace::local(if constructor { 0 } else { 1 }, fields);
+    let call = ContractExpr::MethodCall {
+        receiver: Box::new(ContractExpr::Place(receiver)),
+        method: predicate,
+        args: vec![],
+    };
+    let mut fact = Property::from_numeric_predicates(vec![NumericPredicate::new(
+        call,
+        RelOp::Eq,
+        ContractExpr::Const(1),
+    )]);
+    fact.set_origin(name.to_owned(), vec![]);
+    Ok(fact)
 }

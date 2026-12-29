@@ -642,6 +642,21 @@ impl<'tcx> VerifyDriver<'tcx> {
             "[rapx::verify] [{progress}/{target_count}] Verifying {target_path} ({:.2}s)",
             started.elapsed().as_secs_f64()
         );
+        for diagnostic in crate::contract::attr::struct_invariants(self.tcx, def_id).diagnostics {
+            let message = diagnostic.display(self.tcx);
+            rap_warn!("{}", message);
+            entry.results.push(PropertyCheckResult {
+                checkpoint: checkpoint::CheckpointLocation {
+                    caller: def_id,
+                    block: rustc_middle::mir::START_BLOCK,
+                },
+                checkpoint_index: 0,
+                obligation: Obligation::Exit(ExitKind::Invariant),
+                path_desc: message.clone(),
+                property: Property::new_simple(PropertyKind::Unknown),
+                result: CheckResult::Unknown(report::UnknownReason::UnsupportedMir(vec![message])),
+            });
+        }
         // Source diagnostics belong to the function, even when several instances ran.
         for diagnostic in &collector.declared_requires(def_id).diagnostics {
             entry.results.push(PropertyCheckResult {

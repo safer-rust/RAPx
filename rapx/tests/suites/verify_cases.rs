@@ -53,11 +53,42 @@ fn linked_list_rawptr() {
     ] {
         assert_function_result(&output, func, "SOUND");
     }
-    assert_function_result(&output, "LinkedList::<T>::from_vec", "LIKELY SOUND (with loop bound)");
+    assert_function_result(
+        &output,
+        "LinkedList::<T>::from_vec",
+        "LIKELY SOUND (with loop bound)",
+    );
     // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still
     // points to the freed node, and dropping the list then reads it. This
     // was missed while `Node<T>` counted as a zero-sized type.
     assert_function_result(&output, "LinkedList::<T>::clear", "UNSOUND");
+    for function in [
+        "LinkedList::<T>::clear",
+        "<LinkedList<T> as std::ops::Drop>::drop",
+    ] {
+        let report = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(
+            report,
+            "Or(Null(mut current), And(Align(mut current, Node<T>)",
+        );
+        assert_contain(report, "Allocated(mut current, Node<T>");
+        assert_contain(report, "InBound(mut current, Node<T>");
+        assert_contain(report, "Typed(mut current, Node<T>), Owning(mut current)");
+        assert_contain(report, "first entry | Proved");
+        assert_contain(report, "backedge    | Proved");
+        assert_contain(report, "loop contract proof: SOUND");
+        assert_contain(report, "loop induction at");
+    }
+    assert_function_result(&output, "<LinkedList<T> as std::ops::Drop>::drop", "SOUND");
+}
+
+#[test]
+fn raw_cursor_rejects_cycle() {
+    let output = run_loop_case("raw_cursor_cycle", CMD_VERIFY_TARGETED);
+    let report = extract_block_after(&output, "function: <Chain<T> as std::ops::Drop>::drop");
+    assert_contain(report, "raw-ptr-deref");
+    assert_not_contain(report, "loop induction at");
+    assert_not_contain(report, "result: SOUND");
 }
 
 // ================ LinkedList NonNull Unsound ================

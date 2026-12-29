@@ -568,11 +568,15 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     .map(|invariant| {
                         kind == ExitKind::Invariant
                             && entry_facts.contains(invariant)
-                            && is_preserved_slice_ref_invariant(
+                            && (is_preserved_slice_ref_invariant(
                                 self.tcx,
                                 self.target.def_id,
                                 invariant,
-                            )
+                            ) || proof::preserves_pointer_query(
+                                self.tcx,
+                                self.target.def_id,
+                                invariant,
+                            ))
                     })
                     .collect();
                 let mut groups: IndexMap<Vec<usize>, FxHashSet<Vec<usize>>> = IndexMap::new();

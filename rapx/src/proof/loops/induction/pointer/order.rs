@@ -2,6 +2,8 @@
 //! and is only ever cleared or filled with a fresh allocation points forward in
 //! allocation time. Releasing its source cannot invalidate any later target.
 
+mod raw;
+
 use super::super::{builder, entry_paths_to, field_bound, is_link_fact, link_payload_field};
 use super::*;
 use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
@@ -45,10 +47,18 @@ fn strictly_newer<'tcx>(
             return None;
         }
     }
+    let raw = mir_utils::projected_field_ty(tcx, object, &[field])?.is_raw_ptr();
+    let link = |ty: Ty<'tcx>| {
+        if raw {
+            matches!(&ty.kind(), TyKind::RawPtr(t, Mutability::Mut) if *t == object)
+        } else {
+            builder::link_target(tcx, ty) == Some(object)
+        }
+    };
     if adt.has_dtor(tcx)
         || adt.non_enum_variant().fields.iter().any(|f| {
             let ty = mir_utils::field_ty(tcx, f, object_args);
-            !matches!(ty.kind(), TyKind::Param(_)) && builder::link_target(tcx, ty) != Some(object)
+            !matches!(ty.kind(), TyKind::Param(_)) && !link(ty)
         })
         || !other_api::uses_default_global_allocator(tcx)
     {
@@ -59,10 +69,7 @@ fn strictly_newer<'tcx>(
         .fields
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| {
-            (builder::link_target(tcx, mir_utils::field_ty(tcx, f, args)) == Some(object))
-                .then_some((i, object))
-        })
+        .filter_map(|(i, f)| link(mir_utils::field_ty(tcx, f, args)).then_some((i, object)))
         .collect();
     let mut created = false;
     for local in tcx.mir_keys(()) {
@@ -93,13 +100,15 @@ fn strictly_newer<'tcx>(
         if !body.local_decls.iter().any(|decl| relevant(decl.ty)) {
             continue;
         }
+        let is_destructor = raw && container.destructor(tcx).is_some_and(|d| d.did == did);
         // No unchecked external constructors, helper calls or escaping pointers.
         if !matches!(tcx.def_kind(did), DefKind::AssocFn)
-            || tcx
-                .type_of(tcx.inherent_impl_of_assoc(did)?)
-                .instantiate_identity()
-                .skip_norm_wip()
-                != owner
+            || !is_destructor
+                && tcx
+                    .type_of(tcx.inherent_impl_of_assoc(did)?)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    != owner
             || mentions(body.return_ty(), adt.did())
             || body
                 .args_iter()
@@ -112,7 +121,7 @@ fn strictly_newer<'tcx>(
                 if func.const_fn_def().is_some_and(|(id, _)| other_api::box_method(tcx, id) == Some(other_api::BoxMethod::New)))
         });
         if !allocates {
-            if !only_clears(tcx, body, owner, object) {
+            if !only_clears(tcx, body, owner, object, raw) {
                 return None;
             }
             continue;
@@ -141,15 +150,24 @@ fn strictly_newer<'tcx>(
                 }
             }
         }
-        if body.basic_blocks.iter_enumerated().any(|(bb, data)| {
-            !covered.contains(&bb.as_usize())
-                && !(data.statements.is_empty()
-                    && matches!(
-                        data.rapx_terminator().kind,
-                        TerminatorKind::UnwindResume | TerminatorKind::Unreachable
-                    ))
-        }) {
-            return None;
+        for (bb, data) in body.basic_blocks.iter_enumerated() {
+            if covered.contains(&bb.as_usize()) {
+                continue;
+            }
+            if !data.statements.is_empty() {
+                return None;
+            }
+            match &data.rapx_terminator().kind {
+                TerminatorKind::UnwindResume | TerminatorKind::Unreachable => {}
+                // The null constructor before Box::new has an unwind edge
+                // that drops the payload before the node is allocated.
+                TerminatorKind::Drop { place, .. }
+                    if raw
+                        && data.is_cleanup
+                        && place.as_local().is_some()
+                        && matches!(body.local_decls[place.local].ty.kind(), TyKind::Param(_)) => {}
+                _ => return None,
+            }
         }
     }
     (created && !budget.expired()).then_some(())
@@ -161,6 +179,7 @@ fn only_clears<'tcx>(
     body: &Body<'tcx>,
     owner: Ty<'tcx>,
     object: Ty<'tcx>,
+    raw: bool,
 ) -> bool {
     let did = body.source.def_id();
     let mut empty = FxHashSet::default();
@@ -176,7 +195,8 @@ fn only_clears<'tcx>(
                     let ty = dst.ty(&body.local_decls, tcx).ty;
                     if ty == object
                         || matches!(rv, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p)
-                        if builder::link_target(tcx, p.ty(&body.local_decls,tcx).ty).is_some())
+                        if builder::link_target(tcx, p.ty(&body.local_decls,tcx).ty).is_some()
+                        || (raw && p.ty(&body.local_decls,tcx).ty.is_raw_ptr()))
                     {
                         return false;
                     }
@@ -212,10 +232,21 @@ fn only_clears<'tcx>(
                 if destination.as_local().is_none() {
                     return false;
                 }
-                other.insert(destination.local);
+
                 let Some((callee, _)) = func.const_fn_def() else {
                     return false;
                 };
+                if raw && diagnostic_api::is_ptr_null_mut(tcx, callee) {
+                    empty.insert(destination.local);
+                    continue;
+                }
+                other.insert(destination.local);
+                if raw
+                    && (diagnostic_api::is_ptr_is_null(tcx, callee)
+                        || diagnostic_api::is_ptr_read(tcx, callee))
+                {
+                    continue;
+                }
                 if owned_vec_iterator_call(tcx, body, func, args)
                     == Some(OwnedVecIteratorCall::Next)
                 {
@@ -260,7 +291,12 @@ fn only_clears<'tcx>(
         let Some(src) = op.place().and_then(|p| p.as_local()) else {
             return false;
         };
-        if base != object || !empty.contains(&src) || other.contains(&src) {
+        let node = if raw {
+            matches!(&base.kind(), TyKind::RawPtr(t, Mutability::Mut) if *t == object)
+        } else {
+            base == object
+        };
+        if !node || !empty.contains(&src) || other.contains(&src) {
             return false;
         }
     }
@@ -287,22 +323,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let graph = self.graph;
         let tcx = graph.tcx();
         let body = graph.cfg.body();
-        let goals = self.link_candidates(header)?;
-        if goals.len() != 4
-            || !invariants.iter().all(|invariant| {
-                goals
-                    .iter()
-                    .any(|goal| invariant.kind() == goal.kind() && invariant.args() == goal.args())
-            })
-        {
+        if body.arg_count != 1 {
             return None;
         }
-        let cursor = goals.first()?.target_place()?.base.to_local();
-        let object = builder::link_target(tcx, body.local_decls[cursor].ty)?;
         let owner = body.local_decls[Local::from_usize(1)].ty;
         let entry = &body.basic_blocks[START_BLOCK];
-        if body.arg_count != 1
-            || !matches!(owner.kind(), TyKind::Ref(_, _, Mutability::Mut))
+        if !matches!(owner.kind(), TyKind::Ref(_, _, Mutability::Mut))
             || !matches!(entry.rapx_terminator().kind, TerminatorKind::Goto { target, .. } if target == header)
             || reentered_from_outside(graph, header)
         {
@@ -314,24 +340,40 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop => (),
-                StatementKind::Assign(a) if a.0.as_local() == Some(cursor) && initial.is_none() => {
+                StatementKind::Assign(a) if initial.is_none() => {
                     let Rvalue::Use(op @ Operand::Copy(src), ..) = &a.1 else {
                         return None;
                     };
                     if src.local.as_usize() != 1 || deref_field(src).is_none() {
                         return None;
                     }
-                    initial = Some(op);
+                    initial = Some((a.0.as_local()?, op));
                 }
                 _ => return None,
             }
         }
+        let (cursor, initial) = initial?;
+        let ty = body.local_decls[cursor].ty;
+        let raw = ty.is_raw_ptr();
+        let object = if raw {
+            if cursor.as_usize() <= body.arg_count {
+                return None;
+            }
+            mir_utils::pointee_ty(ty)?
+        } else {
+            builder::link_target(tcx, ty)?
+        };
         let paths = self.iteration_paths(header, &[], None)?;
         let [path] = paths.as_slice() else {
             return None;
         };
         // Blocks outside this iteration cannot introduce additional stores.
-        if body.basic_blocks.iter_enumerated().any(|(bb, data)| {
+        if raw {
+            // A clear method can reset the receiver on the null exit.
+            if !only_clears(tcx, body, owner.peel_refs(), object, true) {
+                return None;
+            }
+        } else if body.basic_blocks.iter_enumerated().any(|(bb, data)| {
             bb != START_BLOCK
                 && !path.contains(&bb.as_usize())
                 && (!matches!(
@@ -350,17 +392,24 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }) {
             return None;
         }
-        // Follow the Some branch and track the current node, box, and successor.
-        let slot = cursor_view_slot(graph, path, cursor, &FxHashSet::default())?;
-        let read = BasicBlock::from_usize(path[1]);
-        let (_, _, view) = box_operation(
-            tcx,
-            graph.def_id(),
-            body,
-            &body.basic_blocks[read].rapx_terminator().kind,
-        )?;
-        let mut values = FxHashMap::from_iter([(slot, Source::Current), (view, Source::View)]);
-        let mut checks = vec![read];
+        let (mut values, mut checks) = if raw {
+            raw::check_guard(tcx, body, path, cursor)?;
+            (FxHashMap::from_iter([(cursor, Source::Raw)]), Vec::new())
+        } else {
+            let slot = cursor_view_slot(graph, path, cursor, &FxHashSet::default())?;
+            let read = BasicBlock::from_usize(path[1]);
+            let (_, _, view) = box_operation(
+                tcx,
+                graph.def_id(),
+                body,
+                &body.basic_blocks[read].rapx_terminator().kind,
+            )?;
+            (
+                FxHashMap::from_iter([(slot, Source::Current), (view, Source::View)]),
+                vec![read],
+            )
+        };
+        let view = if raw { Source::Raw } else { Source::View };
         let mut released = false;
         let mut field = None;
         for edge in path[2..].windows(2) {
@@ -389,22 +438,27 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         {
                             continue;
                         }
-                        if released {
-                            return None;
-                        }
                         let src = op.place()?;
                         let origin = if let Some(local) = src.as_local() {
                             *values.get(&local)?
                         } else if matches!(op, Operand::Copy(_))
-                            && values.get(&src.local) == Some(&Source::View)
+                            && !released
+                            && values.get(&src.local) == Some(&view)
                             && field.is_none()
                         {
                             let index = deref_field(&src)?;
+                            if raw {
+                                checks.push(bb);
+                            }
                             field = Some(index);
                             Source::Field(index)
                         } else {
                             return None;
                         };
+                        // After release only the saved successor may be copied.
+                        if released && !(raw && matches!(origin, Source::Field(_))) {
+                            return None;
+                        }
                         values.insert(dst, origin);
                     }
                     _ => return None,
@@ -448,7 +502,68 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
         // Establish the head facts from the input field at entry and from
         // the successor's field invariants on the backedge.
-        let initial = initial?;
+        let inferred;
+        let invariants = if raw {
+            inferred = self.raw_link_fact(initial, cursor, object, field)?;
+            if invariants.is_empty() {
+                std::slice::from_ref(&inferred)
+            } else {
+                // The cursor proof must discharge the declared alternatives
+                // on both edges, including their target, type, and extent.
+                if !invariants.iter().all(|goal| raw::implies(&inferred, goal)) {
+                    return None;
+                }
+                invariants
+            }
+        } else {
+            self.check_optional_links(header, cursor, initial, object, field, invariants)?;
+            invariants
+        };
+        strictly_newer(
+            graph,
+            owner.peel_refs(),
+            object,
+            field,
+            self.path_limit,
+            self.cache.budget,
+        )?;
+        for invariant in invariants {
+            for phase in ["first entry", "backedge"] {
+                self.record(
+                    target,
+                    "",
+                    phase.into(),
+                    invariant,
+                    CheckResult::ProvedByRule,
+                );
+            }
+        }
+        Some((checks, BasicBlock::from_usize(path[path.len() - 2])))
+    }
+
+    fn check_optional_links(
+        &self,
+        header: BasicBlock,
+        cursor: Local,
+        initial: &Operand<'tcx>,
+        object: Ty<'tcx>,
+        field: usize,
+        invariants: &[Property<'tcx>],
+    ) -> Option<()> {
+        let graph = self.graph;
+        let tcx = graph.tcx();
+        let body = graph.cfg.body();
+        let goals = self.link_candidates(header)?;
+        if goals.len() != 4
+            || goals.first()?.target_place()?.base.to_local() != cursor
+            || !invariants.iter().all(|invariant| {
+                goals
+                    .iter()
+                    .any(|goal| invariant.kind() == goal.kind() && invariant.args() == goal.args())
+            })
+        {
+            return None;
+        }
         let facts = instantiated_invariants(tcx, graph.def_id(), object);
         for kind in [
             PropertyKind::Align,
@@ -479,25 +594,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 return None;
             }
         }
-        strictly_newer(
-            graph,
-            owner.peel_refs(),
-            object,
-            field,
-            self.path_limit,
-            self.cache.budget,
-        )?;
-        for invariant in invariants {
-            for phase in ["first entry", "backedge"] {
-                self.record(
-                    target,
-                    "",
-                    phase.into(),
-                    invariant,
-                    CheckResult::ProvedByRule,
-                );
-            }
-        }
-        Some((checks, BasicBlock::from_usize(path[path.len() - 2])))
+        Some(())
     }
 }

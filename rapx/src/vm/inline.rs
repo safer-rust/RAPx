@@ -19,6 +19,9 @@ use crate::contract::{ContractExpr, RustPredicate};
 use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
 use crate::util::{mir_utils, resolve};
 
+mod pointer_query;
+pub(crate) use pointer_query::pointer_query;
+
 type InlineWorkItem<'tcx> = (VmExecutor<'tcx>, BasicBlock, FxHashMap<BasicBlock, usize>);
 
 enum InlineStep<'tcx> {
@@ -121,7 +124,9 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return Some(capacity);
         }
-        if !super::method_cache::stable_contract_query(self.tcx, method) {
+        if !super::method_cache::stable_contract_query(self.tcx, method)
+            && !pointer_query(self.tcx, method)
+        {
             return None;
         }
         let sig = self.tcx.fn_sig(method).skip_binder();
@@ -209,6 +214,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     state.set_field_value(Local::from_usize(1), path, value.clone());
                 }
             }
+        }
+        if pointer_query(self.tcx, method) {
+            return state.pointer_query_result(method);
         }
         self.contract_returns(state, method, false)
     }

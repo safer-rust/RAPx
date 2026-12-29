@@ -34,6 +34,42 @@ use crate::verify::{
 use super::FunctionVerifier;
 use crate::vm::{VmExecutor, query_context::QueryContext, session::CleanupPolicy};
 
+/// A field getter with no calls or writes leaves the entire reachable heap
+/// unchanged. This requires the identical query as an entry fact.
+pub(super) fn preserves_pointer_query<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target: DefId,
+    property: &Property<'tcx>,
+) -> bool {
+    let Some(args) = safety_tags::spec::ValidNumArgs::from_property(property) else {
+        return false;
+    };
+    let [condition] = args.condition else {
+        return false;
+    };
+    let contract::ContractExpr::MethodCall {
+        method,
+        receiver,
+        args,
+    } = &condition.lhs
+    else {
+        return false;
+    };
+    args.is_empty()
+        && condition.op == contract::RelOp::Eq
+        && matches!(condition.rhs, contract::ContractExpr::Const(1))
+        && matches!(receiver.as_ref(), contract::ContractExpr::Place(p) if p.base == contract::PlaceBase::Local(1))
+        && crate::vm::inline::pointer_query(tcx, *method)
+        && crate::vm::method_cache::stable_contract_query(tcx, target)
+        && tcx.optimized_mir(target).basic_blocks.iter().all(|block| {
+            !matches!(block.rapx_terminator().kind, TerminatorKind::Call { .. })
+                && block.statements.iter().all(|stmt| {
+                    !matches!(&stmt.kind,
+                    StatementKind::Assign(pair) if pair.0.local.index() == 1)
+                })
+        })
+}
+
 /// First observed use of a local after a manual drop.
 enum LocalAccess {
     None,

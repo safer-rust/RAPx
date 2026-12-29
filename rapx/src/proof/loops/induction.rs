@@ -1801,10 +1801,18 @@ fn numeric_places_match(
         }
     }
 
-    property.kind() == Some(PropertyKind::ValidNum)
-        && matches!(property.args(), [PropertyArg::Predicates(predicates)]
-            if predicates.iter().any(|predicate| expr_matches(&predicate.lhs, &mut matches)
-                || expr_matches(&predicate.rhs, &mut matches)))
+    let mut found = false;
+    property.visit_atoms(&mut |atom| {
+        if atom.kind == PropertyKind::ValidNum
+            && let [PropertyArg::Predicates(predicates)] = atom.args.as_slice()
+        {
+            found |= predicates.iter().any(|predicate| {
+                expr_matches(&predicate.lhs, &mut matches)
+                    || expr_matches(&predicate.rhs, &mut matches)
+            });
+        }
+    });
+    found
 }
 
 fn loop_proof_predicate<'tcx>(
@@ -1815,8 +1823,9 @@ fn loop_proof_predicate<'tcx>(
     if property.kind() == Some(PropertyKind::Init) {
         state.loop_init_predicate(property)
     } else if index_fact(property)
-        || (property.kind() == Some(PropertyKind::ValidNum)
-            && graph.is_none_or(|graph| numeric_fact(graph, property)))
+        || (matches!(property, Property::Or(_) | Property::And(_))
+            || property.kind() == Some(PropertyKind::ValidNum))
+            && graph.is_none_or(|graph| numeric_fact(graph, property))
     {
         state.loop_numeric_condition(property)
     } else {
