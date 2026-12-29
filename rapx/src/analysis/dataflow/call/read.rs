@@ -10,6 +10,7 @@ use rustc_middle::{
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::compat::{FxHashMap, FxHashSet};
 use crate::def_ids::diagnostic_api;
 use crate::util::mir_utils;
 
@@ -58,13 +59,68 @@ pub(crate) fn read_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> {
     source
 }
 
-/// Identify the argument behind a direct slice element read into a local.
-pub(crate) fn slice_element_read_arg<'tcx>(
+/// First read in each block reachable through stable shared copies of a
+/// view argument, and whether these reads cover all referent accesses.
+pub(crate) fn slice_read_blocks<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    body: &Body<'tcx>,
+    view_args: &[usize],
+) -> (FxHashMap<usize, usize>, bool) {
+    let bindings = mir_utils::LocalBindings::collect(body);
+    let mut copies: FxHashMap<Local, Vec<Local>> = FxHashMap::default();
+    for statement in body.basic_blocks.iter().flat_map(|bb| &bb.statements) {
+        if let Some((src, dst)) = shared_ref_copy(tcx, body, statement) {
+            copies.entry(src).or_default().push(dst);
+        }
+    }
+
+    let mut views = FxHashSet::default();
+    let mut pending: Vec<_> = body
+        .args_iter()
+        .enumerate()
+        .filter_map(|(i, arg)| view_args.contains(&i).then_some(arg))
+        .collect();
+    while let Some(local) = pending.pop() {
+        if bindings.is_stable(local, &[])
+            && matches!(
+                body.local_decls[local].ty.kind_ref(),
+                TyKind::Ref(_, _, rustc_middle::ty::Mutability::Not)
+            )
+            && views.insert(local)
+            && let Some(children) = copies.get(&local)
+        {
+            pending.extend(children);
+        }
+    }
+
+    let reads_view = |stmt: &Statement<'tcx>| {
+        slice_read_base(tcx, body, stmt).is_some_and(|base| views.contains(&base))
+    };
+    let blocks = body
+        .basic_blocks
+        .iter_enumerated()
+        .filter_map(|(block, data)| {
+            data.statements
+                .iter()
+                .position(reads_view)
+                .map(|stmt| (block.as_usize(), stmt))
+        })
+        .collect();
+    let covered = crate::analysis::dataflow::mir_effects::referent_access_is_covered(
+        tcx,
+        callee,
+        body,
+        &|stmt| reads_view(stmt) || shared_ref_copy(tcx, body, stmt).is_some(),
+    );
+    (blocks, covered)
+}
+
+fn slice_read_base<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     statement: &Statement<'tcx>,
-    bindings: &mir_utils::LocalBindings,
-) -> Option<usize> {
+) -> Option<Local> {
     let StatementKind::Assign(assign) = &statement.kind else {
         return None;
     };
@@ -85,51 +141,15 @@ pub(crate) fn slice_element_read_arg<'tcx>(
         return None;
     }
 
-    let mut local = place.local;
-    // Only follow stable copies of shared references, including loads through
-    // other shared references. A mutable slot could point elsewhere by the read.
-    for _ in 0..5 {
-        if !bindings.is_stable(local, &[])
-            || !matches!(
-                body.local_decls[local].ty.kind_ref(),
-                TyKind::Ref(_, _, rustc_middle::ty::Mutability::Not)
-            )
-        {
-            return None;
-        }
-        if let Some(arg) = mir_utils::arg_of_local(local, body.arg_count) {
-            return Some(arg);
-        }
-        local = shared_ref_copy_source(tcx, body, local)?;
-    }
-    None
-}
-
-fn shared_ref_copy_source<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    local: Local,
-) -> Option<Local> {
-    body.basic_blocks
-        .iter()
-        .flat_map(|block| &block.statements)
-        .find_map(|statement| {
-            let StatementKind::Assign(assign) = &statement.kind else {
-                return None;
-            };
-            if assign.0.as_local() != Some(local) {
-                return None;
-            }
-            shared_ref_copy(tcx, body, statement).map(|source| source.local)
-        })
+    Some(place.local)
 }
 
 /// A shared reference copied without indexing into any referent.
-pub(crate) fn shared_ref_copy<'tcx>(
+fn shared_ref_copy<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     statement: &Statement<'tcx>,
-) -> Option<rustc_middle::mir::Place<'tcx>> {
+) -> Option<(Local, Local)> {
     let StatementKind::Assign(assign) = &statement.kind else {
         return None;
     };
@@ -148,5 +168,5 @@ pub(crate) fn shared_ref_copy<'tcx>(
         && source.iter_projections().all(|(prefix, projection)| {
             matches!(projection, ProjectionElem::Deref) && shared(prefix.ty(body, tcx).ty)
         }))
-    .then_some(*source)
+    .then_some((source.local, local))
 }

@@ -10,7 +10,7 @@ use rustc_middle::{
     ty::TyCtxt,
 };
 
-use crate::analysis::dataflow::{call_read, mir_effects};
+use crate::analysis::dataflow::call_read;
 use crate::analysis::path::{
     PathTree,
     graph::{PathEnumerator, PathGraph},
@@ -641,24 +641,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             .body_for_entry(entry)
             .map(|body| body.body)
             .unwrap_or_else(|| self.slicer.body_for(callee));
-        let bindings = mir_utils::LocalBindings::collect(body);
-        let reads_view = |statement: &rustc_middle::mir::Statement<'tcx>| {
-            call_read::slice_element_read_arg(self.tcx, body, statement, &bindings)
-                .is_some_and(|arg| view_args.contains(&arg))
-        };
-        let read_blocks: crate::compat::FxHashMap<_, _> = body
-            .basic_blocks
-            .iter_enumerated()
-            .filter_map(|(block, data)| {
-                data.statements
-                    .iter()
-                    .position(reads_view)
-                    .map(|stmt| (block.as_usize(), stmt))
-            })
-            .collect();
-        let covered = mir_effects::referent_access_is_covered(self.tcx, callee, body, &|stmt| {
-            reads_view(stmt) || call_read::shared_ref_copy(self.tcx, body, stmt).is_some()
-        });
+        let (read_blocks, covered) =
+            call_read::slice_read_blocks(self.tcx, callee, body, view_args);
         if read_blocks.is_empty() {
             return (Vec::new(), covered);
         }

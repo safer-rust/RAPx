@@ -318,102 +318,56 @@ impl DataflowGraph {
         }
     }
 
-    /// Follow Copy/Move edges upward to find the root real local behind any
-    /// copy chains (no projections). Stops at 16 hops to bound cycles.
+    fn copy_sources(&self, local: Local) -> impl Iterator<Item = Local> + '_ {
+        self.nodes[local].in_edges.iter().filter_map(|&idx| {
+            let edge = &self.edges[idx];
+            matches!(edge.op, EdgeOp::Copy | EdgeOp::Move).then_some(edge.src)
+        })
+    }
+
+    /// Follow unambiguous whole-local copies. Keep the original local on a
+    /// cycle so the result does not depend on where the cycle was entered.
     pub fn trace_origin(&self, local: Local) -> Local {
         let mut current = local;
         let mut seen = HashSet::new();
-        for _ in 0..16 {
-            if !seen.insert(current) {
-                break;
-            }
-            let next = self.nodes[current].in_edges.iter().find_map(|&ei| {
-                let e = &self.edges[ei];
-                if matches!(e.op, EdgeOp::Copy | EdgeOp::Move) && !self.is_marker(e.src) {
-                    Some(e.src)
-                } else {
-                    None
-                }
-            });
-            match next {
-                Some(src) if src != current => current = src,
-                _ => break,
-            }
-        }
-        current
-    }
-
-    /// Return `true` when `local` originates from a tuple field destructuring
-    /// (e.g. `(tuple.0, tuple.1)` after a call returning a tuple).
-    /// Follows Copy/Move chains upward through marker nodes and checks for
-    /// any `Field` edge along the projection chain.
-    pub fn is_from_tuple_field(&self, local: Local) -> bool {
-        let mut current = local;
-        let mut seen = HashSet::new();
-        for _ in 0..8 {
-            if !seen.insert(current) {
-                return false;
-            }
-            let mut next_local = None;
-            for &ei in &self.nodes[current].in_edges {
-                let e = &self.edges[ei];
-                if !matches!(e.op, EdgeOp::Copy | EdgeOp::Move) {
-                    continue;
-                }
-                if self.is_marker(e.src) {
-                    if self.marker_chain_has_field(e.src) {
-                        return true;
-                    }
-                    if let Some(real) = self.marker_to_real(e.src) {
-                        next_local = Some(real);
-                        break;
-                    }
-                } else {
-                    next_local = Some(e.src);
-                    break;
-                }
-            }
-            match next_local {
-                Some(src) if src != current => current = src,
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// Walk up a projection-marker chain to find the underlying real local.
-    fn marker_to_real(&self, marker: Local) -> Option<Local> {
-        let mut current = marker;
-        for _ in 0..8 {
-            if !self.is_marker(current) {
-                return Some(current);
-            }
-            current = self.nodes[current]
-                .in_edges
-                .first()
-                .map(|&ei| self.edges[ei].src)?;
-        }
-        None
-    }
-
-    /// Check whether a projection-marker chain contains a `Field` edge.
-    fn marker_chain_has_field(&self, marker: Local) -> bool {
-        let mut current = marker;
-        for _ in 0..8 {
-            if !self.is_marker(current) {
-                return false;
-            }
-            let ei = match self.nodes[current].in_edges.first() {
-                Some(&ei) => ei,
-                None => return false,
+        while seen.insert(current) {
+            let mut sources = self.copy_sources(current);
+            let Some(next) = sources.next() else {
+                return current;
             };
-            if matches!(self.edges[ei].op, EdgeOp::Field(_)) {
-                return true;
+            if self.is_marker(next) || sources.any(|src| src != next) {
+                return current;
             }
-            current = self.edges[ei].src;
+            current = next;
+        }
+        local
+    }
+
+    /// Whether any copy or move feeding this local passes through a field.
+    pub fn is_from_tuple_field(&self, local: Local) -> bool {
+        let mut pending = vec![local];
+        let mut seen = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if !self.is_marker(current) {
+                pending.extend(self.copy_sources(current));
+                continue;
+            }
+            // parse_place inserts the projected base first. A second edge
+            // on an index marker is the index operand, not the base value.
+            if let Some(&idx) = self.nodes[current].in_edges.first() {
+                let edge = &self.edges[idx];
+                if matches!(edge.op, EdgeOp::Field(_)) {
+                    return true;
+                }
+                pending.push(edge.src);
+            }
         }
         false
     }
+
     pub fn query_node_by_span(&self, span: Span, strict: bool) -> Option<(Local, &DataflowNode)> {
         for (node_idx, node) in self.nodes.iter_enumerated() {
             if strict {
@@ -460,4 +414,30 @@ impl DFSStatus {
             DFSStatus::Stop
         }
     }
+}
+
+#[test]
+fn copy_queries_follow_long_chains_and_terminate_on_cycles() {
+    use rustc_span::{DUMMY_SP, def_id::LOCAL_CRATE};
+
+    let local = Local::from_usize;
+    let mut graph = DataflowGraph::new(LOCAL_CRATE.as_def_id(), DUMMY_SP, 0, 34);
+    for i in 1..=32 {
+        graph.add_node_edge(local(i - 1), local(i), EdgeOp::Copy, 0, i);
+    }
+    assert_eq!(graph.trace_origin(local(32)), local(0));
+    graph.add_node_edge(local(32), local(0), EdgeOp::Move, 0, 33);
+    assert_eq!(graph.trace_origin(local(32)), local(32));
+    assert!(!graph.is_from_tuple_field(local(32)));
+
+    // Another incoming edge reaches a field beyond a long projection chain.
+    let mut base = graph.nodes.push(DataflowNode::new());
+    graph.add_node_edge(local(33), base, EdgeOp::Field(0), 0, 34);
+    for _ in 0..12 {
+        let next = graph.nodes.push(DataflowNode::new());
+        graph.add_node_edge(base, next, EdgeOp::Deref, 0, 34);
+        base = next;
+    }
+    graph.add_node_edge(base, local(0), EdgeOp::Copy, 0, 34);
+    assert!(graph.is_from_tuple_field(local(32)));
 }

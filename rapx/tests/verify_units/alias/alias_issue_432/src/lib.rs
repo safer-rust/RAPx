@@ -518,8 +518,9 @@ pub unsafe fn write_after_mutable_borrow_of_slice_binding(p: *mut u32) {
     view[0] = 1;
 }
 
+// The read crosses more shared copies than the former five-hop limit.
 #[inline(never)]
-fn read_slice_binding(binding: &&[u32]) -> u32 {
+fn read_slice_binding(binding: &&&&&&[u32]) -> u32 {
     binding[0]
 }
 
@@ -528,7 +529,7 @@ fn read_slice_binding(binding: &&[u32]) -> u32 {
 #[rapx::requires(Init(p, u32, 4))]
 pub unsafe fn write_before_reading_shared_binding(p: *mut u32) -> u32 {
     let view = unsafe { std::slice::from_raw_parts(p, 4) };
-    let binding = &view;
+    let binding = &&&&&view;
     unsafe { *p = 9 };
     read_slice_binding(binding)
 }
