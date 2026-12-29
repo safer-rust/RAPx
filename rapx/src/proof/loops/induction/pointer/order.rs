@@ -144,7 +144,16 @@ fn successor_survives_release<'tcx>(
             }
             continue;
         }
-        builder::only_appends(tcx, body, owner, &endpoints, field, raw, limit, budget)?;
+        builder::only_inserts(
+            tcx,
+            body,
+            owner,
+            &endpoints,
+            builder::LinkRule::Terminal(field),
+            raw,
+            limit,
+            budget,
+        )?;
         created = true;
     }
     (created && !budget.expired()).then_some(())
@@ -479,31 +488,39 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
         // Establish the head facts from the input field at entry and from
         // the successor's field invariants on the backedge.
-        let inferred;
-        let implicit = raw && invariants.is_empty();
+        let mut inferred = Vec::new();
         let mut acyclic = false;
-        let invariants = if raw {
+        if raw {
             let source = copied_place_source(
                 body,
                 initial,
                 &ContractPlace::local(cursor.as_usize(), vec![]),
             )?;
-            inferred = self.cursor_invariant(&source, cursor, object, field)?;
-            acyclic = self.acyclic_at_entry(&source, field);
-            if invariants.is_empty() {
-                std::slice::from_ref(&inferred)
-            } else {
-                // The cursor proof must discharge the declared alternatives
-                // on both edges, including their target, type, and extent.
-                if !invariants.iter().all(|goal| raw::implies(&inferred, goal)) {
+            let access = self.cursor_invariant(&source, cursor, object, field)?;
+            // We checked that the only backedge saves exactly this field,
+            // frees the old cursor and never writes to any remaining node.
+            // Thus the new traversal is a suffix of the distinct entry chain.
+            let (paired, traversals) = self.cursor_traversals(&source, cursor, field);
+            acyclic = paired || !traversals.is_empty();
+            let matches = |goal: &Property<'tcx>, fact: &Property<'tcx>| {
+                goal.kind() == fact.kind() && goal.args() == fact.args()
+            };
+            for goal in invariants {
+                if !raw::implies(&access, goal) && !traversals.iter().any(|p| matches(goal, p)) {
                     return None;
                 }
-                invariants
             }
+            if !invariants.iter().any(|goal| raw::implies(&access, goal)) {
+                inferred.push(access);
+            }
+            inferred.extend(
+                traversals
+                    .into_iter()
+                    .filter(|p| !invariants.iter().any(|goal| matches(goal, p))),
+            );
         } else {
             self.check_optional_links(header, cursor, initial, object, field, invariants)?;
-            invariants
-        };
+        }
         successor_survives_release(
             graph,
             owner.peel_refs(),
@@ -513,20 +530,23 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             self.path_limit,
             self.cache.budget,
         )?;
-        for invariant in invariants {
-            let phases = if implicit {
-                ["inferred first entry", "inferred backedge"]
-            } else {
-                ["first entry", "backedge"]
-            };
-            for phase in phases {
-                self.record(
-                    target,
-                    "",
-                    phase.into(),
-                    invariant,
-                    CheckResult::ProvedByRule,
-                );
+        for (goals, phases) in [
+            (invariants, ["first entry", "backedge"]),
+            (
+                inferred.as_slice(),
+                ["inferred first entry", "inferred backedge"],
+            ),
+        ] {
+            for invariant in goals {
+                for phase in phases {
+                    self.record(
+                        target,
+                        "",
+                        phase.into(),
+                        invariant,
+                        CheckResult::ProvedByRule,
+                    );
+                }
             }
         }
         Some((checks, BasicBlock::from_usize(path[path.len() - 2])))

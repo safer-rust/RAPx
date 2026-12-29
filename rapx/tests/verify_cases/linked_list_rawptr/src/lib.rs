@@ -12,9 +12,21 @@ struct Node<T> {
     next: *mut Node<T>,
 }
 
+safety_tags::tag!(Acyclic<T>(head: *mut Node<T>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut current = head;
+    while !current.is_null() {
+        if !seen.insert(current) {
+            return false;
+        }
+        current = unsafe { (*current).next };
+    }
+    true
+});
+
 // The first repeated node would have a different predecessor on its
 // second visit, so checking prev also rules out cycles.
-safety_tags::tag!(AcyclicDoublyLinked<T>(head: *mut Node<T>, tail: *mut Node<T>) -> bool {
+safety_tags::tag!(InverseLinks<T>(head: *mut Node<T>, tail: *mut Node<T>) -> bool {
     let mut previous = std::ptr::null_mut();
     let mut current = head;
     while !current.is_null() {
@@ -29,7 +41,8 @@ safety_tags::tag!(AcyclicDoublyLinked<T>(head: *mut Node<T>, tail: *mut Node<T>)
 
 #[rapx::invariant::any(Null(head), (Align(head), ValidPtr(head), Typed(head), Owning(head)))]
 #[rapx::invariant::any(Null(tail), (Align(tail), ValidPtr(tail), Typed(tail), Owning(tail)))]
-#[rapx::invariant(AcyclicDoublyLinked(head, tail))]
+#[rapx::invariant(Acyclic(head))]
+#[rapx::invariant(InverseLinks(head, tail))]
 struct LinkedList<T> {
     head: *mut Node<T>,
     tail: *mut Node<T>,
@@ -121,6 +134,7 @@ impl<T> LinkedList<T> {
     pub fn clear(&mut self) {
         let mut current = self.head;
         unsafe {
+            #[rapx::loops::invariant(Acyclic(current))]
             #[rapx::loops::invariant::any(
                 Null(current),
                 (Align(current), ValidPtr(current), Typed(current), Owning(current))

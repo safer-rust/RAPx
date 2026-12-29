@@ -142,3 +142,67 @@ impl Drop for Releasing {
         }
     }
 }
+
+#[rapx::invariant::any(Null(root), (Align(root), ValidPtr(root), Typed(root), Owning(root)))]
+#[rapx::invariant(Distinct(root))]
+struct Declared {
+    root: *mut Node,
+}
+
+impl Drop for Declared {
+    #[rapx::verify]
+    fn drop(&mut self) {
+        let mut current = self.root;
+        unsafe {
+            #[rapx::loops::invariant(Distinct(current))]
+            while !current.is_null() {
+                let next = (*current).next;
+                drop(Box::from_raw(current));
+                current = next;
+            }
+        }
+    }
+}
+
+#[rapx::invariant::any(Null(root), (Align(root), ValidPtr(root), Typed(root), Owning(root)))]
+#[rapx::invariant(Distinct(root))]
+struct WrongGoal {
+    root: *mut Node,
+}
+
+impl Drop for WrongGoal {
+    #[rapx::verify]
+    fn drop(&mut self) {
+        let mut current = self.root;
+        unsafe {
+            #[rapx::loops::invariant(WeakDistinct(current))]
+            while !current.is_null() {
+                let next = (*current).next;
+                drop(Box::from_raw(current));
+                current = next;
+            }
+        }
+    }
+}
+
+#[rapx::invariant::any(Null(root), (Align(root), ValidPtr(root), Typed(root), Owning(root)))]
+#[rapx::invariant(Distinct(root))]
+struct Rewired {
+    root: *mut Node,
+}
+
+impl Drop for Rewired {
+    #[rapx::verify]
+    fn drop(&mut self) {
+        let mut current = self.root;
+        unsafe {
+            #[rapx::loops::invariant(Distinct(current))]
+            while !current.is_null() {
+                (*current).next = current;
+                let next = (*current).next;
+                drop(Box::from_raw(current));
+                current = next;
+            }
+        }
+    }
+}

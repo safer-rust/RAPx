@@ -173,11 +173,14 @@ preservation across supported fresh-node appends and head removal. A forward
 traversal alone gives no guarantee about back links.
 
 The [raw pointer list](rapx/tests/verify_cases/linked_list_rawptr/src/lib.rs)
-uses one predicate, `AcyclicDoublyLinked(head, tail)`. It checks each predecessor
-against the previous node and compares the last node with the tail. This
-also rules out cycles because the first repeated node would have a different
-predecessor on its second visit. RAPx can verify edits at either end by
-unfolding the boundary nodes and leaving the middle segment untouched.
+declares `InverseLinks(head, tail)` to check predecessors and endpoints.
+It also names the forward traversal `Acyclic(head)` so the loop can express
+what survives each release. In `clear`, the annotation
+`#[rapx::loops::invariant(Acyclic(current))]` covers the remaining chain.
+In `drop`, RAPx infers the same predicate. Both proofs check that the cursor
+starts at the head and advances to the saved successor without changing
+the remaining links. The remaining chain may still point back to a freed
+predecessor, so the loop does not inherit `InverseLinks`.
 
 ## Quick Start
 

@@ -62,31 +62,55 @@ pub(super) fn check_guard<'tcx>(
 }
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
-    /// Only an unconditional predicate on the same root and forward edge
-    /// certifies that a successor cannot return to an already freed node.
-    pub(super) fn acyclic_at_entry(&self, source: &ContractPlace, field: usize) -> bool {
+    /// Rebind unary entry predicates to the cursor. Only a traversal of the
+    /// saved field is closed under taking the suffix on the checked backedge.
+    /// A two-ended predicate excludes cycles but need not hold after release.
+    pub(super) fn cursor_traversals(
+        &self,
+        source: &ContractPlace,
+        cursor: Local,
+        field: usize,
+    ) -> (bool, Vec<Property<'tcx>>) {
         use crate::analysis::recursive::traversal;
         use crate::proof::loops::{bound_links, query_binding};
+        use rustc_middle::mir::VarDebugInfoContents;
 
         let tcx = self.graph.tcx();
-        let [ContractProjection::Field { index }] = source.projections.as_slice() else {
-            return false;
-        };
-        self.function_requires.iter().any(|fact| {
+        let mut paired = false;
+        let mut facts = Vec::new();
+        for fact in self.function_requires {
             if fact.contract_kind() != ContractKind::Precond {
-                return false;
+                continue;
             }
             let Some((method, places)) = query_binding(tcx, fact) else {
-                return false;
+                continue;
             };
             if let Some(shape) = bound_links(tcx, method, &places) {
-                return shape.ends[0] == *index && shape.edges[1] == field;
+                paired |= matches!(source.projections.as_slice(),
+                    [ContractProjection::Field { index }] if shape.ends[0] == *index && shape.edges[1] == field);
+                continue;
             }
-            matches!(places.as_slice(), [root] if *root == source)
-                && traversal::infer(tcx, method).is_some_and(|summary| {
+            if !matches!(places.as_slice(), [root] if *root == source)
+                || !traversal::infer(tcx, method).is_some_and(|summary| {
                     summary.on_null && !summary.on_repeat && summary.field == field
                 })
-        })
+            {
+                continue;
+            }
+            let mut suffix = fact.clone();
+            safety_tags::ir::map_property_places(&mut suffix, &mut |p| {
+                *p = ContractPlace::local(cursor.as_usize(), vec![]);
+            });
+            if let Some(origin) = fact.origin() {
+                let name = self.graph.cfg.body().var_debug_info.iter().find_map(|info| {
+                    matches!(info.value, VarDebugInfoContents::Place(p) if p.as_local() == Some(cursor))
+                        .then(|| info.name.to_string())
+                }).unwrap_or_else(|| format!("{cursor:?}"));
+                suffix.set_origin(origin.name.clone(), vec![name]);
+            }
+            facts.push(suffix);
+        }
+        (paired, facts)
     }
 
     pub(super) fn cursor_invariant(

@@ -616,3 +616,61 @@ impl NonCopyNode {
         }
     }
 }
+
+struct Entry<T> {
+    value: T,
+    next: *mut Entry<T>,
+}
+
+tag!(NoRepeat<T>(start: *mut Entry<T>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut current = start;
+    while !current.is_null() {
+        if !seen.insert(current) {
+            return false;
+        }
+        current = unsafe { (*current).next };
+    }
+    true
+});
+
+#[rapx::invariant(NoRepeat(start))]
+#[rapx::invariant::any(Null(start), (Align(start), ValidPtr(start), Typed(start), Owning(start)))]
+struct Prefix<T> {
+    start: *mut Entry<T>,
+    other: *mut Entry<T>,
+    len: usize,
+}
+
+impl<T> Prefix<T> {
+    #[rapx::verify]
+    fn prepend(&mut self, value: T) {
+        self.start = Box::into_raw(Box::new(Entry {
+            value,
+            next: self.start,
+        }));
+        self.len += 1;
+    }
+
+    #[rapx::verify]
+    fn wrong_root(&mut self, value: T) {
+        self.start = Box::into_raw(Box::new(Entry {
+            value,
+            next: self.other,
+        }));
+        self.len += 1;
+    }
+
+    #[rapx::verify]
+    fn close_cycle(&mut self, value: T) {
+        let fresh = Box::into_raw(Box::new(Entry {
+            value,
+            next: self.start,
+        }));
+        if !self.start.is_null() {
+            unsafe { (*self.start).next = fresh };
+        }
+        self.start = fresh;
+        self.len += 1;
+    }
+}

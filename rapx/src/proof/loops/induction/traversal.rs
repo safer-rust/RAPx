@@ -59,8 +59,7 @@ pub(crate) fn preserves_traversal<'tcx>(
     if body.arg_count == 1 {
         return suffix(tcx, body, root, summary.field, budget).is_some();
     }
-    // Fold a fresh terminal node into the chain. Each updated edge points
-    // to this allocation, which is disjoint from every live entry node.
+    // A fresh node can terminate the traversal or precede its old root.
     let endpoints = container
         .non_enum_variant()
         .fields
@@ -68,12 +67,15 @@ pub(crate) fn preserves_traversal<'tcx>(
         .enumerate()
         .filter_map(|(i, f)| (mir_utils::field_ty(tcx, f, args) == pointer).then_some((i, node)))
         .collect();
-    builder::only_appends(
+    builder::only_inserts(
         tcx,
         body,
         owner,
         &endpoints,
-        summary.field,
+        builder::LinkRule::Acyclic {
+            root,
+            field: summary.field,
+        },
         true,
         PATH_LIMIT,
         budget,

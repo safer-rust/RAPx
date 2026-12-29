@@ -163,9 +163,16 @@ pub(crate) fn prove_with_return<'tcx>(
         if body.is_none()
             && annotations.len() == 1
             && matches!(mode, LoopProofMode::Reachable)
-            && let [clause] = clauses.as_slice()
-            && clause.site.name == LoopAnnotationKind::Invariant
-            && let Some(proof) = verifier.prove_cursor_induction(&target, &clause.properties)
+            && clauses
+                .iter()
+                .all(|c| c.site.name == LoopAnnotationKind::Invariant)
+            && let Some(proof) = verifier.prove_cursor_induction(
+                &target,
+                &clauses
+                    .iter()
+                    .flat_map(|c| c.properties.iter().cloned())
+                    .collect::<Vec<_>>(),
+            )
         {
             statuses.insert(
                 header,

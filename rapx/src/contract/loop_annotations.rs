@@ -402,15 +402,42 @@ fn bind<'tcx>(
     kind: LoopAnnotationKind,
     terms: &[LoopTerm],
 ) -> Result<Vec<Property<'tcx>>, String> {
-    LoopScope {
+    let scope = LoopScope {
         tcx,
         def_id,
         body,
         head,
         scope,
         kind,
-    }
-    .bind(kind, terms)
+    };
+    terms
+        .iter()
+        .map(|term| {
+            if kind == LoopAnnotationKind::Invariant
+                && let LoopTerm::Predicate(expr) = term
+                && let Expr::Call(call) = unparen(expr)
+                && let Ok(name) = identifier(&call.func)
+                && name != "any"
+                && safety_tags::spec::find_spec(&name).is_none()
+                && super::attr::find_compound(def_id.krate, &name).is_none()
+                && let Some(receiver) = body.args_iter().next()
+                && let Some(owner) = body.local_decls[receiver].ty.peel_refs().ty_adt_def()
+                && let Some(method) = super::rust_predicate::project_tag(tcx, owner.did(), &name)?
+            {
+                let arg = call
+                    .args
+                    .iter()
+                    .exactly_one()
+                    .map_err(|_| format!("expected one cursor for `{name}`"))?;
+                let arg = identifier(arg)?;
+                let cursor = scope
+                    .local(&arg)?
+                    .ok_or_else(|| format!("unknown cursor `{arg}`"))?;
+                return super::rust_predicate::bind_cursor(tcx, def_id, method, &name, arg, cursor);
+            }
+            scope.bind_term(kind, term)
+        })
+        .collect()
 }
 
 struct LoopScope<'a, 'tcx> {

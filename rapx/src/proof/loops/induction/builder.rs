@@ -539,17 +539,24 @@ enum Origin {
     Increment,
     Checked,
     EmptyLink,
-    Endpoint,
+    Endpoint(usize),
     Other,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LinkRule {
+    // Allocation order requires all new edges to point from old to fresh.
+    Terminal(usize),
+    Acyclic { root: usize, field: usize },
+}
+
 /// Check every return path and reject effects outside the covered paths.
-pub(super) fn only_appends<'tcx>(
+pub(super) fn only_inserts<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     owner: Ty<'tcx>,
     endpoints: &FxHashMap<usize, Ty<'tcx>>,
-    field: usize,
+    rule: LinkRule,
     raw: bool,
     limit: usize,
     budget: TargetTimeBudget,
@@ -573,7 +580,7 @@ pub(super) fn only_appends<'tcx>(
             let paths = entry_paths_to(&writer, bb.as_usize(), remaining, budget)?;
             remaining -= paths.len();
             for path in paths {
-                append_effect(&writer, &path, endpoints, Some(field), true)?;
+                append_effect(&writer, &path, endpoints, Some(rule), true)?;
                 covered.extend(path);
                 created = true;
             }
@@ -608,7 +615,7 @@ pub(super) fn append_effect<'tcx>(
     graph: &PathGraph<'tcx>,
     path: &[usize],
     endpoints: &FxHashMap<usize, Ty<'tcx>>,
-    forward_field: Option<usize>,
+    rule: Option<LinkRule>,
     allow_wrapping_count: bool,
 ) -> Option<usize> {
     use Origin::*;
@@ -624,8 +631,8 @@ pub(super) fn append_effect<'tcx>(
     let mut allocated = false;
     let mut borrowed = false;
     let mut published = false;
-    // Raw links are eligible only for the private allocation-order proof.
-    let raw = forward_field.is_some()
+    let mut protected_field = None;
+    let raw = rule.is_some()
         && endpoints.keys().any(|&index| {
             mir_utils::projected_field_ty(tcx, body.local_decls[root].ty, &[index])
                 .is_some_and(|ty| ty.is_raw_ptr())
@@ -674,14 +681,19 @@ pub(super) fn append_effect<'tcx>(
                 } else if source.as_local().is_some()
                     && locals.get(&source.local) == Some(&Link)
                     && (link_target(tcx, dst_ty).is_some() || (raw && dst_ty.is_raw_ptr()))
-                    && deref_field(dest).is_some()
+                    && let Some(index) = deref_field(dest)
                     && (dest.local == root
                         || locals.get(&dest.local) == Some(&Node)
-                        || (raw && !published && locals.get(&dest.local) == Some(&Endpoint)))
+                        || (raw
+                            && !published
+                            && matches!(locals.get(&dest.local), Some(Endpoint(_)))))
                 {
                     if dest.local == root {
                         published = true;
                         present = None;
+                    } else if protected_field == Some(index) {
+                        // A link back to the fresh prefix could close a cycle.
+                        return None;
                     }
                 } else {
                     return None;
@@ -698,10 +710,10 @@ pub(super) fn append_effect<'tcx>(
                     let p = op.place()?;
                     if let Some(l) = p.as_local() {
                         *locals.get(&l)?
-                    } else if field(&p).is_some_and(|i| endpoints.contains_key(&i)) {
-                        Endpoint
+                    } else if let Some(index) = field(&p).filter(|i| endpoints.contains_key(i)) {
+                        Endpoint(index)
                     } else if p.local == root
-                        && (forward_field.is_none() || !published)
+                        && (rule.is_none() || !published)
                         && matches!(&p.projection[..],
                         [ProjectionElem::Deref, ProjectionElem::Field(f,_), ProjectionElem::Downcast(_,v), ProjectionElem::Field(k,_)]
                         if Some(f.as_usize()) == present && v.as_usize() == 1 && k.as_usize() == 0)
@@ -727,19 +739,31 @@ pub(super) fn append_effect<'tcx>(
                             return None;
                         }
                     } else if tcx.adt_def(*id).is_struct()
-                        && forward_field.is_none_or(|index| {
-                            // A new object starts with no outgoing edge in this field.
-                            ops.get(rustc_abi::FieldIdx::from_usize(index))
-                                .and_then(Operand::place)
-                                .and_then(|p| p.as_local())
-                                .is_some_and(|l| locals.get(&l) == Some(&EmptyLink))
-                        })
                         && ops.iter().all(|op| {
                             op.place().and_then(|p| p.as_local()).is_some_and(|l| {
-                                matches!(locals.get(&l), Some(Other | EmptyLink | Endpoint))
+                                matches!(locals.get(&l), Some(Other | EmptyLink | Endpoint(_)))
                             })
                         })
                     {
+                        if let Some(rule) = rule {
+                            let (field, allowed_root) = match rule {
+                                LinkRule::Terminal(field) => (field, None),
+                                LinkRule::Acyclic { field, root } => (field, Some(root)),
+                            };
+                            let edge = ops
+                                .get(rustc_abi::FieldIdx::from_usize(field))?
+                                .place()?
+                                .as_local()?;
+                            match locals.get(&edge)? {
+                                EmptyLink => {}
+                                // A fresh prefix may reuse the proven chain at its own
+                                // root, provided no old traversal edge is rewritten.
+                                Endpoint(i) if raw && Some(*i) == allowed_root => {
+                                    protected_field = Some(field);
+                                }
+                                _ => return None,
+                            }
+                        }
                         Other
                     } else {
                         return None;
@@ -830,7 +854,7 @@ pub(super) fn append_effect<'tcx>(
                 }
                 let ty = body.local_decls[dst].ty;
                 let origin = match *locals.get(&src)? {
-                    Endpoint if raw && diagnostic_api::is_ptr_is_null(tcx, callee) => Tag,
+                    Endpoint(_) if raw && diagnostic_api::is_ptr_is_null(tcx, callee) => Tag,
                     Boxed
                         if raw
                             && other_api::box_method(tcx, callee)

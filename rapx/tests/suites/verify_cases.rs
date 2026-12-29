@@ -54,7 +54,8 @@ fn linked_list_rawptr() {
     ] {
         assert_function_result(&output, func, "SOUND");
         let block = extract_block_after(&output, &format!("function: {func}"));
-        assert_contain(block, "AcyclicDoublyLinked(head, tail) | Proved");
+        assert_contain(block, "Acyclic(head) | Proved");
+        assert_contain(block, "InverseLinks(head, tail) | Proved");
     }
     let push = extract_block_after(&output, "function: LinkedList::<T>::push_back");
     assert_contain(push, "path [0, 8*, 9*] | SOUND");
@@ -90,12 +91,14 @@ fn linked_list_rawptr() {
         assert_contain(report, "InBound(mut current, Node<T>");
         assert_contain(report, "Typed(mut current, Node<T>)");
         assert_contain(report, "Owning(mut current)");
+        let traversal = report.split_once("Acyclic(current) at bb1").unwrap().1;
+        assert_not_contain(report, "InverseLinks(current");
         if function.ends_with("::drop") {
-            assert_contain(report, "inferred first entry | Proved");
-            assert_contain(report, "inferred backedge | Proved");
+            assert_contain(traversal, "inferred first entry | Proved");
+            assert_contain(traversal, "inferred backedge | Proved");
         } else {
-            assert_contain(report, "first entry | Proved");
-            assert_contain(report, "backedge    | Proved");
+            assert_contain(traversal, "first entry | Proved");
+            assert_contain(traversal, "backedge    | Proved");
         }
         assert_contain(report, "loop contract proof: SOUND");
         assert_contain(report, "loop induction at");
@@ -107,12 +110,18 @@ fn linked_list_rawptr() {
 fn raw_cursor_inference() {
     let output = run_loop_case("raw_cursor_inference", CMD_VERIFY_TARGETED);
     let chain = extract_block_after(&output, "function: <Chain as std::ops::Drop>::drop");
+    assert_contain(chain, "Distinct(current) at bb1");
     assert_contain(chain, "inferred first entry | Proved");
     assert_contain(chain, "inferred backedge | Proved");
     assert_contain(chain, "loop induction at");
     assert_contain(chain, "result: SOUND");
 
-    for name in ["Weak", "WrongEdge", "Releasing"] {
+    let declared = extract_block_after(&output, "function: <Declared as std::ops::Drop>::drop");
+    assert_contain(declared, "Distinct(current) at bb1");
+    assert_contain(declared, "backedge    | Proved");
+    assert_contain(declared, "result: SOUND");
+
+    for name in ["Weak", "WrongEdge", "Releasing", "WrongGoal", "Rewired"] {
         let report = extract_block_after(&output, &format!("function: <{name} as std::ops::Drop>::drop"));
         assert_contain(report, "raw-ptr-deref");
         assert_not_contain(report, "loop induction at");

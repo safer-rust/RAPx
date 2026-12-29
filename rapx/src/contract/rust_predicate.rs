@@ -393,6 +393,52 @@ pub(crate) fn generic_tag_matches<'tcx>(
         })
 }
 
+/// Bind a project traversal to a loop local. The proof still has to match
+/// the predicate's edge with the cursor update and establish the entry fact.
+pub(super) fn bind_cursor<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    context: DefId,
+    method: DefId,
+    name: &str,
+    arg: String,
+    cursor: rustc_middle::mir::Local,
+) -> Result<Property<'tcx>, String> {
+    let ty = tcx.optimized_mir(context).local_decls[cursor].ty;
+    let sig = tcx.fn_sig(method).skip_binder();
+    let matches = if tcx.generics_of(method).own_params.is_empty() {
+        sig.inputs().skip_binder() == [ty]
+    } else {
+        generic_tag_matches(tcx, context, method, &[ty])
+    };
+    if !ty.is_raw_ptr()
+        || !matches
+        || sig.safety() != Safety::Safe
+        || super::attr::declaration_attrs(tcx, method)
+            .iter()
+            .any(super::attr::has_requirement)
+        || crate::analysis::recursive::traversal::infer(tcx, method).is_none()
+    {
+        return Err(format!(
+            "expected a read-only traversal `{name}({ty}) -> bool`"
+        ));
+    }
+    let call = ContractExpr::MethodCall {
+        receiver: Box::new(ContractExpr::Place(ContractPlace::local(
+            cursor.as_usize(),
+            vec![],
+        ))),
+        method,
+        args: Vec::new(),
+    };
+    let mut fact = Property::from_numeric_predicates(vec![NumericPredicate::new(
+        call,
+        RelOp::Eq,
+        ContractExpr::Const(1),
+    )]);
+    fact.set_origin(name.to_owned(), vec![arg]);
+    Ok(fact)
+}
+
 /// Bind a read-only predicate on the value being constructed or on the receiver.
 /// Keep it as a method-call expression so field reads see the current heap.
 pub(super) fn bind_invariant<'tcx>(

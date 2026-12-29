@@ -256,6 +256,9 @@ fn rust_struct_invariants() {
         ("List::replace", "UNKNOWN"),
         ("List::close_cycle", "UNKNOWN"),
         ("List::advance", "SOUND"),
+        ("Prefix::<T>::prepend", "SOUND"),
+        ("Prefix::<T>::wrong_root", "UNKNOWN"),
+        ("Prefix::<T>::close_cycle", "UNKNOWN"),
         ("Reset::from_raw", "UNKNOWN"),
         ("Ring::empty", "UNSOUND"),
         ("Ring::cyclic", "SOUND"),
@@ -293,6 +296,10 @@ fn rust_struct_invariants() {
             &output,
             &format!("signature mismatch for Rust invariant `{tag}`"),
         );
+    }
+    for method in ["wrong_root", "close_cycle"] {
+        let block = extract_block_after(&output, &format!("function: Prefix::<T>::{method}"));
+        assert_contain(block, "NoRepeat(start) | Unknown");
     }
     let built = extract_block_after(&output, "function: Count::build");
     assert_contain(built, "exhausted, accumulator moved to return");
