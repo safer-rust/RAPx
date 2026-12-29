@@ -1,6 +1,6 @@
 //! Houdini inference over the return paths of a recursive function.
 
-use super::{Fact, ReturnPath, divides};
+use super::{Fact, ReturnPath, remainder_rule};
 use crate::{limit::verify_budget_expired, solver};
 use z3::{
     SatResult, Solver,
@@ -23,7 +23,7 @@ impl ReturnPath {
         // Instantiate this arithmetic lemma at each observed remainder.
         for (x, y, rem) in &self.remainders {
             let d = &self.result;
-            s.assert(divides(d, y).implies(divides(d, x).eq(divides(d, rem))));
+            s.assert(remainder_rule(d, x, y, rem));
         }
         s
     }

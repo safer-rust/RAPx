@@ -43,3 +43,29 @@ fn validnum_recursive_ensures() {
     assert_unproved(&output, "invalid_annotation", "ValidNum");
     assert_contain(&output, "wrong: 1 recursive ensures clause(s) unproved");
 }
+
+#[test]
+fn recursive_rust_ensures() {
+    let output = run_with_args(
+        "verify_units/recursive/recursive_rust_ensures",
+        CMD_VERIFY_TARGETED,
+    );
+    for function in ["gcd", "nonzero", "both_divisible", "wrapped_gcd", "correct"] {
+        assert_function_result(&output, function, "SOUND");
+    }
+    assert_contain(
+        extract_block_after(&output, "function: gcd"),
+        "gcd_post | Proved",
+    );
+    assert_not_contain(&output, "gcd: 1 recursive ensures");
+    assert_not_contain(&output, "parity: 1 recursive ensures");
+    assert_not_contain(&output, "parity: 2 recursive ensures");
+    assert_unproved(&output, "incorrect", "ValidNum");
+    assert_unproved(&output, "undefined_remainder", "ValidNum");
+    for function in ["wrong", "partial"] {
+        assert_contain(
+            &output,
+            &format!("{function}: 1 recursive ensures clause(s) unproved"),
+        );
+    }
+}

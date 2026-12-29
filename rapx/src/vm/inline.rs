@@ -3,7 +3,10 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
-    mir::{BasicBlock, Body, Local, Operand, Place, Terminator, TerminatorKind},
+    mir::{
+        BasicBlock, BinOp, Body, Local, Operand, Place, Rvalue, StatementKind, Terminator,
+        TerminatorKind,
+    },
     ty::{EarlyBinder, Instance, Ty, TyKind},
 };
 use z3::ast::{Ast, Bool, Int};
@@ -328,6 +331,25 @@ impl<'tcx> VmExecutor<'tcx> {
             explored += 1;
             let data = &body.basic_blocks[block];
             for statement in &data.statements {
+                // Simplification can remove rustc's remainder assertion. Prove
+                // definedness here too, before projecting the expression.
+                if predicate
+                    && let StatementKind::Assign(assign) = &statement.kind
+                    && let Rvalue::BinaryOp(BinOp::Rem, args) = &assign.1
+                {
+                    let dest = assign.0.as_local()?;
+                    let ty = body.local_decls[dest].ty;
+                    let divisor = state.value_of_operand(&args.1).z3_term;
+                    if !matches!(ty.kind(), TyKind::Uint(_))
+                        || !state
+                            .path_implies_with(&divisor.gt(0), crate::solver::check_range_probe)
+                    {
+                        return None;
+                    }
+                    let term = state.value_of_operand(&args.0).z3_term.modulo(&divisor);
+                    state.set_local(dest, VmValue::new(term, ty));
+                    continue;
+                }
                 crate::vm::mir_rules::exec_contract_method_statement(&mut state, statement);
             }
             let terminator = &data.rapx_terminator();
@@ -344,6 +366,21 @@ impl<'tcx> VmExecutor<'tcx> {
                     returns.push((guard, term));
                 }
                 TerminatorKind::Goto { target, .. } => pending.push((state, *target, visited)),
+                TerminatorKind::Assert {
+                    cond,
+                    expected,
+                    target,
+                    ..
+                } if predicate => {
+                    let ok = state
+                        .value_of_operand(cond)
+                        .z3_term
+                        .eq(u64::from(*expected));
+                    if !state.path_implies_with(&ok, crate::solver::check_range_probe) {
+                        return None;
+                    }
+                    pending.push((state, *target, visited));
+                }
                 TerminatorKind::SwitchInt { targets, .. } => {
                     let mut seen_targets = FxHashSet::default();
                     for target in targets

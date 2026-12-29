@@ -1851,11 +1851,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 if !self.path_implies(&right.eq(&self.int(0)).not()) {
                     return None;
                 }
-                let quotient = left.div(right);
-                if matches!(op, BinOp::Div) {
-                    return Some(quotient);
-                }
-                Some(Int::sub(&[left, &Int::mul(&[&quotient, right])]))
+                // Keep remainder terms identical to recursive summary facts.
+                // Expanding them into products forces nonlinear reasoning.
+                Some(if matches!(op, BinOp::Div) {
+                    left.div(right)
+                } else {
+                    left.modulo(right)
+                })
             }
             _ => crate::solver::numeric::arithmetic(op, left, right),
         }

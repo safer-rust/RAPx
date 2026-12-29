@@ -3,7 +3,7 @@
 use super::Fact;
 use crate::contract::MirBase as _;
 use crate::contract::{
-    BinOp, ContractExpr, Property, PropertyArg, PropertyKind, attr::declared_ensures,
+    BinOp, ContractExpr, Property, PropertyArg, PropertyKind, RustPredicate, attr::function_ensures,
 };
 use crate::solver::numeric;
 use rustc_hir::def_id::DefId;
@@ -11,7 +11,10 @@ use rustc_middle::ty::TyCtxt;
 use z3::ast::{Bool, Int};
 
 pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec<Fact>) {
-    let clauses = declared_ensures(tcx, id, "recursive ensures");
+    let (clauses, diagnostics) = function_ensures(tcx, id);
+    for error in diagnostics {
+        rap_error!("{}", error.display(tcx));
+    }
     if clauses.is_empty() {
         return (0, Vec::new());
     }
@@ -28,7 +31,14 @@ pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec
             // defined arithmetic in the conclusion only when it applies.
             let valid_premise = Bool::and(&defined);
             defined.clear();
-            let goal = conjunction(&clause.properties, &formals, &mut defined)?;
+            let goal = if let [property] = clause.properties.as_slice()
+                && let Some(RustPredicate::Ensures { function }) =
+                    RustPredicate::from_property(tcx, property)
+            {
+                crate::vm::VmExecutor::recursive_postcondition(tcx, id, function, &formals)?
+            } else {
+                conjunction(&clause.properties, &formals, &mut defined)?
+            };
             defined.push(goal);
             Some(Fact::Declared {
                 formals: formals.clone(),

@@ -8,7 +8,9 @@ use crate::compat::TyKindRef as _;
 use crate::util::mir_utils::dep_callee_def_id;
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::{
-    mir::{BinOp, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp},
+    mir::{
+        AssertKind, BinOp, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp,
+    },
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 
@@ -98,11 +100,11 @@ fn readable(op: &Operand<'_>) -> bool {
     }
 }
 
-fn pure_value(rv: &Rvalue<'_>) -> bool {
+fn pure_value(rv: &Rvalue<'_>, post: bool) -> bool {
     match rv {
         Rvalue::Use(op, ..) | Rvalue::UnaryOp(UnOp::Not, op) => readable(op),
         Rvalue::BinaryOp(op, operands) => {
-            matches!(
+            (matches!(
                 op,
                 BinOp::Eq
                     | BinOp::Ne
@@ -116,7 +118,8 @@ fn pure_value(rv: &Rvalue<'_>) -> bool {
                     | BinOp::BitAnd
                     | BinOp::BitOr
                     | BinOp::BitXor
-            ) && readable(&operands.0)
+            ) || (post && *op == BinOp::Rem))
+                && readable(&operands.0)
                 && readable(&operands.1)
         }
         _ => false,
@@ -125,7 +128,7 @@ fn pure_value(rv: &Rvalue<'_>) -> bool {
 
 /// Reject side effects, partial operations and recursion before a predicate
 /// can become an entry assumption. Helpers must obey the same restrictions.
-fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize) -> bool {
+fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize, post: bool) -> bool {
     if depth >= crate::limit::MAX_INLINE_DEPTH
         || !id.is_local()
         || tcx.def_kind(id) != DefKind::Fn
@@ -152,7 +155,8 @@ fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize) ->
         *remaining = left;
         for stmt in &block.statements {
             match &stmt.kind {
-                StatementKind::Assign(a) if a.0.projection.is_empty() && pure_value(&a.1) => {}
+                StatementKind::Assign(a) if a.0.projection.is_empty() && pure_value(&a.1, post) => {
+                }
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop => {}
@@ -162,6 +166,9 @@ fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize) ->
         match &block.rapx_terminator().kind {
             TerminatorKind::Return | TerminatorKind::Goto { .. } => {}
             TerminatorKind::SwitchInt { discr, .. } if readable(discr) => {}
+            // Postconditions must prove this assertion on the executing branch.
+            TerminatorKind::Assert { cond, msg, .. }
+                if post && readable(cond) && matches!(&**msg, AssertKind::RemainderByZero(_)) => {}
             TerminatorKind::Call {
                 func,
                 args,
@@ -171,7 +178,7 @@ fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize) ->
             } if destination.projection.is_empty()
                 && args.iter().all(|a| readable(&a.node))
                 && dep_callee_def_id(func)
-                    .is_some_and(|callee| supported(tcx, callee, depth + 1, remaining)) => {}
+                    .is_some_and(|callee| supported(tcx, callee, depth + 1, remaining, post)) => {}
             _ => return false,
         }
     }
@@ -217,7 +224,7 @@ pub(super) fn bind<'tcx>(
         name
     };
     let mut remaining = crate::limit::MAX_INLINE_MIR_ITEMS;
-    if predicate == target || !supported(tcx, predicate, 0, &mut remaining) {
+    if predicate == target || !supported(tcx, predicate, 0, &mut remaining, post) {
         return Err(format!(
             "unsupported Rust predicate `{label}`: expected a pure scalar function without additional requirements"
         ));

@@ -8,8 +8,8 @@ pub(crate) mod traversal;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use z3::{
-    FuncDecl, Sort,
-    ast::{Ast, Bool, Int},
+    AstKind, DeclKind, FuncDecl, Sort,
+    ast::{Ast, Bool, Dynamic, Int},
 };
 
 #[derive(Clone, Debug)]
@@ -51,6 +51,32 @@ fn divides(d: &Int, n: &Int) -> Bool {
     d.gt(0).implies(n.modulo(d).eq(0))
 }
 
+// If d divides y, reducing x modulo nonzero y preserves divisibility by d.
+fn remainder_rule(d: &Int, x: &Int, y: &Int, rem: &Int) -> Bool {
+    Bool::and(&[y.eq(0).not(), divides(d, y)]).implies(divides(d, x).eq(divides(d, rem)))
+}
+
+/// Inlining may expose the first recursive step before the VM applies the
+/// summary. Instantiate the same lemma for remainders in actual arguments,
+/// including those below a definedness guard.
+fn argument_remainders(args: &[Int], result: &Int, constraints: &mut Vec<Bool>) {
+    let mut pending: Vec<_> = args.iter().map(|arg| Dynamic::from_ast(arg)).collect();
+    let mut seen = crate::compat::FxHashSet::default();
+    while let Some(term) = pending.pop() {
+        if term.kind() != AstKind::App || !seen.insert(term.clone()) {
+            continue;
+        }
+        if term.decl().kind() == DeclKind::Mod
+            && let Some(x) = term.nth_child(0).and_then(|v| v.as_int())
+            && let Some(y) = term.nth_child(1).and_then(|v| v.as_int())
+            && let Some(rem) = term.as_int()
+        {
+            constraints.push(remainder_rule(result, &x, &y, &rem));
+        }
+        pending.extend(term.children());
+    }
+}
+
 /// Verified templates. The VM can cache and apply them without handling
 /// individual candidate kinds or unproved hypotheses.
 pub(crate) struct Summary {
@@ -88,6 +114,9 @@ impl Summary {
                 }
                 divisibles.push(a);
             }
+        }
+        if divisibles.len() >= 2 {
+            argument_remainders(args, result, &mut constraints);
         }
         constraints
     }

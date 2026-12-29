@@ -7,7 +7,10 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Body, Local, Operand, Statement, StatementKind};
 use rustc_middle::ty::{TyCtxt, TyKind};
 use std::{cell::RefCell, rc::Rc};
-use z3::ast::Int;
+use z3::{
+    DeclKind, Solver,
+    ast::{Ast, Bool, Int},
+};
 
 use super::{VmExecutor, value::VmValue};
 use crate::{
@@ -76,6 +79,43 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    /// Evaluate a Rust postcondition with fresh formal inputs, independently
+    /// of the caller. Only closed expressions can be reused at recursive calls.
+    pub(crate) fn recursive_postcondition(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        function: DefId,
+        formals: &[Int],
+    ) -> Option<Bool> {
+        let (result, args) = formals.split_first()?;
+        let mut vm = Self::new(tcx, id, None, Default::default());
+        let ty = vm.frame_body().return_ty();
+        for term in formals {
+            vm.constrain_integer_input(term, ty);
+        }
+        vm.path_state.constraints.predicate_inputs = Some(
+            args.iter()
+                .map(|term| VmValue::new(term.clone(), ty))
+                .collect(),
+        );
+        vm.set_local(
+            rustc_middle::mir::RETURN_PLACE,
+            VmValue::new(result.clone(), ty),
+        );
+        let predicate = crate::contract::RustPredicate::Ensures { function };
+        let condition = vm.eval_rust_predicate(predicate, None)?.simplify();
+        let solver = Solver::new();
+        solver.assert(&condition);
+        for term in crate::solver::referenced_terms(&solver)? {
+            if term.decl().kind() == DeclKind::Uninterpreted
+                && !term.as_int().is_some_and(|value| formals.contains(&value))
+            {
+                return None;
+            }
+        }
+        Some(condition)
+    }
+
     fn recursive_summary(
         &self,
         cache: &SummaryCache,

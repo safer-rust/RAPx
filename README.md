@@ -62,6 +62,30 @@ A pointer with no recorded restrictions passes this check even when its
 origin is unknown. `Writable` alone does not establish ownership, allocation
 validity, alignment, or the absence of conflicting live aliases.
 
+### Recursive postconditions
+
+For supported pure recursive functions, RAPx checks both `#[rapx::ensures(...)]`
+and `#[rapx::rust_ensures(predicate)]` by induction before reusing them at
+call sites. The Rust predicate takes the original arguments and a shared
+reference to the result. For example, this predicate checks the zero case
+and common divisibility of a GCD result.
+
+```rust
+fn gcd_post(a: usize, b: usize, result: &usize) -> bool {
+    let d = *result;
+    ((d == 0) == (a == 0 && b == 0))
+        && (d == 0 || (a % d == 0 && b % d == 0))
+}
+
+#[rapx::rust_ensures(gcd_post)]
+const fn gcd(a: usize, b: usize) -> usize {
+    if b != 0 { gcd(b, a % b) } else { a }
+}
+```
+
+The short-circuit guard ensures each unsigned remainder has a nonzero
+divisor. RAPx checks this on every path that evaluates `%`.
+
 ### Loop invariants
 
 For verification, omitting a loop invariant has the same effect as writing
