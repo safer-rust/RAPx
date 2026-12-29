@@ -113,6 +113,7 @@ pub(in crate::verify) fn preserved_exit_invariants<'tcx>(
                             caller: target.def_id,
                             block,
                         },
+                        is_cleanup: body.basic_blocks[block].is_cleanup,
                         checkpoint_index: block.as_usize(),
                         obligation: Obligation::Exit(ExitKind::Invariant),
                         path_desc: "shared slice invariant preserved by MIR effects".into(),

@@ -57,10 +57,12 @@ fn linked_list_rawptr() {
         assert_contain(block, "AcyclicDoublyLinked | Proved");
     }
     let push = extract_block_after(&output, "function: LinkedList::<T>::push_back");
-    assert_contain(push, "path [0, 8*, 9*] [unwind] | SOUND");
-    assert_contain(push, "path [0, 1, 9*] [unwind] | SOUND");
+    assert_contain(push, "path [0, 8*, 9*] | SOUND");
+    assert_contain(push, "path [0, 1, 9*] | SOUND");
     assert_contain(push, "path [0, 1, 2, 3, 4, 6, 7] | SOUND");
-    assert_contain(push, "checkpoint bb9:");
+    assert_contain(push, "checkpoint bb9 [unwind]:");
+    assert_contain(push, "checkpoint bb7:");
+    assert_eq!(push.matches("[unwind]").count(), 1);
     assert_not_contain(push, "loop induction");
     assert_contain(push, "[hazard] Writable | Proved");
     assert_not_contain(push, "[hazard] Alias");

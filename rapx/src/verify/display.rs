@@ -193,7 +193,12 @@ fn emit_checkpoints(results: &[PropertyCheckResult<'_>]) {
             Obligation::Loop(_) => &mut loops,
         };
         group
-            .entry((row.checkpoint_index, row.checkpoint, &row.obligation))
+            .entry((
+                row.checkpoint_index,
+                row.checkpoint,
+                row.is_cleanup,
+                &row.obligation,
+            ))
             .or_insert_with(Vec::new)
             .push(row);
     }
@@ -207,13 +212,14 @@ fn emit_checkpoints(results: &[PropertyCheckResult<'_>]) {
             continue;
         }
         rap_info!("  --- {title} ---");
-        for ((index, checkpoint, obligation), rows) in groups {
+        for ((index, checkpoint, is_cleanup, obligation), rows) in groups {
             let block = checkpoint.block;
+            let unwind = if is_cleanup { " [unwind]" } else { "" };
             match obligation {
                 Obligation::Checkpoint(name) => {
-                    rap_info!("      unsafe checkpoint: {block:?} -> {name} (#{index})")
+                    rap_info!("      unsafe checkpoint: {block:?}{unwind} -> {name} (#{index})")
                 }
-                Obligation::Exit(_) => rap_info!("      checkpoint {block:?}:"),
+                Obligation::Exit(_) => rap_info!("      checkpoint {block:?}{unwind}:"),
                 Obligation::Loop(LoopContract::Clause { phase: "", clause }) => {
                     rap_info!("      {clause} at {block:?}");
                     for row in rows {

@@ -60,6 +60,8 @@ pub(super) enum LoopContract {
 pub(crate) struct PropertyCheckResult<'tcx> {
     /// MIR block containing the checked operation or exit.
     pub checkpoint: CheckpointLocation,
+    /// Whether the checkpoint belongs to a MIR cleanup block.
+    pub is_cleanup: bool,
     /// Distinguishes checks sharing a MIR block; exit checks use the block index.
     pub checkpoint_index: usize,
     /// Property checked on this path, or a synthetic Unknown obligation.

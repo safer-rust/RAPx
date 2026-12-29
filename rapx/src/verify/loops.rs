@@ -42,6 +42,7 @@ pub(super) fn verify_loop_contracts<'tcx>(
                 caller: target.def_id,
                 block: BasicBlock::from(0_usize),
             },
+            is_cleanup: false,
             checkpoint_index: 0,
             obligation: Obligation::Loop(LoopContract::Annotation(kind.to_string())),
             path_desc: tcx.sess.source_map().span_to_diagnostic_string(*span),
@@ -70,6 +71,7 @@ pub(super) fn verify_loop_contracts<'tcx>(
                 caller: target.def_id,
                 block: check.header,
             },
+            is_cleanup: false,
             checkpoint_index: check.header.as_usize(),
             obligation: Obligation::Loop(LoopContract::Clause {
                 phase: check.phase,
@@ -102,6 +104,7 @@ pub(super) fn verify_loop_contracts<'tcx>(
                     caller: target.def_id,
                     block,
                 },
+                is_cleanup: false,
                 checkpoint_index: block.as_usize(),
                 obligation: Obligation::Exit(ExitKind::Invariant),
                 path_desc: format!("loop {header:?} exhausted, accumulator moved to return"),

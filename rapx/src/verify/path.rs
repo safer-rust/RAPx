@@ -851,7 +851,6 @@ pub(super) fn describe_caller_path(
 
     let mut path = String::from("[");
     let mut in_iteration = false;
-    let mut unwind = false;
     for &global in blocks {
         let (def_id, local) = tree.block_fn_of(global).unwrap_or((caller, global));
         if def_id != caller {
@@ -872,15 +871,11 @@ pub(super) fn describe_caller_path(
             .is_some_and(|data| data.is_cleanup)
         {
             path.push('*');
-            unwind = true;
         }
     }
     if in_iteration {
         path.push(')');
     }
     path.push(']');
-    if unwind {
-        path.push_str(" [unwind]");
-    }
     path
 }

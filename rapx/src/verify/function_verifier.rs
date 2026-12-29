@@ -391,12 +391,15 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         results: &mut Vec<PropertyCheckResult<'tcx>>,
     ) {
         let properties = self.target.properties_for_callsite(checkpoint);
+        let is_cleanup =
+            self.slicer.body_for(checkpoint.caller).basic_blocks[checkpoint.block].is_cleanup;
         let unresolved_call = checkpoint.kind == CheckpointKind::UnsafeCall
             && checkpoint.callee.is_none()
             && properties.is_empty();
         if unresolved_call {
             results.push(PropertyCheckResult {
                 checkpoint: checkpoint.location(),
+                is_cleanup,
                 checkpoint_index,
                 property: Property::new_simple(crate::contract::PropertyKind::Unknown),
                 result: CheckResult::Unknown(UnknownReason::UnresolvedUnsafeCall),
@@ -451,6 +454,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             };
             results.push(PropertyCheckResult {
                 checkpoint: checkpoint.location(),
+                is_cleanup,
                 checkpoint_index,
                 property: property.clone(),
                 result,
@@ -662,10 +666,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                             goal,
                         )
                     });
+                    let body = self.slicer.body_for(self.target.def_id);
                     let path_desc = super::path::describe_caller_path(
                         &tree,
                         self.target.def_id,
-                        self.slicer.body_for(self.target.def_id),
+                        body,
                         path,
                         None,
                     );
@@ -684,6 +689,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         };
                         results.push(PropertyCheckResult {
                             checkpoint,
+                            is_cleanup: body.basic_blocks[checkpoint.block].is_cleanup,
                             checkpoint_index: checkpoint.block.as_usize(),
                             property: invariants[property_index].clone(),
                             result,
