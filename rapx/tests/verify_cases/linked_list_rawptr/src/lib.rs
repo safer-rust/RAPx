@@ -208,6 +208,11 @@ impl<T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         let mut current = self.head;
         unsafe {
+            #[rapx::loops::invariant(Acyclic(current))]
+            #[rapx::loops::invariant::any(
+                Null(current),
+                (Align(current), ValidPtr(current), Typed(current), Owning(current))
+            )]
             while !current.is_null() {
                 let next = (*current).next;
                 drop(Box::from_raw(current));

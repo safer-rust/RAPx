@@ -175,9 +175,9 @@ traversal alone gives no guarantee about back links.
 The [raw pointer list](rapx/tests/verify_cases/linked_list_rawptr/src/lib.rs)
 declares `InverseLinks(head, tail)` to check predecessors and endpoints.
 It also names the forward traversal `Acyclic(head)` so the loop can express
-what survives each release. In `clear`, the annotation
-`#[rapx::loops::invariant(Acyclic(current))]` covers the remaining chain.
-In `drop`, RAPx infers the same predicate. Both proofs check that the cursor
+what survives each release. Both `clear` and `drop` explicitly require
+`Acyclic(current)` and a cursor that is either null or an aligned, valid,
+typed pointer to an owned node. Both proofs check that the cursor
 starts at the head and advances to the saved successor without changing
 the remaining links. The remaining chain may still point back to a freed
 predecessor, so the loop does not inherit `InverseLinks`.

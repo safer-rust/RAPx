@@ -91,15 +91,10 @@ fn linked_list_rawptr() {
         assert_contain(report, "InBound(mut current, Node<T>");
         assert_contain(report, "Typed(mut current, Node<T>)");
         assert_contain(report, "Owning(mut current)");
-        let traversal = report.split_once("Acyclic(current) at bb1").unwrap().1;
+        assert_contain(report, "Acyclic(current) at bb1");
         assert_not_contain(report, "InverseLinks(current");
-        if function.ends_with("::drop") {
-            assert_contain(traversal, "inferred first entry | Proved");
-            assert_contain(traversal, "inferred backedge | Proved");
-        } else {
-            assert_contain(traversal, "first entry | Proved");
-            assert_contain(traversal, "backedge    | Proved");
-        }
+        assert_eq!(report.matches("first entry | Proved").count(), 2);
+        assert_eq!(report.matches("backedge    | Proved").count(), 2);
         assert_contain(report, "loop contract proof: SOUND");
         assert_contain(report, "loop induction at");
     }
