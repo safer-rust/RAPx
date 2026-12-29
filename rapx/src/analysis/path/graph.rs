@@ -158,7 +158,7 @@ pub struct DiscriminantInfo {
 
 /// Path-sensitive facts (constant values and relational bounds)
 /// tracked while enumerating a single path.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ConstraintSet {
     /// `local -> concrete value` (or `usize::MAX` for the known-nonnull sentinel).
     consts: FxHashMap<usize, usize>,
@@ -1676,12 +1676,188 @@ impl<'tcx> PathGraph<'tcx> {
     }
 }
 
+/// Order reverse paths by their shape before their depth. A repeated body
+/// followed by a different final iteration can expose delayed effects even
+/// when all combinations of the earlier branches would exhaust the budget.
+#[derive(PartialEq, Eq)]
+struct LoopSuffix {
+    varied_prefix: bool,
+    backedges: usize,
+    branches: usize,
+    repeat: usize,
+    reversed: Vec<usize>,
+}
+
+impl Ord for LoopSuffix {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority().cmp(&other.priority())
+    }
+}
+
+impl PartialOrd for LoopSuffix {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl LoopSuffix {
+    fn priority(&self) -> (bool, usize, usize, usize, usize, &[usize]) {
+        (
+            self.varied_prefix,
+            self.backedges,
+            self.branches,
+            self.reversed.len(),
+            self.repeat,
+            &self.reversed,
+        )
+    }
+
+    fn exit(bb: usize) -> Self {
+        Self {
+            varied_prefix: false,
+            repeat: 0,
+            backedges: 0,
+            branches: 0,
+            reversed: vec![bb],
+        }
+    }
+
+    fn prepend(&self, from: usize, header: usize, branch: bool) -> Self {
+        let backedges = self.backedges + usize::from(self.reversed.last() == Some(&header));
+        let mut repeat = self.repeat;
+        let mut varied_prefix = self.varied_prefix;
+        if from == header && backedges > 0 {
+            // Exclude the partial iteration between the last header and exit.
+            let mut cycles = self.reversed.rsplit(|&bb| bb == header).take(backedges);
+            let first = cycles.next().unwrap();
+            let mut matches = 0;
+            for (index, cycle) in cycles.enumerate() {
+                matches += usize::from(cycle == first);
+                varied_prefix |= index + 2 < backedges && cycle != first;
+            }
+            repeat = repeat.max(matches);
+        }
+        let mut reversed = Vec::with_capacity(self.reversed.len() + 1);
+        reversed.extend_from_slice(&self.reversed);
+        reversed.push(from);
+        Self {
+            varied_prefix,
+            repeat,
+            backedges,
+            branches: self.branches + usize::from(branch),
+            reversed,
+        }
+    }
+}
+
+#[test]
+fn reverse_loop_search_counts_complete_cycles_only() {
+    // The exit prefix [0, 1] must not count as another [0, 1, 0] cycle.
+    let suffix = LoopSuffix::exit(1).prepend(0, 0, false);
+    let cycle = |path: &LoopSuffix, block| path.prepend(block, 0, false).prepend(0, 0, false);
+    let first = cycle(&suffix, 1);
+    assert_eq!(first.repeat, 0);
+    let second = cycle(&first, 2);
+    assert_eq!(second.repeat, 0);
+    let alternating = cycle(&second, 1);
+    assert_eq!(alternating.repeat, 1);
+    assert!(alternating.varied_prefix);
+    let delayed = cycle(&second, 2);
+    assert_eq!(delayed.repeat, 1);
+    assert!(!delayed.varied_prefix);
+    assert!(delayed < alternating);
+}
+
+struct CheckedSegment {
+    path: SccPath,
+    repeat: usize,
+    exit_state: ConstraintSet,
+}
+
+#[derive(Default)]
+struct LoopSearch {
+    entry: ConstraintSet,
+    segments: Vec<CheckedSegment>,
+    truncated: bool,
+    bounded: bool,
+}
+
+/// Owned by a single caller CFG. Summary graphs and searches with exact
+/// bounds bypass this cache. A different input state needs its own replay.
+pub(crate) struct LoopSearchCache {
+    max_repeat: usize,
+    searches: FxHashMap<(usize, usize, usize), Vec<Rc<LoopSearch>>>,
+    size: usize,
+}
+
+impl LoopSearchCache {
+    pub(crate) fn new(max_repeat: usize) -> Self {
+        Self {
+            max_repeat,
+            searches: FxHashMap::default(),
+            size: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.searches.clear();
+        self.size = 0;
+    }
+
+    fn get(&self, key: (usize, usize, usize), entry: &ConstraintSet) -> Option<Rc<LoopSearch>> {
+        self.searches
+            .get(&key)?
+            .iter()
+            .find(|search| &search.entry == entry)
+            .cloned()
+    }
+
+    fn insert(&mut self, key: (usize, usize, usize), search: Rc<LoopSearch>) {
+        let size = search.segments.len().max(1);
+        if size > SCC_PATH_CACHE_LIMIT {
+            return;
+        }
+        if self.size + size > SCC_PATH_CACHE_LIMIT {
+            self.clear();
+        }
+        self.size += size;
+        self.searches.entry(key).or_default().push(search);
+    }
+}
+
+#[test]
+fn loop_search_reuse_requires_matching_input_and_budget() {
+    let mut cache = LoopSearchCache::new(3);
+    let mut entry = ConstraintSet::default();
+    entry.consts.insert(1, 0);
+    let search = Rc::new(LoopSearch {
+        entry: entry.clone(),
+        bounded: true,
+        truncated: true,
+        ..LoopSearch::default()
+    });
+    let key = (10, 2, 128);
+    cache.insert(key, Rc::clone(&search));
+    assert!(Rc::ptr_eq(&cache.get(key, &entry).unwrap(), &search));
+    for different in [(11, 2, 128), (10, 3, 128), (10, 2, 64)] {
+        assert!(cache.get(different, &entry).is_none());
+    }
+    entry.consts.insert(1, 1);
+    assert!(cache.get(key, &entry).is_none());
+    entry.consts.insert(1, 0);
+    entry.bounds.insert(1, vec![(2, true)]);
+    assert!(cache.get(key, &entry).is_none());
+    cache.clear();
+    assert!(cache.get(key, &search.entry).is_none());
+}
+
 /// Builds a [`PathTree`] by depth-first path enumeration.
 /// A selected checkpoint may terminate a path before the CFG exit.
 ///
 /// The enumerator holds a `&PathGraph` (which must have `find_scc()` called
 /// beforehand). It caches bounded child paths by SCC entry and repeat
 /// count, then replays them against each incoming path's constraints.
+/// Targeted searches can instead unroll branching loops from their exits.
 ///
 /// Enumeration filters single-function paths with
 /// `PathGraph::check_transition`. The symbolic VM checks feasibility after
@@ -1691,6 +1867,7 @@ pub struct PathEnumerator<'g, 'tcx> {
     /// Leave feasibility to symbolic replay when enumerating a loop summary CFG.
     defer_feasibility_checks: bool,
     path_limit: usize,
+    loop_searches: Option<&'g mut LoopSearchCache>,
     path_count: usize,
     time_budget: Option<TargetTimeBudget>,
     scc_paths: FxHashMap<(usize, usize), (Rc<Vec<SccPath>>, bool)>,
@@ -1699,7 +1876,7 @@ pub struct PathEnumerator<'g, 'tcx> {
     loop_bounded: bool,
     bounded_headers: FxHashSet<usize>,
     coverage_targets: FxHashSet<usize>,
-    /// Checkpoint where this enumeration may stop without an Alias suffix.
+    /// Destination of a targeted search. Whole-CFG enumeration has no destination.
     terminal_target: Option<usize>,
     /// Only follow edges leading to the requested acyclic prefix endpoint.
     prefix_edges: Option<FxHashSet<(usize, usize)>>,
@@ -1713,6 +1890,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             graph,
             defer_feasibility_checks,
             path_limit: crate::limit::PATH_LIMIT,
+            loop_searches: None,
             path_count: 0,
             time_budget: None,
             scc_paths: FxHashMap::default(),
@@ -1733,6 +1911,11 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         cur < block_count
             && next < block_count
             && (self.defer_feasibility_checks || self.graph.check_transition(cur, next, cs))
+    }
+
+    pub(crate) fn with_loop_searches(mut self, cache: &'g mut LoopSearchCache) -> Self {
+        self.loop_searches = Some(cache);
+        self
     }
 
     pub fn with_path_limit(mut self, limit: usize) -> Self {
@@ -1766,15 +1949,14 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         self
     }
 
-    /// Allow early termination at a checkpoint that needs no path suffix.
-    pub fn with_terminal_target(mut self, target: Option<usize>) -> Self {
-        self.terminal_target = target;
-        self
-    }
-
     pub(crate) fn stop_on_truncation(mut self) -> Self {
         self.stop_on_truncation = true;
         self
+    }
+
+    fn reset_coverage(&mut self) {
+        self.path_count = 0;
+        self.covered_prefixes.clear();
     }
 
     fn coverage_limit_reached(&self, tree: &PathTree) -> bool {
@@ -1793,6 +1975,16 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     }
 
     fn record_path(&mut self, tree: &mut PathTree, path: &[usize]) {
+        // Charge bypasses to the traversal budget without returning them as
+        // witnesses. Prefix proofs also need rejected edges for symbolic replay.
+        if self.prefix_edges.is_none()
+            && self
+                .terminal_target
+                .is_some_and(|target| !path.contains(&target))
+        {
+            self.path_count += 1;
+            return;
+        }
         if tree.insert(path) {
             self.path_count += 1;
             for (index, block) in path.iter().enumerate() {
@@ -1808,6 +2000,30 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
     /// SCC regions are flattened into a bounded set of finite paths.
     pub fn enumerate_paths(&mut self) -> PathTree {
         self.enumerate_paths_repeat(0)
+    }
+
+    /// Search from the function entry to a block with the default repeat bound.
+    /// When a bound cuts exploration short the tree retains its coverage flags.
+    pub fn search_paths(&mut self, target: usize) -> PathTree {
+        self.search_paths_from(0, target, 0, |_| false)
+    }
+
+    /// Search from a selected entry with the caller's loop policy. Keep the
+    /// destination local to this search, including its coverage accounting.
+    pub(crate) fn search_paths_from(
+        &mut self,
+        start: usize,
+        target: usize,
+        postfix_repeat: usize,
+        unreachable: impl FnMut(usize) -> bool,
+    ) -> PathTree {
+        if target >= self.graph.cfg.blocks.len() {
+            return PathTree::new();
+        }
+        self.terminal_target = Some(target);
+        let tree = self.enumerate_paths_from(start, postfix_repeat, unreachable);
+        self.terminal_target = None;
+        tree
     }
 
     /// Cover entry-to-target paths without exploring bypasses.
@@ -1853,12 +2069,73 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         }
 
         self.prefix_edges = Some(edges);
-        self.terminal_target = Some(target.as_usize());
-        let tree = self.enumerate_paths();
+        let tree = self.search_paths(target.as_usize());
         if tree.is_empty() || tree.is_truncated() || tree.is_loop_bounded() {
             return None;
         }
         Some(tree.to_vecs())
+    }
+
+    fn consider_short_route(&mut self, tree: &mut PathTree, path: &[usize]) {
+        if self
+            .replay_segment(path, &ConstraintSet::default())
+            .is_some()
+        {
+            self.record_path(tree, path);
+        }
+    }
+
+    /// When DFS exhausts the budget in one branch, reserve space for a
+    /// shortest route and single deviations from it. Keep the truncation
+    /// flag: these witnesses cannot establish exhaustive coverage.
+    fn prioritize_short_routes(&mut self, start: usize, target: usize, tree: &mut PathTree) {
+        let blocks = &self.graph.cfg.blocks;
+        if start == target || blocks.iter().any(|b| !b.scc.is_trivial()) {
+            return;
+        }
+        let Some(routes) = self.graph.cfg.shortest_paths_to(target, || {
+            self.time_budget.is_some_and(TargetTimeBudget::expired)
+        }) else {
+            return;
+        };
+        let Some(route) = routes.path_from(start) else {
+            return;
+        };
+        let shortest: Vec<_> = route.take(WHOLE_CFG_PATH_DEPTH_LIMIT + 1).collect();
+        if shortest.last() != Some(&target) {
+            return;
+        }
+
+        let original = std::mem::take(tree);
+        self.reset_coverage();
+        self.consider_short_route(tree, &shortest);
+        let mut alternative = Vec::new();
+        'branches: for (index, edge) in shortest.windows(2).enumerate() {
+            for &next in &blocks[edge[0]].next {
+                if self.coverage_limit_reached(tree) {
+                    break 'branches;
+                }
+                if next == edge[1] {
+                    continue;
+                }
+                let Some(suffix) = routes.path_from(next) else {
+                    continue;
+                };
+                alternative.clear();
+                alternative.extend_from_slice(&shortest[..=index]);
+                alternative.extend(suffix.take(WHOLE_CFG_PATH_DEPTH_LIMIT - index));
+                if alternative.last() == Some(&target) {
+                    self.consider_short_route(tree, &alternative);
+                }
+            }
+        }
+        for path in original.iter() {
+            if self.coverage_limit_reached(tree) {
+                break;
+            }
+            self.record_path(tree, &path);
+        }
+        tree.mark_truncated();
     }
 
     /// Enumerate paths allowing each SCC postfix segment to repeat
@@ -1878,7 +2155,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         mut unreachable: impl FnMut(usize) -> bool,
     ) -> PathTree {
         let mut tree = PathTree::new();
-        self.path_count = 0;
+        self.reset_coverage();
         self.loop_bounded = false;
         self.bounded_headers.clear();
 
@@ -1894,6 +2171,15 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             postfix_repeat,
             &ConstraintSet::default(),
         );
+        if tree.is_truncated()
+            && self.path_limit > 1
+            && self.path_count >= self.path_limit
+            && self.prefix_edges.is_none()
+            && !self.defer_feasibility_checks
+            && let Some(target) = self.terminal_target
+        {
+            self.prioritize_short_routes(start, target, &mut tree);
+        }
         if self.time_budget.is_some_and(TargetTimeBudget::expired) {
             tree.mark_truncated();
         }
@@ -2150,6 +2436,150 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
         }
     }
 
+    fn search_loop_paths(
+        &mut self,
+        scc: &SccInfo,
+        postfix_repeat: usize,
+        cs: &ConstraintSet,
+    ) -> Option<Rc<LoopSearch>> {
+        let target = self.terminal_target?;
+        let header = scc.enter;
+        let inside = |bb| bb == header || scc.nodes.contains(&bb);
+        if self.defer_feasibility_checks
+            || self.prefix_edges.is_some()
+            || !scc.child_sccs.is_empty()
+            || self.exact_ranges.contains_key(&header)
+            || self.backedge_bounds.contains_key(&header)
+            || inside(target)
+        {
+            return None;
+        }
+        let remaining = if self.coverage_targets.len() == 1 {
+            self.path_limit.saturating_sub(self.covered_prefixes.len())
+        } else {
+            self.path_limit
+        };
+        let key = (target, header, remaining);
+        let mut max_repeat = postfix_repeat;
+        if let Some(cache) = self.loop_searches.as_deref() {
+            max_repeat = cache.max_repeat;
+            debug_assert!(postfix_repeat <= max_repeat);
+            if let Some(search) = cache.get(key, cs) {
+                return Some(search);
+            }
+        }
+        if !scc
+            .nodes
+            .iter()
+            .chain(std::iter::once(&header))
+            .any(|&from| {
+                self.graph
+                    .cfg_block(from)
+                    .next
+                    .iter()
+                    .filter(|&&to| inside(to))
+                    .nth(1)
+                    .is_some()
+            })
+        {
+            return None;
+        }
+        let search = Rc::new(self.build_loop_search(scc, target, max_repeat, remaining, cs)?);
+        if let Some(cache) = self.loop_searches.as_deref_mut()
+            && max_repeat > 0
+            && !self.time_budget.is_some_and(TargetTimeBudget::expired)
+        {
+            cache.insert(key, Rc::clone(&search));
+        }
+        Some(search)
+    }
+
+    /// Search backwards from exits, retaining the checked state before each
+    /// exit edge. The active repeat round is applied only when reading it.
+    fn build_loop_search(
+        &self,
+        scc: &SccInfo,
+        target: usize,
+        max_repeat: usize,
+        mut remaining: usize,
+        cs: &ConstraintSet,
+    ) -> Option<LoopSearch> {
+        let header = scc.enter;
+        let routes = self.graph.cfg.shortest_paths_to(target, || {
+            self.time_budget.is_some_and(TargetTimeBudget::expired)
+        })?;
+        let mut pending = std::collections::BTreeSet::new();
+        for exit in &scc.exits {
+            if routes.distance_from(exit.to).is_some() {
+                pending.insert(LoopSuffix::exit(exit.from));
+            }
+        }
+        let mut search = LoopSearch {
+            entry: cs.clone(),
+            ..LoopSearch::default()
+        };
+        // Bound intermediate work even when no complete path survives.
+        let work_limit = remaining.saturating_mul(SCC_MAX_DEPTH);
+        let mut work = work_limit;
+        while let Some(suffix) = pending.pop_first() {
+            if work == 0
+                || remaining == 0
+                || self.time_budget.is_some_and(TargetTimeBudget::expired)
+            {
+                search.truncated = true;
+                break;
+            }
+            let bb = *suffix.reversed.last().unwrap();
+            let incoming = routes.predecessors(bb);
+            if bb == header || incoming.len() > 1 {
+                work -= 1;
+            }
+            if bb == header {
+                let blocks: Vec<_> = suffix.reversed.iter().rev().copied().collect();
+                if let Some(exit_state) = self.replay_segment(&blocks, cs) {
+                    remaining -= 1;
+                    let exit_successors = self.compute_exit_successors(&blocks, scc);
+                    search.segments.push(CheckedSegment {
+                        path: SccPath {
+                            blocks,
+                            exit_successors,
+                        },
+                        repeat: suffix.repeat,
+                        exit_state,
+                    });
+                }
+            }
+            if suffix.reversed.len() > SCC_MAX_DEPTH || suffix.reversed.len() >= SCC_MAX_PATH_LEN {
+                search.bounded = true;
+                continue;
+            }
+            for &from in incoming {
+                if from != header && !scc.nodes.contains(&from) {
+                    continue;
+                }
+                let next = suffix.prepend(from, header, self.graph.cfg_block(from).next.len() > 1);
+                if next.repeat > max_repeat {
+                    search.bounded = true;
+                    continue;
+                }
+                pending.insert(next);
+                if pending.len() > work_limit {
+                    pending.pop_last();
+                    search.truncated = true;
+                }
+            }
+        }
+        Some(search)
+    }
+
+    fn replay_segment(&self, blocks: &[usize], cs: &ConstraintSet) -> Option<ConstraintSet> {
+        let mut state = cs.clone();
+        blocks
+            .windows(2)
+            .all(|edge| self.check_transition(edge[0], edge[1], &mut state))
+            .then_some(state)
+    }
+
     fn collect_whole_cfg_paths(
         &mut self,
         current: usize,
@@ -2166,27 +2596,49 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             tree.mark_truncated();
             return;
         }
-        let scc_info = self.graph.cfg_block(current).scc.clone();
-        let is_scc = current == scc_info.enter && !scc_info.nodes.is_empty();
+        let scc = &self.graph.cfg_block(current).scc;
+        let is_scc = current == scc.enter && !scc.nodes.is_empty();
         if self.terminal_target == Some(current) && !is_scc {
             self.record_path(tree, path);
             return;
         }
         if is_scc {
-            let scc = self.sort_scc_tree(&scc_info);
-            let segments = self.find_scc_paths_repeat(current, &scc, postfix_repeat);
+            let search = self.search_loop_paths(scc, postfix_repeat, cs);
+            let ordinary = search
+                .is_none()
+                .then(|| self.find_scc_paths_repeat(current, scc, postfix_repeat));
+            if let Some(search) = &search {
+                if search.truncated {
+                    tree.mark_truncated();
+                }
+                self.loop_bounded |= search.bounded
+                    || search
+                        .segments
+                        .iter()
+                        .any(|seg| seg.repeat > postfix_repeat);
+            }
             // A nested cut also requires reaching this outer SCC. Keep each
             // entry separate until the caller can check its MIR prefixes.
             if std::mem::take(&mut self.loop_bounded) {
                 self.bounded_headers.insert(current);
             }
 
-            if segments.is_empty() {
+            let ordinary = ordinary
+                .iter()
+                .flat_map(|paths| paths.iter())
+                .map(|path| (path, None));
+            let checked = search
+                .iter()
+                .flat_map(|search| search.segments.iter())
+                .filter(|seg| seg.repeat <= postfix_repeat)
+                .map(|seg| (&seg.path, Some(&seg.exit_state)));
+            let mut segments = ordinary.chain(checked).peekable();
+            if segments.peek().is_none() {
                 self.record_path(tree, path);
                 return;
             }
 
-            for seg in segments.iter() {
+            for (seg, checked_state) in segments {
                 if self.coverage_limit_reached(tree) {
                     tree.mark_truncated();
                     break;
@@ -2199,22 +2651,17 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
                 }
 
                 let orig_len = path.len();
-                let mut seg_constraints = cs.clone();
-                let mut reachable = true;
-                if seg.blocks.len() > 1 {
-                    for pair in seg.blocks.windows(2) {
-                        if !self.check_transition(pair[0], pair[1], &mut seg_constraints) {
-                            reachable = false;
-                            break;
-                        }
-                    }
-                    if reachable {
-                        path.extend_from_slice(&seg.blocks[1..]);
-                    }
-                }
-                if !reachable {
-                    continue;
-                }
+                let replayed;
+                let seg_constraints = if let Some(state) = checked_state {
+                    state
+                } else {
+                    let Some(state) = self.replay_segment(&seg.blocks, cs) else {
+                        continue;
+                    };
+                    replayed = state;
+                    &replayed
+                };
+                path.extend_from_slice(&seg.blocks[1..]);
 
                 if self
                     .terminal_target
@@ -2299,10 +2746,6 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             );
             path.pop();
         }
-    }
-
-    fn sort_scc_tree(&self, scc: &SccInfo) -> SccInfo {
-        self.graph.cfg_block(scc.enter).scc.clone()
     }
 
     fn record_unique_path(

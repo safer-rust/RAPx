@@ -66,7 +66,7 @@ pub struct VerifyConfig {
     pub target_timeout: u64,
     /// Cap on the number of paths collected per checkpoint (defaults to the
     /// built-in `PATH_LIMIT`; 0 also selects that default). Lower it to speed
-    /// up verification; paths omitted by the cap are treated as proved.
+    /// up verification. Truncated searches report incomplete coverage.
     #[arg(long)]
     pub path_limit: Option<usize>,
     /// Cap on implementations checked during unsafe trait fallback. Open safe

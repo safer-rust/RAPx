@@ -130,12 +130,14 @@ impl<'tcx> VerifyDriver<'tcx> {
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
             let mut cache = VmCache::new(self.tcx, target.def_id, target.body, budget);
             cache.loop_proofs = proofs;
+            let mut paths = function_verifier::CheckpointPaths::new(max_repeat);
             run_rounds(max_repeat, budget, |repeat| {
                 let (results, round_limits, complete) = FunctionVerifier::verify_checkpoints(
                     self.tcx,
                     target,
                     graph,
                     repeat,
+                    &mut paths,
                     Rc::clone(&self.config),
                     &mut cache,
                     progress,

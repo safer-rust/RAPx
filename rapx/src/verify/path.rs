@@ -32,7 +32,7 @@ use rustc_middle::{
 use self::call_index::CallSiteIndex;
 use crate::analysis::path::{
     PathTree,
-    graph::{PathEnumerator, PathGraph},
+    graph::{LoopSearchCache, PathEnumerator, PathGraph},
 };
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::limit::TargetTimeBudget;
@@ -84,6 +84,7 @@ pub(crate) struct PathInliner<'tcx> {
     config: Rc<VerifyConfig>,
     def_id: DefId,
     allow_repeat: usize,
+    loop_searches: LoopSearchCache,
     budget: Option<TargetTimeBudget>,
     caller_graph: PathGraph<'tcx>,
     call_index: CallSiteIndex<'tcx>,
@@ -143,12 +144,21 @@ impl<'tcx> PathInliner<'tcx> {
             config,
             def_id,
             allow_repeat,
+            loop_searches: LoopSearchCache::new(allow_repeat),
             budget,
             caller_graph,
             call_index,
             callee_bodies,
             entry_bodies,
             callee_paths: CalleePathCache::default(),
+        }
+    }
+
+    pub(super) fn set_repeat(&mut self, repeat: usize) {
+        if self.allow_repeat != repeat {
+            self.allow_repeat = repeat;
+            // Composed callee trees depend on the active round.
+            self.callee_paths.clear();
         }
     }
 
@@ -161,6 +171,7 @@ impl<'tcx> PathInliner<'tcx> {
                 .clear();
         }
         self.caller_graph.refresh_scc();
+        self.loop_searches.clear();
     }
 
     pub(crate) fn run(&mut self) -> PathTree {
@@ -269,14 +280,14 @@ impl<'tcx> PathInliner<'tcx> {
             self.budget,
             summarize_callees,
         );
-        let caller_paths = PathEnumerator::new(
+        let mut enumerator = PathEnumerator::new(
             abstract_graph.unwrap_or(&self.caller_graph),
             abstract_graph.is_some(),
         )
         .with_path_limit(self.config.path_limit())
         .with_time_budget(self.budget)
         .with_coverage_targets(coverage_targets)
-        .with_terminal_target(terminal_target)
+        .with_loop_searches(&mut self.loop_searches)
         .with_exact_ranges(
             plan.exact_ranges
                 .iter()
@@ -286,10 +297,15 @@ impl<'tcx> PathInliner<'tcx> {
             plan.backedge_bounds
                 .iter()
                 .map(|(&header, &bound)| (header, bound)),
-        )
-        .enumerate_paths_from(plan.entry_block(), self.allow_repeat, |header| {
-            composer.unreachable_loop(0, header)
-        });
+        );
+        let start = plan.entry_block();
+        let unreachable = |header| composer.unreachable_loop(0, header);
+        let caller_paths = match terminal_target {
+            Some(target) => {
+                enumerator.search_paths_from(start, target, self.allow_repeat, unreachable)
+            }
+            None => enumerator.enumerate_paths_from(start, self.allow_repeat, unreachable),
+        };
         if self.budget.is_some_and(TargetTimeBudget::expired) {
             let mut tree = PathTree::new();
             tree.mark_truncated();

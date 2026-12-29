@@ -4,7 +4,7 @@
 
 // UNSOUND: `i` is 100 only when `a == 0` — a single value, hence a single
 // out-of-bounds path. The twelve `if`s after it expand the CFG to 8192 paths,
-// past the whole-CFG path limit, so that one path is never enumerated.
+// past the whole-CFG path limit. Plain DFS can miss the failing branch.
 #[rapx::verify]
 pub fn unsound_index_past_path_limit(a: u32) -> u8 {
     let arr = [0u8; 4];

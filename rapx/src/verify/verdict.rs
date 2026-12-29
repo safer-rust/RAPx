@@ -70,23 +70,17 @@ impl Assessment {
     ) -> Self {
         let mut loop_proof = None;
         let mut has_other = false;
-        let (mut failed, mut unknown, mut loop_unknown) = (0, 0, 0);
+        let (mut failed, mut unknown) = (0, 0);
         for (obligation, required) in rows {
             let status = required.unwrap_or(Soundness::Sound);
+            unknown += usize::from(status == Soundness::Unknown);
             failed += usize::from(status == Soundness::Failed);
             if matches!(obligation, Obligation::Loop(_)) {
                 let proof = loop_proof.get_or_insert(Soundness::Sound);
                 *proof = proof.join(status);
-                loop_unknown += usize::from(status == Soundness::Unknown);
             } else {
                 has_other = true;
-                unknown += usize::from(status == Soundness::Unknown);
             }
-        }
-        // In mixed reports inconclusive loop proofs are reported separately.
-        // A demonstrated loop violation always fails the function.
-        if !has_other {
-            unknown += loop_unknown;
         }
         let verdict = if failed > 0 {
             Verdict::Unsound { failed, unknown }
@@ -128,7 +122,9 @@ mod tests {
         assert_eq!(alone.verdict, Verdict::Unknown { unproved: 1 });
         let mixed = assess(&[(&contract, Some(Unknown)), (&exit, Some(Sound))]);
         assert_eq!(mixed.loop_proof, Some(Unknown));
-        assert_eq!(mixed.verdict, Verdict::Sound);
+        assert_eq!(mixed.verdict, Verdict::Unknown { unproved: 1 });
+        let optional = assess(&[(&contract, None), (&exit, Some(Sound))]);
+        assert_eq!(optional.verdict, Verdict::Sound);
         let failed = assess(&[(&contract, Some(Failed)), (&call, Some(Unknown))]);
         assert_eq!(
             failed.verdict,

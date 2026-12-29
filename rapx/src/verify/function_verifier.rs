@@ -43,6 +43,24 @@ use super::{
     target::FunctionTarget,
 };
 
+/// One target's repeat rounds share the graph and call index. The fallback
+/// has no induction cuts and must never borrow the primary graph's searches.
+pub(super) struct CheckpointPaths<'tcx> {
+    max_repeat: usize,
+    primary: Option<PathInliner<'tcx>>,
+    fallback: Option<PathInliner<'tcx>>,
+}
+
+impl CheckpointPaths<'_> {
+    pub(super) fn new(max_repeat: usize) -> Self {
+        Self {
+            max_repeat,
+            primary: None,
+            fallback: None,
+        }
+    }
+}
+
 /// Verifies one function at a selected path repetition limit.
 ///
 /// Borrows the collected target and owns the extracted paths and backward
@@ -176,18 +194,18 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 
     /// Enumerate and check paths independently for each unsafe operation.
-    pub(crate) fn verify_checkpoints(
+    pub(super) fn verify_checkpoints(
         tcx: TyCtxt<'tcx>,
         target: &'target FunctionTarget<'tcx>,
         graph: Option<&crate::analysis::path::graph::PathGraph<'tcx>>,
         allow_repeat: usize,
+        paths: &mut CheckpointPaths<'tcx>,
         config: Rc<VerifyConfig>,
         cache: &mut VmCache<'tcx>,
         progress: &super::progress::VerifyProgress,
     ) -> (Vec<PropertyCheckResult<'tcx>>, VerificationLimits, bool) {
         let mut results = Vec::new();
         let mut limits = VerificationLimits::default();
-        let mut inliner = None;
         // Induction can replace unrolling only for the checkpoints it covers.
         let induction = if matches!(config.postfix_repeat, PostfixRepeat::Auto) {
             cache.loop_proofs.iter().find_map(|(&header, proof)| {
@@ -199,6 +217,29 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             })
         } else {
             None
+        };
+        let budget = Some(cache.budget);
+        let max_repeat = paths.max_repeat;
+        let build = |config| match graph {
+            Some(graph) => PathInliner::new_with_graph(
+                tcx,
+                config,
+                target.def_id,
+                max_repeat,
+                target.body,
+                target.callee_bodies.clone(),
+                budget,
+                graph.clone(),
+            ),
+            None => PathInliner::new_with_body(
+                tcx,
+                config,
+                target.def_id,
+                max_repeat,
+                target.body,
+                target.callee_bodies.clone(),
+                budget,
+            ),
         };
         let mut used_loop_proof = induction.is_some();
         let checkpoint_count = target.all_checkpoints().count();
@@ -217,37 +258,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 checkpoint_count,
                 checkpoint.block.as_usize(),
             ));
-            let inliner = inliner.get_or_insert_with(|| {
-                let mut paths = graph.map_or_else(
-                    || {
-                        PathInliner::new_with_body(
-                            tcx,
-                            Rc::clone(&config),
-                            target.def_id,
-                            allow_repeat,
-                            target.body,
-                            target.callee_bodies.clone(),
-                            Some(cache.budget),
-                        )
-                    },
-                    |graph| {
-                        PathInliner::new_with_graph(
-                            tcx,
-                            Rc::clone(&config),
-                            target.def_id,
-                            allow_repeat,
-                            target.body,
-                            target.callee_bodies.clone(),
-                            Some(cache.budget),
-                            graph.clone(),
-                        )
-                    },
-                );
+            let inliner = paths.primary.get_or_insert_with(|| {
+                let mut inliner = build(Rc::clone(&config));
                 if let Some((_, latch)) = induction {
-                    paths.stop_at_backedges(&[latch]);
+                    inliner.stop_at_backedges(&[latch]);
                 }
-                paths
+                inliner
             });
+            inliner.set_repeat(allow_repeat);
             if cache.budget.expired() {
                 break;
             }
@@ -282,41 +300,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     .any(|result| result.result == CheckResult::Failed)
                 && (incomplete_loop_proof || invalid_exchange)
             {
-                let mut bounded = (*config).clone();
-                bounded.postfix_repeat = PostfixRepeat::Fixed(allow_repeat);
-                let bounded = Rc::new(bounded);
-                let mut fallback = graph.map_or_else(
-                    || {
-                        PathInliner::new_with_body(
-                            tcx,
-                            Rc::clone(&bounded),
-                            target.def_id,
-                            allow_repeat,
-                            target.body,
-                            target.callee_bodies.clone(),
-                            Some(cache.budget),
-                        )
-                    },
-                    |graph| {
-                        PathInliner::new_with_graph(
-                            tcx,
-                            Rc::clone(&bounded),
-                            target.def_id,
-                            allow_repeat,
-                            target.body,
-                            target.callee_bodies.clone(),
-                            Some(cache.budget),
-                            graph.clone(),
-                        )
-                    },
-                );
-                let fallback = Self::from_inliner(
-                    tcx,
-                    target,
-                    Some(checkpoint),
-                    &mut fallback,
-                    &cache.loop_proofs,
-                );
+                let fallback = paths.fallback.get_or_insert_with(|| {
+                    let mut bounded = (*config).clone();
+                    bounded.postfix_repeat = PostfixRepeat::Fixed(max_repeat);
+                    build(Rc::new(bounded))
+                });
+                fallback.set_repeat(allow_repeat);
+                let fallback =
+                    Self::from_inliner(tcx, target, Some(checkpoint), fallback, &cache.loop_proofs);
                 let mut fallback_results = Vec::new();
                 fallback.verify_checkpoint(
                     cache,

@@ -539,7 +539,7 @@ fn verify_loop_init_contracts() {
 
     for function in ["skip_write", "overwrite_prefix"] {
         let output = run_loop_case(function, CMD_VERIFY_STANDARD);
-        assert_function_result(&output, function, "LIKELY SOUND (with loop bound)");
+        assert_function_result(&output, function, "UNKNOWN");
         assert_contain(&output, "loop contract proof: UNKNOWN");
         assert_contain(
             &output,
@@ -635,8 +635,10 @@ fn loop_invariant_symbolic_range() {
 fn loop_exit_effect_with_deeper_repeat() {
     let output = run_loop_case(
         "delayed_loop_write",
-        &["verify", "--mode", "targeted", "--postfix-repeat", "13"],
+        &["verify", "--mode", "targeted", "--postfix-repeat", "13", "--path-limit", "128"],
     );
+    let checkpoints = output.split("--- loop contracts ---").next().unwrap();
+    assert!(checkpoints.matches("path [").count() <= 128);
     assert_unproved_exclusive(&output, "delayed_loop_write", &["ValidNum"]);
 }
 
@@ -757,6 +759,7 @@ fn loop_exit_effect_with_auto_repeat() {
     assert_contain(exact_proof, "proved loop exit");
     assert_not_contain(exact_proof, "with assumed loop contract");
     assert_contain(exact_proof, "normal exit) ValidNum(mut i >= rounds)");
+    assert_function_result(output, "unproved_loop_exit", "UNKNOWN");
     let unproved = extract_block_after(output, "function: unproved_loop_exit");
     assert_contain(unproved, "could not prove the loop exit condition");
 

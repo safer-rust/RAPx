@@ -45,6 +45,71 @@ impl CfgBlock {
     }
 }
 
+/// One shortest route from each reachable block to a fixed destination.
+/// Each recorded step reduces the remaining distance by one.
+pub struct ShortestPaths {
+    steps: Vec<Option<(usize, usize)>>,
+    predecessors: Vec<Vec<usize>>,
+}
+
+impl ShortestPaths {
+    fn build(
+        blocks: &[CfgBlock],
+        target: usize,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let mut steps = vec![None; blocks.len()];
+        *steps.get_mut(target)? = Some((target, 0));
+        // Use the current CFG's edges, including any summarized loop exits.
+        let mut predecessors = vec![Vec::new(); blocks.len()];
+        for (from, block) in blocks.iter().enumerate() {
+            if cancelled() {
+                return None;
+            }
+            for &to in &block.next {
+                if let Some(incoming) = predecessors.get_mut(to) {
+                    incoming.push(from);
+                }
+            }
+        }
+        let mut queue = std::collections::VecDeque::from([(target, 0)]);
+        while let Some((to, distance)) = queue.pop_front() {
+            if cancelled() {
+                return None;
+            }
+            for &from in &predecessors[to] {
+                if steps[from].is_none() {
+                    steps[from] = Some((to, distance + 1));
+                    queue.push_back((from, distance + 1));
+                }
+            }
+        }
+        Some(Self {
+            steps,
+            predecessors,
+        })
+    }
+
+    /// Incoming edges in the same CFG snapshot used for reverse search.
+    pub(crate) fn predecessors(&self, block: usize) -> &[usize] {
+        &self.predecessors[block]
+    }
+
+    /// Number of edges to the destination, or None for unreachable blocks.
+    pub fn distance_from(&self, start: usize) -> Option<usize> {
+        self.steps.get(start)?.map(|(_, distance)| distance)
+    }
+
+    /// Iterate from start through the destination, including both endpoints.
+    pub fn path_from(&self, start: usize) -> Option<impl Iterator<Item = usize> + '_> {
+        let distance = self.distance_from(start)?;
+        Some(
+            std::iter::successors(Some(start), |&bb| self.steps[bb].map(|(next, _)| next))
+                .take(distance + 1),
+        )
+    }
+}
+
 /// Generic MIR control-flow graph container.
 ///
 /// This structure intentionally keeps only generic CFG shape and SCC metadata.
@@ -90,6 +155,16 @@ impl<'tcx> ControlFlowGraph<'tcx> {
     /// Get a mutable reference to a block by index.
     pub fn block_mut(&mut self, index: usize) -> &mut CfgBlock {
         &mut self.blocks[index]
+    }
+
+    /// Compute shortest routes to a block using one reverse breadth-first search.
+    /// Return None for an invalid target or cancelled search.
+    pub fn shortest_paths_to(
+        &self,
+        target: usize,
+        cancelled: impl FnMut() -> bool,
+    ) -> Option<ShortestPaths> {
+        ShortestPaths::build(&self.blocks, target, cancelled)
     }
 
     /// Retrieve the MIR terminator for the block at `index` on demand.
@@ -237,5 +312,27 @@ impl<'tcx> Scc for ControlFlowGraph<'tcx> {
     /// Return the total number of CFG blocks.
     fn get_size(&mut self) -> usize {
         self.blocks.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortest_routes_follow_cfg_edges_and_terminate_on_cycles() {
+        let mut blocks: Vec<_> = (0..6).map(|bb| CfgBlock::new(bb, false)).collect();
+        for (from, to) in [(0, 1), (1, 2), (2, 3), (0, 4), (4, 3), (3, 0)] {
+            blocks[from].add_next(to);
+        }
+        let paths = ShortestPaths::build(&blocks, 3, || false).unwrap();
+        assert_eq!(paths.distance_from(0), Some(2));
+        assert!(paths.path_from(0).unwrap().eq([0, 4, 3]));
+        assert!(paths.path_from(1).unwrap().eq([1, 2, 3]));
+        assert!(paths.path_from(3).unwrap().eq([3]));
+        assert!(paths.path_from(5).is_none());
+        assert!(paths.path_from(6).is_none());
+        assert!(ShortestPaths::build(&blocks, 6, || false).is_none());
+        assert!(ShortestPaths::build(&blocks, 3, || true).is_none());
     }
 }
