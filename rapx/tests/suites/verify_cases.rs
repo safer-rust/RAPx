@@ -56,6 +56,12 @@ fn linked_list_rawptr() {
         let block = extract_block_after(&output, &format!("function: {func}"));
         assert_contain(block, "AcyclicDoublyLinked | Proved");
     }
+    let push = extract_block_after(&output, "function: LinkedList::<T>::push_back");
+    assert_contain(push, "path [0, 8*, 9*] [unwind] | SOUND");
+    assert_contain(push, "path [0, 1, 9*] [unwind] | SOUND");
+    assert_contain(push, "path [0, 1, 2, 3, 4, 6, 7] | SOUND");
+    assert_contain(push, "checkpoint bb9:");
+    assert_not_contain(push, "loop induction");
     let from_vec = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
     assert_contain(from_vec, "exhausted, accumulator moved to return");
     // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still
@@ -67,6 +73,7 @@ fn linked_list_rawptr() {
         "<LinkedList<T> as std::ops::Drop>::drop",
     ] {
         let report = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(report, "path [0, (1, 2, 4)] (loop induction at bb1)");
         assert_contain(
             report,
             "Or(Null(mut current), And(Align(mut current, Node<T>)",

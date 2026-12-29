@@ -662,9 +662,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                             goal,
                         )
                     });
-                    let path_desc = format!(
-                        "{:?}",
-                        super::path::caller_blocks(&tree, self.target.def_id, path.iter().copied())
+                    let path_desc = super::path::describe_caller_path(
+                        &tree,
+                        self.target.def_id,
+                        self.slicer.body_for(self.target.def_id),
+                        path,
+                        None,
                     );
                     let mut slot = 0;
                     for &property_index in indices {

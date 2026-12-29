@@ -23,7 +23,6 @@ use crate::proof::loops::{
     LoopCheckpoint, LoopOperation, LoopPlan, LoopProofMode, LoopProofStatuses, exact_ranges,
     prove_in_context, prove_loop_contracts,
 };
-use itertools::Itertools;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Body, TerminatorKind},
@@ -839,40 +838,49 @@ pub(crate) struct Path {
     pub blocks: Vec<usize>,
 }
 
-impl Path {
-    /// Render only the caller's local blocks, excluding inlined callee blocks.
-    pub(crate) fn describe_caller_indices(
-        &self,
-        tree: &PathTree,
-        induction_header: Option<BasicBlock>,
-    ) -> String {
-        let blocks = caller_blocks(tree, self.target.caller, self.blocks.iter().copied());
-        if let Some(header) = induction_header
-            && let Some(start) = blocks.iter().position(|&block| block == header.as_usize())
-        {
-            let (entry, iteration) = blocks.split_at(start);
-            let iteration = iteration.iter().format(", ");
-            return if entry.is_empty() {
-                format!("[({iteration})]")
-            } else {
-                format!("[{}, ({iteration})]", entry.iter().format(", "))
-            };
-        }
-        format!("{blocks:?}")
-    }
-}
-
-/// Map composed-tree block numbers back to local blocks of `caller`.
-pub(crate) fn caller_blocks(
+/// Render caller-local MIR blocks. Inlined callees have their own block
+/// numbers and cleanup flags, so filter them before consulting the body.
+pub(super) fn describe_caller_path(
     tree: &PathTree,
     caller: DefId,
-    blocks: impl IntoIterator<Item = usize>,
-) -> Vec<usize> {
-    blocks
-        .into_iter()
-        .filter_map(|global| {
-            let (def_id, local) = tree.block_fn_of(global).unwrap_or((caller, global));
-            (def_id == caller).then_some(local)
-        })
-        .collect()
+    body: &Body<'_>,
+    blocks: &[usize],
+    induction_header: Option<BasicBlock>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut path = String::from("[");
+    let mut in_iteration = false;
+    let mut unwind = false;
+    for &global in blocks {
+        let (def_id, local) = tree.block_fn_of(global).unwrap_or((caller, global));
+        if def_id != caller {
+            continue;
+        }
+        let block = BasicBlock::from_usize(local);
+        if path.len() > 1 {
+            path.push_str(", ");
+        }
+        if !in_iteration && induction_header == Some(block) {
+            path.push('(');
+            in_iteration = true;
+        }
+        write!(path, "{local}").unwrap();
+        if body
+            .basic_blocks
+            .get(block)
+            .is_some_and(|data| data.is_cleanup)
+        {
+            path.push('*');
+            unwind = true;
+        }
+    }
+    if in_iteration {
+        path.push(')');
+    }
+    path.push(']');
+    if unwind {
+        path.push_str(" [unwind]");
+    }
+    path
 }

@@ -37,6 +37,10 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 - For `check` and `verify`, use `--jobs N` for parallel analysis or `--progress dashboard` for live progress.
 - Run `cargo rapx verify --aggressive` to check unannotated unsafe APIs with unconstrained inputs.
 
+In verification paths, `*` marks a MIR cleanup block and `[unwind]` marks
+a path through cleanup. For example, `[0, 8*, 9*] [unwind]` enters cleanup
+at `bb8`. Parentheses group the blocks of a loop induction step.
+
 ### Loop invariants
 
 For verification, omitting a loop invariant has the same effect as writing

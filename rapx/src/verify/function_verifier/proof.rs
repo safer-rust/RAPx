@@ -303,7 +303,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     })
                     .collect();
                 let abstract_path = !contract_steps.is_empty();
-                let mut description = goal.path.describe_caller_indices(tree, induction_header);
+                let mut description = crate::verify::path::describe_caller_path(
+                    tree,
+                    goal.path.target.caller,
+                    self.slicer.body_for(goal.path.target.caller),
+                    &goal.path.blocks,
+                    induction_header,
+                );
                 if abstract_path {
                     description.push_str(&format!(" ({})", contract_steps.join(", ")));
                 }
