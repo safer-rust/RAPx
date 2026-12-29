@@ -135,23 +135,6 @@ impl LocalOrigin {
     }
 }
 
-/// Encode a `(local, field_index)` pair into a single `usize`.
-const AGGREGATE_FIELD_MULT: usize = 256;
-const AGGREGATE_FIELD_SENTINEL: usize = 1 << (usize::BITS as usize - 1);
-
-fn encode_aggregate_field(local: usize, field: usize) -> usize {
-    debug_assert!(field < AGGREGATE_FIELD_MULT);
-    AGGREGATE_FIELD_SENTINEL | (local * AGGREGATE_FIELD_MULT + field)
-}
-
-fn decode_aggregate_field(encoded: usize) -> Option<(usize, usize)> {
-    if encoded & AGGREGATE_FIELD_SENTINEL == 0 {
-        return None;
-    }
-    let raw = encoded & !AGGREGATE_FIELD_SENTINEL;
-    Some((raw / AGGREGATE_FIELD_MULT, raw % AGGREGATE_FIELD_MULT))
-}
-
 fn first_field_projection(place: &rustc_middle::mir::Place<'_>) -> Option<usize> {
     for proj in place.projection.iter() {
         if let rustc_middle::mir::ProjectionElem::Field(field, _) = proj {
@@ -202,9 +185,9 @@ struct ReachabilityFacts {
     block_info: Vec<BlockFacts>,
     /// Enum discriminant sources and variant counts used to resolve switch branches.
     disc_info: DiscriminantInfo,
-    /// Maps an encoded aggregate field to the local used to initialize it.
+    /// Maps an aggregate field ID to the local used to initialize it.
     aggregate_field_sources: FxHashMap<usize, usize>,
-    /// Maps a destination local to the encoded field it was copied or moved from.
+    /// Maps a destination local to the field ID it was copied or moved from.
     field_projection_source: FxHashMap<usize, usize>,
     /// Maps cast destinations to source locals that path checks can reuse.
     cast_chains: FxHashMap<usize, usize>,
@@ -224,6 +207,25 @@ fn build_function_info<'tcx>(
     let mut field_projection_source: FxHashMap<usize, usize> = FxHashMap::default();
     let mut cast_chains: FxHashMap<usize, usize> = FxHashMap::default();
     let mut opaque_int_casts = FxHashSet::default();
+
+    // Intern field identities above the MIR local range. Only the pair is
+    // used for identity, so neither component needs a reserved bit width.
+    let mut fields = FxHashMap::default();
+    let mut field_id = |local: Local, index: usize| {
+        let next = body.local_decls.len() + fields.len();
+        *fields.entry((local, index)).or_insert(next)
+    };
+    let rhs_operand = |operand: &Operand<'tcx>| match operand {
+        Operand::Constant(c) => c
+            .const_
+            .try_eval_bits(tcx, crate::compat::typing_env_post_analysis(tcx, def_id))
+            .and_then(|v| usize::try_from(v).ok())
+            .map(Rhs::Const),
+        Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
+            Some(Rhs::Local(place.local.as_usize()))
+        }
+        _ => None,
+    };
 
     for i in 0..basicblocks.len() {
         let bb = &basicblocks[BasicBlock::from(i)];
@@ -268,8 +270,7 @@ fn build_function_info<'tcx>(
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src), ..) => {
                         let src_local = src.local.as_usize();
                         if let Some(field_proj) = first_field_projection(src) {
-                            let encoded = encode_aggregate_field(src_local, field_proj);
-                            field_projection_source.insert(dest, encoded);
+                            field_projection_source.insert(dest, field_id(src.local, field_proj));
                         }
                         if !src
                             .projection
@@ -301,10 +302,9 @@ fn build_function_info<'tcx>(
                     }
                     Rvalue::Aggregate(kind, operands) => {
                         if let AggregateKind::Adt(_, _, _, _, _) = kind.as_ref() {
-                            let agg_local = place.local.as_usize();
                             for (field_idx, operand) in operands.iter().enumerate() {
                                 if let Operand::Copy(src) | Operand::Move(src) = operand {
-                                    let key = encode_aggregate_field(agg_local, field_idx);
+                                    let key = field_id(place.local, field_idx);
                                     let src_local = src.local.as_usize();
                                     aggregate_field_sources.insert(key, src_local);
                                 }
@@ -337,25 +337,12 @@ fn build_function_info<'tcx>(
                             Operand::Copy(l) | Operand::Move(l) if l.projection.is_empty() => {
                                 Some(l.local.as_usize())
                             }
-                            Operand::Copy(l) | Operand::Move(l) => first_field_projection(l)
-                                .map(|f| encode_aggregate_field(l.local.as_usize(), f)),
+                            Operand::Copy(l) | Operand::Move(l) => {
+                                first_field_projection(l).map(|f| field_id(l.local, f))
+                            }
                             _ => None,
                         } {
-                            let rhs_kind = match rhs {
-                                Operand::Constant(c) => {
-                                    let typing_env =
-                                        crate::compat::typing_env_post_analysis(tcx, def_id);
-                                    c.const_
-                                        .try_eval_bits(tcx, typing_env)
-                                        .and_then(|v| usize::try_from(v).ok())
-                                        .map(Rhs::Const)
-                                }
-                                Operand::Copy(r) | Operand::Move(r) if r.projection.is_empty() => {
-                                    Some(Rhs::Local(r.local.as_usize()))
-                                }
-                                _ => None,
-                            };
-                            if let Some(rhs_kind) = rhs_kind {
+                            if let Some(rhs_kind) = rhs_operand(rhs) {
                                 info.origin.insert(
                                     dest,
                                     LocalOrigin::Expr(Expr::Add {
@@ -386,21 +373,7 @@ fn build_function_info<'tcx>(
                             _ => None,
                         };
                         if let Some(lhs_local) = lhs_local {
-                            let rhs_kind = match rhs {
-                                Operand::Constant(c) => {
-                                    let typing_env =
-                                        crate::compat::typing_env_post_analysis(tcx, def_id);
-                                    c.const_
-                                        .try_eval_bits(tcx, typing_env)
-                                        .and_then(|v| usize::try_from(v).ok())
-                                        .map(Rhs::Const)
-                                }
-                                Operand::Copy(r) | Operand::Move(r) if r.projection.is_empty() => {
-                                    Some(Rhs::Local(r.local.as_usize()))
-                                }
-                                _ => None,
-                            };
-                            let Some(rhs_kind) = rhs_kind else {
+                            let Some(rhs_kind) = rhs_operand(rhs) else {
                                 continue;
                             };
                             if matches!(op, BinOp::BitAnd) {
@@ -812,10 +785,10 @@ impl<'tcx> PathGraph<'tcx> {
         }
 
         // Carry bounds from a field's source to the constructed aggregate field.
-        for (&encoded, &src) in &self.facts.aggregate_field_sources {
+        for (&field, &src) in &self.facts.aggregate_field_sources {
             let canon = self.canonical_field(src);
             if let Some(src_bounds) = cs.bounds.get(&canon).cloned() {
-                let entry = cs.bounds.entry(encoded).or_default();
+                let entry = cs.bounds.entry(field).or_default();
                 for (r, s) in src_bounds {
                     if !entry.iter().any(|&(rr, ss)| rr == r && ss == s) {
                         entry.push((r, s));
@@ -930,11 +903,10 @@ impl<'tcx> PathGraph<'tcx> {
     /// Resolve an order comparison to `Some(true)` / `Some(false)` from the
     /// recorded relational bounds, or `None` when undetermined.
     fn relation_status(&self, op: BinOp, lhs: usize, rhs: Rhs, cs: &ConstraintSet) -> Option<bool> {
+        // Only local-to-local comparisons are recorded in the bounds map.
+        let Rhs::Local(rhs) = rhs else { return None };
         let l = self.canonical_field(lhs);
-        let r = match rhs {
-            Rhs::Const(v) => v,
-            Rhs::Local(l) => self.canonical_field(l),
-        };
+        let r = self.canonical_field(rhs);
         match op {
             BinOp::Lt => {
                 if self.bound_lt_known(l, r, cs) {
@@ -985,9 +957,8 @@ impl<'tcx> PathGraph<'tcx> {
             if !seen.insert(cur) {
                 return cur;
             }
-            if let Some(&encoded) = self.facts.field_projection_source.get(&cur) {
-                cur = encoded;
-                continue;
+            if let Some(&field) = self.facts.field_projection_source.get(&cur) {
+                return field;
             }
             let mut next: Option<usize> = None;
             for info in &self.facts.block_info {
@@ -1550,13 +1521,10 @@ impl<'tcx> PathGraph<'tcx> {
                 stack.push((cast_src, offset));
             }
             // Follow field projection -> aggregate source.
-            if let Some(&encoded) = self.facts.field_projection_source.get(&cur)
-                && let Some((agg_local, field_idx)) = decode_aggregate_field(encoded)
+            if let Some(field) = self.facts.field_projection_source.get(&cur)
+                && let Some(&source) = self.facts.aggregate_field_sources.get(field)
             {
-                let key = encode_aggregate_field(agg_local, field_idx);
-                if let Some(&source) = self.facts.aggregate_field_sources.get(&key) {
-                    stack.push((source, offset));
-                }
+                stack.push((source, offset));
             }
         }
         None

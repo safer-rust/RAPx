@@ -170,6 +170,7 @@ fn path_1() {
     assert_eq!(path_count_for(&output, "example"), 2);
     // Only Try::branch can infer the return discriminant from the input variant.
     assert_eq!(path_count_for(&output, "custom_branch"), 3);
+    assert_eq!(path_count_for(&output, "wide_fields"), 3);
 }
 
 #[test]
