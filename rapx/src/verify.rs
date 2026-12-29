@@ -37,14 +37,11 @@ use rustc_middle::ty::TyCtxt;
 use self::{
     config::{PostfixRepeat, VerifyConfig},
     display::{
-        VerificationSummary, emit_results_and_verdict, emit_verify_summary, fmt_ensures_clause,
-        fmt_fn_path_with_bounds,
+        VerificationSummary, emit_results_and_verdict, emit_snapshot, emit_trait_contract,
+        emit_trait_method, emit_verify_summary, fmt_fn_path_with_bounds,
     },
     function_verifier::{FunctionVerifier, preserved_exit_invariants},
-    loops::{
-        LoopSensitivityAnalyzer,
-        contract::{LoopProofStatuses, verify_loop_contracts},
-    },
+    loops::{repeat_for_target, verify_loop_contracts},
     marker_trait::MarkerTraitVerifier,
     progress::VerifyProgress,
     report::{CheckResult, ExitKind, Obligation, PropertyCheckResult, VerificationLimits},
@@ -58,6 +55,7 @@ use crate::contract::{
     ContractExpr, ContractPlace, ContractProjection, PlaceBase, Property, PropertyArg,
     PropertyKind, loop_annotations::LoopAnnotationKind, registry::instantiate_trait_ensures,
 };
+use crate::proof::loops::LoopProofStatuses;
 use crate::util::dashboard::{Dashboard, Task};
 
 /// Collects verification targets, schedules checks, and emits their summaries.
@@ -113,7 +111,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn max_repeat_for_target(&self, target: &FunctionTarget<'tcx>) -> usize {
         match &self.config.postfix_repeat {
             PostfixRepeat::Fixed(n) => *n,
-            PostfixRepeat::Auto => LoopSensitivityAnalyzer::new(self.tcx).analyze(target),
+            PostfixRepeat::Auto => repeat_for_target(self.tcx, target),
         }
     }
 
@@ -384,7 +382,7 @@ impl<'tcx> VerifyDriver<'tcx> {
     fn certified_reference_array_exit(
         &self,
         target: &FunctionTarget<'tcx>,
-        proof: loops::contract::ReferenceArrayReturn,
+        proof: crate::proof::loops::ReferenceArrayReturn,
         projections: Vec<ContractProjection>,
     ) -> Option<Vec<PropertyCheckResult<'tcx>>> {
         let source = PlaceBase::Local(proof.source.as_usize());
@@ -764,109 +762,83 @@ impl<'tcx> VerifyDriver<'tcx> {
                 self.tcx.def_path_str(trait_target.def_id)
             );
             rap_info!("============================================================");
-            if let Some(self_ty) = trait_target.self_ty_def_id {
-                rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
-            } else {
-                rap_info!(
-                    "  impl: {}",
-                    self.tcx.def_path_str(trait_target.impl_def_id)
+            for method in emit_trait_contract(self.tcx, &trait_target, !ensures.is_empty()) {
+                emit_snapshot(self.tcx, method);
+                let id = trait_target.impl_def_id;
+                let ty = self.tcx.type_of(id).skip_binder();
+                let env = crate::compat::typing_env_post_analysis(self.tcx, id);
+                summary.emit_trait_result(
+                    crate::vm::entry_value::prove_snapshot(self.tcx, env, method, ty)
+                        .map(|_| ())
+                        .ok_or("entry value equality not proved"),
                 );
             }
-            let inherited =
-                crate::contract::registry::inherited_snapshots(self.tcx, trait_target.def_id);
-            if ensures.is_empty() && inherited.is_empty() {
-                rap_info!("  ensures: <none>");
-            } else {
-                rap_info!("  ensures (implementor must satisfy):");
-                for method in inherited {
-                    rap_info!(
-                        "    fn {}: return = mem(self)@fn_entry",
-                        self.tcx.def_path_str(method)
+            let mut checked_methods = FxHashSet::default();
+            for item in self
+                .tcx
+                .associated_items(trait_target.impl_def_id)
+                .in_definition_order()
+            {
+                let Some(trait_method) = item.trait_item_def_id() else {
+                    continue;
+                };
+                let path = self.tcx.def_path_str(trait_method);
+                let Some((_, declared)) = ensures.iter().find(|(name, _)| *name == path) else {
+                    continue;
+                };
+                checked_methods.insert(path);
+                let mut clauses = declared.clone();
+                instantiate_trait_ensures(self.tcx, item.def_id, &mut clauses);
+                emit_trait_method(
+                    self.tcx,
+                    item.name(),
+                    &clauses,
+                    trait_target.self_ty_def_id,
+                    Some(item.def_id),
+                );
+                if clauses.is_empty() || !self.tcx.is_mir_available(item.def_id) {
+                    summary.emit_trait_result(Err("contract or MIR unavailable"));
+                    continue;
+                }
+                let target = collector.build_function_target(item.def_id, None);
+                let max_repeat = self.max_repeat_for_target(&target);
+                let mut results = Vec::new();
+                let mut limits = VerificationLimits::default();
+                let budget = TargetTimeBudget::new(self.config.target_timeout);
+                let proofs = LoopProofStatuses::default();
+                run_rounds(max_repeat, budget, |repeat| {
+                    let verifier = FunctionVerifier::new(
+                        self.tcx,
+                        &target,
+                        repeat,
+                        Rc::clone(&self.config),
+                        budget,
+                        &proofs,
                     );
-                    let id = trait_target.impl_def_id;
-                    let ty = self.tcx.type_of(id).skip_binder();
-                    let env = crate::compat::typing_env_post_analysis(self.tcx, id);
-                    if crate::vm::entry_value::prove_snapshot(self.tcx, env, method, ty).is_some() {
-                        summary.sound += 1;
-                        rap_info!("      result: SOUND");
-                    } else {
-                        summary.unknown += 1;
-                        rap_warn!("      result: UNKNOWN (entry value equality not proved)");
-                    }
+                    limits.merge(verifier.limits());
+                    results.extend(budget.run(|| verifier.verify_postconditions(&clauses, budget)));
+                    false
+                });
+                limits.timed_out |= budget.expired();
+                emit_results_and_verdict(
+                    &self.tcx.def_path_str(item.def_id),
+                    &results,
+                    verdict::Assessment::new(&results, limits),
+                    &mut summary,
+                );
+            }
+            for (method_name, clauses) in ensures {
+                if checked_methods.contains(method_name) {
+                    continue;
                 }
-                let mut checked_methods = FxHashSet::default();
-                for item in self
-                    .tcx
-                    .associated_items(trait_target.impl_def_id)
-                    .in_definition_order()
-                {
-                    let Some(trait_method) = item.trait_item_def_id() else {
-                        continue;
-                    };
-                    let path = self.tcx.def_path_str(trait_method);
-                    let Some((_, declared)) = ensures.iter().find(|(name, _)| *name == path) else {
-                        continue;
-                    };
-                    checked_methods.insert(path);
-                    let mut clauses = declared.clone();
-                    instantiate_trait_ensures(self.tcx, item.def_id, &mut clauses);
-                    rap_info!("    fn {}:", item.name());
-                    for clause in &clauses {
-                        let call = fmt_ensures_clause(
-                            self.tcx,
-                            clause,
-                            trait_target.self_ty_def_id,
-                            Some(item.def_id),
-                        );
-                        rap_info!("      - {call}");
-                    }
-                    if clauses.is_empty() || !self.tcx.is_mir_available(item.def_id) {
-                        summary.unknown += 1;
-                        rap_warn!("      result: UNKNOWN (contract or MIR unavailable)");
-                        continue;
-                    }
-                    let target = collector.build_function_target(item.def_id, None);
-                    let max_repeat = self.max_repeat_for_target(&target);
-                    let mut results = Vec::new();
-                    let mut limits = VerificationLimits::default();
-                    let budget = TargetTimeBudget::new(self.config.target_timeout);
-                    let proofs = LoopProofStatuses::default();
-                    run_rounds(max_repeat, budget, |repeat| {
-                        let verifier = FunctionVerifier::new(
-                            self.tcx,
-                            &target,
-                            repeat,
-                            Rc::clone(&self.config),
-                            budget,
-                            &proofs,
-                        );
-                        limits.merge(verifier.limits());
-                        results.extend(
-                            budget.run(|| verifier.verify_postconditions(&clauses, budget)),
-                        );
-                        false
-                    });
-                    limits.timed_out |= budget.expired();
-                    emit_results_and_verdict(
-                        &self.tcx.def_path_str(item.def_id),
-                        &results,
-                        verdict::Assessment::new(&results, limits),
-                        &mut summary,
-                    );
-                }
-                for (method_name, clauses) in ensures {
-                    if checked_methods.contains(method_name) {
-                        continue;
-                    }
-                    rap_info!("    fn {method_name}:");
-                    for clause in clauses {
-                        let call =
-                            fmt_ensures_clause(self.tcx, clause, trait_target.self_ty_def_id, None);
-                        rap_info!("      - {call}");
-                    }
-                    summary.unknown += 1;
-                    rap_warn!("      result: UNKNOWN (default method body not checked)");
-                }
+                emit_trait_method(
+                    self.tcx,
+                    method_name,
+                    clauses,
+                    trait_target.self_ty_def_id,
+                    None,
+                );
+                summary.emit_trait_result(Err("default method body not checked"));
             }
             rap_info!("");
         }

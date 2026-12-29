@@ -1,10 +1,11 @@
 //! Verification replay policies over the shared proof cache.
 
-use super::{conditional_ensures, loops::contract::LoopProofStatuses};
+use super::conditional_ensures;
 use crate::compat::FxHashMap;
+use crate::proof::loops::LoopProofStatuses;
 use crate::proof::replay::{CachedGoal, ProofGoal, VmCache as SharedCache};
 use crate::vm::prefix_cache::{PrefixItemKey, item_keys};
-use crate::vm::{VmExecutor, session::CleanupPolicy};
+use crate::vm::session::CleanupPolicy;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BasicBlock, Body},
@@ -34,26 +35,14 @@ impl<'tcx> VmCache<'tcx> {
             budget,
             loop_proofs: LoopProofStatuses::default(),
             assumed_range_invariant: false,
-            ordinary: SharedCache::new(tcx, target, body),
+            ordinary: SharedCache::with_budget(tcx, target, body, budget),
             conditional: SharedCache::new(tcx, target, body),
             ranges: FxHashMap::default(),
         }
     }
 
     pub(super) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'tcx> {
-        let budget = self.budget;
-        self.ordinary.states_for_with(
-            goal,
-            |_, ends| ends,
-            |states, items| {
-                VmExecutor::execute_items_with_budget(
-                    states,
-                    items,
-                    CleanupPolicy::NormalOnly,
-                    Some(budget),
-                )
-            },
-        )
+        self.ordinary.states_for(goal)
     }
 
     /// Repeat depths revisit the same first iteration. Reuse its symbolic

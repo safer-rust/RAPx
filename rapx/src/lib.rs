@@ -211,7 +211,7 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             &AnalysisKind::Paths { postfix_repeat } => {
                 let mut analyzer = PathAnalyzer::new(tcx, false);
                 analyzer.run_with_repeat(postfix_repeat);
-                let result = analyzer.get_all_paths();
+                let result = analyzer.paths;
                 rap_info!("{}", PathMapWrapper(result, &analyzer.graphs));
             }
             AnalysisKind::Mir => {

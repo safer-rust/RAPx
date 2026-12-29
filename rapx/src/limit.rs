@@ -35,6 +35,9 @@ pub(crate) const DESLOPIFY_BOGUS_PREFIX_CACHE_LIMIT: usize = 128;
 /// Path cap for MIR call-write tracing, independent of verify's `--path-limit`.
 pub(crate) const DATAFLOW_CALL_WRITE_PATH_LIMIT: usize = 256;
 
+/// Bound exploration when only a subset of paths reaches coverage targets.
+pub(crate) const COVERAGE_PATH_MULTIPLIER: usize = 128;
+
 /// Maximum DFS depth for whole-CFG path enumeration.
 pub(crate) const WHOLE_CFG_PATH_DEPTH_LIMIT: usize = 256;
 
@@ -61,6 +64,26 @@ pub(crate) const SCC_MAX_PATH_LEN: usize = 200;
 /// level and never recursed into, so their size is not bounded here.
 pub(crate) const LOCAL_CALLEE_BLOCK_LIMIT: usize = 32;
 pub(crate) const HINTED_CALLEE_BLOCK_LIMIT: usize = 128;
+
+/// Maximum nested calls inspected for writes to caller arguments.
+pub(crate) const CALL_WRITE_DEPTH: usize = 4;
+/// Maximum aggregate depth inspected for owner pointers or pointer-free bit patterns.
+pub(crate) const OWNER_POINTER_DEPTH: usize = 4;
+pub(crate) const POINTER_FREE_DEPTH: usize = 8;
+/// Reference indirections followed when reading constant bytes.
+pub(crate) const CONST_BYTES_DEPTH: usize = 4;
+/// Maximum number of symbolic index slots materialized in a slice proof.
+pub(crate) const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
+
+/// Interprocedural pointer tracing budgets in calls.
+pub(crate) const POINTER_SOURCE_DEPTH: usize = 5;
+pub(crate) const REBORROW_SOURCE_DEPTH: usize = 4;
+pub(crate) const AUTO_TRAIT_SOURCE_DEPTH: usize = 3;
+/// Field nesting inspected for interior mutability.
+pub(crate) const UNSAFE_CELL_DEPTH: usize = 4;
+/// Block visits for exact contract evaluation and uninitialized witness search.
+pub(crate) const CONTRACT_RETURN_VISITS: usize = 128;
+pub(crate) const UNINIT_WITNESS_VISITS: usize = 512;
 
 /// Recursion depth bound for runtime MIR inlining; this caps Rust stack nesting.
 pub(crate) const MAX_INLINE_DEPTH: usize = 10;
@@ -136,6 +159,10 @@ pub(crate) const MAX_DEREF_DEPTH: usize = 3;
 
 /// Visit cap for the alias-graph DFS/iteration in the default alias analysis.
 pub(crate) const ALIAS_VISIT_LIMIT: usize = 80;
+
+/// Alias fixed-point rounds and maximum field synchronization depth.
+pub(crate) const MFP_FIXPOINT_ROUNDS: usize = 10;
+pub(crate) const MFP_FIELD_SYNC_DEPTH: usize = 3;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // API dependency

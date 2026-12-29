@@ -799,7 +799,7 @@ fn const_value_bytes<'tcx>(
     ty: Ty<'tcx>,
     depth: usize,
 ) -> Option<Vec<u8>> {
-    if depth > 4 {
+    if depth > crate::limit::CONST_BYTES_DEPTH {
         return None;
     }
     let TyKind::Ref(_, inner, _) = ty.kind_ref() else {

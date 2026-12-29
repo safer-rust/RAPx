@@ -9,7 +9,9 @@ mod rules;
 
 pub(crate) use relevance::bind_callsite_roots;
 
+use crate::analysis::dataflow::loop_access::scalar_value;
 use crate::compat::MirTerminatorExt as _;
+use crate::proof::loops::{LoopPlan, replay_scalar_checkpoint};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -28,10 +30,7 @@ use crate::contract;
 use crate::limit::TargetTimeBudget;
 use crate::util::def_use::RelevantPlaces;
 use crate::verify::checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation};
-use crate::verify::{
-    loops::contract::{LoopPlan, replay_scalar_checkpoint, scalar_value},
-    path::{CalleeBodies, EntryBodies},
-};
+use crate::verify::path::{CalleeBodies, EntryBodies};
 
 use super::path::Path;
 pub(crate) use crate::vm::RelevantItem;

@@ -763,8 +763,7 @@ impl<'tcx> VmExecutor<'tcx> {
     /// caller context, and write the return value to the caller's destination.
     fn handle_callee_exit(&mut self, dest: usize) {
         let callee = self.path_state.current_frame.current_def_id;
-        let align_source = self
-            .is_core_align_to(callee)
+        let align_source = crate::def_ids::other_api::is_slice_align_to(self.tcx, callee)
             .then(|| self.local_value(Local::from_usize(1)).cloned())
             .flatten();
         self.recover_leaked_owner_shares(callee);

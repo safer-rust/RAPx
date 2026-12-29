@@ -8,7 +8,7 @@ use crate::compat::TyKindRef as _;
 use crate::{
     compat::FxHashMap,
     contract::{ContractKind, loop_annotations::local_init_array},
-    verify::loops::contract::stable_buffer_bindings,
+    proof::loops::stable_buffer_bindings,
     vm::{
         LoopRangeExchange,
         memory::range::{Bound, Equality, RangeStep},
@@ -19,7 +19,7 @@ use crate::{
 use super::{array, *};
 use crate::def_ids::other_api;
 
-pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
+pub(in crate::proof::loops::induction) fn prove_memory<'tcx>(
     graph: &PathGraph<'tcx>,
     header: BasicBlock,
     goals: &[&Property<'tcx>],
@@ -110,7 +110,7 @@ pub(in crate::verify::loops::contract::proof) fn prove_memory<'tcx>(
     ))
 }
 
-pub(in crate::verify::loops::contract::proof) fn exchange_has_entry_fact<'tcx>(
+pub(in crate::proof::loops::induction) fn exchange_has_entry_fact<'tcx>(
     graph: &PathGraph<'tcx>,
     exchange: &LoopRangeExchange,
     requires: &[Property<'tcx>],

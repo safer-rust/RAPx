@@ -145,41 +145,15 @@ impl<'tcx> PrepareTargets<'tcx> {
     }
 
     fn log_trait_ensurance(&self, trait_target: &TraitEnsurance<'tcx>) {
-        if let Some(self_ty) = trait_target.self_ty_def_id {
-            rap_info!("  impl for: {}", self.tcx.def_path_str(self_ty));
-        } else {
-            rap_info!(
-                "  impl: {}",
-                self.tcx.def_path_str(trait_target.impl_def_id)
-            );
-        }
+        use crate::verify::display::{emit_snapshot, emit_trait_contract, emit_trait_method};
         let TraitEnsuranceKind::Unsafe(ensures) = &trait_target.kind else {
             return;
         };
-        let inherited =
-            crate::contract::registry::inherited_snapshots(self.tcx, trait_target.def_id);
-        if ensures.is_empty() && inherited.is_empty() {
-            rap_info!("  ensures: <none>");
-        } else {
-            rap_info!("  ensures (implementor must satisfy):");
-            for method in inherited {
-                rap_info!(
-                    "    fn {}: return = mem(self)@fn_entry",
-                    self.tcx.def_path_str(method)
-                );
-            }
-            for (method_name, clauses) in ensures {
-                rap_info!("    fn {}:", method_name);
-                for clause in clauses {
-                    let call = crate::verify::display::fmt_ensures_clause(
-                        self.tcx,
-                        clause,
-                        trait_target.self_ty_def_id,
-                        None,
-                    );
-                    rap_info!("      - {call}");
-                }
-            }
+        for method in emit_trait_contract(self.tcx, trait_target, !ensures.is_empty()) {
+            emit_snapshot(self.tcx, method);
+        }
+        for (name, clauses) in ensures {
+            emit_trait_method(self.tcx, name, clauses, trait_target.self_ty_def_id, None);
         }
     }
 

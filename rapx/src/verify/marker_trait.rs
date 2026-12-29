@@ -12,7 +12,7 @@ use crate::proof::auto_trait::{
 };
 
 use super::{
-    report::{CheckResult, UnknownReason},
+    report::{CheckResult, Soundness, UnknownReason},
     trait_ensurance::{MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind},
 };
 
@@ -49,14 +49,13 @@ impl<'tcx> MarkerTraitVerifier<'tcx> {
                 rap_info!("  ensures: <none>");
             }
 
-            let mut any_failed = false;
-            let mut any_unknown = false;
+            let mut status = Soundness::Sound;
             for property in obligations {
                 let Some(self_ty) = unit
                     .self_ty_def_id
                     .map(|d| self.tcx.type_of(d).skip_binder())
                 else {
-                    any_unknown = true;
+                    status = status.join(Soundness::Unknown);
                     continue;
                 };
                 let result =
@@ -69,16 +68,12 @@ impl<'tcx> MarkerTraitVerifier<'tcx> {
                     CheckResult::Unknown(_) => "UNKNOWN",
                 };
                 rap_info!("  - {label} => {verdict}");
-                any_failed |= matches!(result, CheckResult::Failed);
-                any_unknown |= matches!(result, CheckResult::Unknown(_));
+                status = status.join(result.soundness());
             }
-
-            let verdict = if any_failed {
-                "UNSAFE (obligation failed)"
-            } else if any_unknown {
-                "UNKNOWN"
-            } else {
-                "SAFE (all obligations proved)"
+            let verdict = match status {
+                Soundness::Failed => "UNSAFE (obligation failed)",
+                Soundness::Unknown => "UNKNOWN",
+                Soundness::Sound => "SAFE (all obligations proved)",
             };
             rap_info!("  verdict: {verdict}");
             rap_info!("");

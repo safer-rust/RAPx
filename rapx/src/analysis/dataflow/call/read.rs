@@ -42,8 +42,13 @@ pub(crate) fn read_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> {
             {
                 return None;
             }
-            let candidate =
-                pointer_flow::trace_source_arg(tcx, body, place.local, &mut HashSet::new(), 5)?;
+            let candidate = pointer_flow::trace_source_arg(
+                tcx,
+                body,
+                place.local,
+                &mut HashSet::new(),
+                crate::limit::POINTER_SOURCE_DEPTH,
+            )?;
             if source.is_some_and(|previous| previous != candidate) {
                 return None;
             }

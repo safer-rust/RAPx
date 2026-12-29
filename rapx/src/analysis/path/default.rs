@@ -28,8 +28,7 @@ impl<'tcx> PathAnalyzer<'tcx> {
     }
 
     /// Analyze a single function, returning all whole-CFG paths for it.
-    /// Results are cached — subsequent calls for the same `def_id` return
-    /// the cached tree.
+    /// Reuse the last tree only for the same function and repeat count.
     pub fn analyze(&mut self, def_id: DefId) -> Option<PathTree> {
         self.analyze_repeat(def_id, 0)
     }
@@ -42,14 +41,24 @@ impl<'tcx> PathAnalyzer<'tcx> {
     /// Analyze a single function allowing each SCC postfix segment to
     /// repeat up to `postfix_repeat` additional times.
     pub fn analyze_repeat(&mut self, def_id: DefId, postfix_repeat: usize) -> Option<PathTree> {
-        if let Some(paths) = self.paths.get(&def_id) {
-            return Some(paths.clone());
+        self.ensure_paths(def_id, postfix_repeat)?;
+        self.get_fn_paths(def_id)
+    }
+
+    fn ensure_paths(&mut self, def_id: DefId, postfix_repeat: usize) -> Option<()> {
+        if self
+            .paths
+            .get(&def_id)
+            .is_some_and(|tree| tree.enumerated_repeat == Some(postfix_repeat))
+        {
+            return Some(());
         }
 
-        let (graph, paths) = Self::extract_with_graph(self.tcx, def_id, postfix_repeat)?;
+        let (graph, mut paths) = Self::extract_with_graph(self.tcx, def_id, postfix_repeat)?;
+        paths.enumerated_repeat = Some(postfix_repeat);
         self.graphs.insert(def_id, graph);
-        self.paths.insert(def_id, paths.clone());
-        Some(paths)
+        self.paths.insert(def_id, paths);
+        Some(())
     }
 
     fn extract_with_graph(
@@ -90,7 +99,7 @@ impl<'tcx> PathAnalyzer<'tcx> {
                 DefKind::Fn | DefKind::AssocFn
             ) {
                 let def_id = local_def_id.to_def_id();
-                let _ = self.analyze_repeat(def_id, postfix_repeat);
+                let _ = self.ensure_paths(def_id, postfix_repeat);
             }
         }
     }

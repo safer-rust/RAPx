@@ -6,12 +6,12 @@ use crate::{
     compat::MirTerminatorExt as _,
     contract::loop_annotations::{self, LoopAnnotations},
     limit::{self, TargetTimeBudget},
+    proof::loops::{LoopPlan, LoopProofMode, LoopProofStatuses, prove_loop_contracts},
     proof::{
         cache::PropertyCache,
         query::PredicateProof,
         replay::{ProofGoal, VmCache},
     },
-    verify::loops::contract::{LoopPlan, LoopProofMode, LoopProofStatuses, prove_loop_contracts},
     vm::{RelevantItem, VmExecutor, outcome::ExecutionStatus},
 };
 use rustc_hir::def_id::DefId;

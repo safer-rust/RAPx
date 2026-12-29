@@ -8,14 +8,14 @@ mod element_cycle;
 mod field_bound;
 mod index_cursor;
 mod nested;
-pub(in crate::verify) use nested::prove_in_context;
+pub(crate) use nested::prove_in_context;
 mod permutation;
 mod pointer;
 mod range;
 mod window;
-pub(in crate::verify) use range::preserves_source_storage;
+pub(crate) use range::preserves_source_storage;
 mod reachable;
-pub(in crate::verify) mod scalar;
+pub(crate) mod scalar;
 
 use rustc_middle::{
     mir::{
@@ -23,7 +23,7 @@ use rustc_middle::{
         StatementKind, TerminatorKind, UnwindAction,
         visit::{PlaceContext, Visitor},
     },
-    ty::{Mutability, TyCtxt, TyKind},
+    ty::{Mutability, TyKind},
 };
 use z3::ast::Bool;
 
@@ -49,12 +49,9 @@ use crate::{
         query::{PredicateProof, prove_predicate},
         replay::ProofGoal,
     },
-    verify::{
-        checkpoint::CheckpointLocation,
-        display::fmt_contract_call,
+    proof::{
         replay::VmCache,
-        report::{CheckResult, LoopContract, Obligation, PropertyCheckResult, UnknownReason},
-        target::FunctionTarget,
+        result::{CheckResult, UnknownReason},
     },
     vm::{LoopContractStep, LoopProofTarget, LoopStepEffect, RelevantItem, VmExecutor},
 };
@@ -67,72 +64,15 @@ use super::{
     slice_metadata_read, stable_buffer_bindings, writes_loop_result,
 };
 
-pub(in crate::verify) fn verify_loop_contracts<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    graph: &PathGraph<'tcx>,
-    target: &FunctionTarget<'tcx>,
-    annotation_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
-    path_limit: usize,
-    budget: TargetTimeBudget,
-) -> (
-    Vec<PropertyCheckResult<'tcx>>,
-    LoopProofStatuses,
-    Option<Vec<PropertyCheckResult<'tcx>>>,
-) {
-    let mut results = annotation_errors
-        .iter()
-        .map(|(span, kind, message)| PropertyCheckResult {
-            checkpoint: CheckpointLocation {
-                caller: target.def_id,
-                block: BasicBlock::from(0_usize),
-            },
-            checkpoint_index: 0,
-            obligation: Obligation::Loop(LoopContract::Annotation(kind.to_string())),
-            path_desc: tcx.sess.source_map().span_to_diagnostic_string(*span),
-            property: Property::new_simple(crate::contract::PropertyKind::Unknown),
-            result: unknown(&format!("could not bind loop {kind}: {message}")),
-        })
-        .collect::<Vec<_>>();
-    if target.loop_annotations.is_empty() {
-        return (results, LoopProofStatuses::default(), None);
-    }
-    let (proofs, mut statuses, returned) = prove_with_return(
-        graph,
-        target.body,
-        &target.loop_annotations,
-        &target.caller_requires,
-        path_limit,
-        budget,
-        LoopProofMode::Reachable,
-    );
-    results.extend(proofs);
-    // Unbound source clauses may belong to any of this function's loops.
-    if !annotation_errors.is_empty() {
-        for status in statuses.values_mut() {
-            *status = LoopProofStatus {
-                refuted: status.refuted,
-                ..LoopProofStatus::default()
-            };
-        }
-    }
-    let exit = returned.and_then(|proof| {
-        if !annotation_errors.is_empty() || target.loop_annotations.len() != 1 {
-            return None;
-        }
-        let status = statuses.get_mut(&proof.header)?;
-        let exit = builder::direct_return(graph, target, proof)?;
-        status.invariant = true;
-        Some(exit)
-    });
-    if target.loop_annotations.len() == 1
-        && annotation_errors.is_empty()
-        && let Some((&header, status)) = statuses.iter_mut().next()
-        && status.invariant
-        && !status.refuted
-    {
-        status.slice_walk = super::slice_walk::prove_accesses(graph, target, header).is_some();
-    }
-    (results, statuses, exit)
+pub(crate) use builder::direct_return;
+
+/// Evidence for one loop clause. Only the verifier formats source contracts.
+pub(crate) struct LoopCheck<'tcx> {
+    pub header: BasicBlock,
+    pub phase: &'static str,
+    pub path_desc: String,
+    pub property: Property<'tcx>,
+    pub result: CheckResult,
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +106,7 @@ pub(crate) fn prove_loop_contracts<'tcx>(
 
 /// Only the top-level verifier can use the accumulator at a function return.
 /// Other clients consume just loop-local evidence.
-fn prove_with_return<'tcx>(
+pub(crate) fn prove_with_return<'tcx>(
     graph: &PathGraph<'tcx>,
     body: Option<&'tcx Body<'tcx>>,
     annotations: &LoopAnnotations<'tcx>,
@@ -175,7 +115,7 @@ fn prove_with_return<'tcx>(
     budget: TargetTimeBudget,
     mode: LoopProofMode,
 ) -> (
-    Vec<PropertyCheckResult<'tcx>>,
+    Vec<LoopCheck<'tcx>>,
     LoopProofStatuses,
     Option<builder::BuilderReturn<'tcx>>,
 ) {
@@ -183,9 +123,8 @@ fn prove_with_return<'tcx>(
     let mut statuses = LoopProofStatuses::default();
     let mut verifier = LoopVerifier {
         graph,
-        cache: VmCache::new(graph.tcx(), graph.def_id(), body, budget),
+        cache: VmCache::with_budget(graph.tcx(), graph.def_id(), body, budget),
         path_limit,
-        report_results: matches!(mode, LoopProofMode::Reachable),
         function_requires: entry_facts,
         entry_facts: entry_facts
             .iter()
@@ -342,7 +281,7 @@ fn prove_with_return<'tcx>(
         if let Some(proved) = fallback {
             verifier
                 .results
-                .retain(|result| !proved.contains_key(&result.checkpoint.block));
+                .retain(|result| !proved.contains_key(&result.header));
             verifier.results.extend(results);
             statuses.extend(proved);
         }
@@ -358,7 +297,7 @@ fn prove_with_return<'tcx>(
                 || !verifier
                     .results
                     .iter()
-                    .any(|result| result.checkpoint.block == header && !result.result.is_proved())
+                    .any(|result| result.header == header && !result.result.is_proved())
             {
                 continue;
             }
@@ -377,9 +316,7 @@ fn prove_with_return<'tcx>(
             if !status.invariant && !status.refuted {
                 continue;
             }
-            verifier
-                .results
-                .retain(|result| result.checkpoint.block != header);
+            verifier.results.retain(|result| result.header != header);
             verifier.results.extend(results);
             statuses.insert(header, status);
         }
@@ -418,12 +355,11 @@ struct LoopVerifier<'a, 'tcx> {
     graph: &'a PathGraph<'tcx>,
     cache: VmCache<'tcx>,
     path_limit: usize,
-    report_results: bool,
     function_requires: &'a [Property<'tcx>],
     entry_facts: Vec<Property<'tcx>>,
     entry_init: Vec<Property<'tcx>>,
     ignored_control: FxHashSet<Location>,
-    results: Vec<PropertyCheckResult<'tcx>>,
+    results: Vec<LoopCheck<'tcx>>,
 }
 
 /// Locals and input buffers whose effects are accounted for by a proof of
@@ -1681,18 +1617,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         property: &Property<'tcx>,
         result: CheckResult,
     ) {
-        let clause = if self.report_results {
-            fmt_contract_call(self.graph.tcx(), property, None, Some(target.def_id))
-        } else {
-            String::new()
-        };
-        self.results.push(PropertyCheckResult {
-            checkpoint: CheckpointLocation {
-                caller: target.def_id,
-                block: target.header,
-            },
-            checkpoint_index: target.header.as_usize(),
-            obligation: Obligation::Loop(LoopContract::Clause { phase, clause }),
+        self.results.push(LoopCheck {
+            header: target.header,
+            phase,
             path_desc,
             property: property.clone(),
             result,

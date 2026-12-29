@@ -40,6 +40,8 @@ impl CallArg {
 /// block IDs that can be resolved with [`Self::block_fn_of`].
 #[derive(Debug, Clone)]
 pub struct PathTree {
+    /// Cache key for whole-CFG enumerations. Filtered and partial trees leave this unset.
+    pub(super) enumerated_repeat: Option<usize>,
     /// First node shared by all stored paths, if any.
     root: Option<PathNode>,
     /// Maps each inlined callee entry to its call site and argument and return bindings.
@@ -85,6 +87,7 @@ impl PathNode {
 impl PathTree {
     pub fn new() -> Self {
         PathTree {
+            enumerated_repeat: None,
             root: None,
             inline_call_mapping: FxHashMap::default(),
             inline_block_mapping: Vec::new(),

@@ -249,7 +249,13 @@ fn has_raw_ptr_write(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
             if !place_has_raw_deref(body, lhs) {
                 return false;
             }
-            match trace_source_arg(tcx, body, lhs.local, &mut HashSet::new(), 3) {
+            match trace_source_arg(
+                tcx,
+                body,
+                lhs.local,
+                &mut HashSet::new(),
+                crate::limit::AUTO_TRAIT_SOURCE_DEPTH,
+            ) {
                 Some(0) => true,
                 Some(_) => false,
                 None => !points_to_local_storage(body, lhs.local, &mut HashSet::new()),

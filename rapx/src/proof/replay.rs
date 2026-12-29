@@ -8,7 +8,7 @@ use super::cache::PropertyCache;
 
 use crate::compat::FxHashMap;
 use crate::contract::Property;
-use crate::limit::{VM_CACHE_MAX_ENTRIES, VM_PREFIX_STRIDE};
+use crate::limit::{TargetTimeBudget, VM_CACHE_MAX_ENTRIES, VM_PREFIX_STRIDE};
 use crate::vm::{
     VmExecutor,
     outcome::ExecutionOutcome,
@@ -27,6 +27,7 @@ pub(crate) struct ProofGoal<'tcx> {
 
 /// Symbolic states shared by properties that retain the same MIR and entry facts.
 pub(crate) struct VmCache<'tcx> {
+    pub(crate) budget: TargetTimeBudget,
     session: VmSession<'tcx>,
     /// Shared prefixes with node IDs and VM states, keyed by parent node and next MIR chunk.
     prefixes: PrefixStateCache<'tcx>,
@@ -61,7 +62,17 @@ impl<'tcx> CachedGoal<'tcx> {
 
 impl<'tcx> VmCache<'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, target: DefId, body: Option<&'tcx Body<'tcx>>) -> Self {
+        Self::with_budget(tcx, target, body, TargetTimeBudget::new(0))
+    }
+
+    pub(crate) fn with_budget(
+        tcx: TyCtxt<'tcx>,
+        target: DefId,
+        body: Option<&'tcx Body<'tcx>>,
+        budget: TargetTimeBudget,
+    ) -> Self {
         Self {
+            budget,
             session: VmSession::new(tcx, target, body, ExecutionPolicy::PROOF),
             prefixes: PrefixStateCache::new(),
             states: FxHashMap::default(),
@@ -69,10 +80,18 @@ impl<'tcx> VmCache<'tcx> {
     }
 
     pub(crate) fn states_for(&mut self, goal: ProofGoal<'tcx>) -> &CachedGoal<'tcx> {
+        let budget = self.budget;
         self.states_for_with(
             goal,
             |_, ends| ends,
-            |states, items| VmExecutor::execute_items(states, items, CleanupPolicy::NormalOnly),
+            |states, items| {
+                VmExecutor::execute_items_with_budget(
+                    states,
+                    items,
+                    CleanupPolicy::NormalOnly,
+                    Some(budget),
+                )
+            },
         )
     }
 

@@ -1,5 +1,6 @@
 //! Preserve a live shared slice when every operation retains its typed storage.
 
+use crate::analysis::dataflow::bindings::binding_is_live;
 use crate::contract::MirBase as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -19,7 +20,6 @@ use crate::{
     },
     verify::{
         checkpoint::CheckpointLocation,
-        loops::contract::binding_is_live,
         report::{CheckResult, ExitKind, Obligation, PropertyCheckResult},
         target::FunctionTarget,
     },

@@ -12,12 +12,11 @@ use rustc_middle::{
 use crate::{
     analysis::path::graph::PathGraph,
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
-    verify::checkpoint::{Checkpoint, CheckpointKind},
 };
 
 use super::{
     LoopRegion,
-    proof::scalar::{private_operand, private_rvalue, scalar_storage_is_private},
+    induction::scalar::{private_operand, private_rvalue, scalar_storage_is_private},
     scalar_place, scalar_value, stable_buffer_bindings,
 };
 
@@ -27,16 +26,18 @@ pub(super) fn checkpoint_writes<'tcx>(
     graph: &PathGraph<'tcx>,
     region: &LoopRegion,
     prefix: &FxHashMap<usize, FxHashSet<usize>>,
-    operation: &Checkpoint<'tcx>,
+    operation: super::LoopOperation<'_, 'tcx>,
     range_item: Option<Local>,
 ) -> Option<Vec<Local>> {
     let body = graph.cfg.body();
-    let [slice, index] = operation.args.as_slice() else {
+    let [slice, index] = operation.args else {
         return None;
     };
-    let endpoint = &body.basic_blocks[operation.block];
-    let statements = endpoint.statements.get(..operation.stmt_index)?;
-    if operation.kind != CheckpointKind::UnsafeCall
+    let endpoint = &body.basic_blocks[operation.location.block];
+    let statements = endpoint
+        .statements
+        .get(..operation.location.statement_index)?;
+    if !operation.is_call
         || !(stable_shared_slice_argument(body, statements, slice).is_some()
             || range_item.is_some() && array_to_slice(body, statements, slice))
         || index.ty(&body.local_decls, graph.tcx()) != graph.tcx().types.usize
@@ -47,7 +48,7 @@ pub(super) fn checkpoint_writes<'tcx>(
     for &block in prefix.keys() {
         let block = BasicBlock::from_usize(block);
         let data = &body.basic_blocks[block];
-        let at_checkpoint = block == operation.block;
+        let at_checkpoint = block == operation.location.block;
         let statements = if at_checkpoint {
             statements
         } else {

@@ -25,6 +25,7 @@ use crate::def_ids::{
     lang_api::{self, LangItem},
     type_ids,
 };
+use crate::limit::MAX_EXPANDED_INDEX_PREFIX;
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 
@@ -39,8 +40,6 @@ impl slice::SliceLogic for VmExecutor<'_> {
         condition.ite(yes, no)
     }
 }
-
-const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
 
 /// An opaque index is identified by its slot in an immutable array. Do not
 /// infer a particular range representation or equality of different slots.
@@ -90,14 +89,6 @@ impl IndexArray<'_> {
 }
 
 impl<'tcx> VmExecutor<'tcx> {
-    pub(crate) fn is_core_align_to(&self, callee: DefId) -> bool {
-        if self.tcx.crate_name(callee.krate).as_str() != "core" {
-            return false;
-        }
-        let name = self.tcx.def_path_str(callee);
-        name.ends_with("::align_to") || name.ends_with("::align_to_mut")
-    }
-
     /// Core's align_to partitions a bounded input; its output slices share that storage.
     pub(crate) fn record_align_to_result_spans(
         &mut self,
@@ -105,7 +96,7 @@ impl<'tcx> VmExecutor<'tcx> {
         source: &VmValue<'tcx>,
         destination: Local,
     ) {
-        if !self.is_core_align_to(callee) {
+        if !crate::def_ids::other_api::is_slice_align_to(self.tcx, callee) {
             return;
         }
         let Some(source_id) = source.provenance_alloc_id() else {

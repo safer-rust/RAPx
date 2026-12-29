@@ -289,7 +289,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if crate::limit::verify_budget_expired() {
                 return None;
             }
-            if explored >= 128 || !visited.insert(block) {
+            if explored >= crate::limit::CONTRACT_RETURN_VISITS || !visited.insert(block) {
                 return None;
             }
             explored += 1;
@@ -1103,7 +1103,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if crate::limit::verify_budget_expired() {
                 break;
             }
-            if explored >= 512 || !visited.insert(block) {
+            if explored >= crate::limit::UNINIT_WITNESS_VISITS || !visited.insert(block) {
                 continue;
             }
             explored += 1;

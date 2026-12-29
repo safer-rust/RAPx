@@ -152,8 +152,14 @@ pub fn transfer_call<'tcx>(state: &mut AliasDomain, ret: Place<'tcx>, place_info
 /// If lv and rv are aliased, ensure all their corresponding fields are also aliased
 pub fn sync_fields(state: &mut AliasDomain, lv: &PlaceId, rv: &PlaceId, place_info: &PlaceInfo) {
     // Recursively sync fields up to a reasonable depth
-    const MAX_SYNC_DEPTH: usize = 3;
-    sync_fields_recursive(state, lv, rv, place_info, 0, MAX_SYNC_DEPTH);
+    sync_fields_recursive(
+        state,
+        lv,
+        rv,
+        place_info,
+        0,
+        crate::limit::MFP_FIELD_SYNC_DEPTH,
+    );
 }
 
 /// Recursive helper for field synchronization

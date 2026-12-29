@@ -19,6 +19,10 @@ mod entry_facts;
 pub(crate) use call_index::EntryBodies;
 
 use crate::compat::MirTerminatorExt as _;
+use crate::proof::loops::{
+    LoopCheckpoint, LoopOperation, LoopPlan, LoopProofMode, LoopProofStatuses, exact_ranges,
+    prove_in_context, prove_loop_contracts,
+};
 use itertools::Itertools;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -44,11 +48,20 @@ use crate::solver::with_solver_context;
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
-    loops::contract::{
-        LoopPlan, LoopProofMode, LoopProofStatuses, exact_ranges, prove_in_context,
-        prove_loop_contracts,
-    },
 };
+
+impl<'a, 'tcx> From<&'a Checkpoint<'tcx>> for LoopOperation<'a, 'tcx> {
+    fn from(cp: &'a Checkpoint<'tcx>) -> Self {
+        Self {
+            location: rustc_middle::mir::Location {
+                block: cp.block,
+                statement_index: cp.stmt_index,
+            },
+            is_call: cp.kind == super::checkpoint::CheckpointKind::UnsafeCall,
+            args: &cp.args,
+        }
+    }
+}
 
 /// Instantiated MIR bodies for direct generic callees.
 pub(crate) type CalleeBodies<'tcx> = FxHashMap<DefId, &'tcx Body<'tcx>>;
@@ -161,7 +174,7 @@ impl<'tcx> PathInliner<'tcx> {
         terminal_target: Option<usize>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,
-        loop_checkpoint: Option<(&Checkpoint<'tcx>, super::loops::contract::LoopCheckpoint)>,
+        loop_checkpoint: Option<(&Checkpoint<'tcx>, LoopCheckpoint)>,
     ) -> (
         PathTree,
         CalleeBodies<'tcx>,
@@ -169,12 +182,7 @@ impl<'tcx> PathInliner<'tcx> {
         LoopPlan<'tcx>,
     ) {
         let borrow_target = loop_checkpoint
-            .filter(|(_, kind)| {
-                matches!(
-                    kind,
-                    super::loops::contract::LoopCheckpoint::ReferenceArrayBorrow
-                )
-            })
+            .filter(|(_, kind)| matches!(kind, LoopCheckpoint::ReferenceArrayBorrow))
             .map(|(checkpoint, _)| checkpoint.block.as_usize());
         let automatic = matches!(self.config.postfix_repeat, PostfixRepeat::Auto);
         let (graph, mut plan) = automatic
@@ -185,7 +193,7 @@ impl<'tcx> PathInliner<'tcx> {
                         annotations,
                         proofs,
                         terminal_target.or(borrow_target)?,
-                        loop_checkpoint,
+                        loop_checkpoint.map(|(cp, kind)| (LoopOperation::from(cp), kind)),
                     )
                 })
             })

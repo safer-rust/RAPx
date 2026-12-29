@@ -55,7 +55,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 /// Use the same induction as standalone verification, starting in the
 /// callee frame of each feasible caller state. Only numeric invariants
 /// are exported. This proof cannot remove any memory operations.
-pub(in crate::verify) fn prove_in_context<'tcx>(
+pub(crate) fn prove_in_context<'tcx>(
     graph: &PathGraph<'tcx>,
     annotations: &LoopAnnotations<'tcx>,
     incoming: &[VmExecutor<'tcx>],

@@ -15,8 +15,8 @@ use crate::{
         ContractKind, ContractPlace, PlaceBase, loop_annotations::local_init_array,
         type_invariants::get_type_invariants_from_json,
     },
+    proof::loops::{ReferenceArrayReturn, binding_is_live},
     util::mir_utils,
-    verify::loops::contract::{ReferenceArrayReturn, binding_is_live},
     vm::{
         RelevantItem,
         liveness::{fn_return_ty, region_outlives},
@@ -585,7 +585,7 @@ fn initialized_array_return_block(
 }
 
 /// The certified private array and iterator are the only indirect writes.
-pub(in crate::verify) fn preserves_source_storage<'tcx>(
+pub(crate) fn preserves_source_storage<'tcx>(
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
     def_id: rustc_hir::def_id::DefId,
     body: &Body<'tcx>,

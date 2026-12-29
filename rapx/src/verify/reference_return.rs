@@ -1,5 +1,9 @@
 //! Forward a proved reference array through an enum return value.
 
+use crate::analysis::dataflow::bindings::binding_is_live;
+use crate::proof::loops::{
+    LoopProofMode, ReferenceArrayReturn, preserves_source_storage, prove_loop_contracts,
+};
 use itertools::Itertools;
 use rustc_abi::VariantIdx;
 use rustc_middle::{
@@ -25,13 +29,7 @@ use crate::{
     limit::{TargetTimeBudget, Z3_TIMEOUT_MS},
     solver::with_solver_context,
     util::mir_utils,
-    verify::{
-        loops::contract::{
-            LoopProofMode, ReferenceArrayReturn, binding_is_live, preserves_source_storage,
-            prove_loop_contracts,
-        },
-        target::FunctionTarget,
-    },
+    verify::target::FunctionTarget,
     vm::liveness::{fn_arg_ty, fn_return_ty, region_outlives},
 };
 

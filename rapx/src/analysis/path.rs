@@ -1,5 +1,6 @@
 pub mod default;
 pub mod graph;
+pub(crate) mod loops;
 mod tree;
 
 pub use tree::{CallArg, CallBinding, PathNode, PathTree, PathTreeIter};

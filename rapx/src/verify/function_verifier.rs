@@ -3,6 +3,7 @@
 //! Extract paths, slice retained MIR, and check checkpoints, invariants, and postconditions.
 
 use crate::contract::MirBase as _;
+use crate::proof::loops::{LoopCheckpoint, LoopProofStatuses};
 use crate::solver::with_solver_context;
 use crate::verify::replay::VmCache;
 
@@ -34,7 +35,6 @@ use super::{
     TargetTimeBudget,
     checkpoint::{Checkpoint, CheckpointKind, CheckpointLocation},
     config::{PostfixRepeat, VerifyConfig},
-    loops::contract::{LoopCheckpoint, LoopProofStatuses},
     path::PathInliner,
     report::{
         CheckResult, ExitKind, Obligation, PropertyCheckResult, UnknownReason, VerificationLimits,

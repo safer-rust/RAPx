@@ -7,6 +7,7 @@ pub(crate) mod alias;
 pub(crate) mod auto_trait;
 pub(crate) mod cache;
 pub(crate) mod checker;
+pub(crate) mod loops;
 pub(crate) mod query;
 pub(crate) mod replay;
 pub(crate) mod result;

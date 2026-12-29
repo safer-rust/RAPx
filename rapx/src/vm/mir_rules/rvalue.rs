@@ -601,7 +601,7 @@ pub(in crate::vm) fn pointer_free_bits<'tcx>(
     ty: Ty<'tcx>,
     depth: usize,
 ) -> bool {
-    if depth > 8 {
+    if depth > crate::limit::POINTER_FREE_DEPTH {
         return false;
     }
     match ty.kind_ref() {

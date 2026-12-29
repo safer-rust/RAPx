@@ -4,32 +4,32 @@
 //! These conditions are useful only together with a proof of every raw
 //! borrow and offset at an arbitrary iteration.
 
-use super::proof::scalar::{private_operand, scalar_storage_is_private};
+use super::induction::scalar::{private_operand, scalar_storage_is_private};
 use super::slice_origins::{SliceOrigins, is_mut_slice};
 use super::{
     LoopAnnotationKind, LoopAnnotations, LoopContractStep, LoopPlan, LoopProofStatuses,
-    LoopProofTarget, LoopRegion, LoopStepEffect, PathGraph, PropertyKind, binding_is_live,
-    numeric_fact, scalar_value, slice_bounds, supported_facts,
+    LoopProofTarget, LoopRegion, LoopStepEffect, PathGraph, binding_is_live, numeric_fact,
+    scalar_value, slice_bounds, supported_facts,
 };
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
-use crate::contract::type_invariants::build_type_invariants_for_fn_params;
 use crate::def_ids::{diagnostic_api, lang_api, other_api};
-use crate::verify::{checkpoint::CheckpointKind, target::FunctionTarget};
 use rustc_middle::mir::{AggregateKind, CastKind};
 use rustc_middle::{
     mir::{BasicBlock, ProjectionElem, Rvalue, StatementKind, TerminatorKind},
     ty::{Mutability, TyKind},
 };
 
-pub(super) fn prove_accesses<'tcx>(
+pub(crate) fn prove_accesses<'tcx>(
     graph: &PathGraph<'tcx>,
-    target: &FunctionTarget<'tcx>,
+    annotations: &LoopAnnotations<'tcx>,
     header: BasicBlock,
+    mut offsets: FxHashSet<BasicBlock>,
+    mut borrows: FxHashSet<(BasicBlock, usize)>,
 ) -> Option<()> {
     let body = graph.cfg.body();
     let tcx = graph.tcx();
     let region = LoopRegion::new(graph, header)?;
-    let clauses = target.loop_annotations.get(&header)?;
+    let clauses = annotations.get(&header)?;
     if !clauses.iter().all(|c| {
         c.site.name == LoopAnnotationKind::Invariant
             && c.properties.iter().all(|p| numeric_fact(graph, p))
@@ -49,46 +49,12 @@ pub(super) fn prove_accesses<'tcx>(
     {
         return None;
     }
-    // An element's old value cannot be used as an entry assumption on
-    // later visits. Restrict this plan to the built-in type obligations.
-    let builtins = build_type_invariants_for_fn_params(tcx, target.def_id, target.body);
-    if target
-        .caller_requires
+    if offsets
         .iter()
-        .chain(&target.invariants)
-        .any(|p| !builtins.contains(p))
+        .chain(borrows.iter().map(|(block, _)| block))
+        .any(|block| *block == header || !region.blocks.contains(&block.as_usize()))
     {
         return None;
-    }
-    let mut offsets = FxHashSet::default();
-    let mut borrows = FxHashSet::default();
-    for cp in target.all_checkpoints() {
-        if !region.blocks.contains(&cp.block.as_usize()) || cp.block == header {
-            return None;
-        }
-        let props = target.properties_for_callsite(cp);
-        match cp.kind {
-            CheckpointKind::UnsafeCall if matches!(props, [p] if p.kind()==Some(PropertyKind::InBound)) =>
-            {
-                offsets.insert(cp.block);
-            }
-            CheckpointKind::RawPtrDeref
-                if cp.is_mut_ref
-                    && [
-                        PropertyKind::InBound,
-                        PropertyKind::Alias,
-                        PropertyKind::Init,
-                        PropertyKind::Align,
-                        PropertyKind::NonNull,
-                        PropertyKind::Allocated,
-                    ]
-                    .iter()
-                    .all(|kind| props.iter().any(|p| p.kind() == Some(*kind))) =>
-            {
-                borrows.insert((cp.block, cp.stmt_index));
-            }
-            _ => return None,
-        }
     }
     if offsets.is_empty() || borrows.is_empty() {
         return None;
@@ -270,7 +236,7 @@ impl<'tcx> LoopPlan<'tcx> {
     /// Replay entry, then one arbitrary iteration. Only remove edges back
     /// to the header. Keep the loop guard, all normal exits, cleanup paths,
     /// and continuations used by the alias checker.
-    pub(in crate::verify) fn slice_iteration(
+    pub(crate) fn slice_iteration(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,

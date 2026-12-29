@@ -482,6 +482,18 @@ pub(crate) fn is_slice_split_at_mut(tcx: TyCtxt<'_>, id: DefId) -> bool {
     is_slice_method(tcx, id, "split_at_mut")
 }
 
+pub(crate) fn is_non_null_from<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, result: Ty<'tcx>) -> bool {
+    result
+        .ty_adt_def()
+        .is_some_and(|adt| type_ids::is_std_nonnull(adt.did()))
+        && tcx.crate_name(id.krate).as_str() == "core"
+        && diagnostic_api::is_from(tcx, id)
+}
+
+pub(crate) fn is_slice_align_to(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    is_slice_method(tcx, id, "align_to") || is_slice_method(tcx, id, "align_to_mut")
+}
+
 pub(crate) fn is_slice_len(tcx: TyCtxt<'_>, did: DefId) -> bool {
     is_slice_method(tcx, did, "len")
 }

@@ -7,7 +7,7 @@ mod exchange;
 mod references;
 
 pub(super) use exchange::{exchange_has_entry_fact, prove_memory};
-pub(in crate::verify) use references::preserves_source_storage;
+pub(crate) use references::preserves_source_storage;
 
 use itertools::Itertools;
 use rustc_middle::{
@@ -25,12 +25,12 @@ use crate::{
     compat::{FxHashSet, MirTerminatorExt as _},
     contract::{ContractExpr, Property, PropertyArg, PropertyKind},
     def_ids::lang_api::{self, LangItem},
+    proof::result::CheckResult,
     proof::{
         cache::PropertyCache,
         query::{PredicateProof, prove_predicate},
         replay::ProofGoal,
     },
-    verify::report::CheckResult,
     vm::{LoopProofTarget, VmExecutor, state::VmValue},
 };
 

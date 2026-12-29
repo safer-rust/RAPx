@@ -1809,7 +1809,7 @@ impl<'g, 'tcx> PathEnumerator<'g, 'tcx> {
             self.path_count >= limit
         } else {
             self.covered_prefixes.len() >= limit.saturating_mul(self.coverage_targets.len())
-                || self.path_count >= limit.saturating_mul(128)
+                || self.path_count >= limit.saturating_mul(crate::limit::COVERAGE_PATH_MULTIPLIER)
         }
     }
 

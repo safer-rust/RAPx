@@ -1,11 +1,18 @@
 //! Identify mutable slice arguments through unique MIR definitions.
 //! A view and an indexed element have different effects. Keep their
 //! provenance separate from the proof of bounds and aliasing.
-use super::{
-    Body, BorrowKind, FxHashMap, FxHashSet, Local, Mutability, Operand, PathGraph, ProjectionElem,
-    Rvalue, StatementKind, TerminatorKind, TyKind, other_api,
-};
 use crate::compat::MirTerminatorExt as _;
+use crate::{
+    analysis::path::graph::PathGraph,
+    compat::{FxHashMap, FxHashSet},
+    def_ids::other_api,
+};
+use rustc_middle::{
+    mir::{
+        Body, BorrowKind, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
+    },
+    ty::{Mutability, TyKind},
+};
 
 use rustc_middle::mir::AggregateKind;
 
@@ -18,16 +25,16 @@ enum Origin {
 }
 
 #[derive(Default)]
-pub(super) struct SliceOrigins(FxHashMap<Local, Option<Origin>>);
+pub(crate) struct SliceOrigins(FxHashMap<Local, Option<Origin>>);
 
-pub(super) fn is_mut_slice(body: &Body<'_>, local: Local) -> bool {
+pub(crate) fn is_mut_slice(body: &Body<'_>, local: Local) -> bool {
     matches!(body.local_decls[local].ty.kind(), TyKind::Ref(_, ty, Mutability::Mut) if matches!(ty.kind(), TyKind::Slice(_)))
 }
 
 impl SliceOrigins {
     /// Track only unique definitions. Taking the address of a binding can
     /// introduce an indirect definition, so exclude that binding as well.
-    pub(super) fn collect(graph: &PathGraph<'_>) -> Option<Self> {
+    pub(crate) fn collect(graph: &PathGraph<'_>) -> Option<Self> {
         let mut definitions = FxHashMap::default();
         let mut define = |local, origin| {
             definitions
@@ -98,7 +105,7 @@ impl SliceOrigins {
         Some(Self(definitions))
     }
 
-    pub(super) fn tuple(&self, local: Local) -> Option<&[Local]> {
+    pub(crate) fn tuple(&self, local: Local) -> Option<&[Local]> {
         match self.0.get(&local)?.as_ref()? {
             Origin::Tuple(fields) if !fields.is_empty() => Some(fields),
             _ => None,
@@ -107,7 +114,7 @@ impl SliceOrigins {
 
     /// The caller checks the raw dereference against its checkpoint and
     /// traces the pointer back to a stable slice base.
-    pub(super) fn borrowed_pointer(&self, body: &Body<'_>, mut local: Local) -> Option<Local> {
+    pub(crate) fn borrowed_pointer(&self, body: &Body<'_>, mut local: Local) -> Option<Local> {
         let mut seen = FxHashSet::default();
         while seen.insert(local)
             && matches!(
@@ -128,11 +135,11 @@ impl SliceOrigins {
 
     /// A checked index yields a valid element on the normal path. Either
     /// split half is a view of its input regardless of the split point.
-    pub(super) fn indexed_input(&self, body: &Body<'_>, local: Local) -> Option<Local> {
+    pub(crate) fn indexed_input(&self, body: &Body<'_>, local: Local) -> Option<Local> {
         self.input(body, local, true)
     }
 
-    pub(super) fn direct_input(&self, body: &Body<'_>, local: Local) -> Option<Local> {
+    pub(crate) fn direct_input(&self, body: &Body<'_>, local: Local) -> Option<Local> {
         self.input(body, local, false)
     }
 

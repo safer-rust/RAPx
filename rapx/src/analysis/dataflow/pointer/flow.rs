@@ -7,7 +7,10 @@ use std::collections::HashSet;
 
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
-    mir::{BinOp, Body, CastKind, Local, Rvalue, StatementKind, TerminatorKind},
+    mir::{
+        BinOp, Body, CastKind, Local, Operand, ProjectionElem, Rvalue, StatementKind,
+        TerminatorKind,
+    },
     ty::{TyCtxt, TyKind},
 };
 
@@ -28,7 +31,13 @@ pub(crate) fn return_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize>
     if !matches!(body.local_decls[result].ty.kind(), TyKind::RawPtr(..)) {
         return None;
     }
-    trace_source_arg(tcx, body, result, &mut HashSet::new(), 5)
+    trace_source_arg(
+        tcx,
+        body,
+        result,
+        &mut HashSet::new(),
+        crate::limit::POINTER_SOURCE_DEPTH,
+    )
 }
 
 /// Identify an unchanged raw-pointer argument returned by copies or pointer
@@ -78,7 +87,13 @@ pub(crate) fn return_reference_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Opt
     if !matches!(body.local_decls[result].ty.kind(), TyKind::Ref(..)) {
         return None;
     }
-    trace_source_arg(tcx, body, result, &mut HashSet::new(), 5)
+    trace_source_arg(
+        tcx,
+        body,
+        result,
+        &mut HashSet::new(),
+        crate::limit::POINTER_SOURCE_DEPTH,
+    )
 }
 
 /// Mutability of a reference returned from a standard `NonNull<T>` receiver.
@@ -128,7 +143,7 @@ pub(crate) fn is_nonnull_view(tcx: TyCtxt<'_>, callee: DefId) -> bool {
     let is_nonnull = |ty: rustc_middle::ty::Ty<'_>| matches!(ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did()));
     is_nonnull(*input)
         && is_nonnull(output)
-        && return_source_arg_with_depth(tcx, callee, 5) == Some(0)
+        && return_source_arg_with_depth(tcx, callee, crate::limit::POINTER_SOURCE_DEPTH) == Some(0)
 }
 
 /// Trace a returned reference to interior mutable storage back to its input.
@@ -141,10 +156,16 @@ pub(crate) fn interior_mutable_borrow_source_arg(tcx: TyCtxt<'_>, callee: DefId)
     let TyKind::Ref(_, pointee, _) = body.local_decls[result].ty.kind_ref() else {
         return None;
     };
-    if !contains_unsafe_cell(tcx, *pointee, 4) {
+    if !contains_unsafe_cell(tcx, *pointee, crate::limit::UNSAFE_CELL_DEPTH) {
         return None;
     }
-    trace_source_arg(tcx, body, result, &mut HashSet::new(), 5)
+    trace_source_arg(
+        tcx,
+        body,
+        result,
+        &mut HashSet::new(),
+        crate::limit::POINTER_SOURCE_DEPTH,
+    )
 }
 
 fn contains_unsafe_cell<'tcx>(
@@ -182,86 +203,36 @@ pub(crate) fn trace_source_arg<'tcx>(
     if index > 0 && index <= body.arg_count {
         return Some(index - 1);
     }
-    let mut source = None;
-    for data in body.basic_blocks.iter() {
-        for stmt in &data.statements {
-            let StatementKind::Assign(assign) = &stmt.kind else {
-                continue;
-            };
-            let (dest, value) = &**assign;
-            if dest.local != local || !dest.projection.is_empty() {
-                continue;
-            }
-            let candidate = match value {
-                Rvalue::Use(operand, _) => {
-                    mir_utils::operand_mir_place(operand).and_then(|place| {
-                        trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-                    })
+    let follow = |local| trace_source_arg(tcx, body, local, &mut seen.clone(), depth);
+    unique_source(
+        body,
+        local,
+        depth,
+        |value| {
+            let operand = match value {
+                Rvalue::Use(op, _) | Rvalue::Cast(CastKind::BoxDerefTransmute, op, _) => op,
+                Rvalue::Cast(_, op, _) => {
+                    let place = mir_utils::operand_mir_place(op)?;
+                    mir_utils::pointee_ty(place.ty(body, tcx).ty)?;
+                    return follow(place.local);
                 }
-                Rvalue::Cast(CastKind::BoxDerefTransmute, operand, _) => {
-                    mir_utils::operand_mir_place(operand).and_then(|place| {
-                        trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-                    })
-                }
-                Rvalue::Cast(_, operand, _) => mir_utils::operand_mir_place(operand)
-                    .filter(|place| mir_utils::pointee_ty(place.ty(body, tcx).ty).is_some())
-                    .and_then(|place| {
-                        trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-                    }),
-                Rvalue::BinaryOp(BinOp::Offset, operands) => {
-                    mir_utils::operand_mir_place(&operands.0).and_then(|place| {
-                        trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-                    })
-                }
-                Rvalue::RawPtr(_, place) | Rvalue::Ref(_, _, place) => {
-                    trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-                }
+                Rvalue::BinaryOp(BinOp::Offset, operands) => &operands.0,
+                Rvalue::RawPtr(_, place) | Rvalue::Ref(_, _, place) => return follow(place.local),
                 Rvalue::Aggregate(kind, operands)
                     if matches!(&**kind, rustc_middle::mir::AggregateKind::RawPtr(..)) =>
                 {
-                    operands
-                        .iter()
-                        .next()
-                        .and_then(mir_utils::operand_mir_place)
-                        .and_then(|place| {
-                            trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-                        })
+                    operands.iter().next()?
                 }
-                _ => None,
-            }?;
-            if source.is_some_and(|old| old != candidate) {
-                return None;
-            }
-            source = Some(candidate);
-        }
-    }
-    if depth > 0 {
-        for data in body.basic_blocks.iter() {
-            let TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                ..
-            } = &data.rapx_terminator().kind
-            else {
-                continue;
+                _ => return None,
             };
-            if destination.local != local || !destination.projection.is_empty() {
-                continue;
-            }
+            follow(mir_utils::operand_mir_place(operand)?.local)
+        },
+        |func, args| {
             let callee = mir_utils::dep_callee_def_id(func)?;
-            let arg_index = return_source_arg_with_depth(tcx, callee, depth - 1)?;
-            let arg = args.get(arg_index)?;
-            let candidate = mir_utils::operand_mir_place(&arg.node).and_then(|place| {
-                trace_source_arg(tcx, body, place.local, &mut seen.clone(), depth)
-            })?;
-            if source.is_some_and(|old| old != candidate) {
-                return None;
-            }
-            source = Some(candidate);
-        }
-    }
-    source
+            let index = return_source_arg_with_depth(tcx, callee, depth - 1)?;
+            follow(mir_utils::operand_mir_place(&args.get(index)?.node)?.local)
+        },
+    )
 }
 
 fn return_source_arg_with_depth(tcx: TyCtxt<'_>, callee: DefId, depth: usize) -> Option<usize> {
@@ -271,4 +242,129 @@ fn return_source_arg_with_depth(tcx: TyCtxt<'_>, callee: DefId, depth: usize) ->
     let body = tcx.optimized_mir(callee);
     let result = rustc_middle::mir::RETURN_PLACE;
     trace_source_arg(tcx, body, result, &mut HashSet::new(), depth)
+}
+
+pub(super) fn trace_returned_ref<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    local: Local,
+    seen: &mut HashSet<Local>,
+    depth: usize,
+) -> Option<usize> {
+    if !seen.insert(local) {
+        return None;
+    }
+    let index = local.as_usize();
+    if index > 0
+        && index <= body.arg_count
+        && matches!(body.local_decls[local].ty.kind(), TyKind::Ref(..))
+    {
+        return Some(index - 1);
+    }
+    unique_source(
+        body,
+        local,
+        depth,
+        |value| match value {
+            Rvalue::Ref(_, _, place)
+                if place.projection.first() == Some(&ProjectionElem::Deref) =>
+            {
+                trace_source_arg(
+                    tcx,
+                    body,
+                    place.local,
+                    &mut HashSet::new(),
+                    crate::limit::REBORROW_SOURCE_DEPTH,
+                )
+                .or_else(|| {
+                    matches!(body.local_decls[place.local].ty.kind(), TyKind::Ref(..))
+                        .then(|| {
+                            trace_returned_ref(tcx, body, place.local, &mut seen.clone(), depth)
+                        })
+                        .flatten()
+                })
+            }
+            Rvalue::Use(operand, _) => operand_local(operand)
+                .and_then(|local| trace_returned_ref(tcx, body, local, &mut seen.clone(), depth)),
+            _ => None,
+        },
+        |func, args| {
+            let callee = mir_utils::dep_callee_def_id(func)?;
+            if !tcx.is_mir_available(callee) {
+                return None;
+            }
+            let callee_body = tcx.optimized_mir(callee);
+            let arg_index = trace_returned_ref(
+                tcx,
+                callee_body,
+                rustc_middle::mir::RETURN_PLACE,
+                &mut HashSet::new(),
+                depth - 1,
+            )?;
+            let arg_local = args
+                .get(arg_index)
+                .and_then(|arg| operand_local(&arg.node))?;
+            match body.local_decls[arg_local].ty.kind() {
+                TyKind::Ref(..) => {
+                    trace_returned_ref(tcx, body, arg_local, &mut seen.clone(), depth - 1)
+                }
+                TyKind::RawPtr(..) => {
+                    trace_source_arg(tcx, body, arg_local, &mut HashSet::new(), depth - 1)
+                }
+                _ => None,
+            }
+        },
+    )
+}
+
+pub(super) fn operand_local(operand: &Operand<'_>) -> Option<Local> {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
+            Some(place.local)
+        }
+        _ => None,
+    }
+}
+
+/// Merge only agreeing whole-local definitions. The two tracing policies
+/// differ in which projections, casts and reborrows preserve the source.
+fn unique_source<'tcx>(
+    body: &Body<'tcx>,
+    local: Local,
+    depth: usize,
+    assignment: impl Fn(&Rvalue<'tcx>) -> Option<usize>,
+    call: impl Fn(&Operand<'tcx>, &[crate::compat::Spanned<Operand<'tcx>>]) -> Option<usize>,
+) -> Option<usize> {
+    let mut source = None;
+    let mut merge = |candidate| {
+        if source
+            .replace(candidate)
+            .is_some_and(|old| old != candidate)
+        {
+            None
+        } else {
+            Some(())
+        }
+    };
+    for data in body.basic_blocks.iter() {
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind
+                && assign.0.as_local() == Some(local)
+            {
+                merge(assignment(&assign.1)?)?;
+            }
+        }
+        if depth > 0
+            && let TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } = &data.rapx_terminator().kind
+            && destination.as_local() == Some(local)
+        {
+            merge(call(func, args)?)?;
+        }
+    }
+    source
 }

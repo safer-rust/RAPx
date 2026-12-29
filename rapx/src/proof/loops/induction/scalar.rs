@@ -39,7 +39,7 @@ pub(super) fn items<'tcx>(
     )
 }
 
-pub(in crate::verify) fn replay<'tcx>(
+pub(crate) fn replay<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     body: &Body<'tcx>,
@@ -174,7 +174,7 @@ pub(in crate::verify) fn replay<'tcx>(
     Some(items)
 }
 
-pub(in crate::verify::loops::contract) fn private_operand<'tcx>(
+pub(in crate::proof::loops) fn private_operand<'tcx>(
     body: &Body<'tcx>,
     operand: &Operand<'tcx>,
 ) -> bool {
@@ -183,7 +183,7 @@ pub(in crate::verify::loops::contract) fn private_operand<'tcx>(
         .is_none_or(|place| scalar_place(body, &place))
 }
 
-pub(in crate::verify::loops::contract) fn scalar_storage_is_private(body: &Body<'_>) -> bool {
+pub(in crate::proof::loops) fn scalar_storage_is_private(body: &Body<'_>) -> bool {
     !body.basic_blocks.iter().any(|block| {
         block.statements.iter().any(|stmt| {
             matches!(&stmt.kind, StatementKind::Assign(assign)
@@ -193,7 +193,7 @@ pub(in crate::verify::loops::contract) fn scalar_storage_is_private(body: &Body<
     })
 }
 
-pub(in crate::verify::loops::contract) fn private_rvalue<'tcx>(
+pub(in crate::proof::loops) fn private_rvalue<'tcx>(
     body: &Body<'tcx>,
     value: &Rvalue<'tcx>,
     location: Location,

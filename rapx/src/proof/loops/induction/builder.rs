@@ -20,11 +20,6 @@ use crate::{
     },
     proof::result::CheckResult,
     util::mir_utils,
-    verify::{
-        checkpoint::CheckpointLocation,
-        report::{ExitKind, Obligation, PropertyCheckResult},
-        target::FunctionTarget,
-    },
     vm::{LoopProofTarget, SliceCursor, outcome::ExecutionStatus},
 };
 use rustc_middle::{
@@ -35,7 +30,7 @@ use rustc_middle::{
     ty::{Ty, TyCtxt, TyKind},
 };
 
-pub(super) struct BuilderReturn<'tcx> {
+pub(crate) struct BuilderReturn<'tcx> {
     endpoints: FxHashMap<usize, Ty<'tcx>>,
     pub header: BasicBlock,
     iter: Local,
@@ -662,9 +657,7 @@ pub(super) fn append_effect<'tcx>(
                         Leaked
                     }
                     Leaked
-                        if type_ids::is_std_nonnull(ty.ty_adt_def()?.did())
-                            && tcx.crate_name(callee.krate).as_str() == "core"
-                            && crate::def_ids::diagnostic_api::is_from(tcx, callee)
+                        if other_api::is_non_null_from(tcx, callee, ty)
                             && mir_utils::pointee_ty(ty)
                                 == mir_utils::pointee_ty(body.local_decls[src].ty) =>
                     {
@@ -689,11 +682,11 @@ pub(super) fn append_effect<'tcx>(
 /// Transport proved endpoint facts through the exhausted iterator's None edge.
 /// An empty global Vec iterator drops no elements and frees only its buffer.
 /// The builder proof establishes that every live endpoint is a separate Box.
-pub(super) fn direct_return<'tcx>(
+pub(crate) fn direct_return<'tcx>(
     graph: &PathGraph<'tcx>,
-    target: &FunctionTarget<'tcx>,
+    invariants: &[Property<'tcx>],
     proof: BuilderReturn<'tcx>,
-) -> Option<Vec<PropertyCheckResult<'tcx>>> {
+) -> Option<BasicBlock> {
     let BuilderReturn {
         endpoints,
         header,
@@ -789,35 +782,18 @@ pub(super) fn direct_return<'tcx>(
         return None;
     }
 
-    let return_result = |property| PropertyCheckResult {
-        checkpoint: CheckpointLocation {
-            caller: target.def_id,
-            block,
-        },
-        checkpoint_index: block.as_usize(),
-        obligation: Obligation::Exit(ExitKind::Invariant),
-        path_desc: format!("loop {header:?} exhausted, accumulator moved to return"),
-        property,
-        result: CheckResult::ProvedByRule,
-    };
-    let checked: Option<Vec<_>> = target
-        .invariants
-        .iter()
-        .map(|property| {
-            let Property::Atom(mut expected) = property.clone() else {
-                return None;
-            };
-            let PropertyArg::Expr(ContractExpr::Place(place)) = expected.args.first_mut()? else {
-                return None;
-            };
-            if place.base != PlaceBase::Return {
-                return None;
-            }
-            place.base = PlaceBase::Local(receiver.as_usize());
-            check_link_goals(&[Property::Atom(expected)], receiver, &endpoints)?;
-            Some(return_result(property.clone()))
-        })
-        .collect();
-    let checked = checked?;
-    (!checked.is_empty()).then_some(checked)
+    for property in invariants {
+        let Property::Atom(mut expected) = property.clone() else {
+            return None;
+        };
+        let PropertyArg::Expr(ContractExpr::Place(place)) = expected.args.first_mut()? else {
+            return None;
+        };
+        if place.base != PlaceBase::Return {
+            return None;
+        }
+        place.base = PlaceBase::Local(receiver.as_usize());
+        check_link_goals(&[Property::Atom(expected)], receiver, &endpoints)?;
+    }
+    (!invariants.is_empty()).then_some(block)
 }

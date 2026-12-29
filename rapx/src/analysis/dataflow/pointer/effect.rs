@@ -1,6 +1,8 @@
 //! Classify pointer-producing calls and trace their source arguments.
 
-use crate::analysis::dataflow::pointer_flow::trace_source_arg;
+use crate::analysis::dataflow::pointer_flow::{
+    operand_local, trace_returned_ref, trace_source_arg,
+};
 use crate::analysis::dataflow::{call_read, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
 use crate::contract::MirBase as _;
@@ -11,9 +13,7 @@ use crate::def_ids::type_ids;
 use crate::util::mir_utils;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{
-    Body, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
-};
+use rustc_middle::mir::{Body, Local, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty;
 use rustc_middle::ty::TyCtxt;
 use std::collections::HashSet;
@@ -89,7 +89,7 @@ pub(crate) fn raw_pointer_view_from_mir(
         body,
         rustc_middle::mir::RETURN_PLACE,
         &mut HashSet::new(),
-        5,
+        crate::limit::POINTER_SOURCE_DEPTH,
     )?;
     let inputs = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
     if !matches!(inputs.get(source_arg)?.kind(), ty::RawPtr(..)) {
@@ -105,8 +105,20 @@ pub(crate) fn pointer_result_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Optio
     let body = tcx.optimized_mir(callee);
     let result = rustc_middle::mir::RETURN_PLACE;
     match body.local_decls[result].ty.kind() {
-        ty::Ref(..) => trace_returned_ref(tcx, body, result, &mut HashSet::new(), 5),
-        ty::RawPtr(..) => trace_source_arg(tcx, body, result, &mut HashSet::new(), 5),
+        ty::Ref(..) => trace_returned_ref(
+            tcx,
+            body,
+            result,
+            &mut HashSet::new(),
+            crate::limit::POINTER_SOURCE_DEPTH,
+        ),
+        ty::RawPtr(..) => trace_source_arg(
+            tcx,
+            body,
+            result,
+            &mut HashSet::new(),
+            crate::limit::POINTER_SOURCE_DEPTH,
+        ),
         _ => None,
     }
 }
@@ -142,7 +154,7 @@ fn ownership_transfer_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize
             rustc_middle::mir::RETURN_PLACE,
             path,
             &mut HashSet::new(),
-            5,
+            crate::limit::POINTER_SOURCE_DEPTH,
         )?;
         if !matches!(inputs.get(candidate)?.kind(), ty::RawPtr(..)) {
             return None;
@@ -288,105 +300,4 @@ fn trace_owned_field<'tcx>(
         }
     }
     source
-}
-
-fn trace_returned_ref<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    local: Local,
-    seen: &mut HashSet<Local>,
-    depth: usize,
-) -> Option<usize> {
-    if !seen.insert(local) {
-        return None;
-    }
-    let index = local.as_usize();
-    if index > 0
-        && index <= body.arg_count
-        && matches!(body.local_decls[local].ty.kind(), ty::Ref(..))
-    {
-        return Some(index - 1);
-    }
-    let mut source = None;
-    for data in body.basic_blocks.iter() {
-        for stmt in &data.statements {
-            let StatementKind::Assign(assign) = &stmt.kind else {
-                continue;
-            };
-            let (dest, value) = &**assign;
-            if dest.local != local || !dest.projection.is_empty() {
-                continue;
-            }
-            let candidate = match value {
-                Rvalue::Ref(_, _, place)
-                    if place.projection.first() == Some(&ProjectionElem::Deref) =>
-                {
-                    trace_source_arg(tcx, body, place.local, &mut HashSet::new(), 4).or_else(|| {
-                        matches!(body.local_decls[place.local].ty.kind(), ty::Ref(..))
-                            .then(|| {
-                                trace_returned_ref(tcx, body, place.local, &mut seen.clone(), depth)
-                            })
-                            .flatten()
-                    })
-                }
-                Rvalue::Use(operand, _) => operand_local(operand).and_then(|local| {
-                    trace_returned_ref(tcx, body, local, &mut seen.clone(), depth)
-                }),
-                _ => None,
-            }?;
-            if source.is_some_and(|old| old != candidate) {
-                return None;
-            }
-            source = Some(candidate);
-        }
-        if depth > 0
-            && let TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                ..
-            } = &data.rapx_terminator().kind
-            && destination.local == local
-            && destination.projection.is_empty()
-        {
-            let callee = mir_utils::dep_callee_def_id(func)?;
-            if !tcx.is_mir_available(callee) {
-                return None;
-            }
-            let callee_body = tcx.optimized_mir(callee);
-            let arg_index = trace_returned_ref(
-                tcx,
-                callee_body,
-                rustc_middle::mir::RETURN_PLACE,
-                &mut HashSet::new(),
-                depth - 1,
-            )?;
-            let arg_local = args
-                .get(arg_index)
-                .and_then(|arg| operand_local(&arg.node))?;
-            let candidate = match body.local_decls[arg_local].ty.kind() {
-                ty::Ref(..) => {
-                    trace_returned_ref(tcx, body, arg_local, &mut seen.clone(), depth - 1)
-                }
-                ty::RawPtr(..) => {
-                    trace_source_arg(tcx, body, arg_local, &mut HashSet::new(), depth - 1)
-                }
-                _ => None,
-            }?;
-            if source.is_some_and(|old| old != candidate) {
-                return None;
-            }
-            source = Some(candidate);
-        }
-    }
-    source
-}
-
-fn operand_local(operand: &Operand<'_>) -> Option<Local> {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
-            Some(place.local)
-        }
-        _ => None,
-    }
 }

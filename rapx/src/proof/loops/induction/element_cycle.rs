@@ -170,7 +170,7 @@ fn replay<'tcx>(
 }
 
 impl<'tcx> LoopPlan<'tcx> {
-    pub(in crate::verify) fn element_cycle_exits(
+    pub(crate) fn element_cycle_exits(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,

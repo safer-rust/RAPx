@@ -1557,7 +1557,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             return;
         }
-        if depth >= 4 {
+        if depth >= crate::limit::OWNER_POINTER_DEPTH {
             return;
         }
         match ty.kind() {

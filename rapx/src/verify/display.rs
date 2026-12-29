@@ -529,3 +529,59 @@ pub(crate) fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>]) {
         }
     }
 }
+
+/// Shared by target inspection and trait verification.
+pub(super) fn emit_trait_contract(
+    tcx: TyCtxt<'_>,
+    target: &super::trait_ensurance::TraitEnsurance<'_>,
+    has_methods: bool,
+) -> Vec<DefId> {
+    if let Some(ty) = target.self_ty_def_id {
+        rap_info!("  impl for: {}", tcx.def_path_str(ty));
+    } else {
+        rap_info!("  impl: {}", tcx.def_path_str(target.impl_def_id));
+    }
+    let inherited = crate::contract::registry::inherited_snapshots(tcx, target.def_id);
+    if !has_methods && inherited.is_empty() {
+        rap_info!("  ensures: <none>");
+    } else {
+        rap_info!("  ensures (implementor must satisfy):");
+    }
+    inherited
+}
+
+pub(super) fn emit_snapshot(tcx: TyCtxt<'_>, method: DefId) {
+    rap_info!(
+        "    fn {}: return = mem(self)@fn_entry",
+        tcx.def_path_str(method)
+    );
+}
+
+pub(super) fn emit_trait_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: impl std::fmt::Display,
+    clauses: &[crate::contract::registry::EnsuresClause<'tcx>],
+    owner: Option<DefId>,
+    method: Option<DefId>,
+) {
+    rap_info!("    fn {name}:");
+    for clause in clauses {
+        let call = fmt_ensures_clause(tcx, clause, owner, method);
+        rap_info!("      - {call}");
+    }
+}
+
+impl VerificationSummary {
+    pub(super) fn emit_trait_result(&mut self, result: Result<(), &'static str>) {
+        match result {
+            Ok(()) => {
+                self.sound += 1;
+                rap_info!("      result: SOUND");
+            }
+            Err(reason) => {
+                self.unknown += 1;
+                rap_warn!("      result: UNKNOWN ({reason})");
+            }
+        }
+    }
+}

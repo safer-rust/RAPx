@@ -6,8 +6,12 @@ pub mod default;
 pub mod graph;
 pub mod query;
 
+pub(crate) mod bindings;
 pub(crate) mod call;
+pub(crate) mod loop_access;
+pub(crate) mod loop_sensitivity;
 mod pointer;
+pub(crate) mod slice_origins;
 pub(crate) use call::{read as call_read, summary as call_summary, write as call_write};
 pub(crate) use pointer::{
     copy as pointer_copy, effect as pointer_effect, flow as pointer_flow, offset as pointer_offset,

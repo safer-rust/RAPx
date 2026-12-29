@@ -346,7 +346,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let pending: FxHashSet<_> = self
                 .results
                 .iter()
-                .filter(|result| result.checkpoint.block == header && !result.result.is_proved())
+                .filter(|result| result.header == header && !result.result.is_proved())
                 .map(|result| result.property.clone())
                 .collect();
             if !pending
@@ -374,7 +374,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let mut proved = self.results.split_off(original_count);
             proved.retain(|result| result.result.is_proved());
             self.results.retain(|result| {
-                result.checkpoint.block != header
+                result.header != header
                     || !proved.iter().any(|proof| proof.property == result.property)
             });
             self.results.extend(proved);

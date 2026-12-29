@@ -17,7 +17,7 @@ struct Window {
 }
 
 impl<'tcx> LoopPlan<'tcx> {
-    pub(in crate::verify) fn window_exits(
+    pub(crate) fn window_exits(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
         proofs: &LoopProofStatuses,

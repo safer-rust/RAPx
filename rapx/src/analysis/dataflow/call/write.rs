@@ -228,7 +228,7 @@ fn callsite_write_args_rec<'tcx>(
     depth: usize,
     memo: &mut WriteMemo<'tcx>,
 ) -> Option<HashSet<usize>> {
-    if depth > 4 {
+    if depth > crate::limit::CALL_WRITE_DEPTH {
         return None;
     }
     let callee = WriteBody::resolve(tcx, caller, func, true)?;

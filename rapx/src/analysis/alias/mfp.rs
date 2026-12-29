@@ -164,7 +164,6 @@ impl<'tcx> RapxAnalysis for MfpAliasAnalyzer<'tcx> {
         let reachable_vec: Vec<DefId> = reachable_functions.iter().copied().collect();
 
         // Step 3: Fixpoint iteration
-        const MAX_ITERATIONS: usize = 10;
         let mut iteration = 0;
 
         loop {
@@ -220,8 +219,11 @@ impl<'tcx> RapxAnalysis for MfpAliasAnalyzer<'tcx> {
                 break;
             }
 
-            if iteration >= MAX_ITERATIONS {
-                rap_warn!("Reached maximum iterations ({}), stopping", MAX_ITERATIONS);
+            if iteration >= crate::limit::MFP_FIXPOINT_ROUNDS {
+                rap_warn!(
+                    "Reached maximum iterations ({}), stopping",
+                    crate::limit::MFP_FIXPOINT_ROUNDS
+                );
                 break;
             }
         }
