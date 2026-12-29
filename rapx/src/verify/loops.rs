@@ -2,7 +2,7 @@
 mod unrolling;
 use super::{
     checkpoint::{CheckpointKind, CheckpointLocation},
-    display::fmt_contract_call,
+    display::fmt_loop_contract,
     report::{CheckResult, ExitKind, LoopContract, Obligation, PropertyCheckResult, UnknownReason},
     target::FunctionTarget,
 };
@@ -65,7 +65,7 @@ pub(super) fn verify_loop_contracts<'tcx>(
         LoopProofMode::Reachable,
     );
     results.extend(proofs.into_iter().map(|check| {
-        let clause = fmt_contract_call(tcx, &check.property, None, Some(target.def_id));
+        let clause = fmt_loop_contract(tcx, target.def_id, &check.property);
         PropertyCheckResult {
             checkpoint: CheckpointLocation {
                 caller: target.def_id,

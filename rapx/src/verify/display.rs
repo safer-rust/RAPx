@@ -93,7 +93,7 @@ fn insert_bounds_into_path(path: &str, param_bounds: &FxHashMap<String, Vec<Stri
     result
 }
 
-// safety-tags 0.11.6 calls this internal obligation WriteAccess.
+// The internal WriteAccess kind is displayed as Writable.
 const WRITABLE: &str = "Writable";
 
 pub(super) fn fmt_checkpoint_property<'tcx>(
@@ -114,6 +114,49 @@ pub(crate) fn fmt_contract_call<'tcx>(
     fn_def_id: Option<DefId>,
 ) -> String {
     property.contract_call(&ReportNames(tcx, struct_def_id, fn_def_id))
+}
+
+/// Elide pointer defaults only in the displayed loop clause. An explicit
+/// non-unit count keeps its element type so the extent is unambiguous.
+pub(super) fn fmt_loop_contract<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    property: &Property<'tcx>,
+) -> String {
+    use crate::contract::{ContractExpr as E, PropertyArg as A, PropertyKind as K};
+    use crate::util::mir_utils;
+    use rustc_middle::mir::Local;
+
+    let body = tcx.optimized_mir(def_id);
+    let mut display = property.clone();
+    safety_tags::ir::map_atoms(&mut display, &mut |atom| {
+        // Loop binding expands ValidPtr directly, without compound origins.
+        if atom.kind == K::Size
+            && atom.origin.is_none()
+            && let [A::Ty(ty), A::Expr(E::Const(0))] = atom.args.as_slice()
+        {
+            atom.origin = Some(safety_tags::ir::ContractOrigin {
+                name: "ZST".into(),
+                args: vec![ty.to_string()],
+            });
+        }
+        if matches!(atom.kind, K::Allocated | K::InBound)
+            && matches!(atom.args.as_slice(), [_, A::Ty(_), A::Expr(E::Const(1))])
+        {
+            atom.args.pop();
+        }
+        if matches!(atom.kind, K::Align | K::Typed | K::Allocated | K::InBound)
+            && let [A::Expr(E::Place(place)), A::Ty(ty)] = atom.args.as_slice()
+            && let Some(base) = place.local_base()
+            && let Some(decl) = body.local_decls.get(Local::from_usize(base))
+            && let Some(fields) = place.plain_field_path()
+            && let Some(ptr) = mir_utils::projected_field_ty(tcx, decl.ty, &fields)
+            && mir_utils::pointee_ty(ptr) == Some(*ty)
+        {
+            atom.args.pop();
+        }
+    });
+    fmt_contract_call(tcx, &display, None, Some(def_id))
 }
 
 /// Render an `ensures` clause as `Q`, or `Q if P` when it is conditional.
