@@ -23,7 +23,7 @@ use rustc_middle::{
         StatementKind, TerminatorKind, UnwindAction,
         visit::{PlaceContext, Visitor},
     },
-    ty::{Mutability, TyKind},
+    ty::{Mutability, Ty, TyKind},
 };
 use z3::ast::Bool;
 
@@ -1921,6 +1921,28 @@ fn deref_field(place: &Place<'_>) -> Option<usize> {
 fn is_some_payload(place: &Place<'_>) -> bool {
     matches!(&place.projection[..], [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
         if v.as_usize() == 1 && i.as_usize() == 0)
+}
+
+/// Link induction covers a single node. Resolve an omitted allocation
+/// count from the tag definition, but never default an unknown expression.
+fn is_link_fact<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool {
+    use safety_tags::spec::AllocatedArgs;
+
+    match (fact.kind(), fact.args()) {
+        (Some(PropertyKind::Align | PropertyKind::Typed), [_, PropertyArg::Ty(t)]) => *t == node,
+        (Some(PropertyKind::Owning), [_]) => true,
+        (Some(PropertyKind::Allocated), _) => {
+            let Some(AllocatedArgs::Elements(args)) = AllocatedArgs::from_property(fact) else {
+                return false;
+            };
+            args.t == node
+                && match args.n {
+                    Some(n) => matches!(n, ContractExpr::Const(1)),
+                    None => args.n_default == 1,
+                }
+        }
+        _ => false,
+    }
 }
 
 /// Match only a direct field followed by the payload projection of Some.

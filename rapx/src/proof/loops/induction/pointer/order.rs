@@ -2,7 +2,7 @@
 //! and is only ever cleared or filled with a fresh allocation points forward in
 //! allocation time. Releasing its source cannot invalidate any later target.
 
-use super::super::{builder, entry_paths_to, field_bound, link_payload_field};
+use super::super::{builder, entry_paths_to, field_bound, is_link_fact, link_payload_field};
 use super::*;
 use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
 use crate::compat::FxHashMap;
@@ -459,25 +459,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let goal = goals.iter().find(|p| p.kind() == Some(kind))?;
             let place = goal.target_place()?;
             let source = copied_place_source(body, initial, place)?;
-            let args = goal.args().get(1..)?;
-            let valid_extent = match (kind, args) {
-                (PropertyKind::Align | PropertyKind::Typed, [PropertyArg::Ty(ty)]) => *ty == object,
-                (
-                    PropertyKind::Allocated,
-                    [
-                        PropertyArg::Ty(ty),
-                        PropertyArg::Expr(ContractExpr::Const(1)),
-                    ],
-                ) => *ty == object,
-                (PropertyKind::Owning, []) => true,
-                _ => false,
-            };
             let same = |p: &Property<'tcx>| {
                 p.contract_kind() == ContractKind::Precond
                     && p.kind() == Some(kind)
-                    && p.args().get(1..) == Some(args)
+                    && is_link_fact(p, object)
             };
-            if !valid_extent
+            if !is_link_fact(goal, object)
                 || !self.function_requires.iter().any(|p| {
                     same(p)
                         && p.target_place().is_some_and(|place| {

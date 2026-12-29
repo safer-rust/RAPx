@@ -1036,7 +1036,7 @@ fn copied_field_invariant<'tcx>(
 ) -> Option<()> {
     let body = graph.cfg.body();
     let tcx = graph.tcx();
-    let [PropertyArg::Expr(ContractExpr::Place(target)), args @ ..] = property.args() else {
+    let [PropertyArg::Expr(ContractExpr::Place(target)), ..] = property.args() else {
         return None;
     };
     let kind = property.kind()?;
@@ -1052,18 +1052,9 @@ fn copied_field_invariant<'tcx>(
     };
     let root = Local::from_usize(target.local_base()?);
     let node = super::builder::link_target(tcx, body.local_decls[root].ty)?;
-    match (kind, args) {
-        (PropertyKind::Align | PropertyKind::Typed, [PropertyArg::Ty(t)]) if *t == node => {}
-        (
-            PropertyKind::Allocated,
-            [
-                PropertyArg::Ty(t),
-                PropertyArg::Expr(ContractExpr::Const(1)),
-            ],
-        ) if *t == node => {}
-        (PropertyKind::Owning, []) => {}
-        // Alias must be checked at use, not inherited from the field.
-        _ => return None,
+    // Alias must be checked at use, not inherited from the field.
+    if !super::is_link_fact(property, node) {
+        return None;
     }
     let mut exposed = FxHashSet::default();
     let mut repeated = FxHashSet::default();
@@ -1186,7 +1177,7 @@ fn copied_field_invariant<'tcx>(
                     .any(|fact| {
                         fact.kind() == Some(kind)
                             && fact.contract_kind() == ContractKind::Precond
-                            && fact.args().get(1..) == Some(args)
+                            && super::is_link_fact(fact, node)
                             && fact
                                 .target_place()
                                 .is_some_and(|p| p.projections == field.projections)

@@ -6,11 +6,11 @@ use std::ptr::NonNull;
 use std::marker::PhantomData;
 
 #[rapx::invariant(Align(unwrap_if_some(prev), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(prev), Node, 1))]
+#[rapx::invariant(Allocated(unwrap_if_some(prev), Node))]
 #[rapx::invariant(Typed(unwrap_if_some(prev), Node))]
 #[rapx::invariant(Owning(unwrap_if_some(prev)))]
 #[rapx::invariant(Align(unwrap_if_some(next), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(next), Node, 1))]
+#[rapx::invariant(Allocated(unwrap_if_some(next), Node))]
 #[rapx::invariant(Typed(unwrap_if_some(next), Node))]
 #[rapx::invariant(Owning(unwrap_if_some(next)))]
 struct Node<T> {
@@ -20,11 +20,11 @@ struct Node<T> {
 }
 
 #[rapx::invariant(Align(unwrap_if_some(head), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(head), Node, 1))]
+#[rapx::invariant(Allocated(unwrap_if_some(head), Node))]
 #[rapx::invariant(Typed(unwrap_if_some(head), Node))]
 #[rapx::invariant(Owning(unwrap_if_some(head)))]
 #[rapx::invariant(Align(unwrap_if_some(tail), Node))]
-#[rapx::invariant(Allocated(unwrap_if_some(tail), Node, 1))]
+#[rapx::invariant(Allocated(unwrap_if_some(tail), Node))]
 #[rapx::invariant(Typed(unwrap_if_some(tail), Node))]
 #[rapx::invariant(Owning(unwrap_if_some(tail)))]
 struct LinkedList<T> {

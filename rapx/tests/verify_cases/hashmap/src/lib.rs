@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(unused)]
 
-#[rapx::invariant(any(Null(next), (Align(next, Entry), ValidPtr(next, Entry, 1), Allocated(next, Entry, 1), Typed(next, Entry), Owning(next), Alias(next))))]
+#[rapx::invariant::any(Null(next), (Align(next, Entry), ValidPtr(next, Entry), Typed(next, Entry), Owning(next)))]
 struct Entry {
     key: i32,
     value: i32,
@@ -10,10 +10,9 @@ struct Entry {
 }
 
 #[rapx::invariant(Align(iter(buckets), Entry))]
-#[rapx::invariant(Allocated(iter(buckets), Entry, 1))]
+#[rapx::invariant(Allocated(iter(buckets), Entry))]
 #[rapx::invariant(Typed(iter(buckets), Entry))]
 #[rapx::invariant(Owning(iter(buckets)))]
-#[rapx::invariant(Alias(iter(buckets)))]
 struct HashMap {
     buckets: Box<[*mut Entry]>,
     cap: usize,

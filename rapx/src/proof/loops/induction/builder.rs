@@ -199,18 +199,8 @@ fn check_link_goals<'tcx>(
         let index = link_payload_field(place)?;
         let node = endpoints.get(&index)?;
         if place.local_base()? != receiver.as_usize()
-            || !match (fact.kind()?, rest) {
-                (PropertyKind::Align | PropertyKind::Typed, [PropertyArg::Ty(t)]) => t == node,
-                (
-                    PropertyKind::Allocated,
-                    [
-                        PropertyArg::Ty(t),
-                        PropertyArg::Expr(ContractExpr::Const(1)),
-                    ],
-                ) => t == node,
-                (PropertyKind::Owning | PropertyKind::Alias, []) => true,
-                _ => false,
-            }
+            || !(super::is_link_fact(fact, *node)
+                || matches!((fact.kind()?, rest), (PropertyKind::Alias, [])))
         {
             return None;
         }

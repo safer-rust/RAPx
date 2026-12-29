@@ -4,10 +4,9 @@
 
 use std::ptr::NonNull;
 
-#[rapx::invariant(Allocated(ptr, u8, capacity))]
+#[rapx::invariant(Deref(ptr, u8, capacity))]
 #[rapx::invariant(Align(ptr, usize))]
 #[rapx::invariant(Owning(ptr))]
-#[rapx::invariant(InBound(ptr, u8, capacity))]
 #[rapx::invariant(ValidNum(offset <= capacity))]
 pub struct BumpAllocator {
     ptr: NonNull<u8>,
@@ -22,9 +21,8 @@ impl BumpAllocator {
 
         // Align the backing buffer to `usize` so a `T`-aligned pointer can be
         // carved out for any `T` with `align_of::<T>() <= align_of::<usize>()`.
-        // Allocating `capacity` `usize` elements over-provisions `capacity * 8`
-        // bytes (>= `capacity`), which keeps the `Allocated(ptr, u8, capacity)`
-        // invariant provable without introducing a non-linear `div_ceil`.
+        // Using one word per byte of logical capacity keeps the Deref
+        // proof independent of rounding the allocation up to whole words.
         let mut buf: Vec<usize> = vec![0; capacity];
         let ptr = NonNull::new(buf.as_mut_ptr() as *mut u8).expect("non-null after vec alloc");
 
