@@ -319,7 +319,7 @@ pub(super) fn project_tag(
 pub(super) enum InvariantSource {
     Method,
     Named,
-    Tag(DefId, String),
+    Tag(DefId, Vec<String>),
 }
 
 /// Bind a read-only predicate on the value being constructed or on the receiver.
@@ -334,34 +334,47 @@ pub(super) fn bind_invariant<'tcx>(
     use crate::util::fn_info::{FnKind, get_type, wrapped_self_variant};
     let ty = tcx.type_of(owner).skip_binder();
     let method = || super::resolve::resolve_inherent_method(tcx, ty, name);
-    let (predicate, field) = match source {
-        InvariantSource::Method => (method(), None),
-        InvariantSource::Named => (module_predicate(tcx, owner, name).or_else(method), None),
-        InvariantSource::Tag(id, arg) if arg == "self" => (Some(id), None),
-        InvariantSource::Tag(id, arg) => (
+    let (predicate, fields) = match source {
+        InvariantSource::Method => (method(), vec![]),
+        InvariantSource::Named => (module_predicate(tcx, owner, name).or_else(method), vec![]),
+        InvariantSource::Tag(id, args) if args == ["self"] => (Some(id), vec![]),
+        InvariantSource::Tag(id, args) => (
             Some(id),
-            Some(
-                super::place::resolve_next_field(tcx, ty, &arg)
-                    .ok_or_else(|| format!("unknown field `{arg}` for project tag `{name}`"))?,
-            ),
+            args.iter()
+                .map(|arg| {
+                    super::place::resolve_next_field(tcx, ty, arg)
+                        .ok_or_else(|| format!("unknown field `{arg}` for project tag `{name}`"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         ),
     };
     let predicate =
         predicate.ok_or_else(|| format!("cannot resolve Rust invariant `{name}` on {ty}"))?;
     let sig = tcx.fn_sig(predicate).skip_binder();
-    let matches_input = match (field, sig.inputs().skip_binder()) {
-        (Some((_, expected)), [arg]) => *arg == expected && (scalar(*arg) || arg.is_raw_ptr()),
-        (None, [arg]) => {
-            matches!(arg.kind_ref(), TyKind::Ref(_, inner, Mutability::Not) if *inner == ty)
-        }
-        _ => false,
+    let inputs = sig.inputs().skip_binder();
+    let matches_input = if fields.is_empty() {
+        matches!(inputs, [arg] if matches!(arg.kind_ref(), TyKind::Ref(_, inner, Mutability::Not) if *inner == ty))
+    } else {
+        inputs.len() == fields.len()
+            && inputs
+                .iter()
+                .zip(&fields)
+                .all(|(arg, (_, expected))| arg == expected && (scalar(*arg) || arg.is_raw_ptr()))
     };
     if !matches_input
         || !sig.output().skip_binder().is_bool()
         || sig.safety() != Safety::Safe
         || !tcx.generics_of(predicate).own_params.is_empty()
     {
-        let expected = field.map_or_else(|| format!("&{ty}"), |(_, field_ty)| field_ty.to_string());
+        let expected = if fields.is_empty() {
+            format!("&{ty}")
+        } else {
+            fields
+                .iter()
+                .map(|(_, t)| t.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         return Err(format!(
             "signature mismatch for Rust invariant `{name}`: expected fn({expected}) -> bool"
         ));
@@ -381,19 +394,18 @@ pub(super) fn bind_invariant<'tcx>(
         ));
     }
     let constructor = get_type(tcx, context) == FnKind::Constructor;
-    let mut fields = if constructor && wrapped_self_variant(tcx, context).is_some() {
-        vec![0]
-    } else {
-        vec![]
+    let root = if constructor { 0 } else { 1 };
+    let prefix = constructor && wrapped_self_variant(tcx, context).is_some();
+    let place = |field: Option<usize>| {
+        let path = prefix.then_some(0).into_iter().chain(field).collect();
+        ContractExpr::Place(ContractPlace::local(root, path))
     };
-    if let Some((index, _)) = field {
-        fields.push(index);
-    }
-    let receiver = ContractPlace::local(if constructor { 0 } else { 1 }, fields);
+    // MethodCall stores the first input separately, even for free functions.
+    let mut indices = fields.into_iter().map(|(index, _)| index);
     let call = ContractExpr::MethodCall {
-        receiver: Box::new(ContractExpr::Place(receiver)),
+        receiver: Box::new(place(indices.next())),
         method: predicate,
-        args: vec![],
+        args: indices.map(|index| place(Some(index))).collect(),
     };
     let mut fact = Property::from_numeric_predicates(vec![NumericPredicate::new(
         call,

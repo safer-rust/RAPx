@@ -41,6 +41,7 @@ fn linked_list_rawptr() {
     let output = run_with_args("verify_cases/linked_list_rawptr", CMD_VERIFY_TARGETED);
     for &func in &[
         "LinkedList::<T>::new",
+        "LinkedList::<T>::from_vec",
         "LinkedList::<T>::len",
         "LinkedList::<T>::is_empty",
         "LinkedList::<T>::push_back",
@@ -52,12 +53,11 @@ fn linked_list_rawptr() {
         "LinkedList::<T: Copy>::back_mut_copy",
     ] {
         assert_function_result(&output, func, "SOUND");
+        let block = extract_block_after(&output, &format!("function: {func}"));
+        assert_contain(block, "AcyclicDoublyLinked | Proved");
     }
-    assert_function_result(
-        &output,
-        "LinkedList::<T>::from_vec",
-        "LIKELY SOUND (with loop bound)",
-    );
+    let from_vec = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
+    assert_contain(from_vec, "exhausted, accumulator moved to return");
     // `clear` is not panic-safe: if dropping a `T` panics, `self.head` still
     // points to the freed node, and dropping the list then reads it. This
     // was missed while `Node<T>` counted as a zero-sized type.

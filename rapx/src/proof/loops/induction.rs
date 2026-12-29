@@ -9,11 +9,15 @@ mod field_bound;
 mod index_cursor;
 mod nested;
 pub(crate) use nested::prove_in_context;
+mod links;
 mod permutation;
 mod pointer;
 mod range;
+mod traversal;
+pub(crate) use links::preserves_links;
 mod window;
 pub(crate) use range::preserves_source_storage;
+pub(crate) use traversal::preserves_traversal;
 mod reachable;
 pub(crate) mod scalar;
 

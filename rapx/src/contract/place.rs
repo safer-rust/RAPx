@@ -141,6 +141,17 @@ pub(crate) fn rebind_property_place_at<'tcx>(
     });
 }
 
+/// Drop display-only spellings (including nested compounds) before
+/// comparing contracts rebound from different MIR places.
+pub(crate) fn strip_origin(property: &mut Property<'_>) {
+    property.clear_origin();
+    match property {
+        Property::And(and) => and.conjuncts.iter_mut().for_each(strip_origin),
+        Property::Or(or) => or.disjuncts.iter_mut().for_each(strip_origin),
+        Property::Atom(_) => (),
+    }
+}
+
 fn prepend_fields(place: &mut ContractPlace, fields: &[usize]) {
     place.projections.splice(
         0..0,

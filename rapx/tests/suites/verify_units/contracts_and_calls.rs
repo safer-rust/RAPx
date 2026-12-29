@@ -242,6 +242,9 @@ fn rust_struct_invariants() {
         ("Buffer::unchanged", "SOUND"),
         ("Count::zero", "UNSOUND"),
         ("Count::one", "SOUND"),
+        ("Count::build", "SOUND"),
+        ("Count::bad_step", "UNSOUND"),
+        ("Count::bad_entry", "UNSOUND"),
         ("Never::new", "UNSOUND"),
         ("Missing::new", "UNKNOWN"),
         ("Bad::new", "UNKNOWN"),
@@ -251,6 +254,25 @@ fn rust_struct_invariants() {
         ("List::from_raw", "UNKNOWN"),
         ("List::len", "SOUND"),
         ("List::replace", "UNKNOWN"),
+        ("List::close_cycle", "UNKNOWN"),
+        ("List::advance", "SOUND"),
+        ("Reset::from_raw", "UNKNOWN"),
+        ("Ring::empty", "UNSOUND"),
+        ("Ring::cyclic", "SOUND"),
+        ("Ring::clear", "UNSOUND"),
+        ("Path::singleton", "SOUND"),
+        ("Path::reset", "SOUND"),
+        ("Range::good", "SOUND"),
+        ("Range::bad", "UNSOUND"),
+        ("Range::shrink", "UNSOUND"),
+        ("WrongArity::new", "UNKNOWN"),
+        ("WrongType::new", "UNKNOWN"),
+        ("Chain::empty", "SOUND"),
+        ("Chain::bad_len", "UNSOUND"),
+        ("Path::broken", "UNSOUND"),
+        ("Path::forget_tail", "UNKNOWN"),
+        ("Pair::right_is_null", "SOUND"),
+        ("Pair::overwrite", "UNSOUND"),
         ("Malformed::new", "UNKNOWN"),
         ("Pair::duplicate", "UNSOUND"),
         ("Counter::zero", "UNSOUND"),
@@ -259,6 +281,16 @@ fn rust_struct_invariants() {
     ] {
         assert_function_result(&output, function, result);
     }
+    assert_contain(&output, "`Ordered`: expected fn(usize, usize) -> bool");
+    assert_contain(&output, "`Ordered`: expected fn(usize, usize, bool) -> bool");
+    let built = extract_block_after(&output, "function: Count::build");
+    assert_contain(built, "exhausted, accumulator moved to return");
+    let broken = extract_block_after(&output, "function: Path::broken");
+    assert_contain(broken, "NoRepeats | Proved");
+    assert_contain(broken, "Connected | Failed");
+    let cycle = extract_block_after(&output, "function: List::close_cycle");
+    assert_contain(cycle, "Acyclic | Unknown");
+    assert_contain(&output, "unsupported Rust invariant `ResetHistory`");
     assert_contain(&output, "Acyclic | Failed");
     assert_contain(&output, "Distinct | Failed");
     assert_contain(&output, "Positive | Failed");

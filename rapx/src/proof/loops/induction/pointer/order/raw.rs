@@ -82,7 +82,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
             // Compound origins render the original field, even after rebinding.
             // Expose the expanded predicates on the actual cursor instead.
-            strip_origin(&mut property);
+            crate::contract::place::strip_origin(&mut property);
             safety_tags::ir::map_property_places(&mut property, &mut |p| {
                 p.base = PlaceBase::Local(cursor.as_usize())
             });
@@ -96,15 +96,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let next = ContractPlace::local(1, vec![field]);
         facts.iter().find_map(|p| goal(p, &next))?;
         Some(head)
-    }
-}
-
-fn strip_origin(property: &mut Property<'_>) {
-    property.clear_origin();
-    match property {
-        Property::And(and) => and.conjuncts.iter_mut().for_each(strip_origin),
-        Property::Or(or) => or.disjuncts.iter_mut().for_each(strip_origin),
-        Property::Atom(_) => (),
     }
 }
 

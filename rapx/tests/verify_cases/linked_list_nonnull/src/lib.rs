@@ -91,7 +91,6 @@ impl<T> LinkedList<T> {
     #[rapx::verify]
     pub fn clear(&mut self) {
         // Unlink each node before its value's destructor can panic.
-        #[rapx::loops::invariant()]
         while let Some(value) = self.pop_front() {
             drop(value);
         }
@@ -100,7 +99,6 @@ impl<T> LinkedList<T> {
     #[rapx::verify]
     pub fn from_vec(values: Vec<T>) -> Self {
         let mut list = Self::new();
-        #[rapx::loops::invariant()]
         for value in values {
             list.push_back(value);
         }

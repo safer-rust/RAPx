@@ -6,8 +6,9 @@ mod slice_walk;
 mod valued_exits;
 
 pub(crate) use induction::{
-    LoopProofMode, direct_return, preserves_source_storage, prove_in_context, prove_loop_contracts,
-    prove_with_return, scalar::replay as replay_scalar_checkpoint,
+    LoopProofMode, direct_return, preserves_links, preserves_source_storage, preserves_traversal,
+    prove_in_context, prove_loop_contracts, prove_with_return,
+    scalar::replay as replay_scalar_checkpoint,
 };
 pub(crate) use slice_walk::prove_accesses;
 

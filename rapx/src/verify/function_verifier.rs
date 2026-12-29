@@ -576,6 +576,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                                 self.tcx,
                                 self.target.def_id,
                                 invariant,
+                                entry_facts,
+                                budget,
                             ))
                     })
                     .collect();

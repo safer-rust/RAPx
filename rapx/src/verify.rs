@@ -179,22 +179,24 @@ impl<'tcx> VerifyDriver<'tcx> {
             graph.find_scc();
             graph
         });
-        let (mut all_results, proofs, loop_exit) =
-            if target.loop_annotations.is_empty() && loop_errors.is_empty() {
-                (Vec::new(), LoopProofStatuses::default(), None)
-            } else {
-                progress.set_phase("checking loop contracts");
-                with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-                    verify_loop_contracts(
-                        self.tcx,
-                        graph.as_ref().expect("loop proof graph"),
-                        target,
-                        loop_errors,
-                        self.config.path_limit(),
-                        budget,
-                    )
-                })
-            };
+        let (mut all_results, proofs, loop_exit) = if target.loop_annotations.is_empty()
+            && loop_errors.is_empty()
+        {
+            (Vec::new(), LoopProofStatuses::default(), None)
+        } else {
+            progress.set_phase("checking loop contracts");
+            with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
+                verify_loop_contracts(
+                    self.tcx,
+                    graph.as_ref().expect("loop proof graph"),
+                    target,
+                    loop_errors,
+                    self.config.path_limit(),
+                    budget,
+                    |init, step| self.prove_builder_methods(target, init, step, budget, progress),
+                )
+            })
+        };
 
         let mut limits = VerificationLimits {
             timed_out: budget.expired(),

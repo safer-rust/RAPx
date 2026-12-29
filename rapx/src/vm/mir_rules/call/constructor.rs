@@ -116,13 +116,15 @@ impl<'tcx> VmExecutor<'tcx> {
             {
                 // Box::new creates a fresh object, unlike an arbitrary constructor
                 // whose invariant only describes externally supplied storage.
-                let size = match self.known_size_of_ty(pointee_ty) {
+                let layout_size = self.known_size_of_ty(pointee_ty);
+                let size = match layout_size {
                     Some(size) => self.int(size.max(1)),
                     None => self.size_sym(pointee_ty),
                 };
                 let align = self.align_sym(pointee_ty);
                 let allocation = self.alloc_mut(heap_id);
                 allocation.kind = AllocKind::Object;
+                allocation.fresh_box = layout_size.is_some_and(|n| n > 0);
                 allocation.size = size;
                 allocation.align = align;
                 match operand {

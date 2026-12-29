@@ -1,7 +1,8 @@
-//! Bounded evaluation of read-only traversals with a local set of visited addresses.
+//! Bounded evaluation of read-only pointer traversals.
 //! Only follow a branch when its outcome is forced. Unknown memory, unsupported
 //! effects and exhausted budgets all leave the invariant unproved.
 use super::*;
+use crate::analysis::recursive::traversal;
 use crate::def_ids::{
     diagnostic_api,
     other_api::{self, BorrowedStringSetApi},
@@ -14,11 +15,17 @@ pub(crate) fn pointer_query<'tcx>(tcx: TyCtxt<'tcx>, method: DefId) -> bool {
     if !method.is_local() || !tcx.is_mir_available(method) {
         return false;
     }
+    if traversal::links::infer(tcx, method).is_some() {
+        return true;
+    }
     let sig = tcx.fn_sig(method).skip_binder();
     if !matches!(sig.inputs().skip_binder(), [arg] if arg.is_raw_ptr() || matches!(arg.kind(), TyKind::Ref(_, _, rustc_middle::ty::Mutability::Not)))
         || !sig.output().skip_binder().is_bool()
     {
         return false;
+    }
+    if traversal::infer(tcx, method).is_some() {
+        return true;
     }
     let body = tcx.optimized_mir(method);
     let is_set = |ty| other_api::pointer_set_pointee(tcx, ty).is_some();
@@ -33,7 +40,12 @@ pub(crate) fn pointer_query<'tcx>(tcx: TyCtxt<'tcx>, method: DefId) -> bool {
                     StatementKind::Assign(pair) => {
                         pair.0.as_local().is_some_and(|dest| dest.index() != 1)
                             && match &pair.1 {
-                                Rvalue::Use(..) => true,
+                                // In particular, a set reference cannot be copied
+                                // from an argument or loaded through a pointer.
+                                Rvalue::Use(..) => {
+                                    let ty = body.local_decls[pair.0.local].ty;
+                                    ty.is_bool() || ty.is_unit() || ty.is_raw_ptr()
+                                }
                                 Rvalue::Ref(_, _, place) => place
                                     .as_local()
                                     .is_some_and(|l| is_set(body.local_decls[l].ty)),
@@ -125,6 +137,19 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let solver = Solver::new();
         self.assert_all(&solver);
+        // Only simultaneously live, non-ZST boxes have distinct bases.
+        // External objects can alias even when their allocation IDs differ.
+        let live: Vec<_> = self
+            .path_state
+            .mem_units
+            .iter()
+            .map(|unit| &unit.allocation)
+            .filter(|a| a.fresh_box && !a.dead && !a.function_var_may_free && !a.drop_may_free)
+            .map(|a| &a.base)
+            .collect();
+        if live.len() > 1 {
+            solver.assert(Int::distinct(&live));
+        }
         solver.push();
         solver.assert(&condition);
         if crate::solver::check(&solver) == SatResult::Unsat {
@@ -156,6 +181,48 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     pub(super) fn pointer_query_result(&self, method: DefId) -> Option<Int> {
+        if let Some(links) = traversal::links::infer(self.tcx, method) {
+            let mut cursor = self.value_of_place(&links.ends[0])?;
+            let tail = self.value_of_place(&links.ends[1])?;
+            let mut previous = Int::from_u64(0);
+            for _ in 0..crate::limit::CONTRACT_RETURN_VISITS {
+                if crate::limit::verify_budget_expired() {
+                    return None;
+                }
+                if self.decided(cursor.z3_term.eq(0))? {
+                    return Some(Int::from_u64(
+                        self.decided(previous.eq(&tail.z3_term))? as u64
+                    ));
+                }
+                let back = self.query_read(&cursor, links.edges[0])?;
+                if !self.decided(back.z3_term.eq(&previous))? {
+                    return Some(Int::from_u64(0));
+                }
+                previous = cursor.z3_term.clone();
+                cursor = self.query_read(&cursor, links.edges[1])?;
+            }
+            return None;
+        }
+        if let Some(summary) = traversal::infer(self.tcx, method) {
+            let mut cursor = self.local_value(Local::from_usize(1))?.clone();
+            let mut seen = Vec::<Int>::new();
+            for _ in 0..crate::limit::CONTRACT_RETURN_VISITS {
+                if crate::limit::verify_budget_expired() {
+                    return None;
+                }
+                if self.decided(cursor.z3_term.eq(0))? {
+                    return Some(Int::from_u64(summary.on_null as u64));
+                }
+                for address in &seen {
+                    if self.decided(cursor.z3_term.eq(address))? {
+                        return Some(Int::from_u64(summary.on_repeat as u64));
+                    }
+                }
+                seen.push(cursor.z3_term.clone());
+                cursor = self.query_read(&cursor, summary.field)?;
+            }
+            return None;
+        }
         let body = self.tcx.optimized_mir(method);
         let mut sets = FxHashMap::<Local, Vec<Int>>::default();
         let mut borrows = FxHashMap::<Local, Local>::default();

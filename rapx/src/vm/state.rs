@@ -165,6 +165,8 @@ pub(crate) struct ContentFacts<'tcx> {
 pub(crate) struct Allocation<'tcx> {
     /// Allocation category and optional element count.
     pub kind: AllocKind,
+    /// Storage created by Box::new with a statically nonzero layout.
+    pub fresh_box: bool,
     /// Symbolic base address.
     pub base: Int,
     /// Size in bytes, possibly symbolic.
@@ -200,6 +202,7 @@ impl<'tcx> Allocation<'tcx> {
         kind: AllocKind,
     ) -> Self {
         Allocation {
+            fresh_box: false,
             kind,
             base,
             size,

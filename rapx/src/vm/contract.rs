@@ -133,6 +133,16 @@ impl<'tcx> VmExecutor<'tcx> {
                 if !or.disjuncts.iter().any(is_guard) {
                     return;
                 }
+                // A known null (or zero-sized layout) already satisfies its
+                // guard. Materializing the other arm would replace the value.
+                if or.disjuncts.iter().any(|d| {
+                    is_guard(d)
+                        && self
+                            .contract_formula(d)
+                            .is_some_and(|f| f.simplify().as_bool() == Some(true))
+                }) {
+                    return;
+                }
                 for disj in &or.disjuncts {
                     if is_guard(disj) {
                         continue;
@@ -1803,10 +1813,12 @@ impl<'tcx> VmExecutor<'tcx> {
                     ContractExpr::Place(cp) => Some(cp.base.to_local()),
                     _ => None,
                 };
-                let args = args
-                    .iter()
-                    .map(|arg| self.eval_contract_fact_tree(arg))
-                    .collect::<Option<Vec<_>>>()?;
+                let args = self.contract_method_args(
+                    *method,
+                    args,
+                    |arg| self.eval_contract_fact_tree(arg),
+                    |arg| self.eval_contract_expr_simple_value(arg),
+                )?;
                 self.eval_contract_method(*method, value, local, args)
             }
             ContractExpr::ConstParam { index, .. } => {

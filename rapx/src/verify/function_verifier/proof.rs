@@ -15,6 +15,7 @@ use crate::analysis::path::{
     PathTree,
     graph::{PathEnumerator, PathGraph},
 };
+use crate::analysis::recursive::traversal::{self, links};
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
 use crate::def_ids;
 use crate::proof::alias::slice::{self, SliceUse, SliceWriteOverlap};
@@ -34,18 +35,13 @@ use crate::verify::{
 use super::FunctionVerifier;
 use crate::vm::{VmExecutor, query_context::QueryContext, session::CleanupPolicy};
 
-/// A field getter with no calls or writes leaves the entire reachable heap
-/// unchanged. This requires the identical query as an entry fact.
-pub(super) fn preserves_pointer_query<'tcx>(
+fn query_binding<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
-    target: DefId,
-    property: &Property<'tcx>,
-) -> bool {
-    let Some(args) = safety_tags::spec::ValidNumArgs::from_property(property) else {
-        return false;
-    };
+    property: &'a Property<'tcx>,
+) -> Option<(DefId, Vec<&'a contract::ContractPlace>)> {
+    let args = safety_tags::spec::ValidNumArgs::from_property(property)?;
     let [condition] = args.condition else {
-        return false;
+        return None;
     };
     let contract::ContractExpr::MethodCall {
         method,
@@ -53,21 +49,92 @@ pub(super) fn preserves_pointer_query<'tcx>(
         args,
     } = &condition.lhs
     else {
+        return None;
+    };
+    if condition.op != contract::RelOp::Eq
+        || !matches!(condition.rhs, contract::ContractExpr::Const(1))
+        || !crate::vm::inline::pointer_query(tcx, *method)
+    {
+        return None;
+    }
+    let places = std::iter::once(receiver.as_ref())
+        .chain(args)
+        .map(|arg| match arg {
+            contract::ContractExpr::Place(place) if place.base == contract::PlaceBase::Local(1) => {
+                Some(place)
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((*method, places))
+}
+
+/// Map the predicate's MIR endpoints to the caller's fields in argument order.
+fn bound_links(
+    tcx: TyCtxt<'_>,
+    method: DefId,
+    places: &[&contract::ContractPlace],
+) -> Option<links::Links<usize>> {
+    let shape = links::infer(tcx, method)?;
+    let [head, tail] = shape.ends.map(|p| {
+        if let [receiver] = places
+            && receiver.projections.is_empty()
+        {
+            return links::field(p);
+        }
+        let arg = p.as_local()?.as_usize().checked_sub(1)?;
+        match places.get(arg)?.projections.as_slice() {
+            [contract::ContractProjection::Field { index }] => Some(*index),
+            _ => None,
+        }
+    });
+    Some(links::Links {
+        ends: [head?, tail?],
+        edges: shape.edges,
+    })
+}
+
+/// This rule is only used for an identical fact established at entry.
+pub(super) fn preserves_pointer_query<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target: DefId,
+    property: &Property<'tcx>,
+    entry: &[Property<'tcx>],
+    budget: crate::limit::TargetTimeBudget,
+) -> bool {
+    let Some((method, places)) = query_binding(tcx, property) else {
         return false;
     };
-    args.is_empty()
-        && condition.op == contract::RelOp::Eq
-        && matches!(condition.rhs, contract::ContractExpr::Const(1))
-        && matches!(receiver.as_ref(), contract::ContractExpr::Place(p) if p.base == contract::PlaceBase::Local(1))
-        && crate::vm::inline::pointer_query(tcx, *method)
-        && crate::vm::method_cache::stable_contract_query(tcx, target)
-        && tcx.optimized_mir(target).basic_blocks.iter().all(|block| {
-            !matches!(block.rapx_terminator().kind, TerminatorKind::Call { .. })
-                && block.statements.iter().all(|stmt| {
-                    !matches!(&stmt.kind,
-                    StatementKind::Assign(pair) if pair.0.local.index() == 1)
-                })
-        })
+    if crate::analysis::dataflow::mir_effects::reads_receiver_without_writing(tcx, target) {
+        return true;
+    }
+    if let Some(shape) = bound_links(tcx, method, &places) {
+        return crate::proof::loops::preserves_links(tcx, target, shape, budget);
+    }
+    let [place] = places.as_slice() else {
+        return false;
+    };
+    match place.projections.as_slice() {
+        [contract::ContractProjection::Field { index }] => traversal::infer(tcx, method)
+            .is_some_and(|summary| {
+                crate::proof::loops::preserves_traversal(tcx, target, *index, summary, budget)
+                    || (summary.on_null
+                        && !summary.on_repeat
+                        && entry.iter().any(|fact| {
+                            let Some((id, receiver)) = query_binding(tcx, fact) else {
+                                return false;
+                            };
+                            bound_links(tcx, id, &receiver).is_some_and(|shape| {
+                                shape.ends[0] == *index
+                                    && shape.edges[1] == summary.field
+                                    && crate::proof::loops::preserves_links(
+                                        tcx, target, shape, budget,
+                                    )
+                            })
+                        }))
+            }),
+        _ => false,
+    }
 }
 
 /// First observed use of a local after a manual drop.

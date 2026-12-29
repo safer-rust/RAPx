@@ -31,6 +31,15 @@ pub mod a {
 }
 
 pub mod b {
+    // An implicit empty invariant alone must not select this function in scan mode.
+    pub fn sum(data: &[u32]) -> u32 {
+        let mut total = 0u32;
+        for &value in data {
+            total = total.wrapping_add(value);
+        }
+        total
+    }
+
     pub struct S;
     impl super::Call for S {
         #[rapx::verify]

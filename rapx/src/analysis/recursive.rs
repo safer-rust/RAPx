@@ -1,8 +1,9 @@
-//! Inductive postconditions for pure recursive integer functions.
+//! Inductive postconditions for pure recursive functions.
 //! Only return paths with proven descent may assume candidate facts.
 
 mod ensures;
 mod houdini;
+pub(crate) mod traversal;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;

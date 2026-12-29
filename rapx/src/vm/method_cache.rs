@@ -216,8 +216,11 @@ pub(crate) fn stable_contract_query(tcx: TyCtxt<'_>, method: DefId) -> bool {
     }
     let sig = tcx.fn_sig(method).skip_binder();
     let inputs = sig.inputs().skip_binder();
-    if let [arg] = inputs
-        && matches!(arg.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool)
+    if !inputs.is_empty()
+        && inputs.iter().all(|arg| {
+            arg.is_raw_ptr()
+                || matches!(arg.kind(), TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool)
+        })
         && sig.output().skip_binder().is_bool()
         && method.is_local()
         && crate::compat::get_all_attrs(tcx, method)
@@ -249,11 +252,20 @@ fn has_method_body(tcx: TyCtxt<'_>, method: DefId) -> bool {
 
 fn stable_query_body(tcx: TyCtxt<'_>, method: DefId) -> bool {
     let body = tcx.optimized_mir(method);
+    // A field parameter is a value. Only a shared receiver permits field loads.
+    let receiver = body.local_decls[Local::from_usize(1)].ty.is_ref();
+    let stable_operand = |op: &Operand<'_>| match op {
+        Operand::Copy(place) | Operand::Move(place) => {
+            plain_local(place) || (receiver && receiver_field(place))
+        }
+        Operand::Constant(_) => true,
+        _ => false,
+    };
     for block in body.basic_blocks.iter() {
         for statement in &block.statements {
             match &statement.kind {
                 StatementKind::Assign(assign) => {
-                    if !plain_local(&assign.0) || !stable_rvalue(&assign.1) {
+                    if !plain_local(&assign.0) || !stable_rvalue(&assign.1, stable_operand) {
                         return false;
                     }
                 }
@@ -279,8 +291,9 @@ fn stable_query_body(tcx: TyCtxt<'_>, method: DefId) -> bool {
             } => {
                 if !plain_local(destination)
                     || args.iter().any(|arg| !stable_operand(&arg.node))
-                    || !mir_utils::dep_callee_def_id(func)
-                        .is_some_and(|callee| stable_query(tcx, callee))
+                    || !mir_utils::dep_callee_def_id(func).is_some_and(|callee| {
+                        diagnostic_api::is_ptr_is_null(tcx, callee) || stable_query(tcx, callee)
+                    })
                 {
                     return false;
                 }
@@ -295,23 +308,15 @@ fn plain_local(place: &Place<'_>) -> bool {
     place.projection.is_empty()
 }
 
-fn stable_place(place: &Place<'_>) -> bool {
-    place.projection.is_empty()
-        || (place.local == Local::from_usize(1)
-            && place.projection.len() == 2
-            && matches!(place.projection[0], ProjectionElem::Deref)
-            && matches!(place.projection[1], ProjectionElem::Field(..)))
+fn receiver_field(place: &Place<'_>) -> bool {
+    place.local == Local::from_usize(1)
+        && matches!(
+            &place.projection[..],
+            [ProjectionElem::Deref, ProjectionElem::Field(..)]
+        )
 }
 
-fn stable_operand(operand: &Operand<'_>) -> bool {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => stable_place(place),
-        Operand::Constant(_) => true,
-        _ => false,
-    }
-}
-
-fn stable_rvalue(rvalue: &Rvalue<'_>) -> bool {
+fn stable_rvalue(rvalue: &Rvalue<'_>, stable_operand: impl Fn(&Operand<'_>) -> bool) -> bool {
     match rvalue {
         Rvalue::Use(operand, ..) | Rvalue::UnaryOp(_, operand) => stable_operand(operand),
         Rvalue::BinaryOp(_, operands) => stable_operand(&operands.0) && stable_operand(&operands.1),

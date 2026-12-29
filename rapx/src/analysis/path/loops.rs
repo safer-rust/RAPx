@@ -6,6 +6,24 @@ use rustc_middle::mir::{
 };
 use rustc_span::Span;
 
+/// Backedges into a dominator identify natural loops, including nested ones.
+/// Multiple latches can lead to the same header.
+pub(crate) fn natural_headers(body: &Body<'_>) -> FxHashSet<BasicBlock> {
+    let dom = body.basic_blocks.dominators();
+    let mut headers = FxHashSet::default();
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if data.is_cleanup || !dom.is_reachable(bb) {
+            continue;
+        }
+        for target in data.rapx_terminator().successors() {
+            if dom.dominates(target, bb) {
+                headers.insert(target);
+            }
+        }
+    }
+    headers
+}
+
 pub(crate) struct LoopRegion {
     pub(crate) blocks: FxHashSet<usize>,
     pub(crate) header: usize,

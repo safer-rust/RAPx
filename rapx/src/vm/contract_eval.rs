@@ -259,10 +259,12 @@ impl<'tcx> VmExecutor<'tcx> {
             },
             _ => None,
         };
-        let args = args
-            .iter()
-            .map(|arg| self.eval_contract_tree(arg, query))
-            .collect::<Option<Vec<_>>>()?;
+        let args = self.contract_method_args(
+            method,
+            args,
+            |arg| self.eval_contract_tree(arg, query),
+            |arg| self.eval_contract_expr_to_value(query, arg),
+        )?;
         self.eval_contract_method(method, value, local, args)
     }
     fn eval_contract_expr_check_leaf(

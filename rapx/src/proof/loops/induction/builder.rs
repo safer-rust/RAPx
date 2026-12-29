@@ -1,5 +1,6 @@
 //! Induction for a private accumulator fed by an owning iterator.
-//! Initially every optional link is absent. Each step may retain an endpoint
+//! A constructor and step can establish the full type invariant.
+//! For endpoint induction, initially every optional link is absent. Each step may retain an endpoint
 //! or replace it with a fresh allocation, and may install fresh links in old
 //! nodes. No pointer from the input payload may become an endpoint.
 
@@ -19,10 +20,12 @@ use crate::{
         lang_api::{self, LangItem},
         other_api, type_ids,
     },
+    limit::TargetTimeBudget,
     proof::result::CheckResult,
     util::mir_utils,
     vm::{LoopProofTarget, SliceCursor, outcome::ExecutionStatus},
 };
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
         AggregateKind, BasicBlock, BinOp, Body, BorrowKind, Local, Operand, Place, ProjectionElem,
@@ -31,8 +34,14 @@ use rustc_middle::{
     ty::{Ty, TyCtxt, TyKind},
 };
 
+enum Evidence<'tcx> {
+    Endpoints(FxHashMap<usize, Ty<'tcx>>),
+    // A candidate until the verifier proves both bodies independently.
+    Methods { init: DefId, step: DefId },
+}
+
 pub(crate) struct BuilderReturn<'tcx> {
-    endpoints: FxHashMap<usize, Ty<'tcx>>,
+    evidence: Evidence<'tcx>,
     pub header: BasicBlock,
     iter: Local,
     receiver: Local,
@@ -76,6 +85,34 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         if !adt.is_struct() {
             return None;
         }
+        let (callee, _) = call.const_fn_def()?;
+        if !callee.is_local() || !tcx.is_mir_available(callee) {
+            return None;
+        }
+        let graph = PathGraph::new(tcx, callee);
+        let method = graph.cfg.body();
+        if method.arg_count != 2 || method.local_decls[Local::from_usize(1)].ty.peel_refs() != ty {
+            return None;
+        }
+        // For an empty invariant we can also induct over the entire object.
+        // Keep the endpoint proof available for builders without a constructor.
+        if links.is_empty()
+            && numbers.is_empty()
+            && ty == body.return_ty()
+            && other_api::uses_default_global_allocator(tcx)
+            && crate::util::fn_info::is_mut_self_method(tcx, callee)
+            && identity_call(tcx, call).is_some()
+            && let Some(incoming) = self.entry_paths(header)
+            && let [entry] = incoming.as_slice()
+            && let Some(init) = builder_init(tcx, body, entry, receiver, iter)
+        {
+            return Some(BuilderReturn {
+                header,
+                iter,
+                receiver,
+                evidence: Evidence::Methods { init, step: callee },
+            });
+        }
         let mut endpoints = FxHashMap::default();
         for (i, field) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(tcx, field, args);
@@ -96,15 +133,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 }
                 endpoints.insert(i, node);
             }
-        }
-        let (callee, _) = call.const_fn_def()?;
-        if !callee.is_local() || !tcx.is_mir_available(callee) {
-            return None;
-        }
-        let graph = PathGraph::new(tcx, callee);
-        let method = graph.cfg.body();
-        if method.arg_count != 2 || method.local_decls[Local::from_usize(1)].ty.peel_refs() != ty {
-            return None;
         }
         let mut count = None;
         let mut remaining = self.path_limit;
@@ -183,7 +211,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             header,
             iter,
             receiver,
-            endpoints,
+            evidence: Evidence::Endpoints(endpoints),
         })
     }
 }
@@ -275,6 +303,92 @@ pub(super) fn link_target<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'t
     let ptr = args.type_at(0);
     type_ids::is_std_nonnull(ptr.ty_adt_def()?.did()).then_some(())?;
     mir_utils::pointee_ty(ptr)
+}
+
+// Only reuse a generic proof with the same parameter binding.
+fn identity_call<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<DefId> {
+    let (id, args) = func.const_fn_def()?;
+    (id.is_local()
+        && tcx.is_mir_available(id)
+        && args == rustc_middle::ty::GenericArgs::identity_for_item(tcx, id))
+    .then_some(id)
+}
+
+/// The only live objects at the header are the result of a nullary
+/// constructor and the input Vec's owning iterator. Track their origins
+/// through moves and reject intervening writes, calls or alternative paths.
+fn builder_init<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    path: &[usize],
+    receiver: Local,
+    iter: Local,
+) -> Option<DefId> {
+    use crate::util::fn_info::{FnKind, get_type};
+    if body.arg_count != 1 {
+        return None;
+    }
+    let mut source = Local::from_usize(1);
+    let mut init = None;
+    let mut converted = false;
+    for edge in path.windows(2) {
+        let block = &body.basic_blocks[BasicBlock::from_usize(edge[0])];
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(l) | StatementKind::StorageDead(l)
+                    if *l != source && !(init.is_some() && *l == receiver) => {}
+                StatementKind::Nop => {}
+                StatementKind::Assign(a) => {
+                    let dst = a.0.as_local()?;
+                    if dst == receiver || dst == source {
+                        return None;
+                    }
+                    match &a.1 {
+                        Rvalue::Use(Operand::Constant(_), ..)
+                            if body.local_decls[dst].ty.is_bool() => {}
+                        Rvalue::Use(Operand::Move(p), ..) if p.as_local() == Some(source) => {
+                            source = dst
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        match &block.rapx_terminator().kind {
+            TerminatorKind::Goto { target, .. } if target.as_usize() == edge[1] => {}
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(next),
+                ..
+            } if next.as_usize() == edge[1] => {
+                let dst = destination.as_local()?;
+                if args.is_empty() && dst == receiver && init.is_none() {
+                    let id = identity_call(tcx, func)?;
+                    if get_type(tcx, id) != FnKind::Constructor
+                        || tcx.optimized_mir(id).return_ty() != body.return_ty()
+                    {
+                        return None;
+                    }
+                    init = Some(id);
+                } else if !converted
+                    && dst != receiver
+                    && owned_vec_iterator_call(tcx, body, func, args)
+                        == Some(OwnedVecIteratorCall::IntoIter)
+                    && args[0].node.place()?.as_local() == Some(source)
+                {
+                    source = dst;
+                    converted = true;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (converted && source == iter).then_some(init?)
 }
 
 // Require an unambiguous Some edge, with only the yielded item passed to
@@ -376,7 +490,8 @@ fn builder_step<'a, 'tcx>(
                 if edge[0] == header.as_usize() {
                     iterator = Some(root);
                     next_result = Some(dest);
-                } else if args.len() == 2
+                } else if some
+                    && args.len() == 2
                     && Some(args[1].node.place()?.as_local()?) == item
                     && body.local_decls[dest].ty.is_unit()
                     && call.is_none()
@@ -426,6 +541,65 @@ enum Origin {
     EmptyLink,
     Endpoint,
     Other,
+}
+
+/// Check every return path and reject effects outside the covered paths.
+pub(super) fn only_appends<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    owner: Ty<'tcx>,
+    endpoints: &FxHashMap<usize, Ty<'tcx>>,
+    field: usize,
+    raw: bool,
+    limit: usize,
+    budget: TargetTimeBudget,
+) -> Option<()> {
+    if body.arg_count != 2
+        || body.local_decls[Local::from_usize(1)].ty.peel_refs() != owner
+        || !matches!(
+            body.local_decls[Local::from_usize(2)].ty.kind(),
+            TyKind::Param(_)
+        )
+        || !body.return_ty().is_unit()
+    {
+        return None;
+    }
+    let writer = PathGraph::new(tcx, body.source.def_id());
+    let mut created = false;
+    let mut covered = FxHashSet::default();
+    let mut remaining = limit;
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if matches!(data.rapx_terminator().kind, TerminatorKind::Return) {
+            let paths = entry_paths_to(&writer, bb.as_usize(), remaining, budget)?;
+            remaining -= paths.len();
+            for path in paths {
+                append_effect(&writer, &path, endpoints, Some(field), true)?;
+                covered.extend(path);
+                created = true;
+            }
+        }
+    }
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if covered.contains(&bb.as_usize()) {
+            continue;
+        }
+        if !data.statements.is_empty() {
+            return None;
+        }
+        match &data.rapx_terminator().kind {
+            TerminatorKind::UnwindResume | TerminatorKind::Unreachable => {}
+            // The null constructor before Box::new has an unwind edge
+            // that drops the payload before the node is allocated.
+            TerminatorKind::Drop { place, .. }
+                if raw
+                    && data.is_cleanup
+                    && place.as_local().is_some()
+                    && matches!(body.local_decls[place.local].ty.kind(), TyKind::Param(_)) => {}
+            _ => return None,
+        }
+    }
+
+    (created && !budget.expired()).then_some(())
 }
 
 // The only allowed indirect store outside the receiver installs a freshly
@@ -702,16 +876,17 @@ pub(super) fn append_effect<'tcx>(
     None
 }
 
-/// Transport proved endpoint facts through the exhausted iterator's None edge.
+/// Transport the accumulator facts through the exhausted iterator's None edge.
 /// An empty global Vec iterator drops no elements and frees only its buffer.
-/// The builder proof establishes that every live endpoint is a separate Box.
+/// The accumulator is created independently of the iterator storage.
 pub(crate) fn direct_return<'tcx>(
     graph: &PathGraph<'tcx>,
     invariants: &[Property<'tcx>],
     proof: BuilderReturn<'tcx>,
+    prove_methods: impl FnOnce(DefId, DefId) -> bool,
 ) -> Option<BasicBlock> {
     let BuilderReturn {
-        endpoints,
+        evidence,
         header,
         iter,
         receiver,
@@ -805,6 +980,10 @@ pub(crate) fn direct_return<'tcx>(
         return None;
     }
 
+    let endpoints = match evidence {
+        Evidence::Methods { init, step } => return prove_methods(init, step).then_some(block),
+        Evidence::Endpoints(endpoints) => endpoints,
+    };
     for property in invariants {
         let Property::Atom(mut expected) = property.clone() else {
             return None;

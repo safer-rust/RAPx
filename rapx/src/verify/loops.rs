@@ -18,6 +18,7 @@ use crate::{
         LoopProofMode, LoopProofStatuses, direct_return, prove_accesses, prove_with_return,
     },
 };
+use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::BasicBlock, ty::TyCtxt};
 pub(super) use unrolling::repeat_for_target;
 
@@ -28,6 +29,7 @@ pub(super) fn verify_loop_contracts<'tcx>(
     annotation_errors: &[(rustc_span::Span, LoopAnnotationKind, String)],
     path_limit: usize,
     budget: TargetTimeBudget,
+    prove_methods: impl FnOnce(DefId, DefId) -> bool,
 ) -> (
     Vec<PropertyCheckResult<'tcx>>,
     LoopProofStatuses,
@@ -90,7 +92,7 @@ pub(super) fn verify_loop_contracts<'tcx>(
         }
         let status = statuses.get_mut(&proof.header)?;
         let header = proof.header;
-        let block = direct_return(graph, &target.invariants, proof)?;
+        let block = direct_return(graph, &target.invariants, proof, prove_methods)?;
         let exit = target
             .invariants
             .iter()
@@ -167,4 +169,105 @@ fn check_slice_accesses<'tcx>(
         }
     }
     prove_accesses(graph, &target.loop_annotations, header, offsets, borrows)
+}
+
+impl<'tcx> super::VerifyDriver<'tcx> {
+    /// Check the base case and induction step in the same generic environment.
+    /// Recheck loop-free bodies on demand so proof availability never depends
+    /// on target selection, scheduling, or a recursive assumption.
+    pub(super) fn prove_builder_methods(
+        &self,
+        target: &FunctionTarget<'tcx>,
+        init: DefId,
+        step: DefId,
+        budget: TargetTimeBudget,
+        progress: &super::progress::VerifyProgress,
+    ) -> bool {
+        use super::{ExitVerification, target::VerifyTargetCollector};
+        use crate::{
+            analysis::safety_flow::is_unsafe_fn, contract::MirBase as _,
+            util::mir_utils::collect_return_block_indices,
+        };
+        use rustc_middle::mir::{Local, RETURN_PLACE};
+        if target.invariants.is_empty()
+            || target.body.is_some()
+            || target.owner_struct_def_id.is_none()
+            || target.all_checkpoints().next().is_some()
+            || !matches!(
+                self.config.postfix_repeat,
+                super::config::PostfixRepeat::Auto
+            )
+        {
+            return false;
+        }
+        let mut collector = VerifyTargetCollector::new(self.tcx, self.config.clone());
+        let mut expected = target.invariants.clone();
+        for invariant in &mut expected {
+            let mut returned = true;
+            safety_tags::ir::map_property_places(invariant, &mut |place| {
+                returned &= place.base.to_local() == RETURN_PLACE;
+            });
+            if !returned {
+                return false;
+            }
+        }
+        for id in [init, step] {
+            if budget.expired()
+                || is_unsafe_fn(self.tcx, id)
+                || !collector.declared_requires(id).is_empty()
+                || !collector.collected_loops(id).errors.is_empty()
+            {
+                return false;
+            }
+            let callee = collector.build_function_target(id, None);
+            if callee.owner_struct_def_id != target.owner_struct_def_id
+                || !callee.loop_annotations.is_empty()
+            {
+                return false;
+            }
+            if id == step {
+                for fact in &mut expected {
+                    crate::contract::place::rebind_property_place_at(
+                        fact,
+                        Local::from_usize(1),
+                        &[],
+                    );
+                    crate::contract::place::strip_origin(fact);
+                    let Some(original) = callee.invariants.iter().find(|candidate| {
+                        let mut bound = (*candidate).clone();
+                        crate::contract::place::strip_origin(&mut bound);
+                        &bound == fact
+                    }) else {
+                        return false;
+                    };
+                    if !callee.caller_requires.contains(original) {
+                        return false;
+                    }
+                    *fact = original.clone();
+                }
+            }
+            let proof =
+                self.verify_function_target(&callee, &[], budget, progress, ExitVerification::Full);
+            let returns = collect_return_block_indices(self.tcx, id);
+            if returns.is_empty()
+                || proof.limits.timed_out
+                || proof.limits.has_coverage_limit()
+                || proof.limits.assumed_loop_contract
+                || !proof.all_required_proved()
+                || !expected.iter().all(|fact| {
+                    returns.iter().all(|&block| {
+                        proof.results.iter().any(|r| {
+                            r.obligation == Obligation::Exit(ExitKind::Invariant)
+                                && r.checkpoint.block == block
+                                && &r.property == fact
+                                && r.result.is_proved()
+                        })
+                    })
+                })
+            {
+                return false;
+            }
+        }
+        !budget.expired()
+    }
 }

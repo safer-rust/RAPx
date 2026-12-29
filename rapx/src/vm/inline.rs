@@ -111,12 +111,36 @@ impl<'tcx> VmExecutor<'tcx> {
                 }),
         )
     }
+    // Preserve pointer provenance for every argument, including non-receiver fields.
+    pub(super) fn contract_method_args(
+        &self,
+        method: DefId,
+        args: &[ContractExpr<'tcx>],
+        scalar: impl Fn(&ContractExpr<'tcx>) -> Option<Int>,
+        value: impl Fn(&ContractExpr<'tcx>) -> Option<VmValue<'tcx>>,
+    ) -> Option<Vec<VmValue<'tcx>>> {
+        let inputs = self.tcx.fn_sig(method).skip_binder().inputs().skip_binder();
+        if inputs.len() != args.len() + 1 {
+            return None;
+        }
+        args.iter()
+            .zip(&inputs[1..])
+            .map(|(arg, ty)| {
+                if ty.is_raw_ptr() {
+                    value(arg)
+                } else {
+                    Some(VmValue::new(scalar(arg)?, *ty))
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn eval_contract_method(
         &self,
         method: DefId,
         receiver: VmValue<'tcx>,
         receiver_local: Option<Local>,
-        args: Vec<Int>,
+        args: Vec<VmValue<'tcx>>,
     ) -> Option<Int> {
         if args.is_empty()
             && crate::def_ids::other_api::is_vec_capacity(self.tcx, method)
@@ -135,11 +159,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let mut values = vec![receiver];
-        values.extend(
-            args.into_iter()
-                .zip(inputs[1..].iter())
-                .map(|(term, ty)| VmValue::new(term, *ty)),
-        );
+        values.extend(args);
         self.eval_contract_method_paths(method, &values, receiver_local)
     }
 
@@ -208,7 +228,8 @@ impl<'tcx> VmExecutor<'tcx> {
             };
             state.set_local(local, bound);
         }
-        if let Some(source) = receiver_local.filter(|_| receiver_ref.is_none()) {
+        if let Some(source) = receiver_local.filter(|_| receiver_ref.is_none() && input_ty.is_ref())
+        {
             for path in self.frame_field_paths(&frame, source) {
                 if let Some(value) = self.frame_field_value(&frame, source, &path) {
                     state.set_field_value(Local::from_usize(1), path, value.clone());
@@ -342,13 +363,23 @@ impl<'tcx> VmExecutor<'tcx> {
                     destination,
                     target: Some(next),
                     ..
-                } if predicate => {
+                } => {
                     let helper = mir_utils::dep_callee_def_id(func)?;
-                    let inputs = args
-                        .iter()
-                        .map(|arg| state.value_of_operand(&arg.node))
-                        .collect();
-                    let term = state.predicate_returns(state.clone(), helper, inputs)?;
+                    let term = if crate::def_ids::diagnostic_api::is_ptr_is_null(self.tcx, helper) {
+                        let [arg] = &args[..] else {
+                            return None;
+                        };
+                        let ptr = state.value_of_operand(&arg.node);
+                        ptr.z3_term.eq(0).ite(&Int::from_u64(1), &Int::from_u64(0))
+                    } else if predicate {
+                        let inputs = args
+                            .iter()
+                            .map(|arg| state.value_of_operand(&arg.node))
+                            .collect();
+                        state.predicate_returns(state.clone(), helper, inputs)?
+                    } else {
+                        return None;
+                    };
                     let ty = body.local_decls[destination.local].ty;
                     state.ensure_local_allocation(destination.local);
                     state.set_local(destination.local, VmValue::new(term, ty));

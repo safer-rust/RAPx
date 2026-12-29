@@ -414,6 +414,14 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             }
         }
 
+        if self.collected_loops(def_id).errors.is_empty() {
+            contract::loop_annotations::add_defaults(
+                self.tcx,
+                body.unwrap_or_else(|| self.tcx.optimized_mir(def_id)),
+                &mut loop_annotations,
+            );
+        }
+
         // Methods inherit struct invariants as entry facts.
         if crate::util::fn_info::get_type(self.tcx, def_id) == crate::util::fn_info::FnKind::Method
         {

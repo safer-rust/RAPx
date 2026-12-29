@@ -4,7 +4,7 @@
 
 mod raw;
 
-use super::super::{builder, entry_paths_to, field_bound, is_link_fact, link_payload_field};
+use super::super::{builder, field_bound, is_link_fact, link_payload_field};
 use super::*;
 use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
 use crate::compat::FxHashMap;
@@ -100,6 +100,15 @@ fn strictly_newer<'tcx>(
         if !body.local_decls.iter().any(|decl| relevant(decl.ty)) {
             continue;
         }
+        // Read-only queries cannot install links or export node addresses.
+        if raw
+            && matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn)
+            && (crate::vm::inline::pointer_query(tcx, did)
+                || crate::analysis::recursive::traversal::infer(tcx, tcx.parent(did))
+                    .is_some_and(|query| query.helper == Some(did)))
+        {
+            continue;
+        }
         let is_destructor = raw && container.destructor(tcx).is_some_and(|d| d.did == did);
         // No unchecked external constructors, helper calls or escaping pointers.
         if !matches!(tcx.def_kind(did), DefKind::AssocFn)
@@ -126,49 +135,8 @@ fn strictly_newer<'tcx>(
             }
             continue;
         }
-        if body.arg_count != 2
-            || body.local_decls[Local::from_usize(1)].ty.peel_refs() != owner
-            || !matches!(
-                body.local_decls[Local::from_usize(2)].ty.kind(),
-                TyKind::Param(_)
-            )
-            || !body.return_ty().is_unit()
-        {
-            return None;
-        }
-        let writer = PathGraph::new(tcx, did);
-        let mut covered = FxHashSet::default();
-        let mut remaining = limit;
-        for (bb, data) in body.basic_blocks.iter_enumerated() {
-            if matches!(data.rapx_terminator().kind, TerminatorKind::Return) {
-                let paths = entry_paths_to(&writer, bb.as_usize(), remaining, budget)?;
-                remaining -= paths.len();
-                for path in paths {
-                    builder::append_effect(&writer, &path, &endpoints, Some(field), true)?;
-                    covered.extend(path);
-                    created = true;
-                }
-            }
-        }
-        for (bb, data) in body.basic_blocks.iter_enumerated() {
-            if covered.contains(&bb.as_usize()) {
-                continue;
-            }
-            if !data.statements.is_empty() {
-                return None;
-            }
-            match &data.rapx_terminator().kind {
-                TerminatorKind::UnwindResume | TerminatorKind::Unreachable => {}
-                // The null constructor before Box::new has an unwind edge
-                // that drops the payload before the node is allocated.
-                TerminatorKind::Drop { place, .. }
-                    if raw
-                        && data.is_cleanup
-                        && place.as_local().is_some()
-                        && matches!(body.local_decls[place.local].ty.kind(), TyKind::Param(_)) => {}
-                _ => return None,
-            }
-        }
+        builder::only_appends(tcx, body, owner, &endpoints, field, raw, limit, budget)?;
+        created = true;
     }
     (created && !budget.expired()).then_some(())
 }

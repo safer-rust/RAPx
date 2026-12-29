@@ -37,6 +37,19 @@ Run `cargo rapx <command> --help` for options. Arguments after `--` go to
 - For `check` and `verify`, use `--jobs N` for parallel analysis or `--progress dashboard` for live progress.
 - Run `cargo rapx verify --aggressive` to check unannotated unsafe APIs with unconstrained inputs.
 
+### Loop invariants
+
+For verification, omitting a loop invariant has the same effect as writing
+`#[rapx::loops::invariant()]`. RAPx tries to prove inferred facts on entry
+and on every backedge. If it cannot prove a loop summary, it can still check
+bounded paths and reports the loop bound when it limits coverage. Explicit
+invariants add proof obligations.
+
+For a loop that consumes a `Vec`, RAPx can prove that a private accumulator
+satisfies its struct invariants on return. It checks the initial constructor,
+the method called with each item, and the move to the return place after
+iterator exhaustion. See [the raw pointer list](rapx/tests/verify_cases/linked_list_rawptr/src/lib.rs).
+
 ### Project-defined struct invariants
 
 With the `rapx` tool registered, use the Rust predicate form of
@@ -54,11 +67,39 @@ struct Counter {
 }
 ```
 
-Use `Tag(self)` for a method taking `&self` or `Tag(field)` for a function
-taking one scalar or raw pointer field by value. You can also refer to a
-method directly with `#[rapx::invariant(self.valid())]`. RAPx analyzes the
+Use `Tag(self)` for a method taking `&self` alone. For a predicate taking
+fields by value, list the fields in parameter order. RAPx checks each
+integer, boolean or raw pointer type against the corresponding parameter.
+Multiple parameters require safety-tags 0.11.5 or later.
+
+```rust
+tag!(Fits(offset: usize, capacity: usize) -> bool { offset <= capacity });
+
+#[rapx::invariant(Fits(offset, capacity))]
+struct Buffer {
+    capacity: usize,
+    offset: usize,
+}
+```
+
+You can also refer to a method directly with
+`#[rapx::invariant(self.valid())]`. RAPx analyzes the
 predicate’s MIR. Unsupported operations and unresolved pointer traversals
 can yield `UNKNOWN`. See the [verification examples](rapx/tests/verify_units/contracts/rust_invariants/src/lib.rs).
+
+For single-successor traversals, RAPx can infer the null case, the result
+of visiting a node twice, and the field followed at each step. It recognizes
+a loop or a local tail-recursive helper that shares one visited set. When
+the predicate requires a finite chain of distinct nodes, RAPx can prove
+preservation across supported fresh-node appends and head removal. A forward
+traversal alone gives no guarantee about back links.
+
+The [raw pointer list](rapx/tests/verify_cases/linked_list_rawptr/src/lib.rs)
+uses one predicate, `AcyclicDoublyLinked(head, tail)`. It checks each predecessor
+against the previous node and compares the last node with the tail. This
+also rules out cycles because the first repeated node would have a different
+predecessor on its second visit. RAPx can verify edits at either end by
+unfolding the boundary nodes and leaving the middle segment untouched.
 
 ## Quick Start
 

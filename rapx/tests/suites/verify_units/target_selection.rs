@@ -16,6 +16,7 @@ fn filter_by_module() {
         &["verify", "--mode", "scan", "--module", "b"],
     );
     assert_contain(&output, "function: b::g");
+    assert_not_contain(&output, "function: b::sum");
     assert_not_contain(&output, "function: a::f");
     assert_not_contain(&output, "function: c::h");
 }

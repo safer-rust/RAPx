@@ -168,6 +168,66 @@ enum StoragePolicy {
     Private,
 }
 
+/// Check the receiver binding and all reachable storage, including cleanup.
+/// A mutable receiver is fine when the body only reads through it. Pointer
+/// reads still have separate verification obligations at their call sites.
+pub(crate) fn reads_receiver_without_writing(tcx: TyCtxt<'_>, target: DefId) -> bool {
+    let body = tcx.optimized_mir(target);
+    let receiver = Local::from_usize(1);
+    if body.arg_count == 0
+        || !body.local_decls[receiver].ty.is_ref()
+        || moves_from_indirect_place(body)
+    {
+        return false;
+    }
+    let private = |place: &Place<'_>| place.local != receiver && !place.is_indirect();
+    body.basic_blocks.iter().all(|block| {
+        block.statements.iter().all(|stmt| match &stmt.kind {
+            StatementKind::Assign(pair) => {
+                private(&pair.0)
+                    && matches!(
+                        &pair.1,
+                        Rvalue::Use(..)
+                            | Rvalue::CopyForDeref(..)
+                            | Rvalue::Discriminant(..)
+                            | Rvalue::Ref(_, BorrowKind::Shared, _)
+                            | Rvalue::RawPtr(RawPtrKind::Const, _)
+                            | Rvalue::Aggregate(..)
+                            | Rvalue::UnaryOp(..)
+                            | Rvalue::BinaryOp(..)
+                            | Rvalue::Cast(..)
+                    )
+            }
+            StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => *l != receiver,
+            StatementKind::Nop => true,
+            _ => false,
+        }) && match &block.rapx_terminator().kind {
+            TerminatorKind::Goto { .. }
+            | TerminatorKind::SwitchInt { .. }
+            | TerminatorKind::Return
+            | TerminatorKind::Unreachable
+            | TerminatorKind::UnwindResume
+            | TerminatorKind::UnwindTerminate(_) => true,
+            TerminatorKind::Call {
+                func, destination, ..
+            } if private(destination) => func.const_fn_def().is_some_and(|(id, _)| {
+                diagnostic_api::is_ptr_is_null(tcx, id)
+                    || matches!(
+                        diagnostic_api::memory_api(tcx, id),
+                        Some(
+                            diagnostic_api::MemoryApi::Read
+                                | diagnostic_api::MemoryApi::ReadUnaligned
+                        )
+                    ) && tcx.type_is_copy_modulo_regions(
+                        typing_env_post_analysis(tcx, target),
+                        destination.ty(body, tcx).ty,
+                    )
+            }),
+            _ => false,
+        }
+    })
+}
+
 /// Inspect the blocks that can reach a normal or unwind exit. Unsafe calls
 /// still require their own checkpoint proofs.
 pub(crate) fn call_preserves_storage<'tcx>(

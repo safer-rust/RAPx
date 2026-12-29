@@ -422,18 +422,28 @@ pub(crate) fn struct_invariants<'tcx>(
                         continue;
                     }
                 };
-                let arg = call.args.first().and_then(|arg| match arg {
-                    Expr::Path(p) if call.args.len() == 1 => p.path.get_ident(),
-                    _ => None,
-                });
-                let Some(arg) = arg else {
+                let args = call
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        Expr::Path(p) if p.qself.is_none() => {
+                            p.path.get_ident().map(ToString::to_string)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(args) = args.filter(|args| {
+                    !args.is_empty() && (args.len() == 1 || !args.iter().any(|arg| arg == "self"))
+                }) else {
                     collected.diagnostics.push(ContractDiagnostic {
                         span: crate::compat::tool_attribute_span(attr),
-                        message: format!("project tag `{name}` expects self or one field"),
+                        message: format!(
+                            "project tag `{name}` expects self or one or more field names"
+                        ),
                     });
                     continue;
                 };
-                (name, InvariantSource::Tag(id, arg.to_string()))
+                (name, InvariantSource::Tag(id, args))
             }
             Some(Expr::MethodCall(call))
                 if call.args.is_empty()

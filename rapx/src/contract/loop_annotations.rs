@@ -2,7 +2,7 @@
 //!
 //! `rapx::loops::invariant` holds at the loop head on first entry and on every
 //! backedge. The verifier can derive facts for a normal loop exit.
-//! An empty `invariant()` requests pointer induction without supplying facts.
+//! Missing and empty invariants both request induction without supplying facts.
 //! Reclaiming a cursor requires proof that later targets survive the release.
 //! `rapx::loops::ensures` adds an explicit obligation at every normal exit.
 //! `rapx::loops::exit` replaces that obligation at an annotated break.
@@ -85,6 +85,63 @@ pub(crate) fn local_init_array(
 pub(crate) struct CollectedLoops<'tcx> {
     pub by_header: LoopAnnotations<'tcx>,
     pub errors: Vec<(Span, LoopAnnotationKind, String)>,
+}
+
+/// Add proof requests only after target selection. A loop by itself does not
+/// make a safe function a verification target or introduce a precondition.
+pub(crate) fn add_defaults<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    annotations: &mut LoopAnnotations<'tcx>,
+) {
+    use rustc_hir::intravisit::{self, Visitor};
+    let mut missing = crate::analysis::path::loops::natural_headers(body);
+    missing.retain(|header| !annotations.contains_key(header));
+    if missing.is_empty() {
+        return;
+    }
+
+    // As for explicit clauses, only use a source extent for a uniquely
+    // resolved while/loop. A desugared for loop has no such exit span.
+    struct Spans<'a, 'tcx> {
+        body: &'a Body<'tcx>,
+        spans: FxHashMap<BasicBlock, Span>,
+    }
+    impl<'tcx> Visitor<'tcx> for Spans<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx rustc_hir::Expr<'tcx>) {
+            if matches!(
+                expr.kind,
+                ExprKind::Loop(_, _, LoopSource::While | LoopSource::Loop, _)
+            ) && !expr.span.from_expansion()
+                && let Some((header, _)) = loop_header(self.body, expr.span)
+            {
+                self.spans.insert(header, expr.span);
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut source = Spans {
+        body,
+        spans: FxHashMap::default(),
+    };
+    if let Some(local) = body.source.def_id().as_local()
+        && let Some(hir) = tcx.hir_maybe_body_owned_by(local)
+    {
+        source.visit_body(hir);
+    }
+    for header in missing {
+        annotations.insert(
+            header,
+            vec![LoopAnnotation {
+                site: LoopSite {
+                    name: LoopAnnotationKind::Invariant,
+                    loop_span: source.spans.get(&header).copied(),
+                    break_span: None,
+                },
+                properties: Vec::new(),
+            }],
+        );
+    }
 }
 
 /// The iterator field that supplies a named index at the loop head.

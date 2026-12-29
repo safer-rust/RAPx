@@ -208,7 +208,8 @@ pub(super) fn forward_reference_array<'tcx>(
             .ok()?,
     );
     let requires = get_call_requires_from_annotation(tcx, callee);
-    let annotations = loop_annotations::collect(tcx, callee);
+    let mut annotations = loop_annotations::collect(tcx, callee);
+    loop_annotations::add_defaults(tcx, callee_body, &mut annotations.by_header);
     if annotations.by_header.is_empty()
         || !annotations.errors.is_empty()
         || requires.properties.is_empty()

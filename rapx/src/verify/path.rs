@@ -600,7 +600,11 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
         let budget = self.budget.filter(|budget| !budget.expired())?;
         let tcx = graph.tcx();
         let mut annotations = loop_annotations::collect(tcx, graph.def_id());
-        if !annotations.errors.is_empty() || annotations.by_header.is_empty() {
+        if !annotations.errors.is_empty() {
+            return None;
+        }
+        loop_annotations::add_defaults(tcx, graph.cfg.body(), &mut annotations.by_header);
+        if annotations.by_header.is_empty() {
             return None;
         }
         let clauses = annotations.by_header.values().flatten();

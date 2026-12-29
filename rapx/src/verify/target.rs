@@ -82,7 +82,7 @@ pub(crate) struct FunctionTarget<'tcx> {
     /// Declared struct invariants and built-in invariants for checked functions.
     pub invariants: Vec<Property<'tcx>>,
 
-    /// Source loop contracts bound to MIR headers.
+    /// Loop contracts bound to MIR headers, including implicit empty invariants.
     pub loop_annotations: LoopAnnotations<'tcx>,
 
     /// Raw pointer dereference checkpoints and their safety obligations.
@@ -438,7 +438,7 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
             && let Some(first) = function_attempts.first().map(|attempt| &attempt.target)
             && first.all_checkpoints().next().is_none()
             && first.invariants.is_empty()
-            && first.loop_annotations.is_empty()
+            && self.collected_loops(def_id).by_header.is_empty()
             && self.collected_loops(def_id).errors.is_empty()
         {
             return;
