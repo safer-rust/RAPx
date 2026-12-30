@@ -7,6 +7,8 @@ mod raw;
 use super::*;
 use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
 use crate::compat::FxHashMap;
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::{analysis::dataflow::mir_effects::global_box_deallocation, proof::segment::insert};
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::{AggregateKind, START_BLOCK};
@@ -487,17 +489,15 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         if !released || values.get(&cursor) != Some(&Source::Field(field)) {
             return None;
         }
+        let local = ContractPlace::local(cursor.as_usize(), vec![]);
+        let required = cursor_requirements(graph, &local, object, raw, read, from_raw)?;
         // Establish the head facts from the input field at entry and from
         // the successor's field invariants on the backedge.
         let mut inferred = Vec::new();
         let mut acyclic = false;
         if raw {
-            let source = copied_place_source(
-                body,
-                initial,
-                &ContractPlace::local(cursor.as_usize(), vec![]),
-            )?;
-            let access = self.cursor_invariant(&source, cursor, object, field)?;
+            let source = copied_place_source(body, initial, &local)?;
+            let access = self.cursor_invariant(&source, local, object, field, &required)?;
             // We checked that the only backedge saves exactly this field,
             // frees the old cursor and never writes to any remaining node.
             // Thus the new traversal is a suffix of the distinct entry chain.
@@ -520,8 +520,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     .into_iter()
                     .filter(|p| !invariants.iter().any(|goal| matches(goal, p))),
             );
-        } else {
-            self.check_optional_links(cursor, initial, object, field, from_raw, invariants)?;
         }
         successor_survives_release(
             graph,
@@ -532,6 +530,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             self.path_limit,
             self.cache.budget,
         )?;
+        if !raw {
+            self.check_optional_links(cursor, initial, object, field, &required, invariants)?;
+        }
         for (goals, phases) in [
             (invariants, ["first entry", "backedge"]),
             (
@@ -563,7 +564,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         initial: &Operand<'tcx>,
         object: Ty<'tcx>,
         field: usize,
-        from_raw: BasicBlock,
+        required: &[Property<'tcx>],
         invariants: &[Property<'tcx>],
     ) -> Option<()> {
         let graph = self.graph;
@@ -576,56 +577,167 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let owner = body.local_decls[source.local].ty.peel_refs();
         let entry = instantiated_invariants(tcx, graph.def_id(), owner);
         let node = instantiated_invariants(tcx, graph.def_id(), object);
-        // Transfer the preconditions of the actual Box::from_raw call.
-        // Hazards such as Alias must still be checked at the use site.
-        let TerminatorKind::Call { func, .. } = &body.basic_blocks[from_raw].rapx_terminator().kind
+        let covers = |goal: &Property<'tcx>| {
+            if !is_link_fact(goal, object) {
+                return false;
+            }
+            let matches = |fact: &Property<'tcx>, index| {
+                fact.contract_kind() == ContractKind::Precond
+                    && fact.kind() == goal.kind()
+                    && is_link_fact(fact, object)
+                    && fact.target_place().and_then(|p| link_payload_field(tcx, p)) == Some(index)
+            };
+            entry.iter().any(|p| matches(p, root))
+                && self.function_requires.iter().any(|p| {
+                    matches(p, root)
+                        && p.target_place()
+                            .is_some_and(|place| place.base.to_local() == source.local)
+                })
+                && node.iter().any(|p| matches(p, field))
+        };
+        for goal in invariants {
+            let place = goal.target_place()?;
+            if place.base.to_local() != cursor
+                || !some_payload(tcx, &place.projections)
+                || !covers(goal)
+            {
+                return None;
+            }
+        }
+        // Some carries a NonNull. The private insertion proof above checked
+        // that each published link comes from a complete, initialized Box.
+        // Neither Typed nor Allocated alone establishes these read conditions.
+        required
+            .iter()
+            .all(|goal| match goal.kind() {
+                Some(PropertyKind::NonNull) => true,
+                Some(PropertyKind::Init | PropertyKind::InBound) => {
+                    single_node_access(goal, object)
+                }
+                _ => covers(goal),
+            })
+            .then_some(())
+    }
+}
+
+/// The checked iteration reads one node and reclaims it via Box::from_raw.
+/// Rebind both checkpoints to the cursor. Hazards stay at their use sites.
+fn cursor_requirements<'tcx>(
+    graph: &PathGraph<'tcx>,
+    cursor: &ContractPlace,
+    object: Ty<'tcx>,
+    raw: bool,
+    read: BasicBlock,
+    from_raw: BasicBlock,
+) -> Option<Vec<Property<'tcx>>> {
+    let tcx = graph.tcx();
+    let mut contracts = crate::contract::registry::ContractRegistry::new(tcx);
+    let mut call = |block: BasicBlock| {
+        let body = graph.cfg.body();
+        let TerminatorKind::Call {
+            func,
+            args: operands,
+            ..
+        } = &body.basic_blocks[block].rapx_terminator().kind
         else {
             return None;
         };
         let (callee, args) = func.const_fn_def()?;
-        let mut required = FxHashSet::default();
-        for mut fact in crate::contract::registry::query_json_contracts(tcx, callee) {
+        let [input] = operands.as_ref() else {
+            return None;
+        };
+        let ty = input.node.ty(&body.local_decls, tcx).peel_refs();
+        let mut goals = Vec::new();
+        for fact in contracts.instantiated_requires(graph.def_id(), callee, args)? {
             if fact.contract_kind() != ContractKind::Precond {
                 continue;
             }
-            crate::contract::place::instantiate_call_property(tcx, graph.def_id(), args, &mut fact);
-            if !is_link_fact(&fact, object) {
-                return None;
-            }
-            required.insert(fact.kind()?);
-        }
-        // Missing contract metadata cannot justify releasing a node.
-        if !required.contains(&PropertyKind::Owning) {
-            return None;
-        }
-        for goal in invariants {
-            let place = goal.target_place()?;
-            if !is_link_fact(goal, object)
-                || place.base.to_local() != cursor
-                || !some_payload(tcx, &place.projections)
-            {
-                return None;
-            }
-            required.insert(goal.kind()?);
-        }
-        for kind in required {
-            let covers = |fact: &Property<'tcx>, index| {
-                fact.contract_kind() == ContractKind::Precond
-                    && fact.kind() == Some(kind)
-                    && is_link_fact(fact, object)
-                    && fact.target_place().and_then(|p| link_payload_field(tcx, p)) == Some(index)
+            let (source, mut property) = safety_tags::ir::split_property_place(&fact)?;
+            let target = crate::contract::place::projected_ty(tcx, ty, &source.projections)?;
+            // NonNull's field may carry a non-null pattern on its raw pointer type.
+            let target = match target.kind_ref() {
+                TyKind::Pat(inner, _) => *inner,
+                _ => target,
             };
-            if !entry.iter().any(|p| covers(p, root))
-                || !self.function_requires.iter().any(|p| {
-                    covers(p, root)
-                        && p.target_place()
-                            .is_some_and(|place| place.base.to_local() == source.local)
-                })
-                || !node.iter().any(|p| covers(p, field))
+            if source.base.to_local().as_usize() != 1
+                || !target.is_raw_ptr()
+                || mir_utils::pointee_ty(target) != Some(object)
             {
                 return None;
             }
+            safety_tags::ir::map_property_places(&mut property, &mut |place| {
+                *place = cursor.clone()
+            });
+            append_requirements(&property, object, &mut goals)?;
         }
-        Some(())
+        (!goals.is_empty()).then_some(goals)
+    };
+    let mut goals = if raw {
+        crate::contract::raw_ptr_deref_requirements(
+            cursor.clone(),
+            object,
+            crate::analysis::safety_flow::RawPtrAccess::Read,
+        )
+        .iter()
+        .map(cursor_atom)
+        .collect::<Option<Vec<_>>>()?
+    } else {
+        call(read)?
+    };
+    let release = call(from_raw)?;
+    if !release
+        .iter()
+        .any(|p| p.kind() == Some(PropertyKind::Owning))
+    {
+        return None;
     }
+    for goal in release {
+        if !goals.contains(&goal) {
+            goals.push(goal);
+        }
+    }
+    Some(goals)
+}
+
+/// A node containing the successor pointer cannot be zero-sized. Only
+/// discard that impossible alternative, never weaken a general disjunction.
+fn append_requirements<'tcx>(
+    p: &Property<'tcx>,
+    object: Ty<'tcx>,
+    out: &mut Vec<Property<'tcx>>,
+) -> Option<()> {
+    match p {
+        Property::And(and) => {
+            for child in &and.conjuncts {
+                append_requirements(child, object, out)?;
+            }
+        }
+        Property::Or(or) => {
+            let mut live = or.disjuncts.iter().filter(|child| !node_zst(child, object));
+            let only = live.next()?;
+            if live.next().is_some() {
+                return None;
+            }
+            append_requirements(only, object, out)?;
+        }
+        Property::Atom(_) => out.push(cursor_atom(p)?),
+    }
+    Some(())
+}
+
+fn node_zst<'tcx>(p: &Property<'tcx>, object: Ty<'tcx>) -> bool {
+    p.kind() == Some(PropertyKind::Size)
+        && matches!(p.args(), [PropertyArg::Ty(t), PropertyArg::Expr(ContractExpr::Const(0))] if *t == object)
+}
+
+/// Compare the resolved operands independently of their display origin.
+fn cursor_atom<'tcx>(p: &Property<'tcx>) -> Option<Property<'tcx>> {
+    let kind = p.kind()?;
+    let mut args = p.args().to_vec();
+    if matches!(args.as_slice(), [_, PropertyArg::Ty(_)])
+        && let Some((_, count)) = p.memory_access(|n| Some(n.clone()))
+    {
+        args.push(count);
+    }
+    Some(Property::new_atom(kind, args))
 }

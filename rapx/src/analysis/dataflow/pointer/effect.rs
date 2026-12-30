@@ -177,7 +177,7 @@ fn opaque_ownership_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> 
     if raw_args.next().is_some() {
         return None;
     }
-    let contracts = crate::contract::registry::query_json_contracts(tcx, callee);
+    let contracts = crate::contract::registry::query_json_contracts(tcx, callee)?;
     let on_source = |kind| {
         contracts.iter().find(|property| {
             property.kind() == Some(kind)

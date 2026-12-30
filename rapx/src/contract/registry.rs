@@ -10,6 +10,7 @@ use super::{
     resolve::{parse_list, returns_bool},
 };
 use crate::compat::{FxHashMap, GenericArgsRef};
+use crate::util::mir_utils::is_std_crate_def_id;
 use crate::util::name::{parse_signature, public_def_path};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt};
@@ -44,6 +45,38 @@ impl<'tcx> ContractRegistry<'tcx> {
             }
             collected
         })
+    }
+
+    /// Prefer the declaration, including any diagnostics. An explicit empty
+    /// library entry is distinct from a missing contract.
+    pub(crate) fn direct_requires(&mut self, id: DefId) -> Option<CollectedProperties<'tcx>> {
+        let mut requirements = self.requires(id).clone();
+        if requirements.is_empty() {
+            // A local implementation can implement a standard-library trait.
+            if !is_std_crate_def_id(self.tcx, super::trait_method_or_self(self.tcx, id)) {
+                return None;
+            }
+            requirements.properties = query_json_contracts(self.tcx, id)?;
+        }
+        Some(requirements)
+    }
+
+    /// Specialize a direct call without assuming anything about nested calls.
+    /// Proofs requiring complete contracts cannot use a partial declaration.
+    pub(crate) fn instantiated_requires(
+        &mut self,
+        caller: DefId,
+        callee: DefId,
+        args: GenericArgsRef<'tcx>,
+    ) -> Option<Vec<Property<'tcx>>> {
+        let mut requirements = self.direct_requires(callee)?;
+        if !requirements.diagnostics.is_empty() || requirements.properties.is_empty() {
+            return None;
+        }
+        for property in &mut requirements.properties {
+            instantiate_call_property(self.tcx, caller, args, property);
+        }
+        Some(requirements.properties)
     }
 
     /// All implementations share a declaration. Rebind its generics only
@@ -303,12 +336,13 @@ fn entry_to_property<'tcx>(
 
 /// Bind trait requirements in the declaring signature before substituting
 /// the implementation's types. API entries use the callee's own signature.
-pub(crate) fn query_json_contracts<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<Property<'tcx>> {
+pub(crate) fn query_json_contracts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> Option<Vec<Property<'tcx>>> {
     let declaration = super::trait_method_or_self(tcx, def_id);
     let path = public_def_path(tcx, declaration);
-    let Some(entries) = json::requirements(&path) else {
-        return Vec::new();
-    };
+    let entries = json::requirements(&path)?;
     if declaration != def_id
         && get_std_trait_method(&path).is_some()
         && let Some(args) = trait_method_args(tcx, def_id)
@@ -317,9 +351,9 @@ pub(crate) fn query_json_contracts<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Ve
         for property in &mut properties {
             instantiate_call_property(tcx, def_id, args, property);
         }
-        return properties;
+        return Some(properties);
     }
-    parse_json_contracts(tcx, def_id, entries)
+    Some(parse_json_contracts(tcx, def_id, entries))
 }
 
 /// Parse the contract at an explicit JSON key using a function's parameter types.

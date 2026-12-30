@@ -8,7 +8,6 @@ use crate::contract::{
     attr::{CollectedProperties, function_has_rapx_struct_invariant},
     registry::ContractRegistry,
 };
-use crate::util::mir_utils::is_std_crate_def_id;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use std::{collections::HashSet, sync::Arc};
@@ -295,12 +294,7 @@ fn resolve_chain_contracts<'tcx>(
         let Some((sub_def_id, callee_args)) = site.direct_callee(body) else {
             continue;
         };
-        let mut reqs = declared.requires(sub_def_id).clone();
-
-        if reqs.is_empty() && is_std_crate_def_id(tcx, sub_def_id) {
-            reqs.properties = crate::contract::registry::query_json_contracts(tcx, sub_def_id);
-        }
-
+        let mut reqs = declared.direct_requires(sub_def_id).unwrap_or_default();
         if reqs.is_empty() {
             reqs = resolve_chain_contracts(tcx, declared, sub_def_id, flows, visited);
         }
@@ -339,19 +333,12 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
     ) -> Arc<CollectedProperties<'tcx>> {
         let tcx = self.tcx;
         let declared = &mut self.contracts;
-        // A trait can be in the standard library while its impl is not.
-        let declaration = crate::contract::trait_method_or_self(tcx, callee_def_id);
-        let is_std = is_std_crate_def_id(tcx, declaration);
-
         self.fn_contract_cache
             .entry((callee_def_id, follow_chain))
             .or_insert_with(|| {
-                let mut requires = declared.requires(callee_def_id).clone();
-
-                if requires.is_empty() && is_std {
-                    requires.properties =
-                        crate::contract::registry::query_json_contracts(tcx, callee_def_id);
-                }
+                let direct = declared.direct_requires(callee_def_id);
+                let missing = direct.is_none();
+                let mut requires = direct.unwrap_or_default();
 
                 if requires.is_empty() && follow_chain {
                     let mut visited = HashSet::new();
@@ -362,29 +349,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         &mut self.flows,
                         &mut visited,
                     );
-                    if requires.is_empty() {
-                        // Safe callees, intrinsics, and verified bodies need no JSON contract.
-                        let is_intrinsic =
-                            crate::def_ids::intrinsic_api::is_intrinsic(tcx, callee_def_id);
-                        let has_json_entry = is_std
-                            && crate::contract::registry::get_std_contracts_from_json(
-                                tcx,
-                                callee_def_id,
-                            )
-                            .is_some();
-                        let is_verify_target = callee_def_id
-                            .as_local()
-                            .is_some_and(|id| is_marked_body(tcx, id));
-                        if is_unsafe_fn(tcx, callee_def_id)
-                            && !is_intrinsic
-                            && !has_json_entry
-                            && !is_verify_target
-                        {
-                            let path =
-                                crate::util::name::get_cleaned_def_path_name(tcx, callee_def_id);
-                            rap_warn!("no safety contracts found for callee \"{path}\"");
-                        }
-                    } else {
+                    if !requires.is_empty() {
                         let path = crate::util::name::get_cleaned_def_path_name(tcx, callee_def_id);
                         rap_debug!(
                             "resolved {} safety contract(s) for callee \"{path}\" via call chain",
@@ -393,17 +358,18 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                     }
                 }
 
-                if requires.is_empty() {
-                    // An empty JSON contract or a verified body without obligations needs no requirements.
-                    let has_json_entry = is_std
-                        && crate::contract::registry::get_std_contracts_from_json(
-                            tcx,
-                            callee_def_id,
-                        )
-                        .is_some();
+                if missing && requires.is_empty() {
                     let is_verify_target = callee_def_id
                         .as_local()
                         .is_some_and(|id| is_marked_body(tcx, id));
+                    if follow_chain
+                        && !is_verify_target
+                        && is_unsafe_fn(tcx, callee_def_id)
+                        && !crate::def_ids::intrinsic_api::is_intrinsic(tcx, callee_def_id)
+                    {
+                        let path = crate::util::name::get_cleaned_def_path_name(tcx, callee_def_id);
+                        rap_warn!("no safety contracts found for callee \"{path}\"");
+                    }
                     let verified_body_has_no_obligations = follow_chain
                         && is_verify_target
                         && !function_has_rapx_struct_invariant(tcx, callee_def_id)
@@ -411,10 +377,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                             .flows
                             .function(callee_def_id)
                             .is_some_and(|flow| flow.operations.is_empty());
-                    if !has_json_entry
-                        && (!is_verify_target
-                            || (follow_chain && !verified_body_has_no_obligations))
-                    {
+                    if !is_verify_target || (follow_chain && !verified_body_has_no_obligations) {
                         requires
                             .properties
                             .push(Property::new_simple(crate::contract::PropertyKind::Unknown));

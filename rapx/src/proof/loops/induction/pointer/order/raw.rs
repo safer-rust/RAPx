@@ -71,8 +71,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         cursor: Local,
         field: usize,
     ) -> (bool, Vec<Property<'tcx>>) {
-        use crate::vm::traversal;
         use crate::proof::segment::{bound_segment, query_binding};
+        use crate::vm::traversal;
         use rustc_middle::mir::VarDebugInfoContents;
 
         let tcx = self.graph.tcx();
@@ -119,11 +119,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     pub(super) fn cursor_invariant(
         &self,
         source: &ContractPlace,
-        cursor: Local,
+        local: ContractPlace,
         object: Ty<'tcx>,
         field: usize,
+        required: &[Property<'tcx>],
     ) -> Option<Property<'tcx>> {
-        let local = ContractPlace::local(cursor.as_usize(), vec![]);
         let mut candidates = guarded_facts(self.function_requires, source, &local, object);
         let facts = instantiated_invariants(self.graph.tcx(), self.graph.def_id(), object);
         let successor = ContractPlace::local(1, vec![field]);
@@ -132,16 +132,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         // The loop assigns the saved field directly to the cursor. Its facts
         // do not depend on other candidates, so one intersection suffices.
         candidates.retain(|p| backedge.contains(p));
-        // Use the same read contract as the checkpoint, plus the ownership
-        // needed to reclaim the object with Box::from_raw.
         use PropertyKind as K;
-        let pointer = PropertyArg::Expr(ContractExpr::Place(local.clone()));
-        let mut required = crate::contract::raw_ptr_deref_requirements(
-            local,
-            object,
-            crate::analysis::safety_flow::RawPtrAccess::Read,
-        );
-        required.push(Property::new_atom(K::Owning, vec![pointer.clone()]));
+        let pointer = PropertyArg::Expr(ContractExpr::Place(local));
         if !required.iter().all(|p| candidates.contains(p)) {
             return None;
         }
@@ -187,10 +179,7 @@ fn guarded_facts<'tcx>(
                 if atom.contract_kind != ContractKind::Precond {
                     return Some(vec![]);
                 }
-                // A struct containing the loaded raw pointer cannot have size zero.
-                if matches!((atom.kind, atom.args.as_slice()),
-                    (K::Size, [PropertyArg::Ty(t), PropertyArg::Expr(ContractExpr::Const(0))]) if *t == object)
-                {
+                if node_zst(p, object) {
                     return None;
                 }
                 if !matches!(
@@ -202,13 +191,7 @@ fn guarded_facts<'tcx>(
                 if atom.kind == K::Null {
                     return None;
                 }
-                let mut args = atom.args.clone();
-                if matches!(atom.kind, K::Allocated | K::InBound)
-                    && matches!(args.as_slice(), [_, PropertyArg::Ty(_)])
-                {
-                    args.push(PropertyArg::Expr(ContractExpr::Const(1)));
-                }
-                Some(vec![Property::new_atom(atom.kind, args)])
+                Some(vec![cursor_atom(p)?])
             }
         }
     }
@@ -248,6 +231,8 @@ pub(super) fn implies<'tcx>(source: &Property<'tcx>, goal: &Property<'tcx>) -> b
         }
         (_, Property::Or(or)) => or.disjuncts.iter().any(|p| implies(source, p)),
         (Property::And(and), _) => and.conjuncts.iter().any(|p| implies(p, goal)),
-        (Property::Atom(a), Property::Atom(b)) => a == b,
+        (Property::Atom(a), Property::Atom(b)) => {
+            a.contract_kind == b.contract_kind && cursor_atom(source) == cursor_atom(goal)
+        }
     }
 }

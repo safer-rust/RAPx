@@ -28,8 +28,9 @@ use crate::{
 };
 
 use super::{
-    super::LocalUse, LoopProofPath, LoopVerifier, deref_field, entry_paths_to,
-    pointer::link_payload_field,
+    super::LocalUse,
+    LoopProofPath, LoopVerifier, deref_field, entry_paths_to,
+    pointer::{is_link_fact, link_payload_field},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,17 +128,7 @@ pub(super) fn preserves_link_alignment<'tcx>(
         hypotheses.iter().any(|fact| {
             fact.kind() == Some(kind)
                 && fact.target_place() == Some(target)
-                && match kind {
-                    PropertyKind::Typed => fact.try_type_arg_at(1) == Some(*pointee),
-                    PropertyKind::Allocated => {
-                        fact.try_type_arg_at(1) == Some(*pointee)
-                            && matches!(
-                                fact.args().get(2).and_then(PropertyArg::expr),
-                                Some(ContractExpr::Const(1))
-                            )
-                    }
-                    _ => true,
-                }
+                && (kind == PropertyKind::Alias || is_link_fact(fact, *pointee))
         })
     });
     for path in paths {

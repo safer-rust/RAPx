@@ -813,24 +813,23 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     }
 }
 
-/// Link induction covers a single node. Resolve an omitted allocation
-/// count from the tag definition, but never default an unknown expression.
-pub(super) fn is_link_fact<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool {
-    use safety_tags::spec::AllocatedArgs;
+/// A link covers one complete node. Resolve omitted counts from the
+/// signature, without treating an unknown expression as a default.
+fn single_node_access<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool {
+    matches!(
+        fact.args(),
+        [_, PropertyArg::Ty(_)] | [_, PropertyArg::Ty(_), _]
+    ) && fact.memory_access(|arg| match arg.expr()? {
+        ContractExpr::Const(n) => Some(*n),
+        _ => None,
+    }) == Some((Some(node), 1))
+}
 
+pub(super) fn is_link_fact<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool {
     match (fact.kind(), fact.args()) {
-        (Some(PropertyKind::Align | PropertyKind::Typed), [_, PropertyArg::Ty(t)]) => *t == node,
+        (Some(PropertyKind::Align), [_, PropertyArg::Ty(t)]) => *t == node,
         (Some(PropertyKind::Owning), [_]) => true,
-        (Some(PropertyKind::Allocated), _) => {
-            let Some(AllocatedArgs::Elements(args)) = AllocatedArgs::from_property(fact) else {
-                return false;
-            };
-            args.t == node
-                && match args.n {
-                    Some(n) => matches!(n, ContractExpr::Const(1)),
-                    None => args.n_default == 1,
-                }
-        }
+        (Some(PropertyKind::Allocated | PropertyKind::Typed), _) => single_node_access(fact, node),
         _ => false,
     }
 }
