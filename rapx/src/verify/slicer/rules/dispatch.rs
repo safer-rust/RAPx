@@ -6,7 +6,7 @@ use rustc_middle::mir::{
     StatementKind, Terminator, TerminatorKind,
 };
 
-use crate::analysis::dataflow::types::DataflowGraph;
+use crate::analysis::dataflow::{mir_effects::is_dead_cleanup, types::DataflowGraph};
 use crate::util::def_use::{RelevantPlaces, operand_uses};
 
 use super::super::BackwardSlicer;
@@ -151,6 +151,18 @@ pub(super) fn apply_statement(ctx: &mut StatementContext<'_, '_>) {
 
 pub(super) fn apply_terminator(ctx: &mut TerminatorContext<'_, '_>) {
     let name = match &ctx.terminator.kind {
+        // The VM drops this path at the call.
+        TerminatorKind::Call { .. }
+            if is_dead_cleanup(ctx.slicer.tcx, ctx.def_id, ctx.terminator, ctx.successor) =>
+        {
+            ctx.items.push(RelevantItem::Terminator {
+                global_block: None,
+                def_id: ctx.def_id,
+                block: ctx.block,
+                switch_succ: ctx.successor,
+            });
+            "DeadCleanup"
+        }
         TerminatorKind::Call {
             func,
             args,

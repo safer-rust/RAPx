@@ -8,7 +8,10 @@ use rustc_middle::mir::{Local, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{Ty, TyKind};
 use z3::ast::{Ast, Int};
 
-use crate::analysis::dataflow::pointer_flow::{LocalSource, local_source};
+use crate::analysis::dataflow::{
+    mir_effects::is_dead_cleanup,
+    pointer_flow::{LocalSource, local_source},
+};
 use crate::limit::TargetTimeBudget;
 use crate::{analysis::path::CallArg, compat::FxHashSet, def_ids::type_ids, vm::RelevantItem};
 
@@ -420,6 +423,11 @@ impl<'tcx> VmExecutor<'tcx> {
             } => {
                 let body = self.body_for(*def_id);
                 let terminator = &body.basic_blocks[*block].rapx_terminator();
+                if matches!(cleanup, CleanupPolicy::NormalOnly)
+                    && is_dead_cleanup(self.tcx, *def_id, terminator, *switch_succ)
+                {
+                    return false;
+                }
                 self.path_state.diagnostics.active_mir = Some(ActiveMirLocation {
                     def_id: *def_id,
                     block: block.as_usize(),
