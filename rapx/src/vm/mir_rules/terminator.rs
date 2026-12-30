@@ -186,6 +186,7 @@ pub(crate) fn exec_assert<'tcx>(
 }
 
 pub(crate) fn exec_drop<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>) {
+    state.record_value_drop(place);
     if let Some(alloc_id) = state
         .path_state
         .current_frame

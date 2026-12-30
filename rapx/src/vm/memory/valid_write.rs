@@ -39,15 +39,8 @@ impl<'tcx> VmExecutor<'tcx> {
         value: Option<&VmValue<'tcx>>,
         count: &Int,
     ) -> bool {
-        // The buffer of a `Vec<T>` has the type `u8`. Only its initialized
-        // prefix names `T`.
-        let prefix = self.content(id).copied_prefix.as_ref().map(|(ty, _)| *ty);
-        let element = self.alloc(id).element_ty.as_ty();
-        let storage = match (element, prefix) {
-            (Some(element), Some(prefix)) if element == self.tcx.types.u8 => Some(prefix),
-            _ => element,
-        };
-        let Some((storage, written)) = storage.zip(mir_utils::pointee_ty(pointer.ty)) else {
+        let written = mir_utils::pointee_ty(pointer.ty);
+        let Some((storage, written)) = self.stored_element_ty(id).zip(written) else {
             return true;
         };
         let offset = match &pointer.provenance {
@@ -55,6 +48,17 @@ impl<'tcx> VmExecutor<'tcx> {
             _ => &pointer.z3_term - &self.alloc(id).base,
         };
         self.accepts_write(storage, &offset, written, value, count)
+    }
+
+    /// The type of the elements in `id`. The buffer of a `Vec<T>` has the type
+    /// `u8`, and only its initialized prefix names `T`.
+    pub(super) fn stored_element_ty(&self, id: AllocId) -> Option<Ty<'tcx>> {
+        let prefix = self.content(id).copied_prefix.as_ref().map(|(ty, _)| *ty);
+        let element = self.alloc(id).element_ty.as_ty();
+        match (element, prefix) {
+            (Some(element), Some(prefix)) if element == self.tcx.types.u8 => Some(prefix),
+            _ => element,
+        }
     }
 
     /// Whether storage of type `storage` accepts `count` values of type `written`

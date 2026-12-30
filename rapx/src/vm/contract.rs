@@ -720,6 +720,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 index_bounds: None,
                 align_n: heap_align_n,
                 into_raw_id: None,
+                read_by: None,
             },
             source: ValueSource::None,
         }

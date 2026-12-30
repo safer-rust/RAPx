@@ -173,9 +173,10 @@ pub(crate) enum RelevantItem<'tcx> {
     },
     /// A MIR terminator retained from a basic block.  For a `SwitchInt`, `block`
     /// is the switch block and `switch_succ` is the successor taken along this
-    /// path (so the VM need not re-resolve it from the path); for any other
-    /// terminator — or when the path ends at the checkpoint — `switch_succ` is
-    /// `None`.
+    /// path (so the VM need not re-resolve it from the path). A `Call` keeps its
+    /// cleanup successor if it cannot unwind, so the VM drops the path. For any
+    /// other terminator — or when the path ends at the checkpoint — `switch_succ`
+    /// is `None`.
     Terminator {
         def_id: DefId,
         block: BasicBlock,

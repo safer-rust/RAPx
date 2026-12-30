@@ -516,6 +516,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 align_n,
                 init: base.facts.init,
                 into_raw_id: base.facts.into_raw_id,
+                read_by: None,
             },
             source: match base.source {
                 ValueSource::ExternalStatic(def_id) => ValueSource::ExternalStatic(def_id),

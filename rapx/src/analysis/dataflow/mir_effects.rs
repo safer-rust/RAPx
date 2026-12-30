@@ -4,10 +4,12 @@
 use crate::compat::TyKindRef as _;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
+    middle::codegen_fn_attrs::CodegenFnAttrFlags,
     mir::{
         BasicBlock, Body, BorrowKind, CastKind, ConstOperand, Local, Location,
         NonDivergingIntrinsic, Operand, Place, ProjectionElem, RETURN_PLACE, RawPtrKind, Rvalue,
-        START_BLOCK, Statement, StatementKind, TerminatorKind, UnOp, UnwindAction, visit::Visitor,
+        START_BLOCK, Statement, StatementKind, Terminator, TerminatorKind, UnOp, UnwindAction,
+        visit::Visitor,
     },
     ty::{EarlyBinder, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypingEnv},
 };
@@ -1055,6 +1057,76 @@ pub(crate) fn moves_from_indirect_place(body: &Body<'_>) -> bool {
     let mut visitor = IndirectMove(false);
     visitor.visit_body(body);
     visitor.0
+}
+
+/// Whether `successor` is the cleanup block of a call that cannot unwind.
+pub(crate) fn is_dead_cleanup<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    terminator: &Terminator<'tcx>,
+    successor: Option<BasicBlock>,
+) -> bool {
+    matches!(
+        &terminator.kind,
+        TerminatorKind::Call { func, unwind: UnwindAction::Cleanup(target), .. }
+            if successor == Some(*target)
+                && never_unwinds(
+                    tcx,
+                    typing_env_post_analysis(tcx, caller),
+                    func,
+                    &mut FxHashSet::default(),
+                )
+    )
+}
+
+/// Whether a call of `func` cannot unwind.
+fn never_unwinds<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    func: &Operand<'tcx>,
+    stack: &mut FxHashSet<Instance<'tcx>>,
+) -> bool {
+    let Some((callee, _)) = func.const_fn_def() else {
+        return false;
+    };
+    let flags = tcx.codegen_fn_attrs(callee).flags;
+    if flags.contains(CodegenFnAttrFlags::NEVER_UNWIND) {
+        return true;
+    }
+    let Some(instance) = resolve(tcx, env, func) else {
+        return false;
+    };
+    if !stack.insert(instance) {
+        return false;
+    }
+    let aborts = |unwind: &UnwindAction| {
+        matches!(
+            unwind,
+            UnwindAction::Unreachable | UnwindAction::Terminate(_)
+        )
+    };
+    let proved = instantiated_body(tcx, env, instance).is_some_and(|body| {
+        body.basic_blocks
+            .iter()
+            .all(|data| match &data.rapx_terminator().kind {
+                TerminatorKind::Goto { .. }
+                | TerminatorKind::SwitchInt { .. }
+                | TerminatorKind::Return
+                | TerminatorKind::Unreachable
+                | TerminatorKind::UnwindResume
+                | TerminatorKind::UnwindTerminate(_) => true,
+                TerminatorKind::Assert { unwind, .. } => aborts(unwind),
+                TerminatorKind::Drop { place, unwind, .. } => {
+                    aborts(unwind) || !place.ty(&body.local_decls, tcx).ty.needs_drop(tcx, env)
+                }
+                TerminatorKind::Call { func, unwind, .. } => {
+                    aborts(unwind) || never_unwinds(tcx, env, func, stack)
+                }
+                _ => false,
+            })
+    });
+    stack.remove(&instance);
+    proved
 }
 
 fn call_may_unwind(action: UnwindAction, may_unwind: bool) -> bool {

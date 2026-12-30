@@ -171,7 +171,7 @@ impl<'tcx> VmExecutor<'tcx> {
             | CallEffect::CopyMemory { .. }
             | CallEffect::SwapMemory { .. }
             | CallEffect::FillBytes { .. }) => {
-                self.apply_memory_effect(effect, args, dest, func);
+                self.apply_memory_effect(effect, args, caller_arg_locals, dest, func);
             }
             effect @ (CallEffect::SimdCompare { .. }
             | CallEffect::SimdArithmetic { .. }

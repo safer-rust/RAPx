@@ -143,6 +143,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
         self.track_copy(source, target);
+        self.record_element_copy((src.alloc_id, &a), (dst.alloc_id, &b), element, &n);
         self.forget_memory_values(dst.alloc_id);
         if dst.alloc_id != id {
             self.content_mut(dst.alloc_id).copied_prefix = Some((element, n));
@@ -153,7 +154,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
 /// A successful division is exact over mathematical integers. Do not
 /// approximate an unrecognized expression using truncating division.
-fn quotient(value: &Int, divisor: &Int, depth: usize) -> Option<Int> {
+pub(super) fn quotient(value: &Int, divisor: &Int, depth: usize) -> Option<Int> {
     if value == divisor {
         return Some(Int::from_i64(1));
     }

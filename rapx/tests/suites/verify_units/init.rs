@@ -30,6 +30,17 @@ sound_tests_multi! {
         "sound_write_byte_next_to_pointer",
         "sound_swap_chars_in_chunks",
     ],
+    init_std_sound_12: "verify_units/init/init_std_sound_12" => [
+        "sound_swap_through_read_value",
+        "sound_shift_and_restore_first",
+        "sound_replace_and_return_old",
+        "sound_forget_read_value",
+        "sound_unused_buffer_copy",
+        "sound_guard_writes_value_back",
+        "sound_copy_with_copy_contract",
+        "sound_copy_with_alias_contract",
+        "sound_copy_shared_iterators",
+    ],
 }
 
 #[test]
@@ -93,6 +104,19 @@ unsound_tests_multi! {
         "unsound_copy_bytes_into_bools" => "Init",
         "unsound_copy_bytes_over_bool_field" => "Init",
         "unsound_write_byte_over_aliased_pointer" => "Init",
+    ],
+    init_std_unsound_24: "verify_units/init/init_std_unsound_24" => [
+        "unsound_copy_over_another_element" => "Init",
+        "unsound_copy_over_another_slice" => "Init",
+        "unsound_swap_without_last_copy" => "Init",
+        "unsound_shift_without_restoring" => "Init",
+        "unsound_move_elements_in_loop" => "Init",
+        "unsound_drop_read_value" => "Init",
+        "unsound_drop_read_value_in_box" => "Init",
+        "unsound_store_read_value_elsewhere" => "Init",
+        "unsound_call_before_write_back" => "Init",
+        "unsound_duplicate_mutable_references" => "Init",
+        "unsound_copy_with_clone_contract" => "Init",
     ],
 }
 

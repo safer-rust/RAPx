@@ -177,6 +177,7 @@ pub(crate) fn eval_ref<'tcx>(
                 } else {
                     None
                 },
+                read_by: None,
             },
             source: match state.local_value(place.local).map(|value| &value.source) {
                 // `&*p` keeps the length of `p`, also when the pointee type is an
@@ -800,6 +801,7 @@ pub(crate) fn eval_cast<'tcx>(
                     .is_some_and(|src| mir_utils::pointee_ty(cast_ty) == Some(src)),
             index_bounds: None,
             into_raw_id: src_val.facts.into_raw_id,
+            read_by: src_val.facts.read_by,
             align_n: if mir_utils::pointee_ty(src_ty).is_some_and(|t| t.is_unit()) {
                 None
             } else {
