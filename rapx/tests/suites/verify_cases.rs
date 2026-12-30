@@ -25,9 +25,9 @@ fn linked_list_nonnull() {
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
-    let proof = extract_block_after(report, "Typed(unwrap_if_some(current), Node<T>) at bb1");
-    assert_contain(proof, "first entry | Proved");
-    assert_contain(proof, "backedge    | Proved");
+    let proof = extract_block_after(report, "loop header bb1:");
+    assert_contain(proof, "first entry, backedge | SOUND:");
+    assert_contain(proof, "Typed | Proved");
     assert_contain(report, "loop contract proof: SOUND");
     assert_not_contain(report, "1, 2, 3, 4, 5, 6, 1");
     assert_contain(report, "[hazard] Alias | Proved");
@@ -54,8 +54,8 @@ fn linked_list_rawptr() {
     ] {
         assert_function_result(&output, func, "SOUND");
         let block = extract_block_after(&output, &format!("function: {func}"));
-        assert_contain(block, "Acyclic(head) | Proved");
-        assert_contain(block, "InverseLinks(head, tail) | Proved");
+        assert_contain(block, "Acyclic | Proved");
+        assert_contain(block, "InverseLinks | Proved");
     }
     let push = extract_block_after(&output, "function: LinkedList::<T>::push_back");
     assert_contain(push, "path [0, 8*, 9*] | SOUND");
@@ -63,6 +63,9 @@ fn linked_list_rawptr() {
     assert_contain(push, "path [0, 1, 2, 3, 4, 6, 7] | SOUND");
     assert_contain(push, "checkpoint bb9 [unwind]:");
     assert_contain(push, "checkpoint bb7:");
+    // The four unwind and two normal paths share one tree per checkpoint.
+    assert_eq!(push.matches("Acyclic | Proved").count(), 2);
+    assert_eq!(push.matches("path [").count(), 7);
     for field in ["head", "tail"] {
         assert_contain(push, &format!(
             "any(Null({field}), (Align({field}), ValidPtr({field}), Typed({field}), Owning({field}))) | Proved"
@@ -87,12 +90,12 @@ fn linked_list_rawptr() {
         assert_contain(report, "path [0, (1, 2, 4)] (loop induction at bb1)");
         assert_contain(
             report,
-            "any(Null(current), (Align(current), ValidPtr(current), Typed(current), Owning(current))) at bb1",
+            "any(Null(current), ...) | Proved",
         );
-        assert_contain(report, "Acyclic(current) at bb1");
+        assert_contain(report, "loop header bb1:");
+        assert_contain(report, "├── Acyclic | Proved");
         assert_not_contain(report, "InverseLinks(current");
-        assert_eq!(report.matches("first entry | Proved").count(), 2);
-        assert_eq!(report.matches("backedge    | Proved").count(), 2);
+        assert_eq!(report.matches("first entry, backedge | SOUND:").count(), 1);
         assert_contain(report, "loop contract proof: SOUND");
         assert_contain(report, "loop induction at");
     }
@@ -103,15 +106,15 @@ fn linked_list_rawptr() {
 fn raw_cursor_inference() {
     let output = run_loop_case("raw_cursor_inference", CMD_VERIFY_TARGETED);
     let chain = extract_block_after(&output, "function: <Chain as std::ops::Drop>::drop");
-    assert_contain(chain, "Distinct(current) at bb1");
-    assert_contain(chain, "inferred first entry | Proved");
-    assert_contain(chain, "inferred backedge | Proved");
+    assert_contain(chain, "Distinct | Proved");
+    assert_contain(chain, "inferred first entry, inferred backedge | SOUND:");
     assert_contain(chain, "loop induction at");
     assert_contain(chain, "result: SOUND");
 
     let declared = extract_block_after(&output, "function: <Declared as std::ops::Drop>::drop");
-    assert_contain(declared, "Distinct(current) at bb1");
-    assert_contain(declared, "backedge    | Proved");
+    assert_contain(declared, "Distinct | Proved");
+    assert_contain(declared, "first entry, backedge | SOUND:");
+    assert_contain(declared, "inferred first entry, inferred backedge | SOUND:");
     assert_contain(declared, "result: SOUND");
 
     for name in ["Weak", "WrongEdge", "Releasing", "WrongGoal", "Rewired"] {

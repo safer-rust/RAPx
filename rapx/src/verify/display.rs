@@ -236,13 +236,14 @@ fn emit_checkpoints<'tcx>(tcx: TyCtxt<'tcx>, results: &[PropertyCheckResult<'tcx
             Obligation::Exit(ExitKind::Postcondition) => &mut postconditions,
             Obligation::Loop(_) => &mut loops,
         };
+        // Cursor induction records the phase in path_desc. Group its
+        // clauses under the header so they share the checkpoint renderer.
+        let key = match &row.obligation {
+            Obligation::Loop(LoopContract::Clause { phase: "", .. }) => None,
+            obligation => Some(obligation),
+        };
         group
-            .entry((
-                row.checkpoint_index,
-                row.checkpoint,
-                row.is_cleanup,
-                &row.obligation,
-            ))
+            .entry((row.checkpoint_index, row.checkpoint, row.is_cleanup, key))
             .or_insert_with(Vec::new)
             .push(row);
     }
@@ -256,7 +257,8 @@ fn emit_checkpoints<'tcx>(tcx: TyCtxt<'tcx>, results: &[PropertyCheckResult<'tcx
             continue;
         }
         rap_info!("  --- {title} ---");
-        for ((index, checkpoint, is_cleanup, obligation), rows) in groups {
+        for ((index, checkpoint, is_cleanup, _), rows) in groups {
+            let obligation = &rows[0].obligation;
             let block = checkpoint.block;
             let unwind = if is_cleanup { " [unwind]" } else { "" };
             match obligation {
@@ -264,12 +266,8 @@ fn emit_checkpoints<'tcx>(tcx: TyCtxt<'tcx>, results: &[PropertyCheckResult<'tcx
                     rap_info!("      unsafe checkpoint: {block:?}{unwind} -> {name} (#{index})")
                 }
                 Obligation::Exit(_) => rap_info!("      checkpoint {block:?}{unwind}:"),
-                Obligation::Loop(LoopContract::Clause { phase: "", clause }) => {
-                    rap_info!("      {clause} at {block:?}");
-                    for row in rows {
-                        rap_info!("        {:<11} | {}", row.path_desc, row.result.label());
-                    }
-                    continue;
+                Obligation::Loop(LoopContract::Clause { phase: "", .. }) => {
+                    rap_info!("      loop header {block:?}:")
                 }
                 Obligation::Loop(contract) => {
                     rap_info!("      loop contracts{}", contract.label(block))
@@ -605,21 +603,47 @@ fn formula<'tcx>(property: &Property<'tcx>, names: &ReportNames<'tcx>, limit: us
 
 /// Print the properties grouped by path, combining repeated report rows.
 fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &ReportNames<'tcx>) {
-    let path_groups: Vec<(&str, Vec<_>)> = {
-        let mut map: FxHashMap<&str, Vec<_>> = FxHashMap::default();
-        for r in results.iter() {
-            map.entry(r.path_desc.as_str()).or_default().push(r);
-        }
-        let mut entries: Vec<_> = map.into_iter().collect();
-        entries.sort_by_key(|(desc, _)| desc.matches(',').count());
-        entries
-    };
-    for (path_desc, props) in &path_groups {
+    let mut paths = IndexMap::new();
+    for &row in results {
+        paths
+            .entry(row.path_desc.as_str())
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    paths.sort_by_key(|desc, _| desc.matches(',').count());
+    let induction = matches!(
+        results[0].obligation,
+        Obligation::Loop(LoopContract::Clause { phase: "", .. })
+    );
+    let invariant = matches!(results[0].obligation, Obligation::Exit(ExitKind::Invariant));
+    // Only share a tree for identical proved obligations at one checkpoint.
+    // Keep each diagnostic with its own path, even if the verdicts agree.
+    let mut groups = IndexMap::new();
+    for (desc, props) in paths {
+        let share = (invariant || induction) && props.iter().all(|p| p.result.is_proved());
+        let key = if share {
+            Ok(props
+                .iter()
+                .map(|p| (&p.obligation, &p.property))
+                .collect::<Vec<_>>())
+        } else {
+            Err(desc)
+        };
+        let (descriptions, _) = groups.entry(key).or_insert_with(|| (Vec::new(), props));
+        descriptions.push(desc);
+    }
+    for (descriptions, props) in groups.into_values() {
         let verdict = props
             .iter()
             .filter_map(|r| r.required_soundness())
             .fold(Soundness::Sound, Soundness::join);
-        rap_info!("        path {path_desc} | {}:", verdict.label());
+        if induction {
+            rap_info!("        {} | {}:", descriptions.join(", "), verdict.label());
+        } else {
+            for path in descriptions {
+                rap_info!("        path {path} | {}:", verdict.label());
+            }
+        }
         let mut counts: Vec<(&Property<'tcx>, CheckResult, usize)> = Vec::new();
         for row in props {
             let property = &row.property;
@@ -661,10 +685,13 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
                         }
                         _ => false,
                     });
-            let invariant = matches!(props[0].obligation, Obligation::Exit(ExitKind::Invariant));
             let detailed = || fit_formula(result, |limit| formula(property, names, limit));
             let name = match (property.origin(), property.kind()) {
-                (Some(origin), _) if !invariant && !ambiguous && origin.name != "any" => {
+                (Some(origin), _)
+                    if !ambiguous
+                        && origin.name != "any"
+                        && (!invariant || verdict == Soundness::Sound) =>
+                {
                     origin.name.clone()
                 }
                 (Some(_), _) | (_, None) => detailed(),
