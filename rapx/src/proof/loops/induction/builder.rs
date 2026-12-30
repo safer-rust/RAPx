@@ -16,7 +16,7 @@ use crate::{
     },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
     contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp},
-    def_ids::other_api,
+    def_ids::{other_api, type_ids},
     proof::result::CheckResult,
     proof::segment::insert::append_effect,
     util::mir_utils,
@@ -530,7 +530,7 @@ pub(crate) fn direct_return<'tcx>(
     let TyKind::Adt(_, args) = body.local_decls[iter].ty.kind() else {
         return None;
     };
-    if args.types().nth(1)?.ty_adt_def()?.did() != graph.tcx().lang_items().global_alloc_ty()? {
+    if !type_ids::is_global_allocator(graph.tcx(), args.types().nth(1)?) {
         return None;
     }
     // builder_step already checked the borrow, next call and Some backedge.

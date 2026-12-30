@@ -105,8 +105,13 @@ pub(super) fn report(tcx: TyCtxt<'_>, filter: TargetFilter<'_>) -> (usize, usize
             continue;
         }
         let field = fields.iter().next().unwrap();
-        if matches!(tcx.type_of(field.did).instantiate_identity().skip_norm_wip().kind(),
-            TyKind::Adt(inner, _) if inner.is_phantom_data() || type_ids::is_phantom_pinned(inner.did()))
+        let field_ty = tcx
+            .type_of(field.did)
+            .instantiate_identity()
+            .skip_norm_wip();
+        if field_ty
+            .ty_adt_def()
+            .is_some_and(type_ids::is_phantom_marker)
         {
             continue;
         }

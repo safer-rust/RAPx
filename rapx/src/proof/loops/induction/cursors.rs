@@ -72,9 +72,7 @@ pub(super) fn checkable_slice_next(
     wrapper: DefId,
     inner_field: usize,
 ) -> Option<usize> {
-    let Some(next) = tcx.lang_items().get(LangItem::IteratorNext) else {
-        return None;
-    };
+    let next = lang_api::get(tcx, LangItem::IteratorNext)?;
     let Some(iterator_trait) = tcx.trait_of_assoc(next) else {
         return None;
     };

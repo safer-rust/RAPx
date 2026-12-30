@@ -499,7 +499,10 @@ impl PropertyChecker {
         };
         // Ordinary pointer accesses use the pointed-to allocation. The
         // ManuallyDrop model additionally checks the owner's backing storage.
-        let value = if crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee) {
+        let manual_drop = query
+            .callee
+            .is_some_and(|id| crate::def_ids::other_api::is_manually_drop(vm_state.tcx, id));
+        let value = if manual_drop {
             vm_state.resolve_pointer_provenance(value)
         } else {
             value
@@ -626,7 +629,7 @@ impl PropertyChecker {
                 return CheckResult::ProvedByRule;
             }
             if single_element
-                && crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee)
+                && manual_drop
                 && super::util::smart_pointer_pointee(req_ty) == Some(alloc_elem_ty)
             {
                 let Some(size) = vm_state.size(alloc_id) else {

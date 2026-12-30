@@ -12,7 +12,7 @@ use crate::analysis::dataflow::origin::resolve_mir_place_tree;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::def_ids::{diagnostic_api, lang_api, other_api, type_ids};
+use crate::def_ids::{diagnostic_api, other_api, type_ids};
 use crate::util::mir_utils;
 use crate::util::mir_utils::{operand_mir_place, rvalue_any_place_matching};
 use rustc_hir::def_id::DefId;
@@ -266,7 +266,7 @@ fn slice_terminator_use<'tcx>(
                 {
                     return (drop_use(place, ty), site);
                 }
-                if crate::def_ids::is_manually_drop_drop(tcx, Some(callee))
+                if crate::def_ids::other_api::is_manually_drop(tcx, callee)
                     && let Some(wrapper) = mir_utils::pointee_ty(ty)
                     && let TyKind::Adt(_, args) = wrapper.kind_ref()
                 {
@@ -340,10 +340,7 @@ fn drop_may_access_data<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: ty::Ty<'tcx>
         let inspect = |ty| inspect(tcx, env, ty, remaining);
         match ty.kind_ref() {
             TyKind::Adt(adt, args) if type_ids::is_std_box(adt.did()) => {
-                let global = args.type_at(1).ty_adt_def().is_some_and(|adt| {
-                    lang_api::matches(tcx, adt.did(), lang_api::LangItem::GlobalAlloc)
-                });
-                !global || inspect(args.type_at(0))
+                !type_ids::is_global_allocator(tcx, args.type_at(1)) || inspect(args.type_at(0))
             }
             TyKind::Adt(adt, args) if !adt.has_dtor(tcx) => adt
                 .all_fields()

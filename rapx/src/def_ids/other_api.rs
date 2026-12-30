@@ -15,6 +15,38 @@ use crate::def_ids::lang_api;
 
 use super::{diagnostic_api, is_std_api, type_ids};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SizedTypeProperty {
+    Size,
+    Align,
+    IsZst,
+    Layout,
+}
+
+/// SIZE and ALIGN are lang items. Identify the other layout constants
+/// by their declaring trait, even when a local trait has the same name.
+pub(crate) fn sized_type_property(tcx: TyCtxt<'_>, id: DefId) -> Option<SizedTypeProperty> {
+    use lang_api::LangItem;
+    if !matches!(tcx.def_kind(id), rustc_hir::def::DefKind::AssocConst) {
+        return None;
+    }
+    let size = lang_api::get(tcx, LangItem::SizeOf)?;
+    if id == size {
+        return Some(SizedTypeProperty::Size);
+    }
+    if lang_api::matches(tcx, id, LangItem::AlignOf) {
+        return Some(SizedTypeProperty::Align);
+    }
+    if tcx.parent(id) != tcx.parent(size) {
+        return None;
+    }
+    match tcx.item_name(id).as_str() {
+        "IS_ZST" => Some(SizedTypeProperty::IsZst),
+        "LAYOUT" => Some(SizedTypeProperty::Layout),
+        _ => None,
+    }
+}
+
 // Each method family checks its receiver separately after the name lookup.
 macro_rules! method_names {
     ($kind:ident { $($variant:ident => $name:literal,)+ }) => {
@@ -214,16 +246,31 @@ pub(crate) fn is_panic_nounwind_fmt(tcx: TyCtxt<'_>, id: DefId) -> bool {
 /// Identify standard-library UB and precondition checks. The path builder
 /// skips their costly MIR, while the VM handles them as check calls.
 pub fn is_ub_check(tcx: TyCtxt<'_>, callee: DefId) -> bool {
-    if !is_std_api(tcx, callee) {
+    use rustc_hir::def::DefKind;
+    if !is_std_api(tcx, callee) || tcx.def_kind(callee) != DefKind::Fn {
         return false;
     }
-    let path = tcx.def_path_str(callee);
-    path.contains("ub_checks::check_language_ub")
-        || path.contains("::precondition_check")
-        || path.contains("::runtime_add_nowrap")
-        || path.contains("ub_checks::maybe_is_aligned")
-        || path.contains("ub_checks::is_valid_allocation_size")
-        || path.contains("ub_checks::maybe_is_nonoverlapping")
+    let owner = tcx.parent(callee);
+    match tcx.item_name(callee).as_str() {
+        // The standard library macro defines this helper inside the checked function.
+        "precondition_check" => matches!(
+            tcx.def_kind(owner),
+            DefKind::Fn | DefKind::AssocFn | DefKind::Closure
+        ),
+        "runtime_add_nowrap" => raw_pointer_method(tcx, owner) == Some(RawPointerMethod::Add),
+        "check_language_ub"
+        | "maybe_is_aligned"
+        | "maybe_is_aligned_and_not_null"
+        | "is_valid_allocation_size"
+        | "maybe_is_nonoverlapping" => {
+            tcx.crate_name(callee.krate).as_str() == "core"
+                && tcx
+                    .opt_item_name(owner)
+                    .is_some_and(|name| name.as_str() == "ub_checks")
+                && tcx.parent(owner).is_crate_root()
+        }
+        _ => false,
+    }
 }
 
 method_names! { BoxMethod {
@@ -266,10 +313,7 @@ pub(crate) fn is_global_box_destructor<'tcx>(
         return false;
     };
     type_ids::is_std_box(adt.did())
-        && args
-            .type_at(1)
-            .ty_adt_def()
-            .is_some_and(|allocator| Some(allocator.did()) == tcx.lang_items().global_alloc_ty())
+        && type_ids::is_global_allocator(tcx, args.type_at(1))
         && adt
             .destructor(tcx)
             .is_some_and(|destructor| destructor.did == callee)

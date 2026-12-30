@@ -264,7 +264,9 @@ impl PropertyChecker {
             origin: owner_origin,
             field_invariant: owns_field_by_invariant,
             declared_owner: matches_owning_precondition || declared_field_owner,
-            manually_drop: crate::def_ids::is_manually_drop_drop(vm_state.tcx, query.callee),
+            manually_drop: query
+                .callee
+                .is_some_and(|id| crate::def_ids::other_api::is_manually_drop(vm_state.tcx, id)),
         };
         (facts, competing_owner)
     }

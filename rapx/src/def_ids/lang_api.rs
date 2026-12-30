@@ -9,6 +9,11 @@ pub(crate) use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
+/// Look up a lang item when callers need its identity to query rustc.
+pub(crate) fn get(tcx: TyCtxt<'_>, item: LangItem) -> Option<DefId> {
+    tcx.lang_items().get(item)
+}
+
 /// Match a compiler-provided lang item by its `DefId`.
 pub(crate) fn matches(tcx: TyCtxt<'_>, def_id: DefId, item: LangItem) -> bool {
     tcx.is_lang_item(def_id, item)

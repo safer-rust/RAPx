@@ -8,6 +8,7 @@ use crate::contract::{
     attr::{expand_compound, find_compound, get_struct_invariants_from_annotation},
     registry::{EnsuresClause, query_trait_ensures},
 };
+pub(crate) use crate::def_ids::diagnostic_api::MarkerTraitKind;
 use safety_tags::json::JsonProperty;
 
 /// Obligations from an unsafe trait implementation.
@@ -35,44 +36,18 @@ pub(crate) enum TraitEnsuranceKind<'tcx> {
     Unsafe(Vec<(String, Vec<EnsuresClause<'tcx>>)>),
 }
 
-/// Which marker trait an `unsafe impl` is claiming safety for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum MarkerTraitKind {
-    Send,
-    Sync,
-}
-
-/// Resolve whether an `unsafe impl` is implementing the `Send`/`Sync` marker trait.
-pub(super) fn marker_trait_kind(tcx: TyCtxt<'_>, trait_def_id: DefId) -> Option<MarkerTraitKind> {
-    if tcx.get_diagnostic_item(rustc_span::sym::Send) == Some(trait_def_id) {
-        Some(MarkerTraitKind::Send)
-    } else if tcx.get_diagnostic_item(rustc_span::sym::Sync) == Some(trait_def_id) {
-        Some(MarkerTraitKind::Sync)
-    } else {
-        None
-    }
-}
-
 /// Generate the type-level `ensures` obligations for a marker-trait impl from
 /// the bundled `std-trait.json` template, substituting `ty:Self` with
 /// the implementing type.
 pub(super) fn build_marker_trait_obligations<'tcx>(
     tcx: TyCtxt<'tcx>,
     self_ty_def_id: Option<DefId>,
-    trait_kind: MarkerTraitKind,
+    trait_def_id: DefId,
 ) -> Vec<Property<'tcx>> {
     let Some(self_ty_def_id) = self_ty_def_id else {
         return Vec::new();
     };
     let self_ty = tcx.type_of(self_ty_def_id).skip_binder();
-
-    let trait_def_id = match trait_kind {
-        MarkerTraitKind::Send => tcx.get_diagnostic_item(rustc_span::sym::Send),
-        MarkerTraitKind::Sync => tcx.get_diagnostic_item(rustc_span::sym::Sync),
-    };
-    let Some(trait_def_id) = trait_def_id else {
-        return Vec::new();
-    };
 
     query_trait_ensures(tcx, trait_def_id)
         .iter()

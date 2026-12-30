@@ -42,10 +42,7 @@ pub(super) fn merge(
 /// An unread field can still hold a lock or keep a shared owner alive.
 /// Only look through containers whose own drop just releases storage.
 fn reportable_field_type<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, mut ty: Ty<'tcx>) -> bool {
-    if ty
-        .ty_adt_def()
-        .is_some_and(|adt| adt.is_phantom_data() || type_ids::is_phantom_pinned(adt.did()))
-    {
+    if ty.ty_adt_def().is_some_and(type_ids::is_phantom_marker) {
         return false;
     }
     // Avoid querying drop glue for unresolved consts and placeholders.
@@ -66,10 +63,7 @@ fn reportable_field_type<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, mut ty: Ty<'tcx>
         }
         if type_ids::is_std_vec(did) || type_ids::is_std_box(did) {
             // A custom allocator can have observable deallocation effects.
-            let Some(allocator) = args.type_at(1).ty_adt_def() else {
-                return false;
-            };
-            if Some(allocator.did()) != tcx.lang_items().global_alloc_ty() {
+            if !type_ids::is_global_allocator(tcx, args.type_at(1)) {
                 return false;
             }
         } else if !crate::def_ids::diagnostic_api::is_option(tcx, did) {

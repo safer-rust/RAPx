@@ -15,7 +15,10 @@ pub(crate) use super::{
     value::{IndexBoundFact, OffsetKind, Provenance, ValueFacts, ValueSource, VmValue},
 };
 use crate::compat::{FxHashMap, FxHashSet};
-use crate::def_ids::{other_api, type_ids};
+use crate::def_ids::{
+    lang_api::{self, LangItem},
+    other_api, type_ids,
+};
 use crate::util::mir_utils;
 
 /// Reserved field-path index for array repeats, not a valid element bound.
@@ -357,7 +360,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     pub(crate) fn has_exclusive_box_share_at_base(&self, value: &VmValue<'tcx>) -> bool {
-        let Some(owner) = self.tcx.lang_items().owned_box() else {
+        let Some(owner) = lang_api::get(self.tcx, LangItem::OwnedBox) else {
             return false;
         };
         let Some(id) = value.provenance_alloc_id() else {
@@ -386,7 +389,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 if !self.bind_raw_box_base(local) {
                     return;
                 }
-                self.tcx.lang_items().owned_box()
+                lang_api::get(self.tcx, LangItem::OwnedBox)
             } else {
                 crate::analysis::dataflow::shared_owner::shared_raw_owner_type(self.tcx, callee)
             };
@@ -409,12 +412,8 @@ impl<'tcx> VmExecutor<'tcx> {
         let TyKind::Adt(adt, substs) = self.frame_body().local_decls[local].ty.kind() else {
             return None;
         };
-        let global = self.tcx.lang_items().global_alloc_ty()?;
         if !type_ids::is_std_box(adt.did())
-            || !substs
-                .type_at(1)
-                .ty_adt_def()
-                .is_some_and(|allocator| allocator.did() == global)
+            || !type_ids::is_global_allocator(self.tcx, substs.type_at(1))
         {
             return None;
         }
@@ -432,7 +431,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     rustc_middle::ty::TyKind::Ref(_, _, rustc_middle::ty::Mutability::Mut)
                 ) && value.provenance_alloc_id() == Some(source)
             })
-            && let Some(owner) = self.tcx.lang_items().owned_box()
+            && let Some(owner) = lang_api::get(self.tcx, LangItem::OwnedBox)
             && self.bind_raw_box_base(local)
         {
             self.begin_ownership_transfer(local, owner, callee);
@@ -501,7 +500,7 @@ impl<'tcx> VmExecutor<'tcx> {
         owner: DefId,
         may_free: bool,
     ) {
-        if Some(owner) == self.tcx.lang_items().owned_box() {
+        if type_ids::is_std_box(owner) {
             // Reconstructing a Box takes the allocation back even if casts
             // erased the transfer ID on the pointer passed to from_raw.
             let has_transfer =

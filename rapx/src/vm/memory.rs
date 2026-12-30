@@ -23,7 +23,11 @@ use std::{
     rc::Rc,
 };
 
-use crate::def_ids::{lang_api, type_ids};
+use crate::def_ids::{
+    lang_api,
+    other_api::{SizedTypeProperty, sized_type_property},
+    type_ids,
+};
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::{mir_scan, mir_utils};
 use rustc_abi::{BackendRepr, VariantIdx};
@@ -3621,30 +3625,24 @@ impl<'tcx> VmExecutor<'tcx> {
                 // `align_T` (created by `size_sym`/`align_sym` during
                 // `init_parameters`) so they agree with allocation sizes and
                 // pointer strides instead of being unrelated fresh constants.
-                if let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_ {
-                    if mir_utils::is_sized_type_property(self.tcx, uneval.def, "IS_ZST")
-                        && !uneval.args.is_empty()
-                    {
-                        let ty = uneval.args.type_at(0);
-                        let size = if mir_utils::ty_has_type_param(ty) {
-                            self.size_sym_read(ty)
-                        } else {
-                            self.int(self.size_of_ty(ty))
-                        };
-                        return VmValue::new(
-                            size.eq(&self.int(0)).ite(&self.int(1), &self.int(0)),
-                            constant.const_.ty(),
-                        );
-                    }
-                    let is_size = mir_utils::is_sized_type_property(self.tcx, uneval.def, "SIZE");
-                    let is_align = mir_utils::is_sized_type_property(self.tcx, uneval.def, "ALIGN");
-                    if (is_size || is_align) && !uneval.args.is_empty() {
-                        let ty = uneval.args.type_at(0);
-                        let term = if is_size {
-                            self.size_sym_read(ty)
-                        } else {
-                            self.align_sym_read(ty)
-                        };
+                if let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_
+                    && let Some(ty) = uneval.args.types().next()
+                    && let Some(property) = sized_type_property(self.tcx, uneval.def)
+                {
+                    let term = match property {
+                        SizedTypeProperty::IsZst => {
+                            let size = if mir_utils::ty_has_type_param(ty) {
+                                self.size_sym_read(ty)
+                            } else {
+                                self.int(self.size_of_ty(ty))
+                            };
+                            Some(size.eq(&self.int(0)).ite(&self.int(1), &self.int(0)))
+                        }
+                        SizedTypeProperty::Size => Some(self.size_sym_read(ty)),
+                        SizedTypeProperty::Align => Some(self.align_sym_read(ty)),
+                        SizedTypeProperty::Layout => None,
+                    };
+                    if let Some(term) = term {
                         return VmValue::new(term, constant.const_.ty());
                     }
                 }

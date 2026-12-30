@@ -40,29 +40,16 @@ pub(crate) fn canonical_std_def_path(tcx: TyCtxt<'_>, did: DefId) -> Option<Stri
     Some(format!("{}::{suffix}", tcx.crate_name(did.krate)))
 }
 
-/// Whether `callee` explicitly drops the value stored in `ManuallyDrop<T>`.
-pub(crate) fn is_manually_drop_drop(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| other_api::is_manually_drop(tcx, did))
-}
-
-/// Whether `callee` is the `ptr_offset_from` or `ptr_offset_from_unsigned` intrinsic.
-pub(crate) fn is_intrinsic_ptr_offset_from(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    use intrinsic_api::Intrinsic;
-    matches!(
-        intrinsic_api::identify(tcx, callee),
-        Some(Intrinsic::PtrOffsetFrom | Intrinsic::PtrOffsetFromUnsigned)
-    )
-}
-
-/// Whether `callee` is a diagnostic-item pointer write API.
-pub(crate) fn is_ptr_write(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| diagnostic_api::is_ptr_write(tcx, did))
-}
-
-pub(crate) fn is_ptr_write_bytes(tcx: TyCtxt<'_>, callee: DefId) -> bool {
-    diagnostic_api::is_ptr_write_bytes(tcx, callee)
-        || intrinsic_api::intrinsic_name(tcx, Some(callee))
-            .is_some_and(|name| name.as_str() == "write_bytes")
+/// Recognize pointer writes through both public APIs and compiler intrinsics.
+pub(crate) fn ptr_write(tcx: TyCtxt<'_>, did: DefId) -> Option<diagnostic_api::MemoryApi> {
+    use diagnostic_api::MemoryApi::*;
+    match diagnostic_api::memory_api(tcx, did) {
+        Some(api @ (Write | WriteUnaligned | WriteVolatile | WriteBytes)) => Some(api),
+        Some(_) => None,
+        None => (intrinsic_api::identify(tcx, Some(did))
+            == Some(intrinsic_api::Intrinsic::WriteBytes))
+        .then_some(WriteBytes),
+    }
 }
 
 /// Whether stripping references, raw pointers, slices, and arrays from `ty`

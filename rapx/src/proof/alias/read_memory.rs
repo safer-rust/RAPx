@@ -46,7 +46,7 @@ pub(super) fn both_copies_are_dropped<'tcx>(
     }
     let pointee = box_args.type_at(0);
     let env = crate::compat::typing_env_post_analysis(tcx, query.caller);
-    if box_args.type_at(1).ty_adt_def().map(|adt| adt.did()) != tcx.lang_items().global_alloc_ty()
+    if !type_ids::is_global_allocator(tcx, box_args.type_at(1))
         || pointee.needs_drop(tcx, env)
         || !mir_utils::type_layout(tcx, query.caller, pointee).is_some_and(|(_, size)| size > 0)
     {

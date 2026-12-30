@@ -10,7 +10,7 @@ use super::{
     resolve::{parse_list, returns_bool},
 };
 use crate::compat::{FxHashMap, GenericArgsRef};
-use crate::util::mir_utils::is_std_crate_def_id;
+use crate::def_ids::is_std_api;
 use crate::util::name::{parse_signature, public_def_path};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArgs, TyCtxt};
@@ -53,7 +53,7 @@ impl<'tcx> ContractRegistry<'tcx> {
         let mut requirements = self.requires(id).clone();
         if requirements.is_empty() {
             // A local implementation can implement a standard-library trait.
-            if !is_std_crate_def_id(self.tcx, super::trait_method_or_self(self.tcx, id)) {
+            if !is_std_api(self.tcx, super::trait_method_or_self(self.tcx, id)) {
                 return None;
             }
             requirements.properties = query_json_contracts(self.tcx, id)?;

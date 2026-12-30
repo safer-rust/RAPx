@@ -891,7 +891,8 @@ impl<'tcx> VmExecutor<'tcx> {
             let TyKind::Adt(wrapper, args) = decl.ty.kind() else {
                 continue;
             };
-            if !self.tcx.is_lang_item(
+            if !crate::def_ids::lang_api::matches(
+                self.tcx,
                 wrapper.did(),
                 crate::def_ids::lang_api::LangItem::ManuallyDrop,
             ) {

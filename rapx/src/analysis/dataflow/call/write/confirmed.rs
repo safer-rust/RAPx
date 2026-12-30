@@ -18,7 +18,7 @@ use rustc_middle::{
 
 use crate::{
     compat::{MirTerminatorExt as _, Spanned, typing_env_post_analysis},
-    def_ids::{self, diagnostic_api},
+    def_ids::{self, diagnostic_api::MemoryApi},
     util::mir_utils,
 };
 
@@ -84,10 +84,12 @@ fn call_writes<'tcx>(
     let count = values.get(2).and_then(|value| value.scalar());
     let result = if let Some(flow) = pointer_copy::direct_copy_flow(tcx, callee) {
         count.map(|count| (flow.destination_arg, count))
-    } else if def_ids::is_ptr_write_bytes(tcx, callee) {
-        count.map(|count| (0, count))
-    } else if diagnostic_api::is_ptr_write(tcx, callee) {
-        Some((0, 1))
+    } else if let Some(write) = def_ids::ptr_write(tcx, callee) {
+        if write == MemoryApi::WriteBytes {
+            count.map(|count| (0, count))
+        } else {
+            Some((0, 1))
+        }
     } else {
         if depth == 0
             || !values

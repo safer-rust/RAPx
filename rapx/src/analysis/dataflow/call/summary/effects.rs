@@ -36,37 +36,7 @@ pub(crate) struct EffCtx<'a, 'tcx> {
     pub func: &'a Operand<'tcx>,
 }
 
-// ── Registry table ─────────────────────────────────────────────────────
-
-struct Entry {
-    matches: fn(TyCtxt<'_>, Option<DefId>) -> bool,
-    effects: EffectBuilder,
-}
-
 type EffectBuilder = for<'a, 'tcx> fn(&EffCtx<'a, 'tcx>) -> Vec<CallEffect>;
-
-/// `DefId`-based matcher row (`fn(TyCtxt, Option<DefId>) -> bool`).
-macro_rules! ED {
-    ($m:expr, $e:ident) => {
-        Entry {
-            matches: $m,
-            effects: $e,
-        }
-    };
-}
-
-static REGISTRY: &[Entry] = &[
-    // ── APIs without MIR ────────────────────────────────────────────
-    ED!(nomir_api::is_global_alloc_shim, eff_nullable_allocation),
-    ED!(nomir_api::is_global_dealloc_shim, eff_deallocate),
-    ED!(nomir_api::is_global_realloc_shim, eff_nullable_reallocation),
-    ED!(
-        nomir_api::is_global_alloc_zeroed_shim,
-        eff_nullable_zeroed_allocation
-    ),
-    ED!(nomir_api::is_alloc_shim_marker, eff_no_effect),
-    ED!(nomir_api::is_convert_vec_to_vec, eff_vec_from_slice),
-];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,10 +159,15 @@ fn lookup_builder(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<EffectBuilde
     if other_api::is_align_offset(tcx, id) {
         return Some(eff_align_offset);
     }
-    REGISTRY
-        .iter()
-        .find(|entry| (entry.matches)(tcx, callee))
-        .map(|entry| entry.effects)
+    use nomir_api::NoMirApi::*;
+    Some(match nomir_api::identify(tcx, id)? {
+        Alloc => eff_nullable_allocation,
+        Dealloc => eff_deallocate,
+        Realloc => eff_nullable_reallocation,
+        AllocZeroed => eff_nullable_zeroed_allocation,
+        AllocShimMarker => eff_no_effect,
+        ConvertVec => eff_vec_from_slice,
+    })
 }
 
 pub(crate) fn has_registered_effect(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {

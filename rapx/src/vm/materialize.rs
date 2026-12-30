@@ -16,7 +16,10 @@ use z3::ast::{Ast, Bool, Int};
 use crate::compat::typing_env_post_analysis;
 use crate::contract::type_invariants::has_json_type_invariants;
 use crate::contract::{ContractExpr, Property, PropertyArg};
-use crate::def_ids::type_ids;
+use crate::def_ids::{
+    other_api::{SizedTypeProperty, sized_type_property},
+    type_ids,
+};
 use crate::limit::MAX_FIELD_DEPTH;
 use crate::util::{mir_scan, mir_utils};
 
@@ -1117,7 +1120,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     pub(crate) fn materialize_const_adt(&mut self, local: Local, constant: &MirConst<'tcx>) {
         if let MirConst::Unevaluated(uneval, _) = constant
-            && mir_utils::is_sized_type_property(self.tcx, uneval.def, "LAYOUT")
+            && sized_type_property(self.tcx, uneval.def) == Some(SizedTypeProperty::Layout)
             && !uneval.args.is_empty()
             && let TyKind::Adt(layout_def, layout_args) = constant.ty().kind()
         {

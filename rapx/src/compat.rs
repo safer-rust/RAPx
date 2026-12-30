@@ -48,23 +48,7 @@ pub use rustc_span::Spanned;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::{DefineOpaqueTypes, InferCtxt};
 use rustc_infer::traits::ObligationCause;
-#[cfg(rapx_intrinsic_enum)]
-use rustc_middle::ty::Intrinsic;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
-use rustc_span::Symbol;
-
-/// Extract the name of an intrinsic across rustc's intrinsic representations.
-pub(crate) fn intrinsic_symbol(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<Symbol> {
-    let intrinsic = tcx.intrinsic(callee?)?;
-    #[cfg(rapx_intrinsic_enum)]
-    let name = match intrinsic.name {
-        Intrinsic::Rustc(name) | Intrinsic::Backend { llvm: name } => name,
-    };
-    #[cfg(not(rapx_intrinsic_enum))]
-    let name = intrinsic.name;
-    Some(name)
-}
-
 /// Unify two types using the inference API available in this rustc version.
 pub(crate) fn infer_types_equal<'tcx>(
     infcx: &InferCtxt<'tcx>,

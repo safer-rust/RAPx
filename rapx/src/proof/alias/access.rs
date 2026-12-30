@@ -203,8 +203,7 @@ pub(super) fn call_write_conflict<'tcx>(
         return None;
     }
     let callee = mir_utils::dep_callee_def_id(func);
-    let may_write = crate::def_ids::is_ptr_write(tcx, callee)
-        || callee.is_some_and(|id| crate::def_ids::is_ptr_write_bytes(tcx, id))
+    let may_write = callee.is_some_and(|id| crate::def_ids::ptr_write(tcx, id).is_some())
         || callee
             .and_then(|id| pointer_copy::direct_copy_flow(tcx, id))
             .is_some()

@@ -10,95 +10,36 @@ use rustc_middle::ty::TyCtxt;
 
 use super::std_definition_path;
 
-fn matches_path(tcx: TyCtxt<'_>, did: DefId, paths: &[&str]) -> bool {
-    let Some(name) = std_definition_path(tcx, did) else {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoMirApi {
+    Alloc,
+    Dealloc,
+    Realloc,
+    AllocZeroed,
+    AllocShimMarker,
+    ConvertVec,
+}
+
+pub(crate) fn identify(tcx: TyCtxt<'_>, did: DefId) -> Option<NoMirApi> {
+    if tcx.is_mir_available(did) {
+        return None;
+    }
+    let path = std_definition_path(tcx, did)?;
+    // Local definitions omit the crate prefix when verifying the standard library.
+    let relative = if did.is_local() {
+        path.as_str()
+    } else {
+        path.strip_prefix("alloc::")
+            .or_else(|| path.strip_prefix("std::"))?
     };
-    paths.iter().any(|path| {
-        name == *path
-            || path
-                .split_once("::")
-                .is_some_and(|(_, suffix)| name == suffix)
-    })
-}
-
-fn has_no_mir(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    !tcx.is_mir_available(did)
-}
-
-pub fn is_convert_vec_to_vec(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| {
-        has_no_mir(tcx, did)
-            && matches_path(
-                tcx,
-                did,
-                &[
-                    "std::slice::<impl [T]>::to_vec_in::ConvertVec::to_vec",
-                    "alloc::slice::<impl [T]>::to_vec_in::ConvertVec::to_vec",
-                ],
-            )
-    })
-}
-
-pub fn is_global_alloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| {
-        has_no_mir(tcx, did)
-            && matches_path(
-                tcx,
-                did,
-                &["alloc::alloc::__rust_alloc", "std::alloc::__rust_alloc"],
-            )
-    })
-}
-
-/// Identify the allocator deallocation shim, whose MIR is unavailable.
-pub fn is_global_dealloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| {
-        has_no_mir(tcx, did)
-            && matches_path(
-                tcx,
-                did,
-                &["alloc::alloc::__rust_dealloc", "std::alloc::__rust_dealloc"],
-            )
-    })
-}
-
-/// Identify the allocator reallocation shim, whose MIR is unavailable.
-pub fn is_global_realloc_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| {
-        has_no_mir(tcx, did)
-            && matches_path(
-                tcx,
-                did,
-                &["alloc::alloc::__rust_realloc", "std::alloc::__rust_realloc"],
-            )
-    })
-}
-
-pub fn is_alloc_shim_marker(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| {
-        has_no_mir(tcx, did)
-            && matches_path(
-                tcx,
-                did,
-                &[
-                    "alloc::alloc::__rust_no_alloc_shim_is_unstable_v2",
-                    "std::alloc::__rust_no_alloc_shim_is_unstable_v2",
-                ],
-            )
-    })
-}
-
-pub fn is_global_alloc_zeroed_shim(tcx: TyCtxt<'_>, callee: Option<DefId>) -> bool {
-    callee.is_some_and(|did| {
-        has_no_mir(tcx, did)
-            && matches_path(
-                tcx,
-                did,
-                &[
-                    "alloc::alloc::__rust_alloc_zeroed",
-                    "std::alloc::__rust_alloc_zeroed",
-                ],
-            )
+    use NoMirApi::*;
+    Some(match relative {
+        "alloc::__rust_alloc" => Alloc,
+        "alloc::__rust_dealloc" => Dealloc,
+        "alloc::__rust_realloc" => Realloc,
+        "alloc::__rust_alloc_zeroed" => AllocZeroed,
+        "alloc::__rust_no_alloc_shim_is_unstable_v2" => AllocShimMarker,
+        "slice::<impl [T]>::to_vec_in::ConvertVec::to_vec" => ConvertVec,
+        _ => return None,
     })
 }

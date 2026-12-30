@@ -326,13 +326,16 @@ fn stable_rvalue(rvalue: &Rvalue<'_>, stable_operand: impl Fn(&Operand<'_>) -> b
 }
 
 fn stable_query(tcx: TyCtxt<'_>, callee: DefId) -> bool {
+    use intrinsic_api::Intrinsic;
     if diagnostic_api::is_mem_size_or_align_of(tcx, callee)
         || pointer_semantics::is_benign_origin_use(tcx, Some(callee))
-        || def_ids::is_intrinsic_ptr_offset_from(tcx, Some(callee))
+        || matches!(
+            intrinsic_api::identify(tcx, Some(callee)),
+            Some(
+                Intrinsic::PtrOffsetFrom | Intrinsic::PtrOffsetFromUnsigned | Intrinsic::Transmute
+            )
+        )
     {
-        return true;
-    }
-    if intrinsic_api::identify(tcx, Some(callee)) == Some(intrinsic_api::Intrinsic::Transmute) {
         return true;
     }
     def_ids::other_api::raw_pointer_method(tcx, callee)

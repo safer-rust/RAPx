@@ -7,8 +7,18 @@ use rustc_middle::{
 };
 use rustc_span::Symbol;
 
+/// Extract the name of an intrinsic across rustc's intrinsic representations.
 pub(crate) fn intrinsic_name(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<Symbol> {
-    crate::compat::intrinsic_symbol(tcx, callee)
+    #[cfg(rapx_intrinsic_enum)]
+    use rustc_middle::ty::Intrinsic as RustcIntrinsic;
+    let intrinsic = tcx.intrinsic(callee?)?;
+    #[cfg(rapx_intrinsic_enum)]
+    let name = match intrinsic.name {
+        RustcIntrinsic::Rustc(name) | RustcIntrinsic::Backend { llvm: name } => name,
+    };
+    #[cfg(not(rapx_intrinsic_enum))]
+    let name = intrinsic.name;
+    Some(name)
 }
 
 /// Intrinsics matched directly by analysis and verification. Other intrinsics
@@ -18,6 +28,7 @@ pub(crate) enum Intrinsic {
     Assume,
     UbChecks,
     PtrMetadata,
+    WriteBytes,
     PtrOffsetFrom,
     PtrOffsetFromUnsigned,
     Abort,
@@ -55,6 +66,7 @@ pub(crate) fn identify(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option<Intrins
         "assume" => Assume,
         "ub_checks" => UbChecks,
         "ptr_metadata" => PtrMetadata,
+        "write_bytes" => WriteBytes,
         "ptr_offset_from" => PtrOffsetFrom,
         "ptr_offset_from_unsigned" => PtrOffsetFromUnsigned,
         "abort" => Abort,

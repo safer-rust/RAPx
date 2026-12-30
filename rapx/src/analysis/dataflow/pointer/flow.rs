@@ -179,7 +179,7 @@ fn contains_unsafe_cell<'tcx>(
     let TyKind::Adt(adt, args) = ty.kind() else {
         return false;
     };
-    if tcx.is_lang_item(adt.did(), crate::def_ids::lang_api::LangItem::UnsafeCell) {
+    if type_ids::is_unsafe_cell_type(adt.did()) {
         return true;
     }
     !adt.is_enum()

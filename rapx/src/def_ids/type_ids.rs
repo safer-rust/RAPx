@@ -7,13 +7,26 @@
 //! depend on other RAPx modules.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{AdtDef, Ty, TyCtxt};
 use rustc_public::{CrateDef, rustc_internal};
 use rustc_span::sym;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::std_definition_path;
+
+pub(crate) fn vec_def_id(tcx: TyCtxt<'_>) -> Option<DefId> {
+    tcx.get_diagnostic_item(sym::Vec)
+}
+
+pub(crate) fn is_global_allocator(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    ty.ty_adt_def()
+        .is_some_and(|adt| Some(adt.did()) == tcx.lang_items().global_alloc_ty())
+}
+
+pub(crate) fn is_phantom_marker(adt: AdtDef<'_>) -> bool {
+    adt.is_phantom_data() || is_phantom_pinned(adt.did())
+}
 
 static TYPES: OnceLock<HashMap<DefId, StdAdtType>> = OnceLock::new();
 
@@ -42,7 +55,7 @@ fn init_types(tcx: TyCtxt) -> HashMap<DefId, StdAdtType> {
     if let Some(did) = tcx.get_diagnostic_item(sym::cstring_type) {
         types.insert(did, StdAdtType::CString);
     }
-    if let Some(did) = tcx.get_diagnostic_item(sym::Vec) {
+    if let Some(did) = vec_def_id(tcx) {
         types.insert(did, StdAdtType::Vec);
     }
     if let Some(did) = tcx.get_diagnostic_item(sym::Rc) {

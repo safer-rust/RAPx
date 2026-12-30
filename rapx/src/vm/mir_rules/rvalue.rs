@@ -15,7 +15,10 @@ use super::super::state::{
     ARRAY_INDEX_MAX, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
 
-use crate::def_ids::type_ids;
+use crate::def_ids::{
+    other_api::{SizedTypeProperty, sized_type_property},
+    type_ids,
+};
 use crate::util::{mir_scan, mir_utils};
 
 pub(crate) fn eval_use<'tcx>(
@@ -27,14 +30,15 @@ pub(crate) fn eval_use<'tcx>(
         && let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_
         && let Some(ty) = uneval.args.types().next()
     {
-        if mir_utils::is_sized_type_property(state.tcx, uneval.def, "SIZE")
-            || mir_utils::is_sized_type_property(state.tcx, uneval.def, "IS_ZST")
-        {
-            // `value_of_operand` reads the path's size cache. Seed it before
-            // the first generic layout constant so later uses share one term.
-            state.size_sym(ty);
-        } else if mir_utils::is_sized_type_property(state.tcx, uneval.def, "ALIGN") {
-            state.align_sym(ty);
+        // Seed the shared symbolic layout before value_of_operand reads it.
+        match sized_type_property(state.tcx, uneval.def) {
+            Some(SizedTypeProperty::Size | SizedTypeProperty::IsZst) => {
+                state.size_sym(ty);
+            }
+            Some(SizedTypeProperty::Align) => {
+                state.align_sym(ty);
+            }
+            _ => {}
         }
     }
     if let Operand::Constant(constant) = operand
@@ -705,7 +709,7 @@ pub(crate) fn eval_cast<'tcx>(
         && matches!(cast_ty.kind_ref(), TyKind::RawPtr(..))
         && matches!(src_ty.kind(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did()));
     let numeric_transmute = matches!(kind, CastKind::Transmute)
-        && mir_utils::is_std_crate_def_id(state.tcx, state.path_state.current_frame.current_def_id)
+        && crate::def_ids::is_std_api(state.tcx, state.path_state.current_frame.current_def_id)
         && src_val.provenance.is_none()
         && (pointer_free_bits(state, src_ty, 0)
             || matches!(src_val.source, ValueSource::KnownDiscriminant(_)))

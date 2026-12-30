@@ -11,7 +11,28 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::Symbol;
+use rustc_span::{Symbol, sym};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MarkerTraitKind {
+    Send,
+    Sync,
+}
+
+impl MarkerTraitKind {
+    pub(crate) fn def_id(self, tcx: TyCtxt<'_>) -> Option<DefId> {
+        tcx.get_diagnostic_item(match self {
+            Self::Send => sym::Send,
+            Self::Sync => sym::Sync,
+        })
+    }
+
+    pub(crate) fn from_def_id(tcx: TyCtxt<'_>, id: DefId) -> Option<Self> {
+        [Self::Send, Self::Sync]
+            .into_iter()
+            .find(|kind| kind.def_id(tcx) == Some(id))
+    }
+}
 
 /// Whether `did` identifies the standard `Enumerate` iterator adapter.
 pub(crate) fn is_enumerate(tcx: TyCtxt<'_>, did: DefId) -> bool {
@@ -79,21 +100,6 @@ pub fn is_ptr_read(tcx: TyCtxt<'_>, did: DefId) -> bool {
     )
 }
 
-pub fn is_ptr_write(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    use MemoryApi::*;
-    matches!(
-        memory_api(tcx, did),
-        Some(Write | WriteUnaligned | WriteVolatile | WriteBytes)
-    )
-}
-
-pub fn is_ptr_write_to_uninit(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    matches!(
-        memory_api(tcx, did),
-        Some(MemoryApi::Write | MemoryApi::WriteBytes)
-    )
-}
-
 pub fn is_ptr_copy(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.get_diagnostic_name(did)
         .is_some_and(|name| matches!(name.as_str(), "ptr_copy" | "ptr_copy_nonoverlapping"))
@@ -128,10 +134,6 @@ pub(crate) fn is_mem_align_of(tcx: TyCtxt<'_>, did: DefId) -> bool {
 
 pub(crate) fn is_plain_ptr_write(tcx: TyCtxt<'_>, did: DefId) -> bool {
     memory_api(tcx, did) == Some(MemoryApi::Write)
-}
-
-pub(crate) fn is_ptr_write_bytes(tcx: TyCtxt<'_>, did: DefId) -> bool {
-    memory_api(tcx, did) == Some(MemoryApi::WriteBytes)
 }
 
 pub(crate) fn is_slice_from_raw_parts(tcx: TyCtxt<'_>, did: DefId) -> bool {

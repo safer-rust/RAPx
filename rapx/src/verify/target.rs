@@ -14,7 +14,7 @@ use super::{
     config::{VerifyConfig, VerifyMode},
     path::CalleeBodies,
     trait_ensurance::{
-        TraitEnsurance, TraitEnsuranceKind, build_marker_trait_obligations, marker_trait_kind,
+        MarkerTraitKind, TraitEnsurance, TraitEnsuranceKind, build_marker_trait_obligations,
     },
 };
 use crate::analysis::safety_flow::{
@@ -344,9 +344,9 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
 
                 let self_ty_def_id = resolve_impl_self_ty_def_id(item);
 
-                if let Some(kind) = marker_trait_kind(self.tcx, trait_def_id) {
+                if let Some(kind) = MarkerTraitKind::from_def_id(self.tcx, trait_def_id) {
                     let obligations =
-                        build_marker_trait_obligations(self.tcx, self_ty_def_id, kind);
+                        build_marker_trait_obligations(self.tcx, self_ty_def_id, trait_def_id);
                     self.trait_targets.push(TraitEnsurance {
                         def_id: trait_def_id,
                         impl_def_id,

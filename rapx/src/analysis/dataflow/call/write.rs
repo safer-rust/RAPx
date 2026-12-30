@@ -24,7 +24,7 @@ use crate::analysis::path::{
     graph::{PathEnumerator, PathGraph},
 };
 use crate::compat::{Spanned, typing_env_post_analysis};
-use crate::def_ids::diagnostic_api;
+use crate::def_ids::{self, diagnostic_api::MemoryApi};
 use crate::util::mir_utils as helpers;
 use crate::util::resolve;
 
@@ -368,5 +368,11 @@ pub(crate) fn write_target_arg(tcx: TyCtxt<'_>, callee: Option<DefId>) -> Option
     let did = callee?;
     pointer_copy::copy_flow(tcx, did)
         .map(|flow| flow.destination_arg)
-        .or_else(|| diagnostic_api::is_ptr_write_to_uninit(tcx, did).then_some(0))
+        .or_else(|| {
+            matches!(
+                def_ids::ptr_write(tcx, did),
+                Some(MemoryApi::Write | MemoryApi::WriteBytes)
+            )
+            .then_some(0)
+        })
 }

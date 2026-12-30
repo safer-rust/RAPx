@@ -28,6 +28,7 @@ use rustc_middle::{
 use crate::analysis::dataflow::pointer_flow::trace_source_arg;
 use crate::contract::{PropertyKind, attr::get_struct_invariants_from_annotation};
 use crate::def_ids::{
+    diagnostic_api::MarkerTraitKind,
     intrinsic_api,
     lang_api::{self, LangItem},
     other_api, type_ids,
@@ -175,7 +176,7 @@ pub(crate) fn ref_send_check<'tcx>(
 /// Whether `ty` implements `Clone` (which copies any raw-pointer field, aliasing
 /// the pointee across a move).
 fn type_implements_clone<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let Some(clone_did) = tcx.lang_items().clone_trait() else {
+    let Some(clone_did) = lang_api::get(tcx, LangItem::Clone) else {
         return false;
     };
     tcx.all_impls(clone_did)
@@ -190,12 +191,12 @@ fn param_bound_is_satisfied(
     param_ty: ParamTy,
     is_sync: bool,
 ) -> bool {
-    let trait_did = if is_sync {
-        tcx.get_diagnostic_item(rustc_span::sym::Sync)
+    let marker = if is_sync {
+        MarkerTraitKind::Sync
     } else {
-        tcx.get_diagnostic_item(rustc_span::sym::Send)
+        MarkerTraitKind::Send
     };
-    let Some(trait_did) = trait_did else {
+    let Some(trait_did) = marker.def_id(tcx) else {
         return false;
     };
     let predicates = tcx.clauses_of(impl_def_id);

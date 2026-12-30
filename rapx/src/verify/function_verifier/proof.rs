@@ -134,7 +134,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         properties: &[&Property<'tcx>],
         induction_header: Option<BasicBlock>,
     ) -> Vec<Vec<Option<(CheckResult, String)>>> {
-        let manual_drop = def_ids::is_manually_drop_drop(self.tcx, checkpoint.callee);
+        let manual_drop = checkpoint
+            .callee
+            .is_some_and(|id| def_ids::other_api::is_manually_drop(self.tcx, id));
         let drop_alias = manual_drop
             && properties
                 .iter()

@@ -153,7 +153,7 @@ pub(super) fn exec_call<'tcx>(
         }) {
         Some(DropCall::Value)
     } else if callee.is_some_and(|id| diagnostic_api::is_drop_in_place(state.tcx, id))
-        || def_ids::is_manually_drop_drop(state.tcx, callee)
+        || callee.is_some_and(|id| def_ids::other_api::is_manually_drop(state.tcx, id))
     {
         Some(DropCall::Pointee)
     } else {
@@ -234,9 +234,8 @@ pub(super) fn exec_call<'tcx>(
         {
             state.record_typed_value_use(provenance, ty, local);
         }
-        if diagnostic_api::is_ptr_write(state.tcx, callee) {
-            let write_bytes = diagnostic_api::is_ptr_write_bytes(state.tcx, callee);
-            let count = if write_bytes {
+        if let Some(write) = def_ids::ptr_write(state.tcx, callee) {
+            let count = if write == diagnostic_api::MemoryApi::WriteBytes {
                 arg_values
                     .get(2)
                     .and_then(|count| count.z3_term.simplify().as_u64())
@@ -564,7 +563,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     if let Some(provenance) = &pointer.provenance {
                         self.record_memory_use(provenance.alloc_id, local);
                         let pointee = mir_utils::pointee_ty(pointer.ty);
-                        let ty = if def_ids::is_manually_drop_drop(self.tcx, callee) {
+                        let ty = if callee
+                            .is_some_and(|id| def_ids::other_api::is_manually_drop(self.tcx, id))
+                        {
                             pointee.and_then(|wrapper| match wrapper.kind() {
                                 TyKind::Adt(_, args) => args.types().next(),
                                 _ => None,

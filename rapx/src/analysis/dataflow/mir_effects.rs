@@ -525,7 +525,7 @@ fn inspect_drop<'tcx>(
     may_unwind: bool,
     stack: &mut FxHashSet<Instance<'tcx>>,
 ) -> bool {
-    let Some(callee) = tcx.lang_items().get(lang_api::LangItem::DropGlue) else {
+    let Some(callee) = lang_api::get(tcx, lang_api::LangItem::DropGlue) else {
         return false;
     };
     Instance::try_resolve(tcx, env, callee, tcx.mk_args(&[ty.into()]))

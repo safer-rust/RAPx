@@ -490,13 +490,6 @@ pub fn callee_param_index_for_local(tcx: TyCtxt<'_>, callee: DefId, local: usize
     arg_of_local(Local::from_usize(local), arg_count)
 }
 
-pub fn is_std_crate_def_id(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    matches!(
-        tcx.crate_name(def_id.krate).as_str(),
-        "core" | "std" | "alloc"
-    )
-}
-
 pub fn resolve_impl_self_ty_def_id(item: &rustc_hir::Item<'_>) -> Option<DefId> {
     let ItemKind::Impl(rustc_hir::Impl { self_ty, .. }) = &item.kind else {
         return None;
@@ -946,14 +939,6 @@ pub(crate) fn offset_of_container<'tcx>(
         }
     }
     None
-}
-
-/// Whether `def` is a `SizedTypeProperties::<ASSOC>` associated const — a
-/// compiler-internal layout constant (`SIZE`, `ALIGN`, `IS_ZST`) that has no
-/// lang/diagnostic item, so it is matched by its def-path suffix.
-pub(crate) fn is_sized_type_property(tcx: TyCtxt<'_>, def: DefId, assoc: &str) -> bool {
-    tcx.def_path_str(def)
-        .ends_with(&format!("SizedTypeProperties::{assoc}"))
 }
 
 /// Whether `mir_for_ctfe` can query this locally available const-like definition.

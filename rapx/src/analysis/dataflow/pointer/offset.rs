@@ -316,7 +316,7 @@ fn zst_property_operand<'tcx>(
     let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_ else {
         return false;
     };
-    mir_utils::is_sized_type_property(tcx, uneval.def, "IS_ZST")
+    other_api::sized_type_property(tcx, uneval.def) == Some(other_api::SizedTypeProperty::IsZst)
         && uneval.args.types().next() == Some(pointee)
 }
 
