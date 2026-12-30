@@ -542,6 +542,34 @@ pub(super) fn parse_list<'tcx>(
         })
 }
 
+/// Keep explicit arguments for reports, including omitted pointee types and
+/// tuple groups. Role-qualified alternatives use the bound role renderer.
+pub(super) fn retain_source_call<'a>(
+    properties: &mut [Property<'_>],
+    name: &str,
+    args: impl Iterator<Item = &'a Expr>,
+) {
+    // Loop binding builds boolean groups directly. Other compounds attach
+    // their name to each expanded property before restoring source arguments.
+    if !matches!(properties, [Property::Or(_) | Property::And(_)])
+        && !properties
+            .iter()
+            .all(|p| p.origin().is_some_and(|o| o.name == name))
+    {
+        return;
+    }
+    let mut rendered = Vec::new();
+    for arg in args {
+        if matches!(arg, Expr::Verbatim(_)) {
+            return;
+        }
+        rendered.push(render_expr_src(arg));
+    }
+    for property in properties {
+        property.set_origin(name.to_owned(), rendered.clone());
+    }
+}
+
 /// Resolve the names used by the shared contract renderer.
 pub(crate) struct ReportNames<'tcx>(pub TyCtxt<'tcx>, pub Option<DefId>, pub Option<DefId>);
 impl safety_tags::ir::Names<DefId> for ReportNames<'_> {
@@ -581,7 +609,12 @@ fn local_snippet<'tcx>(
     }
     let local = rustc_middle::mir::Local::from_usize(mir_local);
     let span = body.local_decls[local].source_info.span;
-    tcx.sess.source_map().span_to_snippet(span).ok()
+    let snippet = tcx.sess.source_map().span_to_snippet(span).ok()?;
+    // A binding span can include `mut`. Contracts refer to the bound value.
+    if let Some(("mut", name)) = snippet.split_once(char::is_whitespace) {
+        return Some(name.trim_start().to_owned());
+    }
+    Some(snippet)
 }
 
 impl<'tcx> ReportNames<'tcx> {

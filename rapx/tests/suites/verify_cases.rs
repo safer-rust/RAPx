@@ -25,7 +25,7 @@ fn linked_list_nonnull() {
     let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
     assert_function_result(&output, destructor, "SOUND");
     let report = extract_block_after(&output, &format!("function: {destructor}"));
-    let proof = extract_block_after(report, "Typed(unwrap_if_some(mut current), Node<T>) at bb1");
+    let proof = extract_block_after(report, "Typed(unwrap_if_some(current), Node<T>) at bb1");
     assert_contain(proof, "first entry | Proved");
     assert_contain(proof, "backedge    | Proved");
     assert_contain(report, "loop contract proof: SOUND");
@@ -65,7 +65,7 @@ fn linked_list_rawptr() {
     assert_contain(push, "checkpoint bb7:");
     for field in ["head", "tail"] {
         assert_contain(push, &format!(
-            "any(Null({field}), (Align({field}, Node<T>), ValidPtr({field}, Node<T>), ...)) | Proved"
+            "any(Null({field}), (Align({field}), ValidPtr({field}), Typed({field}), Owning({field}))) | Proved"
         ));
     }
     assert_not_contain(push, "Or | Proved (x2)");
@@ -85,13 +85,10 @@ fn linked_list_rawptr() {
     ] {
         let report = extract_block_after(&output, &format!("function: {function}"));
         assert_contain(report, "path [0, (1, 2, 4)] (loop induction at bb1)");
-        assert_contain(report, "Or(Null(mut current), And(");
-        assert_contain(report, "Align(mut current)");
-        assert_contain(report, "ZST(Node<T>)");
-        assert_contain(report, "Allocated(mut current)");
-        assert_contain(report, "InBound(mut current)");
-        assert_contain(report, "Typed(mut current)");
-        assert_contain(report, "Owning(mut current)");
+        assert_contain(
+            report,
+            "any(Null(current), (Align(current), ValidPtr(current), Typed(current), Owning(current))) at bb1",
+        );
         assert_contain(report, "Acyclic(current) at bb1");
         assert_not_contain(report, "InverseLinks(current");
         assert_eq!(report.matches("first entry | Proved").count(), 2);

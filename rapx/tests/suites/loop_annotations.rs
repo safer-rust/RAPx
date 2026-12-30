@@ -32,9 +32,9 @@ fn loop_inferred_scalar_bounds() {
         assert_function_result(&output, name, "SOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
         for phase in ["first entry", "backedge"] {
-            assert_contain(block, &format!("inferred {phase}) ValidNum(mut i <= {bound})"));
+            assert_contain(block, &format!("inferred {phase}) ValidNum(i <= {bound})"));
         }
-        assert_not_contain(block, &format!("mut i >= {bound}"));
+        assert_not_contain(block, &format!("i >= {bound}"));
         assert_contain(block, "proved invariant at");
     }
     assert_function_result(&output, "overshoot", "UNSOUND");
@@ -45,8 +45,8 @@ fn loop_inferred_scalar_bounds() {
     assert_function_result(&output, "distinct_fields", "UNSOUND");
     assert_function_result(&output, "wrong_field", "UNSOUND");
     let wrong = extract_block_after(&output, "function: wrong_field");
-    assert_contain(wrong, "inferred backedge) ValidNum(mut i <= pair.0)");
-    assert_not_contain(wrong, "mut i <= pair.1");
+    assert_contain(wrong, "inferred backedge) ValidNum(i <= pair.0)");
+    assert_not_contain(wrong, "i <= pair.1");
     for name in ["dependent", "direct_copy", "projected_copy", "changed_field"] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
@@ -55,7 +55,7 @@ fn loop_inferred_scalar_bounds() {
     }
     assert_function_result(&output, "declared", "UNSOUND");
     let declared = extract_block_after(&output, "function: declared");
-    assert_contain(declared, "first entry) ValidNum(mut i >= limit)");
+    assert_contain(declared, "first entry) ValidNum(i >= limit)");
     assert_contain(declared, "| Failed");
 }
 
@@ -69,7 +69,7 @@ fn loop_borrowed_tuple_fields() {
     ] {
         assert_function_result(&output, name, "SOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
-        assert_contain(block, &format!("inferred backedge) ValidNum(mut i <= mut {field})"));
+        assert_contain(block, &format!("inferred backedge) ValidNum(i <= {field})"));
         assert_contain(block, "proved invariant at");
     }
     for name in [
@@ -87,7 +87,7 @@ fn loop_invariant_alternatives() {
     let output = run_loop_case("loop_any", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "switch_branch", "SOUND");
     let report = extract_block_after(&output, "function: switch_branch");
-    assert_contain(report, "backedge) Or(ValidNum(");
+    assert_contain(report, "backedge) any(i == 0, (i >= 1, i <= 3))");
     assert_function_result(&output, "neither_branch", "UNSOUND");
     let drop_fn = "<Chain<T> as std::ops::Drop>::drop";
     assert_function_result(&output, drop_fn, "SOUND");
@@ -95,11 +95,11 @@ fn loop_invariant_alternatives() {
     assert_contain(report, "loop induction at");
     for method in ["changed_cursor", "excessive_extent"] {
         let report = extract_block_after(&output, &format!("function: Chain::<T>::{method}"));
-        assert_contain(report, "Or(Null(mut current)");
+        assert_contain(report, "any(Null(current)");
         assert_not_contain(report, "loop induction at");
         assert_not_contain(report, "loop contract proof: SOUND");
     }
-    assert_contain(&output, "Allocated(mut current, Link<T>, 2)");
+    assert_contain(&output, "ValidPtr(current, _, 2)");
 }
 
 #[test]
@@ -490,7 +490,7 @@ fn verify_independent_loop_contracts() {
     assert_function_result(&output, "break_without_ensures", "SOUND");
     assert_function_result(&output, "false_on_break", "UNKNOWN");
     let proof = extract_block_after(&output, "function: false_on_break");
-    assert_contain(proof, "normal exit) ValidNum(mut i == 3)");
+    assert_contain(proof, "normal exit) ValidNum(i == 3)");
     assert_contain(proof, "could not prove the loop exit condition");
     let output = run_loop_case("malformed_contract", &["verify"]);
     assert_function_result(&output, "malformed_contract", "UNKNOWN");
@@ -710,20 +710,20 @@ fn loop_proves_requested_chunk_exchange_from_mir() {
 fn loop_checks_marked_break_exits_separately() {
     let output = EXACT_LOOP_EXIT.as_str();
     let correct = extract_block_after(output, "function: distinct_loop_exits");
-    assert_contain(correct, "break exit) ValidNum(mut i == 0)");
-    assert_contain(correct, "break exit) ValidNum(mut i == 1)");
-    assert_contain(correct, "default exit) ValidNum(mut i == rounds)");
+    assert_contain(correct, "break exit) ValidNum(i == 0)");
+    assert_contain(correct, "break exit) ValidNum(i == 1)");
+    assert_contain(correct, "default exit) ValidNum(i == rounds)");
     assert_contain(correct, "loop contract proof: SOUND");
     let incorrect = extract_block_after(output, "function: incorrect_break_exit");
-    assert_contain(incorrect, "break exit) ValidNum(mut i == 1)");
+    assert_contain(incorrect, "break exit) ValidNum(i == 1)");
     assert_not_contain(incorrect, "loop contract proof: SOUND");
     assert_function_result(output, "use_distinct_loop_exits", "SOUND");
     let after = extract_block_after(output, "function: use_distinct_loop_exits");
     assert_contain(after, "proved loop exit");
     let iterator = extract_block_after(output, "function: iterator_break_or_exhaustion");
     assert_function_result(output, "iterator_break_or_exhaustion", "SOUND");
-    assert_contain(iterator, "break exit) ValidNum(mut value == 1)");
-    assert_contain(iterator, "default exit) ValidNum(mut value == 0)");
+    assert_contain(iterator, "break exit) ValidNum(value == 1)");
+    assert_contain(iterator, "default exit) ValidNum(value == 0)");
     assert_function_result(output, "break_returns_option", "SOUND");
     let option = extract_block_after(output, "function: break_returns_option");
     for callee in ["require_before", "require_equal"] {
@@ -758,7 +758,7 @@ fn loop_exit_effect_with_auto_repeat() {
     let exact_proof = extract_block_after(output, &format!("function: {exact}"));
     assert_contain(exact_proof, "proved loop exit");
     assert_not_contain(exact_proof, "with assumed loop contract");
-    assert_contain(exact_proof, "normal exit) ValidNum(mut i >= rounds)");
+    assert_contain(exact_proof, "normal exit) ValidNum(i >= rounds)");
     assert_function_result(output, "unproved_loop_exit", "UNKNOWN");
     let unproved = extract_block_after(output, "function: unproved_loop_exit");
     assert_contain(unproved, "could not prove the loop exit condition");

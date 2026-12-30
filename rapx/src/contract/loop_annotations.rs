@@ -435,7 +435,19 @@ fn bind<'tcx>(
                     .ok_or_else(|| format!("unknown cursor `{arg}`"))?;
                 return super::rust_predicate::bind_cursor(tcx, def_id, method, &name, arg, cursor);
             }
-            scope.bind_term(kind, term)
+            let mut property: Property<'tcx> = scope.bind_term(kind, term)?;
+            if let LoopTerm::Predicate(expr) = term
+                && matches!(property, Property::Or(_) | Property::And(_))
+                && let Expr::Call(call) = unparen(expr)
+                && let Ok(name) = identifier(&call.func)
+            {
+                resolve::retain_source_call(
+                    std::slice::from_mut(&mut property),
+                    &name,
+                    call.args.iter(),
+                );
+            }
+            Ok(property)
         })
         .collect()
 }

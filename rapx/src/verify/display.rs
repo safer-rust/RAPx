@@ -100,6 +100,9 @@ pub(super) fn fmt_checkpoint_property<'tcx>(
     property: &Property<'tcx>,
     names: &ReportNames<'tcx>,
 ) -> String {
+    if property.kind().is_none() {
+        return formula(property, names, usize::MAX);
+    }
     if property.kind() == Some(PropertyKind::WriteAccess) {
         let args = property.report_args(|e| e.render(names), |a| a.render(names));
         return format!("{WRITABLE}({})", args.join(", "));
@@ -113,7 +116,11 @@ pub(crate) fn fmt_contract_call<'tcx>(
     struct_def_id: Option<DefId>,
     fn_def_id: Option<DefId>,
 ) -> String {
-    property.contract_call(&ReportNames(tcx, struct_def_id, fn_def_id))
+    let names = ReportNames(tcx, struct_def_id, fn_def_id);
+    if property.kind().is_none() {
+        return formula(property, &names, usize::MAX);
+    }
+    property.contract_call(&names)
 }
 
 /// Elide pointer defaults only in the displayed loop clause. An explicit
@@ -127,6 +134,9 @@ pub(super) fn fmt_loop_contract<'tcx>(
     use crate::util::mir_utils;
     use rustc_middle::mir::Local;
 
+    if property.origin().is_some() {
+        return fmt_contract_call(tcx, property, None, Some(def_id));
+    }
     let body = tcx.optimized_mir(def_id);
     let mut display = property.clone();
     safety_tags::ir::map_atoms(&mut display, &mut |atom| {
@@ -571,6 +581,13 @@ fn formula<'tcx>(property: &Property<'tcx>, names: &ReportNames<'tcx>, limit: us
         Property::Or(or) => ("any", &or.disjuncts),
     };
     let parts = dedup_compound_props(parts.iter());
+    // A synthesized group may have only one surviving condition. Source
+    // any(...) requires at least two alternatives.
+    if let [only] = parts.as_slice()
+        && only.contract_kind() == property.contract_kind()
+    {
+        return formula(only, names, limit);
+    }
     formula_group(tag, &parts, limit, |child, available| {
         let (prefix, suffix) = match child.contract_kind() {
             ContractKind::Option_ => ("", ": Option"),
@@ -647,7 +664,9 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
             let invariant = matches!(props[0].obligation, Obligation::Exit(ExitKind::Invariant));
             let detailed = || fit_formula(result, |limit| formula(property, names, limit));
             let name = match (property.origin(), property.kind()) {
-                (Some(origin), _) if !invariant && !ambiguous => origin.name.clone(),
+                (Some(origin), _) if !invariant && !ambiguous && origin.name != "any" => {
+                    origin.name.clone()
+                }
                 (Some(_), _) | (_, None) => detailed(),
                 (_, Some(_)) if ambiguous => detailed(),
                 (_, Some(PropertyKind::LoopEntryRangeEq)) => "mem equality".to_string(),

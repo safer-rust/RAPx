@@ -171,7 +171,11 @@ fn bind_declarations<'tcx>(
             &property,
             span,
             matches!(kind, AttributeKind::Ensures(_)),
-            |tag, args| parse_list(tcx, context, tag, args),
+            |tag, args| {
+                let mut properties = parse_list(tcx, context, tag, args);
+                super::resolve::retain_source_call(&mut properties, tag, args.iter());
+                properties
+            },
             || super::resolve::returns_bool(tcx, context),
             |err| {
                 use DeclarationError::*;

@@ -28,9 +28,9 @@ fn thread_safe_atomic_update_cases() {
 fn thread_safe_unsound_cases() {
     let output = run_with_args("verify_units/thread_safe/thread_safe_unsound_01", CMD_VERIFY_TARGETED);
     assert_contain(&output, "unsafe impl Send for RcHolder");
-    assert_contain(&output, "Or => FAILED");
+    assert_contain(&output, "NoRawPtr(RcHolder) => FAILED");
     assert_contain(&output, "unsafe impl Send for MyRc");
-    assert_contain(&output, "Or => FAILED");
+    assert_contain(&output, "NoRawPtr(MyRc) => FAILED");
     assert_contain(&output, "verdict: UNSAFE");
 }
 

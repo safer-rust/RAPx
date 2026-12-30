@@ -89,3 +89,14 @@ fn copy_suffices() {
 fn neither_suffices() {
     unsafe { zero_or_copy::<String>() }
 }
+
+#[rapx::requires::any(Null(p), (Align(p), ValidPtr(p)))]
+unsafe fn accept_nullable(p: *const u8) {}
+
+#[rapx::verify]
+#[rapx::ensures(any(Null(return), (Align(return), ValidPtr(return))))]
+fn nullable_result() -> *const u8 {
+    let ptr = std::ptr::null();
+    unsafe { accept_nullable(ptr) };
+    ptr
+}

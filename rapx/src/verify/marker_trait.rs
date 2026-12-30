@@ -60,8 +60,10 @@ impl<'tcx> MarkerTraitVerifier<'tcx> {
                 };
                 let result =
                     self.check_type_obligation(property, unit.impl_def_id, self_ty, is_sync);
-                let label =
-                    property.display_for_report(&ReportNames(self.tcx, unit.self_ty_def_id, None));
+                let label = super::display::fmt_checkpoint_property(
+                    property,
+                    &ReportNames(self.tcx, unit.self_ty_def_id, None),
+                );
                 let verdict = match result {
                     CheckResult::ProvedByRule | CheckResult::ProvedBySmt => "PROVED",
                     CheckResult::Failed => "FAILED",

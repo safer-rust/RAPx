@@ -191,6 +191,9 @@ fn variant_and_resource_contracts() {
         "verify_units/contracts/variant_contracts",
         CMD_VERIFY_TARGETED,
     );
+    let nullable = extract_block_after(&output, "function: nullable_result");
+    assert_contain(nullable, "any(Null(p), (Align(p), ValidPtr(p))) | Proved");
+    assert_contain(nullable, "any(Null(return), (Align(return), ValidPtr(return))) | Proved");
     for (name, result, check) in [
         ("present", "SOUND", "Unwrap | Proved"),
         ("absent", "UNSOUND", "Unwrap | Failed"),

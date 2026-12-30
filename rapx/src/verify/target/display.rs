@@ -135,11 +135,10 @@ impl<'tcx> PrepareTargets<'tcx> {
             {
                 rap_info!(
                     "    - {}",
-                    property.display_for_report(&ReportNames(
-                        self.tcx,
-                        Some(struct_target.def_id),
-                        None,
-                    ))
+                    fmt_checkpoint_property(
+                        property,
+                        &ReportNames(self.tcx, Some(struct_target.def_id), None)
+                    )
                 );
             }
         }
