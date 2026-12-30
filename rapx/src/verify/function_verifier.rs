@@ -350,7 +350,6 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 limits.merge(verifier.limits());
             }
         }
-        limits.assumed_loop_contract |= cache.assumed_range_invariant;
         let complete = used_loop_proof
             && !limits.has_coverage_limit()
             && !limits.assumed_loop_contract

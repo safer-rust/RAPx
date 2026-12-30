@@ -426,13 +426,14 @@ fn loop_invariant_iterator_forwarding() {
 fn loop_invariant_init_summary() {
     let overwrite = "read_after_previous_overwrite";
     let output = run_loop_case(overwrite, CMD_VERIFY_STANDARD);
-    assert_function_result(&output, overwrite, "UNKNOWN");
+    assert_function_result(&output, overwrite, "UNSOUND");
+    assert_contain(&output, "Init | Failed");
     let proof = extract_block_after(&output, &format!("function: {overwrite}"));
-    assert_contain(proof, "assumed invariant");
+    assert_not_contain(proof, "assumed invariant");
     assert_contain(proof, "Init | Unknown");
     assert_contain(
         &output,
-        "read_after_previous_overwrite (proof: UNKNOWN, assumed: yes)",
+        "read_after_previous_overwrite (proof: UNKNOWN, assumed: no)",
     );
     assert_contain(&output, "Init(buf, u32, 3): Unknown");
 
@@ -552,7 +553,9 @@ fn verify_loop_init_contracts() {
     assert_function_result(&output, reading, "UNKNOWN");
     let proof = extract_block_after(&output, &format!("function: {reading}"));
     assert_contain(proof, "loop read is not covered by the initialized prefix");
-    assert_contain(proof, "assumed invariant");
+    assert_contain(proof, "Init | Proved");
+    assert_not_contain(proof, "Init | Failed");
+    assert_not_contain(proof, "assumed invariant");
     assert_not_contain(proof, "proved invariant");
 }
 

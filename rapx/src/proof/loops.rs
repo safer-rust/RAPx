@@ -267,8 +267,12 @@ impl<'tcx> LoopPlan<'tcx> {
             let mut loops: Vec<_> = annotations.iter().collect();
             loops.sort_by_key(|(header, _)| header.as_usize());
             for (&header, clauses) in loops {
-                let status = proofs.get(&header);
-                if status.is_some_and(|proof| proof.refuted) {
+                // Without a proof, keep the original graph for bounded replay.
+                let Some(status) = proofs.get(&header) else {
+                    continue;
+                };
+                let has_clauses = clauses.iter().any(|c| !c.properties.is_empty());
+                if status.refuted || (has_clauses && !status.invariant) {
                     continue;
                 }
                 let Some(region) = LoopRegion::new(graph, header) else {
@@ -280,20 +284,16 @@ impl<'tcx> LoopPlan<'tcx> {
                 if outside && !preserve_entry {
                     continue;
                 }
-                let inferred = status.filter(|proof| {
-                    kind == LoopCheckpoint::Scalar && !outside && !proof.inferred_bounds.is_empty()
-                });
+                let inferred = kind == LoopCheckpoint::Scalar
+                    && !outside
+                    && !status.inferred_bounds.is_empty();
                 let mut facts = match supported_facts(graph, clauses) {
                     Some(facts) => facts,
-                    None if inferred.is_some()
-                        && clauses.iter().all(|c| c.properties.is_empty()) =>
-                    {
-                        Vec::new()
-                    }
+                    None if inferred && !has_clauses => Vec::new(),
                     None => continue,
                 };
-                if let Some(proof) = inferred {
-                    facts.extend(proof.inferred_bounds.iter().map(|bound| bound.property()));
+                if inferred {
+                    facts.extend(status.inferred_bounds.iter().map(|bound| bound.property()));
                 }
                 let mut buffers: Vec<_> = facts
                     .iter()
@@ -307,11 +307,9 @@ impl<'tcx> LoopPlan<'tcx> {
                 let Some(prefix) = region.iteration_prefix(graph, checkpoint, outside) else {
                     continue;
                 };
-                let proved = inferred.is_some() || status.is_some_and(|proof| proof.invariant);
                 let havoc = if preserve_entry {
                     let dominators = body.basic_blocks.dominators();
-                    if !proved
-                        || !buffers.is_empty()
+                    if !buffers.is_empty()
                         || checkpoint == region.header
                         || outside
                             && !prefix.keys().all(|&block| {
@@ -369,7 +367,7 @@ impl<'tcx> LoopPlan<'tcx> {
                     },
                     frame_entry: 0,
                     kind: LoopAnnotationKind::Invariant,
-                    proved,
+                    proved: true,
                     effect: LoopStepEffect::Facts {
                         havoc,
                         buffers,

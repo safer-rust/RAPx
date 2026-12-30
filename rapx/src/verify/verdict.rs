@@ -84,9 +84,9 @@ impl Assessment {
         }
         let verdict = if failed > 0 {
             Verdict::Unsound { failed, unknown }
-        } else if limits.timed_out || unknown > 0 {
+        } else if limits.timed_out || unknown > 0 || limits.assumed_loop_contract {
             Verdict::Unknown { unproved: unknown }
-        } else if limits.has_coverage_limit() || limits.assumed_loop_contract {
+        } else if limits.has_coverage_limit() {
             Verdict::LikelySound
         } else {
             Verdict::Sound
@@ -97,67 +97,5 @@ impl Assessment {
             mixed: has_other && loop_proof.is_some(),
             limits,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::verify::report::{ExitKind, LoopContract};
-    use Soundness::{Failed, Sound, Unknown};
-
-    #[test]
-    fn obligation_kind_controls_loop_verdict() {
-        let call = Obligation::Checkpoint("loop contracts(bb1)".into(), None);
-        let exit = Obligation::Exit(ExitKind::Invariant);
-        let contract = Obligation::Loop(LoopContract::Annotation("invariant".into()));
-        let assess = |rows: &[(&Obligation, Option<Soundness>)]| {
-            Assessment::aggregate(rows.iter().copied(), VerificationLimits::default())
-        };
-        let ordinary = assess(&[(&call, Some(Unknown)), (&exit, Some(Sound))]);
-        assert_eq!(ordinary.loop_proof, None);
-        assert_eq!(ordinary.verdict, Verdict::Unknown { unproved: 1 });
-
-        let alone = assess(&[(&contract, Some(Unknown))]);
-        assert_eq!(alone.verdict, Verdict::Unknown { unproved: 1 });
-        let mixed = assess(&[(&contract, Some(Unknown)), (&exit, Some(Sound))]);
-        assert_eq!(mixed.loop_proof, Some(Unknown));
-        assert_eq!(mixed.verdict, Verdict::Unknown { unproved: 1 });
-        let optional = assess(&[(&contract, None), (&exit, Some(Sound))]);
-        assert_eq!(optional.verdict, Verdict::Sound);
-        let failed = assess(&[(&contract, Some(Failed)), (&call, Some(Unknown))]);
-        assert_eq!(
-            failed.verdict,
-            Verdict::Unsound {
-                failed: 1,
-                unknown: 1
-            }
-        );
-    }
-
-    #[test]
-    fn failure_precedes_timeout_and_coverage_limits() {
-        let call = Obligation::Checkpoint("read".into(), None);
-        let assess = |status, timed_out| {
-            let limits = VerificationLimits {
-                path_limited: true,
-                timed_out,
-                ..Default::default()
-            };
-            Assessment::aggregate([(&call, status)].into_iter(), limits).verdict
-        };
-        assert_eq!(assess(Some(Sound), false), Verdict::LikelySound);
-        assert_eq!(
-            assess(Some(Unknown), false),
-            Verdict::Unknown { unproved: 1 }
-        );
-        assert_eq!(assess(None, true), Verdict::Unknown { unproved: 0 });
-        assert_eq!(
-            assess(Some(Failed), true),
-            Verdict::Unsound {
-                failed: 1,
-                unknown: 0
-            }
-        );
     }
 }

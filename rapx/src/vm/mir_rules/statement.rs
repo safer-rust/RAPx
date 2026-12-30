@@ -509,6 +509,13 @@ pub(crate) fn exec_assign<'tcx>(
                 TyKind::Array(..) | TyKind::Adt(..) | TyKind::Tuple(..)
             ))
     {
+        if !uninit_source
+            && !inner_uninit_source
+            && !inner_uninit_aggregate
+            && state.write_indexed_maybe_uninit(place, &source_fields)
+        {
+            return;
+        }
         state.write_projected_value(place, &[], value);
         source_fields.sort_by_key(|(path, _)| path.len());
         for (path, field) in source_fields {

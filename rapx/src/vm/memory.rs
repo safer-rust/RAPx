@@ -2810,6 +2810,42 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    /// An indexed MaybeUninit::new store writes the active ManuallyDrop<T>
+    /// payload. Ordinary field projection cannot represent the union view.
+    pub(super) fn write_indexed_maybe_uninit(
+        &mut self,
+        place: &Place<'tcx>,
+        fields: &[(Vec<usize>, VmValue<'tcx>)],
+    ) -> bool {
+        let ty = place.ty(self.frame_body(), self.tcx).ty;
+        let TyKind::Adt(def, args) = ty.kind_ref() else {
+            return false;
+        };
+        if !type_ids::is_maybe_uninit_type(def.did()) {
+            return false;
+        }
+        let inner = args.type_at(0);
+        let initialized = fields.iter().any(|(path, field)| {
+            path.as_slice() == [0]
+                && field.facts.init
+                && matches!(field.ty.kind_ref(), TyKind::Adt(wrapper, args)
+                    if lang_api::matches(self.tcx, wrapper.did(), lang_api::LangItem::ManuallyDrop)
+                        && args.type_at(0) == inner)
+        });
+        if initialized
+            && let Some((_, payload)) = fields
+                .iter()
+                .find(|(path, field)| path.as_slice() == [0, 0] && field.ty == inner)
+            && let Some(mut pointer) = self.address_of_place(place)
+        {
+            let mut payload = payload.clone();
+            payload.facts.init = true;
+            pointer.ty = Ty::new_mut_ptr(self.tcx, inner);
+            return self.write_maybe_uninit_element(&pointer, &payload);
+        }
+        false
+    }
+
     /// Store a complete payload in one element of a MaybeUninit buffer.
     fn write_maybe_uninit_element(
         &mut self,

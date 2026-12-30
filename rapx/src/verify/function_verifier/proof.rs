@@ -271,24 +271,17 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 let prefix = goal.path.blocks.clone();
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
                 if let Some(header) = header
-                    && !cache
+                    && cache
                         .loop_proofs
                         .get(&header)
-                        .is_some_and(|proof| proof.refuted)
+                        .is_some_and(|proof| proof.invariant && !proof.refuted)
                     && !abstract_path
                     && !drop_alias
                     && let Some(checks) =
                         self.check_range_goal(cache, checkpoint, &goal, header, &bound)
                 {
-                    let proved = cache
-                        .loop_proofs
-                        .get(&header)
-                        .is_some_and(|proof| proof.invariant);
-                    cache.assumed_range_invariant |= !proved;
-                    let evidence = if proved { "proved" } else { "assumed" };
-                    let label = format!(
-                        "{description} (symbolic index, {evidence} invariant at {header:?})"
-                    );
+                    let label =
+                        format!("{description} (symbolic index, proved invariant at {header:?})");
                     for ((index, _), result) in selected.iter().zip(checks) {
                         path_results[*index] = Some((result, label.clone()));
                     }

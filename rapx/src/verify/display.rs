@@ -444,9 +444,6 @@ pub(super) fn emit_results_and_verdict<'tcx>(
             if limits.array_length_limited {
                 labels.push("array length limit");
             }
-            if limits.assumed_loop_contract {
-                labels.push("assumed loop contract");
-            }
             let limits = labels.join(", ");
             summary.limited.push(format!("{target_path} ({limits})"));
             rap_warn!("  result: LIKELY SOUND (with {limits})");
@@ -462,6 +459,8 @@ pub(super) fn emit_results_and_verdict<'tcx>(
             summary.unknown += 1;
             if limits.timed_out {
                 rap_warn!("  result: UNKNOWN (target timeout, {unproved} unproved)");
+            } else if limits.assumed_loop_contract {
+                rap_warn!("  result: UNKNOWN (unproved loop assumption)");
             } else {
                 rap_warn!("  result: UNKNOWN ({unproved} unproved)");
             }
