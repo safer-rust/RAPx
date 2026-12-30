@@ -196,7 +196,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
                         }
                     }
                 }
-                next.extend(after);
+                next.extend(after.into_iter().flat_map(VmExecutor::into_alternatives));
             }
             states = next;
             start = call.end;

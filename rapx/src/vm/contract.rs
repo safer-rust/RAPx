@@ -68,21 +68,53 @@ pub(crate) fn call_arg_binding<'tcx>(
     }
 }
 
+/// The `Size(T, 0) || Deref(p, T, n)` part of an expanded `ValidPtr`. Its memory
+/// facts cover `n * size_of::<T>()` bytes, so they also hold for a zero-sized `T`.
+fn zero_sized_or_access<'a, 'tcx>(disjuncts: &'a [Property<'tcx>]) -> Option<&'a Property<'tcx>> {
+    let [size, access] = disjuncts else {
+        return None;
+    };
+    let Property::Atom(size) = size else {
+        return None;
+    };
+    let (
+        PropertyKind::Size,
+        [
+            PropertyArg::Ty(ty),
+            PropertyArg::Expr(ContractExpr::Const(0)),
+        ],
+    ) = (size.kind, size.args.as_slice())
+    else {
+        return None;
+    };
+    let mut same_type = true;
+    access.visit_atoms(&mut |atom| {
+        same_type &= matches!(atom.kind, PropertyKind::Allocated | PropertyKind::InBound)
+            && matches!(atom.args.get(1), Some(PropertyArg::Ty(accessed)) if accessed == ty);
+    });
+    same_type.then_some(access)
+}
+
 impl<'tcx> VmExecutor<'tcx> {
+    /// Assume a contract. A disjunction can leave alternatives of this state in
+    /// `pending_states`, and the caller must continue all of them.
     pub(crate) fn assert_contract_fact(&mut self, property: &Property<'tcx>) {
         if property.contract_kind() == ContractKind::Postcond {
             return;
         }
-        // Also record Alias atoms inside disjunctions whose formula is asserted as a whole.
-        property.visit_atoms(&mut |atom| {
-            if atom.kind == PropertyKind::Alias
-                && let Some(ContractExpr::Place(cp)) = atom.args.first().and_then(PropertyArg::expr)
-                && let Some(id) = self.place_root_alloc(cp)
-            {
-                self.path_state.alias_hazard_allocs.insert(id);
-            }
+        self.for_each_alternative(|state| {
+            // Also record Alias atoms inside disjunctions whose formula is asserted as a whole.
+            property.visit_atoms(&mut |atom| {
+                if atom.kind == PropertyKind::Alias
+                    && let Some(ContractExpr::Place(cp)) =
+                        atom.args.first().and_then(PropertyArg::expr)
+                    && let Some(id) = state.place_root_alloc(cp)
+                {
+                    state.path_state.alias_hazard_allocs.insert(id);
+                }
+            });
+            state.assert_fact_inner(property);
         });
-        self.assert_fact_inner(property);
     }
 
     fn assert_fact_inner(&mut self, property: &Property<'tcx>) {
@@ -101,7 +133,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             Property::And(and) => {
                 for conj in &and.conjuncts {
-                    self.assert_fact_inner(conj);
+                    self.for_each_alternative(|state| state.assert_fact_inner(conj));
                 }
             }
             Property::Or(or) => {
@@ -115,42 +147,42 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     return;
                 }
-                // A nullable pointer does not imply the non-null branch.
                 // Keep the whole disjunction whenever every arm has a formula.
                 if let Some(formula) = self.contract_formula(property) {
                     self.push_path_constraint(formula);
                     return;
                 }
-                // Two guard patterns are materialized by asserting the
-                // *non-guard* disjuncts (the guard is vacuous for the case the
-                // deref actually runs in):
-                //   `any(Null(p), (atoms…))`  — nullable pointer.
-                //   `Size(T, 0) || Deref`     — ZST vs non-ZST (`ValidPtr`).
-                // A general `Or` without such a guard disjunct is left to the
-                // checker (only one disjunct holds, so no fact is sound to
-                // assert unconditionally).
-                let is_guard = |d: &Property<'tcx>| matches!(d, Property::Atom(a) if a.kind == PropertyKind::Null || a.kind == PropertyKind::Size);
-                if !or.disjuncts.iter().any(is_guard) {
+                if let Some(access) = zero_sized_or_access(&or.disjuncts) {
+                    self.assert_fact_inner(access);
                     return;
                 }
-                // A known null (or zero-sized layout) already satisfies its
-                // guard. Materializing the other arm would replace the value.
-                if or.disjuncts.iter().any(|d| {
-                    is_guard(d)
-                        && self
-                            .contract_formula(d)
-                            .is_some_and(|f| f.simplify().as_bool() == Some(true))
-                }) {
-                    return;
-                }
-                for disj in &or.disjuncts {
-                    if is_guard(disj) {
-                        continue;
-                    }
-                    self.assert_fact_inner(disj);
-                }
+                self.assume_one_of(&or.disjuncts);
             }
         }
+    }
+
+    /// Assume that at least one of `disjuncts` holds, when some of them have no
+    /// formula. Such facts live in the memory model, which cannot store "one of
+    /// these", so every alternative gets its own state.
+    fn assume_one_of(&mut self, disjuncts: &[Property<'tcx>]) {
+        // A disjunct that already holds makes the assumption trivial.
+        if disjuncts.iter().any(|disjunct| {
+            self.contract_formula(disjunct)
+                .is_some_and(|formula| formula.simplify().as_bool() == Some(true))
+        }) {
+            return;
+        }
+        let Some((last, others)) = disjuncts.split_last() else {
+            return;
+        };
+        let mut alternatives = Vec::new();
+        for disjunct in others {
+            let mut state = self.clone();
+            state.assert_fact_inner(disjunct);
+            alternatives.extend(state.into_alternatives().into_iter().map(Box::new));
+        }
+        self.assert_fact_inner(last);
+        self.path_state.inline.pending_states.extend(alternatives);
     }
 
     pub(crate) fn unwrap_condition(&self, value: &VmValue<'tcx>, variant: &str) -> Option<Bool> {
@@ -253,7 +285,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             Property::And(and) => {
                 for conj in &and.conjuncts {
-                    self.assert_postcondition_fact(conj);
+                    self.for_each_alternative(|state| state.assert_postcondition_fact(conj));
                 }
             }
             Property::Or(or)
@@ -996,6 +1028,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.set_contract_target_value(property, val);
             }
             AddressPredicate::ALIGNED => self.set_align_for_value(property, val),
+            AddressPredicate::ZERO if property.for_each().is_none() => {
+                self.push_path_constraint(val.z3_term.eq(&self.int(0)));
+                // A null pointer refers to no allocation.
+                val.z3_term = self.int(0);
+                val.provenance = None;
+                self.set_contract_target_value(property, val);
+            }
             _ if property.for_each().is_none() => {
                 let alignment = property.try_type_arg_at(1).map(|ty| self.align_sym(ty));
                 if let Some(condition) = predicate.evaluate(self, &val.z3_term, alignment.as_ref())
@@ -1889,8 +1928,10 @@ impl<'tcx> VmExecutor<'tcx> {
             PlaceBase::Local(destination.as_usize()),
         ));
         self.assert_invariants_on_local(destination, invariants);
-        self.assert_nested_bounded_init_invariants_for_value(destination, ty);
-        self.assert_initialized_pointee_invariants(destination);
+        self.for_each_alternative(|state| {
+            state.assert_nested_bounded_init_invariants_for_value(destination, ty);
+            state.assert_initialized_pointee_invariants(destination);
+        });
     }
 
     /// Establish the invariants of owned fields in a by-value input parameter.
@@ -2100,7 +2141,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return false;
         }
         property.set_contract_kind(ContractKind::Precond);
-        self.assert_postcondition_fact(&property);
+        self.for_each_alternative(|state| state.assert_postcondition_fact(&property));
         true
     }
 }

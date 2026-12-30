@@ -233,13 +233,6 @@ pub(crate) fn eval_ref<'tcx>(
         state.restrict_shared_writes(dest_ty, &val.z3_term, len, &mut val.facts);
         state.propagate_byte_values_to_ref(place, &val);
         state.propagate_field_values_to_ref(place, dest_place.local);
-        // Expose the freshly-created reference's provenance before asserting
-        // the pointee struct's `#[rapx::invariant]`s: the invariant predicates
-        // (`ValidNum(len <= CAPACITY)` on `&LeafNode`) resolve their field
-        // places through the pointee allocation, which needs `dest_place`'s
-        // provenance to be live (`exec_assign` only stores `val` afterwards).
-        state.set_local(dest_place.local, val.clone());
-        state.assert_pointee_struct_invariants(dest_ty, dest_place.local);
         val
     } else {
         let term = Int::fresh_const("ref_addr");

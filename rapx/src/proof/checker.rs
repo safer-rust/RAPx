@@ -9,6 +9,7 @@ use crate::vm::outcome::ExecutionStatus;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use safety_tags::predicate::AddressPredicate;
+use z3::ast::Ast;
 
 mod alias;
 mod alive;
@@ -308,11 +309,24 @@ impl PropertyChecker {
         property: &Property<'tcx>,
         cache: &PropertyCache,
     ) -> CheckResult {
-        let results: Vec<_> = property
-            .disjuncts()
-            .iter()
-            .map(|disjunct| self.check_inner(vm_state, query, disjunct, cache))
-            .collect();
+        let disjuncts = property.disjuncts();
+        // One proved alternative is enough. `Null` of a symbolic address always
+        // needs the solver, so try the alternatives that memory facts can prove first.
+        let mut order: Vec<_> = (0..disjuncts.len()).collect();
+        order.sort_by_key(|&index| {
+            disjuncts[index].kind() == Some(PropertyKind::Null)
+                && self
+                    .target_value(vm_state, query, &disjuncts[index])
+                    .is_none_or(|value| value.z3_term.simplify().as_u64().is_none())
+        });
+        let mut results = vec![CheckResult::Failed; disjuncts.len()];
+        for index in order {
+            let result = self.check_inner(vm_state, query, &disjuncts[index], cache);
+            if result.is_proved() {
+                return result;
+            }
+            results[index] = result;
+        }
         if results.len() >= 2 && results.iter().all(|r| matches!(r, CheckResult::Failed)) {
             // Refuting every sufficient condition does not prove a violation.
             if property

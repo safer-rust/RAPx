@@ -42,6 +42,28 @@ fn collect_generic_type_pairs<'tcx>(
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    /// Apply `step` to this state and to its pending alternatives. They are at
+    /// the same program point, and `step` can add more of them.
+    pub(crate) fn for_each_alternative(&mut self, mut step: impl FnMut(&mut Self)) {
+        let pending = std::mem::take(&mut self.path_state.inline.pending_states);
+        step(self);
+        for mut state in pending {
+            step(&mut state);
+            let added = std::mem::take(&mut state.path_state.inline.pending_states);
+            let states = &mut self.path_state.inline.pending_states;
+            states.push(state);
+            states.extend(added);
+        }
+    }
+
+    /// This state and its pending alternatives as independent states.
+    pub(crate) fn into_alternatives(mut self) -> Vec<Self> {
+        let pending = std::mem::take(&mut self.path_state.inline.pending_states);
+        std::iter::once(self)
+            .chain(pending.into_iter().map(|state| *state))
+            .collect()
+    }
+
     /// Execute `items` on initialized VM states, retaining forked branches
     /// and dropping paths that cannot follow the selected successor.
     /// The outcome retains stopped states and their diagnostics/events.

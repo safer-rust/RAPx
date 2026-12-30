@@ -56,6 +56,42 @@ fn rust_expression_contracts() {
     assert_contain(&output, "#[ensures(|result| *result > n)] | Failed");
 }
 
+// Assuming `any(A, B)` must keep both cases, also when `B` has facts that only
+// the memory model can store.
+#[test]
+fn any_unsound_01() {
+    let output = run_with_args("verify_units/contracts/any_unsound_01", CMD_VERIFY_TARGETED);
+    assert_verdicts(&output, &[
+        ("UNSOUND", &[
+            "Slot::unsound_read_field",
+            "Slot::unsound_null_branch",
+            "unsound_read_owned",
+            "unsound_read_argument",
+            "Pair::unsound_read_pair",
+            "List::unsound_read_second",
+            "unsound_read_second_from_helper",
+            "unsound_read_from_large_function",
+            "unsound_use_result",
+        ]),
+        ("UNKNOWN", &["unsound_read_for_zero_sized"]),
+    ]);
+}
+
+sound_tests_multi! {
+    any_sound_01: "verify_units/contracts/any_sound_01" => [
+        "Slot::sound_read_field",
+        "Slot::sound_keep_field",
+        "sound_read_owned",
+        "sound_read_argument",
+        "sound_read_unless_zero_sized",
+        "Pair::sound_read_pair",
+        "List::sound_read_second",
+        "sound_read_second_from_helper",
+        "sound_read_from_large_function",
+        "sound_use_result",
+    ],
+}
+
 // Struct Invariant
 #[test]
 fn struct_invariant() {

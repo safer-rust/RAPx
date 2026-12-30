@@ -25,7 +25,14 @@ use crate::util::{mir_utils, resolve};
 mod pointer_query;
 pub(crate) use pointer_query::pointer_query;
 
-type InlineWorkItem<'tcx> = (VmExecutor<'tcx>, BasicBlock, FxHashMap<BasicBlock, usize>);
+/// A state, the block that it runs next, the first statement to run there, and
+/// the visits of each block.
+type InlineWorkItem<'tcx> = (
+    VmExecutor<'tcx>,
+    BasicBlock,
+    usize,
+    FxHashMap<BasicBlock, usize>,
+);
 
 enum InlineStep<'tcx> {
     Complete(bool),
@@ -931,6 +938,16 @@ impl<'tcx> VmExecutor<'tcx> {
             for stmt in &bb_data.statements {
                 crate::vm::mir_rules::exec_statement(self, stmt);
             }
+            if !self.path_state.inline.pending_states.is_empty() {
+                let end = bb_data.statements.len();
+                return InlineStep::Fork(
+                    self.clone()
+                        .into_alternatives()
+                        .into_iter()
+                        .map(|state| (state, block, end, visited.clone()))
+                        .collect(),
+                );
+            }
             let terminator = &bb_data.rapx_terminator();
             match &terminator.kind {
                 TerminatorKind::Goto { target, .. } => queue.push(*target),
@@ -985,7 +1002,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         return InlineStep::Fork(
                             feasible
                                 .into_iter()
-                                .map(|(target, state)| (state, target, visited.clone()))
+                                .map(|(target, state)| (state, target, 0, visited.clone()))
                                 .collect(),
                         );
                     }
@@ -1002,10 +1019,10 @@ impl<'tcx> VmExecutor<'tcx> {
                         };
                         let mut states = std::mem::take(&mut self.path_state.inline.pending_states)
                             .into_iter()
-                            .map(|state| (*state, *target, visited.clone()))
+                            .map(|state| (*state, *target, 0, visited.clone()))
                             .collect::<Vec<_>>();
                         if viable {
-                            states.push((self.clone(), *target, visited));
+                            states.push((self.clone(), *target, 0, visited));
                         }
                         return InlineStep::Fork(states);
                     }
@@ -1040,9 +1057,10 @@ impl<'tcx> VmExecutor<'tcx> {
         let visit_limit = array_limit.unwrap_or(1);
         let mut returns = Vec::new();
         let mut mir_items = 0usize;
-        while let Some((mut state, block, mut visited)) = pending.pop() {
+        while let Some((mut state, block, start, mut visited)) = pending.pop() {
             let visits = visited.entry(block).or_insert(0);
-            *visits += 1;
+            // A state that resumes inside a block has already counted this visit.
+            *visits += usize::from(start == 0);
             if *visits > visit_limit {
                 if array_limit.is_some() {
                     return None;
@@ -1054,12 +1072,22 @@ impl<'tcx> VmExecutor<'tcx> {
             if state.path_state.memory_events.is_some() && mir_items > MAX_INLINE_MIR_ITEMS {
                 return None;
             }
-            for stmt in &bb_data.statements {
+            for stmt in &bb_data.statements[start..] {
                 crate::vm::mir_rules::exec_statement(&mut state, stmt);
+            }
+            if !state.path_state.inline.pending_states.is_empty() {
+                let end = bb_data.statements.len();
+                pending.extend(
+                    state
+                        .into_alternatives()
+                        .into_iter()
+                        .map(|state| (state, block, end, visited.clone())),
+                );
+                continue;
             }
             let terminator = &bb_data.rapx_terminator();
             match &terminator.kind {
-                TerminatorKind::Goto { target, .. } => pending.push((state, *target, visited)),
+                TerminatorKind::Goto { target, .. } => pending.push((state, *target, 0, visited)),
                 TerminatorKind::Return => match state.inline_feasibility() {
                     SatResult::Sat => returns.push(state),
                     SatResult::Unknown => return None,
@@ -1069,7 +1097,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
                         .continues()
                     {
-                        pending.push((state, *target, visited));
+                        pending.push((state, *target, 0, visited));
                     }
                 }
                 TerminatorKind::SwitchInt { discr, targets } => {
@@ -1079,12 +1107,12 @@ impl<'tcx> VmExecutor<'tcx> {
                         discr,
                         targets,
                     ) {
-                        pending.push((state, target, visited));
+                        pending.push((state, target, 0, visited));
                         continue;
                     }
                     if mir_utils::switch_targets_unreachable(state.tcx, state.frame_body(), targets)
                     {
-                        pending.push((state, targets.otherwise(), visited));
+                        pending.push((state, targets.otherwise(), 0, visited));
                         continue;
                     }
                     let mut seen_targets = FxHashSet::default();
@@ -1105,7 +1133,7 @@ impl<'tcx> VmExecutor<'tcx> {
                             continue;
                         }
                         match candidate.inline_feasibility() {
-                            SatResult::Sat => pending.push((candidate, target, visited.clone())),
+                            SatResult::Sat => pending.push((candidate, target, 0, visited.clone())),
                             SatResult::Unknown => return None,
                             SatResult::Unsat => {}
                         }
@@ -1131,10 +1159,10 @@ impl<'tcx> VmExecutor<'tcx> {
                         for alternative in
                             std::mem::take(&mut state.path_state.inline.pending_states)
                         {
-                            pending.push((*alternative, *target, visited.clone()));
+                            pending.push((*alternative, *target, 0, visited.clone()));
                         }
                         if viable {
-                            pending.push((state, *target, visited));
+                            pending.push((state, *target, 0, visited));
                         }
                     }
                 }
@@ -1142,7 +1170,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
                         .continues()
                     {
-                        pending.push((state, *target, visited));
+                        pending.push((state, *target, 0, visited));
                     }
                 }
                 _ => {

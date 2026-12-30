@@ -121,7 +121,7 @@ impl<'tcx> VmCache<'tcx> {
             key[0].clone(),
             &goal.items,
             &chunk_ends,
-            || vec![session.initial_state(&goal.entry_facts)],
+            || session.initial_states(&goal.entry_facts),
             execute,
         );
         self.states.insert(key.clone(), CachedGoal::new(outcome));

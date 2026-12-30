@@ -153,7 +153,9 @@ pub(crate) fn prove_snapshot<'tcx>(
         Some(tcx.arena.alloc(body)),
         ExecutionPolicy::PROOF,
     );
-    let mut state = session.initial_state(&[]);
+    let Ok([mut state]) = <[_; 1]>::try_from(session.initial_states(&[])) else {
+        return None;
+    };
     let storage = state
         .local_value(Local::from_usize(1))?
         .provenance_alloc_id()?;

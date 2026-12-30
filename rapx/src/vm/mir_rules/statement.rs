@@ -264,12 +264,9 @@ fn prepare_enum_field_write<'tcx>(
     Some(initialized)
 }
 
-pub(crate) fn exec_assign<'tcx>(
-    state: &mut VmExecutor<'tcx>,
-    place: &Place<'tcx>,
-    rvalue: &Rvalue<'tcx>,
-) {
-    let source_place = match rvalue {
+/// The place that an assignment copies, moves, or reborrows.
+fn assigned_source<'a, 'tcx>(rvalue: &'a Rvalue<'tcx>) -> Option<&'a Place<'tcx>> {
+    match rvalue {
         Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..)
         | Rvalue::WrapUnsafeBinder(Operand::Copy(source) | Operand::Move(source), _)
         | Rvalue::Cast(
@@ -288,8 +285,15 @@ pub(crate) fn exec_assign<'tcx>(
         | Rvalue::CopyForDeref(source) => Some(source),
         Rvalue::Reborrow(_, _, source) => Some(source),
         _ => None,
-    };
-    if let Some(source) = source_place
+    }
+}
+
+pub(crate) fn exec_assign<'tcx>(
+    state: &mut VmExecutor<'tcx>,
+    place: &Place<'tcx>,
+    rvalue: &Rvalue<'tcx>,
+) {
+    if let Some(source) = assigned_source(rvalue)
         && matches!(source.projection.first(), Some(ProjectionElem::Deref))
         && let Some(pointee) = state
             .local_value(source.local)
@@ -297,6 +301,23 @@ pub(crate) fn exec_assign<'tcx>(
     {
         state.materialize_typed_pointee_fields(source.local, pointee);
     }
+    // Reading the pointee can leave alternatives, which all perform the assignment.
+    state.for_each_alternative(|state| {
+        // The invariants of a borrowed struct (`ValidNum(len <= CAPACITY)` on
+        // `&LeafNode`) resolve their field places through the new reference, so
+        // they are assumed once it is stored.
+        let borrows_known_place = place.projection.is_empty()
+            && matches!(rvalue, Rvalue::Ref(_, _, source) if state.address_of_place(source).is_some());
+        assign_rvalue(state, place, rvalue);
+        if borrows_known_place {
+            let ty = state.frame_body().local_decls[place.local].ty;
+            state.assert_pointee_struct_invariants(ty, place.local);
+        }
+    });
+}
+
+fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>) {
+    let source_place = assigned_source(rvalue);
     let uninit_source = source_place
         .and_then(|source| {
             state
