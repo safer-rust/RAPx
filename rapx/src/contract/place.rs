@@ -238,14 +238,32 @@ pub(super) fn parse_local_place<'tcx>(
     })
 }
 
+/// Contract projections select a single variant without calling a Rust method.
+fn conditional_payload(expr: &Expr) -> Option<(&Expr, &'static str)> {
+    let Expr::MethodCall(call) = expr else {
+        return None;
+    };
+    if !call.args.is_empty() || call.turbofish.is_some() {
+        return None;
+    }
+    let variant = if call.method == "unwrap_if_some" {
+        "Some"
+    } else if call.method == "unwrap_if_ok" {
+        "Ok"
+    } else {
+        return None;
+    };
+    Some((&call.receiver, variant))
+}
+
 pub(super) fn projected_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     expr: &Expr,
     root: impl FnOnce(&Expr) -> Option<(ContractPlace, Ty<'tcx>)>,
 ) -> Option<(ContractPlace, Ty<'tcx>)> {
-    let (mut place, projection, ty) = if let Some(arg) = projection_arg(expr, "unwrap_if_some") {
+    let (mut place, projection, ty) = if let Some((arg, variant)) = conditional_payload(expr) {
         let (place, ty) = projected_place(tcx, arg, root)?;
-        let (projection, ty) = option_payload(tcx, ty)?;
+        let (projection, ty) = unwrap_payload(tcx, ty, variant)?;
         (place, projection, ty)
     } else if let Some(arg) = projection_arg(expr, "mem").or_else(|| projection_arg(expr, "Deref"))
     {
@@ -268,20 +286,23 @@ pub(super) fn projected_place<'tcx>(
     Some((place, ty))
 }
 
-pub(crate) fn option_payload<'tcx>(
+fn unwrap_payload<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
+    name: &str,
 ) -> Option<(ContractProjection, Ty<'tcx>)> {
     let TyKind::Adt(adt, args) = ty.peel_refs().kind() else {
         return None;
     };
-    if !crate::def_ids::diagnostic_api::is_option(tcx, adt.did()) {
-        return None;
+    match name {
+        "Some" if crate::def_ids::diagnostic_api::is_option(tcx, adt.did()) => {}
+        "Ok" if crate::def_ids::diagnostic_api::is_result(tcx, adt.did()) => {}
+        _ => return None,
     }
     let (variant_index, variant) = adt
         .variants()
         .iter_enumerated()
-        .find(|(_, variant)| variant.name == rustc_span::sym::Some && variant.fields.len() == 1)?;
+        .find(|(_, variant)| variant.name.as_str() == name && variant.fields.len() == 1)?;
     let field = &variant.fields[FieldIdx::from_usize(0)];
     Some((
         ContractProjection::Downcast {

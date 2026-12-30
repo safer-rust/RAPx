@@ -534,6 +534,32 @@ pub(super) fn parse_list<'tcx>(
     name: &str,
     exprs: &[Expr],
 ) -> Vec<Property<'tcx>> {
+    // Resolve the receiver against the signature before using a discriminant.
+    if let [receiver] = exprs
+        && matches!(name, "is_some" | "is_none" | "is_ok" | "is_err")
+    {
+        use crate::def_ids::diagnostic_api::{is_option, is_result};
+        let Some((place, ty)) = place::typed_contract_place(tcx, def_id, receiver) else {
+            return vec![Property::new_simple(PropertyKind::Unknown)];
+        };
+        let variant = ty.ty_adt_def().and_then(|adt| match name {
+            "is_some" if is_option(tcx, adt.did()) => Some("Some"),
+            "is_none" if is_option(tcx, adt.did()) => Some("None"),
+            "is_ok" if is_result(tcx, adt.did()) => Some("Ok"),
+            "is_err" if is_result(tcx, adt.did()) => Some("Err"),
+            _ => None,
+        });
+        let Some(variant) = variant else {
+            return vec![Property::new_simple(PropertyKind::Unknown)];
+        };
+        return vec![Property::new_atom(
+            PropertyKind::Unwrap,
+            vec![
+                PropertyArg::Expr(ContractExpr::Place(place)),
+                PropertyArg::Ident(variant.into()),
+            ],
+        )];
+    }
     Signature { tcx, def_id }
         .call(name, exprs)
         .unwrap_or_else(|err| {

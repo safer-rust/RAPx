@@ -220,6 +220,14 @@ pub(crate) fn eval_ref<'tcx>(
                 }
             },
         };
+        if let TyKind::Ref(_, inner, rustc_hir::Mutability::Not) = dest_ty.kind()
+            && inner.is_enum()
+            && let Some(value) = state.value_of_place(place)
+            && value.ty == inner
+            && let Some(discriminant) = value.discriminant()
+        {
+            val.source = ValueSource::BorrowedDiscriminant(discriminant.clone());
+        }
         let len = state.len_from_value(&val);
         state.restrict_shared_writes(dest_ty, &val.z3_term, len, &mut val.facts);
         state.propagate_byte_values_to_ref(place, &val);
@@ -1119,9 +1127,21 @@ pub(crate) fn eval_discriminant<'tcx>(
     let place_val = state
         .value_of_place(place)
         .or_else(|| state.local_value(place.local).cloned());
-    let term = place_val
-        .as_ref()
-        .and_then(|v| v.discriminant().cloned())
+    let borrowed = match &place.projection[..] {
+        [ProjectionElem::Deref] => state
+            .local_value(place.local)
+            .and_then(|v| match &v.source {
+                ValueSource::BorrowedDiscriminant(d) => Some(d.clone()),
+                _ => None,
+            }),
+        _ => None,
+    };
+    let has_discriminant = borrowed.is_some()
+        || place_val
+            .as_ref()
+            .is_some_and(|v| v.discriminant().is_some());
+    let term = borrowed
+        .or_else(|| place_val.as_ref().and_then(|v| v.discriminant().cloned()))
         .unwrap_or_else(|| Int::fresh_const("discriminant"));
     // For Ordering (repr i8, values: Less=-1 Equal=0 Greater=1), the
     // discriminant index equals the repr value + 1.  Connect the fresh
@@ -1140,7 +1160,7 @@ pub(crate) fn eval_discriminant<'tcx>(
         state.push_path_constraint(term.le(&two));
     }
     let mut value = VmValue::new(term, dest_ty);
-    if place_val.is_some_and(|value| value.discriminant().is_some()) {
+    if has_discriminant {
         value.source = ValueSource::KnownDiscriminant(value.z3_term.clone());
     }
     value

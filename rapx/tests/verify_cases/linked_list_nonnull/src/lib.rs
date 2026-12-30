@@ -5,28 +5,28 @@
 use std::ptr::NonNull;
 use std::marker::PhantomData;
 
-#[rapx::invariant(Align(unwrap_if_some(prev)))]
-#[rapx::invariant(Allocated(unwrap_if_some(prev)))]
-#[rapx::invariant(Typed(unwrap_if_some(prev)))]
-#[rapx::invariant(Owning(unwrap_if_some(prev)))]
-#[rapx::invariant(Align(unwrap_if_some(next)))]
-#[rapx::invariant(Allocated(unwrap_if_some(next)))]
-#[rapx::invariant(Typed(unwrap_if_some(next)))]
-#[rapx::invariant(Owning(unwrap_if_some(next)))]
+#[rapx::invariant(Align(prev.unwrap_if_some()))]
+#[rapx::invariant(Allocated(prev.unwrap_if_some()))]
+#[rapx::invariant(Typed(prev.unwrap_if_some()))]
+#[rapx::invariant(Owning(prev.unwrap_if_some()))]
+#[rapx::invariant(Align(next.unwrap_if_some()))]
+#[rapx::invariant(Allocated(next.unwrap_if_some()))]
+#[rapx::invariant(Typed(next.unwrap_if_some()))]
+#[rapx::invariant(Owning(next.unwrap_if_some()))]
 struct Node<T> {
     value: T,
     prev: Option<NonNull<Node<T>>>,
     next: Option<NonNull<Node<T>>>,
 }
 
-#[rapx::invariant(Align(unwrap_if_some(head)))]
-#[rapx::invariant(Allocated(unwrap_if_some(head)))]
-#[rapx::invariant(Typed(unwrap_if_some(head)))]
-#[rapx::invariant(Owning(unwrap_if_some(head)))]
-#[rapx::invariant(Align(unwrap_if_some(tail)))]
-#[rapx::invariant(Allocated(unwrap_if_some(tail)))]
-#[rapx::invariant(Typed(unwrap_if_some(tail)))]
-#[rapx::invariant(Owning(unwrap_if_some(tail)))]
+#[rapx::invariant(Align(head.unwrap_if_some()))]
+#[rapx::invariant(Allocated(head.unwrap_if_some()))]
+#[rapx::invariant(Typed(head.unwrap_if_some()))]
+#[rapx::invariant(Owning(head.unwrap_if_some()))]
+#[rapx::invariant(Align(tail.unwrap_if_some()))]
+#[rapx::invariant(Allocated(tail.unwrap_if_some()))]
+#[rapx::invariant(Typed(tail.unwrap_if_some()))]
+#[rapx::invariant(Owning(tail.unwrap_if_some()))]
 struct LinkedList<T> {
     head: Option<NonNull<Node<T>>>,
     tail: Option<NonNull<Node<T>>>,
@@ -156,7 +156,7 @@ impl<T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         let mut current = self.head;
         unsafe {
-            #[rapx::loops::invariant(Typed(unwrap_if_some(current)))]
+            #[rapx::loops::invariant(Typed(current.unwrap_if_some()))]
             while let Some(node) = current {
                 current = node.as_ref().next;
                 Box::from_raw(node.as_ptr());

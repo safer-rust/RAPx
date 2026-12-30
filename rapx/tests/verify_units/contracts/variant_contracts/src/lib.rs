@@ -100,3 +100,71 @@ fn nullable_result() -> *const u8 {
     unsafe { accept_nullable(ptr) };
     ptr
 }
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(return.unwrap_if_ok()))]
+fn result_error() -> Result<*const u8, u8> {
+    Err(1)
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(return.unwrap_if_ok()))]
+fn result_null() -> Result<*const u8, u8> {
+    Ok(std::ptr::null())
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(return.unwrap_if_some()))]
+fn option_none() -> Option<*const u8> {
+    None
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(return.unwrap_if_some()))]
+fn option_null() -> Option<*const u8> {
+    Some(std::ptr::null())
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(p) if return.is_ok())]
+fn guarded_error(p: *const u8) -> Result<*const u8, u8> {
+    Err(1)
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(p) if return.is_some())]
+fn guarded_some_null(p: *const u8) -> Option<*const u8> {
+    Some(std::ptr::null())
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(p) if return.is_none())]
+fn guarded_none(p: *const u8) -> Option<u8> {
+    None
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(p) if return.is_err())]
+fn guarded_ok(p: *const u8) -> Result<u8, u8> {
+    Ok(1)
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(return) if x.is_some())]
+fn guarded_input(x: Option<u8>) -> *const u8 {
+    if x.is_some() { &1 } else { std::ptr::null() }
+}
+
+struct Holder {
+    result: Result<u8, u8>,
+}
+
+#[rapx::verify]
+#[rapx::ensures(NonNull(return) if x.result.is_err())]
+fn guarded_field(x: Holder) -> *const u8 {
+    if x.result.is_err() {
+        &1
+    } else {
+        std::ptr::null()
+    }
+}

@@ -319,6 +319,14 @@ impl PropertyChecker {
                 // Only discard this guard when it is false on the whole path.
                 let false_guard = match disjunct.kind() {
                     Some(PropertyKind::Size | PropertyKind::Trait) => true,
+                    Some(PropertyKind::Unwrap) if matches!(result, CheckResult::Failed) => {
+                        safety_tags::spec::UnwrapArgs::from_property(disjunct)
+                            .and_then(|args| {
+                                let value = vm_state.callsite_contract_target_expr(&query.args, args.value.expr()?)?;
+                                vm_state.unwrap_condition(&value, args.variant)
+                            })
+                            .is_some_and(|condition| vm_state.path_implies(&condition.not()))
+                    }
                     Some(PropertyKind::Null) if matches!(result, CheckResult::Failed) => self
                         .check_address_predicate(
                             vm_state,

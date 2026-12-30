@@ -191,10 +191,24 @@ fn variant_and_resource_contracts() {
         "verify_units/contracts/variant_contracts",
         CMD_VERIFY_TARGETED,
     );
+    for (name, expected) in [
+        ("guarded_error", "SOUND"),
+        ("guarded_some_null", "UNSOUND"),
+        ("guarded_none", "UNSOUND"),
+        ("guarded_ok", "SOUND"),
+        ("guarded_input", "SOUND"),
+        ("guarded_field", "SOUND"),
+    ] {
+        assert_function_result(&output, name, expected);
+    }
     let nullable = extract_block_after(&output, "function: nullable_result");
     assert_contain(nullable, "any(Null(p), (Align(p), ValidPtr(p))) | Proved");
     assert_contain(nullable, "any(Null(return), (Align(return), ValidPtr(return))) | Proved");
     for (name, result, check) in [
+        ("result_error", "SOUND", "NonNull | Proved"),
+        ("option_none", "SOUND", "NonNull | Proved"),
+        ("result_null", "UNSOUND", "NonNull | Failed"),
+        ("option_null", "UNSOUND", "NonNull | Failed"),
         ("present", "SOUND", "Unwrap | Proved"),
         ("absent", "UNSOUND", "Unwrap | Failed"),
         ("reachable", "UNSOUND", "Unreachable | Failed"),

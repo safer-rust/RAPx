@@ -192,6 +192,8 @@ pub(crate) enum ValueSource {
     SharedScalarReferent,
     /// Value behind a shared integer borrow when the field address is opaque.
     BorrowedInteger(Int),
+    /// A shared borrow keeps the enum discriminant stable across a method call.
+    BorrowedDiscriminant(Int),
     /// The original storage identity of a by-value index array parameter.
     IndexArrayInput(AllocId),
     /// Immutable input slot captured by a proved receiver snapshot.

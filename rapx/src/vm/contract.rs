@@ -257,8 +257,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             Property::Or(or)
-                if or.disjuncts.first().and_then(Property::kind)
-                    == Some(PropertyKind::ValidNum) =>
+                if matches!(
+                    or.disjuncts.first().and_then(Property::kind),
+                    Some(PropertyKind::ValidNum | PropertyKind::Unwrap)
+                ) =>
             {
                 if let Some(formula) = self.contract_formula(property) {
                     self.push_path_constraint(formula);

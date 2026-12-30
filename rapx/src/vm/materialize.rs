@@ -73,12 +73,24 @@ impl<'tcx> VmExecutor<'tcx> {
         scalars
     }
 
-    /// Represent an enum parameter as an opaque symbolic value.
+    // Entry guards and subsequent MIR branches must read the same discriminant.
+    fn input_variant(&mut self, ty: Ty<'tcx>) -> ValueSource {
+        use crate::def_ids::diagnostic_api::{is_option, is_result};
+        if let Some(adt) = ty.ty_adt_def()
+            && (is_option(self.tcx, adt.did()) || is_result(self.tcx, adt.did()))
+        {
+            return self.symbolic_enum_source(ty);
+        }
+        ValueSource::None
+    }
+
+    /// Leave the payload opaque until a projection supplies more information.
     pub(crate) fn materialize_enum(&mut self, local: Local) {
-        // TODO: Materialize enum discriminants and payloads together.
         let ty = self.frame_body().local_decls[local].ty;
         let term = Int::fresh_const(&format!("param_{}", local.as_usize()));
-        self.set_local(local, VmValue::new(term, ty));
+        let mut value = VmValue::new(term, ty);
+        value.source = self.input_variant(ty);
+        self.set_local(local, value);
     }
 
     /// Enum field paths omit the variant. Only populate a first field shared
@@ -572,7 +584,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if self.materialize_external_field(local, index, field_ty) {
                 continue;
             }
-            if field_ty.is_primitive() {
+            if field_ty.is_primitive() || field_ty.is_enum() {
                 let name = format!("ref_field_{}_{}", local.as_usize(), index);
                 self.materialize_symbolic_field(local, vec![index], field_ty, &name);
             }
@@ -586,6 +598,7 @@ impl<'tcx> VmExecutor<'tcx> {
         ty: Ty<'tcx>,
         name: &str,
     ) {
+        let source = self.input_variant(ty);
         self.set_field_value(
             local,
             path,
@@ -597,7 +610,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     init: true,
                     ..Default::default()
                 },
-                source: ValueSource::None,
+                source,
             },
         );
     }
