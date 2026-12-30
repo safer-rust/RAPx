@@ -2,6 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
         Const as MirConst, ConstValue, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
@@ -13,11 +14,11 @@ use rustc_middle::{
 use z3::ast::{Ast, Bool, Int};
 
 use crate::compat::typing_env_post_analysis;
-use crate::contract::Property;
 use crate::contract::type_invariants::has_json_type_invariants;
+use crate::contract::{ContractExpr, Property, PropertyArg};
 use crate::def_ids::type_ids;
 use crate::limit::MAX_FIELD_DEPTH;
-use crate::util::mir_utils;
+use crate::util::{mir_scan, mir_utils};
 
 use super::state::{
     AllocBoundFact, AllocId, AllocKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
@@ -178,16 +179,18 @@ impl<'tcx> VmExecutor<'tcx> {
         self.assert_value_invariants(local);
         // Preserve the whole-value representation for a unique declared owner.
         // Multiple owners remain represented by their separate pointer fields.
-        if let Some(path) = self.container_ptr_field(ty)
-            && self
-                .pointer_ownership_at_path(ty, &path)
-                .is_some_and(|(_, owning)| owning)
-            && let Some(mut value) = self.field_value(local, &path).cloned()
-        {
-            value.ty = ty;
-            value.facts.init = true;
-            self.set_local(local, value);
-        }
+        self.for_each_alternative(|state| {
+            if let Some(path) = state.container_ptr_field(ty)
+                && state
+                    .pointer_ownership_at_path(ty, &path)
+                    .is_some_and(|(_, owning)| owning)
+                && let Some(mut value) = state.field_value(local, &path).cloned()
+            {
+                value.ty = ty;
+                value.facts.init = true;
+                state.set_local(local, value);
+            }
+        });
         true
     }
 
@@ -224,11 +227,39 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return;
         }
-        let invariants = self.declared_invariants(pointee);
+        let mut invariants = self.declared_invariants(pointee);
+        // Every assumed disjunction can double the states of a visited object, so
+        // leave out those about fields that the program never reads.
+        invariants.retain(|invariant| {
+            !matches!(invariant, Property::Or(_))
+                || self.may_read_target_field(invariant, adt.did())
+        });
         if invariants.is_empty() {
             return;
         }
         self.materialize_invariant_pointee(local, &pointer, pointee, invariants);
+    }
+
+    /// Whether the verification target or the current function can read a field
+    /// that `invariant` of the struct `adt` describes.
+    fn may_read_target_field(&self, invariant: &Property<'tcx>, adt: DefId) -> bool {
+        let mut read = false;
+        invariant.visit_atoms(&mut |atom| {
+            if !read
+                && let Some(ContractExpr::Place(place)) =
+                    atom.args.first().and_then(PropertyArg::expr)
+            {
+                let field = place
+                    .plain_field_path()
+                    .and_then(|path| path.first().copied());
+                read = field.is_none_or(|field| {
+                    [self.target_def_id, self.current_def_id()]
+                        .into_iter()
+                        .any(|root| mir_scan::may_read_struct_field(self.tcx, root, adt, field))
+                });
+            }
+        });
+        read
     }
 
     /// Apply pointee invariants through a temporary local view of its allocation.
@@ -256,6 +287,20 @@ impl<'tcx> VmExecutor<'tcx> {
             self.set_field_value(local, path, value);
         }
         self.assert_invariants_on_local(local, invariants);
+        self.for_each_alternative(|state| {
+            state.store_invariant_pointee(local, alloc_id, pointee, saved);
+        });
+    }
+
+    /// Move the fields of the temporary view into the pointee allocation and
+    /// restore the pointer local.
+    fn store_invariant_pointee(
+        &mut self,
+        local: Local,
+        alloc_id: AllocId,
+        pointee: Ty<'tcx>,
+        saved: Option<AllocId>,
+    ) {
         self.assert_nested_bounded_init_invariants_for_value(local, pointee);
         let fields: Vec<_> = self
             .field_paths(local)

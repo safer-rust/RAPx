@@ -77,8 +77,9 @@ impl<'tcx> VmSession<'tcx> {
     }
 
     /// Initialize parameters and explicitly supplied assumptions. Failed
-    /// assumption modeling remains visible in the returned state's status.
-    pub(crate) fn initial_state(&self, entry_facts: &[Property<'tcx>]) -> VmExecutor<'tcx> {
+    /// assumption modeling remains visible in the returned states' status.
+    /// Every alternative of an assumed disjunction starts in its own state.
+    pub(crate) fn initial_states(&self, entry_facts: &[Property<'tcx>]) -> Vec<VmExecutor<'tcx>> {
         let mut state = VmExecutor::new(self.tcx, self.target, self.body, self.policy.constructors);
         state.path_state.constraints.recursive = self.recursive.clone();
         if self.policy.memory_events {
@@ -98,13 +99,15 @@ impl<'tcx> VmSession<'tcx> {
             state.assert_contract_fact(property);
         }
         if self.snapshot_inputs {
-            state.path_state.constraints.predicate_inputs = state
-                .frame_body()
-                .args_iter()
-                .map(|local| state.local_value(local).cloned())
-                .collect();
+            state.for_each_alternative(|state| {
+                state.path_state.constraints.predicate_inputs = state
+                    .frame_body()
+                    .args_iter()
+                    .map(|local| state.local_value(local).cloned())
+                    .collect();
+            });
         }
-        state
+        state.into_alternatives()
     }
 }
 

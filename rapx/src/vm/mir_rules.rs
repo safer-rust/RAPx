@@ -41,8 +41,9 @@ pub(crate) fn exec_terminator<'tcx>(
     dispatch::exec_terminator(state, terminator, switch_succ)
 }
 
+/// Execute `statement` on `state` and on its pending alternatives.
 pub(crate) fn exec_statement<'tcx>(state: &mut VmExecutor<'tcx>, statement: &Statement<'tcx>) {
-    dispatch::exec_statement(state, statement);
+    state.for_each_alternative(|state| dispatch::exec_statement(state, statement));
 }
 
 pub(crate) fn exec_contract_method_statement<'tcx>(

@@ -67,7 +67,7 @@ fn states_before_block<'tcx>(
     let (mut states, start) = if let Some(len) = cached_len {
         (cache[&path[..len]].clone(), len - 1)
     } else {
-        let vm = VmSession::new(
+        let initial = VmSession::new(
             tcx,
             def_id,
             None,
@@ -77,8 +77,7 @@ fn states_before_block<'tcx>(
                 recursive_summaries: false,
             },
         )
-        .initial_state(&[]);
-        let initial = vec![vm];
+        .initial_states(&[]);
         cache.insert(path[..1].to_vec(), initial.clone());
         (initial, 0)
     };

@@ -84,7 +84,7 @@ fn analyze_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Vec<Span>> {
             continue;
         }
         // Constructor MIR distinguishes an empty Vec from a real heap buffer.
-        let vm = VmSession::new(
+        let initial = VmSession::new(
             tcx,
             def_id,
             None,
@@ -94,12 +94,15 @@ fn analyze_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Vec<Span>> {
                 recursive_summaries: false,
             },
         )
-        .initial_state(&[]);
-        let mut states = vec![LeakPath {
-            vm,
-            raw_allocs: FxHashMap::default(),
-            constant_format_args: FxHashSet::default(),
-        }];
+        .initial_states(&[]);
+        let mut states: Vec<_> = initial
+            .into_iter()
+            .map(|vm| LeakPath {
+                vm,
+                raw_allocs: FxHashMap::default(),
+                constant_format_args: FxHashSet::default(),
+            })
+            .collect();
         for (position, &bb_idx) in path.iter().enumerate() {
             let block = BasicBlock::from_usize(bb_idx);
             for stmt_index in 0..body.basic_blocks[block].statements.len() {

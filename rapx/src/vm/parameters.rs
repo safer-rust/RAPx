@@ -73,6 +73,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
 
+        let mut structs = Vec::new();
         for local_idx in 1..local_count {
             let local = Local::from_usize(local_idx);
             let decl = &self.frame_body().local_decls[local];
@@ -90,7 +91,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         if !has_json_type_invariants(self.tcx, ty) {
                             self.assert_nested_input_invariants(local, ty);
                         }
-                        self.assert_value_invariants(local);
+                        structs.push(local);
                     }
                     TyKind::Tuple(fields) if !fields.is_empty() => self.materialize_struct(local),
                     TyKind::Adt(adt_def, _) if adt_def.is_enum() => self.materialize_enum(local),
@@ -193,6 +194,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     },
                 );
             }
+        }
+        // An invariant can leave alternatives of a state, so every other local
+        // has to be initialized first.
+        for local in structs {
+            self.for_each_alternative(|state| state.assert_value_invariants(local));
         }
     }
 

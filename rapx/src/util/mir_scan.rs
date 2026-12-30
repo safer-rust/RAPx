@@ -1,8 +1,11 @@
+use crate::compat::{FxHashSet, MirTerminatorExt as _};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{
-        Body, Const, ConstOperand, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+        AggregateKind, Body, Const, ConstOperand, Local, Location, Operand, Place, ProjectionElem,
+        Rvalue, StatementKind, TerminatorKind,
         interpret::{GlobalAlloc, Scalar},
+        visit::{MutatingUseContext, PlaceContext, Visitor},
     },
     ty::{TyCtxt, TyKind, TypingEnv},
 };
@@ -18,6 +21,89 @@ pub(crate) fn place_has_raw_deref<'tcx>(body: &Body<'tcx>, place: &Place<'tcx>) 
                 return true;
             }
         }
+    }
+    false
+}
+
+/// Whether `root`, or a function that it can call in its own crate or in the
+/// crate of `adt`, reads field `field` of the struct `adt` in memory. Reading or
+/// returning the whole struct counts.
+pub(crate) fn may_read_struct_field(
+    tcx: TyCtxt<'_>,
+    root: DefId,
+    adt: DefId,
+    field: usize,
+) -> bool {
+    struct FieldRead<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        body: &'a Body<'tcx>,
+        adt: DefId,
+        field: usize,
+        found: bool,
+        closures: Vec<DefId>,
+    }
+
+    impl<'tcx> Visitor<'tcx> for FieldRead<'_, 'tcx> {
+        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
+            let stored = matches!(
+                context,
+                PlaceContext::MutatingUse(MutatingUseContext::Store)
+            );
+            let is_adt = |ty: rustc_middle::ty::Ty<'tcx>| matches!(ty.kind(), TyKind::Adt(def, _) if def.did() == self.adt);
+            let last = place.projection.len();
+            for (index, (base, element)) in place.iter_projections().enumerate() {
+                let overwritten = stored && index + 1 == last;
+                self.found |= !overwritten
+                    && matches!(element.kind(), ProjectionElem::Field(field, _) if field.as_usize() == self.field)
+                    && is_adt(base.ty(self.body, self.tcx).ty);
+            }
+            self.found |=
+                !stored && place.is_indirect() && is_adt(place.ty(self.body, self.tcx).ty);
+        }
+
+        fn visit_rvalue(&mut self, rvalue: &Rvalue<'tcx>, location: Location) {
+            if let Rvalue::Aggregate(kind, _) = rvalue
+                && let AggregateKind::Closure(closure, _) = **kind
+            {
+                self.closures.push(closure);
+            }
+            self.super_rvalue(rvalue, location);
+        }
+    }
+
+    let mut seen = FxHashSet::default();
+    let mut work = vec![root];
+    while let Some(id) = work.pop() {
+        if !seen.insert(id)
+            || (id.krate != root.krate && id.krate != adt.krate)
+            || !tcx.is_mir_available(id)
+        {
+            continue;
+        }
+        let body = tcx.optimized_mir(id);
+        let returns_struct = id == root
+            && body.return_ty().walk().any(|arg| {
+                matches!(arg.as_type().map(|ty| ty.kind()), Some(TyKind::Adt(def, _)) if def.did() == adt)
+            });
+        let mut read = FieldRead {
+            tcx,
+            body,
+            adt,
+            field,
+            found: returns_struct,
+            closures: Vec::new(),
+        };
+        read.visit_body(body);
+        if read.found {
+            return true;
+        }
+        work.extend(read.closures);
+        work.extend(body.basic_blocks.iter().filter_map(|block| {
+            let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
+                return None;
+            };
+            super::resolve::resolve_callee_def_id(tcx, id, func)
+        }));
     }
     false
 }

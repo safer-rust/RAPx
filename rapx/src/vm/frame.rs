@@ -62,7 +62,8 @@ pub(crate) struct InlineCtx<'tcx> {
     pub arg_referent_fields: Vec<Option<Vec<usize>>>,
     /// `(caller local, field path, value)` writes replayed after frame restoration.
     pub deferred_field_writes: Vec<(Local, Vec<usize>, VmValue<'tcx>)>,
-    /// Alternative VM states produced by inline branches.
+    /// Alternatives of this state at the same program point, produced by inline
+    /// branches, failed reallocations, and assumed disjunctions.
     pub pending_states: Vec<Box<VmExecutor<'tcx>>>,
 }
 

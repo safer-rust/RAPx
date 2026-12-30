@@ -730,15 +730,7 @@ impl<'tcx> VmExecutor<'tcx> {
         method_call: Option<super::super::method_cache::MethodSnapshot<'tcx>>,
         leaked_box: Option<AllocId>,
     ) {
-        self.finish_call_state(
-            site,
-            prior_result,
-            assert_result_invariants,
-            method_call.clone(),
-            leaked_box,
-        );
-        let mut alternatives = std::mem::take(&mut self.path_state.inline.pending_states);
-        for state in &mut alternatives {
+        self.for_each_alternative(|state| {
             state.finish_call_state(
                 site,
                 prior_result,
@@ -746,8 +738,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 method_call.clone(),
                 leaked_box,
             );
-        }
-        self.path_state.inline.pending_states = alternatives;
+        });
     }
 
     /// The generic arguments of `callee` at this call. They are the call's own
@@ -805,21 +796,25 @@ impl<'tcx> VmExecutor<'tcx> {
                 .collect();
             let generic_args = self.callee_generic_args(site.func, callee);
             self.assert_call_postconditions(callee, generic_args, &contract_args, destination);
-            if self.execution_status() == crate::vm::outcome::ExecutionStatus::Complete
-                && let Some(source) = site.arg_values.first()
-            {
-                self.record_align_to_result_spans(callee, source, destination);
-            }
-            if self
-                .local_value(destination)
-                .is_some_and(|value| prior_result != Some(&value.z3_term))
-            {
-                if assert_result_invariants {
-                    self.assert_value_invariants(destination);
+            self.for_each_alternative(|state| {
+                if state.execution_status() == crate::vm::outcome::ExecutionStatus::Complete
+                    && let Some(source) = site.arg_values.first()
+                {
+                    state.record_align_to_result_spans(callee, source, destination);
                 }
-            }
+                if state
+                    .local_value(destination)
+                    .is_some_and(|value| prior_result != Some(&value.z3_term))
+                {
+                    if assert_result_invariants {
+                        state.assert_value_invariants(destination);
+                    }
+                }
+            });
         }
-        let result = self.local_value(destination).cloned();
-        self.finish_method_call(method_call, result.as_ref());
+        self.for_each_alternative(|state| {
+            let result = state.local_value(destination).cloned();
+            state.finish_method_call(method_call.clone(), result.as_ref());
+        });
     }
 }

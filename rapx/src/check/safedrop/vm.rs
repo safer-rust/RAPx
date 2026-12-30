@@ -195,7 +195,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
                 shared_prefixes.insert(pair[0][..common - 1].to_vec());
             }
         }
-        let initial = || vec![session.initial_state(&[])];
+        let initial = || session.initial_states(&[]);
         for path in paths {
             let mut items = Vec::new();
             let mut cache_ends = Vec::new();
