@@ -220,10 +220,10 @@ pub(crate) fn eval_ref<'tcx>(
                 }
             },
         };
-        if let TyKind::Ref(_, inner, rustc_hir::Mutability::Not) = dest_ty.kind()
+        if let TyKind::Ref(_, inner, rustc_hir::Mutability::Not) = dest_ty.kind_ref()
             && inner.is_enum()
             && let Some(value) = state.value_of_place(place)
-            && value.ty == inner
+            && value.ty == *inner
             && let Some(discriminant) = value.discriminant()
         {
             val.source = ValueSource::BorrowedDiscriminant(discriminant.clone());

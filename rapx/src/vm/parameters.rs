@@ -5,7 +5,7 @@ use rustc_middle::{
     mir::Local,
     ty::{GenericParamDefKind, Mutability, Ty, TyKind},
 };
-use z3::ast::Int;
+use z3::ast::{Bool, Int};
 
 use crate::contract::type_invariants::has_json_type_invariants;
 use crate::def_ids::strips_to_maybe_uninit;
@@ -15,6 +15,39 @@ use crate::util::mir_utils;
 use super::state::{Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 
 impl<'tcx> VmExecutor<'tcx> {
+    /// For a valid Layout, rounding the size up to its alignment fits in
+    /// isize. For power-of-two a this is equivalent to size <= 2^(bits-1) - a.
+    fn constrain_layout(&mut self, local: Local, ty: Ty<'tcx>) {
+        if !ty
+            .ty_adt_def()
+            .is_some_and(|adt| crate::def_ids::type_ids::is_alloc_layout(self.tcx, adt.did()))
+        {
+            return;
+        }
+        let field = |name| {
+            let path = self.named_field_path(ty, &[name])?;
+            let mut leaves = self
+                .field_paths(local)
+                .into_iter()
+                .filter(|p| p.starts_with(&path));
+            let first = leaves.next()?;
+            if leaves.next().is_some() {
+                return None;
+            }
+            Some(self.field_value(local, &first)?.z3_term.clone())
+        };
+        let (Some(size), Some(align)) = (field("size"), field("align")) else {
+            return;
+        };
+        let bits = self.tcx.data_layout.pointer_size().bits();
+        let powers = (0..bits)
+            .map(|i| align.eq(crate::vm::u128_term(1u128 << i)))
+            .collect::<Vec<_>>();
+        self.push_path_constraint(Bool::or(&powers));
+        self.push_path_constraint(align.gt(0));
+        self.push_path_constraint(size.le(crate::vm::u128_term(1u128 << (bits - 1)) - align));
+    }
+
     /// Initialize MIR locals and their symbolic parameter constraints at function entry.
     pub(crate) fn init_parameters(&mut self) {
         let arg_count = self.frame_body().arg_count;
@@ -52,6 +85,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 match ty.kind_ref() {
                     TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
                         self.materialize_struct(local);
+                        self.constrain_layout(local, ty);
                         self.init_slice_iter_param(local);
                         if !has_json_type_invariants(self.tcx, ty) {
                             self.assert_nested_input_invariants(local, ty);

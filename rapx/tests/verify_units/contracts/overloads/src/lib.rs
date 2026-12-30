@@ -21,8 +21,8 @@ pub unsafe fn alloc(p: *const u32) {}
 pub unsafe fn ambiguous<T>(s: &[u8], T: usize) {}
 
 #[rapx::verify]
-#[rapx::requires(addr(raw) != 0)]
-#[rapx::requires(addr(raw) % align_of(u16) == 0)]
+#[rapx::requires(raw.addr() != 0)]
+#[rapx::requires(raw.addr() % align_of(u16) == 0)]
 #[rapx::requires(n <= 42)]
 #[rapx::requires(NonNull(mem(slot)))]
 pub unsafe fn inline(raw: *const u16, n: usize, slot: *const *const u16) {}

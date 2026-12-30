@@ -11,7 +11,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, ClauseKind, TyCtxt};
 
 use crate::compat::FxHashMap;
-use crate::contract::{ContractKind, Property, PropertyKind};
+use crate::contract::{BinOp, ContractExpr, ContractKind, Property, PropertyKind};
 
 use super::{
     FunctionResults,
@@ -707,6 +707,22 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
                 _ => name,
             };
             let mut line = format!("          {conn}{tag} | {}", result.label());
+            if matches!(result, CheckResult::Unknown(UnknownReason::Unimplemented))
+                && let Some(args) = safety_tags::spec::ValidNumArgs::from_property(property)
+                && args.condition.iter().any(|pred| {
+                    [&pred.lhs, &pred.rhs].into_iter().any(|expr| {
+                        matches!(
+                            expr,
+                            ContractExpr::Binary {
+                                op: BinOp::Rem | BinOp::Div,
+                                ..
+                            }
+                        )
+                    })
+                })
+            {
+                line.push_str(" — check that the divisor is provably nonzero");
+            }
             if *count > 1 {
                 line.push_str(&format!(" (x{count})"));
             }

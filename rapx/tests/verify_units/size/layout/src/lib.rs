@@ -37,7 +37,7 @@ pub unsafe fn assumed_size(n: usize) {
     unsafe { expect_size(n) }
 }
 
-#[rapx::requires(addr(p) == 0)]
+#[rapx::requires(p.addr() == 0)]
 unsafe fn expect_null(p: *const u8) {
     let _ = p;
 }
@@ -70,7 +70,7 @@ pub fn guarded_null(p: *const u8) {
     }
 }
 
-#[rapx::requires::any(addr(p) == 0, addr(p) % align_of(u32) == 0)]
+#[rapx::requires::any(p.addr() == 0, p.addr() % align_of(u32) == 0)]
 unsafe fn null_or_aligned(p: *const u32) {
     let _ = p;
 }
@@ -89,7 +89,7 @@ unsafe fn expect_nonnull(p: *const u8) {
 }
 
 #[rapx::verify]
-#[rapx::requires(any(addr(p) == 0, NonNull(p)))]
+#[rapx::requires(any(p.addr() == 0, NonNull(p)))]
 pub unsafe fn nullable_does_not_imply_nonnull(p: *const u8) {
     unsafe { expect_nonnull(p) }
 }
@@ -97,4 +97,56 @@ pub unsafe fn nullable_does_not_imply_nonnull(p: *const u8) {
 #[rapx::verify]
 pub fn neither_null_nor_aligned() {
     unsafe { null_or_aligned(1usize as *const u32) }
+}
+
+use std::{alloc::Layout, ptr::NonNull};
+
+#[rapx::verify]
+#[rapx::ensures(return.unwrap_if_ok().addr() % layout.align() == 0)]
+pub fn aligned_empty(layout: Layout) -> Result<NonNull<[u8]>, ()> {
+    Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0))
+}
+
+#[rapx::verify]
+#[rapx::ensures(return.unwrap_if_ok().addr() % layout.align() == 0)]
+pub fn ignores_alignment(layout: Layout) -> Result<NonNull<[u8]>, ()> {
+    let _ = layout;
+    Ok(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))
+}
+
+#[rapx::verify]
+#[rapx::ensures(return % divisor == 0)]
+pub fn possibly_zero_divisor(divisor: usize) -> usize {
+    divisor
+}
+
+#[rapx::verify]
+#[rapx::ensures(Align(return.unwrap_if_ok(), layout.align()))]
+pub fn dynamic_alignment(layout: Layout) -> Result<NonNull<[u8]>, ()> {
+    Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0))
+}
+
+#[rapx::verify]
+#[rapx::ensures(Align(return.unwrap_if_ok(), layout.align()))]
+pub fn dynamic_misalignment(layout: Layout) -> Result<NonNull<[u8]>, ()> {
+    let _ = layout;
+    Ok(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))
+}
+
+#[rapx::verify]
+#[rapx::ensures(layout.size() <= isize::MAX - (layout.align() - 1))]
+pub fn layout_size_limit(layout: Layout) {
+    let _ = layout;
+}
+
+#[rapx::verify]
+#[rapx::ensures(layout.align() != 3)]
+pub fn excludes_three(layout: Layout) {
+    let _ = layout;
+}
+
+#[rapx::verify]
+#[rapx::ensures(Align(return, 8))]
+pub fn literal_alignment() -> *const u8 {
+    8usize as *const u8
 }

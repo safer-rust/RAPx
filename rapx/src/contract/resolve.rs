@@ -495,6 +495,19 @@ impl<'tcx> safety_tags::bind::Signature<Ty<'tcx>, DefId, Region<'tcx>> for Signa
         place::pointee(self.tcx, self.def_id, expr)
     }
     fn compound(&self, name: &str, exprs: &[Expr]) -> Option<Vec<Property<'tcx>>> {
+        // Keep inferred and explicit types on the native Align path. Only
+        // rustc can distinguish a value parameter from a type parameter here.
+        if let ("Align", [ptr, alignment]) = (name, exprs)
+            && parse_type(self.tcx, self.def_id, alignment, name).is_none()
+            && self.number(alignment).is_some()
+        {
+            let comparison = syn::parse_quote!((#ptr).addr() % (#alignment) == 0);
+            let mut properties = self.call("ValidNum", &[comparison]).ok()?;
+            for property in &mut properties {
+                property.set_origin(name.into(), exprs.iter().map(render_expr_src).collect());
+            }
+            return Some(properties);
+        }
         super::attr::expand_compound(self.tcx, self.def_id, name, exprs)
     }
     fn slice_index(&self, target_expr: &Expr, second_expr: &Expr) -> Option<PropertyArg<'tcx>> {

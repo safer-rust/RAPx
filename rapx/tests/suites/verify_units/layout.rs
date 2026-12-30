@@ -40,6 +40,14 @@ unsound_tests_multi! {
 fn size_contract_layout() {
     let output = run_with_args("verify_units/size/layout", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "exact_size", "SOUND");
+    for name in ["dynamic_alignment", "layout_size_limit", "excludes_three", "literal_alignment"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    assert_function_result(&output, "dynamic_misalignment", "UNSOUND");
+    assert_contain(extract_block_after(&output, "function: possibly_zero_divisor"), "divisor is provably nonzero");
+    assert_function_result(&output, "aligned_empty", "SOUND");
+    assert_function_result(&output, "ignores_alignment", "UNSOUND");
+    assert_function_result(&output, "possibly_zero_divisor", "UNKNOWN");
     assert_function_result(&output, "wrong_size", "UNSOUND");
     assert_function_result(&output, "guarded_size", "SOUND");
     assert_function_result(&output, "missing_metadata", "UNKNOWN");
@@ -73,4 +81,15 @@ fn contract_layout_rules() {
     assert_function_result(&output, "unknown_width", "UNKNOWN");
     assert_function_result(&output, "unsized_tail", "UNKNOWN");
     assert_function_result(&output, "sized_tail", "SOUND");
+}
+
+#[test]
+fn allocator_postconditions() {
+    let output = run_with_args("verify_units/contracts/allocator", CMD_VERIFY_TARGETED);
+    for (name, result) in [("Reject", "SOUND"), ("Empty", "SOUND"), ("Short", "UNSOUND"), ("One", "SOUND")] {
+        let block = output.split(&format!("impl for: {name}\n")).nth(1).unwrap()
+            .split("result: ").nth(1).unwrap();
+        assert!(block.starts_with(result), "{name}: {block}");
+    }
+    assert_contain(&output, "return.unwrap_if_ok().len() >= layout.size()) | Failed");
 }

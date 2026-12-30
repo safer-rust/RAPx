@@ -259,6 +259,15 @@ pub(crate) fn is_std_arc_inner(tcx: TyCtxt<'_>, did: DefId) -> bool {
     )
 }
 
+pub(crate) fn is_alloc_layout(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.opt_item_name(did)
+        .is_some_and(|name| name.as_str() == "Layout")
+        && matches!(
+            std_definition_path(tcx, did).as_deref(),
+            Some("core::alloc::layout::Layout" | "core::alloc::Layout")
+        )
+}
+
 pub(crate) fn is_layout_error(tcx: TyCtxt<'_>, did: DefId) -> bool {
     tcx.opt_item_name(did)
         .is_some_and(|name| name.as_str() == "LayoutError")
