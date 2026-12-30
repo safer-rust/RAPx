@@ -322,9 +322,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         &mut self,
         annotations: &LoopAnnotations<'tcx>,
         export_cursor_exits: bool,
-    ) -> Option<LoopProofStatuses> {
-        self.prove_reachable_invariants(annotations, true, export_cursor_exits)
-            .or_else(|| self.prove_reachable_invariants(annotations, false, false))
+    ) -> Option<(LoopProofStatuses, super::LoopEvidence<'tcx>)> {
+        self.attempt(|v| v.prove_reachable_invariants(annotations, true, export_cursor_exits))
+            .or_else(|| self.attempt(|v| v.prove_reachable_invariants(annotations, false, false)))
     }
 
     /// Prove numerical obligations of a mixed contract with the cursor proof.
@@ -343,15 +343,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             {
                 continue;
             }
-            let pending: FxHashSet<_> = self
-                .results
+            let Some(goals) = self.evidence.get(&header) else {
+                continue;
+            };
+            if !goals
                 .iter()
-                .filter(|result| result.header == header && !result.result.is_proved())
-                .map(|result| result.property.clone())
-                .collect();
-            if !pending
-                .iter()
-                .any(|fact| fact.kind() != Some(PropertyKind::ValidNum))
+                .any(|(fact, e)| !e.proved() && fact.kind() != Some(PropertyKind::ValidNum))
             {
                 continue;
             }
@@ -360,7 +357,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 .cloned()
                 .filter_map(|mut clause| {
                     clause.properties.retain(|fact| {
-                        fact.kind() == Some(PropertyKind::ValidNum) && pending.contains(fact)
+                        fact.kind() == Some(PropertyKind::ValidNum)
+                            && goals.get(fact).is_some_and(|e| !e.proved())
                     });
                     (!clause.properties.is_empty()).then_some(clause)
                 })
@@ -368,16 +366,16 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             if selected.is_empty() {
                 continue;
             }
-            let original_count = self.results.len();
             let selected = [(header, selected)].into_iter().collect();
-            self.prove_reachable_invariants(&selected, true, false);
-            let mut proved = self.results.split_off(original_count);
-            proved.retain(|result| result.result.is_proved());
-            self.results.retain(|result| {
-                result.header != header
-                    || !proved.iter().any(|proof| proof.property == result.property)
-            });
-            self.results.extend(proved);
+            if let Some((_, mut evidence)) =
+                self.attempt(|v| v.prove_reachable_invariants(&selected, true, false))
+                && let Some(proved) = evidence.remove(&header)
+            {
+                self.evidence
+                    .entry(header)
+                    .or_default()
+                    .extend(proved.into_iter().filter(|(_, e)| e.proved()));
+            }
         }
     }
 

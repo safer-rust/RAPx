@@ -14,6 +14,23 @@ pub(crate) fn matches(tcx: TyCtxt<'_>, def_id: DefId, item: LangItem) -> bool {
     tcx.is_lang_item(def_id, item)
 }
 
+/// Resolve the Option variants by identity, independently of declaration order.
+pub(crate) fn option_variants(
+    tcx: TyCtxt<'_>,
+) -> Option<(
+    rustc_middle::ty::AdtDef<'_>,
+    rustc_abi::VariantIdx,
+    rustc_abi::VariantIdx,
+)> {
+    let items = tcx.lang_items();
+    let adt = tcx.adt_def(items.option_type()?);
+    Some((
+        adt,
+        adt.variant_index_with_id(items.option_some_variant()?),
+        adt.variant_index_with_id(items.option_none_variant()?),
+    ))
+}
+
 /// Whether this wrapper can hold a reference whose pointee is no longer live.
 pub(crate) fn is_maybe_dangling_wrapper(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     matches(tcx, def_id, LangItem::ManuallyDrop) || matches(tcx, def_id, LangItem::MaybeDangling)

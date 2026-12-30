@@ -168,6 +168,13 @@ impl<'tcx> VmExecutor<'tcx> {
         recursive::infer(tcx, id, ctfe, &inputs, paths)
     }
 
+    pub(crate) fn recursive_summaries(&self) -> Vec<Rc<Summary>> {
+        let Some(cache) = &self.path_state.constraints.recursive else {
+            return Vec::new();
+        };
+        cache.borrow().values().flatten().cloned().collect()
+    }
+
     fn apply_summary(&mut self, summary: &Summary, args: &[Int], result: &Int) {
         for constraint in summary.constraints(args, result) {
             self.push_path_constraint(constraint);

@@ -4,7 +4,6 @@
 
 mod raw;
 
-use super::super::{is_link_fact, link_payload_field};
 use super::*;
 use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
 use crate::compat::FxHashMap;
@@ -338,12 +337,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
         }
         let (cursor, initial) = initial?;
+        if cursor.as_usize() <= body.arg_count {
+            return None;
+        }
         let ty = body.local_decls[cursor].ty;
         let raw = ty.is_raw_ptr();
         let object = if raw {
-            if cursor.as_usize() <= body.arg_count {
-                return None;
-            }
             mir_utils::pointee_ty(ty)?
         } else {
             mir_utils::option_nonnull_target(tcx, ty)?
@@ -377,9 +376,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }) {
             return None;
         }
-        let (mut values, mut checks) = if raw {
+        let (mut values, mut read) = if raw {
             raw::check_guard(tcx, body, path, cursor)?;
-            (FxHashMap::from_iter([(cursor, Source::Raw)]), Vec::new())
+            (FxHashMap::from_iter([(cursor, Source::Raw)]), None)
         } else {
             let slot = cursor_view_slot(graph, path, cursor, &FxHashSet::default())?;
             let read = BasicBlock::from_usize(path[1]);
@@ -391,10 +390,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             )?;
             (
                 FxHashMap::from_iter([(slot, Source::Current), (view, Source::View)]),
-                vec![read],
+                Some(read),
             )
         };
         let view = if raw { Source::Raw } else { Source::View };
+        let mut from_raw = None;
         let mut released = false;
         let mut field = None;
         for edge in path[2..].windows(2) {
@@ -433,7 +433,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         {
                             let index = deref_field(&src)?;
                             if raw {
-                                checks.push(bb);
+                                read = Some(bb);
                             }
                             field = Some(index);
                             Source::Field(index)
@@ -468,8 +468,10 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         (BoxOperation::PointerView, Source::Current) => {
                             values.insert(dst, Source::Raw);
                         }
-                        (BoxOperation::FromRaw, Source::Raw) if checks.len() == 1 => {
-                            checks.push(bb);
+                        (BoxOperation::FromRaw, Source::Raw)
+                            if read.is_some() && from_raw.is_none() =>
+                        {
+                            from_raw = Some(bb);
                             values.insert(dst, Source::Boxed);
                         }
                         (BoxOperation::Drop, Source::Boxed) => {
@@ -481,7 +483,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 _ => return None,
             }
         }
-        let field = field?;
+        let (read, from_raw, field) = (read?, from_raw?, field?);
         if !released || values.get(&cursor) != Some(&Source::Field(field)) {
             return None;
         }
@@ -519,7 +521,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     .filter(|p| !invariants.iter().any(|goal| matches(goal, p))),
             );
         } else {
-            self.check_optional_links(header, cursor, initial, object, field, invariants)?;
+            self.check_optional_links(cursor, initial, object, field, from_raw, invariants)?;
         }
         successor_survives_release(
             graph,
@@ -549,58 +551,77 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 }
             }
         }
-        Some((checks, BasicBlock::from_usize(path[path.len() - 2])))
+        Some((
+            vec![read, from_raw],
+            BasicBlock::from_usize(path[path.len() - 2]),
+        ))
     }
 
     fn check_optional_links(
         &self,
-        header: BasicBlock,
         cursor: Local,
         initial: &Operand<'tcx>,
         object: Ty<'tcx>,
         field: usize,
+        from_raw: BasicBlock,
         invariants: &[Property<'tcx>],
     ) -> Option<()> {
         let graph = self.graph;
         let tcx = graph.tcx();
         let body = graph.cfg.body();
-        let goals = self.link_candidates(header)?;
-        if goals.len() != 4
-            || goals.first()?.target_place()?.base.to_local() != cursor
-            || !invariants.iter().all(|invariant| {
-                goals
-                    .iter()
-                    .any(|goal| invariant.kind() == goal.kind() && invariant.args() == goal.args())
-            })
-        {
+        // Entry and the checked cursor update identify the two fields directly.
+        // Repeated facts must not affect coverage of the required properties.
+        let source = initial.place()?;
+        let root = deref_field(&source)?;
+        let owner = body.local_decls[source.local].ty.peel_refs();
+        let entry = instantiated_invariants(tcx, graph.def_id(), owner);
+        let node = instantiated_invariants(tcx, graph.def_id(), object);
+        // Transfer the preconditions of the actual Box::from_raw call.
+        // Hazards such as Alias must still be checked at the use site.
+        let TerminatorKind::Call { func, .. } = &body.basic_blocks[from_raw].rapx_terminator().kind
+        else {
+            return None;
+        };
+        let (callee, args) = func.const_fn_def()?;
+        let mut required = FxHashSet::default();
+        for mut fact in crate::contract::registry::query_json_contracts(tcx, callee) {
+            if fact.contract_kind() != ContractKind::Precond {
+                continue;
+            }
+            crate::contract::place::instantiate_call_property(tcx, graph.def_id(), args, &mut fact);
+            if !is_link_fact(&fact, object) {
+                return None;
+            }
+            required.insert(fact.kind()?);
+        }
+        // Missing contract metadata cannot justify releasing a node.
+        if !required.contains(&PropertyKind::Owning) {
             return None;
         }
-        let facts = instantiated_invariants(tcx, graph.def_id(), object);
-        for kind in [
-            PropertyKind::Align,
-            PropertyKind::Typed,
-            PropertyKind::Allocated,
-            PropertyKind::Owning,
-        ] {
-            let goal = goals.iter().find(|p| p.kind() == Some(kind))?;
+        for goal in invariants {
             let place = goal.target_place()?;
-            let source = copied_place_source(body, initial, place)?;
-            let same = |p: &Property<'tcx>| {
-                p.contract_kind() == ContractKind::Precond
-                    && p.kind() == Some(kind)
-                    && is_link_fact(p, object)
-            };
             if !is_link_fact(goal, object)
+                || place.base.to_local() != cursor
+                || !some_payload(tcx, &place.projections)
+            {
+                return None;
+            }
+            required.insert(goal.kind()?);
+        }
+        for kind in required {
+            let covers = |fact: &Property<'tcx>, index| {
+                fact.contract_kind() == ContractKind::Precond
+                    && fact.kind() == Some(kind)
+                    && is_link_fact(fact, object)
+                    && fact.target_place().and_then(|p| link_payload_field(tcx, p)) == Some(index)
+            };
+            if !entry.iter().any(|p| covers(p, root))
                 || !self.function_requires.iter().any(|p| {
-                    same(p)
-                        && p.target_place().is_some_and(|place| {
-                            place.base.to_local() == source.base.to_local()
-                                && place.projections == source.projections
-                        })
+                    covers(p, root)
+                        && p.target_place()
+                            .is_some_and(|place| place.base.to_local() == source.local)
                 })
-                || !facts.iter().any(|p| {
-                    same(p) && p.target_place().and_then(link_payload_field) == Some(field)
-                })
+                || !node.iter().any(|p| covers(p, field))
             {
                 return None;
             }

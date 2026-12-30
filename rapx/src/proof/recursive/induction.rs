@@ -21,6 +21,12 @@ impl ReturnPath {
         }
         // For any positive d dividing y, d divides x iff it divides x % y.
         // Instantiate this arithmetic lemma at each observed remainder.
+        if !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::Divides(_) | Fact::Declared { .. }))
+        {
+            return s;
+        }
         for (x, y, rem) in &self.remainders {
             let d = &self.result;
             s.assert(remainder_rule(d, x, y, rem));
@@ -38,26 +44,36 @@ fn check_paths(inputs: &[Int], paths: &[ReturnPath], facts: &[Fact]) -> Vec<bool
         if !keep.contains(&true) {
             break;
         }
-        let solver = path.induction_solver(facts);
+        let solver = std::cell::LazyCell::new(|| path.induction_solver(facts));
+        let mut equal = vec![false; inputs.len()];
         for (fact, proved) in facts.iter().zip(&mut keep) {
             if !*proved {
                 continue;
             }
-            let goal = fact.instantiate(inputs, &path.result).simplify();
-            // A false goal still holds on a path excluded by induction.
-            if goal.as_bool() == Some(true) {
+            // Equality proves both bounds and guarded divisibility on this
+            // path. Recompute the implication in every round.
+            if let Fact::AtMost(i) | Fact::AtLeast(i) | Fact::Divides(i) = fact
+                && equal[*i]
+            {
                 continue;
             }
-            solver.push();
-            solver.assert(goal.not());
-            *proved = solver::check_range_probe(&solver) == SatResult::Unsat;
-            solver.pop(1).expect("recursive fact scope was pushed");
+            let goal = fact.instantiate(inputs, &path.result).simplify();
+            // A false goal still holds on a path excluded by induction.
+            if goal.as_bool() != Some(true) {
+                solver.push();
+                solver.assert(goal.not());
+                *proved = solver::check_range_probe(&solver) == SatResult::Unsat;
+                solver.pop(1).expect("recursive fact scope was pushed");
+            }
+            if let Fact::Equal(i) = fact {
+                equal[*i] = *proved;
+            }
         }
     }
     keep
 }
 
-pub(super) fn infer(inputs: &[Int], mut paths: Vec<ReturnPath>, facts: Vec<Fact>) -> Vec<Fact> {
+pub(super) fn infer(inputs: &[Int], paths: &mut [ReturnPath], facts: Vec<Fact>) -> Vec<Fact> {
     // Base cases never assume candidates, so their proofs survive eliminations.
     paths.sort_by_key(|path| path.calls.len());
     let (base, steps) = paths.split_at(paths.partition_point(|path| path.calls.is_empty()));

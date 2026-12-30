@@ -28,7 +28,8 @@ use crate::{
 };
 
 use super::{
-    super::LocalUse, LoopProofPath, LoopVerifier, deref_field, entry_paths_to, link_payload_field,
+    super::LocalUse, LoopProofPath, LoopVerifier, deref_field, entry_paths_to,
+    pointer::link_payload_field,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,7 +103,7 @@ pub(super) fn preserves_link_alignment<'tcx>(
     else {
         return None;
     };
-    let index = link_payload_field(target)?;
+    let index = link_payload_field(graph.tcx(), target)?;
     let root = Local::from_usize(target.local_base()?);
     let body = graph.cfg.body();
     let tcx = graph.tcx();
@@ -618,7 +619,7 @@ fn aligned_node_link<'tcx>(
             .any(|fact| {
                 fact.kind() == Some(PropertyKind::Align)
                     && fact.try_type_arg_at(1) == mir_utils::option_nonnull_target(tcx, link_ty)
-                    && fact.target_place().and_then(link_payload_field)
+                    && fact.target_place().and_then(|p| link_payload_field(tcx, p))
                         == Some(source_index.as_usize())
             })
 }

@@ -19,8 +19,8 @@ use crate::{
     analysis::path::graph::PathGraph,
     compat::{FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{
-        ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
-        PropertyArg, PropertyKind,
+        ContractExpr, ContractKind, ContractPlace, ContractProjection, Property, PropertyArg,
+        PropertyKind,
         attr::{get_struct_invariants_from_annotation, instantiated_invariants},
     },
     def_ids::{
@@ -45,8 +45,7 @@ use crate::{
 
 use super::{
     super::{LocalUse, LoopRegion, footprint_with_reads, scalar_place},
-    LoopVerifier, deref_field, is_some_payload, link_payload_field, reentered_from_outside,
-    unknown,
+    LoopVerifier, deref_field, reentered_from_outside, unknown,
 };
 
 #[derive(Clone, Copy)]
@@ -65,156 +64,15 @@ struct BackedgeReplay {
     max_backedges: Option<usize>,
 }
 
-pub(super) struct PointerCheck {
-    entry: CheckResult,
-    backedge: CheckResult,
-    reason: &'static str,
-}
-
-impl PointerCheck {
-    pub(super) fn proved(&self) -> bool {
-        self.entry.is_proved() && self.backedge.is_proved()
-    }
-}
-
 impl<'tcx> LoopVerifier<'_, 'tcx> {
-    /// Rebind simple input-field invariants either to a copied cursor or
-    /// to the receiver of a loop-header call. All are conjectures until
-    /// replay proves initiation and induction proves preservation.
-    pub(super) fn link_candidates(&self, header: BasicBlock) -> Option<Vec<Property<'tcx>>> {
-        let body = self.graph.cfg.body();
-        let data = &body.basic_blocks[header];
-        let tcx = self.graph.tcx();
-        let (root, cursor) = match &data.rapx_terminator().kind {
-            TerminatorKind::SwitchInt { discr, .. } => {
-                let StatementKind::Assign(a) = &data.statements.last()?.kind else {
-                    return None;
-                };
-                let Rvalue::Discriminant(place) = &a.1 else {
-                    return None;
-                };
-                let cursor = place.as_local()?;
-                if a.0.as_local()? != discr.place()?.as_local()?
-                    || cursor.as_usize() <= body.arg_count
-                {
-                    return None;
-                }
-                mir_utils::option_nonnull_target(tcx, body.local_decls[cursor].ty)?;
-                let mut inputs = body.basic_blocks.predecessors()[header]
-                    .iter()
-                    .flat_map(|&bb| &body.basic_blocks[bb].statements)
-                    .filter_map(|stmt| {
-                        let StatementKind::Assign(copy) = &stmt.kind else {
-                            return None;
-                        };
-                        let Rvalue::Use(Operand::Copy(source), ..) = &copy.1 else {
-                            return None;
-                        };
-                        (copy.0.as_local()? == cursor && source.local.as_usize() <= body.arg_count)
-                            .then_some((source.local, deref_field(source)?))
-                    });
-                let (root, field) = inputs.next()?;
-                if inputs.next().is_some() {
-                    return None;
-                }
-                (root, Some((cursor, field)))
-            }
-            TerminatorKind::Call { args, .. } => {
-                let [arg] = args.as_ref() else { return None };
-                let tmp = arg.node.place()?.as_local()?;
-                let StatementKind::Assign(a) = &data.statements.last()?.kind else {
-                    return None;
-                };
-                let Rvalue::Ref(_, BorrowKind::Mut { .. }, p) = &a.1 else {
-                    return None;
-                };
-                if a.0.as_local()? != tmp || !matches!(&p.projection[..], [ProjectionElem::Deref]) {
-                    return None;
-                }
-                (p.local, None)
-            }
-            _ => return None,
-        };
-        let ty = body.local_decls[root].ty;
-        if !(1..=body.arg_count).contains(&root.as_usize()) || !ty.is_ref() {
-            return None;
-        }
-        let mut goals = Vec::new();
-        for fact in instantiated_invariants(tcx, self.graph.def_id(), ty.peel_refs()) {
-            let Property::Atom(mut atom) = fact else {
-                continue;
-            };
-            if atom.contract_kind != ContractKind::Precond
-                || !matches!(
-                    atom.kind,
-                    PropertyKind::Align
-                        | PropertyKind::Allocated
-                        | PropertyKind::Typed
-                        | PropertyKind::Owning
-                )
-            {
-                continue;
-            }
-            let [PropertyArg::Expr(ContractExpr::Place(p)), rest @ ..] = atom.args.as_mut_slice()
-            else {
-                continue;
-            };
-            let Some(index) = link_payload_field(p) else {
-                continue;
-            };
-            if !rest.iter().all(|arg| {
-                matches!(
-                    arg,
-                    PropertyArg::Ty(_) | PropertyArg::Expr(ContractExpr::Const(1))
-                )
-            }) {
-                continue;
-            }
-            if let Some((cursor, field)) = cursor {
-                if index != field {
-                    continue;
-                }
-                p.base = PlaceBase::Local(cursor.as_usize());
-                p.projections.remove(0);
-            } else {
-                mir_utils::option_nonnull_target(
-                    tcx,
-                    mir_utils::projected_field_ty(tcx, ty, &[index])?,
-                )?;
-                p.base = PlaceBase::Local(root.as_usize());
-            }
-            atom.origin = None;
-            goals.push(Property::Atom(atom));
-        }
-        (!goals.is_empty()).then_some(goals)
-    }
-
-    pub(super) fn record_pointer_checks(
-        &mut self,
-        target: &LoopProofTarget,
-        facts: &[Property<'tcx>],
-        checks: Vec<PointerCheck>,
-        inferred: bool,
-    ) {
-        let (entry, backedge) = if inferred {
-            ("inferred first entry", "inferred backedge")
-        } else {
-            ("first entry", "backedge")
-        };
-        for (fact, check) in facts.iter().zip(checks) {
-            self.record(target, entry, "incoming paths".into(), fact, check.entry);
-            self.record(target, backedge, check.reason.into(), fact, check.backedge);
-        }
-    }
-
     pub(super) fn pointer_checks(
         &mut self,
         target: &LoopProofTarget,
         invariants: &[Property<'tcx>],
         incoming: Option<&[Vec<usize>]>,
-    ) -> (Vec<PointerCheck>, Option<usize>) {
+    ) -> (bool, Option<usize>) {
         if invariants.is_empty() {
-            return (Vec::new(), None);
+            return (true, None);
         }
         let query = QueryContext {
             caller: target.def_id,
@@ -296,7 +154,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             );
         }
         let mut unsupported = None;
-        let mut checks = Vec::with_capacity(invariants.len());
+        let mut proved = true;
         for (index, (property, result)) in invariants.iter().zip(entry).enumerate() {
             let copied_ownership = property.kind() == Some(PropertyKind::Owning)
                 && carried_entry_facts.contains(property)
@@ -356,13 +214,17 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             } else {
                 "write footprint"
             };
-            checks.push(PointerCheck {
-                entry: result,
-                backedge,
-                reason,
-            });
+            proved &= result.is_proved() && backedge.is_proved();
+            self.record(
+                target,
+                "first entry",
+                "incoming paths".into(),
+                property,
+                result,
+            );
+            self.record(target, "backedge", reason.into(), property, backedge);
         }
-        (checks, replayed.and_then(|replay| replay.max_backedges))
+        (proved, replayed.and_then(|replay| replay.max_backedges))
     }
 
     pub(super) fn replay_loop_entries(
@@ -951,6 +813,55 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     }
 }
 
+/// Link induction covers a single node. Resolve an omitted allocation
+/// count from the tag definition, but never default an unknown expression.
+pub(super) fn is_link_fact<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool {
+    use safety_tags::spec::AllocatedArgs;
+
+    match (fact.kind(), fact.args()) {
+        (Some(PropertyKind::Align | PropertyKind::Typed), [_, PropertyArg::Ty(t)]) => *t == node,
+        (Some(PropertyKind::Owning), [_]) => true,
+        (Some(PropertyKind::Allocated), _) => {
+            let Some(AllocatedArgs::Elements(args)) = AllocatedArgs::from_property(fact) else {
+                return false;
+            };
+            args.t == node
+                && match args.n {
+                    Some(n) => matches!(n, ContractExpr::Const(1)),
+                    None => args.n_default == 1,
+                }
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn option_edges(
+    tcx: TyCtxt<'_>,
+    targets: &rustc_middle::mir::SwitchTargets,
+) -> Option<(BasicBlock, BasicBlock)> {
+    let (adt, some, none) = lang_api::option_variants(tcx)?;
+    let edge = |variant| targets.target_for_value(adt.discriminant_for_variant(tcx, variant).val);
+    let edges = (edge(some), edge(none));
+    (edges.0 != edges.1).then_some(edges)
+}
+
+pub(super) fn is_some_payload(tcx: TyCtxt<'_>, place: &Place<'_>) -> bool {
+    matches!(&place.projection[..], [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
+        if Some(*v) == lang_api::option_variants(tcx).map(|(_, some,_)| some) && i.as_usize() == 0)
+}
+
+fn some_payload(tcx: TyCtxt<'_>, projections: &[ContractProjection]) -> bool {
+    matches!(projections, [ContractProjection::Downcast {variant_index,field_index:0,..}]
+        if Some(*variant_index) == lang_api::option_variants(tcx).map(|(_, some,_)| some.as_usize()))
+}
+
+pub(super) fn link_payload_field(tcx: TyCtxt<'_>, place: &ContractPlace) -> Option<usize> {
+    let [ContractProjection::Field { index }, rest @ ..] = place.projections.as_slice() else {
+        return None;
+    };
+    some_payload(tcx, rest).then_some(*index)
+}
+
 /// Check the read-only prefix of a cursor step. The shared borrow of the
 /// Some payload is consumed immediately by NonNull::as_ref. Only this
 /// temporary pointer slot may die without invalidating the pointee.
@@ -970,10 +881,7 @@ fn cursor_view_slot(
     };
     let some = BasicBlock::from_usize(*branch);
     let tag = discr.place()?.as_local()?;
-    if targets.target_for_value(1) != some
-        || targets.target_for_value(0) == some
-        || exposed.contains(&tag)
-    {
+    if option_edges(graph.tcx(), targets)?.0 != some || exposed.contains(&tag) {
         return None;
     }
     let [tag_stmt] = header.statements.as_slice() else {
@@ -1017,7 +925,7 @@ fn cursor_view_slot(
     };
     if slot.as_usize() <= body.arg_count
         || payload.local != root
-        || !is_some_payload(payload)
+        || !is_some_payload(graph.tcx(), payload)
         || borrow.0.as_local() != Some(tmp)
         || !matches!(&borrow.1, Rvalue::Ref(_, BorrowKind::Shared, p) if p.as_local() == Some(slot))
     {
@@ -1039,20 +947,13 @@ fn copied_field_invariant<'tcx>(
         return None;
     };
     let kind = property.kind()?;
-    let [
-        ContractProjection::Downcast {
-            variant_index: 1,
-            field_index: 0,
-            ..
-        },
-    ] = target.projections.as_slice()
-    else {
+    if !some_payload(tcx, &target.projections) {
         return None;
-    };
+    }
     let root = Local::from_usize(target.local_base()?);
     let node = mir_utils::option_nonnull_target(tcx, body.local_decls[root].ty)?;
     // Alias must be checked at use, not inherited from the field.
-    if !super::is_link_fact(property, node) {
+    if !is_link_fact(property, node) {
         return None;
     }
     let mut exposed = FxHashSet::default();
@@ -1176,7 +1077,7 @@ fn copied_field_invariant<'tcx>(
                     .any(|fact| {
                         fact.kind() == Some(kind)
                             && fact.contract_kind() == ContractKind::Precond
-                            && super::is_link_fact(fact, node)
+                            && is_link_fact(fact, node)
                             && fact
                                 .target_place()
                                 .is_some_and(|p| p.projections == field.projections)

@@ -38,6 +38,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::contract::{
     ContractExpr, ContractPlace, NumericPredicate, Property, PropertyArg, PropertyKind, RelOp,
+    UnaryOp,
 };
 use crate::util::{mir_utils, resolve};
 use rustc_hir::def_id::DefId;
@@ -471,14 +472,18 @@ enum NumericTerm {
 #[derive(Clone, Debug, PartialEq)]
 enum BoundOperand {
     Place(ContractPlace),
-    Const(u128),
+    Const(i128),
 }
 
 impl BoundOperand {
     fn expr<'tcx>(&self) -> ContractExpr<'tcx> {
         match self {
             Self::Place(place) => ContractExpr::Place(place.clone()),
-            Self::Const(value) => ContractExpr::Const(*value),
+            Self::Const(value) if *value < 0 => ContractExpr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(ContractExpr::Const(value.unsigned_abs())),
+            },
+            Self::Const(value) => ContractExpr::Const(*value as u128),
         }
     }
 }
@@ -527,13 +532,23 @@ fn header_comparison<'tcx>(
         })?;
     let (_, operands) = comparison_operands(value)?;
     let operand = |arg: &Operand<'tcx>| {
-        if !arg.ty(&body.local_decls, graph.tcx()).is_usize() {
+        let tcx = graph.tcx();
+        let ty = arg.ty(&body.local_decls, tcx);
+        if !ty.is_integral() {
             return None;
         }
-        let Some(place) = arg.place() else {
-            let n = operand_const_i128(graph.tcx(), graph.def_id(), arg)?;
-            return Some(BoundOperand::Const(n.try_into().ok()?));
-        };
+        if let Operand::Constant(constant) = arg {
+            let env = crate::compat::typing_env_post_analysis(tcx, graph.def_id());
+            let bits = constant.const_.try_eval_bits(tcx, env)?;
+            return Some(BoundOperand::Const(
+                if matches!(ty.kind(), TyKind::Int(_)) {
+                    ty.primitive_size(tcx).sign_extend(bits)
+                } else {
+                    bits.try_into().ok()?
+                },
+            ));
+        }
+        let place = arg.place()?;
         let mut local = place.local;
         let mut fields = mir_utils::direct_fields(place.as_ref())?;
         for stmt in data.statements[..index].iter().rev() {

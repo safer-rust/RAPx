@@ -19,6 +19,14 @@ use z3::{
 
 use super::PropertyChecker;
 
+fn numeric_violation(vm: &VmExecutor<'_>, solver: &Solver) -> CheckResult {
+    if crate::proof::recursive::confirm_witness(solver, &vm.recursive_summaries()) {
+        CheckResult::Failed
+    } else {
+        CheckResult::Unknown(UnknownReason::IncompleteInline)
+    }
+}
+
 impl PropertyChecker {
     /// Resolve variant names and discriminants through rustc, including explicit repr values.
     pub(super) fn check_unwrap<'tcx>(
@@ -78,7 +86,7 @@ impl PropertyChecker {
         solver.assert(&condition.not());
         Some(match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => CheckResult::Failed,
+            SatResult::Sat => numeric_violation(vm_state, &solver),
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         })
     }
@@ -144,7 +152,7 @@ impl PropertyChecker {
             solver.assert(&layout.in_range(&value.z3_term).not());
             let result = match crate::solver::check(&solver) {
                 SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => CheckResult::Failed,
+                SatResult::Sat => numeric_violation(vm_state, &solver),
                 _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
             };
             solver.pop(1).expect("solver scope was pushed");
@@ -191,7 +199,7 @@ impl PropertyChecker {
         solver.assert(&Bool::or(&invalid_lanes));
         match crate::solver::check(&solver) {
             SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => CheckResult::Failed,
+            SatResult::Sat => numeric_violation(vm_state, &solver),
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         }
     }
@@ -267,7 +275,7 @@ impl PropertyChecker {
             (r0 == SatResult::Unknown).then(|| UnknownReason::from_solver(solver));
         let mut r = match r0 {
             SatResult::Unsat => Some(CheckResult::ProvedBySmt),
-            SatResult::Sat => Some(CheckResult::Failed),
+            SatResult::Sat => Some(numeric_violation(vm_state, solver)),
             _ => None,
         };
         solver.pop(1).expect("solver scope was pushed");
@@ -284,7 +292,7 @@ impl PropertyChecker {
             bv_solver.assert(&condition.not());
             r = match crate::solver::check_original(&bv_solver) {
                 SatResult::Unsat => Some(CheckResult::ProvedBySmt),
-                SatResult::Sat => Some(CheckResult::Failed),
+                SatResult::Sat => Some(numeric_violation(vm_state, &bv_solver)),
                 SatResult::Unknown => {
                     unknown_reason = Some(UnknownReason::from_solver(&bv_solver));
                     r

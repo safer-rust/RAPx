@@ -5,7 +5,9 @@
 //! nodes. No pointer from the input payload may become an endpoint.
 
 use super::{
-    LoopVerifier, entry_paths_to, is_some_payload, link_payload_field, reentered_from_outside,
+    LoopVerifier, entry_paths_to,
+    pointer::{is_some_payload, link_payload_field, option_edges},
+    reentered_from_outside,
 };
 use crate::{
     analysis::{
@@ -72,7 +74,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let [path] = paths.as_slice() else {
             return None;
         };
-        let (iter, receiver, call, writes) = builder_step(header, body, path)?;
+        let (iter, receiver, call, writes) = builder_step(tcx, header, body, path)?;
         let ty = body.local_decls[receiver].ty;
         let TyKind::Adt(adt, args) = ty.kind() else {
             return None;
@@ -145,7 +147,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
         }
         let count = count?;
-        check_link_goals(links, receiver, &endpoints)?;
+        check_link_goals(tcx, links, receiver, &endpoints)?;
         let (bounds, snapshots) = length_bounds(body, numbers, receiver, count, iter, &writes)?;
         let incoming = self.entry_paths(header)?;
         let cursor = SliceCursor::new(
@@ -211,6 +213,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 }
 
 fn check_link_goals<'tcx>(
+    tcx: TyCtxt<'tcx>,
     links: &[Property<'tcx>],
     receiver: Local,
     endpoints: &FxHashMap<usize, Ty<'tcx>>,
@@ -219,10 +222,10 @@ fn check_link_goals<'tcx>(
         let [PropertyArg::Expr(ContractExpr::Place(place)), rest @ ..] = fact.args() else {
             return None;
         };
-        let index = link_payload_field(place)?;
+        let index = link_payload_field(tcx, place)?;
         let node = endpoints.get(&index)?;
         if place.local_base()? != receiver.as_usize()
-            || !(super::is_link_fact(fact, *node)
+            || !(super::pointer::is_link_fact(fact, *node)
                 || matches!((fact.kind()?, rest), (PropertyKind::Alias, [])))
         {
             return None;
@@ -376,6 +379,7 @@ fn builder_init<'tcx>(
 // Require an unambiguous Some edge, with only the yielded item passed to
 // the receiver. All loop temporaries are single-assignment on this path.
 fn builder_step<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
     header: BasicBlock,
     body: &'a Body<'tcx>,
     path: &[usize],
@@ -440,7 +444,7 @@ fn builder_step<'a, 'tcx>(
                 }
                 Rvalue::Use(op, ..) if some => {
                     let p = op.place()?;
-                    if Some(p.local) != next_result || !is_some_payload(&p) {
+                    if Some(p.local) != next_result || !is_some_payload(tcx, &p) {
                         return None;
                     }
                     item = Some(dst);
@@ -452,8 +456,7 @@ fn builder_step<'a, 'tcx>(
             TerminatorKind::Goto { .. } => {}
             TerminatorKind::SwitchInt { discr, targets, .. }
                 if Some(discr.place()?.as_local()?) == tag
-                    && targets.target_for_value(1) == next
-                    && targets.target_for_value(0) != next =>
+                    && option_edges(tcx, targets)?.0 == next =>
             {
                 some = true
             }
@@ -551,10 +554,7 @@ pub(crate) fn direct_return<'tcx>(
     }) {
         return None;
     }
-    let mut block = targets.target_for_value(0);
-    if block == targets.target_for_value(1) {
-        return None;
-    }
+    let (_, mut block) = option_edges(graph.tcx(), targets)?;
     let mut previous = *branch;
     let mut dropped = false;
     let mut moved = false;
@@ -627,7 +627,12 @@ pub(crate) fn direct_return<'tcx>(
             return None;
         }
         place.base = PlaceBase::Local(receiver.as_usize());
-        check_link_goals(&[Property::Atom(expected)], receiver, &endpoints)?;
+        check_link_goals(
+            graph.tcx(),
+            &[Property::Atom(expected)],
+            receiver,
+            &endpoints,
+        )?;
     }
     (!invariants.is_empty()).then_some(block)
 }

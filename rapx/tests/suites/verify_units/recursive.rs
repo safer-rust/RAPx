@@ -37,7 +37,7 @@ fn validnum_recursive_ensures() {
     );
     assert_function_result(&output, "annotated", "SOUND");
     assert_function_result(&output, "inline_const", "SOUND");
-    assert_unproved(&output, "without_annotation", "ValidNum");
+    assert_unproved_exclusive_with_result(&output, "without_annotation", &["ValidNum"], "UNKNOWN");
     assert_function_result(&output, "same_arguments", "SOUND");
     assert_unproved(&output, "independent_arguments", "ValidNum");
     assert_unproved(&output, "invalid_annotation", "ValidNum");
@@ -61,7 +61,7 @@ fn recursive_rust_ensures() {
     assert_not_contain(&output, "parity: 1 recursive ensures");
     assert_not_contain(&output, "parity: 2 recursive ensures");
     assert_unproved(&output, "incorrect", "ValidNum");
-    assert_unproved(&output, "undefined_remainder", "ValidNum");
+    assert_unproved_exclusive_with_result(&output, "undefined_remainder", &["ValidNum"], "UNKNOWN");
     for function in ["wrong", "partial"] {
         assert_contain(
             &output,

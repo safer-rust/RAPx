@@ -2,28 +2,10 @@
 //! backedges under the final set of hypotheses may escape this module.
 
 use super::*;
-use crate::analysis::dataflow::loop_sensitivity::{ScalarBound, header_bounds};
+use crate::analysis::dataflow::loop_sensitivity::header_bounds;
 use crate::proof::houdini;
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
-    pub(super) fn infer_links(&mut self, target: &LoopProofTarget) {
-        let Some(goals) = self.link_candidates(target.header) else {
-            return;
-        };
-        let incoming = self.entry_paths(target.header);
-        let budget = self.cache.budget;
-        // Private heap replay depends on the entire candidate set.
-        let proved = houdini::infer(
-            goals,
-            || budget.expired(),
-            |facts| self.pointer_checks(target, facts, incoming.as_deref()).0,
-            pointer::PointerCheck::proved,
-        );
-        if let Some((facts, checks)) = proved {
-            self.record_pointer_checks(target, &facts, checks, true);
-        }
-    }
-
     fn bound_checks(
         &mut self,
         target: &LoopProofTarget,
@@ -31,44 +13,43 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         goals: &[&Property<'tcx>],
         head: Option<&LoopContractStep<'tcx>>,
     ) -> Vec<PathEvidence> {
-        let mut checks: Vec<_> = goals.iter().map(|_| PathEvidence::default()).collect();
         self.check_paths(
             target,
-            PathOutput::Candidates(&mut checks),
             Some(paths),
             goals,
             head,
             &[],
             Some(&[LoopProofPath::default()]),
             true,
-        );
-        checks
+        )
+        .0
     }
 
     pub(super) fn infer_bounds(
         &mut self,
         target: &LoopProofTarget,
         clauses: &[LoopAnnotation<'tcx>],
-    ) -> Vec<ScalarBound> {
+        status: &mut LoopProofStatus,
+    ) {
         let header = target.header;
         let mut bounds = header_bounds(self.graph, header);
-        let declared: Vec<_> = clauses
+        let mut declared: Vec<_> = clauses
             .iter()
             .flat_map(|c| &c.properties)
             .cloned()
             .collect();
         bounds.retain(|bound| !declared.contains(&bound.property()));
         if bounds.is_empty() || reentered_from_outside(self.graph, header) {
-            return Vec::new();
+            return;
         }
         let Some(incoming) = self.entry_paths(header) else {
-            return Vec::new();
+            return;
         };
         let Some(iterations) = self.iteration_paths(header, &[], None) else {
-            return Vec::new();
+            return;
         };
         if incoming.is_empty() || iterations.is_empty() {
-            return Vec::new();
+            return;
         }
         let incoming = self.plan_paths(incoming, &[], &FxHashSet::default());
         let iterations = self.plan_paths(iterations, &[], &FxHashSet::default());
@@ -81,9 +62,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
             .collect();
         // Initiation has no hypotheses and only needs to be checked once.
-        let properties: Vec<_> = bounds.iter().map(ScalarBound::property).collect();
+        // Already certified clauses can be assumed. Otherwise the declared
+        // properties must survive the same fixed point as the auxiliary ones.
+        let mut properties = if status.invariant {
+            Vec::new()
+        } else {
+            std::mem::take(&mut declared)
+        };
+        let required = properties.len();
+        properties.extend(bounds.iter().map(|bound| bound.property()));
         let goals: Vec<_> = properties.iter().collect();
         let entries = self.bound_checks(target, &incoming, &goals, None);
+        if !entries[..required].iter().all(PathEvidence::proved) {
+            return;
+        }
         let candidates = entries
             .into_iter()
             .enumerate()
@@ -117,20 +109,35 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             PathEvidence::proved,
         );
         let Some((candidates, backedges)) = proved else {
-            return Vec::new();
+            return;
         };
-        let mut result = Vec::new();
-        for ((i, entry), backedge) in candidates.into_iter().zip(backedges) {
-            for (phase, evidence) in [
-                ("inferred first entry", entry),
-                ("inferred backedge", backedge),
-            ] {
-                for (path, check) in evidence.0 {
-                    self.record(target, phase, path, &properties[i], check);
-                }
+        // Filtering preserves the original order. Never replace a failed
+        // obligation with a proof of a weaker subset of user clauses.
+        if required > 0 {
+            if !candidates
+                .iter()
+                .take(required)
+                .map(|(i, _)| *i)
+                .eq(0..required)
+                || self
+                    .evidence
+                    .get(&header)
+                    .is_some_and(|goals| goals.values().any(ClauseEvidence::refuted))
+            {
+                return;
             }
-            result.push(bounds[i].clone());
+            self.evidence.remove(&header);
+            status.invariant = true;
         }
-        result
+        for ((i, entry), backedge) in candidates.into_iter().zip(backedges) {
+            let phases = if i < required {
+                ["first entry", "backedge"]
+            } else {
+                status.inferred_bounds.push(bounds[i - required].clone());
+                ["inferred first entry", "inferred backedge"]
+            };
+            self.record_evidence(target, phases[0], &properties[i], entry);
+            self.record_evidence(target, phases[1], &properties[i], backedge);
+        }
     }
 }

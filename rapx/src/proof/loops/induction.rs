@@ -24,7 +24,7 @@ use rustc_middle::{
         StatementKind, TerminatorKind, UnwindAction,
         visit::{PlaceContext, Visitor},
     },
-    ty::{Mutability, Ty, TyKind},
+    ty::{Mutability, TyKind},
 };
 use z3::ast::Bool;
 
@@ -38,8 +38,7 @@ use crate::{
     },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{
-        ContractExpr, ContractKind, ContractPlace, ContractProjection, Property, PropertyArg,
-        PropertyKind, RelOp,
+        ContractExpr, ContractKind, ContractPlace, Property, PropertyArg, PropertyKind, RelOp,
         loop_annotations::{LoopAnnotation, LoopAnnotationKind, LoopAnnotations},
     },
     def_ids::{
@@ -75,15 +74,30 @@ pub(crate) use builder::direct_return;
 struct PathEvidence(Vec<(String, CheckResult)>);
 
 impl PathEvidence {
+    fn refuted(&self) -> bool {
+        self.0.iter().any(|(_, r)| *r == CheckResult::Failed)
+    }
+
     fn proved(&self) -> bool {
         !self.0.is_empty() && self.0.iter().all(|(_, result)| result.is_proved())
     }
 }
 
-enum PathOutput<'a> {
-    Report(&'static str),
-    Candidates(&'a mut [PathEvidence]),
+#[derive(Default)]
+struct ClauseEvidence(Vec<(&'static str, PathEvidence)>);
+
+impl ClauseEvidence {
+    fn proved(&self) -> bool {
+        self.0.iter().all(|(_, paths)| paths.proved())
+    }
+
+    fn refuted(&self) -> bool {
+        self.0.iter().any(|(_, paths)| paths.refuted())
+    }
 }
+
+type LoopEvidence<'tcx> =
+    std::collections::BTreeMap<BasicBlock, indexmap::IndexMap<Property<'tcx>, ClauseEvidence>>;
 
 /// Evidence for one loop clause. Only the verifier formats source contracts.
 pub(crate) struct LoopCheck<'tcx> {
@@ -162,7 +176,7 @@ pub(crate) fn prove_with_return<'tcx>(
             .cloned()
             .collect(),
         ignored_control: FxHashSet::default(),
-        results: Vec::new(),
+        evidence: LoopEvidence::default(),
     };
     let mut loops: Vec<_> = annotations.iter().collect();
     loops.sort_by_key(|(header, _)| **header);
@@ -284,99 +298,99 @@ pub(crate) fn prove_with_return<'tcx>(
         }
         statuses.insert(header, status);
     }
-    let induction_results = verifier.results.len();
+    let export = matches!(mode, LoopProofMode::CalleeExits);
     if !matches!(mode, LoopProofMode::Induction)
         && verifier
-            .results
-            .iter()
-            .any(|result| !result.result.is_proved())
+            .evidence
+            .values()
+            .any(|goals| goals.values().any(|goal| !goal.proved()))
         && !verifier
-            .results
-            .iter()
-            .any(|result| result.result == CheckResult::Failed)
+            .evidence
+            .values()
+            .any(|goals| goals.values().any(ClauseEvidence::refuted))
     {
-        let reachable = verifier.prove_reachable_loop_invariants(
-            annotations,
-            matches!(mode, LoopProofMode::CalleeExits),
-        );
-        let fallback = reachable.or_else(|| {
-            verifier.results.truncate(induction_results);
-            verifier.prove_nested_scalars(annotations)
-        });
-        let results = verifier.results.split_off(induction_results);
-        if let Some(proved) = fallback {
-            verifier
-                .results
-                .retain(|result| !proved.contains_key(&result.header));
-            verifier.results.extend(results);
+        if let Some((proved, evidence)) = verifier
+            .prove_reachable_loop_invariants(annotations, export)
+            .or_else(|| verifier.attempt(|v| v.prove_nested_scalars(annotations)))
+        {
+            verifier.evidence.extend(evidence);
             statuses.extend(proved);
         }
         // An unsupported cursor in one loop must not prevent another
         // loop from using the reachable-state induction proof.
-        let mut headers: Vec<_> = annotations.keys().copied().collect();
-        headers.sort_unstable();
-        for header in headers {
+        let pending: Vec<_> = verifier
+            .evidence
+            .iter()
+            .filter(|(_, goals)| annotations.len() > 1 && goals.values().any(|goal| !goal.proved()))
+            .map(|(&header, _)| header)
+            .collect();
+        for header in pending {
             if budget.expired()
                 || statuses
                     .get(&header)
                     .is_some_and(|status| status.invariant || status.refuted)
-                || !verifier
-                    .results
-                    .iter()
-                    .any(|result| result.header == header && !result.result.is_proved())
             {
                 continue;
             }
             let selected = [(header, annotations[&header].clone())]
                 .into_iter()
                 .collect();
-            let start = verifier.results.len();
-            let proof = verifier.prove_reachable_loop_invariants(
-                &selected,
-                matches!(mode, LoopProofMode::CalleeExits),
-            );
-            let results = verifier.results.split_off(start);
-            let Some(status) = proof.and_then(|mut statuses| statuses.remove(&header)) else {
+            let Some((mut proved, evidence)) =
+                verifier.prove_reachable_loop_invariants(&selected, export)
+            else {
+                continue;
+            };
+            let Some(status) = proved.remove(&header) else {
                 continue;
             };
             if !status.invariant && !status.refuted {
                 continue;
             }
-            verifier.results.retain(|result| result.header != header);
-            verifier.results.extend(results);
+            verifier.evidence.extend(evidence);
             statuses.insert(header, status);
         }
         if matches!(mode, LoopProofMode::Reachable) {
             verifier.prove_numeric_cursor_obligations(annotations);
         }
     }
-    // Auxiliary hypotheses never replace an unproved user obligation.
-    if matches!(mode, LoopProofMode::Reachable) && !budget.expired() {
-        for (&header, clauses) in annotations {
-            let Some(status) = statuses.get_mut(&header) else {
-                continue;
-            };
-            if status.refuted
-                || status.checkpoint_induction.is_some()
-                || !clauses.iter().all(|c| {
-                    c.site.name == LoopAnnotationKind::Invariant
-                        && c.properties.iter().all(|p| numeric_fact(graph, p))
-                })
-                || (!status.invariant && clauses.iter().any(|c| !c.properties.is_empty()))
-            {
-                continue;
-            }
-            let target = LoopProofTarget {
-                def_id: graph.def_id(),
-                header,
-            };
-            verifier.infer_links(&target);
-            if annotations.len() == 1 && body.is_none() && returned.is_none() {
-                status.inferred_bounds = verifier.infer_bounds(&target, clauses);
+    // The scalar checkpoint plan currently supports a single loop.
+    if matches!(mode, LoopProofMode::Reachable)
+        && body.is_none()
+        && returned.is_none()
+        && !budget.expired()
+        && annotations.len() == 1
+        && let Some((&header, clauses)) = annotations.iter().next()
+        && let Some(status) = statuses.get_mut(&header)
+        && !status.refuted
+        && status.checkpoint_induction.is_none()
+        && clauses.iter().all(|c| {
+            c.site.name == LoopAnnotationKind::Invariant
+                && c.properties.iter().all(|p| numeric_fact(graph, p))
+        })
+    {
+        let target = LoopProofTarget {
+            def_id: graph.def_id(),
+            header,
+        };
+        verifier.infer_bounds(&target, clauses, status);
+    }
+    let mut checks = Vec::new();
+    for (header, goals) in verifier.evidence {
+        for (property, evidence) in goals {
+            for (phase, paths) in evidence.0 {
+                for (path_desc, result) in paths.0 {
+                    checks.push(LoopCheck {
+                        header,
+                        property: property.clone(),
+                        phase,
+                        path_desc,
+                        result,
+                    });
+                }
             }
         }
     }
-    (verifier.results, statuses, returned)
+    (checks, statuses, returned)
 }
 
 struct LoopVerifier<'a, 'tcx> {
@@ -387,7 +401,7 @@ struct LoopVerifier<'a, 'tcx> {
     entry_facts: Vec<Property<'tcx>>,
     entry_init: Vec<Property<'tcx>>,
     ignored_control: FxHashSet<Location>,
-    results: Vec<LoopCheck<'tcx>>,
+    evidence: LoopEvidence<'tcx>,
 }
 
 /// Locals and input buffers whose effects are accounted for by a proof of
@@ -459,22 +473,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .into_iter()
             .partition(|fact| reads_struct_field(self.graph, fact));
         let obligations: Vec<_> = invariants.iter().collect();
-        let first_independent_result = self.results.len();
         let can_summarize = pointer_invariants.is_empty() && field_invariants.is_empty();
         let entry_paths = if can_summarize {
             None
         } else {
             self.entry_paths(header)
         };
-        let (checks, max_backedges) =
+        let (pointer_invariants_proved, max_backedges) =
             self.pointer_checks(&induction, &pointer_invariants, entry_paths.as_deref());
-        let pointer_invariants_proved = checks.iter().all(pointer::PointerCheck::proved);
-        self.record_pointer_checks(&induction, &pointer_invariants, checks, false);
         let field_invariants_proved =
             self.verify_field_invariants(&induction, &field_invariants, entry_paths.as_deref());
-        if self.results[first_independent_result..]
-            .iter()
-            .any(|result| result.result == CheckResult::Failed)
+        if self
+            .evidence
+            .get(&header)
+            .is_some_and(|goals| goals.values().any(ClauseEvidence::refuted))
         {
             return LoopProofStatus {
                 refuted: true,
@@ -547,25 +559,18 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 
         let empty_prefix = [LoopProofPath::default()];
         // Initiation uses the actual incoming paths and no loop hypothesis.
-        let first = self.results.len();
-        let projected_entry = !obligations.is_empty()
-            && self.check_paths(
-                &induction,
-                PathOutput::Report("first entry"),
-                incoming.as_deref(),
-                &obligations,
-                None,
-                &buffers,
-                Some(&empty_prefix),
-                true,
-            );
-
-        let entry_results = &self.results[first..];
-        let entry_proved = (obligations.is_empty() || !entry_results.is_empty())
-            && entry_results.iter().all(|result| result.result.is_proved());
-        let refuted = entry_results
-            .iter()
-            .any(|result| result.result == CheckResult::Failed);
+        let (entry, projected_entry) = self.check_paths(
+            &induction,
+            incoming.as_deref(),
+            &obligations,
+            None,
+            &buffers,
+            Some(&empty_prefix),
+            true,
+        );
+        let entry_proved = entry.iter().all(PathEvidence::proved);
+        let refuted = entry.iter().any(PathEvidence::refuted);
+        self.record_paths(&induction, "first entry", &obligations, entry);
         if refuted || invariants.is_empty() {
             return LoopProofStatus {
                 invariant: !refuted
@@ -671,8 +676,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 .into_iter()
                 .partition(|path| path.blocks.last() == Some(&header.as_usize()))
         });
-        let first_backedge = self.results.len();
-        let projected_backedge = if entry_proved
+        let (backedge_proved, projected_backedge) = if entry_proved
             && !reentered_from_outside(self.graph, header)
             && let [property] = invariants.as_slice()
             && let Some(incoming) = &incoming
@@ -688,26 +692,22 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 property,
                 CheckResult::ProvedByRule,
             );
-            true
+            (true, true)
         } else {
-            self.check_paths(
+            let (checks, projected) = self.check_paths(
                 &induction,
-                PathOutput::Report("backedge"),
                 phases.as_ref().map(|(backedges, _)| backedges.as_slice()),
                 &obligations,
                 Some(&head),
                 &buffers,
                 prefixes,
                 true,
-            )
+            );
+            let proved = checks.iter().all(PathEvidence::proved);
+            self.record_paths(&induction, "backedge", &obligations, checks);
+            (proved, projected)
         };
-        let backedge_results = &self.results[first_backedge..];
-        let invariant = independent_invariants_proved
-            && entry_proved
-            && !backedge_results.is_empty()
-            && backedge_results
-                .iter()
-                .all(|result| result.result.is_proved());
+        let invariant = independent_invariants_proved && entry_proved && backedge_proved;
         let mut exit_facts = Vec::new();
         let mut break_exits = None;
         // A scalar projection establishes invariants but does not track the
@@ -730,24 +730,20 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     valued.as_ref(),
                 );
             }
-            for (index, candidate) in candidates.iter().enumerate() {
-                let first = self.results.len();
-                self.check_paths(
-                    &induction,
-                    PathOutput::Report("normal exit"),
-                    Some(exit_paths),
-                    &[candidate],
-                    Some(&head),
-                    &buffers,
-                    prefixes,
-                    false,
-                );
-                let checked = &self.results[first..];
-                if !checked.is_empty() && checked.iter().all(|result| result.result.is_proved()) {
+            let goals: Vec<_> = candidates.iter().collect();
+            let (checks, _) = self.check_paths(
+                &induction,
+                Some(exit_paths),
+                &goals,
+                Some(&head),
+                &buffers,
+                prefixes,
+                false,
+            );
+            for (index, evidence) in checks.into_iter().enumerate() {
+                if evidence.proved() {
                     exit_facts.push(index);
-                } else {
-                    // A failed candidate is not a source-level obligation.
-                    self.results.truncate(first);
+                    self.record_evidence(&induction, "normal exit", goals[index], evidence);
                 }
             }
         }
@@ -993,27 +989,24 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 continue;
             }
             let (indices, selected): (Vec<_>, Vec<_>) = selected.into_iter().unzip();
-            for (goal_index, goal) in clause.properties.iter().enumerate() {
-                let first = self.results.len();
-                self.check_paths(
-                    target,
-                    PathOutput::Report(phase),
-                    Some(&selected),
-                    &[goal],
-                    Some(head),
-                    head.buffers(),
-                    prefixes,
-                    false,
-                );
-                let checks = &self.results[first..];
-                if numeric_fact(self.graph, goal)
-                    && !checks.is_empty()
-                    && checks.iter().all(|check| check.result.is_proved())
-                {
+            let goals: Vec<_> = clause.properties.iter().collect();
+            let (checks, _) = self.check_paths(
+                target,
+                Some(&selected),
+                &goals,
+                Some(head),
+                head.buffers(),
+                prefixes,
+                false,
+            );
+            for (goal_index, evidence) in checks.into_iter().enumerate() {
+                let goal = goals[goal_index];
+                if numeric_fact(self.graph, goal) && evidence.proved() {
                     for &index in &indices {
                         per_path[index].facts.push((clause_index, goal_index));
                     }
                 }
+                self.record_evidence(target, phase, goal, evidence);
             }
         }
         let mut seen = FxHashSet::default();
@@ -1088,33 +1081,31 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     fn check_paths(
         &mut self,
         target: &LoopProofTarget,
-        mut output: PathOutput<'_>,
         paths: Option<&[LoopProofPath<'tcx>]>,
         obligations: &[&Property<'tcx>],
         head: Option<&LoopContractStep<'tcx>>,
         buffers: &[Local],
         prefixes: Option<&[LoopProofPath<'tcx>]>,
         allow_scalar_projection: bool,
-    ) -> bool {
-        let mut emit = |verifier: &mut Self, index: usize, path, result| match &mut output {
-            PathOutput::Report(phase) => {
-                verifier.record(target, phase, path, obligations[index], result)
-            }
-            PathOutput::Candidates(checks) => checks[index].0.push((path, result)),
-        };
+    ) -> (Vec<PathEvidence>, bool) {
+        let mut checks: Vec<_> = obligations
+            .iter()
+            .map(|_| PathEvidence::default())
+            .collect();
+        if obligations.is_empty() {
+            return (checks, false);
+        }
         let paths = paths.zip(prefixes).filter(|(paths, prefixes)| {
             paths.len().saturating_mul(prefixes.len()) <= self.path_limit
         });
         let Some((paths, prefixes)) = paths else {
-            for index in 0..obligations.len() {
-                emit(
-                    self,
-                    index,
+            for check in &mut checks {
+                check.0.push((
                     "coverage incomplete".into(),
                     unknown("loop proof needs complete acyclic path coverage for this phase"),
-                );
+                ));
             }
-            return false;
+            return (checks, false);
         };
         let project_scalars = allow_scalar_projection
             && buffers.is_empty()
@@ -1131,7 +1122,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .flat_map(|prefix| paths.iter().map(move |path| (prefix, path)))
         {
             if self.cache.budget.expired() {
-                return projected;
+                break;
             }
             let full_entry = head.is_none() && prefix.blocks.is_empty();
             let mut projected_path = false;
@@ -1171,13 +1162,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 format!("{:?} then {:?}", prefix.blocks, path.blocks)
             };
             let Some(mut items) = items else {
-                for index in 0..obligations.len() {
-                    emit(
-                        self,
-                        index,
+                for check in &mut checks {
+                    check.0.push((
                         description.clone(),
                         unknown("loop proof cannot replay this MIR path"),
-                    );
+                    ));
                 }
                 continue;
             };
@@ -1218,7 +1207,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let budget = self.cache.budget;
             let goal = self.cache.states_for(ProofGoal { items, entry_facts });
             if budget.expired() {
-                return projected;
+                break;
             }
             let mut results: Vec<_> = obligations
                 .iter()
@@ -1273,11 +1262,19 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     }
                 }
             }
-            for (index, result) in results.into_iter().enumerate() {
-                emit(self, index, description.clone(), result);
+            for (check, result) in checks.iter_mut().zip(results) {
+                check.0.push((description.clone(), result));
             }
         }
-        projected
+        if self.cache.budget.expired() {
+            for check in &mut checks {
+                check.0.push((
+                    "coverage incomplete".into(),
+                    unknown("loop proof budget expired"),
+                ));
+            }
+        }
+        (checks, projected)
     }
 
     /// Replay real incoming paths with the ordinary VM, including iterator constructors.
@@ -1648,6 +1645,48 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         Some(modeled)
     }
 
+    /// A failed strategy may have visited only a prefix of the obligations.
+    /// Keep its evidence private until it returns a complete proof or refutation.
+    fn attempt(
+        &mut self,
+        prove: impl FnOnce(&mut Self) -> Option<LoopProofStatuses>,
+    ) -> Option<(LoopProofStatuses, LoopEvidence<'tcx>)> {
+        let previous = std::mem::take(&mut self.evidence);
+        let result = prove(self);
+        let mut evidence = std::mem::replace(&mut self.evidence, previous);
+        let statuses = result?;
+        evidence.retain(|header, _| statuses.contains_key(header));
+        Some((statuses, evidence))
+    }
+
+    fn record_paths(
+        &mut self,
+        target: &LoopProofTarget,
+        phase: &'static str,
+        goals: &[&Property<'tcx>],
+        checks: Vec<PathEvidence>,
+    ) {
+        for (goal, evidence) in goals.iter().zip(checks) {
+            self.record_evidence(target, phase, goal, evidence);
+        }
+    }
+
+    fn record_evidence(
+        &mut self,
+        target: &LoopProofTarget,
+        phase: &'static str,
+        goal: &Property<'tcx>,
+        evidence: PathEvidence,
+    ) {
+        self.evidence
+            .entry(target.header)
+            .or_default()
+            .entry(goal.clone())
+            .or_default()
+            .0
+            .push((phase, evidence));
+    }
+
     fn record(
         &mut self,
         target: &LoopProofTarget,
@@ -1656,13 +1695,12 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         property: &Property<'tcx>,
         result: CheckResult,
     ) {
-        self.results.push(LoopCheck {
-            header: target.header,
+        self.record_evidence(
+            target,
             phase,
-            path_desc,
-            property: property.clone(),
-            result,
-        });
+            property,
+            PathEvidence(vec![(path_desc, result)]),
+        );
     }
 }
 
@@ -1957,47 +1995,4 @@ fn non_reentrant_loop_region(graph: &PathGraph<'_>, header: BasicBlock) -> Optio
         }
     }
     Some(region)
-}
-
-fn is_some_payload(place: &Place<'_>) -> bool {
-    matches!(&place.projection[..], [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
-        if v.as_usize() == 1 && i.as_usize() == 0)
-}
-
-/// Link induction covers a single node. Resolve an omitted allocation
-/// count from the tag definition, but never default an unknown expression.
-fn is_link_fact<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool {
-    use safety_tags::spec::AllocatedArgs;
-
-    match (fact.kind(), fact.args()) {
-        (Some(PropertyKind::Align | PropertyKind::Typed), [_, PropertyArg::Ty(t)]) => *t == node,
-        (Some(PropertyKind::Owning), [_]) => true,
-        (Some(PropertyKind::Allocated), _) => {
-            let Some(AllocatedArgs::Elements(args)) = AllocatedArgs::from_property(fact) else {
-                return false;
-            };
-            args.t == node
-                && match args.n {
-                    Some(n) => matches!(n, ContractExpr::Const(1)),
-                    None => args.n_default == 1,
-                }
-        }
-        _ => false,
-    }
-}
-
-/// Match only a direct field followed by the payload projection of Some.
-/// Callers check the field's type separately.
-fn link_payload_field(place: &ContractPlace) -> Option<usize> {
-    match place.projections.as_slice() {
-        [
-            ContractProjection::Field { index },
-            ContractProjection::Downcast {
-                variant_index: 1,
-                field_index: 0,
-                ..
-            },
-        ] => Some(*index),
-        _ => None,
-    }
 }

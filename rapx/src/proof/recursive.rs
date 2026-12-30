@@ -2,12 +2,12 @@
 //! Only return paths with proven descent may assume candidate facts.
 
 mod ensures;
-mod houdini;
+mod induction;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use z3::{
-    AstKind, DeclKind, FuncDecl, Sort,
+    AstKind, DeclKind, FuncDecl, SatResult, Solver, Sort,
     ast::{Ast, Bool, Dynamic, Int},
 };
 
@@ -81,6 +81,8 @@ fn argument_remainders(args: &[Int], result: &Int, constraints: &mut Vec<Bool>) 
 pub(crate) struct Summary {
     function: FuncDecl,
     facts: Vec<Fact>,
+    inputs: Vec<Int>,
+    paths: Vec<ReturnPath>,
 }
 
 impl Summary {
@@ -88,15 +90,58 @@ impl Summary {
         self.function.arity()
     }
 
+    fn application(&self, args: &[Int]) -> Int {
+        let actuals: Vec<_> = args.iter().map(|a| a as &dyn Ast).collect();
+        self.function
+            .apply(&actuals)
+            .as_int()
+            .expect("integer summary")
+    }
+
+    /// Restrict this application to finite executions. These constraints
+    /// can confirm a counterexample but must never be used to prove safety.
+    fn witness(&self, args: &[Int], result: &Int) -> Option<Bool> {
+        if args.len() != self.arity() || self.application(args) != *result {
+            return None;
+        }
+        let mut budget = crate::limit::PATH_LIMIT;
+        Some(self.unfold(args, result, crate::limit::MAX_INLINE_DEPTH, &mut budget))
+    }
+
+    fn unfold(&self, args: &[Int], result: &Int, depth: usize, budget: &mut usize) -> Bool {
+        let mut alternatives = Vec::new();
+        // Base paths precede steps. An exhausted branch contributes no witness.
+        for path in &self.paths {
+            if *budget == 0 || crate::limit::verify_budget_expired() {
+                break;
+            }
+            if depth == 0 && !path.calls.is_empty() {
+                break;
+            }
+            *budget -= 1;
+            let mut bindings: Vec<_> = self.inputs.iter().zip(args).collect();
+            let returns: Vec<_> = path
+                .calls
+                .iter()
+                .map(|_| Int::fresh_const("witness_return"))
+                .collect();
+            let mut conditions = Vec::new();
+            for ((inputs, output), value) in path.calls.iter().zip(&returns) {
+                let actual: Vec<_> = inputs.iter().map(|arg| arg.substitute(&bindings)).collect();
+                conditions.push(self.unfold(&actual, value, depth - 1, budget));
+                bindings.push((output, value));
+            }
+            conditions.extend(path.conditions.iter().map(|b| b.substitute(&bindings)));
+            conditions.push(result.eq(path.result.substitute(&bindings)));
+            alternatives.push(Bool::and(&conditions));
+        }
+        Bool::or(&alternatives)
+    }
+
     pub(crate) fn constraints(&self, args: &[Int], result: &Int) -> Vec<Bool> {
         // Replay accepts only deterministic scalar computations. Equal inputs
         // must give equal results even when the proved facts are incomplete.
-        let actuals: Vec<_> = args.iter().map(|a| a as &dyn Ast).collect();
-        let value = self
-            .function
-            .apply(&actuals)
-            .as_int()
-            .expect("integer summary");
+        let value = self.application(args);
         let mut constraints = Vec::with_capacity(self.facts.len() + 1);
         constraints.push(result.eq(value));
         let mut divisibles: Vec<&Int> = Vec::new();
@@ -119,6 +164,45 @@ impl Summary {
         }
         constraints
     }
+}
+
+/// A model of necessary postconditions may choose an impossible return value.
+/// Only use bounded replay to confirm a failing query.
+pub(crate) fn confirm_witness(solver: &Solver, summaries: &[std::rc::Rc<Summary>]) -> bool {
+    if summaries.is_empty() {
+        return true;
+    }
+    let Some(terms) = crate::solver::referenced_terms(solver) else {
+        return false;
+    };
+    let mut witnesses = Vec::new();
+    for term in terms {
+        if term.decl().kind() != DeclKind::Uninterpreted || term.num_children() == 0 {
+            continue;
+        }
+        let Some(result) = term.as_int() else {
+            continue;
+        };
+        let Some(args) = term
+            .children()
+            .iter()
+            .map(|a| a.as_int())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if let Some(witness) = summaries.iter().find_map(|s| s.witness(&args, &result)) {
+            witnesses.push(witness);
+        }
+    }
+    if witnesses.is_empty() {
+        return true;
+    }
+    solver.push();
+    solver.assert(Bool::and(&witnesses));
+    let confirmed = crate::solver::check(solver) == SatResult::Sat;
+    solver.pop(1).expect("recursive witness scope was pushed");
+    confirmed
 }
 
 pub(crate) struct ReturnPath {
@@ -146,14 +230,14 @@ pub(crate) fn infer(
     id: DefId,
     ctfe: bool,
     inputs: &[Int],
-    paths: Vec<ReturnPath>,
+    mut paths: Vec<ReturnPath>,
 ) -> Option<Summary> {
     let (count, declared) = ensures::collect(tcx, id, inputs);
     // An explicit promise may need ordinary bounds as auxiliary
     // invariants. Check both together and recheck after any elimination.
     let mut goals = candidates(inputs.len());
     goals.extend(declared);
-    let proved = houdini::infer(inputs, paths, goals);
+    let proved = induction::infer(inputs, &mut paths, goals);
     let proved_count = proved
         .iter()
         .filter(|fact| matches!(fact, Fact::Declared { .. }))
@@ -173,6 +257,8 @@ pub(crate) fn infer(
         Summary {
             function: FuncDecl::new(name, &vec![&sort; inputs.len()], &sort),
             facts: proved,
+            inputs: inputs.to_vec(),
+            paths,
         }
     })
 }
