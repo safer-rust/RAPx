@@ -27,42 +27,51 @@ impl ReturnPath {
         }
         s
     }
+}
 
-    fn retain_proved(&self, inputs: &[Int], facts: &mut Vec<Fact>) {
-        if verify_budget_expired() || facts.is_empty() {
-            facts.clear();
-            return;
+fn check_paths(inputs: &[Int], paths: &[ReturnPath], facts: &[Fact]) -> Vec<bool> {
+    let mut keep = vec![true; facts.len()];
+    for path in paths {
+        if verify_budget_expired() {
+            return Vec::new();
         }
-        let solver = self.induction_solver(facts);
-        facts.retain(|fact| {
-            let goal = fact.instantiate(inputs, &self.result).simplify();
-            if let Some(value) = goal.as_bool() {
-                return value;
+        if !keep.contains(&true) {
+            break;
+        }
+        let solver = path.induction_solver(facts);
+        for (fact, proved) in facts.iter().zip(&mut keep) {
+            if !*proved {
+                continue;
+            }
+            let goal = fact.instantiate(inputs, &path.result).simplify();
+            // A false goal still holds on a path excluded by induction.
+            if goal.as_bool() == Some(true) {
+                continue;
             }
             solver.push();
             solver.assert(goal.not());
-            let proved = solver::check_range_probe(&solver) == SatResult::Unsat;
+            *proved = solver::check_range_probe(&solver) == SatResult::Unsat;
             solver.pop(1).expect("recursive fact scope was pushed");
-            proved
-        });
+        }
     }
+    keep
 }
 
-pub(super) fn infer(inputs: &[Int], mut paths: Vec<ReturnPath>, mut facts: Vec<Fact>) -> Vec<Fact> {
+pub(super) fn infer(inputs: &[Int], mut paths: Vec<ReturnPath>, facts: Vec<Fact>) -> Vec<Fact> {
     // Base cases never assume candidates, so their proofs survive eliminations.
     paths.sort_by_key(|path| path.calls.len());
     let (base, steps) = paths.split_at(paths.partition_point(|path| path.calls.is_empty()));
-    for path in base {
-        path.retain_proved(inputs, &mut facts);
-    }
-    // Only the inductive steps can depend on a discarded hypothesis.
-    loop {
-        let before = facts.len();
-        for path in steps {
-            path.retain_proved(inputs, &mut facts);
-        }
-        if facts.len() == before {
-            return facts;
-        }
-    }
+    let initial = check_paths(inputs, base, &facts);
+    let candidates = facts
+        .into_iter()
+        .zip(initial)
+        .filter_map(|(fact, proved)| proved.then_some(fact))
+        .collect();
+    crate::proof::houdini::infer(
+        candidates,
+        verify_budget_expired,
+        |facts| check_paths(inputs, steps, facts),
+        |&proved| proved,
+    )
+    .map_or_else(Vec::new, |(proved, _)| proved)
 }

@@ -3,7 +3,6 @@
 
 mod ensures;
 mod houdini;
-pub(crate) mod traversal;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
@@ -166,7 +165,9 @@ pub(crate) fn infer(
             count - proved_count
         );
     }
-    (!proved.is_empty()).then(|| {
+    // Complete, deterministic replay justifies congruence even if no
+    // numeric template survives. Never cache a timed-out inference.
+    (!crate::limit::verify_budget_expired()).then(|| {
         let sort = Sort::int();
         let name = format!("recursive_{}_{ctfe}", id.index.as_u32());
         Summary {

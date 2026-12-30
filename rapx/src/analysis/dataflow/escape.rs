@@ -15,7 +15,7 @@ pub(crate) fn destination_flows_to_return(
     caller: DefId,
     destination: Option<Local>,
 ) -> bool {
-    destination_return_path(tcx, caller, destination).is_some()
+    !destination_return_paths(tcx, caller, destination).is_empty()
 }
 
 /// A field path through tuples, arrays and ADTs. The variant of a field is 0
@@ -24,17 +24,16 @@ pub(crate) type VariantFieldPath = Vec<(VariantIdx, FieldIdx)>;
 
 /// Where `destination` is stored in the return place: `[]` when it is returned
 /// as a whole, otherwise the fields that lead to it, such as element `i` of a
-/// tuple or the payload of `Some`. `None` when it does not flow to the return
-/// place.
-pub(crate) fn destination_return_path(
+/// tuple or the payload of `Some`. A view can occur in multiple fields.
+pub(crate) fn destination_return_paths(
     tcx: TyCtxt<'_>,
     caller: DefId,
     destination: Option<Local>,
-) -> Option<VariantFieldPath> {
-    let destination = destination?;
-    if destination.as_usize() == 0 {
-        return Some(Vec::new());
-    }
+) -> Vec<VariantFieldPath> {
+    let Some(destination) = destination else {
+        return Vec::new();
+    };
+    let mut returns = Vec::new();
     let body = tcx.optimized_mir(caller);
     // A temporary may have the return type but only control a branch.
     // Follow value flow to _0, including copies across out-of-order blocks.
@@ -43,40 +42,41 @@ pub(crate) fn destination_return_path(
     let mut next = 0;
     while let Some((local, path)) = views.get(next).cloned() {
         next += 1;
+        if local == rustc_middle::mir::RETURN_PLACE {
+            returns.push(path);
+            continue;
+        }
+        let mut enqueue = |view| {
+            if !views.contains(&view) {
+                views.push(view);
+            }
+        };
         for block in body.basic_blocks.iter() {
             let term = &block.rapx_terminator().kind;
-            let flows = block.statements.iter().filter_map(|statement| {
+            for statement in &block.statements {
                 let StatementKind::Assign(assign) = &statement.kind else {
-                    return None;
+                    continue;
                 };
                 let (target, rvalue) = assign.as_ref();
-                let mut target_path = field_path(target);
-                target_path.extend(view_path_in_rvalue(rvalue, local, &path)?);
-                Some((target.local, target_path))
-            });
+                for stored in view_paths_in_rvalue(rvalue, local, &path) {
+                    let mut target_path = field_path(target);
+                    target_path.extend(stored);
+                    enqueue((target.local, target_path));
+                }
+            }
             // Conservatively allow calls to forward views through pointers
             // and aggregates. A scalar observation cannot carry the borrow.
-            let call = match term {
-                TerminatorKind::Call {
-                    destination: out, ..
-                } if terminator_uses_any_local(term, |used| used == local)
-                    && !out.ty(&body.local_decls, tcx).ty.is_primitive() =>
-                {
-                    Some((out.local, field_path(out)))
-                }
-                _ => None,
-            };
-            for view in flows.chain(call) {
-                if view.0 == rustc_middle::mir::RETURN_PLACE {
-                    return Some(view.1);
-                }
-                if !views.contains(&view) {
-                    views.push(view);
-                }
+            if let TerminatorKind::Call {
+                destination: out, ..
+            } = term
+                && terminator_uses_any_local(term, |used| used == local)
+                && !out.ty(&body.local_decls, tcx).ty.is_primitive()
+            {
+                enqueue((out.local, field_path(out)));
             }
         }
     }
-    None
+    returns
 }
 
 /// The fields a place selects, up to its first dereference.
@@ -97,12 +97,12 @@ fn field_path(place: &Place<'_>) -> VariantFieldPath {
 }
 
 /// Where a view stored at `path` of `local` is stored in the value of `rvalue`.
-/// `None` when `rvalue` does not carry the view.
-fn view_path_in_rvalue(
+/// Collect every occurrence, including repeated operands of a tuple.
+fn view_paths_in_rvalue(
     rvalue: &Rvalue<'_>,
     local: Local,
     path: &[(VariantIdx, FieldIdx)],
-) -> Option<VariantFieldPath> {
+) -> Vec<VariantFieldPath> {
     // The part of `path` left below the fields `place` selects. A path may end
     // early, at the result of a call.
     let below = |place: &Place<'_>| {
@@ -118,24 +118,31 @@ fn view_path_in_rvalue(
         // Borrowing through a projection keeps the view.
         Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => below(place).map(|_| Vec::new()),
         Rvalue::Aggregate(kind, operands) => {
-            operands.iter_enumerated().find_map(|(field, operand)| {
-                let stored = loaded(operand_mir_place(operand)?)?;
-                let mut path = match **kind {
-                    // The data pointer and the pointer made from it.
-                    AggregateKind::RawPtr(..) => Vec::new(),
-                    AggregateKind::Adt(_, variant, _, _, union_field) => {
-                        vec![(variant, union_field.unwrap_or(field))]
-                    }
-                    _ => vec![(FIRST_VARIANT, field)],
-                };
-                path.extend(stored);
-                Some(path)
-            })
+            return operands
+                .iter_enumerated()
+                .filter_map(|(field, operand)| {
+                    let stored = operand_mir_place(operand).and_then(loaded)?;
+                    let mut path = match **kind {
+                        // The data pointer and the pointer made from it.
+                        AggregateKind::RawPtr(..) => Vec::new(),
+                        AggregateKind::Adt(_, variant, _, _, union_field) => {
+                            vec![(variant, union_field.unwrap_or(field))]
+                        }
+                        _ => vec![(FIRST_VARIANT, field)],
+                    };
+                    path.extend(stored);
+                    Some(path)
+                })
+                .collect();
         }
         // A cast yields a pointer, or other fields after a transmute.
-        Rvalue::Cast(_, operand, _) => loaded(operand_mir_place(operand)?).map(|_| Vec::new()),
-        Rvalue::Use(operand, ..) => loaded(operand_mir_place(operand)?),
+        Rvalue::Cast(_, operand, _) => operand_mir_place(operand)
+            .and_then(loaded)
+            .map(|_| Vec::new()),
+        Rvalue::Use(operand, ..) => operand_mir_place(operand).and_then(loaded),
         Rvalue::CopyForDeref(place) => loaded(place),
         _ => None,
     }
+    .into_iter()
+    .collect()
 }

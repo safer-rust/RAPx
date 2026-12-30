@@ -3,55 +3,46 @@
 
 use super::*;
 use crate::analysis::dataflow::loop_sensitivity::{ScalarBound, header_bounds};
-
-pub(super) const ENTRY: &str = "first entry";
-pub(super) const BACKEDGE: &str = "backedge";
+use crate::proof::houdini;
 
 impl<'tcx> LoopVerifier<'_, 'tcx> {
-    /// Speculative checks are kept out of the user's proof obligations.
-    /// If one hypothesis is dropped, recheck even the surviving facts:
-    /// their previous proofs could have depended on that hypothesis.
-    pub(super) fn prove_candidates(
-        &mut self,
-        mut facts: Vec<Property<'tcx>>,
-        mut check: impl FnMut(&mut Self, &[Property<'tcx>]),
-    ) -> Vec<Property<'tcx>> {
-        while !facts.is_empty() && !self.cache.budget.expired() {
-            let first = self.results.len();
-            check(self, &facts);
-            let mut checks = self.results.split_off(first);
-            if self.cache.budget.expired() {
-                break;
-            }
-            let previous = facts.len();
-            facts.retain(|fact| {
-                let mut entry = false;
-                let mut backedge = false;
-                for row in checks.iter().filter(|row| row.property == *fact) {
-                    if !row.result.is_proved() {
-                        return false;
-                    }
-                    match row.phase {
-                        ENTRY => entry = true,
-                        BACKEDGE => backedge = true,
-                        _ => return false,
-                    }
-                }
-                entry && backedge
-            });
-            if previous == facts.len() {
-                for row in &mut checks {
-                    row.phase = match row.phase {
-                        ENTRY => "inferred first entry",
-                        BACKEDGE => "inferred backedge",
-                        _ => return Vec::new(),
-                    };
-                }
-                self.results.extend(checks);
-                return facts;
-            }
+    pub(super) fn infer_links(&mut self, target: &LoopProofTarget) {
+        let Some(goals) = self.link_candidates(target.header) else {
+            return;
+        };
+        let incoming = self.entry_paths(target.header);
+        let budget = self.cache.budget;
+        // Private heap replay depends on the entire candidate set.
+        let proved = houdini::infer(
+            goals,
+            || budget.expired(),
+            |facts| self.pointer_checks(target, facts, incoming.as_deref()).0,
+            pointer::PointerCheck::proved,
+        );
+        if let Some((facts, checks)) = proved {
+            self.record_pointer_checks(target, &facts, checks, true);
         }
-        Vec::new()
+    }
+
+    fn bound_checks(
+        &mut self,
+        target: &LoopProofTarget,
+        paths: &[LoopProofPath<'tcx>],
+        goals: &[&Property<'tcx>],
+        head: Option<&LoopContractStep<'tcx>>,
+    ) -> Vec<PathEvidence> {
+        let mut checks: Vec<_> = goals.iter().map(|_| PathEvidence::default()).collect();
+        self.check_paths(
+            target,
+            PathOutput::Candidates(&mut checks),
+            Some(paths),
+            goals,
+            head,
+            &[],
+            Some(&[LoopProofPath::default()]),
+            true,
+        );
+        checks
     }
 
     pub(super) fn infer_bounds(
@@ -81,7 +72,6 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         }
         let incoming = self.plan_paths(incoming, &[], &FxHashSet::default());
         let iterations = self.plan_paths(iterations, &[], &FxHashSet::default());
-        let prefixes = [LoopProofPath::default()];
         let havoc: Vec<_> = self
             .graph
             .cfg
@@ -90,51 +80,57 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             .iter_enumerated()
             .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
             .collect();
-        let candidates = bounds.iter().map(|bound| bound.property()).collect();
-        let proved = self.prove_candidates(candidates, |verifier, facts| {
-            let goals: Vec<_> = facts.iter().collect();
-            let start = verifier.results.len();
-            verifier.check_paths(
-                target,
-                ENTRY,
-                Some(&incoming),
-                &goals,
-                None,
-                &[],
-                Some(&prefixes),
-                true,
-            );
-            let established = facts.iter().filter(|fact| {
-                verifier.results[start..]
-                    .iter()
-                    .filter(|row| row.property == **fact)
-                    .all(|row| row.result.is_proved())
-            });
-            let head = LoopContractStep {
-                target: target.clone(),
-                frame_entry: 0,
-                kind: LoopAnnotationKind::Invariant,
-                proved: false,
-                effect: LoopStepEffect::Facts {
-                    havoc: havoc.clone(),
-                    buffers: Vec::new(),
-                    facts: declared.iter().chain(established).cloned().collect(),
-                    range_start: None,
-                    valued_exits: Vec::new(),
-                },
-            };
-            verifier.check_paths(
-                target,
-                BACKEDGE,
-                Some(&iterations),
-                &goals,
-                Some(&head),
-                &[],
-                Some(&prefixes),
-                true,
-            );
-        });
-        bounds.retain(|bound| proved.contains(&bound.property()));
-        bounds
+        // Initiation has no hypotheses and only needs to be checked once.
+        let properties: Vec<_> = bounds.iter().map(ScalarBound::property).collect();
+        let goals: Vec<_> = properties.iter().collect();
+        let entries = self.bound_checks(target, &incoming, &goals, None);
+        let candidates = entries
+            .into_iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.proved())
+            .collect();
+        let budget = self.cache.budget;
+        let proved = houdini::infer(
+            candidates,
+            || budget.expired(),
+            |candidates| {
+                let goals: Vec<_> = candidates.iter().map(|(i, _)| &properties[*i]).collect();
+                let head = LoopContractStep {
+                    target: target.clone(),
+                    frame_entry: 0,
+                    kind: LoopAnnotationKind::Invariant,
+                    proved: false,
+                    effect: LoopStepEffect::Facts {
+                        havoc: havoc.clone(),
+                        buffers: Vec::new(),
+                        facts: declared
+                            .iter()
+                            .chain(goals.iter().copied())
+                            .cloned()
+                            .collect(),
+                        range_start: None,
+                        valued_exits: Vec::new(),
+                    },
+                };
+                self.bound_checks(target, &iterations, &goals, Some(&head))
+            },
+            PathEvidence::proved,
+        );
+        let Some((candidates, backedges)) = proved else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for ((i, entry), backedge) in candidates.into_iter().zip(backedges) {
+            for (phase, evidence) in [
+                ("inferred first entry", entry),
+                ("inferred backedge", backedge),
+            ] {
+                for (path, check) in evidence.0 {
+                    self.record(target, phase, path, &properties[i], check);
+                }
+            }
+            result.push(bounds[i].clone());
+        }
+        result
     }
 }

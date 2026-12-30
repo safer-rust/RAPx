@@ -22,17 +22,8 @@ fn linked_list_nonnull() {
     assert_function_result(&output, "LinkedList::<T>::from_vec", "SOUND");
     let from_vec = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
     assert_contain(from_vec, "exhausted, accumulator moved to return");
-    let destructor = "<LinkedList<T> as std::ops::Drop>::drop";
-    assert_function_result(&output, destructor, "SOUND");
-    let report = extract_block_after(&output, &format!("function: {destructor}"));
-    let proof = extract_block_after(report, "loop header bb1:");
-    assert_contain(proof, "first entry, backedge | SOUND:");
-    assert_contain(proof, "Typed | Proved");
-    assert_contain(report, "loop contract proof: SOUND");
-    assert_not_contain(report, "1, 2, 3, 4, 5, 6, 1");
-    assert_contain(report, "[hazard] Alias | Proved");
-    assert_contain(report, "Ptr2Ref | Proved");
-    assert_contain(report, "Owning | Proved");
+    // A generic payload's destructor may mutate the saved successor.
+    assert_function_result(&output, "<LinkedList<T> as std::ops::Drop>::drop", "UNKNOWN");
 }
 
 // ================ LinkedList RawPtr Sound ================
@@ -87,19 +78,11 @@ fn linked_list_rawptr() {
         "<LinkedList<T> as std::ops::Drop>::drop",
     ] {
         let report = extract_block_after(&output, &format!("function: {function}"));
-        assert_contain(report, "path [0, (1, 2, 4)] (loop induction at bb1)");
-        assert_contain(
-            report,
-            "any(Null(current), ...) | Proved",
-        );
-        assert_contain(report, "loop header bb1:");
-        assert_contain(report, "├── Acyclic | Proved");
-        assert_not_contain(report, "InverseLinks(current");
-        assert_eq!(report.matches("first entry, backedge | SOUND:").count(), 1);
-        assert_contain(report, "loop contract proof: SOUND");
-        assert_contain(report, "loop induction at");
+        // Acyclicity at entry cannot guarantee preservation across T::drop.
+        assert_contain(report, "loop contract proof: UNKNOWN");
+        assert_not_contain(report, "loop induction at");
     }
-    assert_function_result(&output, "<LinkedList<T> as std::ops::Drop>::drop", "SOUND");
+    assert_function_result(&output, "<LinkedList<T> as std::ops::Drop>::drop", "UNKNOWN");
 }
 
 #[test]

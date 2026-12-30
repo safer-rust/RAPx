@@ -138,8 +138,9 @@ pub(super) fn collect<'tcx>(
         let body = path.vm.frame_body();
         path.statements(body, bb)?;
         let vm = &mut path.vm;
-        let next = match &body.basic_blocks[bb].rapx_terminator().kind {
-            TerminatorKind::Goto { target, .. } => *target,
+        let terminator = &body.basic_blocks[bb].rapx_terminator().kind;
+        let next = match terminator {
+            TerminatorKind::Goto { target, .. } => Some(*target),
             TerminatorKind::SwitchInt { discr, targets } => {
                 let key = term(vm, discr)?;
                 if targets.all_targets().len() > budget {
@@ -154,7 +155,7 @@ pub(super) fn collect<'tcx>(
                     other.push(test.not());
                 }
                 path.vm.push_path_constraint(Bool::and(&other));
-                targets.otherwise()
+                Some(targets.otherwise())
             }
             TerminatorKind::Assert {
                 cond,
@@ -167,17 +168,20 @@ pub(super) fn collect<'tcx>(
                     return None;
                 }
                 vm.push_path_constraint(ok);
-                *target
+                Some(*target)
             }
-            TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                target: Some(target),
-                ..
-            } => {
+            TerminatorKind::Call { func, args, .. }
+            | TerminatorKind::TailCall { func, args, .. } => {
                 let (callee, _) = func.const_fn_def()?;
-                let dest = destination.as_local()?;
+                // A tail call inherits the enclosing return continuation.
+                let continuation = match terminator {
+                    TerminatorKind::Call {
+                        destination,
+                        target,
+                        ..
+                    } => Some((destination.as_local()?, (*target)?)),
+                    _ => None,
+                };
                 let args: Vec<_> = args
                     .iter()
                     .map(|arg| term(vm, &arg.node))
@@ -203,7 +207,9 @@ pub(super) fn collect<'tcx>(
                             typing_owner: callee,
                         }),
                     );
-                    path.callers.push((caller, dest, *target));
+                    if let Some((dest, target)) = continuation {
+                        path.callers.push((caller, dest, target));
+                    }
                     for (local, arg) in body.args_iter().zip(args) {
                         vm.set_local(local, VmValue::new(arg, ty));
                     }
@@ -223,29 +229,36 @@ pub(super) fn collect<'tcx>(
                     return None;
                 }
                 let result = vm.fresh_integer_input("induction_return", ty);
-                vm.set_local(dest, VmValue::new(result.clone(), ty));
-                path.calls.push((args, result));
-                *target
-            }
-            TerminatorKind::Return => {
-                let result = vm.local_value(RETURN_PLACE)?.z3_term.clone();
-                if let Some((caller, dest, target)) = path.callers.pop() {
-                    vm.path_state.current_frame = caller;
+                path.calls.push((args, result.clone()));
+                if let Some((dest, target)) = continuation {
                     vm.set_local(dest, VmValue::new(result, ty));
                     work.push((target, path));
                     continue;
                 }
-                returns.push(ReturnPath {
-                    result,
-                    conditions: path.vm.path_state.constraints.assertions,
-                    calls: path.calls,
-                    remainders: path.remainders,
-                });
-                continue;
+                vm.set_local(RETURN_PLACE, VmValue::new(result, ty));
+                None
             }
+            TerminatorKind::Return => None,
             _ => return None,
         };
-        work.push((next, path));
+        if let Some(next) = next {
+            work.push((next, path));
+            continue;
+        }
+        let vm = &mut path.vm;
+        let result = vm.local_value(RETURN_PLACE)?.z3_term.clone();
+        if let Some((caller, dest, target)) = path.callers.pop() {
+            vm.path_state.current_frame = caller;
+            vm.set_local(dest, VmValue::new(result, ty));
+            work.push((target, path));
+        } else {
+            returns.push(ReturnPath {
+                result,
+                conditions: path.vm.path_state.constraints.assertions,
+                calls: path.calls,
+                remainders: path.remainders,
+            });
+        }
     }
     (returns.iter().any(|p| p.calls.is_empty()) && returns.iter().any(|p| !p.calls.is_empty()))
         .then_some((inputs, returns))

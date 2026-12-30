@@ -572,7 +572,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                                 self.tcx,
                                 self.target.def_id,
                                 invariant,
-                            ) || proof::preserves_pointer_query(
+                            ) || crate::proof::segment::preserves_pointer_query(
                                 self.tcx,
                                 self.target.def_id,
                                 invariant,

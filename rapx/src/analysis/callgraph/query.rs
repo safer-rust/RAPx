@@ -73,7 +73,9 @@ pub(crate) fn has_static_cycle<'tcx>(
     while let Some(id) = work.pop() {
         let Some(body) = body_of(id) else { continue };
         for block in body.basic_blocks.iter() {
-            let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
+            let (TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. }) =
+                &block.rapx_terminator().kind
+            else {
                 continue;
             };
             let Some((callee, _)) = func.const_fn_def() else {

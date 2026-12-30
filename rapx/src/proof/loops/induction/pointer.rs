@@ -65,6 +65,18 @@ struct BackedgeReplay {
     max_backedges: Option<usize>,
 }
 
+pub(super) struct PointerCheck {
+    entry: CheckResult,
+    backedge: CheckResult,
+    reason: &'static str,
+}
+
+impl PointerCheck {
+    pub(super) fn proved(&self) -> bool {
+        self.entry.is_proved() && self.backedge.is_proved()
+    }
+}
+
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     /// Rebind simple input-field invariants either to a copied cursor or
     /// to the receiver of a loop-header call. All are conjectures until
@@ -87,7 +99,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 {
                     return None;
                 }
-                super::builder::link_target(tcx, body.local_decls[cursor].ty)?;
+                mir_utils::option_nonnull_target(tcx, body.local_decls[cursor].ty)?;
                 let mut inputs = body.basic_blocks.predecessors()[header]
                     .iter()
                     .flat_map(|&bb| &body.basic_blocks[bb].statements)
@@ -165,7 +177,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 p.base = PlaceBase::Local(cursor.as_usize());
                 p.projections.remove(0);
             } else {
-                super::builder::link_target(
+                mir_utils::option_nonnull_target(
                     tcx,
                     mir_utils::projected_field_ty(tcx, ty, &[index])?,
                 )?;
@@ -177,14 +189,32 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         (!goals.is_empty()).then_some(goals)
     }
 
-    pub(super) fn verify_pointer_invariants(
+    pub(super) fn record_pointer_checks(
+        &mut self,
+        target: &LoopProofTarget,
+        facts: &[Property<'tcx>],
+        checks: Vec<PointerCheck>,
+        inferred: bool,
+    ) {
+        let (entry, backedge) = if inferred {
+            ("inferred first entry", "inferred backedge")
+        } else {
+            ("first entry", "backedge")
+        };
+        for (fact, check) in facts.iter().zip(checks) {
+            self.record(target, entry, "incoming paths".into(), fact, check.entry);
+            self.record(target, backedge, check.reason.into(), fact, check.backedge);
+        }
+    }
+
+    pub(super) fn pointer_checks(
         &mut self,
         target: &LoopProofTarget,
         invariants: &[Property<'tcx>],
         incoming: Option<&[Vec<usize>]>,
-    ) -> (bool, Option<usize>) {
+    ) -> (Vec<PointerCheck>, Option<usize>) {
         if invariants.is_empty() {
-            return (true, None);
+            return (Vec::new(), None);
         }
         let query = QueryContext {
             caller: target.def_id,
@@ -266,7 +296,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             );
         }
         let mut unsupported = None;
-        let mut all_proved = true;
+        let mut checks = Vec::with_capacity(invariants.len());
         for (index, (property, result)) in invariants.iter().zip(entry).enumerate() {
             let copied_ownership = property.kind() == Some(PropertyKind::Owning)
                 && carried_entry_facts.contains(property)
@@ -315,35 +345,24 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     |replay| replay.results[index].clone(),
                 )
             };
-            all_proved &= result.is_proved() && backedge.is_proved();
-            self.record(
-                target,
-                super::candidates::ENTRY,
-                "incoming paths".into(),
-                property,
-                result,
-            );
-            self.record(
-                target,
-                super::candidates::BACKEDGE,
-                if copied_ownership && backedge.is_proved() {
-                    "ownership from entry contract"
-                } else if copied_field && backedge.is_proved() {
-                    "copied field invariant preserved to loop header"
-                } else if preserved_link_alignment && backedge.is_proved() {
-                    "receiver link alignment preserved by MIR effects"
-                } else if replayed.is_some() {
-                    "reachable backedges"
-                } else {
-                    "write footprint"
-                }
-                .into(),
-                property,
+            let reason = if copied_ownership && backedge.is_proved() {
+                "ownership from entry contract"
+            } else if copied_field && backedge.is_proved() {
+                "copied field invariant preserved to loop header"
+            } else if preserved_link_alignment && backedge.is_proved() {
+                "receiver link alignment preserved by MIR effects"
+            } else if replayed.is_some() {
+                "reachable backedges"
+            } else {
+                "write footprint"
+            };
+            checks.push(PointerCheck {
+                entry: result,
                 backedge,
-            );
+                reason,
+            });
         }
-        let max_backedges = replayed.and_then(|replay| replay.max_backedges);
-        (all_proved, max_backedges.filter(|_| all_proved))
+        (checks, replayed.and_then(|replay| replay.max_backedges))
     }
 
     pub(super) fn replay_loop_entries(
@@ -1031,7 +1050,7 @@ fn copied_field_invariant<'tcx>(
         return None;
     };
     let root = Local::from_usize(target.local_base()?);
-    let node = super::builder::link_target(tcx, body.local_decls[root].ty)?;
+    let node = mir_utils::option_nonnull_target(tcx, body.local_decls[root].ty)?;
     // Alias must be checked at use, not inherited from the field.
     if !super::is_link_fact(property, node) {
         return None;

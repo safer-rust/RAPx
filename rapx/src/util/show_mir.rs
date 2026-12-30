@@ -51,7 +51,7 @@ impl<'tcx> MirDisplay for TerminatorKind<'tcx> {
                     s += format!("Call: FnDid: {}", id.index.as_usize()).as_str()
                 }
             }
-            TerminatorKind::TailCall { .. } => todo!(),
+            TerminatorKind::TailCall { .. } => s += "TailCall",
         };
         s
     }

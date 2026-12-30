@@ -416,7 +416,7 @@ pub(super) fn bind_cursor<'tcx>(
         || super::attr::declaration_attrs(tcx, method)
             .iter()
             .any(super::attr::has_requirement)
-        || crate::analysis::recursive::traversal::infer(tcx, method).is_none()
+        || crate::vm::traversal::infer_visited(tcx, method).is_none()
     {
         return Err(format!(
             "expected a read-only traversal `{name}({ty}) -> bool`"
@@ -500,7 +500,7 @@ pub(super) fn bind_invariant<'tcx>(
         || super::attr::declaration_attrs(tcx, predicate)
             .iter()
             .any(super::attr::has_requirement)
-        || !(crate::vm::inline::pointer_query(tcx, predicate)
+        || !(crate::vm::traversal::pointer_query(tcx, predicate)
             || (crate::vm::method_cache::stable_contract_query(tcx, predicate)
                 && !rustc_data_structures::graph::is_cyclic(
                     &tcx.optimized_mir(predicate).basic_blocks,

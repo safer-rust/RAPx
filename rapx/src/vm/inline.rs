@@ -13,6 +13,7 @@ use z3::ast::{Ast, Bool, Int};
 use z3::{Params, SatResult, Solver};
 
 use super::query_context::QueryContext;
+use super::traversal::pointer_query;
 use super::{
     InstantiatedBody,
     state::{AllocId, MemoryContent, VmExecutor, VmValue},
@@ -21,9 +22,6 @@ use crate::compat::{FxHashMap, FxHashSet, Spanned};
 use crate::contract::{ContractExpr, RustPredicate};
 use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
 use crate::util::{mir_utils, resolve};
-
-mod pointer_query;
-pub(crate) use pointer_query::pointer_query;
 
 /// A state, the block that it runs next, the first statement to run there, and
 /// the visits of each block.
@@ -36,6 +34,7 @@ type InlineWorkItem<'tcx> = (
 
 enum InlineStep<'tcx> {
     Complete(bool),
+    TailReturns(Vec<VmExecutor<'tcx>>),
     Fork(Vec<InlineWorkItem<'tcx>>),
     Incomplete,
 }
@@ -732,7 +731,9 @@ impl<'tcx> VmExecutor<'tcx> {
             .filter(|id| before_inline.allocation_needs_write(*id))
             .collect();
         let may_recurse = self.frame_body().basic_blocks.iter().any(|block| {
-            let TerminatorKind::Call { func, .. } = &block.rapx_terminator().kind else {
+            let (TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. }) =
+                &block.rapx_terminator().kind
+            else {
                 return false;
             };
             resolve::resolve_callee_def_id(self.tcx, callee_def_id, func) == Some(callee_def_id)
@@ -902,8 +903,29 @@ impl<'tcx> VmExecutor<'tcx> {
         self.set_local(local, unknown);
     }
 
+    // TailCall writes directly to RETURN_PLACE. There is no successor block
+    // to collect the callee's primary or alternative return states.
+    fn inline_tail_returns(&mut self, term: &Terminator<'tcx>) -> Option<Vec<Self>> {
+        let viable = crate::vm::mir_rules::exec_terminator(self, term, None).continues();
+        let alternatives = std::mem::take(&mut self.path_state.inline.pending_states);
+        let mut returns = Vec::new();
+        for state in viable
+            .then(|| self.clone())
+            .into_iter()
+            .chain(alternatives.into_iter().map(|state| *state))
+        {
+            match state.inline_feasibility() {
+                SatResult::Sat => returns.push(state),
+                SatResult::Unknown => return None,
+                SatResult::Unsat => {}
+            }
+        }
+        Some(returns)
+    }
+
     fn inline_execute_body(&mut self, pre_uninit: &[AllocId]) -> Option<Vec<Self>> {
         match self.inline_execute_single() {
+            InlineStep::TailReturns(states) => Some(states),
             InlineStep::Complete(true) => Some(vec![self.clone()]),
             InlineStep::Complete(false) => Some(Vec::new()),
             InlineStep::Fork(pending) => self.inline_execute_branches(pre_uninit, pending),
@@ -952,6 +974,11 @@ impl<'tcx> VmExecutor<'tcx> {
             match &terminator.kind {
                 TerminatorKind::Goto { target, .. } => queue.push(*target),
                 TerminatorKind::Return => returned = true,
+                TerminatorKind::TailCall { .. } => {
+                    return self
+                        .inline_tail_returns(terminator)
+                        .map_or(InlineStep::Incomplete, InlineStep::TailReturns);
+                }
                 TerminatorKind::Assert { target, .. } => {
                     if crate::vm::mir_rules::exec_terminator(self, terminator, None).continues() {
                         queue.push(*target);
@@ -1088,6 +1115,9 @@ impl<'tcx> VmExecutor<'tcx> {
             let terminator = &bb_data.rapx_terminator();
             match &terminator.kind {
                 TerminatorKind::Goto { target, .. } => pending.push((state, *target, 0, visited)),
+                TerminatorKind::TailCall { .. } => {
+                    returns.extend(state.inline_tail_returns(terminator)?)
+                }
                 TerminatorKind::Return => match state.inline_feasibility() {
                     SatResult::Sat => returns.push(state),
                     SatResult::Unknown => return None,

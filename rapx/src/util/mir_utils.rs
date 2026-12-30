@@ -1235,14 +1235,13 @@ pub fn is_u8_array_or_slice(ty: Ty<'_>) -> bool {
     }
 }
 
-/// Whether a type transitively contains a reference.
-///
-/// This is a shallow check: it recurses only through `Adt` generic arguments,
-/// not through tuple elements or `Adt` fields. See [`type_contains_raw_ptr`]
-/// for a deeper check that also matches raw pointers.
+/// Inspect references in tuples, arrays and ADT type arguments without
+/// recursing into potentially recursive ADT definitions.
 pub fn type_contains_reference(ty: Ty<'_>) -> bool {
-    match ty.kind() {
+    match ty.kind_ref() {
         TyKind::Ref(..) => true,
+        TyKind::Tuple(fields) => fields.iter().any(type_contains_reference),
+        TyKind::Array(element, _) | TyKind::Slice(element) => type_contains_reference(*element),
         TyKind::Adt(_, substs) => substs.types().any(type_contains_reference),
         _ => false,
     }
@@ -1271,6 +1270,20 @@ pub fn type_contains_raw_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
                 .any(|field| type_contains_raw_ptr(tcx, field_ty(tcx, field, args)))
         }
         _ => false,
+    }
+}
+
+/// Track types that may carry aliases, including references and raw pointers.
+/// Scalar-only aggregates can be skipped even when they implement Drop.
+pub(crate) fn needs_alias_tracking<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    match ty.kind_ref() {
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => false,
+        TyKind::Array(element, _) => needs_alias_tracking(tcx, *element),
+        TyKind::Tuple(fields) => fields.iter().any(|ty| needs_alias_tracking(tcx, ty)),
+        TyKind::Adt(adt, args) => adt
+            .all_fields()
+            .any(|field| needs_alias_tracking(tcx, field_ty(tcx, field, args))),
+        _ => true,
     }
 }
 
@@ -1672,5 +1685,27 @@ fn rvalue_is_nonzero(rvalue: &Rvalue<'_>) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// Resolve the pointee of an `Option<NonNull<T>>` link.
+pub(crate) fn option_nonnull_target<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let TyKind::Adt(option, args) = ty.kind() else {
+        return None;
+    };
+    if !lang_api::matches(tcx, option.did(), LangItem::Option) {
+        return None;
+    }
+    let ptr = args.type_at(0);
+    type_ids::is_std_nonnull(ptr.ty_adt_def()?.did()).then_some(())?;
+    pointee_ty(ptr)
+}
+
+/// Field index of a direct dereference followed by one field projection.
+pub(crate) fn deref_field(place: &Place<'_>) -> Option<usize> {
+    use rustc_middle::mir::ProjectionElem;
+    match &place.projection[..] {
+        [ProjectionElem::Deref, ProjectionElem::Field(i, _)] => Some(i.as_usize()),
+        _ => None,
     }
 }

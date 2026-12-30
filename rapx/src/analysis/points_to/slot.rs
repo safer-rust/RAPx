@@ -1,3 +1,25 @@
+use rustc_middle::ty::{Ty, TyKind};
+
+/// Value categories used by the points-to graph.
+#[derive(PartialEq, Debug, Copy, Clone)]
+pub enum ValueKind {
+    Adt,
+    RawPtr,
+    Ref,
+    Tuple,
+}
+
+impl ValueKind {
+    pub(crate) fn of(ty: Ty<'_>) -> Self {
+        match ty.kind() {
+            TyKind::RawPtr(..) => Self::RawPtr,
+            TyKind::Ref(..) => Self::Ref,
+            TyKind::Tuple(..) => Self::Tuple,
+            _ => Self::Adt,
+        }
+    }
+}
+
 /// Identifies a memory slot: a local variable with optional field projections.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Slot {

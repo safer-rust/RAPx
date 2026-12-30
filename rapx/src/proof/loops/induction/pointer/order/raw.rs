@@ -64,19 +64,19 @@ pub(super) fn check_guard<'tcx>(
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     /// Rebind unary entry predicates to the cursor. Only a traversal of the
     /// saved field is closed under taking the suffix on the checked backedge.
-    /// A two-ended predicate excludes cycles but need not hold after release.
+    /// A segment can exclude cycles even when its other constraints do not hold on a suffix.
     pub(super) fn cursor_traversals(
         &self,
         source: &ContractPlace,
         cursor: Local,
         field: usize,
     ) -> (bool, Vec<Property<'tcx>>) {
-        use crate::analysis::recursive::traversal;
-        use crate::proof::loops::{bound_links, query_binding};
+        use crate::vm::traversal;
+        use crate::proof::segment::{bound_segment, query_binding};
         use rustc_middle::mir::VarDebugInfoContents;
 
         let tcx = self.graph.tcx();
-        let mut paired = false;
+        let mut segment_proves_acyclic = false;
         let mut facts = Vec::new();
         for fact in self.function_requires {
             if fact.contract_kind() != ContractKind::Precond {
@@ -85,13 +85,16 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let Some((method, places)) = query_binding(tcx, fact) else {
                 continue;
             };
-            if let Some(shape) = bound_links(tcx, method, &places) {
-                paired |= matches!(source.projections.as_slice(),
-                    [ContractProjection::Field { index }] if shape.ends[0] == *index && shape.edges[1] == field);
+            let visited = traversal::infer_visited(tcx, method);
+            if visited.is_none()
+                && let Some(shape) = bound_segment(tcx, method, &places)
+            {
+                segment_proves_acyclic |= matches!(source.projections.as_slice(),
+                    [ContractProjection::Field { index }] if shape.root == *index && shape.successor == field);
                 continue;
             }
             if !matches!(places.as_slice(), [root] if *root == source)
-                || !traversal::infer(tcx, method).is_some_and(|summary| {
+                || !visited.is_some_and(|summary| {
                     summary.on_null && !summary.on_repeat && summary.field == field
                 })
             {
@@ -110,7 +113,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
             facts.push(suffix);
         }
-        (paired, facts)
+        (segment_proves_acyclic, facts)
     }
 
     pub(super) fn cursor_invariant(

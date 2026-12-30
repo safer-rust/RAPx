@@ -120,6 +120,28 @@ fn resolve<'tcx>(
     Instance::try_resolve(tcx, env, callee, args).ok().flatten()
 }
 
+/// The compiler calls Box's own Drop implementation after moving the
+/// payload out. This only covers freeing global storage. Any payload drop
+/// or allocator callback must still pass its own effect check.
+pub(crate) fn global_box_deallocation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> bool {
+    let [arg] = args else { return false };
+    let ty = arg.node.ty(&body.local_decls, tcx);
+    resolve(
+        tcx,
+        typing_env_post_analysis(tcx, body.source.def_id()),
+        func,
+    )
+    .is_some_and(|inst| {
+        other_api::is_global_box_destructor(tcx, inst.def_id(), ty)
+            && other_api::uses_default_global_allocator(tcx)
+    })
+}
+
 pub(crate) fn instantiated_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,

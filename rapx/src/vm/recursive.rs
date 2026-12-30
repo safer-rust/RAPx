@@ -4,7 +4,9 @@ mod constants;
 mod replay;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{Body, Local, Operand, Statement, StatementKind};
+use rustc_middle::mir::{
+    Body, Local, Operand, START_BLOCK, Statement, StatementKind, TerminatorKind,
+};
 use rustc_middle::ty::{TyCtxt, TyKind};
 use std::{cell::RefCell, rc::Rc};
 use z3::{
@@ -14,12 +16,10 @@ use z3::{
 
 use super::{VmExecutor, value::VmValue};
 use crate::{
-    analysis::{
-        callgraph::has_static_cycle,
-        recursive::{self, ReturnPath, Summary},
-    },
-    compat::FxHashMap,
+    analysis::callgraph::has_static_cycle,
+    compat::{FxHashMap, MirTerminatorExt as _},
     limit::verify_budget_expired,
+    proof::recursive::{self, ReturnPath, Summary},
 };
 
 /// Cache both proved summaries and misses across paths in one Z3 session.
@@ -63,7 +63,8 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
         return None;
     }
     // Parameters must match the return type. Only temporaries may also
-    // hold comparisons or the result pair of checked arithmetic.
+    // hold comparisons, checked arithmetic pairs or a never-typed
+    // temporary emitted for an explicit tail call.
     let mut locals = body.local_decls.iter().skip(1);
     if !locals.by_ref().take(body.arg_count).all(|d| d.ty == ty) {
         return None;
@@ -72,6 +73,7 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
         .all(|d| {
             d.ty == ty
                 || d.ty == tcx.types.bool
+                || d.ty.is_never()
                 || matches!(d.ty.kind(), TyKind::Tuple(fields)
                 if fields.len() == 2 && fields[0] == ty && fields[1] == tcx.types.bool)
         })
@@ -134,6 +136,19 @@ impl<'tcx> VmExecutor<'tcx> {
 
     fn infer_recursive(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<Summary> {
         let body = scalar_body(tcx, id, ctfe)?;
+        // Inline an unconditional tail forwarder so its callee's proved
+        // postconditions are available even when both belong to one cycle.
+        if !ctfe
+            && matches!(
+                body.basic_blocks[START_BLOCK].rapx_terminator().kind,
+                TerminatorKind::TailCall { .. }
+            )
+        {
+            let (clauses, diagnostics) = crate::contract::attr::function_ensures(tcx, id);
+            if clauses.is_empty() && diagnostics.is_empty() {
+                return None;
+            }
+        }
         // Reuse validated MIR when replay follows an edge already visited
         // by the cycle search. Other branches are resolved lazily.
         let mut bodies = FxHashMap::default();

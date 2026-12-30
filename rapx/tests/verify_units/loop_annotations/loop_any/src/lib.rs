@@ -28,13 +28,14 @@ struct Link<T> {
     next: *mut Link<T>,
 }
 
+// Keep the test focused on disjunctions: dropping the payload must preserve the suffix.
 #[rapx::invariant::any(Null(head), (Align(head), ValidPtr(head), Typed(head), Owning(head)))]
-struct Chain<T> {
+struct Chain<T: Copy> {
     head: *mut Link<T>,
     len: usize,
 }
 
-impl<T> Chain<T> {
+impl<T: Copy> Chain<T> {
     fn push(&mut self, value: T) {
         let node = Box::into_raw(Box::new(Link {
             value,
@@ -81,7 +82,7 @@ impl<T> Chain<T> {
     }
 }
 
-impl<T> Drop for Chain<T> {
+impl<T: Copy> Drop for Chain<T> {
     #[rapx::verify]
     fn drop(&mut self) {
         let mut current = self.head;

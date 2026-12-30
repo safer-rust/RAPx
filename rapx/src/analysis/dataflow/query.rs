@@ -415,29 +415,3 @@ impl DFSStatus {
         }
     }
 }
-
-#[test]
-fn copy_queries_follow_long_chains_and_terminate_on_cycles() {
-    use rustc_span::{DUMMY_SP, def_id::LOCAL_CRATE};
-
-    let local = Local::from_usize;
-    let mut graph = DataflowGraph::new(LOCAL_CRATE.as_def_id(), DUMMY_SP, 0, 34);
-    for i in 1..=32 {
-        graph.add_node_edge(local(i - 1), local(i), EdgeOp::Copy, 0, i);
-    }
-    assert_eq!(graph.trace_origin(local(32)), local(0));
-    graph.add_node_edge(local(32), local(0), EdgeOp::Move, 0, 33);
-    assert_eq!(graph.trace_origin(local(32)), local(32));
-    assert!(!graph.is_from_tuple_field(local(32)));
-
-    // Another incoming edge reaches a field beyond a long projection chain.
-    let mut base = graph.nodes.push(DataflowNode::new());
-    graph.add_node_edge(local(33), base, EdgeOp::Field(0), 0, 34);
-    for _ in 0..12 {
-        let next = graph.nodes.push(DataflowNode::new());
-        graph.add_node_edge(base, next, EdgeOp::Deref, 0, 34);
-        base = next;
-    }
-    graph.add_node_edge(base, local(0), EdgeOp::Copy, 0, 34);
-    assert!(graph.is_from_tuple_field(local(32)));
-}

@@ -1,15 +1,13 @@
 use super::{AliasGraph, FnAliasMap, summary};
-use crate::analysis::{
-    points_to::{
-        SlotId,
-        slot::{AbstractLoc, Slot},
-    },
-    value_kind::{is_not_drop, kind},
+use crate::analysis::points_to::{
+    SlotId,
+    slot::{AbstractLoc, Slot, ValueKind},
 };
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::def_ids::lang_api::{is_call_mut, is_clone};
+use crate::util::mir_utils::needs_alias_tracking;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
     AggregateKind, BasicBlock, Operand, Place, ProjectionElem, Rvalue, StatementKind,
@@ -90,7 +88,7 @@ impl<'tcx> AliasGraph<'tcx> {
         let ty = place.ty(&body.local_decls, tcx).ty;
         let idx = self.pts_graph.ensure_slot(
             Slot::from_mir_place_with_deref(place),
-            !is_not_drop(tcx, ty),
+            needs_alias_tracking(tcx, ty),
         )?;
         if !self.pts_graph.is_tracked(idx) {
             return None;
@@ -108,9 +106,9 @@ impl<'tcx> AliasGraph<'tcx> {
                 slot.fields.push(field.as_usize());
                 if let Some(idx) = self
                     .pts_graph
-                    .ensure_slot(slot.clone(), !is_not_drop(tcx, ty))
+                    .ensure_slot(slot.clone(), needs_alias_tracking(tcx, ty))
                 {
-                    self.pts_graph.set_slot_kind(idx, kind(ty));
+                    self.pts_graph.set_slot_kind(idx, ValueKind::of(ty));
                 }
             }
         }

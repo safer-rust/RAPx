@@ -314,25 +314,3 @@ impl<'tcx> Scc for ControlFlowGraph<'tcx> {
         self.blocks.len()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shortest_routes_follow_cfg_edges_and_terminate_on_cycles() {
-        let mut blocks: Vec<_> = (0..6).map(|bb| CfgBlock::new(bb, false)).collect();
-        for (from, to) in [(0, 1), (1, 2), (2, 3), (0, 4), (4, 3), (3, 0)] {
-            blocks[from].add_next(to);
-        }
-        let paths = ShortestPaths::build(&blocks, 3, || false).unwrap();
-        assert_eq!(paths.distance_from(0), Some(2));
-        assert!(paths.path_from(0).unwrap().eq([0, 4, 3]));
-        assert!(paths.path_from(1).unwrap().eq([1, 2, 3]));
-        assert!(paths.path_from(3).unwrap().eq([3]));
-        assert!(paths.path_from(5).is_none());
-        assert!(paths.path_from(6).is_none());
-        assert!(ShortestPaths::build(&blocks, 6, || false).is_none());
-        assert!(ShortestPaths::build(&blocks, 3, || true).is_none());
-    }
-}

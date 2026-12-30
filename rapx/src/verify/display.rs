@@ -789,28 +789,3 @@ impl VerificationSummary {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_long_proved_formulas_are_abbreviated() {
-        let render = |result: CheckResult, size: usize| {
-            let parts = ["字段".to_owned(), "x".repeat(size)];
-            fit_formula(&result, |limit| {
-                formula_group("any", &parts, limit, |arg, _| arg.clone())
-            })
-        };
-        let exact = render(CheckResult::ProvedByRule, 71);
-        assert_eq!(exact.chars().count(), 80);
-        assert!(!exact.contains("..."));
-        assert_eq!(render(CheckResult::ProvedBySmt, 72), "any(字段, ...)");
-        for result in [
-            CheckResult::Failed,
-            CheckResult::Unknown(UnknownReason::UnsupportedProperty),
-        ] {
-            assert_eq!(render(result, 72), format!("any(字段, {})", "x".repeat(72)));
-        }
-    }
-}

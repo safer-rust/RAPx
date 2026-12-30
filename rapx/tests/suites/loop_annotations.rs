@@ -94,7 +94,7 @@ fn loop_invariant_alternatives() {
     let report = extract_block_after(&output, &format!("function: {drop_fn}"));
     assert_contain(report, "loop induction at");
     for method in ["changed_cursor", "excessive_extent"] {
-        let report = extract_block_after(&output, &format!("function: Chain::<T>::{method}"));
+        let report = extract_block_after(&output, &format!("function: Chain::<T: Copy>::{method}"));
         assert_contain(report, "any(Null(current)");
         assert_not_contain(report, "loop induction at");
         assert_not_contain(report, "loop contract proof: SOUND");

@@ -216,7 +216,13 @@ impl PropertyChecker {
         // owner whose buffer aliases `alloc_id` means a second owner will drop the
         // same allocation — a double free. The reconstructed owner (the call's
         // destination) is not a violation, so exclude it.
-        let dest_local = query.destination;
+        // A return invariant checks the value in _0 itself, just as a call
+        // contract checks the newly constructed owner in its destination.
+        let dest_local = query.destination.or_else(|| {
+            target_place
+                .filter(|p| p.base == crate::contract::PlaceBase::Return)
+                .map(|_| rustc_middle::mir::RETURN_PLACE)
+        });
         let live = crate::analysis::dataflow::liveness::live_locals_at(
             vm_state.tcx,
             query.caller,

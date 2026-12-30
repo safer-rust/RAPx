@@ -4,10 +4,11 @@
 
 mod raw;
 
-use super::super::{builder, field_bound, is_link_fact, link_payload_field};
+use super::super::{is_link_fact, link_payload_field};
 use super::*;
 use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
 use crate::compat::FxHashMap;
+use crate::{analysis::dataflow::mir_effects::global_box_deallocation, proof::segment::insert};
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::{AggregateKind, START_BLOCK};
 use rustc_middle::ty::GenericArgKind;
@@ -32,7 +33,7 @@ fn successor_survives_release<'tcx>(
     let TyKind::Adt(container, args) = owner.kind() else {
         return None;
     };
-    let TyKind::Adt(adt, object_args) = object.kind() else {
+    let TyKind::Adt(adt, _) = object.kind() else {
         return None;
     };
     let raw = mir_utils::projected_field_ty(tcx, object, &[field])?.is_raw_ptr();
@@ -40,17 +41,15 @@ fn successor_survives_release<'tcx>(
         if raw {
             matches!(&ty.kind(), TyKind::RawPtr(t, Mutability::Mut) if *t == object)
         } else {
-            builder::link_target(tcx, ty) == Some(object)
+            mir_utils::option_nonnull_target(tcx, ty) == Some(object)
         }
     };
     if !container.is_struct()
         || !adt.is_struct()
         || budget.expired()
-        || adt.has_dtor(tcx)
-        || adt.non_enum_variant().fields.iter().any(|f| {
-            let ty = mir_utils::field_ty(tcx, f, object_args);
-            !matches!(ty.kind(), TyKind::Param(_)) && !link(ty)
-        })
+        // Drop glue can mutate the saved suffix through a field's destructor
+        // even when the node itself has no Drop impl.
+        || !drop_preserves_other_storage(tcx, typing_env_post_analysis(tcx, graph.def_id()), object)
         || !other_api::uses_default_global_allocator(tcx)
     {
         return None;
@@ -112,8 +111,8 @@ fn successor_survives_release<'tcx>(
         // Read-only queries cannot install links or export node addresses.
         if raw
             && matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn)
-            && (crate::vm::inline::pointer_query(tcx, did)
-                || crate::analysis::recursive::traversal::infer(tcx, tcx.parent(did))
+            && (crate::vm::traversal::pointer_query(tcx, did)
+                || crate::vm::traversal::infer_visited(tcx, tcx.parent(did))
                     .is_some_and(|query| query.helper == Some(did)))
         {
             continue;
@@ -144,12 +143,12 @@ fn successor_survives_release<'tcx>(
             }
             continue;
         }
-        builder::only_inserts(
+        insert::only_inserts(
             tcx,
             body,
             owner,
             &endpoints,
-            builder::LinkRule::Terminal(field),
+            insert::LinkRule::Terminal(field),
             raw,
             limit,
             budget,
@@ -181,7 +180,7 @@ fn only_clears<'tcx>(
                     let ty = dst.ty(&body.local_decls, tcx).ty;
                     if ty == object
                         || matches!(rv, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p)
-                        if builder::link_target(tcx, p.ty(&body.local_decls,tcx).ty).is_some()
+                        if mir_utils::option_nonnull_target(tcx, p.ty(&body.local_decls,tcx).ty).is_some()
                         || (raw && p.ty(&body.local_decls,tcx).ty.is_raw_ptr()))
                     {
                         return false;
@@ -189,7 +188,7 @@ fn only_clears<'tcx>(
                     if dst.is_indirect() {
                         continue;
                     }
-                    if builder::link_target(tcx, ty).is_some() {
+                    if mir_utils::option_nonnull_target(tcx, ty).is_some() {
                         match rv {
                             Rvalue::Aggregate(kind, ops)
                                 if dst.as_local().is_some()
@@ -246,7 +245,7 @@ fn only_clears<'tcx>(
                     || crate::analysis::dataflow::mir_effects::call_reborrows_without_writing(
                         tcx, did, func, args, false,
                     )
-                    || field_bound::global_box_deallocation(tcx, body, func, args)
+                    || global_box_deallocation(tcx, body, func, args)
                 {
                     continue;
                 }
@@ -347,7 +346,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             }
             mir_utils::pointee_ty(ty)?
         } else {
-            builder::link_target(tcx, ty)?
+            mir_utils::option_nonnull_target(tcx, ty)?
         };
         let paths = self.iteration_paths(header, &[], None)?;
         let [path] = paths.as_slice() else {
@@ -500,8 +499,9 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             // We checked that the only backedge saves exactly this field,
             // frees the old cursor and never writes to any remaining node.
             // Thus the new traversal is a suffix of the distinct entry chain.
-            let (paired, traversals) = self.cursor_traversals(&source, cursor, field);
-            acyclic = paired || !traversals.is_empty();
+            let (segment_proves_acyclic, traversals) =
+                self.cursor_traversals(&source, cursor, field);
+            acyclic = segment_proves_acyclic || !traversals.is_empty();
             let matches = |goal: &Property<'tcx>, fact: &Property<'tcx>| {
                 goal.kind() == fact.kind() && goal.args() == fact.args()
             };

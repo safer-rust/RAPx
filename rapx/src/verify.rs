@@ -699,6 +699,11 @@ impl<'tcx> VerifyDriver<'tcx> {
     /// level. Earlier rounds use fewer loop unrollings; later rounds incrementally
     /// add deeper paths.
     pub(crate) fn run_with_jobs(&mut self, jobs: usize) {
+        let cache = crate::vm::traversal::Cache::default();
+        cache.enter(|| self.verify_with_cache(jobs, &cache));
+    }
+
+    fn verify_with_cache(&mut self, jobs: usize, cache: &crate::vm::traversal::Cache) {
         let dashboard = Dashboard::start("verify", self.tcx);
         rap_debug!("[rapx::verify] Collecting verification targets");
         let mut collector = VerifyProgress::run("target collection", None, |_| {
@@ -738,19 +743,21 @@ impl<'tcx> VerifyDriver<'tcx> {
                 .collect()
         } else {
             crate::analysis::map_targets(jobs, groups, |(index, (def_id, targets))| {
-                let config = Rc::new(config.clone());
-                let mut collector = VerifyTargetCollector::new(tcx, Rc::clone(&config));
-                let driver = VerifyDriver::new(tcx, config);
-                (
-                    def_id,
-                    driver.verify_function_group(
+                cache.enter(|| {
+                    let config = Rc::new(config.clone());
+                    let mut collector = VerifyTargetCollector::new(tcx, Rc::clone(&config));
+                    let driver = VerifyDriver::new(tcx, config);
+                    (
                         def_id,
-                        targets,
-                        index + 1,
-                        &mut collector,
-                        target_count,
-                    ),
-                )
+                        driver.verify_function_group(
+                            def_id,
+                            targets,
+                            index + 1,
+                            &mut collector,
+                            target_count,
+                        ),
+                    )
+                })
             })
             .into_iter()
             .collect()

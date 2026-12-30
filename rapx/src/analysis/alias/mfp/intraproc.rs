@@ -17,7 +17,6 @@ use std::rc::Rc;
 
 use super::super::{FnAliasMap, FnAliasPairs};
 use super::transfer;
-use crate::analysis::value_kind::is_not_drop;
 
 /// Apply a function summary to the current state
 fn apply_function_summary<'tcx>(
@@ -172,7 +171,7 @@ pub struct PlaceInfo {
     place_to_index: FxHashMap<PlaceId, usize>,
     /// Mapping from index to PlaceId
     index_to_place: Vec<PlaceId>,
-    /// Whether each place may need drop
+    /// Whether alias analysis tracks this place
     may_drop: Vec<bool>,
     /// Whether each place needs drop
     need_drop: Vec<bool>,
@@ -190,10 +189,10 @@ impl<'tcx> PlaceInfo {
         for (local, local_decl) in body.local_decls.iter_enumerated() {
             let ty = local_decl.ty;
             let need_drop = ty.needs_drop(tcx, ty_env);
-            let may_drop = !is_not_drop(tcx, ty);
+            let tracked = mir_utils::needs_alias_tracking(tcx, ty);
 
             let place_id = PlaceId::Local(local.as_usize());
-            info.register_place(place_id.clone(), may_drop, need_drop);
+            info.register_place(place_id.clone(), tracked, need_drop);
 
             // Create fields for this type recursively
             info.create_fields_for_type(tcx, ty, place_id, 0, 0, ty_env);
@@ -249,22 +248,10 @@ impl<'tcx> PlaceInfo {
                     let field_ty = mir_utils::field_ty(tcx, field, substs);
                     let field_place = base_place.project_field(field_idx);
 
-                    // Check if field may/need drop
-                    // Use the ty_env from the function context to avoid param-env mismatch
+                    // Even scalar fields behind a pointer can alias other memory.
+                    let tracked = deref_depth > 0 || mir_utils::needs_alias_tracking(tcx, field_ty);
                     let need_drop = field_ty.needs_drop(tcx, ty_env);
-
-                    // Special handling: when deref_depth > 0, we are creating fields for
-                    // a type accessed through a reference/pointer (e.g., (*_1).0 where _1 is &T).
-                    // In this case, even if the field type itself doesn't need drop (e.g., i32),
-                    // we should still track it for alias analysis because it represents memory
-                    // accessed through a reference.
-                    let may_drop = if deref_depth > 0 {
-                        true
-                    } else {
-                        !is_not_drop(tcx, field_ty)
-                    };
-
-                    self.register_place(field_place.clone(), may_drop, need_drop);
+                    self.register_place(field_place.clone(), tracked, need_drop);
 
                     // Recursively create nested fields
                     self.create_fields_for_type(
@@ -282,22 +269,10 @@ impl<'tcx> PlaceInfo {
                 for (field_idx, field_ty) in fields.iter().enumerate() {
                     let field_place = base_place.project_field(field_idx);
 
-                    // For tuples, we conservatively check drop requirements
-                    // Note: Tuple fields don't have a specific DefId, so we use a simpler check
-
-                    // Special handling: when deref_depth > 0, we are creating fields for
-                    // a type accessed through a reference/pointer. Even if the field type
-                    // doesn't need drop, we should track it for alias analysis.
-                    let may_drop = if deref_depth > 0 {
-                        true
-                    } else {
-                        !is_not_drop(tcx, field_ty)
-                    };
-
-                    // For need_drop, use the ty_env from the function context
+                    // Even scalar fields behind a pointer can alias other memory.
+                    let tracked = deref_depth > 0 || mir_utils::needs_alias_tracking(tcx, field_ty);
                     let need_drop = field_ty.needs_drop(tcx, ty_env);
-
-                    self.register_place(field_place.clone(), may_drop, need_drop);
+                    self.register_place(field_place.clone(), tracked, need_drop);
 
                     // Recursively create nested fields
                     self.create_fields_for_type(
@@ -341,7 +316,7 @@ impl<'tcx> PlaceInfo {
         self.index_to_place.get(idx)
     }
 
-    /// Check if a place may drop
+    /// Whether this place participates in alias analysis.
     pub fn may_drop(&self, idx: usize) -> bool {
         self.may_drop.get(idx).copied().unwrap_or(false)
     }

@@ -4,10 +4,8 @@ use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 
-use crate::analysis::value_kind::{is_not_drop, kind};
-
 use super::PtsGraph;
-use super::slot::Slot;
+use super::slot::{Slot, ValueKind};
 
 use crate::limit::{MAX_DEREF_DEPTH, MAX_FIELD_DEPTH};
 
@@ -19,13 +17,13 @@ pub fn from_body<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> PtsGraph {
 
     for (local, local_decl) in body.local_decls.iter_enumerated() {
         let ty = local_decl.ty;
-        let tracked = !is_not_drop(tcx, ty);
+        let tracked = mir_utils::needs_alias_tracking(tcx, ty);
 
         let slot = Slot::new(local.as_usize());
         let Some(slot_idx) = graph.ensure_slot(slot.clone(), tracked) else {
             break;
         };
-        graph.set_slot_kind(slot_idx, kind(ty));
+        graph.set_slot_kind(slot_idx, ValueKind::of(ty));
 
         register_field_slots(tcx, ty, &slot, &mut graph, 0, 0);
     }
@@ -62,11 +60,11 @@ fn register_field_slots<'tcx>(
             for (field_idx, field) in adt_def.all_fields().enumerate() {
                 let field_slot = base_slot.project(field_idx);
                 let field_ty = mir_utils::field_ty(tcx, field, substs);
-                let tracked = deref_depth > 0 || !is_not_drop(tcx, field_ty);
+                let tracked = deref_depth > 0 || mir_utils::needs_alias_tracking(tcx, field_ty);
                 let Some(field_idx_global) = graph.ensure_slot(field_slot.clone(), tracked) else {
                     break;
                 };
-                graph.set_slot_kind(field_idx_global, kind(field_ty));
+                graph.set_slot_kind(field_idx_global, ValueKind::of(field_ty));
                 register_field_slots(
                     tcx,
                     field_ty,
@@ -80,11 +78,11 @@ fn register_field_slots<'tcx>(
         ty::Tuple(fields) => {
             for (field_idx, field_ty) in fields.iter().enumerate() {
                 let field_slot = base_slot.project(field_idx);
-                let tracked = deref_depth > 0 || !is_not_drop(tcx, field_ty);
+                let tracked = deref_depth > 0 || mir_utils::needs_alias_tracking(tcx, field_ty);
                 let Some(field_idx_global) = graph.ensure_slot(field_slot.clone(), tracked) else {
                     break;
                 };
-                graph.set_slot_kind(field_idx_global, kind(field_ty));
+                graph.set_slot_kind(field_idx_global, ValueKind::of(field_ty));
                 register_field_slots(
                     tcx,
                     field_ty,

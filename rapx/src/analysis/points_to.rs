@@ -1,7 +1,7 @@
 //! Points-to and value-flow graph for path-sensitive alias analysis.
 //!
 //! [`builder::from_body`] registers slots for MIR locals and their fields.
-//! [`PtsGraph::pts`] follows value-flow edges to collect pointees.
+//! [`PtsGraph::pts`] returns the pointees of the current value.
 //! [`PtsGraph::may_alias`] also checks the alias partition and alternative
 //! sources of call results.
 
@@ -15,9 +15,8 @@ pub mod slot;
 use rustc_index::{Idx, IndexSlice, IndexVec};
 use std::sync::Arc;
 
-use self::slot::{AbstractLoc, Slot};
+use self::slot::{AbstractLoc, Slot, ValueKind};
 
-use crate::analysis::value_kind::ValueKind;
 use crate::compat::{FxHashMap, FxHashSet};
 use crate::limit::MAX_VALUES_PER_PATH;
 use crate::util::def_use::{PlaceBaseKey, PlaceKey};
@@ -55,12 +54,11 @@ pub struct PtsGraph {
     table: Arc<SlotTable>,
     /// Direct abstract locations that each slot may point to.
     points_to: IndexVec<SlotId, FxHashSet<AbstractLoc>>,
-    /// Most recent copy, move or cast source for each destination slot.
-    value_flow: IndexVec<SlotId, Option<SlotId>>,
-    /// Union-find parent of each slot in its alias class. A root is its own parent.
-    alias_parent: IndexVec<SlotId, SlotId>,
+    /// Slots can change values. Copies and may-hold edges keep their old class.
+    classes: IndexVec<SlotId, usize>,
+    alias_parent: Vec<usize>,
     /// Pairs of a holder and a possible source class, kept separate from equivalence.
-    may_hold: FxHashSet<(SlotId, SlotId)>,
+    may_hold: FxHashSet<(usize, usize)>,
 }
 
 impl PtsGraph {
@@ -105,8 +103,8 @@ impl PtsGraph {
         table.slot_kind.push(ValueKind::Adt);
 
         self.points_to.push(FxHashSet::default());
-        self.value_flow.push(None);
-        self.alias_parent.push(idx);
+        let class = self.fresh_class();
+        self.classes.push(class);
         Some(idx)
     }
 
@@ -133,10 +131,6 @@ impl PtsGraph {
         matches!(self.slot_kind(idx), ValueKind::RawPtr | ValueKind::Ref)
     }
 
-    pub fn slot_is_ref_count(&self, idx: SlotId) -> bool {
-        matches!(self.slot_kind(idx), ValueKind::SpecialPtr)
-    }
-
     // ── Value-flow updates ─────────────────────────────────────────
 
     /// Return the direct pointee targets for a slot (non-transitive).
@@ -147,7 +141,7 @@ impl PtsGraph {
     /// Record that `dest` points to `target`.
     /// Strong update: clears old points-to info for `dest`.
     pub fn assign_pointee(&mut self, dest_idx: SlotId, target: AbstractLoc) {
-        self.points_to[dest_idx].clear();
+        self.reset_partition(dest_idx);
         self.points_to[dest_idx].insert(target);
     }
 
@@ -157,10 +151,7 @@ impl PtsGraph {
     /// - Put `dest` into `src`'s alias partition
     /// - Also propagate to field slots.
     pub fn assign_value(&mut self, dest_idx: SlotId, src_idx: SlotId) {
-        self.value_flow[dest_idx] = Some(src_idx);
-
-        // ── Alias partition: strong update ──
-        self.alias_move_to_partition(dest_idx, src_idx);
+        self.copy_slot(dest_idx, src_idx);
 
         // ── Field-level propagation ──
         if dest_idx.index() < self.table.slots.len() && src_idx.index() < self.table.slots.len() {
@@ -192,8 +183,7 @@ impl PtsGraph {
                 }
             }
             for (dest_cand, src_field_idx) in field_pairs {
-                self.value_flow[dest_cand] = Some(src_field_idx);
-                self.alias_move_to_partition(dest_cand, src_field_idx);
+                self.copy_slot(dest_cand, src_field_idx);
             }
         }
     }
@@ -231,9 +221,7 @@ impl PtsGraph {
         let fb = self.father_of(b_idx);
         let ra = fa.unwrap_or(a_idx);
         let rb = fb.unwrap_or(b_idx);
-        if self.alias_find(ra) != self.alias_find(rb) {
-            self.alias_union(ra, rb);
-        }
+        self.alias_union(ra, rb);
     }
 
     fn father_of(&self, idx: SlotId) -> Option<SlotId> {
@@ -256,10 +244,12 @@ impl PtsGraph {
         }
         let held_pts: Vec<_> = self.points_to[held].iter().cloned().collect();
         self.points_to[holder].extend(held_pts);
-        self.may_hold.insert((holder, self.alias_find(held)));
+        self.may_hold
+            .insert((self.alias_find(holder), self.alias_find(held)));
         let father_holder = self.father_of(holder).unwrap_or(holder);
         let father_held = self.alias_find(self.father_of(held).unwrap_or(held));
-        self.may_hold.insert((father_holder, father_held));
+        self.may_hold
+            .insert((self.alias_find(father_holder), father_held));
     }
 
     /// Conservative merge for unknown-function calls: all pointer-typed
@@ -280,23 +270,13 @@ impl PtsGraph {
 
     // ── Queries ────────────────────────────────────────────────────
 
-    /// Collect non-null pointees along the source chain, stopping at a cycle.
-    pub fn pts(&self, start_idx: SlotId) -> FxHashSet<AbstractLoc> {
-        let mut result = FxHashSet::default();
-        let mut visited = FxHashSet::default();
-        let mut current = Some(start_idx);
-        while let Some(idx) = current {
-            if !visited.insert(idx) {
-                break;
-            }
-            for loc in &self.points_to[idx] {
-                if !matches!(loc, AbstractLoc::Null) {
-                    result.insert(loc.clone());
-                }
-            }
-            current = self.value_flow[idx];
-        }
-        result
+    /// Return non-null pointees captured when this value was assigned.
+    pub fn pts(&self, idx: SlotId) -> FxHashSet<AbstractLoc> {
+        self.points_to[idx]
+            .iter()
+            .filter(|loc| !matches!(loc, AbstractLoc::Null))
+            .cloned()
+            .collect()
     }
 
     /// Check for equivalent values, a shared possible source or a common pointee.
@@ -326,12 +306,17 @@ impl PtsGraph {
 
     // ── Alias partition (Union-Find for value-equivalence) ──────────
 
-    /// Find the representative of `idx`'s alias partition.
-    fn alias_find(&self, idx: SlotId) -> SlotId {
-        if idx.index() >= self.alias_parent.len() {
-            return idx;
-        }
-        let mut cur = idx;
+    fn fresh_class(&mut self) -> usize {
+        let id = self.alias_parent.len();
+        self.alias_parent.push(id);
+        id
+    }
+
+    fn alias_find(&self, slot: SlotId) -> usize {
+        self.class_root(self.classes[slot])
+    }
+
+    fn class_root(&self, mut cur: usize) -> usize {
         while self.alias_parent[cur] != cur {
             cur = self.alias_parent[cur];
         }
@@ -348,14 +333,14 @@ impl PtsGraph {
     }
 
     /// Partitions whose value `idx` may hold, following `may_hold` edges.
-    fn held_partitions(&self, idx: SlotId) -> FxHashSet<SlotId> {
+    fn held_partitions(&self, idx: SlotId) -> FxHashSet<usize> {
         let mut roots = FxHashSet::default();
         roots.insert(self.alias_find(idx));
         let mut changed = true;
         while changed {
             changed = false;
             for &(holder, held) in &self.may_hold {
-                if roots.contains(&self.alias_find(holder)) && roots.insert(self.alias_find(held)) {
+                if roots.contains(&self.class_root(holder)) && roots.insert(self.class_root(held)) {
                     changed = true;
                 }
             }
@@ -363,52 +348,21 @@ impl PtsGraph {
         roots
     }
 
-    /// Move `slot_idx` from its current partition to `target_idx`'s partition.
-    /// This implements the strong-update semantics of MoP's `assign_alias`:
-    /// the moved slot leaves its old partition behind.
-    fn alias_move_to_partition(&mut self, slot_idx: SlotId, target_idx: SlotId) {
-        if slot_idx.index() >= self.alias_parent.len() {
+    fn copy_slot(&mut self, dest: SlotId, src: SlotId) {
+        if dest == src {
             return;
         }
-        let target_root = self.alias_find(target_idx);
-        // Keep aliases of the old pointee separate when a write replaces it.
-        if self.table.slots[slot_idx]
-            .fields
-            .contains(&slot::DEREF_PROJECTION)
-            && self.alias_find(slot_idx) != target_root
-        {
-            let old_root = self.alias_find(slot_idx);
-            let others: Vec<_> = self
-                .alias_parent
-                .indices()
-                .filter(|&idx| idx != slot_idx && self.alias_find(idx) == old_root)
-                .collect();
-            if let Some(&new_root) = others.first() {
-                self.alias_parent[new_root] = new_root;
-                for &idx in others.iter().skip(1) {
-                    self.alias_parent[idx] = new_root;
-                }
-            }
-        }
-        self.alias_parent[slot_idx] = target_root;
-        self.may_hold.retain(|&(holder, _)| holder != slot_idx);
+        // A copy retains its value even when the source is later overwritten.
+        self.points_to[dest] = self.points_to[src].clone();
+        self.classes[dest] = self.alias_find(src);
     }
 
-    /// Strong-update: put all slots in `slot_idx`'s partition into their
-    /// own singleton partitions, breaking all alias-equivalence for the
-    /// entire partition. Used when a call produces a fresh value that
-    /// must not retain any old alias relationships.
-    pub fn reset_partition(&mut self, slot_idx: SlotId) {
-        if slot_idx.index() >= self.alias_parent.len() {
-            return;
+    /// Give the overwritten slot a fresh identity without changing existing copies.
+    pub fn reset_partition(&mut self, slot: SlotId) {
+        if slot.index() < self.classes.len() {
+            self.points_to[slot].clear();
+            self.classes[slot] = self.fresh_class();
         }
-        let root = self.alias_find(slot_idx);
-        for i in self.alias_parent.indices() {
-            if self.alias_find(i) == root {
-                self.alias_parent[i] = i;
-            }
-        }
-        self.may_hold.retain(|&(holder, _)| holder != slot_idx);
     }
 
     // ── PlaceKey-oriented adapter methods ──────────────────────────

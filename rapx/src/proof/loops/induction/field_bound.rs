@@ -12,7 +12,7 @@ use crate::{
     analysis::{
         dataflow::mir_effects::{
             call_preserves_storage_on_return, call_reborrows_without_writing,
-            drop_preserves_other_storage,
+            drop_preserves_other_storage, global_box_deallocation,
         },
         path::graph::PathGraph,
     },
@@ -112,7 +112,7 @@ pub(super) fn preserves_link_alignment<'tcx>(
     }
     let ty = crate::util::mir_utils::projected_field_ty(tcx, root_ty, &[index])?;
     let env = typing_env_post_analysis(tcx, graph.def_id());
-    if super::builder::link_target(tcx, ty) != Some(*pointee) || !pointee.is_sized(tcx, env) {
+    if mir_utils::option_nonnull_target(tcx, ty) != Some(*pointee) || !pointee.is_sized(tcx, env) {
         return None;
     }
     let follows_typed_link = [
@@ -308,7 +308,7 @@ fn path_preserves_bound<'tcx>(
     let move_allowed = |operand: &Operand<'tcx>| !matches!(operand, Operand::Move(place) if place.is_indirect() || bound_or_receiver(place.local));
     let env = typing_env_post_analysis(tcx, graph.def_id());
     let preserves_alignment =
-        super::builder::link_target(tcx, ty).is_some_and(|target| target.is_sized(tcx, env));
+        mir_utils::option_nonnull_target(tcx, ty).is_some_and(|target| target.is_sized(tcx, env));
     let receiver_field = |place: &Place<'tcx>| deref_field(place).filter(|_| place.local == root);
 
     let mut locals = FxHashMap::default();
@@ -431,7 +431,7 @@ fn path_preserves_bound<'tcx>(
                         copied_entry_link
                     } else if matches!(value, Rvalue::Aggregate(kind, ops) if ops.is_empty()
                         && matches!(&**kind, AggregateKind::Adt(_, v, ..) if v.as_usize() == 0))
-                        && super::builder::link_target(tcx, body.local_decls[dest.local].ty)
+                        && mir_utils::option_nonnull_target(tcx, body.local_decls[dest.local].ty)
                             .is_some_and(|node| node.is_sized(tcx, env))
                     {
                         Some(LocalValue::NullLink)
@@ -617,7 +617,7 @@ fn aligned_node_link<'tcx>(
             .iter()
             .any(|fact| {
                 fact.kind() == Some(PropertyKind::Align)
-                    && fact.try_type_arg_at(1) == super::builder::link_target(tcx, link_ty)
+                    && fact.try_type_arg_at(1) == mir_utils::option_nonnull_target(tcx, link_ty)
                     && fact.target_place().and_then(link_payload_field)
                         == Some(source_index.as_usize())
             })
@@ -770,30 +770,6 @@ fn single_call_borrow(body: &Body<'_>, origin: Location, local: Local) -> bool {
         }
     }
     !uses.found
-}
-
-/// The compiler calls Box's own Drop implementation after moving the
-/// payload out. This only covers freeing global storage. Any payload drop
-/// or allocator callback must still pass its own effect check.
-pub(super) fn global_box_deallocation<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    func: &Operand<'tcx>,
-    args: &[crate::compat::Spanned<Operand<'tcx>>],
-) -> bool {
-    let [arg] = args else { return false };
-    let ty = arg.node.ty(&body.local_decls, tcx);
-    let Some((callee, substs)) = func.const_fn_def() else {
-        return false;
-    };
-    let env = typing_env_post_analysis(tcx, body.source.def_id());
-    rustc_middle::ty::Instance::try_resolve(tcx, env, callee, substs)
-        .ok()
-        .flatten()
-        .is_some_and(|inst| {
-            other_api::is_global_box_destructor(tcx, inst.def_id(), ty)
-                && other_api::uses_default_global_allocator(tcx)
-        })
 }
 
 /// Independently check a direct call on the same receiver. The summary

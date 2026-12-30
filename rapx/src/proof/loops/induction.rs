@@ -10,15 +10,11 @@ mod field_bound;
 mod index_cursor;
 mod nested;
 pub(crate) use nested::prove_in_context;
-mod links;
 mod permutation;
 mod pointer;
 mod range;
-mod traversal;
-pub(crate) use links::{bound_links, preserves_links, query_binding};
 mod window;
 pub(crate) use range::preserves_source_storage;
-pub(crate) use traversal::preserves_traversal;
 mod reachable;
 pub(crate) mod scalar;
 
@@ -35,7 +31,10 @@ use z3::ast::Bool;
 use crate::{
     analysis::{
         dataflow::mir_effects::{call_preserves_storage_on_return, drop_preserves_other_storage},
-        path::graph::PathGraph,
+        path::{
+            graph::PathGraph,
+            prefix::{entry_paths_to, enumerate},
+        },
     },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _, typing_env_post_analysis},
     contract::{
@@ -58,6 +57,7 @@ use crate::{
         replay::VmCache,
         result::{CheckResult, UnknownReason},
     },
+    util::mir_utils::deref_field,
     vm::{LoopContractStep, LoopProofTarget, LoopStepEffect, RelevantItem, VmExecutor},
 };
 
@@ -70,6 +70,20 @@ use super::{
 };
 
 pub(crate) use builder::direct_return;
+
+#[derive(Default)]
+struct PathEvidence(Vec<(String, CheckResult)>);
+
+impl PathEvidence {
+    fn proved(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|(_, result)| result.is_proved())
+    }
+}
+
+enum PathOutput<'a> {
+    Report(&'static str),
+    Candidates(&'a mut [PathEvidence]),
+}
 
 /// Evidence for one loop clause. Only the verifier formats source contracts.
 pub(crate) struct LoopCheck<'tcx> {
@@ -356,12 +370,7 @@ pub(crate) fn prove_with_return<'tcx>(
                 def_id: graph.def_id(),
                 header,
             };
-            if let Some(goals) = verifier.link_candidates(header) {
-                let incoming = verifier.entry_paths(header);
-                verifier.prove_candidates(goals, |v, facts| {
-                    v.verify_pointer_invariants(&target, facts, incoming.as_deref());
-                });
-            }
+            verifier.infer_links(&target);
             if annotations.len() == 1 && body.is_none() && returned.is_none() {
                 status.inferred_bounds = verifier.infer_bounds(&target, clauses);
             }
@@ -457,8 +466,10 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         } else {
             self.entry_paths(header)
         };
-        let (pointer_invariants_proved, max_backedges) =
-            self.verify_pointer_invariants(&induction, &pointer_invariants, entry_paths.as_deref());
+        let (checks, max_backedges) =
+            self.pointer_checks(&induction, &pointer_invariants, entry_paths.as_deref());
+        let pointer_invariants_proved = checks.iter().all(pointer::PointerCheck::proved);
+        self.record_pointer_checks(&induction, &pointer_invariants, checks, false);
         let field_invariants_proved =
             self.verify_field_invariants(&induction, &field_invariants, entry_paths.as_deref());
         if self.results[first_independent_result..]
@@ -540,7 +551,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         let projected_entry = !obligations.is_empty()
             && self.check_paths(
                 &induction,
-                "first entry",
+                PathOutput::Report("first entry"),
                 incoming.as_deref(),
                 &obligations,
                 None,
@@ -681,7 +692,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         } else {
             self.check_paths(
                 &induction,
-                "backedge",
+                PathOutput::Report("backedge"),
                 phases.as_ref().map(|(backedges, _)| backedges.as_slice()),
                 &obligations,
                 Some(&head),
@@ -723,7 +734,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 let first = self.results.len();
                 self.check_paths(
                     &induction,
-                    "normal exit",
+                    PathOutput::Report("normal exit"),
                     Some(exit_paths),
                     &[candidate],
                     Some(&head),
@@ -986,7 +997,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 let first = self.results.len();
                 self.check_paths(
                     target,
-                    phase,
+                    PathOutput::Report(phase),
                     Some(&selected),
                     &[goal],
                     Some(head),
@@ -1077,7 +1088,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
     fn check_paths(
         &mut self,
         target: &LoopProofTarget,
-        phase: &'static str,
+        mut output: PathOutput<'_>,
         paths: Option<&[LoopProofPath<'tcx>]>,
         obligations: &[&Property<'tcx>],
         head: Option<&LoopContractStep<'tcx>>,
@@ -1085,16 +1096,21 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         prefixes: Option<&[LoopProofPath<'tcx>]>,
         allow_scalar_projection: bool,
     ) -> bool {
+        let mut emit = |verifier: &mut Self, index: usize, path, result| match &mut output {
+            PathOutput::Report(phase) => {
+                verifier.record(target, phase, path, obligations[index], result)
+            }
+            PathOutput::Candidates(checks) => checks[index].0.push((path, result)),
+        };
         let paths = paths.zip(prefixes).filter(|(paths, prefixes)| {
             paths.len().saturating_mul(prefixes.len()) <= self.path_limit
         });
         let Some((paths, prefixes)) = paths else {
-            for &property in obligations {
-                self.record(
-                    target,
-                    phase,
+            for index in 0..obligations.len() {
+                emit(
+                    self,
+                    index,
                     "coverage incomplete".into(),
-                    property,
                     unknown("loop proof needs complete acyclic path coverage for this phase"),
                 );
             }
@@ -1155,12 +1171,11 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 format!("{:?} then {:?}", prefix.blocks, path.blocks)
             };
             let Some(mut items) = items else {
-                for &property in obligations {
-                    self.record(
-                        target,
-                        phase,
+                for index in 0..obligations.len() {
+                    emit(
+                        self,
+                        index,
                         description.clone(),
-                        property,
                         unknown("loop proof cannot replay this MIR path"),
                     );
                 }
@@ -1258,8 +1273,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                     }
                 }
             }
-            for (&property, result) in obligations.iter().zip(results) {
-                self.record(target, phase, description.clone(), property, result);
+            for (index, result) in results.into_iter().enumerate() {
+                emit(self, index, description.clone(), result);
             }
         }
         projected
@@ -1944,13 +1959,6 @@ fn non_reentrant_loop_region(graph: &PathGraph<'_>, header: BasicBlock) -> Optio
     Some(region)
 }
 
-fn deref_field(place: &Place<'_>) -> Option<usize> {
-    match &place.projection[..] {
-        [ProjectionElem::Deref, ProjectionElem::Field(i, _)] => Some(i.as_usize()),
-        _ => None,
-    }
-}
-
 fn is_some_payload(place: &Place<'_>) -> bool {
     matches!(&place.projection[..], [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
         if v.as_usize() == 1 && i.as_usize() == 0)
@@ -1992,84 +2000,4 @@ fn link_payload_field(place: &ContractPlace) -> Option<usize> {
         ] => Some(*index),
         _ => None,
     }
-}
-
-/// Enumerate paths from function entry, pruning blocks that cannot reach the target.
-fn entry_paths_to(
-    graph: &PathGraph<'_>,
-    target: usize,
-    limit: usize,
-    budget: TargetTimeBudget,
-) -> Option<Vec<Vec<usize>>> {
-    let mut incoming = vec![Vec::new(); graph.cfg.blocks.len()];
-    for (from, block) in graph.cfg.blocks.iter().enumerate() {
-        for &to in &block.next {
-            incoming[to].push(from);
-        }
-    }
-    let mut reachable = FxHashSet::default();
-    let mut pending = vec![target];
-    while let Some(block) = pending.pop() {
-        if reachable.insert(block) {
-            pending.extend(&incoming[block]);
-        }
-    }
-    enumerate(
-        graph,
-        0,
-        limit,
-        budget,
-        |path| path.last() == Some(&target),
-        &reachable,
-    )
-}
-
-/// Enumerate every acyclic prefix ending at the given boundary. Edges into
-/// the boundary remain in the path so replay can assert their branch guards.
-fn enumerate(
-    graph: &PathGraph<'_>,
-    start: usize,
-    limit: usize,
-    budget: TargetTimeBudget,
-    at_boundary: impl Fn(&[usize]) -> bool,
-    allowed: &FxHashSet<usize>,
-) -> Option<Vec<Vec<usize>>> {
-    if !allowed.contains(&start) {
-        return Some(Vec::new());
-    }
-    let mut pending = vec![vec![start]];
-    let mut paths = Vec::new();
-    while let Some(path) = pending.pop() {
-        if budget.expired() || path.len() > WHOLE_CFG_PATH_DEPTH_LIMIT {
-            return None;
-        }
-        if at_boundary(&path) {
-            if paths.len() == limit {
-                return None;
-            }
-            paths.push(path);
-            continue;
-        }
-        let (&block, previous) = path.split_last()?;
-        if previous.contains(&block) {
-            return None;
-        }
-        let mut successors: Vec<_> = graph
-            .cfg_block(block)
-            .next
-            .iter()
-            .copied()
-            .filter(|next| allowed.contains(next))
-            .collect();
-        if successors.is_empty() {
-            return None;
-        }
-        successors.sort_unstable_by(|left, right| right.cmp(left));
-        for next in successors {
-            let mut next_path = path.clone();
-            next_path.push(next);
-            pending.push(next_path);
-        }
-    }
-    Some(paths)
 }

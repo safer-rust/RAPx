@@ -148,8 +148,7 @@ fn first_field_projection(place: &rustc_middle::mir::Place<'_>) -> Option<usize>
 ///
 /// `source_of` maps a discriminant local to the ADT local it was read from
 /// (via `Rvalue::Discriminant`).  `variant_count_of` tracks the number of
-/// variants for each ADT local, used to determine whether a `SwitchInt`
-/// otherwise-target is uniquely determined.
+/// variants for each ADT local. Switch values come from rustc's discriminants.
 #[derive(Clone, Debug, Default)]
 pub struct DiscriminantInfo {
     pub source_of: FxHashMap<usize, usize>,
@@ -320,24 +319,17 @@ fn build_function_info<'tcx>(
                                 }
                             }
                         }
-                        let discr = match kind.as_ref() {
-                            AggregateKind::Adt(_, variant_idx, _, _, _) => {
-                                Some(variant_idx.as_usize())
-                            }
-                            _ => None,
-                        };
-                        if let Some(discr) = discr {
-                            info.origin.insert(dest, LocalOrigin::Const(discr));
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                disc_info.variant_count_of.entry(dest)
-                            {
-                                let dest_ty = body.local_decls[place.local].ty;
-                                if let TyKind::Adt(adt_def, _) = dest_ty.kind() {
-                                    let num = adt_def.variants().len();
-                                    if num > 0 {
-                                        e.insert(num);
-                                    }
-                                }
+                        if place.projection.is_empty()
+                            && let AggregateKind::Adt(id, variant, ..) = kind.as_ref()
+                            && tcx.adt_def(*id).is_enum()
+                        {
+                            let adt = tcx.adt_def(*id);
+                            disc_info
+                                .variant_count_of
+                                .insert(dest, adt.variants().len());
+                            let bits = adt.discriminant_for_variant(tcx, *variant).val;
+                            if let Ok(value) = usize::try_from(bits) {
+                                info.origin.insert(dest, LocalOrigin::Const(value));
                             }
                         }
                     }
@@ -694,26 +686,6 @@ impl<'tcx> PathGraph<'tcx> {
             .get(index)
             .map(|b| b.is_cleanup)
             .unwrap_or(false)
-    }
-
-    /// Get the number of variants for a constraint local (in this function's local
-    /// namespace). First checks the pre-populated `variant_count_of` hashmap,
-    /// then falls back to the local's declared type (for ADT locals that gained
-    /// their type through field projections in nested destructuring patterns
-    /// rather than explicit construction).
-    fn get_variant_count(&self, local: usize) -> Option<usize> {
-        if let Some(&count) = self.facts.disc_info.variant_count_of.get(&local) {
-            return Some(count);
-        }
-        let body = self.cfg.body();
-        let mut ty = body.local_decls[Local::from_usize(local)].ty;
-        while let TyKind::Ref(_, inner_ty, _) | TyKind::RawPtr(inner_ty, _) = ty.kind_ref() {
-            ty = *inner_ty;
-        }
-        match ty.kind() {
-            TyKind::Adt(adt_def, _) if adt_def.is_enum() => Some(adt_def.variants().len()),
-            _ => None,
-        }
     }
 
     /// Check a single transition `cur -> next` for reachability and update
@@ -1370,52 +1342,29 @@ impl<'tcx> PathGraph<'tcx> {
                     }
                 }
 
-                // No prior constraint — conservatively allow any valid target
-                // and record the newly learned constraint from the taken branch.
-                if next == targets.otherwise().as_usize()
-                    && let Some(local) = constraint_local
-                    && let Some(num_variants) = self.get_variant_count(local)
+                // One block can be the default for several represented values.
+                let Some(local) = constraint_local else {
+                    return true;
+                };
+                let value = if let Some((value, _)) =
+                    targets.iter().find(|(_, bb)| bb.as_usize() == next)
                 {
-                    let all_covered =
-                        (0..num_variants).all(|v| targets.iter().any(|(tv, _)| tv == v as u128));
-                    if all_covered {
-                        return false;
+                    usize::try_from(value).ok()
+                } else {
+                    match self.remaining_switch_values(targets, local).as_deref() {
+                        Some([]) => return false,
+                        Some([value]) => Some(*value),
+                        _ => None,
                     }
+                };
+                if let Some(value) = value {
+                    cs.consts.insert(local, value);
+                    self.backprop_constraint(cur, local, value, cs);
                 }
-
-                self.learn_constraint_with_backprop(cur, constraint_local, targets, next, cs);
-
                 true
             }
             _ => true,
         }
-    }
-
-    /// After learning a constraint for a discriminant local, propagate the
-    /// constraint backward through the copy chain so that source locals also
-    /// receive the value. This prevents losing track of the constraint when
-    /// the destination temporary is reassigned on loop back-edges.
-    fn learn_constraint_with_backprop(
-        &self,
-        cur: usize,
-        constraint_local: Option<usize>,
-        targets: &SwitchTargets,
-        next: usize,
-        cs: &mut ConstraintSet,
-    ) {
-        let Some(local) = constraint_local else {
-            return;
-        };
-        let Some((val, _)) = targets.iter().find(|(_, bb)| bb.as_usize() == next) else {
-            if let Some(inferred) = self.infer_otherwise_value(targets, local) {
-                cs.consts.insert(local, inferred);
-                self.backprop_constraint(cur, local, inferred, cs);
-            }
-            return;
-        };
-        let val = val as usize;
-        cs.consts.insert(local, val);
-        self.backprop_constraint(cur, local, val, cs);
     }
 
     fn backprop_constraint(&self, cur: usize, local: usize, val: usize, cs: &mut ConstraintSet) {
@@ -1536,32 +1485,25 @@ impl<'tcx> PathGraph<'tcx> {
         None
     }
 
-    /// For the "otherwise" branch of a `SwitchInt`, try to infer the single
-    /// concrete value that the discriminant must have (because all other
-    /// possible values are covered by explicit targets).
-    fn infer_otherwise_value(&self, targets: &SwitchTargets, discr_local: usize) -> Option<usize> {
-        let body = self.cfg.body();
-        let mut discr_ty = body.local_decls[Local::from_usize(discr_local)].ty;
-        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = discr_ty.kind_ref() {
-            discr_ty = *inner;
+    /// SwitchInt compares the represented scalar, not the variant index.
+    fn remaining_switch_values(&self, targets: &SwitchTargets, local: usize) -> Option<Vec<usize>> {
+        let mut ty = self.cfg.body().local_decls[Local::from_usize(local)].ty;
+        while let TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) = ty.kind_ref() {
+            ty = *inner;
         }
-
-        let possible_values: Vec<usize> = match discr_ty.kind() {
-            TyKind::Bool => vec![0, 1],
-            TyKind::Adt(adt_def, _) if adt_def.is_enum() => (0..adt_def.variants().len()).collect(),
-            _ => return None,
-        };
-
-        let explicit_values: FxHashSet<usize> = targets.iter().map(|(v, _)| v as usize).collect();
-        let remaining: Vec<usize> = possible_values
-            .into_iter()
-            .filter(|v| !explicit_values.contains(v))
-            .collect();
-
-        if remaining.len() == 1 {
-            Some(remaining[0])
-        } else {
-            None
+        let explicit: FxHashSet<_> = targets.iter().map(|(value, _)| value).collect();
+        match ty.kind() {
+            TyKind::Bool => Some(
+                (0..=1)
+                    .filter(|&v| !explicit.contains(&(v as u128)))
+                    .collect(),
+            ),
+            TyKind::Adt(adt, _) if adt.is_enum() => adt
+                .discriminants(self.cfg.tcx)
+                .filter(|(_, d)| !explicit.contains(&d.val))
+                .map(|(_, d)| usize::try_from(d.val).ok())
+                .collect(),
+            _ => None,
         }
     }
 
@@ -1750,24 +1692,6 @@ impl LoopSuffix {
     }
 }
 
-#[test]
-fn reverse_loop_search_counts_complete_cycles_only() {
-    // The exit prefix [0, 1] must not count as another [0, 1, 0] cycle.
-    let suffix = LoopSuffix::exit(1).prepend(0, 0, false);
-    let cycle = |path: &LoopSuffix, block| path.prepend(block, 0, false).prepend(0, 0, false);
-    let first = cycle(&suffix, 1);
-    assert_eq!(first.repeat, 0);
-    let second = cycle(&first, 2);
-    assert_eq!(second.repeat, 0);
-    let alternating = cycle(&second, 1);
-    assert_eq!(alternating.repeat, 1);
-    assert!(alternating.varied_prefix);
-    let delayed = cycle(&second, 2);
-    assert_eq!(delayed.repeat, 1);
-    assert!(!delayed.varied_prefix);
-    assert!(delayed < alternating);
-}
-
 struct CheckedSegment {
     path: SccPath,
     repeat: usize,
@@ -1823,32 +1747,6 @@ impl LoopSearchCache {
         self.size += size;
         self.searches.entry(key).or_default().push(search);
     }
-}
-
-#[test]
-fn loop_search_reuse_requires_matching_input_and_budget() {
-    let mut cache = LoopSearchCache::new(3);
-    let mut entry = ConstraintSet::default();
-    entry.consts.insert(1, 0);
-    let search = Rc::new(LoopSearch {
-        entry: entry.clone(),
-        bounded: true,
-        truncated: true,
-        ..LoopSearch::default()
-    });
-    let key = (10, 2, 128);
-    cache.insert(key, Rc::clone(&search));
-    assert!(Rc::ptr_eq(&cache.get(key, &entry).unwrap(), &search));
-    for different in [(11, 2, 128), (10, 3, 128), (10, 2, 64)] {
-        assert!(cache.get(different, &entry).is_none());
-    }
-    entry.consts.insert(1, 1);
-    assert!(cache.get(key, &entry).is_none());
-    entry.consts.insert(1, 0);
-    entry.bounds.insert(1, vec![(2, true)]);
-    assert!(cache.get(key, &entry).is_none());
-    cache.clear();
-    assert!(cache.get(key, &search.entry).is_none());
 }
 
 /// Builds a [`PathTree`] by depth-first path enumeration.

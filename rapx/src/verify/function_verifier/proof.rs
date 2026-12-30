@@ -15,11 +15,9 @@ use crate::analysis::path::{
     PathTree,
     graph::{PathEnumerator, PathGraph},
 };
-use crate::analysis::recursive::traversal;
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
 use crate::def_ids;
 use crate::proof::alias::slice::{self, SliceUse, SliceWriteOverlap};
-use crate::proof::loops::{bound_links, query_binding};
 use crate::proof::{
     checker::PropertyChecker,
     replay::{CachedGoal, ProofGoal},
@@ -35,49 +33,6 @@ use crate::verify::{
 
 use super::FunctionVerifier;
 use crate::vm::{VmExecutor, query_context::QueryContext, session::CleanupPolicy};
-
-/// This rule is only used for an identical fact established at entry.
-pub(super) fn preserves_pointer_query<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    target: DefId,
-    property: &Property<'tcx>,
-    entry: &[Property<'tcx>],
-    budget: crate::limit::TargetTimeBudget,
-) -> bool {
-    let Some((method, places)) = query_binding(tcx, property) else {
-        return false;
-    };
-    if crate::analysis::dataflow::mir_effects::reads_receiver_without_writing(tcx, target) {
-        return true;
-    }
-    if let Some(shape) = bound_links(tcx, method, &places) {
-        return crate::proof::loops::preserves_links(tcx, target, shape, budget);
-    }
-    let [place] = places.as_slice() else {
-        return false;
-    };
-    match place.projections.as_slice() {
-        [contract::ContractProjection::Field { index }] => traversal::infer(tcx, method)
-            .is_some_and(|summary| {
-                crate::proof::loops::preserves_traversal(tcx, target, *index, summary, budget)
-                    || (summary.on_null
-                        && !summary.on_repeat
-                        && entry.iter().any(|fact| {
-                            let Some((id, receiver)) = query_binding(tcx, fact) else {
-                                return false;
-                            };
-                            bound_links(tcx, id, &receiver).is_some_and(|shape| {
-                                shape.ends[0] == *index
-                                    && shape.edges[1] == summary.field
-                                    && crate::proof::loops::preserves_links(
-                                        tcx, target, shape, budget,
-                                    )
-                            })
-                        }))
-            }),
-        _ => false,
-    }
-}
 
 /// First observed use of a local after a manual drop.
 enum LocalAccess {

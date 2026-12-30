@@ -827,10 +827,16 @@ fn check_nonnull_shared_return<'tcx>(
         return None;
     }
     let tcx = vm_state.tcx;
-    let path = escape::destination_return_path(tcx, query.caller, query.destination)?;
-    let required = crate::vm::liveness::fn_return_region_at(tcx, query.caller, &path)?;
+    let paths = escape::destination_return_paths(tcx, query.caller, query.destination);
+    if paths.is_empty() {
+        return None;
+    }
     let source_region = vm_state.alloc(id).liveness?;
-    if !crate::vm::liveness::region_outlives(tcx, query.caller, source_region, required) {
+    for path in paths {
+        let required = crate::vm::liveness::fn_return_region_at(tcx, query.caller, &path)?;
+        if crate::vm::liveness::region_outlives(tcx, query.caller, source_region, required) {
+            continue;
+        }
         return Some(VmAliasResult::Failed(format!(
             "returned region `{required:?}` outlives the source reference's region `{source_region:?}`"
         )));
@@ -1098,9 +1104,13 @@ fn escape_region_violation(
         })?;
     // Compare with the region of the returned reference the view flows into,
     // which may be stored in a tuple, an array or an ADT.
-    let path = escape::destination_return_path(tcx, caller, destination).unwrap_or_default();
-    let ret_region = crate::vm::liveness::fn_return_region_at(tcx, caller, &path)?;
-    if !crate::vm::liveness::region_outlives(tcx, caller, src_region, ret_region) {
+    for path in escape::destination_return_paths(tcx, caller, destination) {
+        let Some(ret_region) = crate::vm::liveness::fn_return_region_at(tcx, caller, &path) else {
+            continue;
+        };
+        if crate::vm::liveness::region_outlives(tcx, caller, src_region, ret_region) {
+            continue;
+        }
         return Some(format!(
             "returned region `{ret_region:?}` outlives the source reference's region `{src_region:?}`"
         ));
