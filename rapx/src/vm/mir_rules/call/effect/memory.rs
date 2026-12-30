@@ -5,6 +5,7 @@ impl<'tcx> VmExecutor<'tcx> {
         &mut self,
         effect: &CallEffect,
         args: &[VmValue<'tcx>],
+        arg_locals: &[Option<Local>],
         dest: Local,
         func: &Operand<'tcx>,
     ) {
@@ -15,11 +16,18 @@ impl<'tcx> VmExecutor<'tcx> {
                     let ty = self.frame_body().local_decls[dest].ty;
                     self.read_field_allocation(pointer, ty)
                 });
+                let ty = self.frame_body().local_decls[dest].ty;
+                let read_by = pointer.and_then(|pointer| self.record_value_read(pointer, ty));
                 if let Some(mut value) = value {
-                    value.ty = self.frame_body().local_decls[dest].ty;
+                    value.ty = ty;
+                    value.facts.read_by = read_by;
                     self.set_local(dest, value);
                 } else {
                     self.set_opaque_return(dest);
+                    if let Some(mut value) = self.local_value(dest).cloned() {
+                        value.facts.read_by = read_by;
+                        self.set_local(dest, value);
+                    }
                     if pointer.is_some_and(|pointer| self.is_received_pointee(pointer)) {
                         self.mark_received(dest);
                     }
@@ -37,6 +45,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 let mut value = value.clone();
                 value.facts.init = true;
                 self.track_write(pointer, &value);
+                let moved = arg_locals.get(*value_arg).copied().flatten();
+                self.record_value_write(pointer, value.ty, &value, moved);
                 if !self.write_through_pointer(pointer, Vec::new(), value) {
                     self.record_unsupported("volatile_store target");
                 }

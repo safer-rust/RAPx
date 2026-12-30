@@ -2,7 +2,10 @@
 
 pub(crate) mod range;
 mod valid_write;
+mod value_copies;
 mod whole_copy;
+
+pub(super) use value_copies::ValueCopy;
 
 fn array_read(array: &Array, index: &Int) -> Int {
     array
@@ -26,7 +29,7 @@ use crate::util::{mir_scan, mir_utils};
 use rustc_abi::{BackendRepr, VariantIdx};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{Local, Operand, Place, ProjectionElem},
+    mir::{Local, Operand, Place, ProjectionElem, Rvalue},
     ty::{IntTy, Mutability, Ty, TyKind, UintTy},
 };
 use safety_tags::spec::NonOverlap;
@@ -403,6 +406,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.record_unsupported_effect("CopyMemory pointee type unavailable");
             return;
         };
+        self.record_value_copy(source, target, pointee_ty, &count.z3_term);
         if let Some(provenance) = &target.provenance {
             self.invalidate_dropped_values(provenance, pointee_ty, concrete_count);
         }
@@ -478,12 +482,15 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         copied.facts.init = source_initialized;
         copied.facts.received |= received;
+        copied.facts.read_by = None;
         if scratch_target {
             let alloc_id = target.provenance.as_ref().unwrap().alloc_id;
             self.forget_memory_values(alloc_id);
             if !source_initialized {
                 self.content_mut(alloc_id).facts.inner_uninit = true;
             } else if concrete_count == Some(1) && scratch_target_ty == Some(pointee_ty) {
+                // The buffer can later be moved out as a value.
+                copied.facts.read_by = self.record_value_read(source, pointee_ty);
                 self.store_value(alloc_id, pointee_ty, Vec::new(), copied);
                 let facts = &mut self.content_mut(alloc_id).facts;
                 facts.init = true;
@@ -1010,6 +1017,9 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> bool {
         self.track_copy(left, right);
         self.track_copy(right, left);
+        if let Some(ty) = mir_utils::pointee_ty(left.ty) {
+            self.record_value_swap(left, right, ty);
+        }
         if [left, right].iter().any(|pointer| {
             pointer
                 .provenance_alloc_id()

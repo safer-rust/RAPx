@@ -263,6 +263,19 @@ impl PropertyChecker {
                 {
                     return CheckResult::Failed;
                 }
+                // The caller must not get one value in two places.
+                if atom.kind == PropertyKind::Init
+                    && query.callee.is_none()
+                    && query.args.is_empty()
+                    && let Some(target) = self.target_value(vm_state, query, property)
+                    && let Some((Some(ty), count)) = self.memory_access(vm_state, query, property)
+                {
+                    match vm_state.shares_a_value(&target, ty, &count) {
+                        Some(false) => {}
+                        Some(true) => return CheckResult::Failed,
+                        None => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+                    }
+                }
                 if vm_state.diagnostics().has_incomplete_inline_branch()
                     && (query.callee.is_some() || !query.args.is_empty())
                 {

@@ -241,7 +241,10 @@ impl<'tcx> VmExecutor<'tcx> {
         for id in (0..self.path_state.mem_units.len()).map(AllocId) {
             if roots.contains(&self.root_alloc(id)) {
                 let content = self.content(id);
-                if !content.dropped_values.is_empty() || content.facts.moved_out_owner.is_some() {
+                if !content.dropped_values.is_empty()
+                    || content.facts.moved_out_owner.is_some()
+                    || self.is_copied_storage(id)
+                {
                     return Err("slice permutation cannot move tracked owners");
                 }
             }
@@ -363,7 +366,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }) || [a, b]
             .iter()
             .chain(&views)
-            .any(|&id| !self.content(id).dropped_values.is_empty())
+            .any(|&id| !self.content(id).dropped_values.is_empty() || self.is_copied_storage(id))
         {
             return Err("mem exchange replay cannot relocate independently stored view data");
         }

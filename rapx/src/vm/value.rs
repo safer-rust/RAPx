@@ -83,6 +83,8 @@ pub(crate) struct ValueFacts {
     pub align_n: Option<Int>,
     /// ID of the raw owner share carried by this pointer and its copies.
     pub into_raw_id: Option<usize>,
+    /// The bitwise copy in `value_copies` that read this value from memory.
+    pub read_by: Option<usize>,
 }
 
 /// A checked slice/index relation carried by an index value when `SliceIndex` cannot be reduced to arithmetic.

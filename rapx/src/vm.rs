@@ -102,6 +102,8 @@ struct VmState<'tcx> {
     inline: InlineCtx<'tcx>,
     /// Refcount shares carried by raw pointers returned from owners.
     raw_owner_shares: Vec<RawOwnerShare>,
+    /// Bitwise copies of values that need a single owner, in execution order.
+    value_copies: Vec<memory::ValueCopy>,
     /// Allocation roots licensed by declared `Alias` contract sources.
     alias_hazard_allocs: FxHashSet<AllocId>,
     /// Optional trace of memory uses and drops on this path.
@@ -155,6 +157,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 constraints,
                 inline: InlineCtx::default(),
                 raw_owner_shares: Vec::new(),
+                value_copies: Vec::new(),
                 alias_hazard_allocs: FxHashSet::default(),
                 memory_events: None,
                 method_result_cache: Vec::default(),

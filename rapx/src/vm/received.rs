@@ -46,6 +46,9 @@ impl<'tcx> VmExecutor<'tcx> {
         args: &[VmValue<'tcx>],
         arg_locals: &[Option<Local>],
     ) {
+        for arg in arg_locals.iter().flatten() {
+            self.give_away_local(*arg);
+        }
         if args.iter().all(|arg| self.is_received(arg)) {
             self.mark_received(destination);
             return;
@@ -119,6 +122,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if let Some(pointer) = self.last_dereferenced_pointer(place) {
             self.track_write(&pointer, value);
         }
+        self.record_assigned_value(place, rvalue, value);
     }
 
     /// Track a write of `value` through `pointer`.
