@@ -6,10 +6,10 @@ use crate::analysis::dataflow::pointer_flow::{
 use crate::analysis::dataflow::{call_read, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
 use crate::contract::MirBase as _;
+use crate::contract::PropertyKind;
 use crate::contract::attr::instantiated_invariants;
 use crate::contract::type_invariants::std_owner_paths;
-use crate::contract::{ContractKind, PropertyKind};
-use crate::def_ids::type_ids;
+use crate::def_ids::{diagnostic_api, other_api, type_ids};
 use crate::util::mir_utils;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -32,7 +32,31 @@ pub(crate) enum AliasProducer {
     CopyMemory(usize),
 }
 
+impl AliasProducer {
+    pub(crate) fn source(self) -> usize {
+        match self {
+            Self::View(_, source)
+            | Self::OwnershipTransfer(source)
+            | Self::ReadMemory(source)
+            | Self::CopyMemory(source) => source,
+        }
+    }
+}
+
 pub(crate) fn alias_producer(tcx: TyCtxt<'_>, callee: DefId) -> Option<AliasProducer> {
+    if let Some((mutability, _)) = other_api::pointer_reference_method(tcx, callee) {
+        let kind = match mutability {
+            ty::Mutability::Mut => HazardKind::UniqueView,
+            ty::Mutability::Not => HazardKind::SharedView,
+        };
+        return Some(AliasProducer::View(kind, 0));
+    }
+    if diagnostic_api::is_slice_from_raw_parts(tcx, callee) {
+        return Some(AliasProducer::View(HazardKind::SharedView, 0));
+    }
+    if diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee) {
+        return Some(AliasProducer::View(HazardKind::UniqueView, 0));
+    }
     if let Some(source_arg) = ownership_transfer_source_arg(tcx, callee) {
         return Some(AliasProducer::OwnershipTransfer(source_arg));
     }
@@ -176,18 +200,18 @@ fn opaque_ownership_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize> 
         return None;
     }
     let contracts = crate::contract::registry::query_json_contracts(tcx, callee)?;
-    let on_source = |kind| {
-        contracts.iter().find(|property| {
-            property.kind() == Some(kind)
+    // An owning result and a single owned raw input identify the transfer
+    // without assuming the very hazard we are trying to derive.
+    contracts
+        .iter()
+        .any(|property| {
+            property.kind() == Some(PropertyKind::Owning)
                 && property.target_place().is_some_and(|place| {
                     place.projections.is_empty()
                         && place.base.to_local().as_usize() == source_arg + 1
                 })
         })
-    };
-    let alias = on_source(PropertyKind::Alias)?;
-    on_source(PropertyKind::Owning)?;
-    (alias.contract_kind() == ContractKind::Hazard).then_some(source_arg)
+        .then_some(source_arg)
 }
 
 fn trace_owned_field<'tcx>(

@@ -63,3 +63,57 @@ pub fn exceeds_parent(s: &mut [u32; 2]) -> usize {
     let child = unsafe { from_raw_parts(parent.as_ptr(), 2) };
     child.len()
 }
+
+#[rapx::verify]
+pub fn null_ref() -> bool {
+    unsafe { std::ptr::null::<u32>().as_ref() }.is_none()
+}
+#[rapx::verify]
+pub fn null_mut() -> bool {
+    unsafe { std::ptr::null_mut::<u32>().as_mut() }.is_none()
+}
+#[rapx::verify]
+pub fn alias_ref(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let r = unsafe { p.as_ref() }.unwrap();
+    unsafe { *p = 2 };
+    *r
+}
+#[rapx::verify]
+pub fn alias_mut(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let r = unsafe { p.as_mut() }.unwrap();
+    let old = unsafe { *p };
+    *r = 1;
+    old
+}
+#[rapx::verify]
+pub fn valid_mut(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let r = unsafe { p.as_mut() }.unwrap();
+    *r = 1;
+    *r
+}
+#[rapx::requires(ValidPtr(p))]
+#[rapx::requires(Init(p))]
+#[rapx::requires(Align(p))]
+unsafe fn borrow<'a>(p: *const u32) -> &'a u32 {
+    unsafe { &*p }
+}
+#[rapx::verify]
+pub fn custom_borrow(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let r = unsafe { borrow(p) };
+    unsafe { *p = 3 };
+    *r
+}
+
+unsafe extern "C" {
+    #[rapx::requires(Ptr2Ref(p, u32))]
+    fn opaque_borrow(p: *const u32);
+}
+
+#[rapx::verify]
+pub fn ffi_borrow(x: &u32) {
+    unsafe { opaque_borrow(x) };
+}

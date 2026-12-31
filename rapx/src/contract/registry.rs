@@ -388,5 +388,23 @@ fn parse_json_contracts<'tcx>(
         }
         results.extend(entry_to_property(tcx, def_id, entry, names));
     }
+    // A nullable pointer conversion returns None without accessing memory.
+    // Older templates list Null and the non-null obligations side by side.
+    if crate::def_ids::other_api::pointer_reference_method(tcx, def_id)
+        .is_some_and(|(_, nullable)| nullable)
+        && !results.is_empty()
+        && !results
+            .iter()
+            .any(|p| matches!(p, Property::Or(_)) && p.contains_kind(super::PropertyKind::Null))
+    {
+        results.retain(|p| p.kind() != Some(super::PropertyKind::Null));
+        let null = Property::new_atom(
+            super::PropertyKind::Null,
+            vec![super::PropertyArg::Expr(super::ContractExpr::Place(
+                super::ContractPlace::arg(0),
+            ))],
+        );
+        return vec![Property::new_or(vec![null, Property::conjunction(results)])];
+    }
     results
 }

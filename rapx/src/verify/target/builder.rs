@@ -1,7 +1,7 @@
 //! Bind operations, invariants and contracts to one verification attempt.
 
 use super::{FunctionTarget, VerifyTargetCollector};
-use crate::analysis::dataflow::pointer_effect::{AliasProducer, HazardKind, alias_producer};
+use crate::analysis::dataflow::pointer_effect::{AliasProducer, alias_producer};
 use crate::analysis::dataflow::{
     call_summary::{CallEffect, VerifierCallSemantics, effects},
     call_write, pointer_copy,
@@ -15,7 +15,7 @@ use crate::contract::{
     resolve::int_type_min_max,
     type_invariants::build_type_invariants_for_fn_params,
 };
-use crate::def_ids::{diagnostic_api, intrinsic_api};
+use crate::def_ids::{diagnostic_api, intrinsic_api, other_api};
 use crate::util::{fn_info::get_adt_def_id_by_adt_method, mir_utils::has_contract_attr, resolve};
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointKind, Checkpoints},
@@ -67,21 +67,33 @@ pub(super) fn safe_predicate_calls<'tcx>(
         })
 }
 
-/// Internal write check derived from MIR/call effects, not a user contract.
-fn writable_property<'tcx>(pointer_arg: usize, count_arg: Option<usize>) -> Property<'tcx> {
-    let arg = |index| {
-        PropertyArg::Expr(ContractExpr::Place(ContractPlace {
-            base: PlaceBase::Arg(index),
-            projections: Vec::new(),
-        }))
-    };
-    let mut args = vec![arg(pointer_arg)];
-    if let Some(index) = count_arg {
-        args.push(arg(index));
-    }
+fn writable_property<'tcx>(source: usize, count: Option<usize>) -> Property<'tcx> {
+    let args = std::iter::once(source)
+        .chain(count)
+        .map(|index| PropertyArg::Expr(ContractExpr::Place(ContractPlace::arg(index))))
+        .collect();
     let mut property = Property::new_atom(PropertyKind::WriteAccess, args);
     property.set_contract_kind(ContractKind::Hazard);
     property
+}
+
+/// An explicit hazard can be guarded, for example by a Copy alternative.
+/// Never turn that conditional obligation into an unconditional second check.
+fn declares_alias(requires: &[Property<'_>], source: &ContractPlace) -> bool {
+    let mut declared = false;
+    for property in requires {
+        property.visit_atoms(&mut |atom| {
+            if atom.kind == PropertyKind::Alias
+                && atom.contract_kind == ContractKind::Hazard
+                && let [PropertyArg::Expr(ContractExpr::Place(place))] = atom.args.as_slice()
+                && place.projections == source.projections
+                && place.base.to_local() == source.base.to_local()
+            {
+                declared = true;
+            }
+        });
+    }
+    declared
 }
 
 /// Precondition of an unchecked integer operation on `ty`: the exact result of
@@ -139,8 +151,8 @@ fn unchecked_binop_requirement<'tcx>(tcx: TyCtxt<'tcx>, op: BinOp, ty: Ty<'tcx>)
     )
 }
 
-/// Determine pointer arguments written by a call, including MIR wrappers.
-fn call_writable_properties<'tcx>(
+/// Derive call-site hazards without granting them as entry assumptions.
+fn call_hazards<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     callee: DefId,
@@ -148,8 +160,38 @@ fn call_writable_properties<'tcx>(
     arg_count: usize,
     requires: &[Property<'tcx>],
 ) -> Vec<Property<'tcx>> {
+    let mut checks = Vec::new();
+    // Byte copies can be temporary (e.g. a swap). The VM follows those
+    // values to their final owners instead of requiring Copy at this call.
+    if let Some(producer) = alias_producer(tcx, callee)
+        && !matches!(producer, AliasProducer::CopyMemory(_))
+        && producer.source() < arg_count
+    {
+        let mut source = ContractPlace::arg(producer.source());
+        if crate::analysis::dataflow::pointer_flow::nonnull_ref_return(tcx, callee).is_some() {
+            source
+                .projections
+                .push(contract::ContractProjection::Field { index: 0 });
+        }
+        if !declares_alias(requires, &source) {
+            let mut alias = Property::new_atom(
+                PropertyKind::Alias,
+                vec![PropertyArg::Expr(ContractExpr::Place(source))],
+            );
+            alias.set_contract_kind(ContractKind::Hazard);
+            // A null pointer produces None, hence no borrow.
+            if other_api::pointer_reference_method(tcx, callee)
+                .is_some_and(|(_, nullable)| nullable)
+            {
+                let null = Property::new_atom(PropertyKind::Null, alias.args().to_vec());
+                checks.push(Property::new_or(vec![null, alias]));
+            } else {
+                checks.push(alias);
+            }
+        }
+    }
     if VerifierCallSemantics::has_atomic_write_permission(tcx, callee) {
-        return Vec::new();
+        return checks;
     }
     let effects = effects::lookup_effect(tcx, caller, Some(callee), func).unwrap_or_default();
     let mut writes: HashSet<usize> = effects.iter().flat_map(CallEffect::written_args).collect();
@@ -167,22 +209,7 @@ fn call_writable_properties<'tcx>(
             .unwrap_or_default(),
         );
     }
-    // Alias checks write permission when constructing a mutable view.
-    // Keep actual writes above, and cover views lacking a matching Alias.
-    if let Some(AliasProducer::View(HazardKind::UniqueView, source_arg)) =
-        alias_producer(tcx, callee)
-        && !requires.iter().any(|property| {
-            let [PropertyArg::Expr(ContractExpr::Place(place))] = property.args() else {
-                return false;
-            };
-            property.kind() == Some(PropertyKind::Alias)
-                && property.contract_kind() != ContractKind::Option_
-                && place.projections.is_empty()
-                && place.base.to_local() == PlaceBase::Arg(source_arg).to_local()
-        })
-    {
-        writes.insert(source_arg);
-    }
+    // Alias already checks permission to construct mutable views.
     let input_tys = tcx.fn_sig(callee).skip_binder().inputs().skip_binder();
     let mut writes: Vec<_> = writes
         .into_iter()
@@ -202,36 +229,34 @@ fn call_writable_properties<'tcx>(
         })
         .collect();
     writes.sort_unstable();
-    writes
-        .into_iter()
-        .map(|pointer_arg| {
-            let count_arg = effects
-                .iter()
-                .find_map(|effect| match effect {
-                    CallEffect::CopyMemory {
-                        destination_arg,
-                        count_arg,
-                        ..
-                    } if *destination_arg == pointer_arg => Some(*count_arg),
-                    CallEffect::FillBytes {
-                        pointer_arg: target_arg,
-                        count_arg,
-                        ..
-                    } if *target_arg == pointer_arg => Some(*count_arg),
-                    _ => None,
-                })
-                .or_else(|| {
-                    (pointer_arg == 0 && diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee))
-                        .then_some(1)
-                })
-                .or_else(|| {
-                    pointer_copy::copy_flow(tcx, callee)
-                        .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
-                        .map(|_| 2)
-                });
-            writable_property(pointer_arg, count_arg)
-        })
-        .collect()
+    checks.extend(writes.into_iter().map(|pointer_arg| {
+        let count_arg = effects
+            .iter()
+            .find_map(|effect| match effect {
+                CallEffect::CopyMemory {
+                    destination_arg,
+                    count_arg,
+                    ..
+                } if *destination_arg == pointer_arg => Some(*count_arg),
+                CallEffect::FillBytes {
+                    pointer_arg: target_arg,
+                    count_arg,
+                    ..
+                } if *target_arg == pointer_arg => Some(*count_arg),
+                _ => None,
+            })
+            .or_else(|| {
+                (pointer_arg == 0 && diagnostic_api::is_slice_from_raw_parts_mut(tcx, callee))
+                    .then_some(1)
+            })
+            .or_else(|| {
+                pointer_copy::copy_flow(tcx, callee)
+                    .filter(|flow| flow.destination_arg == pointer_arg && arg_count > 2)
+                    .map(|_| 2)
+            });
+        writable_property(pointer_arg, count_arg)
+    }));
+    checks
 }
 
 impl<'tcx> VerifyTargetCollector<'tcx> {
@@ -365,7 +390,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             } else {
                 &checkpoint.requires
             };
-            let write_checks = match data
+            let implicit_checks = match data
                 .statements
                 .get(checkpoint.stmt_index)
                 .map(|stmt| &stmt.kind)
@@ -381,24 +406,17 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         TerminatorKind::Call { func, args, .. }
                         | TerminatorKind::TailCall { func, args, .. },
                         Some(callee),
-                    ) => call_writable_properties(
-                        self.tcx,
-                        def_id,
-                        callee,
-                        func,
-                        args.len(),
-                        requires,
-                    ),
+                    ) => call_hazards(self.tcx, def_id, callee, func, args.len(), requires),
                     _ => Vec::new(),
                 },
             };
-            if write_checks.is_empty() {
+            if implicit_checks.is_empty() {
                 continue;
             }
             if checkpoint.requires.is_empty() {
                 checkpoint.requires = requires.to_vec();
             }
-            checkpoint.requires.extend(write_checks);
+            checkpoint.requires.extend(implicit_checks);
         }
 
         let mut caller_requires = self.get_fn_contracts(def_id, false).properties.clone();

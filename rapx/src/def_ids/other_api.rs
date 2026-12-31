@@ -84,6 +84,40 @@ pub(crate) fn raw_pointer_method(tcx: TyCtxt<'_>, id: DefId) -> Option<RawPointe
     (tcx.crate_name(id.krate).as_str() == "core" && ty.is_raw_ptr()).then_some(method)
 }
 
+/// Single-receiver pointer conversions, including nullable references.
+pub(crate) fn pointer_reference_method(
+    tcx: TyCtxt<'_>,
+    id: DefId,
+) -> Option<(rustc_middle::ty::Mutability, bool)> {
+    if !is_std_api(tcx, id) || !matches!(tcx.def_kind(id), rustc_hir::def::DefKind::AssocFn) {
+        return None;
+    }
+    let owner = tcx.inherent_impl_of_assoc(id)?;
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    if !ty.is_raw_ptr()
+        && !ty
+            .ty_adt_def()
+            .is_some_and(|adt| type_ids::is_std_nonnull(adt.did()))
+    {
+        return None;
+    }
+    let sig = tcx.fn_sig(id).skip_binder();
+    if sig.inputs().skip_binder().len() != 1 {
+        return None;
+    }
+    let output = sig.output().skip_binder();
+    let (reference, nullable) = match output.kind() {
+        TyKind::Adt(adt, args) if diagnostic_api::is_option(tcx, adt.did()) => {
+            (args.type_at(0), true)
+        }
+        _ => (output, false),
+    };
+    let TyKind::Ref(_, _, mutability) = reference.kind() else {
+        return None;
+    };
+    Some((mutability.to_owned(), nullable))
+}
+
 /// The inherent array method `[T; N]::map`.
 pub(crate) fn is_array_map(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.crate_name(id.krate).as_str() == "core"

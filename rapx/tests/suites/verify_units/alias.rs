@@ -94,6 +94,7 @@ fn alias_sound_22() {
     let block = extract_block_after(&output, "function: reborrow_nonnull");
     assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
     assert_contain(block, "[hazard] Ptr2Ref | Proved");
+    assert_not_contain(block, "[hazard] Alias |");
 }
 
 #[test]
@@ -411,6 +412,9 @@ fn alias_unsound_22() {
 fn alias_reference_views() {
     let output = run_with_args("verify_units/alias/reference_views", CMD_VERIFY_TARGETED);
     for name in [
+        "null_ref",
+        "null_mut",
+        "valid_mut",
         "shared_then_unique",
         "unique_then_shared",
         "reborrow_shared",
@@ -418,6 +422,19 @@ fn alias_reference_views() {
     ] {
         assert_function_result(&output, name, "SOUND");
     }
+    for name in ["alias_ref", "alias_mut"] {
+        assert_function_result(&output, name, "UNSOUND");
+        let block = extract_block_after(&output, &format!("function: {name}"));
+        assert_contain(block, "any(Null(self), Ptr2Ref(self, T)) | Failed");
+        assert_not_contain(block, "[hazard] Alias |");
+    }
+    assert_function_result(&output, "custom_borrow", "UNSOUND");
+    let block = extract_block_after(&output, "function: custom_borrow");
+    assert_contain(block, "[hazard] Alias | Failed");
+    assert_function_result(&output, "ffi_borrow", "UNKNOWN");
+    let block = extract_block_after(&output, "function: ffi_borrow");
+    assert_contain(block, "[hazard] Ptr2Ref | Unknown");
+    assert_not_contain(block, "[hazard] Alias |");
     assert_unproved_exclusive(&output, "same_origin", &["Alias"]);
 
     // Parent reuse needs child lifetime evidence. Interior mutability alone
@@ -466,10 +483,13 @@ fn alias_unsound_23() {
         assert_contain(block, &format!("[hazard] Alias | {result}"));
         assert_not_contain(block, "[hazard] Writable");
     }
-    for name in ["unchecked_view_from_shared", "write_other_through_shared"] {
+    for (name, hazard) in [
+        ("unchecked_view_from_shared", "Alias"),
+        ("write_other_through_shared", "Writable"),
+    ] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
-        assert_contain(block, "[hazard] Writable | Failed");
+        assert_contain(block, &format!("[hazard] {hazard} | Failed"));
         assert_not_contain(block, "[hazard] Writable | Proved");
     }
 }

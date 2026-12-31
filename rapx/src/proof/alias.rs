@@ -937,6 +937,21 @@ fn check_view_alias<'tcx>(
         }
     }
 
+    // Borrow provenance cannot rule out a later conflicting raw access.
+    let view_len_place = len_arg.and_then(mir_utils::operand_place);
+
+    if let Some(reason) = hazard::local_hazard_violation(
+        tcx,
+        caller,
+        call_block,
+        destination,
+        &origins,
+        kind,
+        view_len_place,
+    ) {
+        return VmAliasResult::Failed(reason);
+    }
+
     if let Some(origin) = vm_state.resolve_origin(&origin_val) {
         match (kind, origin.kind) {
             (HazardKind::UniqueView, VmOriginKind::MutRef)
@@ -977,20 +992,6 @@ fn check_view_alias<'tcx>(
                 return VmAliasResult::Proved;
             }
         }
-    }
-
-    let view_len_place = len_arg.and_then(mir_utils::operand_place);
-
-    if let Some(reason) = hazard::local_hazard_violation(
-        tcx,
-        caller,
-        call_block,
-        destination,
-        &origins,
-        kind,
-        view_len_place,
-    ) {
-        return VmAliasResult::Failed(reason);
     }
 
     let origin_pk = origin::resolve_param_origin(tcx, caller, &origin_place);

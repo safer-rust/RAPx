@@ -1,14 +1,14 @@
 //! Check local uses and caller obligations for reference views.
 
 use super::access::{
-    SliceByteRange, place_is_raw_access_to_any_origin, raw_deref_origin, slice_parts,
-    terminator_writes_origin, view_call_source,
+    SliceByteRange, place_is_raw_access_to_any_origin, slice_parts, terminator_writes_origin,
+    view_call_source,
 };
 use super::slice::is_raw_slice_call;
 use crate::analysis::dataflow::alias_tree::AliasTree;
 use crate::analysis::dataflow::call_summary::{VerifierCallSemantics, pointer_semantics};
 use crate::analysis::dataflow::liveness::{statement_uses_any_local, terminator_uses_any_local};
-use crate::analysis::dataflow::origin::{is_origin_a_reference, resolve_mir_place_tree};
+use crate::analysis::dataflow::origin::resolve_mir_place_tree;
 use crate::analysis::dataflow::pointer_effect::{HazardKind, raw_pointer_view_from_mir};
 use crate::analysis::dataflow::{call_write, pointer_flow};
 use crate::compat::MirTerminatorExt as _;
@@ -144,7 +144,7 @@ fn local_hazard_violation_with<'tcx>(
     let mut origins = origins.to_vec();
     expand_origin_aliases(&tree, &mut origins);
     let mut hazard_locals: HashSet<Local> = destination.into_iter().collect();
-    expand_hazard_alias_locals(body, body.basic_blocks.iter(), &mut hazard_locals);
+    expand_hazard_alias_locals(tcx, body, body.basic_blocks.iter(), &mut hazard_locals);
     origins.retain(|origin| !origin.local().is_some_and(|l| hazard_locals.contains(&l)));
     let check_writes = destination.is_none() || !is_raw_slice_call(tcx, body, call_block);
     let raw_read_matches = |place: &Place<'tcx>| {
@@ -201,9 +201,11 @@ fn local_hazard_violation_with<'tcx>(
                     if !hazard_locals.is_empty()
                         && !hazard_locals.contains(&target.local)
                         && kind == HazardKind::UniqueView
-                        && !mir_utils::rvalue_source_place(rvalue)
-                            .is_some_and(|place| hazard_locals.contains(&place.local))
-                        && !rvalue_reads_like_view(rvalue, tcx, caller, &origins, &tree)
+                        // Taking a reference forms another view. Its own
+                        // checkpoint compares the two ranges for overlap.
+                        && !matches!(rvalue, Rvalue::Ref(..) | Rvalue::RawPtr(..))
+                        && !mir_utils::rvalue_source_place(rvalue).is_some_and(|place|
+                            hazard_locals.contains(&place.local) || view_pointers.contains(&place.local))
                         && rvalue_any_place_matching(rvalue, &mut |place| raw_read_matches(place))
                         && hazard_used_after_statement(
                             tcx,
@@ -336,6 +338,7 @@ fn expand_origin_aliases(tree: &AliasTree, origins: &mut Vec<PlaceKey>) {
 }
 
 fn expand_hazard_alias_locals<'a, 'tcx: 'a>(
+    tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     blocks: impl Iterator<Item = &'a rustc_middle::mir::BasicBlockData<'tcx>> + Clone,
     hazard_locals: &mut HashSet<Local>,
@@ -344,6 +347,25 @@ fn expand_hazard_alias_locals<'a, 'tcx: 'a>(
     while changed {
         changed = false;
         for block in blocks.clone() {
+            // Follow extraction of an optional reference through a call
+            // as well as direct MIR downcasts.
+            if let TerminatorKind::Call {
+                args, destination, ..
+            } = &block.rapx_terminator().kind
+                && let Some(dest) = destination.as_local()
+                && body.local_decls[dest].ty.is_ref()
+                && args.iter().any(|arg| {
+                    let Some(src) = arg.node.place().and_then(|place| place.as_local()) else {
+                        return false;
+                    };
+                    hazard_locals.contains(&src)
+                        && matches!(body.local_decls[src].ty.kind(), TyKind::Adt(adt, params)
+                            if crate::def_ids::diagnostic_api::is_option(tcx, adt.did())
+                                && params.type_at(0) == body.local_decls[dest].ty)
+                })
+            {
+                changed |= hazard_locals.insert(dest);
+            }
             for statement in &block.statements {
                 let StatementKind::Assign(assign) = &statement.kind else {
                     continue;
@@ -387,7 +409,13 @@ fn view_address_source<'tcx>(
             matches!(source.projection.as_slice(), [ProjectionElem::Deref, rest @ ..]
                 if !rest.contains(&ProjectionElem::Deref))
         }
-        _ => source.projection.is_empty(),
+        _ => {
+            source.projection.is_empty()
+                || matches!(
+                    source.projection.as_slice(),
+                    [ProjectionElem::Downcast(..), ProjectionElem::Field(..)]
+                )
+        }
     };
     derives_address.then_some(source.local)
 }
@@ -444,23 +472,6 @@ fn hazard_used_after_block(
     }
 
     false
-}
-
-fn rvalue_reads_like_view(
-    rvalue: &Rvalue<'_>,
-    tcx: TyCtxt<'_>,
-    caller: DefId,
-    origins: &[PlaceKey],
-    tree: &AliasTree,
-) -> bool {
-    let Some(place) = mir_utils::rvalue_source_place(rvalue) else {
-        return false;
-    };
-    let body = tcx.optimized_mir(caller);
-    raw_deref_origin(place, tree, &body.local_decls).is_some_and(|pointer| {
-        origins.iter().any(|origin| pointer.overlaps(origin))
-            && is_origin_a_reference(tcx, caller, &pointer)
-    })
 }
 
 /// A sufficient, conservative reborrow witness. The pointer must be
