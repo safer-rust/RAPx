@@ -87,6 +87,8 @@ fn allocated_layout_requires_range() {
     );
     assert_unproved_exclusive(&output, "unsound_slice_too_short_for_requested_len", &["Allocated"]);
     assert_function_result(&output, "two_uninit_slots", "SOUND");
+    assert_function_result(&output, "two_external_slots", "SOUND");
+    assert_unproved_exclusive_with_result(&output, "one_external_slot", &["Allocated"], "UNKNOWN");
     for name in ["one_uninit_slot", "second_uninit_slot"] {
         assert_unproved_exclusive(&output, name, &["Allocated"]);
     }

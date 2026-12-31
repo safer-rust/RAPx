@@ -66,6 +66,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 return None;
             }
         }
+        let alignment = self.int(self.known_align_of_ty(view)?);
         let word = self.int(self.known_size_of_ty(view).filter(|n| *n > 0)?);
         let size = self
             .cached_size(element)
@@ -74,7 +75,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if !self.path_implies(
             &(size.gt(0)
                 & size.modulo(&word).eq(0)
-                & alloc.align.ge(self.int(self.align_of_ty(view)))
+                & alloc.align.ge(&alignment)
                 & (len * &size).le(self.isize_max())),
         ) {
             return None;
@@ -130,9 +131,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if let Some(ptr) = scratch {
             let buf = self.alloc(ptr.alloc_id);
-            if !self.path_implies(
-                &((count * &word).le(&buf.size) & buf.align.ge(self.int(self.align_of_ty(view)))),
-            ) {
+            if !self.path_implies(&((count * &word).le(&buf.size) & buf.align.ge(&alignment))) {
                 return None;
             }
             if src.alloc_id != id {

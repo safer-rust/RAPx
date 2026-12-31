@@ -519,20 +519,11 @@ impl<'tcx> VmExecutor<'tcx> {
                         };
                         Some(self.const_len_term(count))
                     });
-                let size = if let Some(len) = &known_len {
-                    let elem_size = elem_ty
-                        .map(|ty| self.size_sym(ty))
-                        .unwrap_or_else(|| self.int(1));
-                    Int::mul(&[len, &elem_size])
-                } else {
-                    self.isize_max()
-                };
-                let (alloc_id, base) = self.allocate_with_kind(
-                    size,
-                    heap_align,
-                    elem_ty,
-                    AllocKind::External { len: None },
-                );
+                let size = known_len
+                    .as_ref()
+                    .zip(elem_ty)
+                    .map(|(len, ty)| len * self.size_sym(ty));
+                let (alloc_id, base) = self.allocate_external(size, heap_align, elem_ty);
                 if let Some(len) = &known_len {
                     self.alloc_mut(alloc_id).set_slice_len(len.clone());
                 }

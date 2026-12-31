@@ -8,7 +8,7 @@ use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{Local, Operand, Place, TerminatorKind},
+    mir::{Local, NonDivergingIntrinsic, Operand, Place, StatementKind, TerminatorKind},
     ty::{GenericArgKind, Ty, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
@@ -151,7 +151,10 @@ impl<'tcx> VmExecutor<'tcx> {
         query: &QueryContext<'tcx>,
         ty: Ty<'tcx>,
     ) -> Ty<'tcx> {
-        if !matches!(ty.kind(), TyKind::Param(_) | TyKind::Array(..)) {
+        if !matches!(
+            ty.kind(),
+            TyKind::Param(_) | TyKind::Array(..) | TyKind::Slice(_)
+        ) {
             return ty;
         };
         if query.callee.is_none() {
@@ -159,7 +162,17 @@ impl<'tcx> VmExecutor<'tcx> {
         };
 
         let body = self.frame_body();
-        let terminator = &body.basic_blocks[query.block].rapx_terminator();
+        let block = &body.basic_blocks[query.block];
+        // A lowered copy has no call terminator. Its two pointers share
+        // the element type, available directly on the MIR operands.
+        if let Some(stmt) = block.statements.get(query.stmt_index)
+            && let StatementKind::Intrinsic(intrinsic) = &stmt.kind
+            && let NonDivergingIntrinsic::CopyNonOverlapping(copy) = &**intrinsic
+            && matches!(ty.kind(), TyKind::Param(_))
+        {
+            return mir_utils::pointee_ty(copy.src.ty(body, self.tcx)).unwrap_or(ty);
+        }
+        let terminator = &block.rapx_terminator();
         let TerminatorKind::Call { func, .. } = &terminator.kind else {
             return ty;
         };
@@ -170,7 +183,12 @@ impl<'tcx> VmExecutor<'tcx> {
             return ty;
         };
         let args = args.skip_binder();
-        // Only bind array operands on a direct call to the declaring function.
+        // A sequence's element type is expressed in the callee's generic context.
+        if let TyKind::Slice(elem) = ty.kind_ref()
+            && query.callee == Some(*callee)
+        {
+            return Ty::new_slice(self.tcx, self.instantiate_callsite_ty(query, *elem));
+        }
         // A missing or differently typed argument leaves the parameter symbolic.
         if let TyKind::Array(elem, len) = ty.kind_ref()
             && query.callee == Some(*callee)
@@ -229,17 +247,6 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    fn is_caller_type_param(&self, ty: Ty<'tcx>) -> bool {
-        let TyKind::Param(param_ty) = ty.kind() else {
-            return false;
-        };
-        let generics = self.tcx.generics_of(self.current_def_id());
-        generics.own_params.iter().any(|p| {
-            matches!(p.kind, rustc_middle::ty::GenericParamDefKind::Type { .. })
-                && p.name == param_ty.name
-        })
-    }
-
     fn eval_contract_method_call(
         &self,
         receiver: &ContractExpr<'tcx>,
@@ -267,33 +274,30 @@ impl<'tcx> VmExecutor<'tcx> {
         )?;
         self.eval_contract_method(method, value, local, args)
     }
+
+    /// Resolve a layout operand in the contract's context. Callee generic
+    /// arguments are positional, even when the caller uses the same names.
+    pub(super) fn eval_layout_expr(
+        &self,
+        query: Option<&QueryContext<'tcx>>,
+        expr: &ContractExpr<'tcx>,
+    ) -> Option<Int> {
+        let resolve = |ty| query.map_or(ty, |q| self.instantiate_callsite_ty(q, ty));
+        match expr {
+            ContractExpr::SizeOf(ty) => Some(self.size_sym_read(resolve(*ty))),
+            ContractExpr::AlignOf(ty) => Some(self.align_sym_read(resolve(*ty))),
+            _ => None,
+        }
+    }
+
     fn eval_contract_expr_check_leaf(
         &self,
         query: Option<&QueryContext<'tcx>>,
         expr: &ContractExpr<'tcx>,
     ) -> Option<Int> {
         match expr {
-            ContractExpr::SizeOf(ty) => {
-                // A callee's type parameter takes the caller's type at this call.
-                let ty = match query {
-                    Some(ck)
-                        if ck.callee.is_some()
-                            && matches!(ty.kind(), TyKind::Param(_))
-                            && !self.is_caller_type_param(*ty) =>
-                    {
-                        self.instantiate_callsite_ty(ck, *ty)
-                    }
-                    _ => *ty,
-                };
-                Some(self.contract_size_of(ty))
-            }
-            ContractExpr::AlignOf(ty) => {
-                let align = self.align_of_ty(*ty);
-                if align > 0 {
-                    Some(self.int(align.max(1)))
-                } else {
-                    Some(self.int(0))
-                }
+            ContractExpr::SizeOf(_) | ContractExpr::AlignOf(_) => {
+                self.eval_layout_expr(query, expr)
             }
             ContractExpr::Memory { op, ptr } => {
                 let pointer = self.eval_contract_expr_to_value(query, ptr)?;

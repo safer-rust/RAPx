@@ -61,29 +61,8 @@ pub(crate) fn eval_use<'tcx>(
     {
         val.source = ValueSource::ConstBytes(bytes);
     }
-    constrain_layout_constant(state, operand, &val);
     state.apply_recursive_const(operand, &val);
     val
-}
-
-/// Constrain symbolic MIR alignment to at least 1 and size to at least 0.
-fn constrain_layout_constant<'tcx>(
-    state: &mut VmExecutor<'tcx>,
-    operand: &Operand<'tcx>,
-    val: &VmValue<'tcx>,
-) {
-    let Operand::Constant(constant) = operand else {
-        return;
-    };
-    let text = format!("{:?}", constant.const_);
-    let minimum = if text.starts_with("AlignOf(") {
-        1
-    } else if text.starts_with("SizeOf(") {
-        0
-    } else {
-        return;
-    };
-    state.push_path_constraint(val.z3_term.ge(&state.int(minimum)));
 }
 
 pub(crate) fn eval_ref<'tcx>(
@@ -733,7 +712,14 @@ pub(crate) fn eval_cast<'tcx>(
         if !matches!(root.kind, AllocKind::Slice { .. })
             || root.element_ty.as_ty() != Some(*target_ty)
         {
-            state.decompose_pointee_fields(alloc_id, Vec::new(), *target_ty, *target_ty, 0, 0);
+            state.decompose_pointee_fields(
+                alloc_id,
+                Vec::new(),
+                *target_ty,
+                *target_ty,
+                0,
+                Some(0),
+            );
         }
     }
     // Array-to-slice coercion preserves the array length, including for ZSTs.
@@ -968,26 +954,24 @@ pub(crate) fn eval_aggregate<'tcx>(
     } else {
         Vec::new()
     };
-    // Prefer the pointee allocation (through a `*ptr` deref) over the base
-    // local's own stack slot, so byte values land on the real buffer (e.g.
-    // `((*_8).1).0 = [a, b, 0]` writes into the box).
-    let dest_alloc_id = state
-        .local_value(dest_local)
-        .and_then(|v| v.provenance_alloc_id())
-        .or_else(|| {
-            state
-                .path_state
-                .current_frame
-                .local_alloc
-                .get(&dest_local)
-                .copied()
-        });
+    let destination = state
+        .address_of_place(dest_place)
+        .and_then(|v| v.provenance);
+    let layout = match dest_ty.kind_ref() {
+        TyKind::Array(..) | TyKind::Tuple(..) => true,
+        TyKind::Adt(def, _) => def.is_struct(),
+        _ => false,
+    }
+    .then(|| mir_utils::layout_of_ty(state.tcx, state.current_def_id(), dest_ty))
+    .flatten();
+    let field_types = state.aggregate_field_tys(dest_ty);
     let is_byte_array = mir_utils::is_u8_array_or_slice(dest_ty);
-    let field_types: Vec<_> = state.aggregate_field_tys(dest_ty);
-    let mut byte_offset = 0usize;
     for (i, operand) in operands.iter().enumerate() {
         let mut field_val = state.value_of_operand(operand);
-        let field_ty_opt = field_types.get(i).copied();
+        let field_ty_opt = match dest_ty.kind_ref() {
+            TyKind::Array(elem, _) => Some(*elem),
+            _ => field_types.get(i).copied(),
+        };
         if let Some(field_ty) = field_ty_opt {
             let src_is_ref = matches!(field_val.ty.kind(), rustc_middle::ty::TyKind::Ref(..));
             let dst_is_raw = matches!(field_ty.kind(), rustc_middle::ty::TyKind::RawPtr(..));
@@ -996,9 +980,6 @@ pub(crate) fn eval_aggregate<'tcx>(
                 field_val.ty = field_ty;
             }
         }
-        let field_sz = field_ty_opt
-            .map(|ty| state.size_of_ty(ty) as usize)
-            .unwrap_or(1);
         let field_term = field_val.z3_term.clone();
         let mut field_path = dest_prefix.clone();
         field_path.push(i);
@@ -1026,29 +1007,29 @@ pub(crate) fn eval_aggregate<'tcx>(
                 state.set_field_value(dest_local, full, nested_val);
             }
         }
-        if let Some(alloc_id) = dest_alloc_id {
-            state.content_mut(alloc_id).facts.init = true;
-            if is_byte_array && field_sz == 1 {
-                state.record_byte_value(alloc_id, byte_offset, field_term.clone());
-            }
-            if let Some(int_val) = mir_utils::operand_const_u64(operand) {
-                if field_sz == 1 {
-                    if int_val == 0 {
-                        if !is_byte_array {
-                            state.record_byte_value(alloc_id, byte_offset, state.int(0));
-                        }
-                    } else if !is_byte_array {
-                        state.record_byte_value(alloc_id, byte_offset, state.int(int_val));
-                    }
-                }
-                for b in 0..field_sz.min(8) {
-                    let byte_off = byte_offset + b;
-                    let byte_val = (int_val >> (b * 8)) & 0xFF;
-                    state.record_byte_value(alloc_id, byte_off, state.int(byte_val));
-                }
+        let Some(prov) = &destination else { continue };
+        let alloc_id = prov.alloc_id;
+        state.content_mut(alloc_id).facts.init = true;
+        // Only materialize known offsets. Padding and field order are target-specific.
+        let Some(layout) = &layout else { continue };
+        if i >= layout.fields.count() {
+            continue;
+        }
+        let offset = &prov.offset + state.int(layout.fields.offset(i).bytes());
+        if is_byte_array {
+            state.byte_write(alloc_id, &offset, &field_term);
+        } else if let Operand::Constant(c) = operand
+            && let Some(scalar) = c.const_.try_to_scalar_int()
+            && let Some(size) = field_ty_opt.and_then(|ty| state.known_size_of_ty(ty))
+            && size == scalar.size().bytes()
+        {
+            let bits = scalar.to_uint(scalar.size());
+            for byte in 0..size {
+                let shift = state.byte_index(size, byte) * 8;
+                let value = state.int(((bits >> shift) & 0xff) as u64);
+                state.byte_write(alloc_id, &(&offset + state.int(byte)), &value);
             }
         }
-        byte_offset += field_sz;
     }
     // Fat-pointer construction (inlined `from_raw_parts` /
     // `slice_from_raw_parts_mut`): the result's address and provenance are those
@@ -1218,11 +1199,13 @@ pub(crate) fn eval_thread_local_ref<'tcx>(
     } else {
         None
     };
-    let size = state.size_of_ty(static_ty);
-    if !scalar || size == 0 || size > 16 {
+    let Some(size) = state
+        .known_size_of_ty(static_ty)
+        .filter(|s| scalar && (1..=16).contains(s))
+    else {
         state.record_unsupported("ThreadLocalRef pointee type");
         return eval_fresh_value(state, dest_place, "thread_local");
-    }
+    };
     let scalar_term = if mutable {
         Some(Int::fresh_const("thread_local_initial"))
     } else {
@@ -1388,7 +1371,7 @@ pub(crate) fn symbolic_repeat_target<'tcx>(
         return None;
     };
     let count = length.try_to_target_usize(state.tcx)?;
-    if count > 64 {
+    if count > crate::limit::MAX_EXPANDED_INDEX_PREFIX {
         return None;
     }
     let index = state.local_value(index_local)?.z3_term.clone();

@@ -72,6 +72,14 @@ pub(crate) const OWNER_POINTER_DEPTH: usize = 4;
 pub(crate) const POINTER_FREE_DEPTH: usize = 8;
 /// Reference indirections followed when reading constant bytes.
 pub(crate) const CONST_BYTES_DEPTH: usize = 4;
+/// Input elements seeded with symbolic bytes for string checks.
+pub(crate) const SLICE_INPUT_PREFIX: usize = 16;
+/// Maximum number of byte stores expanded for one element or array fill.
+pub(crate) const MAX_BYTE_STORES: u64 = 256;
+/// Maximum byte prefix tracked and checked for explicit initialization.
+pub(crate) const MAX_INIT_BYTES: u64 = 4096;
+/// Maximum disjoint ranges enumerated for interior mutability in an array.
+pub(crate) const MAX_INTERIOR_MUTABLE_RANGES: u64 = 64;
 /// Maximum number of symbolic index slots materialized in a slice proof.
 pub(crate) const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
 

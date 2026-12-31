@@ -14,6 +14,7 @@ mod frame;
 mod inline;
 pub(crate) mod integer;
 mod iterator;
+mod layout;
 pub(crate) mod liveness;
 pub(crate) mod materialize;
 pub(crate) mod memory;
@@ -63,23 +64,21 @@ use self::{
     },
 };
 
-/// Executes MIR using an immutable context and a path-local symbolic state.
+/// Executes MIR with a shared compiler context and path-local symbolic state.
 ///
 /// # Agent Rules
 /// Do not add new fields without human approval.
 #[derive(Clone)]
 pub(crate) struct VmExecutor<'tcx> {
-    /// Function being verified, retained while inlined callee frames execute.
+    /// Verification target, unchanged across inlined calls.
     target_def_id: DefId,
-    /// Target MIR instantiated for selected generic arguments, including bounded array lengths.
-    /// `None` uses the original optimized MIR, even for generic functions.
+    /// Instantiated target MIR, or `None` to use the original optimized MIR.
     instantiated_target_body: Option<&'tcx Body<'tcx>>,
-    /// Shared Z3 context.
-    /// Compiler type context.
+    /// Rust compiler type context.
     pub(crate) tcx: TyCtxt<'tcx>,
-    /// Internal constructor MIR policy for this VM run.
+    /// Policy for executing constructor MIR.
     constructor_mir_mode: ConstructorMirMode,
-    /// Mutable state cloned when execution branches into separate paths.
+    /// Symbolic state cloned at path branches.
     path_state: VmState<'tcx>,
 }
 
@@ -131,9 +130,7 @@ impl<'tcx> VmExecutor<'tcx> {
         instantiated_target_body: Option<&'tcx Body<'tcx>>,
         constructor_mir_mode: ConstructorMirMode,
     ) -> Self {
-        // The `UNINIT` sentinel is created once and shared by every byte array:
-        // an unwritten offset reads it back, so `select != UNINIT` decides
-        // whether a byte was written.
+        // All byte arrays use the same out-of-range sentinel for unwritten bytes.
         let mut constraints = Constraints::default();
         let uninit = Int::fresh_const("uninit_byte");
         constraints.term_caches.uninit_byte = Some(uninit.clone());

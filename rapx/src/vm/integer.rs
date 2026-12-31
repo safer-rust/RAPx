@@ -343,7 +343,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .integer_layout(ty)
                 .map(|layout| layout.wrap(&u128_term(bits)).simplify());
         }
-        let bytes = self.size_of_ty(ty);
+        let bytes = self.known_size_of_ty(ty)?;
         if bytes == 0 || bytes > 16 {
             return None;
         }

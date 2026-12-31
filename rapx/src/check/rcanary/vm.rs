@@ -193,7 +193,7 @@ fn execute<'tcx>(
                                     .alloc(*id)
                                     .element_ty
                                     .as_ty()
-                                    .is_none_or(|ty| vm.size_of_ty(ty) != 0)
+                                    .is_none_or(|ty| vm.known_size_of_ty(ty) != Some(0))
                         })
                         .map(|id| (id, destination.local, terminator.source_info.span))
                 });

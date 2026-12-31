@@ -40,3 +40,15 @@ pub fn two_uninit_slots(slots: &[MaybeUninit<u32>; 2]) {
 pub fn second_uninit_slot(slots: &[MaybeUninit<u32>; 2]) {
     unsafe { require_two_allocated_u32(slots.as_ptr().add(1).cast()) }
 }
+
+#[rapx::verify]
+#[rapx::requires(Allocated(p, u32, 1))]
+pub unsafe fn one_external_slot(p: *const u32) {
+    unsafe { require_two_allocated_u32(p) }
+}
+
+#[rapx::verify]
+#[rapx::requires(Allocated(p, u32, 2))]
+pub unsafe fn two_external_slots(p: *const u32) {
+    unsafe { require_two_allocated_u32(p) }
+}

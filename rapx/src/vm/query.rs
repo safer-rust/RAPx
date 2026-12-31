@@ -77,8 +77,7 @@ impl<'tcx> formula::MemoryLogic for VmExecutor<'tcx> {
     }
 
     fn size(&self, id: AllocId) -> Option<&Int> {
-        let alloc = self.alloc(id);
-        (!alloc.has_unbounded_size()).then_some(&alloc.size)
+        self.alloc(id).known_extent()
     }
 }
 
@@ -186,8 +185,8 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             None => {
                 let size = self
-                    .pointee_elem_size(first.ty)
-                    .max(self.pointee_elem_size(second.ty));
+                    .pointee_elem_size(first.ty)?
+                    .max(self.pointee_elem_size(second.ty)?);
                 if size == 0 {
                     return None;
                 }
@@ -571,19 +570,14 @@ impl<'tcx> VmExecutor<'tcx> {
         required_ty: Option<Ty<'tcx>>,
         count: Int,
     ) -> Int {
-        // An array's size is its length times its element size, even when the
-        // layout is unknown (`[T; N]`).
+        // A known zero-size access remains empty even through a cast.
+        // Only unresolved projections need the checked pointer's pointee type.
         let elem_ty = required_ty
-            .filter(|ty| self.size_of_ty(*ty) > 0 || matches!(ty.kind(), TyKind::Array(..)))
-            .or_else(|| {
-                mir_utils::pointee_ty(value.ty).map(|ty| match ty.kind_ref() {
-                    TyKind::Slice(elem) | TyKind::Array(elem, _) => *elem,
-                    _ => ty,
-                })
-            });
+            .filter(|ty| !matches!(ty.kind(), TyKind::Alias(..)))
+            .or_else(|| mir_utils::pointee_ty(value.ty));
         let elem_size = elem_ty
             .map(|ty| self.size_sym_read(ty))
-            .unwrap_or_else(|| self.int(1));
+            .unwrap_or_else(|| Int::fresh_const("unknown_access_size"));
         let count = match self.unsized_slice_len(value, required_ty) {
             Some(len)
                 if len.simplify().as_u64() == Some(0)

@@ -125,7 +125,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let allocation = self.alloc_mut(heap_id);
                 allocation.kind = AllocKind::Object;
                 allocation.fresh_box = layout_size.is_some_and(|n| n > 0);
-                allocation.size = size;
+                allocation.set_known_size(size);
                 allocation.align = align;
                 match operand {
                     Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {

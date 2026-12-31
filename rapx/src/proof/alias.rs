@@ -315,13 +315,13 @@ fn reference_byte_size<'tcx>(
 ) -> Option<Int> {
     let pointee = mir_utils::pointee_ty(ref_ty)?;
     match pointee.kind_ref() {
-        TyKind::Slice(elem) => Some(Int::mul(&[&len()?, &vm_state.contract_size_of(*elem)])),
+        TyKind::Slice(elem) => Some(Int::mul(&[&len()?, &vm_state.size_sym_read(*elem)])),
         TyKind::Str => len(),
         TyKind::Alias(..) => None,
         _ if mir_utils::ty_has_type_param(pointee)
             || vm_state.known_size_of_ty(pointee).is_some() =>
         {
-            Some(vm_state.contract_size_of(pointee))
+            Some(vm_state.size_sym_read(pointee))
         }
         _ => None,
     }
@@ -375,7 +375,7 @@ fn element_range<'tcx>(
         TyKind::Str | TyKind::Alias(..) => return None,
         _ => (pointee, vm_state.int(1)),
     };
-    (vm_state.contract_size_of(elem_ty).simplify() == stride.simplify())
+    (vm_state.size_sym_read(elem_ty).simplify() == stride.simplify())
         .then(|| (index.clone(), len, stride.clone()))
 }
 

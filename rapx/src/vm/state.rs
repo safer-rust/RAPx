@@ -66,7 +66,7 @@ pub(crate) enum AllocKind {
     /// A modeled object, such as a struct, scalar, or heap pointee.
     Object,
     /// Externally supplied storage with an optional element count.
-    External { len: Option<Int> },
+    External { len: Option<Int>, size_known: bool },
     /// A slice/array buffer with a known element count.
     Slice { len: Int },
     /// Storage returned by a modeled allocation or reallocation call.
@@ -236,9 +236,22 @@ impl<'tcx> Allocation<'tcx> {
         )
     }
 
-    /// Legacy external-allocation placeholder, not evidence of a byte extent.
-    pub(crate) fn has_unbounded_size(&self) -> bool {
-        self.is_raw_storage() && self.size.simplify().as_u64() == Some(i64::MAX as u64)
+    /// A symbolic length times a stride is a known extent. A fresh variable
+    /// for an external pointer is not evidence of coverage.
+    pub(crate) fn known_extent(&self) -> Option<&Int> {
+        match self.kind {
+            AllocKind::External {
+                size_known: false, ..
+            } => None,
+            _ => Some(&self.size),
+        }
+    }
+
+    pub(super) fn set_known_size(&mut self, size: Int) {
+        if let AllocKind::External { size_known, .. } = &mut self.kind {
+            *size_known = true;
+        }
+        self.size = size;
     }
 
     /// The slice/array element count, if this allocation is slice data.
@@ -248,18 +261,19 @@ impl<'tcx> Allocation<'tcx> {
     pub(crate) fn slice_len(&self) -> Option<&Int> {
         match &self.kind {
             AllocKind::Slice { len } => Some(len),
-            AllocKind::External { len } | AllocKind::Allocator { len } => len.as_ref(),
+            AllocKind::External { len, .. } | AllocKind::Allocator { len } => len.as_ref(),
             _ => None,
         }
     }
 
     /// Record a slice's logical length without changing its allocated size.
     pub(crate) fn set_slice_len(&mut self, len: Int) {
-        self.kind = match &self.kind {
-            AllocKind::Allocator { .. } => AllocKind::Allocator { len: Some(len) },
-            AllocKind::External { .. } => AllocKind::External { len: Some(len) },
-            _ => AllocKind::Slice { len },
-        };
+        match &mut self.kind {
+            AllocKind::Allocator { len: slot } | AllocKind::External { len: slot, .. } => {
+                *slot = Some(len);
+            }
+            _ => self.kind = AllocKind::Slice { len },
+        }
     }
 }
 
@@ -573,6 +587,27 @@ impl<'tcx> VmExecutor<'tcx> {
         let (id, base) = self.allocate_with_kind(size, align, element_ty, AllocKind::Object);
         self.alloc_mut(id).set_slice_len(len);
         (id, base)
+    }
+
+    /// Unknown external storage has a symbolic extent independent of its
+    /// logical slice length and the ranges guaranteed by contracts.
+    pub(super) fn allocate_external(
+        &mut self,
+        size: Option<Int>,
+        align: Int,
+        element_ty: Option<Ty<'tcx>>,
+    ) -> (AllocId, Int) {
+        let kind = AllocKind::External {
+            len: None,
+            size_known: size.is_some(),
+        };
+        let size = size.unwrap_or_else(|| {
+            let extent = Int::fresh_const("external_size");
+            self.push_path_constraint(extent.ge(0));
+            self.push_path_constraint(extent.le(self.isize_max()));
+            extent
+        });
+        self.allocate_with_kind(size, align, element_ty, kind)
     }
 
     /// Allocate symbolic storage of `kind` and return its ID and base address.

@@ -569,7 +569,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let (alloc, start, end, ptr) = self.slice_cursor_span(cursor)?;
         let bytes = &end - &start;
-        if self.alloc(alloc).has_unbounded_size()
+        if self.alloc(alloc).known_extent().is_none()
             && (cursor.borrowed_slice || !self.has_bounded_range(alloc, &ptr.z3_term, &bytes))
         {
             return None;
@@ -708,7 +708,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 && end_prov.alloc_id == alloc
                 && self.has_bounded_range(alloc, &ptr.z3_term, &bytes)
         } else {
-            !self.alloc(alloc).has_unbounded_size()
+            self.alloc(alloc).known_extent().is_some()
                 && self.path_implies(
                     &(start_offset.eq(&start * stride)
                         & end_offset.eq(limit * stride)

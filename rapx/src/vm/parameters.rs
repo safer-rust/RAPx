@@ -1,6 +1,5 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::vm::state::AllocKind;
 use rustc_middle::{
     mir::Local,
     ty::{GenericParamDefKind, Mutability, Ty, TyKind},
@@ -99,14 +98,9 @@ impl<'tcx> VmExecutor<'tcx> {
                         self.init_reference_param(local);
                     }
                     TyKind::RawPtr(pointee, _) => {
-                        let max_size = self.int(i64::MAX as u64);
                         let pointee_align = self.align_sym(*pointee);
-                        let (alloc_id, base) = self.allocate_with_kind(
-                            max_size,
-                            pointee_align,
-                            Some(*pointee),
-                            AllocKind::External { len: None },
-                        );
+                        let (alloc_id, base) =
+                            self.allocate_external(None, pointee_align, Some(*pointee));
                         let source = self
                             .raw_slice_len_source(*pointee, &format!("slice_len_{}", local_idx));
                         self.set_local(
@@ -317,7 +311,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.alloc_mut(alloc_id).liveness = Some(*region);
         }
         let slice_elem_size = match pointee_ty.kind_ref() {
-            TyKind::Slice(elem) => Some(self.size_of_ty(*elem)),
+            TyKind::Slice(elem) => self.known_size_of_ty(*elem).filter(|size| *size > 0),
             _ => None,
         };
         if initialized {
@@ -325,8 +319,8 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if let Some(elem_size) = slice_elem_size {
             // Keep a bounded byte prefix for `ValidCString` and `ValidString` checks.
-            let step = elem_size.max(1) as usize;
-            for i in 0..16 {
+            let step = elem_size as usize;
+            for i in 0..crate::limit::SLICE_INPUT_PREFIX {
                 let offset = i * step;
                 let byte = Int::fresh_const(&format!("slice_{local_idx}_idx_{i}"));
                 self.record_byte_value(alloc_id, offset, byte);

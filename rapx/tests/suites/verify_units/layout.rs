@@ -40,6 +40,12 @@ unsound_tests_multi! {
 fn size_contract_layout() {
     let output = run_with_args("verify_units/size/layout", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "exact_size", "SOUND");
+    assert_function_result(&output, "union_field_bound", "SOUND");
+    assert_function_result(&output, "tuple_field_read", "SOUND");
+    for name in ["packed_field_alignment", "union_field_sum", "array_element_stride", "strict_slice_limit"] {
+        assert_function_result(&output, name, "UNSOUND");
+        assert_contain(extract_block_after(&output, &format!("function: {name}")), "ValidNum | Failed");
+    }
     for name in ["dynamic_alignment", "layout_size_limit", "excludes_three", "literal_alignment"] {
         assert_function_result(&output, name, "SOUND");
     }

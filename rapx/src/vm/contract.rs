@@ -38,8 +38,8 @@ use crate::{
         ByteOrder,
         liveness::fn_arg_ty,
         state::{
-            AllocBoundFact, AllocId, AllocKind, ElementTy, IndexBoundFact, Provenance, ValueFacts,
-            ValueSource, VmExecutor, VmValue,
+            AllocBoundFact, AllocId, AllocKind, ElementTy, IndexBoundFact, Provenance, VmExecutor,
+            VmValue,
         },
     },
 };
@@ -681,109 +681,69 @@ impl<'tcx> VmExecutor<'tcx> {
         self.content_mut(id).facts.cstr_trusted.push((start, input));
     }
 
-    /// Materialize a fresh external allocation for an `Allocated` contract
-    /// fact, returning a value carrying the allocation's provenance.
-    /// Mark the target pointer's existing allocation as live (and record its
-    /// element type for downstream `Typed` checks).  Returns `true` when the
-    /// pointer already carried an allocation, so a fresh external allocation
-    /// should *not* be materialized (which would loosen bound checks).
-    fn mark_alloc_live_keep(&mut self, val: &VmValue<'tcx>, elem_ty: Ty<'tcx>) -> bool {
-        let Some(alloc_id) = val.provenance_alloc_id() else {
-            return false;
-        };
-        self.alloc_mut(alloc_id).dead = false;
-        if self.alloc(alloc_id).is_raw_storage() {
-            self.alloc_mut(alloc_id).liveness = Some(self.tcx.lifetimes.re_static);
-        }
-        if self.alloc(alloc_id).element_ty.as_ty().is_none() {
-            self.alloc_mut(alloc_id).element_ty = ElementTy::Typed(elem_ty);
-        }
-        true
-    }
-
+    /// Attach storage without discarding pointer metadata such as read-only access.
     fn materialize_external_alloc(
         &mut self,
         elem_ty: Ty<'tcx>,
-        count: &Int,
-        val_ty: Ty<'tcx>,
-        huge: bool,
-    ) -> VmValue<'tcx> {
-        let elem_sz_raw = self.size_of_ty(elem_ty);
-        let heap_align = self.align_sym(elem_ty);
-        let heap_align_n = Self::non_trivial_align(heap_align.clone());
-        let (heap_id, heap_base) = if huge || elem_sz_raw == 0 {
-            // Legacy placeholder for struct fields and generic elements.
-            // assert_allocated_fact records the contract's finite byte range;
-            // the placeholder itself supplies no coverage evidence.
-            let max_size = self.int(i64::MAX as u64);
-            self.allocate_with_kind(
-                max_size,
-                heap_align.clone(),
-                Some(elem_ty),
-                AllocKind::External { len: None },
-            )
-        } else {
-            let elem_sz = self.int(elem_sz_raw);
-            let total = formula::byte_len(self, count, &elem_sz);
-            self.allocate_with_kind(
-                total,
-                heap_align,
-                Some(elem_ty),
-                AllocKind::External { len: None },
-            )
-        };
-        self.content_mut(heap_id).facts.init = true;
-        VmValue {
-            z3_term: heap_base,
-            ty: val_ty,
-            provenance: Some(Provenance {
-                alloc_id: heap_id,
-                offset: self.int(0),
-                offset_kind: None,
-            }),
-            facts: ValueFacts {
-                non_null: true,
-                read_only: false,
-                interior_mutability_scopes: Vec::new(),
-                dangling: false,
-                received: false,
-                init: true,
-                in_bounds: true,
-                index_bounds: None,
-                align_n: heap_align_n,
-                into_raw_id: None,
-                read_by: None,
-            },
-            source: ValueSource::None,
+        value: &mut VmValue<'tcx>,
+    ) -> AllocId {
+        let align = self.align_sym(elem_ty);
+        if value.facts.align_n.is_none() {
+            value.facts.align_n = Self::non_trivial_align(align.clone());
         }
+        let (id, base) = self.allocate_external(None, align, Some(elem_ty));
+        self.content_mut(id).facts.init = true;
+        value.z3_term = base;
+        value.provenance = Some(Provenance {
+            alloc_id: id,
+            offset: self.int(0),
+            offset_kind: None,
+        });
+        value.facts.non_null = true;
+        value.facts.init = true;
+        value.facts.in_bounds = true;
+        id
     }
 
-    /// Assert an `Allocated(p, T, n)` contract fact by materializing a fresh
-    /// external allocation for the pointer-typed target.
-    ///
-    /// - For a whole pointer parameter (`src`), the allocation is sized
-    ///   `n * sizeof(T)` so downstream pointer arithmetic stays in bounds.
-    /// - For a plain pointer *field* (e.g. `RawVecInner::ptr`), the allocation
-    ///   is written back to the field via `set_contract_target_value` and
-    ///   retains an unknown extent with a separately recorded covered range.
-    /// - For `Downcast` targets, record the range on the existing payload.
+    /// Record the byte range guaranteed by `Allocated(p, T, n)`.
+    /// Preserve an existing allocation and its known ranges. Projected
+    /// payloads must already have provenance in their container.
     fn assert_allocated_fact(&mut self, property: &Property<'tcx>) {
-        if self
-            .contract_target_value(property)
-            .and_then(|value| value.provenance_alloc_id())
-            .is_some_and(|id| self.allocation_is_dead(id))
-        {
+        let Some(mut value) = self.contract_target_value(property) else {
             return;
-        }
+        };
         let Some((elem_ty, count)) = self.typed_memory_access(property) else {
             return;
         };
-        self.materialize_allocated_fact(property, elem_ty, &count);
-        let Some(value) = self.contract_target_value(property) else {
-            return;
-        };
-        let Some(alloc_id) = value.provenance_alloc_id() else {
-            return;
+        let alloc_id = if let Some(id) = value.provenance_alloc_id() {
+            if self.allocation_is_dead(id) {
+                return;
+            }
+            if property
+                .target_place()
+                .is_some_and(|place| place.projections.is_empty())
+            {
+                if self.alloc(id).is_raw_storage() {
+                    self.alloc_mut(id).liveness = Some(self.tcx.lifetimes.re_static);
+                }
+                if self.alloc(id).element_ty.as_ty().is_none() {
+                    self.alloc_mut(id).element_ty = ElementTy::Typed(elem_ty);
+                }
+            }
+            id
+        } else {
+            // A downcast or dereference cannot introduce a new allocation
+            // in its container. Only plain slots can acquire provenance.
+            if property
+                .target_place()
+                .and_then(|p| p.plain_field_path())
+                .is_none()
+            {
+                return;
+            }
+            let id = self.materialize_external_alloc(elem_ty, &mut value);
+            self.set_contract_target_value(property, value.clone());
+            id
         };
         // One `[E]` object covers as many elements as its length.
         let Some(count) = self.contract_elem_count(&value, elem_ty, &count) else {
@@ -797,7 +757,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 .provenance
                 .as_ref()
                 .is_some_and(|prov| prov.offset.simplify().as_u64() == Some(0))
-            && matches!(self.alloc(alloc_id).kind, AllocKind::External { len: None })
+            && matches!(
+                self.alloc(alloc_id).kind,
+                AllocKind::External { len: None, .. }
+            )
         {
             self.alloc_mut(alloc_id).set_slice_len(count.clone());
             if self
@@ -815,92 +778,14 @@ impl<'tcx> VmExecutor<'tcx> {
         let bytes = formula::byte_len(self, &count, &stride);
         // The range lies in one allocation, which is at most `isize::MAX` bytes.
         self.push_path_constraint(bytes.le(&self.isize_max()));
+        if self.alloc(alloc_id).known_extent().is_none() {
+            self.push_path_constraint(self.alloc(alloc_id).size.ge(&bytes));
+        }
         let range = AllocBoundFact::Bytes {
             address: value.z3_term,
             size: bytes,
         };
         self.alloc_mut(alloc_id).record_bound(range);
-    }
-
-    fn materialize_allocated_fact(
-        &mut self,
-        property: &Property<'tcx>,
-        elem_ty: Ty<'tcx>,
-        count_term: &Int,
-    ) {
-        let has_nonfield = property
-            .target_place()
-            .map(|cp| {
-                cp.projections
-                    .iter()
-                    .any(|p| !matches!(p, crate::contract::ContractProjection::Field { .. }))
-            })
-            .unwrap_or(false);
-
-        if has_nonfield {
-            // The range belongs to the projected value. Replacing its container
-            // would erase the identity of the existing link (or invent a link).
-            return;
-        } else {
-            let Some((local, field_path)) = self.contract_field_path(property) else {
-                return;
-            };
-            if field_path.is_empty() {
-                let Some(val) = self.local_value(local).cloned() else {
-                    return;
-                };
-                if self.mark_alloc_live_keep(&val, elem_ty) {
-                    return;
-                }
-                let mut v = self.materialize_external_alloc(elem_ty, count_term, val.ty, false);
-                v.source = val.source;
-                self.set_local(local, v);
-            } else {
-                // A raw-pointer field to a simple element type carries the allocation directly.
-                let is_direct_simple_ptr = self
-                    .field_value(local, &field_path)
-                    .map(|val| {
-                        matches!(val.ty.kind(), rustc_middle::ty::TyKind::RawPtr(..))
-                            && (elem_ty.is_primitive()
-                                || matches!(elem_ty.kind(), rustc_middle::ty::TyKind::Param(_)))
-                    })
-                    .unwrap_or(false);
-                let Some(val) = self.field_value(local, &field_path).cloned() else {
-                    return;
-                };
-                if val.provenance_alloc_id().is_some_and(|id| {
-                    self.alloc(id).slice_len().is_some()
-                        && self.alloc(id).element_ty.as_ty() == Some(elem_ty)
-                }) {
-                    return;
-                }
-                if let Some(alloc_id) = val.provenance_alloc_id() {
-                    self.alloc_mut(alloc_id).dead = false;
-                    if self.alloc(alloc_id).size.as_u64().is_some() {
-                        return;
-                    }
-                }
-                // A direct simple pointer field carries the allocation itself; a
-                // wrapped field / pointer-to-ADT materializes the *field* target
-                // (unbounded via `huge`) so a downstream `Allocated` sees the
-                // freshly-sized allocation.
-                let mut v = self.materialize_external_alloc(
-                    elem_ty,
-                    count_term,
-                    val.ty,
-                    is_direct_simple_ptr,
-                );
-                // The size materialization must not clobber a *stronger*
-                // alignment fact already on the field (e.g. `Align(ptr, usize)`
-                // set `align_n = 8`, but `Allocated(ptr, u8, n)` re-materializes
-                // with `u8`'s align of 1 → `align_n = None`).
-                if v.facts.align_n.is_none() {
-                    v.facts.align_n = val.facts.align_n.clone();
-                }
-                v.source = val.source;
-                self.set_field_value(local, field_path, v);
-            }
-        }
     }
 
     /// Resolve a contract place to the slot holding its value. An enum
@@ -1281,8 +1166,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Int> {
         match expr {
             ContractExpr::Const(v) => Some(self.int(*v as u64)),
-            ContractExpr::SizeOf(ty) => Some(self.contract_size_of(*ty)),
-            ContractExpr::AlignOf(ty) => Some(self.align_sym_read(*ty)),
+            ContractExpr::SizeOf(_) | ContractExpr::AlignOf(_) => self.eval_layout_expr(None, expr),
             ContractExpr::Place(cp) => {
                 let path = cp.plain_field_path()?;
                 self.path_state.mem_units[alloc_id.0]
@@ -1798,7 +1682,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let pointer = self.bound_contract_place_value(place)?;
                 self.rc_owner_count(&pointer, *owner)
             }
-            ContractExpr::SizeOf(ty) => Some(self.contract_size_of(*ty)),
+            ContractExpr::SizeOf(_) | ContractExpr::AlignOf(_) => self.eval_layout_expr(None, expr),
             ContractExpr::Place(cp) => {
                 if let Some(value) = self.bound_contract_place_value(cp) {
                     return Some(value.z3_term);

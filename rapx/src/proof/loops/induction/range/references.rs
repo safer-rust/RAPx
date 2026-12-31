@@ -231,7 +231,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                         let provenance = value.provenance.as_ref()?;
                         let (referent, actual) =
                             replayed.storage_location(provenance.alloc_id, &provenance.offset);
-                        let expected = &offset + &selected * replayed.contract_size_of(source_item);
+                        let expected = &offset + &selected * replayed.size_sym_read(source_item);
                         let same_length = match &extent {
                             None => Bool::from_bool(true),
                             Some(len) => value.slice_metadata_len()?.eq(len),

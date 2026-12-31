@@ -189,7 +189,7 @@ impl PropertyChecker {
             };
             Some(StoredType {
                 ty,
-                aggregate: matches!(ty.kind(), TyKind::Adt(..)),
+                aggregate: matches!(ty.kind(), TyKind::Adt(..) | TyKind::Tuple(_)),
                 payload: maybe_uninit_inner(slot),
                 access,
                 written,
@@ -201,30 +201,25 @@ impl PropertyChecker {
             })
         };
         let fields = |ty: Ty<'tcx>| {
-            let TyKind::Adt(def, args) = ty.kind() else {
-                return None;
-            };
-            if !def.is_struct() {
+            if !matches!(ty.kind(), TyKind::Adt(def, _) if def.is_struct())
+                && !matches!(ty.kind(), TyKind::Tuple(_))
+            {
                 return None;
             }
             let Some(layout) = mir_utils::layout_of_ty(vm_state.tcx, query.caller, ty) else {
                 return projected_field_type(vm_state, query, property, ty)
                     .map(StructFields::Projected);
             };
-            let fields = def
-                .non_enum_variant()
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(i, field)| {
-                    let ty = mir_utils::field_ty(vm_state.tcx, field, args);
-                    StructField {
+            let fields = (0..layout.fields.count())
+                .map(|i| {
+                    let ty = mir_utils::projected_field_ty(vm_state.tcx, ty, &[i])?;
+                    Some(StructField {
                         offset: layout.fields.offset(i).bytes(),
                         ty,
                         wrapper: field_wrapper(vm_state, ty),
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Option<_>>()?;
             Some(StructFields::Layout {
                 fields,
                 storage_initialized: vm_state.content(allocation?).facts.init,
@@ -276,7 +271,9 @@ impl PropertyChecker {
             fields: &fields,
             all_bits_valid: &|| Self::all_bit_patterns_valid(expected_ty),
             aligned: &|| {
-                Self::value_aligned_to(vm_state, &value, vm_state.align_of_ty(expected_ty).max(1))
+                vm_state
+                    .known_align_of_ty(expected_ty)
+                    .is_some_and(|align| Self::value_aligned_to(vm_state, &value, align))
             },
             sizes: &|| {
                 vm_state

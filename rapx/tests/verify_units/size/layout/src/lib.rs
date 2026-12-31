@@ -150,3 +150,57 @@ pub fn excludes_three(layout: Layout) {
 pub fn literal_alignment() -> *const u8 {
     8usize as *const u8
 }
+
+#[repr(C, packed)]
+pub struct Packed<T>(u8, T);
+
+#[repr(C)]
+pub union Overlap<T: Copy> {
+    a: T,
+    b: T,
+}
+
+#[rapx::requires(ValidNum(actual >= minimum))]
+unsafe fn at_least(actual: usize, minimum: usize) {
+    let _ = (actual, minimum);
+}
+
+#[rapx::verify]
+pub fn packed_field_alignment<T>(_: &Packed<T>) {
+    unsafe { at_least(align_of::<Packed<T>>(), align_of::<T>()) }
+}
+
+#[rapx::verify]
+pub fn union_field_sum<T: Copy>(_: &Overlap<T>) {
+    unsafe { at_least(size_of::<Overlap<T>>(), size_of::<T>() + size_of::<T>()) }
+}
+
+#[rapx::verify]
+pub fn union_field_bound<T: Copy>(_: &Overlap<T>) {
+    unsafe { at_least(size_of::<Overlap<T>>(), size_of::<T>()) }
+}
+
+#[rapx::verify]
+pub fn array_element_stride(last: u16) {
+    // A dynamic final element keeps the aggregate in MIR. Repeated bytes
+    // make the expected value independent of the target's byte order.
+    let words = [0x0101_u16, 0x0303, 0x0606, last];
+    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 8) };
+    unsafe { at_least(bytes[3] as usize, 6) }
+}
+
+#[rapx::verify]
+pub fn tuple_field_read<T: Copy>(pair: &(u8, T)) -> T {
+    unsafe { std::ptr::read(&pair.1) }
+}
+
+#[rapx::requires(ValidNum(size_of(T) * n < isize::MAX))]
+unsafe fn below_limit<T>(n: usize) {
+    let _ = n;
+}
+
+#[rapx::verify]
+pub fn strict_slice_limit(bytes: &[u8]) {
+    // The largest valid byte slice can have exactly isize::MAX elements.
+    unsafe { below_limit::<u8>(bytes.len()) }
+}

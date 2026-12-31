@@ -158,8 +158,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
                         && byte_value <= u8::MAX as u64
-                        && let Some(bytes) =
-                            concrete_count.and_then(|count| count.checked_mul(self.size_of_ty(ty)))
+                        && let Some(bytes) = concrete_count
+                            .and_then(|count| count.checked_mul(self.known_size_of_ty(ty)?))
                         && bytes <= crate::limit::MAX_EXACT_RANGE_REPEAT as u64
                         && self.fill_external_bytes(pointer, bytes, byte_value)
                     {
@@ -183,13 +183,15 @@ impl<'tcx> VmExecutor<'tcx> {
                 let value_bits = if byte_value == 0 {
                     0
                 } else {
-                    let size = self.size_of_ty(ty);
-                    if !matches!(ty.kind(), TyKind::Uint(_)) || size == 0 || size > 8 {
+                    let Some(size) = self
+                        .known_size_of_ty(ty)
+                        .filter(|s| matches!(ty.kind(), TyKind::Uint(_)) && (1..=8).contains(s))
+                    else {
                         self.record_unsupported_effect(&format!(
-                            "FillBytes nonzero fill unsupported: pointee={ty:?}, size={size}"
+                            "FillBytes nonzero fill unsupported: pointee={ty:?}"
                         ));
                         return;
-                    }
+                    };
                     (0..size).fold(0_u64, |bits, index| bits | (byte_value << (8 * index)))
                 };
                 let mut value = VmValue::new(self.int(value_bits), ty);

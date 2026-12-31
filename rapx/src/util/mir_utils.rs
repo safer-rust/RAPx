@@ -1026,25 +1026,6 @@ pub fn layout_align_bytes(layout: &rustc_abi::TyAndLayout<'_, Ty<'_>>) -> u64 {
     layout.align.bytes()
 }
 
-/// Byte offset of a struct field within its container type (0 on failure).
-pub fn field_offset_in_bytes<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    caller: DefId,
-    ty: Ty<'tcx>,
-    field_idx: usize,
-) -> u64 {
-    let Some(layout) = layout_of_ty(tcx, caller, ty) else {
-        return 0;
-    };
-    if let rustc_abi::FieldsShape::Arbitrary { ref offsets, .. } = layout.fields {
-        let idx = rustc_abi::FieldIdx::from_usize(field_idx);
-        if idx.as_usize() < offsets.len() {
-            return offsets[idx].bytes();
-        }
-    }
-    0
-}
-
 /// Whether `ty` mentions a (type) generic parameter anywhere in its structure,
 /// e.g. `T`, `*mut T`, `Option<T>`.
 pub(crate) fn ty_has_type_param(ty: Ty<'_>) -> bool {

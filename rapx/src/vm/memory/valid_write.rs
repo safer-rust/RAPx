@@ -105,11 +105,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     .into_iter()
                     .enumerate()
                     .find_map(|(index, field)| {
-                        let within = &start - self.int(self.field_offset_in_bytes(storage, index));
+                        let within = &start - self.int(self.field_offset_in_bytes(storage, index)?);
                         let end = &within + count * self.int(width);
                         self.path_implies(&Bool::and(&[
                             &within.ge(&self.int(0)),
-                            &end.le(&self.int(self.size_of_ty(field))),
+                            &end.le(&self.int(self.known_size_of_ty(field)?)),
                         ]))
                         .then_some((field, within))
                     })

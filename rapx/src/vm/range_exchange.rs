@@ -163,7 +163,10 @@ impl<'tcx> VmExecutor<'tcx> {
             let factor = size.div(&word);
             let valid = size.gt(0)
                 & size.modulo(&word).eq(0)
-                & alloc.align.ge(self.int(self.align_of_ty(*element)))
+                & alloc.align.ge(self.int(
+                    self.known_align_of_ty(*element)
+                        .ok_or("unknown range word alignment")?,
+                ))
                 & a.eq(&index * &factor)
                 & b.eq((len - &index) * &factor);
             if !self.path_implies(&valid) {
@@ -298,7 +301,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .ok_or("mem exchange could not identify both live backing allocations")?;
         let a_alloc = self.alloc(a);
         let b_alloc = self.alloc(b);
-        if a_alloc.has_unbounded_size() || b_alloc.has_unbounded_size() {
+        if a_alloc.known_extent().is_none() || b_alloc.known_extent().is_none() {
             return Err("mem exchange needs known backing extents");
         }
         let a_start = &a_alloc.base + &a_offset;

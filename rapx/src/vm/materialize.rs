@@ -173,7 +173,7 @@ impl<'tcx> VmExecutor<'tcx> {
                             self.fresh_integer_input("result_slice_len", self.tcx.types.usize);
                         let bytes = Int::mul(&[&len, &self.size_sym(elem)]);
                         let allocation = self.alloc_mut(alloc_id);
-                        allocation.size = bytes;
+                        allocation.set_known_size(bytes);
                         allocation.set_slice_len(len);
                     }
                 }
@@ -214,7 +214,7 @@ impl<'tcx> VmExecutor<'tcx> {
             || prov.offset.simplify().as_u64() != Some(0)
             || !matches!(
                 self.alloc(prov.alloc_id).kind,
-                AllocKind::External { len: None }
+                AllocKind::External { len: None, .. }
             )
             || self.allocation_is_dead(prov.alloc_id)
             || self.content(prov.alloc_id).indexed_elements_modified
@@ -377,7 +377,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             _ => {
                 let align = self.align_sym(pointee_ty);
-                let size = self.object_size_sym(pointee_ty);
+                let size = self.size_sym(pointee_ty);
                 self.allocate_with_kind(size, align, Some(pointee_ty), AllocKind::Object)
             }
         }
@@ -408,12 +408,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.allocate_typed_referent(pointee_ty)
         } else {
             let align = self.align_sym(elem_ty);
-            self.allocate_with_kind(
-                self.isize_max(),
-                align,
-                Some(elem_ty),
-                AllocKind::External { len: None },
-            )
+            self.allocate_external(None, align, Some(elem_ty))
         };
         let initialized = !crate::def_ids::strips_to_maybe_uninit(pointee_ty);
         self.content_mut(alloc_id).facts.init = initialized;
@@ -481,16 +476,11 @@ impl<'tcx> VmExecutor<'tcx> {
             // The complete DST includes padding up to its aggregate alignment.
             let rounded = Int::add(&[&self.int(offset + align - 1), &data_size]);
             let align = self.int(align);
-            Int::mul(&[&rounded.div(&align), &align])
+            Some(Int::mul(&[&rounded.div(&align), &align]))
         } else {
-            self.isize_max()
+            None
         };
-        let (alloc_id, _) = self.allocate_with_kind(
-            size,
-            self.int(1),
-            Some(pointee),
-            AllocKind::External { len: None },
-        );
+        let (alloc_id, _) = self.allocate_external(size, self.int(1), Some(pointee));
         if let Some(len) = tail_len {
             self.alloc_mut(alloc_id).set_slice_len(len);
         }
@@ -498,7 +488,7 @@ impl<'tcx> VmExecutor<'tcx> {
         // pointees. Materialize annotated pointees after Typed is established.
         if !matches!(pointee.kind(), TyKind::Adt(adt, _) if crate::contract::attr::has_rapx_struct_invariant(self.tcx, adt.did()))
         {
-            self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, 0);
+            self.decompose_pointee_fields(alloc_id, Vec::new(), pointee, pointee, 0, Some(0));
             self.assert_alloc_pointee_invariants(alloc_id, pointee);
         }
         let value = VmValue {
@@ -663,7 +653,7 @@ impl<'tcx> VmExecutor<'tcx> {
         );
     }
 
-    /// Rebuild a little-endian scalar from initialized bytes, or return `None` for gaps.
+    /// Rebuild a target-endian scalar from initialized bytes, or return `None` for gaps.
     pub(crate) fn term_from_bytes(
         &self,
         alloc_id: AllocId,
@@ -673,7 +663,8 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut term = self.int(0);
         let radix = self.int(256);
         for j in (0..size).rev() {
-            let off = offset + j;
+            let index = self.byte_index(size as u64, j as u64);
+            let off = offset + index as usize;
             if !self.is_byte_init(alloc_id, off) {
                 return None;
             }
@@ -692,7 +683,7 @@ impl<'tcx> VmExecutor<'tcx> {
         ty: Ty<'tcx>,
         root_ty: Ty<'tcx>,
         depth: usize,
-        byte_offset: usize,
+        byte_offset: Option<usize>,
     ) {
         if depth >= MAX_FIELD_DEPTH {
             return;
@@ -708,7 +699,10 @@ impl<'tcx> VmExecutor<'tcx> {
             _ => return,
         };
         for (idx, field_ty) in fields.into_iter().enumerate() {
-            let field_off = byte_offset + self.field_offset_in_bytes(ty, idx) as usize;
+            let field_off = byte_offset.and_then(|base| {
+                let offset = usize::try_from(self.field_offset_in_bytes(ty, idx)?).ok()?;
+                base.checked_add(offset)
+            });
             let mut field_path = field_prefix.clone();
             field_path.push(idx);
             if self.load_value(alloc_id, root_ty, &field_path).is_some() {
@@ -717,13 +711,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let mut value = if let Some(pointee) = self.transparent_wrapped_ptr_pointee(field_ty) {
                 let source = self.symbolic_enum_pointer_field_source(field_ty);
                 let align = self.int(1);
-                let size = self.isize_max();
-                let (field_alloc, _) = self.allocate_with_kind(
-                    size,
-                    align,
-                    Some(pointee),
-                    AllocKind::External { len: None },
-                );
+                let (field_alloc, _) = self.allocate_external(None, align, Some(pointee));
                 self.content_mut(field_alloc).facts.init = true;
                 let term = Int::fresh_const(&format!("pointee_nn_{idx}"));
                 let mut value = VmValue::new(term, field_ty);
@@ -739,7 +727,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     pointee,
                     pointee,
                     depth + 1,
-                    0,
+                    Some(0),
                 );
                 value
             } else {
@@ -761,9 +749,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     | TyKind::Bool
                     | TyKind::Char => {
                         // Reuse bytes written through another view when available.
-                        let size = self.size_of_ty(field_ty) as usize;
                         let term = self
-                            .term_from_bytes(alloc_id, field_off, size)
+                            .known_size_of_ty(field_ty)
+                            .and_then(|size| {
+                                self.term_from_bytes(alloc_id, field_off?, size as usize)
+                            })
                             .unwrap_or_else(|| Int::fresh_const(&format!("pointee_field_{idx}")));
                         VmValue::new(term, field_ty)
                     }

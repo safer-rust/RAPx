@@ -28,7 +28,7 @@ use crate::def_ids::{
     other_api::{SizedTypeProperty, sized_type_property},
     type_ids,
 };
-use crate::limit::MAX_FIELD_DEPTH;
+use crate::limit::{MAX_BYTE_STORES, MAX_FIELD_DEPTH, MAX_INIT_BYTES, MAX_INTERIOR_MUTABLE_RANGES};
 use crate::util::{mir_scan, mir_utils};
 use rustc_abi::{BackendRepr, VariantIdx};
 use rustc_hir::def_id::DefId;
@@ -103,7 +103,9 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let (root, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
         let Some(start) = offset.as_u64() else { return };
-        let size = self.size_of_ty(ty);
+        let Some(size) = self.known_size_of_ty(ty) else {
+            return;
+        };
         let Some(end) = start.checked_add(size).filter(|&end| end > start) else {
             return;
         };
@@ -177,7 +179,7 @@ impl<'tcx> VmExecutor<'tcx> {
         index: &Int,
         ty: Ty<'tcx>,
     ) -> Option<(AllocId, Int)> {
-        let size = self.size_of_ty(ty);
+        let size = self.known_size_of_ty(ty)?;
         if size == 0 {
             return None;
         }
@@ -295,7 +297,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     // Avoid expanding a large array of alternating writable and
                     // frozen fields into a large number of solver assertions.
                     let count = length.try_to_target_usize(self.tcx)?;
-                    if count.checked_mul(elem_ranges.len() as u64)? > 64 {
+                    if count.checked_mul(elem_ranges.len() as u64)? > MAX_INTERIOR_MUTABLE_RANGES {
                         return None;
                     }
                     for index in 0..count {
@@ -1283,7 +1285,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if owner_ty.is_none()
             && !self.content(alloc_id).indexed_elements_modified
             && let Some(element_ty) = element_ty
-            && let size = self.size_of_ty(element_ty)
+            && let Some(size) = self.known_size_of_ty(element_ty)
             && size != 0
             && let Some(view_ty) = self.array_view_ty(alloc_id, element_ty, offset / size)
         {
@@ -1334,9 +1336,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     .fields
                     .get(rustc_abi::FieldIdx::from_usize(field_index))?;
                 let inner = mir_utils::field_ty(self.tcx, field, args);
-                if self.field_offset_in_bytes(ty, field_index) != 0
-                    || self.size_of_ty(ty) != self.size_of_ty(inner)
-                {
+                if self.transparent_field_ty(ty) != Some(inner) {
                     return None;
                 }
                 ty = inner;
@@ -1363,10 +1363,10 @@ impl<'tcx> VmExecutor<'tcx> {
         if content.indexed_elements_modified {
             return Vec::new();
         }
-        let size = self.size_of_ty(element_ty);
-        if let Some(index) = offset
-            .as_u64()
-            .filter(|offset| size != 0 && offset % size == 0)
+        if let Some(size) = self.known_size_of_ty(element_ty)
+            && let Some(index) = offset
+                .as_u64()
+                .filter(|offset| size != 0 && offset % size == 0)
             && let Some(view_ty) = self.array_view_ty(alloc, element_ty, index / size)
             && let Ok(index) = usize::try_from(index / size)
         {
@@ -1427,7 +1427,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Vec<usize>> {
         // Resolve a concrete array element before looking for ADT or tuple fields.
         if let TyKind::Array(element, length) = ty.kind_ref() {
-            let size = self.size_of_ty(*element);
+            let size = self.known_size_of_ty(*element)?;
             let index = offset.checked_div(size)?;
             if index >= length.try_to_target_usize(self.tcx)? {
                 return None;
@@ -1458,8 +1458,8 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let mut found = None;
         for (index, field_ty) in fields.into_iter().enumerate() {
-            let start = self.field_offset_in_bytes(ty, index);
-            let size = self.size_of_ty(field_ty);
+            let start = self.field_offset_in_bytes(ty, index)?;
+            let size = self.known_size_of_ty(field_ty)?;
             if offset < start || offset - start >= size {
                 continue;
             }
@@ -1488,7 +1488,7 @@ impl<'tcx> VmExecutor<'tcx> {
     fn concrete_array_view(&self, pointer: &VmValue<'tcx>) -> Option<(AllocId, Ty<'tcx>, usize)> {
         let provenance = pointer.provenance.as_ref()?;
         let pointee_ty = mir_utils::pointee_ty(pointer.ty)?;
-        let size = self.size_of_ty(pointee_ty);
+        let size = self.known_size_of_ty(pointee_ty)?;
         let offset = provenance.offset.simplify().as_u64()?;
         if size == 0 || offset % size != 0 {
             return None;
@@ -1534,7 +1534,9 @@ impl<'tcx> VmExecutor<'tcx> {
         if element_ty != pointee_ty || value.ty != pointee_ty {
             return false;
         }
-        let element_size = self.size_of_ty(pointee_ty);
+        let Some(element_size) = self.known_size_of_ty(pointee_ty) else {
+            return false;
+        };
         if element_size == 0 {
             return false;
         }
@@ -1567,7 +1569,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .byte_array
             .is_some()
         {
-            if element_size <= 256 {
+            if element_size <= MAX_BYTE_STORES {
                 for byte in 0..element_size {
                     let offset = Int::add(&[&provenance.offset, &self.int(byte)]);
                     let unknown = Int::fresh_const("written_byte");
@@ -1614,11 +1616,14 @@ impl<'tcx> VmExecutor<'tcx> {
                         if field as u64 >= length.try_to_target_usize(self.tcx)? {
                             return None;
                         }
-                        (*inner, (field as u64).checked_mul(self.size_of_ty(*inner))?)
+                        (
+                            *inner,
+                            (field as u64).checked_mul(self.known_size_of_ty(*inner)?)?,
+                        )
                     }
                     _ => (
                         *self.aggregate_field_tys(ty).get(field)?,
-                        self.field_offset_in_bytes(ty, field),
+                        self.field_offset_in_bytes(ty, field)?,
                     ),
                 };
                 offset = offset.checked_add(field_offset)?;
@@ -1645,6 +1650,12 @@ impl<'tcx> VmExecutor<'tcx> {
 
     pub(crate) fn address_of_place(&mut self, place: &Place<'tcx>) -> Option<VmValue<'tcx>> {
         self.ensure_local_allocation(place.local);
+        for (base, projection) in place.iter_projections() {
+            if let ProjectionElem::Field(index, field) = projection {
+                let ty = base.ty(self.frame_body(), self.tcx).ty;
+                self.ensure_field_offset(ty, index.as_usize(), field);
+            }
+        }
         self.allocated_place_address(place)
     }
 
@@ -1701,16 +1712,12 @@ impl<'tcx> VmExecutor<'tcx> {
 
         for proj in place.projection.iter() {
             if let ProjectionElem::Index(local) = proj {
-                // Slice addresses use the same symbolic stride as pointer addition,
-                // including a zero stride for ZSTs. Arrays retain the stride used
-                // when their stack allocation was materialized.
-                let (elem_ty, elem_sz) = match current_ty.kind_ref() {
-                    TyKind::Slice(e) => (*e, self.contract_size_of(*e)),
-                    TyKind::Array(e, _) => (*e, self.int(self.size_of_ty(*e).max(1))),
+                let elem_ty = match current_ty.kind_ref() {
+                    TyKind::Slice(e) | TyKind::Array(e, _) => *e,
                     _ => return None,
                 };
                 let idx = self.local_value(local)?.z3_term.clone();
-                let scaled = Int::mul(&[&idx, &elem_sz]);
+                let scaled = Int::mul(&[&idx, &self.size_sym_read(elem_ty)]);
                 term = Int::add(&[&term, &scaled]);
                 if let Some(ref mut prov) = provenance {
                     prov.offset = Int::add(&[&prov.offset, &scaled]);
@@ -1737,7 +1744,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 } else {
                     index
                 };
-                let stride = self.int(self.size_of_ty(elem_ty).max(1));
+                let stride = self.size_sym_read(elem_ty);
                 let scaled = Int::mul(&[&index, &stride]);
                 term = Int::add(&[&term, &scaled]);
                 if let Some(ref mut prov) = provenance {
@@ -1751,13 +1758,12 @@ impl<'tcx> VmExecutor<'tcx> {
                 ProjectionElem::Field(field_idx, _) => {
                     let fidx = field_idx.as_usize();
                     field_path.push(fidx);
-                    let field_offset = if option_variant.is_some() {
+                    let field_off = if option_variant.is_some() {
                         // Option's niche payload occupies the enum's storage.
-                        0
+                        self.int(0)
                     } else {
-                        self.field_offset_in_bytes(current_ty, fidx)
+                        self.field_offset_term(current_ty, fidx)?
                     };
-                    let field_off = self.int(field_offset);
                     let field_ty = match current_ty.kind_ref() {
                         TyKind::Adt(adt, args) if adt.is_enum() => {
                             let variant = option_variant.take()?;
@@ -1909,31 +1915,11 @@ impl<'tcx> VmExecutor<'tcx> {
         // and callee stack slots and can redirect deferred writes.
         let base = Int::fresh_const(name.as_str());
         let id = AllocId(self.path_state.mem_units.len());
-        // For arrays, track the element type (not the array type) so that
-        // len() computes `size / elem_size` correctly.  When the element size
-        // is unknown (a generic `T`), `size_of::<[T; N]>()` collapses to 0, so
-        // instead record the element count `N` as a symbolic term — this keeps
-        // `len() = size / elem_size` equal to `N`, letting downstream
-        // InBound checks (e.g. `get_unchecked_mut(idx)` where `idx < N`) be
-        // discharged against the loop's `idx < N` path condition.
-        let (size_term, element_ty, slice_len) = match ty.kind_ref() {
-            TyKind::Array(elem, const_len) => {
-                // Concrete element size (`.max(1)` so a generic `T` collapses to
-                // 1 byte, keeping `len() = size / elem_size` equal to the
-                // symbolic element count `N`).  Deliberately *not* the symbolic
-                // `size_sym(elem)`: materializing `sizeof_MaybeUninit<T>` here
-                // would let `access_bytes` read it back as an unbounded access
-                // size, breaking `Allocated(&mut MaybeUninit<T>, T, 1)` against
-                // the iterator provenance (array_try_from_fn_ext).
-                let elem_size = self.size_of_ty(*elem).max(1);
-                let n_term = self.const_len_term(const_len);
-                let size = match n_term.as_u64() {
-                    Some(n) => self.int(n.saturating_mul(elem_size)),
-                    None => Int::mul(&[&n_term, &self.int(elem_size)]),
-                };
-                (size, Some(*elem), Some(n_term))
-            }
-            _ => (self.object_size_sym(ty), Some(ty), None),
+        // Track the count independently of byte size, including for ZSTs.
+        let size_term = self.size_sym(ty);
+        let (element_ty, slice_len) = match ty.kind_ref() {
+            TyKind::Array(elem, len) => (Some(*elem), Some(self.const_len_term(len))),
+            _ => (Some(ty), None),
         };
         let mut alloc = Allocation::new(base, size_term, align, element_ty, AllocKind::Object);
         if let Some(len) = slice_len {
@@ -1946,369 +1932,12 @@ impl<'tcx> VmExecutor<'tcx> {
         self.path_state.current_frame.local_alloc.insert(local, id);
     }
 
-    pub(crate) fn field_offset_in_bytes(&self, ty: Ty<'tcx>, field_idx: usize) -> u64 {
-        mir_utils::field_offset_in_bytes(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            ty,
-            field_idx,
-        )
-    }
-
-    pub(crate) fn size_of_ty(&self, ty: Ty<'tcx>) -> u64 {
-        self.known_size_of_ty(ty).unwrap_or(0)
-    }
-
-    /// The size of `ty` when its layout is known; `None` for an unknown layout
-    /// such as `[T; N]` with a generic `T`.
-    pub(crate) fn known_size_of_ty(&self, ty: Ty<'tcx>) -> Option<u64> {
-        if let Some(layout) =
-            mir_utils::layout_of_ty(self.tcx, self.path_state.current_frame.current_def_id, ty)
-        {
-            // The static layout of a DST only describes its sized prefix.
-            // A zero-byte prefix does not make a slice a ZST.
-            return layout.is_sized().then(|| layout.size.bytes());
-        }
-        // An array of a zero-sized element is zero-sized for every length.
-        match ty.kind_ref() {
-            TyKind::Array(elem, _) if self.known_size_of_ty(*elem) == Some(0) => Some(0),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn align_of_ty(&self, ty: Ty<'tcx>) -> u64 {
-        mir_utils::layout_of_ty(self.tcx, self.path_state.current_frame.current_def_id, ty)
-            .map(|l| mir_utils::layout_align_bytes(&l))
-            .unwrap_or(1)
-    }
-
     pub(crate) fn allocation_size(&self, alloc_id: AllocId) -> &Int {
         &self.alloc(alloc_id).size
     }
 
     pub(crate) fn allocation_base(&self, alloc_id: AllocId) -> &Int {
         &self.alloc(alloc_id).base
-    }
-
-    /// Get the element size (in bytes) for a pointer type, peeling
-    /// through `*const T`, `*mut T`, `&T`, and `&[T]` to find `size_of(T)`.
-    pub(crate) fn pointee_elem_size(&self, ty: Ty<'tcx>) -> u64 {
-        let inner = match ty.kind_ref() {
-            TyKind::RawPtr(inner_ty, _) | TyKind::Ref(_, inner_ty, _) => *inner_ty,
-            _ => ty,
-        };
-        match inner.kind_ref() {
-            TyKind::Slice(elem) => self.size_of_ty(*elem),
-            _ => self.size_of_ty(inner),
-        }
-    }
-
-    /// Element size of `ty` as a symbolic Z3 term.  For concrete types this is
-    /// the constant byte size; for a generic type whose `size_of` is unknown
-    /// (an unconstrained `T`) it is a single reusable symbolic constant with
-    /// `>= 0` (so `T` may be a ZST).  Using the same constant everywhere (ptr
-    /// strides, access counts, allocation sizes) lets SMT cancel the factor in
-    /// `InBound`.
-    pub(crate) fn size_sym(&mut self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(self.tcx, ty);
-        if let TyKind::Array(elem, count) = ty.kind_ref() {
-            let count = self.const_len_term(count);
-            let elem_size = self.size_sym(*elem);
-            return Int::mul(&[&count, &elem_size]);
-        }
-        let size = self.size_of_ty(ty);
-        if size > 0 || !mir_utils::ty_has_type_param(ty) {
-            return self.int(size);
-        }
-        if let Some(field_ty) = self.transparent_field_ty(ty) {
-            return self.size_sym(field_ty);
-        }
-        if let Some(s) = self.path_state.constraints.term_caches.sizes.get(&ty) {
-            return s.clone();
-        }
-        let s = Int::fresh_const(&format!("sizeof_{ty}"));
-        self.path_state
-            .constraints
-            .term_caches
-            .sizes
-            .insert(ty, s.clone());
-        if mir_utils::frozen_non_zst_param(
-            self.tcx,
-            self.path_state.current_frame.typing_owner(),
-            ty,
-        ) {
-            self.push_path_constraint(s.gt(0));
-        } else {
-            self.push_path_constraint(s.ge(0));
-        }
-        if let TyKind::Adt(def, args) = ty.kind_ref()
-            && (def.is_struct() || def.is_union())
-        {
-            let min_size = def
-                .non_enum_variant()
-                .fields
-                .iter()
-                .map(|field| self.size_of_ty(mir_utils::field_ty(self.tcx, field, args)))
-                .max()
-                .unwrap_or(0);
-            if min_size > 0 {
-                self.push_path_constraint(s.ge(&self.int(min_size)));
-            }
-        }
-        s
-    }
-
-    /// Use the same layout size for object allocations and typed accesses.
-    /// If no layout or symbolic size is available, retain the known prefix size.
-    pub(super) fn object_size_sym(&mut self, ty: Ty<'tcx>) -> Int {
-        let size = self.size_sym(ty);
-        if size.as_u64() == Some(0) && self.known_size_of_ty(ty).is_none() {
-            return self.struct_size_sym(ty).unwrap_or(size);
-        }
-        size
-    }
-
-    /// The array length `N` as a Z3 term (concrete value or symbolic const
-    /// generic).  The symbolic name mirrors `value_of_operand`'s formatting so it
-    /// is *identical* to the `const N` term appearing in path conditions.
-    pub(crate) fn const_len_term(&self, const_len: &rustc_middle::ty::Const<'tcx>) -> Int {
-        match const_len.try_to_target_usize(self.tcx) {
-            Some(v) => self.int(v),
-            None => Int::new_const(format!(
-                "const_{:?}",
-                rustc_middle::mir::Const::Ty(self.tcx.types.usize, *const_len)
-            )),
-        }
-    }
-
-    /// Read-only sibling of [`size_sym`](Self::size_sym): returns the symbolic
-    /// size for `ty`, falling back to `1` when the symbolic constant has not
-    /// been created yet (e.g. a checker invoked before the exec phase created
-    /// it).  Non-ZST concrete types return their constant byte size; a concrete
-    /// ZST or a not-yet-created generic constant falls back to `1` — a non-zero
-    /// element size keeps `size / elem_size` derivations from dividing by zero.
-    pub(crate) fn size_sym_read(&self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(self.tcx, ty);
-        if let TyKind::Array(elem, count) = ty.kind_ref() {
-            let count = self.const_len_term(count);
-            let elem_size = self.size_sym_read(*elem);
-            return Int::mul(&[&count, &elem_size]);
-        }
-        let size = self.size_of_ty(ty);
-        if size > 0 {
-            return self.int(size);
-        }
-        if let Some(field_ty) = self.transparent_field_ty(ty) {
-            return self.size_sym_read(field_ty);
-        }
-        self.path_state
-            .constraints
-            .term_caches
-            .sizes
-            .get(&ty)
-            .cloned()
-            .unwrap_or_else(|| self.int(1))
-    }
-
-    /// `sizeof_T <= isize::MAX` for each symbolic size: no value is larger.
-    /// Only size bounds (`ValidNum`) need it, and adding it to every path
-    /// condition slows down unrelated nonlinear queries.
-    pub(crate) fn size_upper_bounds(&self) -> Vec<Bool> {
-        self.path_state
-            .constraints
-            .term_caches
-            .sizes
-            .values()
-            .map(|s| s.le(&self.isize_max()))
-            .collect()
-    }
-
-    /// `size_of::<ty>()` as a contract term: the exact size when the layout is
-    /// known (0 for a ZST), otherwise the shared symbolic size from `size_sym`.
-    pub(crate) fn contract_size_of(&self, ty: Ty<'tcx>) -> Int {
-        if mir_utils::ty_has_type_param(ty) {
-            self.size_sym_read(ty)
-        } else {
-            self.int(self.size_of_ty(ty))
-        }
-    }
-
-    /// The field whose layout a generic `repr(transparent)` type has, such as
-    /// `T` in `ManuallyDrop<T>`: its only field that is not a known ZST.
-    fn transparent_field_ty(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let TyKind::Adt(def, args) = ty.kind_ref() else {
-            return None;
-        };
-        if def.is_enum() || !def.repr().transparent() {
-            return None;
-        }
-        let mut fields = def
-            .non_enum_variant()
-            .fields
-            .iter()
-            .map(|field| mir_utils::field_ty(self.tcx, field, args))
-            .filter(|field_ty| {
-                mir_utils::ty_has_type_param(*field_ty) || self.size_of_ty(*field_ty) > 0
-            });
-        let field_ty = fields.next()?;
-        fields.next().is_none().then_some(field_ty)
-    }
-
-    /// The *symbolic* element-size term of `alloc_id`'s element type, when it is
-    /// a generic type parameter (so it may be `0` for a ZST or `≥ 1` for a
-    /// non-ZST).  Returns `None` for concrete element types, where the size is a
-    /// known constant and no case split is needed.
-    pub(crate) fn generic_elem_size(&self, alloc_id: AllocId) -> Option<Int> {
-        let elem_ty = self.alloc(alloc_id).element_ty.as_ty()?;
-        if !mir_utils::ty_has_type_param(elem_ty) {
-            return None;
-        }
-        let s = self.size_sym_read(elem_ty);
-        if s.simplify().as_u64().is_some() {
-            return None;
-        }
-        Some(s)
-    }
-
-    /// Alignment of `ty` as a symbolic Z3 term.  For a concrete type this is
-    /// the constant byte alignment; for a generic type it is a reusable
-    /// symbolic constant `align_T` with `>= 1`, lower-bounded by the trait
-    /// bounds' minimum alignment, and linked to the element size by the layout
-    /// constraint `sizeof_T % align_T == 0` (a type's size is always a multiple
-    /// of its alignment).  For a generic struct, its alignment is additionally
-    /// constrained to be a multiple of each field's alignment, so a field
-    /// pointer (`(*node).value`) inherits the container's alignment.
-    pub(crate) fn align_sym(&mut self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(self.tcx, ty);
-        if let TyKind::Array(elem, _) = ty.kind_ref() {
-            return self.align_sym(*elem);
-        }
-        let align = self.align_of_ty(ty);
-        if align > 1 || !mir_utils::ty_has_type_param(ty) {
-            return self.int(align);
-        }
-        if let Some(field_ty) = self.transparent_field_ty(ty) {
-            return self.align_sym(field_ty);
-        }
-        if let Some(a) = self.path_state.constraints.term_caches.aligns.get(&ty) {
-            return a.clone();
-        }
-        let a = Int::fresh_const(&format!("align_{ty}"));
-        self.path_state
-            .constraints
-            .term_caches
-            .aligns
-            .insert(ty, a.clone());
-        self.push_path_constraint(a.ge(&self.int(1)));
-        // Lower bound from the trait bounds (0 for an unconstrained `T`): any
-        // implementor is at least this aligned.
-        let min_a = mir_utils::min_align_of_generic_param(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            ty,
-        );
-        if min_a > 1 {
-            self.push_path_constraint(a.ge(&self.int(min_a)));
-        }
-        // Upper bound from the trait bounds (0 for an unconstrained `T`): any
-        // implementor is at most this aligned, which is what lets a cross-cast
-        // from a *more* aligned source (`&[U]` -> `*const T`) be discharged.
-        let max_a = mir_utils::max_align_of_generic_param(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            ty,
-        );
-        if max_a > 0 {
-            self.push_path_constraint(a.le(&self.int(max_a)));
-        }
-        // A struct's alignment is a multiple of each field's alignment (both
-        // are powers of two).  Pointer fields have a *concrete* alignment, so
-        // this terminates even for recursively-defined containers.
-        if let TyKind::Adt(adt_def, substs) = ty.kind_ref()
-            && !adt_def.is_enum()
-        {
-            let variant = adt_def.non_enum_variant();
-            for field in variant.fields.iter() {
-                let field_ty = mir_utils::field_ty(self.tcx, field, substs);
-                let field_align = self.align_sym(field_ty);
-                self.push_path_constraint(a.rem(&field_align).eq(&self.int(0)));
-                // Linear lower bound: a struct/union's alignment is at least
-                // each field's alignment (both powers of two), so Z3 can
-                // decide `align_struct >= align_field` without chaining the
-                // nonlinear `% == 0` (e.g. `align_of(MaybeUninit<T>) >=
-                // align_of(T)` for `swap`'s scratch slot).
-                self.push_path_constraint(a.ge(&field_align));
-            }
-            // A struct's size is at least the sum of its fields (padding may
-            // add more).  This relates the symbolic `sizeof_Struct` constant
-            // to the field-sum that `size_of::<Struct>()` lowers to (e.g.
-            // `SIZE<LeafNode> + SIZE<[...; 12]>` for `InternalNode`), so
-            // `Allocated(p, u8, layout.size)` is discharged against the
-            // allocation size.
-            if let Some(sum) = self.struct_size_sym(ty) {
-                let size = self.size_sym(ty);
-                self.push_path_constraint(size.ge(&sum));
-            }
-        }
-        let size = self.size_sym(ty);
-        self.push_path_constraint(size.rem(&a).eq(&self.int(0)));
-        a
-    }
-
-    /// Read-only sibling of [`align_sym`](Self::align_sym): returns the
-    /// symbolic alignment for `ty`, falling back to the trait bounds' minimum
-    /// alignment when the constant has not been created yet (e.g. a generic `U`
-    /// that only appears in a cast/contract, never as an allocation element
-    /// type).  Concrete types return their constant alignment.
-    pub(crate) fn align_sym_read(&self, ty: Ty<'tcx>) -> Int {
-        let ty = peel_slice_elem(self.tcx, ty);
-        if let TyKind::Array(elem, _) = ty.kind_ref() {
-            return self.align_sym_read(*elem);
-        }
-        let align = self.align_of_ty(ty);
-        if align > 1 {
-            return self.int(align);
-        }
-        if let Some(field_ty) = self.transparent_field_ty(ty) {
-            return self.align_sym_read(field_ty);
-        }
-        if let Some(a) = self.path_state.constraints.term_caches.aligns.get(&ty) {
-            return a.clone();
-        }
-        let min_a = mir_utils::min_align_of_generic_param(
-            self.tcx,
-            self.path_state.current_frame.current_def_id,
-            ty,
-        );
-        self.int(min_a.max(1))
-    }
-
-    /// Size of a struct/ADT as the *sum* of its fields' sizes (each via
-    /// [`size_sym`](Self::size_sym)).  This lower-bounds the real layout so a
-    /// field reference (`Allocated(&alloc)`) can be discharged against the
-    /// struct allocation (`sizeof_A <= 8 + 8 + sizeof_A`).  Returns `None` for
-    /// non-ADT or enum types.
-    pub(crate) fn struct_size_sym(&mut self, ty: Ty<'tcx>) -> Option<Int> {
-        let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
-            return None;
-        };
-        if adt_def.is_enum() {
-            return None;
-        }
-        let concrete = self.size_of_ty(ty);
-        if concrete > 0 {
-            return Some(self.int(concrete));
-        }
-        let variant = adt_def.non_enum_variant();
-        let mut total = self.int(0);
-        for field in variant.fields.iter() {
-            let field_ty = mir_utils::field_ty(self.tcx, field, substs);
-            let field_size = self
-                .struct_size_sym(field_ty)
-                .unwrap_or_else(|| self.size_sym(field_ty));
-            total = Int::add(&[&total, &field_size]);
-        }
-        Some(total)
     }
 
     /// The shared `UNINIT` sentinel (≥ 256, outside the `u8` range).
@@ -2352,11 +1981,13 @@ impl<'tcx> VmExecutor<'tcx> {
         if !matches!(element.kind(), TyKind::Uint(UintTy::U8)) {
             return false;
         }
-        let size = self.size_of_ty(ty) as usize;
+        let Some(size) = self.known_size_of_ty(ty) else {
+            return false;
+        };
         if size == 0 {
             return true;
         }
-        if size > 256 {
+        if size > MAX_BYTE_STORES {
             return false;
         }
         let Some(provenance) = pointer.provenance.as_ref() else {
@@ -2365,7 +1996,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(offset) = provenance.offset.simplify().as_u64() else {
             return false;
         };
-        let Some(end) = offset.checked_add(size as u64) else {
+        let Some(end) = offset.checked_add(size) else {
             return false;
         };
         if !self
@@ -2404,7 +2035,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.record_byte_value(alloc_id, index as usize, value.clone());
         }
         if let Some((local, path)) = local_path {
-            for index in 0..size {
+            for index in 0..size as usize {
                 let mut element_path = path.clone();
                 element_path.push(index);
                 let mut element_value = VmValue::new(value.clone(), *element);
@@ -2612,15 +2243,6 @@ impl safety_tags::strings::ByteLogic for VmExecutor<'_> {
     }
 }
 
-/// Peel a slice type `[T]` to its element `T` (other types unchanged).
-fn peel_slice_elem<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
-    match ty.kind_ref() {
-        TyKind::Str => tcx.types.u8,
-        TyKind::Slice(elem) => *elem,
-        _ => ty,
-    }
-}
-
 impl<'tcx> VmExecutor<'tcx> {
     /// Find the local whose symbolic address matches `term` (the address a
     /// reference value points at). Used to resolve a `&self`/`&mut self`
@@ -2675,8 +2297,9 @@ impl<'tcx> VmExecutor<'tcx> {
                         if type_ids::is_maybe_uninit_type(def.did())
                             && args.first().and_then(|arg| arg.as_type()) == Some(value.ty))
                 && let Some(offset) = prov.offset.simplify().as_u64()
+                && let Some(size) = self.known_size_of_ty(value.ty)
             {
-                let end = offset.saturating_add(self.size_of_ty(value.ty)).min(4096);
+                let end = offset.saturating_add(size).min(MAX_INIT_BYTES);
                 for byte in offset..end {
                     self.mark_byte_init(prov.alloc_id, byte as usize);
                 }
@@ -2712,9 +2335,9 @@ impl<'tcx> VmExecutor<'tcx> {
             && let Some(count) = length.try_to_target_usize(self.tcx)
             && let Some(offset) = prov.offset.simplify().as_u64()
         {
-            let size = self.size_of_ty(value.ty);
-            if size > 0
-                && size <= 4096
+            if let Some(size) = self.known_size_of_ty(value.ty)
+                && size > 0
+                && size <= MAX_INIT_BYTES
                 && offset % size == 0
                 && let (Some(total), Some(end)) =
                     (count.checked_mul(size), offset.checked_add(size))
@@ -2886,7 +2509,9 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(start) = offset.as_u64() else {
             return false;
         };
-        let size = self.size_of_ty(element);
+        let Some(size) = self.known_size_of_ty(element) else {
+            return false;
+        };
         if size == 0 || start % size != 0 || !self.path_implies(&self.int(start / size).lt(len)) {
             return false;
         }
@@ -2922,7 +2547,9 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(len) = self.alloc(id).slice_len() else {
             return false;
         };
-        let size = self.size_of_ty(wrapper);
+        let Some(size) = self.known_size_of_ty(wrapper) else {
+            return false;
+        };
         let Some(start) = offset.as_u64() else {
             return false;
         };
@@ -3035,7 +2662,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut current_ty = self.frame_body().local_decls[place.local].ty;
         let mut fields = Vec::new();
         let mut index = self.int(0);
-        let element_size = self.size_of_ty(element_ty);
+        let element_size = self.known_size_of_ty(element_ty)?;
         if element_size == 0 {
             return None;
         }
@@ -3058,7 +2685,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         TyKind::Array(inner, _) | TyKind::Slice(inner) => *inner,
                         _ => return None,
                     };
-                    let inner_size = self.size_of_ty(inner);
+                    let inner_size = self.known_size_of_ty(inner)?;
                     if inner_size == 0 || inner_size % element_size != 0 {
                         return None;
                     }
@@ -3077,7 +2704,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         TyKind::Slice(inner) => (*inner, None),
                         _ => return None,
                     };
-                    let inner_size = self.size_of_ty(inner);
+                    let inner_size = self.known_size_of_ty(inner)?;
                     if inner_size == 0 || inner_size % element_size != 0 {
                         return None;
                     }
@@ -3332,7 +2959,7 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return None;
         }
-        let size = self.size_of_ty(ty);
+        let size = self.known_size_of_ty(ty)?;
         let mut term = if matches!(ty.kind_ref(), TyKind::Uint(UintTy::U8))
             && let Some(byte) = offset.simplify().as_u64()
             && self.is_byte_init(alloc_id, byte as usize)
@@ -3397,10 +3024,10 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         }
         let object_ty = self.tcx.type_of(def_id).skip_binder();
-        let size = self.size_of_ty(object_ty);
+        let size = self.size_sym(object_ty);
         let align = self.align_sym(object_ty);
         let (alloc_id, _) =
-            self.allocate_with_kind(self.int(size), align, Some(object_ty), AllocKind::Object);
+            self.allocate_with_kind(size, align, Some(object_ty), AllocKind::Object);
         self.path_state.static_allocs.insert(def_id, alloc_id);
         self.content_mut(alloc_id).facts.init = self
             .fully_initialized_type_size(object_ty, MAX_FIELD_DEPTH)
@@ -3631,11 +3258,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     let term = match property {
                         SizedTypeProperty::IsZst => {
-                            let size = if mir_utils::ty_has_type_param(ty) {
-                                self.size_sym_read(ty)
-                            } else {
-                                self.int(self.size_of_ty(ty))
-                            };
+                            let size = self.size_sym_read(ty);
                             Some(size.eq(&self.int(0)).ite(&self.int(1), &self.int(0)))
                         }
                         SizedTypeProperty::Size => Some(self.size_sym_read(ty)),
@@ -3709,20 +3332,24 @@ impl<'tcx> VmExecutor<'tcx> {
         let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
             return None;
         };
+        if !adt_def.is_struct() {
+            return None;
+        }
+        let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty)?;
         let variant = adt_def.non_enum_variant();
         for (idx, field_def) in variant.fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
-            let field_off = self.field_offset_in_bytes(ty, idx) as usize;
-            let field_size = self.size_of_ty(field_ty) as usize;
+            let field_off = layout.fields.offset(idx).bytes() as usize;
+            let field_size = self.known_size_of_ty(field_ty)? as usize;
             if offset >= field_off && offset < field_off + field_size {
                 let fv = self.load_value(alloc_id, ty, &[idx])?;
-                let byte_idx = offset - field_off;
+                let shift = self.byte_index(field_size as u64, (offset - field_off) as u64) * 8;
                 // Fields wider than 8 bytes (e.g. `u128`) cannot be shifted by a
                 // `u64` divisor; fall back to the base rather than overflow.
-                if byte_idx >= 8 {
+                if shift >= 64 {
                     return None;
                 }
-                let divisor = self.int(1u64 << (byte_idx * 8));
+                let divisor = self.int(1u64 << shift);
                 let modulus = self.int(256);
                 return Some(fv.z3_term.div(&divisor).rem(&modulus));
             }
@@ -3958,7 +3585,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 || index_count > 1
                 || indexed_target_modified);
         if last_is_index && let Some((alloc_id, index)) = self.indexed_element_target(place) {
-            let offset = Int::mul(&[&index, &self.int(self.size_of_ty(place_ty))]);
+            let offset = Int::mul(&[&index, &self.size_sym_read(place_ty)]);
             if let Some(value) = self.shared_input_scalar(alloc_id, &offset, place_ty) {
                 return Some(value);
             }
@@ -4033,7 +3660,7 @@ impl<'tcx> VmExecutor<'tcx> {
             && let Some(provenance) = &pointer.provenance
             && self.alloc(provenance.alloc_id).element_ty.as_ty() == Some(place_ty)
             && let Some(offset) = provenance.offset.simplify().as_u64()
-            && let size = self.size_of_ty(place_ty)
+            && let Some(size) = self.known_size_of_ty(place_ty)
             && size != 0
             && offset % size == 0
         {
@@ -4098,8 +3725,8 @@ impl<'tcx> VmExecutor<'tcx> {
             let pointer = self.local_value(place.local)?;
             if let Some(provenance) = &pointer.provenance {
                 // Match a slice iterator's dereference with earlier indexed writes.
-                let size = self.size_of_ty(place_ty);
-                if size > 0
+                if let Some(size) = self.known_size_of_ty(place_ty)
+                    && size > 0
                     && self.path_implies(&provenance.offset.rem(&self.int(size)).eq(&self.int(0)))
                 {
                     let index = provenance.offset.div(&self.int(size));
@@ -4385,10 +4012,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     TyKind::Slice(e) => *e,
                     _ => return Some(base.clone()),
                 };
-                let elem_sz = self.size_of_ty(inner_ty) as usize;
-                let step = elem_sz.max(1);
+                let step = self.size_sym_read(inner_ty);
                 if let Some(index_val) = self.local_value(*local) {
-                    let scaled = Int::mul(&[&index_val.z3_term, &self.int(step as u64)]);
+                    let scaled = Int::mul(&[&index_val.z3_term, &step]);
                     let offset = Int::add(&[&prov.offset, &scaled]);
                     // Byte storage holds unsigned bit patterns. Decode only
                     // byte-sized integers here; wider values need assembly of

@@ -51,6 +51,8 @@ pub(crate) struct TermCaches<'tcx> {
     pub(crate) sizes: FxHashMap<Ty<'tcx>, Int>,
     /// Positive size terms already proved on this path. Assertions only accumulate.
     pub(crate) non_zst: FxHashSet<Int>,
+    /// A field has the same offset in every instance of a sized type.
+    pub(super) field_offsets: FxHashMap<(Ty<'tcx>, usize), Int>,
     /// Shared symbolic `align_T` term for each generic type.
     pub(crate) aligns: FxHashMap<Ty<'tcx>, Int>,
     /// Shared byte-array sentinel outside the `u8` range.

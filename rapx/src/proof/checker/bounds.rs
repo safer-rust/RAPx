@@ -648,13 +648,18 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         pred: &crate::contract::NumericPredicate<'tcx>,
     ) -> bool {
-        if !matches!(pred.op, RelOp::Le | RelOp::Lt) {
-            return false;
-        }
         let ContractExpr::Const(bound) = &pred.rhs else {
             return false;
         };
-        if *bound < i64::MAX as u128 {
+        // A slice may occupy exactly isize::MAX bytes on the analysis target.
+        let maximum = vm_state.isize_max();
+        let limit = Int::from_u128(*bound);
+        let implied = match pred.op {
+            RelOp::Le => maximum.le(limit),
+            RelOp::Lt => maximum.lt(limit),
+            _ => return false,
+        };
+        if implied.simplify().as_bool() != Some(true) {
             return false;
         }
         let ContractExpr::Binary {
@@ -679,7 +684,8 @@ impl PropertyChecker {
             return vm_state
                 .eval_contract_expr_to_value(Some(query), slice)
                 .and_then(|value| value.provenance_alloc_id())
-                .is_some_and(|id| !vm_state.alloc(vm_state.root_alloc(id)).has_unbounded_size());
+                .and_then(|id| vm_state.alloc(vm_state.root_alloc(id)).known_extent())
+                .is_some();
         }
         let resolved_ty = vm_state.instantiate_callsite_ty(query, size_ty);
         self.count_derives_from_slice_param(vm_state, query, count_expr, resolved_ty)
@@ -765,9 +771,9 @@ impl PropertyChecker {
         a: Ty<'tcx>,
         b: Ty<'tcx>,
     ) -> bool {
-        vm_state.size_of_ty(a) > 0
-            && vm_state.size_of_ty(b) > 0
-            && vm_state.size_of_ty(a) == vm_state.size_of_ty(b)
+        vm_state
+            .known_size_of_ty(a)
+            .is_some_and(|size| size > 0 && vm_state.known_size_of_ty(b) == Some(size))
     }
 }
 

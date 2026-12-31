@@ -703,7 +703,7 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                         matches!(
                             state.alloc(id).kind,
                             AllocKind::Slice { .. }
-                                | AllocKind::External { len: Some(_) }
+                                | AllocKind::External { len: Some(_), .. }
                                 | AllocKind::Allocator { .. }
                         ) && state.alloc(id).element_ty.as_ty() == Some(state.tcx.types.u8)
                     });
@@ -821,9 +821,7 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let alloc_id = provenance.alloc_id;
         let value_ty = value.ty;
-        let value_size = self.size_of_ty(value_ty);
-
-        if value_size > 0 {
+        if self.known_size_of_ty(value_ty).is_some_and(|size| size > 0) {
             self.content_mut(alloc_id).facts.init = true;
             if byte_offset == 0
                 && self.alloc(alloc_id).element_ty.as_ty().is_some_and(|ty| {
@@ -899,12 +897,12 @@ impl<'tcx> VmExecutor<'tcx> {
             && let Some(address) = self.address_of_place(place)
             && let Some(provenance) = address.provenance
         {
-            let element_size = self.size_of_ty(element_ty);
-            if element_size > 0 {
+            if let Some(element_size) = self.known_size_of_ty(element_ty).filter(|size| *size != 0)
+            {
                 let (alloc_id, offset) =
                     self.storage_location(provenance.alloc_id, &provenance.offset);
                 let start = offset.div(&self.int(element_size));
-                let count = self.int(self.size_of_ty(array_ty) / element_size);
+                let count = self.size_sym(array_ty).div(self.int(element_size));
                 let end = Int::add(&[&start, &count]);
                 let retained = self
                     .content(alloc_id)

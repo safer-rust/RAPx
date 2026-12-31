@@ -327,7 +327,9 @@ impl PropertyChecker {
                     peeled = true;
                 }
                 if peeled
-                    && vm_state.align_of_ty(local_ty) >= required
+                    && vm_state
+                        .known_align_of_ty(local_ty)
+                        .is_some_and(|align| align >= required)
                     && multiple_of(&prov.offset, required, 24)
                 {
                     return CheckResult::ProvedByRule;
@@ -806,9 +808,10 @@ impl PropertyChecker {
                 if requested_ty != Some(ty) {
                     return false;
                 }
-                let size = vm_state.size_of_ty(ty) as usize;
-                (1..=4096).contains(&size)
-                    && (0..size).all(|offset| vm_state.is_byte_init(id, offset))
+                vm_state.known_size_of_ty(ty).is_some_and(|size| {
+                    (1..=crate::limit::MAX_INIT_BYTES).contains(&size)
+                        && (0..size as usize).all(|offset| vm_state.is_byte_init(id, offset))
+                })
             };
             let unwritten_origin = || {
                 self.trace_alloc_ids(vm_state, place.local)
@@ -927,7 +930,7 @@ impl PropertyChecker {
             if let Some(prov) = &value.provenance
                 && let Some(size) = vm_state.allocation_size(id).as_u64()
             {
-                let checked_prefix = size.min(4096);
+                let checked_prefix = size.min(crate::limit::MAX_INIT_BYTES);
                 if checked_prefix > 0
                     && (0..checked_prefix as usize).all(|off| vm_state.is_byte_init(id, off))
                     && vm_state.path_implies(&Init::check_prefix(

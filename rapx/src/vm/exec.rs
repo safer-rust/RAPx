@@ -737,12 +737,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     (Int::fresh_const("opaque_call_arg"), ValueSource::None)
                 }
                 CallArg::Literal(value) => {
-                    let width = self.size_of_ty(ty).saturating_mul(8);
-                    let term = if matches!(ty.kind(), rustc_middle::ty::TyKind::Int(_))
-                        && (1..=128).contains(&width)
-                    {
-                        let shift = 128 - width as u32;
-                        Int::from_i128(((*value << shift) as i128) >> shift)
+                    let term = if matches!(ty.kind(), rustc_middle::ty::TyKind::Int(_)) {
+                        self.scalar_bits_term(ty, *value)
+                            .unwrap_or_else(|| Int::fresh_const("opaque_call_arg"))
                     } else {
                         Int::from_u128(*value)
                     };
