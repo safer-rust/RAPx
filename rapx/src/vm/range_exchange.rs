@@ -234,7 +234,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 || self.allocation_is_dead(root)
                 || !matches!(alloc.kind, AllocKind::Slice { .. })
                 || !content.facts.init
-                || content.facts.may_be_uninit
+                || content.facts.may_be_uninit()
                 || content.facts.inner_uninit
             {
                 return Err("slice permutation needs initialized live slices");

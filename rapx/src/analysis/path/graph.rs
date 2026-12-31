@@ -281,11 +281,9 @@ fn build_function_info<'tcx>(
                         if let Some(field_proj) = first_field_projection(src) {
                             field_projection_source.insert(dest, field_id(src.local, field_proj));
                         }
-                        if !src
-                            .projection
-                            .iter()
-                            .any(|projection| matches!(projection, ProjectionElem::Deref))
-                        {
+                        // A field value is not the enclosing aggregate's value.
+                        // In particular, enum payloads do not equal discriminants.
+                        if src.projection.is_empty() {
                             info.origin.insert(dest, LocalOrigin::Copy(src_local));
                         }
                     }

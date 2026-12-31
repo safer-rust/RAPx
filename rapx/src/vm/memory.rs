@@ -1,5 +1,6 @@
 //! Symbolic memory model for the VM.
 
+pub(crate) mod initialization;
 pub(crate) mod range;
 mod valid_write;
 mod value_copies;
@@ -545,7 +546,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return value_init.then_some(true);
         };
         let facts = &self.content(prov.alloc_id).facts;
-        if facts.may_be_uninit {
+        if self.access_may_be_uninit(source, &self.access_bytes(source, Some(ty), count.clone())) {
             return Some(false);
         }
         let single = count.simplify().as_u64() == Some(1);
@@ -659,7 +660,7 @@ impl<'tcx> VmExecutor<'tcx> {
             let available = Int::mul(&[len, &self.size_sym(*elem)]);
             Some(bytes.le(&available).ite(&bytes, &available))
         } else if snapshot.facts.init
-            && !snapshot.facts.may_be_uninit
+            && !snapshot.facts.may_be_uninit()
             && !snapshot.facts.inner_uninit
             && !source_ty
                 .as_ty()
@@ -923,26 +924,40 @@ impl<'tcx> VmExecutor<'tcx> {
                     || (crate::def_ids::strips_to_maybe_uninit(value_ty)
                         && mir_utils::pointee_ty(pointer.ty) == Some(ty))
             });
-            if !declared_maybe_uninit {
-                self.content_mut(id).facts.may_be_uninit = true;
+            let permits_uninit = self.alloc(id).element_ty.as_ty().is_some_and(|ty| {
+                self.uninit_allowed_in(ty, &(&pointer.z3_term - &self.alloc(id).base), &written)
+            });
+            if !declared_maybe_uninit && !permits_uninit {
+                self.invalidate_written_range(id, pointer, &written);
             }
         }
     }
 
-    /// `count` initialized values of `value_ty` written through `pointer` leave
-    /// the pointee initialized again once they cover all of its known storage.
+    /// Restore the written range when its values are valid for the storage type.
+    /// An invalidation of unknown extent requires a complete overwrite.
     pub(crate) fn mark_init_write(
         &mut self,
         pointer: &VmValue<'tcx>,
         value_ty: Ty<'tcx>,
         count: &Int,
     ) {
-        let Some(alloc_id) = pointer.provenance_alloc_id().filter(|&id| {
-            self.content(id).facts.may_be_uninit && self.stays_valid(id, pointer, None, count)
-        }) else {
+        let Some(root) = pointer.provenance_alloc_id().map(|id| self.root_alloc(id)) else {
             return;
         };
         let written = Int::mul(&[count, &self.size_sym(value_ty)]);
+        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
+            if self.root_alloc(id) == root
+                && self.stays_valid(id, pointer, Some(value_ty), None, count)
+            {
+                self.restore_written_range(id, pointer, &written);
+            }
+        }
+        let Some(alloc_id) = pointer.provenance_alloc_id().filter(|&id| {
+            self.content(id).facts.may_be_uninit()
+                && self.stays_valid(id, pointer, Some(value_ty), None, count)
+        }) else {
+            return;
+        };
         let regions = match (&self.alloc(alloc_id).kind, &self.alloc(alloc_id).element_ty) {
             (AllocKind::Object, ElementTy::Typed(ty)) => {
                 let ty = *ty;
@@ -960,7 +975,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         for id in (0..self.path_state.mem_units.len()).map(AllocId) {
             if id == alloc_id || self.root_alloc(id) == alloc_id {
-                self.content_mut(id).facts.may_be_uninit = false;
+                self.content_mut(id).facts.invalidated.clear();
             }
         }
     }
@@ -1029,7 +1044,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if [left, right].iter().any(|pointer| {
             pointer
                 .provenance_alloc_id()
-                .is_some_and(|id| self.content(id).facts.may_be_uninit)
+                .is_some_and(|id| self.content(id).facts.may_be_uninit())
         }) {
             return false;
         }
@@ -2257,7 +2272,46 @@ impl<'tcx> VmExecutor<'tcx> {
         None
     }
 
+    /// A typed write of a valid field preserves the parent's initialized prefix.
     pub(crate) fn write_through_pointer(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        path: Vec<usize>,
+        value: VmValue<'tcx>,
+    ) -> bool {
+        let preserved = (|| {
+            if path.is_empty() || !value.facts.init {
+                return None;
+            }
+            let prov = pointer.provenance.as_ref()?;
+            if prov.offset.simplify().as_u64() != Some(0) {
+                return None;
+            }
+            let (element, count) = self.content(prov.alloc_id).copied_prefix.clone()?;
+            if mir_utils::pointee_ty(pointer.ty) != Some(element) {
+                return None;
+            }
+            let mut field_ty = element;
+            for &index in &path {
+                if !matches!(field_ty.kind_ref(), TyKind::Tuple(_))
+                    && !matches!(field_ty.kind_ref(), TyKind::Adt(def, _) if def.is_struct())
+                {
+                    return None;
+                }
+                field_ty = mir_utils::projected_field_ty(self.tcx, field_ty, &[index])?;
+            }
+            (field_ty == value.ty).then_some((prov.alloc_id, (element, count)))
+        })();
+        let written = self.write_through_pointer_inner(pointer, path, value);
+        // Failure to materialize the new field value does not invalidate this
+        // type-based guarantee about the unchanged initialized prefix.
+        if let Some((id, prefix)) = preserved {
+            self.content_mut(id).copied_prefix = Some(prefix);
+        }
+        written
+    }
+
+    fn write_through_pointer_inner(
         &mut self,
         pointer: &VmValue<'tcx>,
         path: Vec<usize>,
@@ -3074,7 +3128,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(ty) = self.alloc(id).element_ty.as_ty() else {
             return false;
         };
-        if content.facts.may_be_uninit
+        if content.facts.may_be_uninit()
             || !matches!(self.alloc(id).kind, AllocKind::Object)
             || !matches!(
                 ty.kind_ref(),

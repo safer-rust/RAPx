@@ -1,4 +1,5 @@
-#![feature(register_tool)]
+#![feature(register_tool, custom_mir, core_intrinsics)]
+#![allow(internal_features)]
 #![register_tool(rapx)]
 #![allow(dead_code, unused_variables)]
 
@@ -90,4 +91,75 @@ pub fn shifted_twice_big_sound() {
 #[rapx::verify]
 pub fn literal_big_sound() {
     unsafe { require_big(18446744073709551616u128) };
+}
+
+// Keep lifetime boundaries explicit: reusing a local must not revive old provenance.
+use core::intrinsics::mir::*;
+#[rapx::requires(Allocated(p, u32))]
+unsafe fn allocated(p: *const u32) {
+    let _ = p;
+}
+#[rapx::verify]
+#[custom_mir(dialect = "runtime", phase = "optimized")]
+pub fn expired_slot() {
+    mir! {
+        let x: u32;
+        let old: *const u32;
+        let result: ();
+        {
+            StorageLive(x);
+            x = 1;
+            old = &raw const x;
+            StorageDead(x);
+            StorageLive(x);
+            x = 2;
+            Call(result = allocated(old), ReturnTo(done), UnwindUnreachable())
+        }
+        done = { Return() }
+    }
+}
+#[rapx::verify]
+#[custom_mir(dialect = "runtime", phase = "optimized")]
+pub fn fresh_slot() {
+    mir! {
+        let x: u32;
+        let fresh: *const u32;
+        let result: ();
+        {
+            StorageLive(x);
+            x = 1;
+            StorageDead(x);
+            StorageLive(x);
+            x = 2;
+            fresh = &raw const x;
+            Call(result = allocated(fresh), ReturnTo(done), UnwindUnreachable())
+        }
+        done = { Return() }
+    }
+}
+
+#[rapx::verify]
+pub fn stale_loop() -> u32 {
+    let mut old = std::ptr::null();
+    for i in 0..2u32 {
+        let value = i;
+        if i == 0 {
+            old = &value;
+        } else {
+            return unsafe { std::ptr::read(old) };
+        }
+    }
+    0
+}
+
+#[rapx::verify]
+pub fn fresh_loop() -> u32 {
+    for i in 0..2u32 {
+        let value = i;
+        let fresh = &value as *const u32;
+        if i != 0 {
+            return unsafe { std::ptr::read(fresh) };
+        }
+    }
+    0
 }

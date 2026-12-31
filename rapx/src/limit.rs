@@ -78,6 +78,8 @@ pub(crate) const SLICE_INPUT_PREFIX: usize = 16;
 pub(crate) const MAX_BYTE_STORES: u64 = 256;
 /// Maximum byte prefix tracked and checked for explicit initialization.
 pub(crate) const MAX_INIT_BYTES: u64 = 4096;
+/// Maximum invalidated intervals retained before falling back to whole storage.
+pub(crate) const MAX_INIT_RANGES: usize = 64;
 /// Maximum disjoint ranges enumerated for interior mutability in an array.
 pub(crate) const MAX_INTERIOR_MUTABLE_RANGES: u64 = 64;
 /// Maximum number of symbolic index slots materialized in a slice proof.

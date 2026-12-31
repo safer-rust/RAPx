@@ -828,29 +828,6 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
-    /// Whether an `Allocated` range extends beyond an `Init` prefix for the same pointer.
-    fn has_partial_init_bound(
-        &self,
-        id: AllocId,
-        value: &VmValue<'tcx>,
-        elem: Ty<'tcx>,
-        count: &Int,
-    ) -> bool {
-        // Without the length of a slice, the initialized part is unknown.
-        let Some(count) = self.contract_elem_count(value, elem, count) else {
-            return true;
-        };
-        let address = &value.z3_term;
-        let init_bytes = formula::byte_len(self, &count, &self.size_sym_read(elem));
-        self.alloc(id).bounds.iter().any(|bound| match bound {
-            AllocBoundFact::Bytes {
-                address: base,
-                size,
-            } => base == address && !self.path_implies(&size.eq(&init_bytes)),
-            _ => false,
-        })
-    }
-
     /// Write a contract target value back to its (possibly field) location.
     fn set_contract_target_value(&mut self, property: &Property<'tcx>, val: VmValue<'tcx>) {
         if let Some((local, path)) = self.contract_field_path(property) {
@@ -1233,72 +1210,38 @@ impl<'tcx> VmExecutor<'tcx> {
         self.set_contract_target_value(property, val);
     }
 
-    /// Set init invariant on the target value and its allocation.
-    fn set_init_for_value(&mut self, property: &Property<'tcx>, val: VmValue<'tcx>) {
-        // `Init(p, MaybeUninit<T>, n)` reduces to `Typed(p, MaybeUninit<T>)`: the
-        // content carries no validity invariant, so there is nothing to mark
-        // initialized — the `Init ⇒ Typed` subsumption records the element type.
-        let Some((ty, count)) = property.memory_access(|arg| self.resolve_contract_count(arg))
-        else {
+    /// Record the declared initialized prefix independently of allocation bounds.
+    fn set_init_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
+        val.facts.init = true;
+        self.set_contract_target_value(property, val.clone());
+        let Some((ty, count)) = property.memory_access(|arg| self.resolve_contract_count(arg)) else { return };
+        let Some(elem) = ty.or_else(|| mir_utils::pointee_ty(val.ty))
+            .or_else(|| self.transparent_wrapped_ptr_pointee(val.ty)) else { return };
+        if crate::def_ids::strips_to_maybe_uninit(elem) {
+            return;
+        }
+        let Some(prov) = &val.provenance else { return };
+        let Some(count) = self.contract_elem_count(&val, elem, &count) else {
             return;
         };
-        if ty.is_some_and(crate::def_ids::strips_to_maybe_uninit) {
-            return;
-        }
-        let field = self.contract_field_path(property);
-        let prefix = ty.map(|ty| (ty, count));
-        if let Some(prov) = &val.provenance {
-            let partial = prefix.as_ref().is_some_and(|(elem, count)| {
-                self.has_partial_init_bound(prov.alloc_id, &val, *elem, count)
-            });
-            self.content_mut(prov.alloc_id).facts.init = !partial;
-            // Retain the declared prefix for bytewise copies of buffers whose
-            // capacity can exceed their initialized length (for example Vec).
-            if prov.offset.simplify().as_u64() == Some(0)
-                && let Some((elem, count)) = prefix.clone()
-            {
-                self.content_mut(prov.alloc_id).copied_prefix = Some((elem, count));
+        if prov.offset.simplify().as_u64() == Some(0) {
+            let external = matches!(self.alloc(prov.alloc_id).kind, AllocKind::External { .. });
+            let content = self.content_mut(prov.alloc_id);
+            if external {
+                content.facts.init = false;
             }
-        }
-        if let Some((local, path)) = field {
-            let existing = if path.is_empty() {
-                self.local_value(local).cloned()
-            } else {
-                self.field_value(local, &path).cloned()
+            let count = match &content.copied_prefix {
+                Some((old_ty, old)) if *old_ty == elem => count.ge(old).ite(&count, old),
+                _ => count,
             };
-            if let Some(mut existing) = existing {
-                if prefix.as_ref().is_some_and(|(elem, count)| {
-                    existing
-                        .provenance_alloc_id()
-                        .is_some_and(|id| self.has_partial_init_bound(id, &existing, *elem, count))
-                }) {
-                    existing.facts.init = true;
-                } else {
-                    self.mark_initialized(&mut existing);
-                }
-                if path.is_empty() {
-                    self.set_local(local, existing);
-                } else {
-                    self.set_field_value(local, path, existing);
-                }
-            }
+            content.copied_prefix = Some((elem, count));
         }
     }
 
-    /// Set owning invariant on the target value.
+    /// Ownership does not establish initialization of the pointee.
     fn set_owning_for_value(&mut self, val: VmValue<'tcx>) {
         if let Some(prov) = &val.provenance {
             self.alloc_mut(prov.alloc_id).owning = Some(val.z3_term.clone());
-            let partial = self
-                .content(prov.alloc_id)
-                .copied_prefix
-                .as_ref()
-                .is_some_and(|(elem, count)| {
-                    self.has_partial_init_bound(prov.alloc_id, &val, *elem, count)
-                });
-            if !partial {
-                self.content_mut(prov.alloc_id).facts.init = true;
-            }
         }
     }
 

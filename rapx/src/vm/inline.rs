@@ -762,14 +762,17 @@ impl<'tcx> VmExecutor<'tcx> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, unit)| {
-                    unit.content.facts.may_be_uninit.then_some(AllocId(index))
+                    unit.content
+                        .facts
+                        .may_be_uninit()
+                        .then(|| (AllocId(index), unit.content.facts.invalidated.clone()))
                 })
                 .collect();
             let explored_diagnostics = self.path_state.diagnostics.clone();
             *self = before_inline;
-            for id in witnessed {
+            for (id, invalidated) in witnessed {
                 if let Some(unit) = self.path_state.mem_units.get_mut(id.0) {
-                    unit.content.facts.may_be_uninit = true;
+                    unit.content.facts.invalidated.merge(&invalidated);
                 }
             }
             self.path_state
@@ -887,7 +890,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.path_state.diagnostics.mark_unsupported();
             return;
         };
-        if self.content(alloc_id).facts.may_be_uninit {
+        if self.content(alloc_id).facts.may_be_uninit() {
             return;
         }
         let prior = self.local_value(local).cloned();
@@ -1175,7 +1178,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         let witness = state.find_uninit_witness(terminator, pre_uninit);
                         if !witness.is_empty() {
                             for id in witness {
-                                self.content_mut(id).facts.may_be_uninit = true;
+                                self.content_mut(id).facts.invalidated.invalidate_all();
                             }
                             return None;
                         }

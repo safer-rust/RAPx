@@ -17,13 +17,27 @@ pub fn sound_box_from_raw_consumes_pointer(value: Box<u32>) -> u32 {
 #[rapx::requires(NonNull(p))]
 #[rapx::requires(Align(p, T))]
 #[rapx::requires(Allocated(p, T))]
-#[rapx::requires(Typed(p, T))]
+#[rapx::requires(Init(p, T))]
 #[rapx::requires(Owning(p))]
 #[rapx::requires(NonNull(q))]
 #[rapx::requires(Align(q, T))]
 #[rapx::requires(Allocated(q, T))]
-#[rapx::requires(Typed(q, T))]
+#[rapx::requires(Init(q, T))]
 #[rapx::requires(Owning(q))]
 pub unsafe fn take_pair<T>(p: *mut T, q: *mut T) -> (Box<T>, Box<T>) {
     unsafe { (Box::from_raw(p), Box::from_raw(q)) }
+}
+
+#[rapx::verify]
+#[rapx::requires(NonNull(p))]
+#[rapx::requires(Align(p, u32))]
+#[rapx::requires(Allocated(p, u32))]
+#[rapx::requires(Init(p, u32))]
+#[rapx::requires(Owning(p))]
+pub unsafe fn independent_raw_owners(p: *mut u32, value: Box<u32>) {
+    let own = Box::into_raw(value);
+    unsafe {
+        drop(Box::from_raw(p));
+        drop(Box::from_raw(own));
+    }
 }

@@ -29,3 +29,30 @@ pub fn one_nonzero(r: Range<usize>, s: &[u8]) {
     let p = data(s);
     unsafe { need_nonzero(1 + (p as usize - s.as_ptr() as usize)) };
 }
+
+#[inline(never)]
+fn generic_size<T>() -> usize {
+    std::mem::size_of::<T>()
+}
+
+#[rapx::requires(ValidNum(actual == expected))]
+unsafe fn equal_size(actual: usize, expected: usize) {}
+
+#[rapx::verify]
+pub fn composite_layouts<T>() {
+    let two = generic_size::<[T; 2]>();
+    let three = generic_size::<[T; 3]>();
+    unsafe {
+        equal_size(two, std::mem::size_of::<[T; 2]>());
+        equal_size(three, std::mem::size_of::<[T; 3]>());
+    }
+}
+
+#[rapx::verify]
+pub fn distinct_composite_layouts<T>() {
+    if std::mem::size_of::<T>() != 0 {
+        let two = generic_size::<[T; 2]>();
+        let three = generic_size::<[T; 3]>();
+        unsafe { equal_size(two, three) };
+    }
+}

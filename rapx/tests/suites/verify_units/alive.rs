@@ -96,7 +96,7 @@ sound_tests_multi! {
         "sound_first_chunk_mut",
         "sound_first_or_len",
         "sound_option_param",
-        "sound_option_from_get" => "LIKELY SOUND (with mono limit)",
+        "sound_option_from_get",
         "sound_split_view",
         "sound_received_slices",
         "sound_ends",

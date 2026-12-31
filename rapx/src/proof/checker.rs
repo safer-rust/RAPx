@@ -255,12 +255,24 @@ impl PropertyChecker {
                     ]));
                 }
                 if atom.kind == PropertyKind::Init
-                    && (target_alloc_id.is_some_and(|id| vm_state.content(id).facts.may_be_uninit)
-                        || target_arg
-                            .and_then(|index| query.args.get(index))
-                            .and_then(|arg| arg.place())
-                            .and_then(|place| vm_state.local_alloc_id(place.local))
-                            .is_some_and(|id| vm_state.content(id).facts.may_be_uninit))
+                    && (self
+                        .target_value(vm_state, query, property)
+                        .is_some_and(|value| {
+                            self.memory_access(vm_state, query, property).is_some_and(
+                                |(ty, count)| {
+                                    vm_state.access_may_be_uninit(
+                                        &value,
+                                        &vm_state.access_bytes(&value, ty, count),
+                                    )
+                                },
+                            )
+                        })
+                        || (target_alloc_id.is_none()
+                            && target_arg
+                                .and_then(|index| query.args.get(index))
+                                .and_then(|arg| arg.place())
+                                .and_then(|place| vm_state.local_alloc_id(place.local))
+                                .is_some_and(|id| vm_state.content(id).facts.may_be_uninit())))
                 {
                     return CheckResult::Failed;
                 }
@@ -349,7 +361,10 @@ impl PropertyChecker {
                     Some(PropertyKind::Unwrap) if matches!(result, CheckResult::Failed) => {
                         safety_tags::spec::UnwrapArgs::from_property(disjunct)
                             .and_then(|args| {
-                                let value = vm_state.callsite_contract_target_expr(&query.args, args.value.expr()?)?;
+                                let value = vm_state.callsite_contract_target_expr(
+                                    &query.args,
+                                    args.value.expr()?,
+                                )?;
                                 vm_state.unwrap_condition(&value, args.variant)
                             })
                             .is_some_and(|condition| vm_state.path_implies(&condition.not()))

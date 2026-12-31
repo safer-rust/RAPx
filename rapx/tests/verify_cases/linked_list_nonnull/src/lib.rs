@@ -7,11 +7,11 @@ use std::marker::PhantomData;
 
 #[rapx::invariant(Align(prev.unwrap_if_some()))]
 #[rapx::invariant(Allocated(prev.unwrap_if_some()))]
-#[rapx::invariant(Typed(prev.unwrap_if_some()))]
+#[rapx::invariant(Init(prev.unwrap_if_some()))]
 #[rapx::invariant(Owning(prev.unwrap_if_some()))]
 #[rapx::invariant(Align(next.unwrap_if_some()))]
 #[rapx::invariant(Allocated(next.unwrap_if_some()))]
-#[rapx::invariant(Typed(next.unwrap_if_some()))]
+#[rapx::invariant(Init(next.unwrap_if_some()))]
 #[rapx::invariant(Owning(next.unwrap_if_some()))]
 struct Node<T> {
     value: T,
@@ -21,11 +21,11 @@ struct Node<T> {
 
 #[rapx::invariant(Align(head.unwrap_if_some()))]
 #[rapx::invariant(Allocated(head.unwrap_if_some()))]
-#[rapx::invariant(Typed(head.unwrap_if_some()))]
+#[rapx::invariant(Init(head.unwrap_if_some()))]
 #[rapx::invariant(Owning(head.unwrap_if_some()))]
 #[rapx::invariant(Align(tail.unwrap_if_some()))]
 #[rapx::invariant(Allocated(tail.unwrap_if_some()))]
-#[rapx::invariant(Typed(tail.unwrap_if_some()))]
+#[rapx::invariant(Init(tail.unwrap_if_some()))]
 #[rapx::invariant(Owning(tail.unwrap_if_some()))]
 struct LinkedList<T> {
     head: Option<NonNull<Node<T>>>,
@@ -156,7 +156,7 @@ impl<T> Drop for LinkedList<T> {
     fn drop(&mut self) {
         let mut current = self.head;
         unsafe {
-            #[rapx::loops::invariant(Typed(current.unwrap_if_some()))]
+            #[rapx::loops::invariant(Init(current.unwrap_if_some()))]
             while let Some(node) = current {
                 current = node.as_ref().next;
                 Box::from_raw(node.as_ptr());

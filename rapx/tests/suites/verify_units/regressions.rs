@@ -33,10 +33,11 @@ fn shared_owner_contracts() {
 fn vm_state_precision_01() {
     for mode in [CMD_VERIFY_TARGETED, CMD_VERIFY_STANDARD] {
         let output = run_with_args("verify_units/vm/vm_state_precision_01", mode);
-        for function in ["boxed_zero_sound", "boxed_scalar_sound", "constant_big_sound", "maximum_constant_sound", "shifted_big_sound", "shifted_twice_big_sound", "literal_big_sound"] {
+        assert_function_result(&output, "fresh_loop", "LIKELY SOUND");
+        for function in ["fresh_slot", "boxed_zero_sound", "boxed_scalar_sound", "constant_big_sound", "maximum_constant_sound", "shifted_big_sound", "shifted_twice_big_sound", "literal_big_sound"] {
             assert_function_result(&output, function, "SOUND");
         }
-        for function in ["boxed_zero_unsound", "boxed_unknown_unsound", "boxed_scalar_unsound", "constant_zero_unsound"] {
+        for function in ["stale_loop", "expired_slot", "boxed_zero_unsound", "boxed_unknown_unsound", "boxed_scalar_unsound", "constant_zero_unsound"] {
             assert_function_result(&output, function, "UNSOUND");
         }
     }
@@ -51,12 +52,23 @@ fn vm_inline_args_01() {
     let block = extract_block_after(&output, "function: start_nonzero");
     assert_contain(block, "ValidNum | Failed");
     assert_function_result(&output, "one_nonzero", "SOUND");
+    assert_function_result(&output, "composite_layouts", "SOUND");
+    assert_function_result(&output, "distinct_composite_layouts", "UNSOUND");
 }
 
 // Regression coverage for issue #375.
 #[test]
 fn init_std_unsound_21() {
     let output = run_with_args("verify_units/init/init_std_unsound_21", CMD_VERIFY_TARGETED);
+    for name in ["read_partial", "restored", "symbolic_unaffected"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in ["read_changed", "partial_restore"] {
+        assert_unproved_exclusive_with_result(&output, name, &["Init"], "UNSOUND");
+    }
+    for name in ["init_before_range", "init_after_range", "ownership_without_init"] {
+        assert_unproved_exclusive_with_result(&output, name, &["Init"], "UNSOUND");
+    }
     assert_function_result(&output, "param_spare_read", "UNSOUND");
     assert_contain(&output, "ValidPtr | Proved");
     assert_contain(&output, "Init | Failed");

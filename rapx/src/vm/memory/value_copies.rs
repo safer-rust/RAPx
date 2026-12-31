@@ -336,11 +336,14 @@ impl<'tcx> VmExecutor<'tcx> {
             .provenance_alloc_id()
             .and_then(|id| self.stored_element_ty(id));
         match stored {
-            Some(stored)
-                if mir_utils::ty_has_type_param(ty)
-                    && !stored.walk().skip(1).any(|part| part.as_type() == Some(ty)) =>
-            {
-                (stored, self.target_def_id)
+            Some(stored) if matches!(ty.kind(), TyKind::Param(_)) => {
+                // Preserve an actual field parameter and its target Copy bounds.
+                let ty = if stored.walk().skip(1).any(|part| part.as_type() == Some(ty)) {
+                    ty
+                } else {
+                    stored
+                };
+                (ty, self.target_def_id)
             }
             _ => (ty, self.current_def_id()),
         }

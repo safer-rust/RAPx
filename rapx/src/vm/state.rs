@@ -141,11 +141,10 @@ pub(crate) enum AllocBoundFact<'tcx> {
 pub(crate) struct ContentFacts<'tcx> {
     /// The allocation formerly owned by a moved-out value in this slot.
     pub moved_out_owner: Option<AllocId>,
-    /// Whether the allocation contains a readable value.
+    /// Baseline initialization evidence; invalidated ranges override it.
     pub init: bool,
-    /// Whether some explored branch may leave this allocation uninitialized or
-    /// with an invalid value of its type.
-    pub may_be_uninit: bool,
+    /// Ranges that may contain uninitialized bytes or invalid values after writes.
+    pub invalidated: super::memory::initialization::InvalidatedRanges,
     /// Whether the inner `T` is still uninitialized after `MaybeUninit::uninit`.
     pub inner_uninit: bool,
     /// Type of a complete initialized write at offset zero; cleared by invalidating writes.
@@ -159,6 +158,12 @@ pub(crate) struct ContentFacts<'tcx> {
     /// Everything stored here was received by the checked function, so every
     /// value read from here is valid by its type.
     pub received: bool,
+}
+
+impl ContentFacts<'_> {
+    pub(crate) fn may_be_uninit(&self) -> bool {
+        !self.invalidated.is_empty()
+    }
 }
 
 /// A memory allocation: a stack local, a heap object, or external storage.
@@ -517,14 +522,9 @@ impl<'tcx> VmExecutor<'tcx> {
         if type_ids::is_std_box(owner) {
             // Reconstructing a Box takes the allocation back even if casts
             // erased the transfer ID on the pointer passed to from_raw.
-            let has_transfer =
-                value.is_some_and(|value| self.ownership_share(value, owner).is_some());
             let root = value
                 .and_then(VmValue::provenance_alloc_id)
-                .map(|id| self.root_alloc(id))
-                .filter(|&id| {
-                    has_transfer || !matches!(self.alloc(id).kind, AllocKind::External { .. })
-                });
+                .map(|id| self.root_alloc(id));
             for transfer in &mut self.path_state.raw_owner_shares {
                 if transfer.owner == owner && root.is_none_or(|root| transfer.alloc_id == root) {
                     transfer.remaining_shares = 0;

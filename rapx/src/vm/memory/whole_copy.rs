@@ -42,7 +42,7 @@ impl<'tcx> VmExecutor<'tcx> {
             || self.allocation_is_dead(id)
             || !content.facts.init
             || content.facts.inner_uninit
-            || content.facts.may_be_uninit
+            || content.facts.may_be_uninit()
             || !content.dropped_values.is_empty()
             || content.facts.moved_out_owner.is_some()
         {

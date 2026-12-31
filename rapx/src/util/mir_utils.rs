@@ -335,11 +335,6 @@ pub(crate) fn enumerate_mono_instances<'tcx>(
         .collect()
 }
 
-/// Keep the caller's concrete arguments when they can resolve nested dispatch.
-pub(crate) fn has_unmodeled_generic_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
-    generic_dispatch(tcx, def_id) != GenericDispatch::Resolved
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GenericDispatch {
     Resolved,

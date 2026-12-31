@@ -853,6 +853,20 @@ impl PropertyChecker {
                     }
                 }
             }
+            // A direct MIR field borrow reads a field of the initialized object.
+            if let Some((parent_ty, prefix)) = &vm_state.content(id).copied_prefix
+                && let Some((field_ty, parent)) =
+                    super::typed::projected_field_source(vm_state, query, property, *parent_ty)
+                && parent.provenance.as_ref().is_some_and(|p| {
+                    p.alloc_id == id && p.offset.simplify().as_u64() == Some(0)
+                })
+                && requested_ty == Some(field_ty)
+                && vm_state.path_implies(&count.le(1))
+                && vm_state.path_implies(&prefix.ge(1))
+                && !vm_state.init_requires_field_evidence(id, requested_ty)
+            {
+                return CheckResult::ProvedByRule;
+            }
             let backing_maybe_uninit = vm_state
                 .alloc(id)
                 .element_ty
@@ -947,45 +961,6 @@ impl PropertyChecker {
         }
         if Self::ty_is_maybe_uninit(value.ty) {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
-        if let Some(origin_op) = query.args.first() {
-            let origin_val = vm_state.value_of_operand(origin_op);
-            if let Some(prov) = &origin_val.provenance
-                && vm_state.content(prov.alloc_id).facts.init
-                && !vm_state.init_requires_field_evidence(prov.alloc_id, requested_ty)
-            {
-                let size = vm_state.allocation_size(prov.alloc_id);
-                if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64()) {
-                    if access_val <= size_val {
-                        return CheckResult::ProvedByRule;
-                    }
-                } else {
-                    return CheckResult::ProvedByRule;
-                }
-            }
-            if let Operand::Copy(place) | Operand::Move(place) = origin_op {
-                for alloc_id in self.trace_alloc_ids(vm_state, place.local) {
-                    if vm_state.content(alloc_id).facts.init
-                        && !vm_state.init_requires_field_evidence(alloc_id, requested_ty)
-                    {
-                        let size = vm_state.allocation_size(alloc_id);
-                        if let (Some(access_val), Some(size_val)) = (access.as_u64(), size.as_u64())
-                        {
-                            if access_val <= size_val {
-                                return CheckResult::ProvedByRule;
-                            }
-                        } else {
-                            return CheckResult::ProvedByRule;
-                        }
-                    }
-                }
-            }
-            if let Operand::Copy(place) | Operand::Move(place) = origin_op {
-                let allocs = self.trace_alloc_ids(vm_state, place.local);
-                if !allocs.is_empty() && allocs.iter().all(|id| !vm_state.content(*id).facts.init) {
-                    return CheckResult::Failed;
-                }
-            }
         }
         CheckResult::Unknown(UnknownReason::Unimplemented)
     }

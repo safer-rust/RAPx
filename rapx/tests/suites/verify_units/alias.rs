@@ -62,6 +62,7 @@ sound_tests_multi! {
 fn alias_sound_03() {
     let output = run_with_args("verify_units/alias/alias_sound_03", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "sound_box_from_raw_consumes_pointer", "SOUND");
+    assert_function_result(&output, "independent_raw_owners", "SOUND");
     assert_function_result(&output, "take_pair", "SOUND");
     let pair = extract_block_after(&output, "function: take_pair");
     // Each Box::from_raw carries its own hazard even without a wrapper annotation.

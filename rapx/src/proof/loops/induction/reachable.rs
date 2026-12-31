@@ -250,7 +250,7 @@ impl<'tcx> PendingInitWrite<'tcx> {
             .address_of_place(&source.into())?
             .provenance_alloc_id()?;
         let facts = &state.content(id).facts;
-        if !facts.init || facts.may_be_uninit || facts.inner_uninit {
+        if !facts.init || facts.may_be_uninit() || facts.inner_uninit {
             return None;
         }
         let prefixes: Vec<_> = init_buffers

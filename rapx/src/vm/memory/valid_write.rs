@@ -17,9 +17,9 @@ impl<'tcx> VmExecutor<'tcx> {
         let bytes = Int::mul(&[count, &self.size_sym(value.ty)]);
         for id in (0..self.path_state.mem_units.len()).map(AllocId) {
             if self.write_may_reach(pointer, &bytes, self.root_alloc(id))
-                && !self.stays_valid(id, pointer, Some(value), count)
+                && !self.stays_valid(id, pointer, Some(value.ty), Some(value), count)
             {
-                self.content_mut(id).facts.may_be_uninit = true;
+                self.invalidate_written_range(id, pointer, &bytes);
             }
         }
     }
@@ -28,7 +28,7 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn keeps_valid(&self, pointer: &VmValue<'tcx>) -> bool {
         pointer
             .provenance_alloc_id()
-            .is_none_or(|id| self.stays_valid(id, pointer, None, &self.int(1)))
+            .is_none_or(|id| self.stays_valid(id, pointer, None, None, &self.int(1)))
     }
 
     /// Whether `id` still holds valid values after `count` writes from `pointer` on.
@@ -36,10 +36,11 @@ impl<'tcx> VmExecutor<'tcx> {
         &self,
         id: AllocId,
         pointer: &VmValue<'tcx>,
+        written: Option<Ty<'tcx>>,
         value: Option<&VmValue<'tcx>>,
         count: &Int,
     ) -> bool {
-        let written = mir_utils::pointee_ty(pointer.ty);
+        let written = written.or_else(|| mir_utils::pointee_ty(pointer.ty));
         let Some((storage, written)) = self.stored_element_ty(id).zip(written) else {
             return true;
         };

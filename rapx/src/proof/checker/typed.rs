@@ -72,6 +72,15 @@ fn projected_field_type<'tcx>(
     property: &Property<'tcx>,
     stored: Ty<'tcx>,
 ) -> Option<Ty<'tcx>> {
+    projected_field_source(vm, query, property, stored).map(|(ty, _)| ty)
+}
+
+pub(super) fn projected_field_source<'tcx>(
+    vm: &VmExecutor<'tcx>,
+    query: &QueryContext<'tcx>,
+    property: &Property<'tcx>,
+    stored: Ty<'tcx>,
+) -> Option<(Ty<'tcx>, crate::vm::state::VmValue<'tcx>)> {
     query.callee?;
     let target = property.target_place()?;
     let PlaceBase::Arg(index) = target.base else {
@@ -98,7 +107,10 @@ fn projected_field_type<'tcx>(
             [ProjectionElem::Deref] => local = place.local,
             [ProjectionElem::Deref, ProjectionElem::Field(_, field_ty)] => {
                 let parent = mir_utils::pointee_ty(body.local_decls[place.local].ty)?;
-                return (parent == stored).then_some(*field_ty);
+                if parent != stored {
+                    return None;
+                }
+                return Some((*field_ty, vm.local_value(place.local)?.clone()));
             }
             _ => return None,
         }

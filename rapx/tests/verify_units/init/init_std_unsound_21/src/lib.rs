@@ -1,6 +1,8 @@
 #![feature(register_tool)]
 #![register_tool(rapx)]
 
+use std::mem::MaybeUninit;
+
 // The allocation covers index 4, but the input guarantees only three initialized elements.
 #[rapx::verify]
 pub fn param_spare_read(v: Vec<u32>) -> u32 {
@@ -147,4 +149,84 @@ pub fn my_vec_full_capacity_read(v: MyVec) -> u32 {
     assert!(v.len == 5);
     assert!(v.cap == 5);
     unsafe { core::ptr::read(v.ptr.add(4)) }
+}
+
+#[rapx::verify]
+#[rapx::requires(Init(p, u32, 1))]
+#[rapx::requires(ValidPtr(p, u32, 2))]
+#[rapx::requires(Align(p, u32))]
+pub unsafe fn init_before_range(p: *const u32) -> u32 {
+    unsafe { core::ptr::read(p.add(1)) }
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(p, u32, 2))]
+#[rapx::requires(Align(p, u32))]
+#[rapx::requires(Init(p, u32, 1))]
+pub unsafe fn init_after_range(p: *const u32) -> u32 {
+    unsafe { core::ptr::read(p.add(1)) }
+}
+
+#[rapx::verify]
+#[rapx::requires(ValidPtr(p, u32, 2))]
+#[rapx::requires(Align(p, u32))]
+#[rapx::requires(Owning(p))]
+pub unsafe fn ownership_without_init(p: *mut u32) -> u32 {
+    unsafe { core::ptr::read(p.add(1)) }
+}
+
+#[rapx::verify]
+pub fn read_partial() {
+    let mut a = [0u32; 2];
+    unsafe {
+        let p = a.as_mut_ptr();
+        let s = MaybeUninit::<u32>::uninit();
+        std::ptr::copy(s.as_ptr(), p, 1);
+        std::ptr::read(p.add(1));
+    }
+}
+#[rapx::verify]
+pub fn read_changed() {
+    let mut a = [0u32; 2];
+    unsafe {
+        let p = a.as_mut_ptr();
+        let s = MaybeUninit::<u32>::uninit();
+        std::ptr::copy(s.as_ptr(), p, 1);
+        std::ptr::read(p);
+    }
+}
+
+#[rapx::verify]
+pub fn restored() {
+    let mut values = [1u32; 2];
+    unsafe {
+        let ptr = values.as_mut_ptr();
+        let empty = MaybeUninit::<u32>::uninit();
+        std::ptr::copy(empty.as_ptr(), ptr, 1);
+        ptr.write(7);
+        std::ptr::read(ptr);
+    }
+}
+#[rapx::verify]
+pub fn partial_restore() {
+    let mut values = [1u32; 2];
+    unsafe {
+        let ptr = values.as_mut_ptr();
+        let empty = MaybeUninit::<u32>::uninit();
+        std::ptr::copy(empty.as_ptr(), ptr, 1);
+        ptr.cast::<u8>().write(7);
+        std::ptr::read(ptr);
+    }
+}
+#[rapx::verify]
+pub fn symbolic_unaffected(i: usize) {
+    if i < 3 {
+        let mut values = [1u32; 4];
+        unsafe {
+            let ptr = values.as_mut_ptr();
+            let empty = MaybeUninit::<u32>::uninit();
+            std::ptr::copy(empty.as_ptr(), ptr.add(i), 1);
+            std::ptr::read(ptr.add(3));
+        }
+    }
 }

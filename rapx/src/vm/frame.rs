@@ -206,7 +206,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.ensure_local_allocation(local);
         let alloc_id = self.path_state.current_frame.local_alloc[&local];
         let content = self.content_mut(alloc_id);
-        content.facts.may_be_uninit = false;
+        content.facts.invalidated.clear();
         content.dropped_values.clear();
         let view_ty = self.frame_body().local_decls[local].ty;
         if matches!(view_ty.kind(), TyKind::Adt(def, _)
@@ -228,14 +228,6 @@ impl<'tcx> VmExecutor<'tcx> {
             content
                 .values
                 .retain(|(ty, path), _| *ty != view_ty || path.is_empty());
-        }
-    }
-
-    /// Mark a value and its backing allocation as initialized when both apply.
-    pub(crate) fn mark_initialized(&mut self, value: &mut VmValue<'tcx>) {
-        value.facts.init = true;
-        if let Some(prov) = &value.provenance {
-            self.content_mut(prov.alloc_id).facts.init = true;
         }
     }
 
@@ -471,12 +463,25 @@ impl<'tcx> VmExecutor<'tcx> {
             let ty = self.frame_body().local_decls[local].ty;
             let marked = self
                 .local_alloc_id(local)
-                .is_some_and(|id| self.content(id).facts.may_be_uninit)
+                .is_some_and(|id| self.content(id).facts.may_be_uninit())
                 && !(value.facts.init
+                    && (value.ty == ty
+                        || self
+                            .known_size_of_ty(value.ty)
+                            .zip(self.known_size_of_ty(ty))
+                            .is_some_and(|(written, storage)| written >= storage))
                     && self.accepts_write(ty, &self.int(0), value.ty, Some(&value), &self.int(1)));
+            let invalidated = marked.then(|| {
+                self.content(self.local_alloc_id(local).unwrap())
+                    .facts
+                    .invalidated
+                    .clone()
+            });
             self.set_local(local, value);
-            if marked && let Some(id) = self.local_alloc_id(local) {
-                self.content_mut(id).facts.may_be_uninit = true;
+            if let Some(invalidated) = invalidated
+                && let Some(id) = self.local_alloc_id(local)
+            {
+                self.content_mut(id).facts.invalidated = invalidated;
             }
         } else {
             self.invalidate_field_descendants(local, &path);

@@ -187,7 +187,9 @@ impl<'tcx> VmExecutor<'tcx> {
         view.parent = Some(parent.clone());
 
         // A live parent may still contain uninitialized elements.
-        let initialized = !self.alloc(parent_id).dead && self.content(parent_id).facts.init;
+        let initialized = !self.allocation_is_dead(parent_id)
+            && (self.content(parent_id).facts.init
+                || self.initialized_prefix_covers(parent, elem_ty, slice_len));
         self.content_mut(view_id).facts.init = initialized;
 
         result.provenance = Some(Provenance {

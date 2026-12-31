@@ -356,22 +356,11 @@ impl<'tcx> CallSiteIndex<'tcx> {
                 }
                 let generic_const_call =
                     cross_crate && mir_utils::has_generic_const_call_argument(self.tcx, callee);
-                let size_or_align_of =
-                    crate::def_ids::diagnostic_api::is_mem_size_or_align_of(self.tcx, callee);
                 let returns_adt = self.tcx.is_mir_available(callee)
                     && matches!(
                         self.tcx.optimized_mir(callee).return_ty().kind(),
                         TyKind::Adt(..)
                     );
-                let generic_callee = self.tcx.is_mir_available(callee)
-                    && self
-                        .tcx
-                        .generics_of(callee)
-                        .requires_monomorphization(self.tcx);
-                let unmodeled_generic_call = (generic_callee
-                    || (returns_adt && (cross_crate || is_trait_method)))
-                    && mir_utils::has_unmodeled_generic_call(self.tcx, callee);
-                let generic_trait_call = !cross_crate && generic_callee && unmodeled_generic_call;
                 let trait_method = self
                     .tcx
                     .opt_associated_item(callee)
@@ -384,8 +373,9 @@ impl<'tcx> CallSiteIndex<'tcx> {
                             lang_api::matches(self.tcx, trait_id, LangItem::PartialEq)
                                 || lang_api::matches(self.tcx, trait_id, LangItem::PartialOrd)
                         });
-                // Preserve callsite types regardless of the return shape. Comparisons
-                // retain their generic MIR so the VM can apply its comparison model.
+                // Preserve every callsite type substitution, including unconstrained
+                // parameters and composite types. Layout traits do not determine whether
+                // substitution is valid. Comparisons keep their modeled generic MIR.
                 let instantiate = self.tcx.is_mir_available(callee)
                     && (!modeled_comparison
                         || self.tcx.optimized_mir(callee).basic_blocks.len() == 1);
@@ -393,22 +383,9 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     .then(|| resolve::resolve_callee_instance(self.tcx, caller, func))
                     .flatten()
                     .filter(|instance| {
-                        let has_concrete_arg = instance
-                            .args
-                            .types()
-                            .any(|ty| !mir_utils::ty_has_type_param(ty));
                         matches!(instance.def, InstanceKind::Item(_))
                             && instance.def_id() == callee
                             && !instance.args.is_empty()
-                            && instance.args.types().all(|ty| {
-                                !mir_utils::ty_has_type_param(ty)
-                                    || size_or_align_of
-                                    || mir_utils::frozen_non_zst_param(self.tcx, caller, ty)
-                                    || (generic_trait_call && has_concrete_arg)
-                                    || (cross_crate
-                                        && returns_adt
-                                        && matches!(ty.kind(), TyKind::Adt(..)))
-                            })
                             // Symbolic const MIR is used for loop contract replay.
                             // Other callees keep their original MIR and call effects.
                             && (instance.args.consts().all(|value| {

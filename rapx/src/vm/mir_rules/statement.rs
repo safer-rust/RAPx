@@ -184,7 +184,7 @@ pub(crate) fn exec_set_discriminant<'tcx>(
     let alloc_id = state.path_state.current_frame.local_alloc[&place.local];
     state.content_mut(alloc_id).facts.init = payload_complete;
     if !payload_complete {
-        state.content_mut(alloc_id).facts.may_be_uninit = true;
+        state.content_mut(alloc_id).facts.invalidated.invalidate_all();
     }
 }
 
@@ -326,7 +326,7 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                 .local_alloc
                 .get(&source.local)
         })
-        .is_some_and(|id| state.content(*id).facts.may_be_uninit);
+        .is_some_and(|id| state.content(*id).facts.may_be_uninit());
     let inner_uninit_source = source_place
         .and_then(|source| {
             state
@@ -594,7 +594,7 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
         if uninit_source
             && let Some(id) = state.path_state.current_frame.local_alloc.get(&place.local)
         {
-            state.content_mut(*id).facts.may_be_uninit = true;
+            state.content_mut(*id).facts.invalidated.invalidate_all();
         }
         if (inner_uninit_source || inner_uninit_aggregate)
             && let Some(&id) = state.path_state.current_frame.local_alloc.get(&place.local)
@@ -679,7 +679,7 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
         // pointer variable.
         let mut proj = place.projection.iter();
         if matches!(proj.next().map(|p| p.kind()), Some(ProjectionElem::Deref)) {
-            if let Some(pointer) = state.local_value(place.local).cloned() {
+            if let Some(pointer) = state.address_of_place(place) {
                 let value_ty = place.ty(state.frame_body(), state.tcx).ty;
                 let one = state.int(1);
                 if uninit_source || inner_uninit_source || inner_uninit_aggregate {
@@ -780,6 +780,10 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
 }
 
 pub(crate) fn exec_storage_live<'tcx>(state: &mut VmExecutor<'tcx>, local: Local) {
+    // A new lifetime must not revive pointers into the ended allocation.
+    if state.local_alloc_id(local).is_some_and(|id| state.alloc(id).dead) {
+        state.path_state.current_frame.local_alloc.remove(&local);
+    }
     state.ensure_local_allocation(local);
     let alloc_id = state.path_state.current_frame.local_alloc[&local];
     *state.content_mut(alloc_id) = MemoryContent::default();
