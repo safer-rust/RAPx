@@ -64,7 +64,7 @@ pub(crate) struct InlineCtx<'tcx> {
     pub deferred_field_writes: Vec<(Local, Vec<usize>, VmValue<'tcx>)>,
     /// Alternatives of this state at the same program point, produced by inline
     /// branches, failed reallocations, and assumed disjunctions.
-    pub pending_states: Vec<Box<VmExecutor<'tcx>>>,
+    pending_states: Vec<Box<VmExecutor<'tcx>>>,
 }
 
 /// Instantiated MIR and the function whose generic parameters remain in it.
@@ -97,7 +97,7 @@ impl FrameState<'_> {
     }
 }
 
-/// Caller state parked during a path-replay call.
+/// Caller state parked during inline execution or path replay.
 #[derive(Clone)]
 pub(crate) struct SavedCallerFrame<'tcx> {
     /// Caller MIR frame restored when the inlined callee returns.
@@ -112,6 +112,27 @@ pub(crate) struct SavedCallerFrame<'tcx> {
 }
 
 impl<'tcx> VmExecutor<'tcx> {
+    /// Detach siblings before continuing one path or cloning it for a fork.
+    pub(super) fn take_alternatives(&mut self) -> Vec<Box<Self>> {
+        std::mem::take(&mut self.path_state.inline.pending_states)
+    }
+
+    /// A fork inherits only the current state, never its siblings.
+    pub(super) fn fork_current(&mut self) -> Self {
+        let pending = self.take_alternatives();
+        let branch = self.clone();
+        self.path_state.inline.pending_states = pending;
+        branch
+    }
+
+    /// Keep alternatives flat, even when a branch itself forked during execution.
+    pub(super) fn add_alternative(&mut self, mut branch: Box<Self>) {
+        let nested = branch.take_alternatives();
+        let pending = &mut self.path_state.inline.pending_states;
+        pending.push(branch);
+        pending.extend(nested);
+    }
+
     pub(crate) fn current_def_id(&self) -> DefId {
         self.path_state.current_frame.current_def_id
     }
@@ -190,6 +211,76 @@ impl<'tcx> VmExecutor<'tcx> {
                 local_alloc: FxHashMap::default(),
             },
         )
+    }
+
+    pub(super) fn enter_call(
+        &mut self,
+        callee: DefId,
+        body: Option<InstantiatedBody<'tcx>>,
+        referents: Vec<Option<Local>>,
+        projections: Vec<Option<Vec<usize>>>,
+    ) -> SavedCallerFrame<'tcx> {
+        let frame = self.enter_frame(callee, body);
+        let inline = &mut self.path_state.inline;
+        SavedCallerFrame {
+            frame,
+            postcondition_args: Vec::new(),
+            arg_referents: std::mem::replace(&mut inline.arg_referents, referents),
+            arg_referent_fields: std::mem::replace(&mut inline.arg_referent_fields, projections),
+            deferred_writes: std::mem::take(&mut inline.deferred_field_writes),
+        }
+    }
+
+    /// Capture the result before switching frames. Replay writes in the caller
+    /// before assigning the destination, which may alias a modified argument.
+    pub(super) fn leave_call(
+        &mut self,
+        saved: Option<SavedCallerFrame<'tcx>>,
+        dest: Local,
+        on_return: impl FnOnce(&mut Self),
+    ) -> Option<Vec<crate::contract::place::CallArgBinding>> {
+        self.recover_leaked_owner_shares(self.current_def_id());
+        let result = rustc_middle::mir::RETURN_PLACE;
+        let ret = self.local_value(result).cloned();
+        let inner_uninit = self
+            .local_alloc_id(result)
+            .is_some_and(|id| self.content(id).facts.inner_uninit);
+        let fields: Vec<_> = self
+            .field_paths(result)
+            .into_iter()
+            .filter_map(|path| self.field_value(result, &path).cloned().map(|v| (path, v)))
+            .collect();
+        let inline = &mut self.path_state.inline;
+        let writes = std::mem::take(&mut inline.deferred_field_writes);
+        let args = if let Some(saved) = saved {
+            self.path_state.current_frame = saved.frame;
+            inline.arg_referents = saved.arg_referents;
+            inline.arg_referent_fields = saved.arg_referent_fields;
+            inline.deferred_field_writes = saved.deferred_writes;
+            Some(saved.postcondition_args)
+        } else {
+            inline.arg_referents.clear();
+            inline.arg_referent_fields.clear();
+            None
+        };
+        self.replay_deferred_writes(writes);
+        if let Some(mut value) = ret {
+            value.ty = self.frame_body().local_decls[dest].ty;
+            self.set_local(dest, value);
+            on_return(self);
+            if let Some(id) = self.local_alloc_id(dest) {
+                let facts = &mut self.content_mut(id).facts;
+                if inner_uninit {
+                    facts.inner_uninit = true;
+                }
+                facts.init = true;
+            }
+        }
+        for (path, value) in fields {
+            self.set_field_value(dest, path, value);
+        }
+        self.materialize_slice_ref_return(dest);
+        args
     }
 
     /// Look up the whole value bound to a MIR local (its `path == []` slot in

@@ -4,8 +4,8 @@ use crate::compat::TyKindRef as _;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
-        BasicBlock, BinOp, Body, Local, Operand, Place, Rvalue, StatementKind, Terminator,
-        TerminatorKind,
+        BasicBlock, BinOp, Body, Local, Operand, Place, Rvalue, StatementKind, SwitchTargets,
+        Terminator, TerminatorKind,
     },
     ty::{EarlyBinder, Instance, Ty, TyKind},
 };
@@ -20,23 +20,16 @@ use super::{
 };
 use crate::compat::{FxHashMap, FxHashSet, Spanned};
 use crate::contract::{ContractExpr, RustPredicate};
-use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH, MAX_INLINE_MIR_ITEMS};
+use crate::limit::{MAX_INLINE_BLOCK_VISITS, MAX_INLINE_DEPTH};
 use crate::util::{mir_utils, resolve};
 
-/// A state, the block that it runs next, the first statement to run there, and
-/// the visits of each block.
-type InlineWorkItem<'tcx> = (
-    VmExecutor<'tcx>,
-    BasicBlock,
-    usize,
-    FxHashMap<BasicBlock, usize>,
-);
-
-enum InlineStep<'tcx> {
-    Complete(bool),
-    TailReturns(Vec<VmExecutor<'tcx>>),
-    Fork(Vec<InlineWorkItem<'tcx>>),
-    Incomplete,
+/// The initial path runs in place. Forks own their state so the executor
+/// retains the common prefix for diagnostics when exploration is incomplete.
+struct InlineWorkItem<'tcx> {
+    branch: Option<Box<VmExecutor<'tcx>>>,
+    block: BasicBlock,
+    resume_at_terminator: bool,
+    visited: FxHashMap<BasicBlock, usize>,
 }
 
 impl<'tcx> VmExecutor<'tcx> {
@@ -46,10 +39,9 @@ impl<'tcx> VmExecutor<'tcx> {
 
     fn inline_feasibility(&self) -> SatResult {
         let solver = Solver::new();
-        let safedrop = self.path_state.memory_events.is_some();
-        if safedrop {
+        if let Some(budget) = self.policy.inline_budget {
             let mut params = Params::new();
-            params.set_u32("timeout", crate::limit::SAFEDROP_INLINE_TIMEOUT_MS);
+            params.set_u32("timeout", budget.solver_timeout_ms);
             if solver.set_params(&params).is_err() {
                 return SatResult::Unknown;
             }
@@ -59,7 +51,7 @@ impl<'tcx> VmExecutor<'tcx> {
         } else {
             self.assert_query_constraints(&solver);
         }
-        if safedrop {
+        if self.policy.inline_budget.is_some() {
             // The shared tactic pipeline creates new solvers with separate budgets.
             solver.check()
         } else {
@@ -643,18 +635,12 @@ impl<'tcx> VmExecutor<'tcx> {
                     .is_some_and(|id| self.content(*id).facts.inner_uninit)
             })
             .collect();
-        let frame = self.enter_frame(callee_def_id, instantiated_body);
-        let saved_inline_arg_referents = std::mem::replace(
-            &mut self.path_state.inline.arg_referents,
+        let saved = self.enter_call(
+            callee_def_id,
+            instantiated_body,
             inline_arg_referents,
-        );
-        let saved_inline_arg_referent_fields = std::mem::replace(
-            &mut self.path_state.inline.arg_referent_fields,
             inline_arg_referent_fields,
         );
-        let saved_deferred_field_writes =
-            std::mem::take(&mut self.path_state.inline.deferred_field_writes);
-
         for (i, arg_val) in arg_values.iter().enumerate() {
             let callee_local = Local::from_usize(i + 1);
             self.ensure_local_allocation(callee_local);
@@ -703,9 +689,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 source_locals.push(r);
             }
             for src in source_locals {
-                let caller_field_keys: Vec<Vec<usize>> = self.frame_field_paths(&frame, src);
+                let caller_field_keys: Vec<Vec<usize>> = self.frame_field_paths(&saved.frame, src);
                 for fields in caller_field_keys {
-                    if let Some(fv) = self.frame_field_value(&frame, src, &fields).cloned() {
+                    if let Some(fv) = self.frame_field_value(&saved.frame, src, &fields).cloned() {
                         self.set_field_value(callee_param, fields, fv);
                     }
                 }
@@ -780,7 +766,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .merge_inline_fallback(&explored_diagnostics);
             let dest_ty = self.frame_body().local_decls[dest].ty;
             let unknown_term = Int::fresh_const("inline_branch_unknown");
-            if may_recurse || self.path_state.memory_events.is_some() {
+            if may_recurse || self.policy.inline_budget.is_some() {
                 self.path_state.inline.inline_truncated = true;
             }
             self.set_local(dest, VmValue::new(unknown_term, dest_ty));
@@ -814,52 +800,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let mut completed = Vec::new();
         for mut state in returns.unwrap() {
-            state.recover_leaked_owner_shares(callee_def_id);
-            let return_val = state.local_value(Local::from_usize(0)).cloned();
-            let return_inner_uninit = state
-                .path_state
-                .current_frame
-                .local_alloc
-                .get(&Local::from_usize(0))
-                .is_some_and(|id| state.content(*id).facts.inner_uninit);
-            let return_fields: Vec<_> = state
-                .field_paths(Local::from_usize(0))
-                .into_iter()
-                .filter_map(|path| {
-                    state
-                        .field_value(Local::from_usize(0), &path)
-                        .cloned()
-                        .map(|val| (path, val))
-                })
-                .collect();
-            state.path_state.current_frame = frame.clone();
-            let writes = std::mem::take(&mut state.path_state.inline.deferred_field_writes);
-            state.path_state.inline.arg_referents = saved_inline_arg_referents.clone();
-            state.path_state.inline.arg_referent_fields = saved_inline_arg_referent_fields.clone();
-            state.path_state.inline.deferred_field_writes = saved_deferred_field_writes.clone();
-            state.replay_deferred_writes(writes);
-            let mut val = return_val.unwrap();
-            let dest_ty = state.frame_body().local_decls[dest].ty;
-            val.ty = dest_ty;
-            state.set_local(dest, val);
-            if return_inner_uninit
-                && let Some(&dest_id) = state.path_state.current_frame.local_alloc.get(&dest)
-            {
-                state.content_mut(dest_id).facts.inner_uninit = true;
-            }
-            for (path, fv) in return_fields {
-                state.set_field_value(dest, path, fv);
-            }
-            state.materialize_slice_ref_return(dest);
-            if let Some(dest_alloc_id) = state
-                .path_state
-                .current_frame
-                .local_alloc
-                .get(&dest)
-                .copied()
-            {
-                state.content_mut(dest_alloc_id).facts.init = true;
-            }
+            state.leave_call(Some(saved.clone()), dest, |_| {});
             state.path_state.inline.inline_depth -= 1;
             state.path_state.inline.symbolic_generic_const_inline = before_inline
                 .path_state
@@ -872,10 +813,9 @@ impl<'tcx> VmExecutor<'tcx> {
             return false;
         }
         *self = completed.remove(0);
-        self.path_state
-            .inline
-            .pending_states
-            .extend(completed.into_iter().map(Box::new));
+        for branch in completed {
+            self.add_alternative(Box::new(branch));
+        }
         true
     }
 
@@ -910,7 +850,7 @@ impl<'tcx> VmExecutor<'tcx> {
     // to collect the callee's primary or alternative return states.
     fn inline_tail_returns(&mut self, term: &Terminator<'tcx>) -> Option<Vec<Self>> {
         let viable = crate::vm::mir_rules::exec_terminator(self, term, None).continues();
-        let alternatives = std::mem::take(&mut self.path_state.inline.pending_states);
+        let alternatives = self.take_alternatives();
         let mut returns = Vec::new();
         for state in viable
             .then(|| self.clone())
@@ -926,290 +866,187 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(returns)
     }
 
+    fn feasible_inline_targets(
+        &self,
+        term: &Terminator<'tcx>,
+        targets: &SwitchTargets,
+    ) -> Option<Vec<(BasicBlock, Self)>> {
+        let mut feasible = Vec::new();
+        let mut seen = FxHashSet::default();
+        for target in targets
+            .all_targets()
+            .iter()
+            .copied()
+            .filter(|t| seen.insert(*t))
+        {
+            let mut candidate = self.clone();
+            if !crate::vm::mir_rules::exec_terminator(&mut candidate, term, Some(target))
+                .continues()
+            {
+                continue;
+            }
+            match candidate.inline_feasibility() {
+                SatResult::Sat => feasible.push((target, candidate)),
+                SatResult::Unknown => return None,
+                SatResult::Unsat => {}
+            }
+        }
+        Some(feasible)
+    }
+
     fn inline_execute_body(&mut self, pre_uninit: &[AllocId]) -> Option<Vec<Self>> {
-        match self.inline_execute_single() {
-            InlineStep::TailReturns(states) => Some(states),
-            InlineStep::Complete(true) => Some(vec![self.clone()]),
-            InlineStep::Complete(false) => Some(Vec::new()),
-            InlineStep::Fork(pending) => self.inline_execute_branches(pre_uninit, pending),
-            InlineStep::Incomplete => None,
-        }
-    }
-
-    fn inline_execute_single(&mut self) -> InlineStep<'tcx> {
         let array_limit = self.array_inline_visit_budget();
         let visit_limit = array_limit.unwrap_or(1);
-        let mut visited = FxHashMap::default();
-        let mut queue = vec![BasicBlock::from_usize(0)];
-        let mut returned = false;
         let mut mir_items = 0usize;
-        while let Some(block) = queue.pop() {
-            if crate::limit::verify_budget_expired() {
-                return InlineStep::Incomplete;
-            }
-            let visits = visited.entry(block).or_insert(0);
-            *visits += 1;
-            if *visits > visit_limit {
-                if array_limit.is_some() {
-                    return InlineStep::Incomplete;
-                }
-                continue;
-            }
-            let bb_data = &self.frame_body().basic_blocks[block];
-            mir_items = mir_items.saturating_add(bb_data.statements.len() + 1);
-            if self.path_state.memory_events.is_some() && mir_items > MAX_INLINE_MIR_ITEMS {
-                return InlineStep::Incomplete;
-            }
-            for stmt in &bb_data.statements {
-                crate::vm::mir_rules::exec_statement(self, stmt);
-            }
-            if !self.path_state.inline.pending_states.is_empty() {
-                let end = bb_data.statements.len();
-                return InlineStep::Fork(
-                    self.clone()
-                        .into_alternatives()
-                        .into_iter()
-                        .map(|state| (state, block, end, visited.clone()))
-                        .collect(),
-                );
-            }
-            let terminator = &bb_data.rapx_terminator();
-            match &terminator.kind {
-                TerminatorKind::Goto { target, .. } => queue.push(*target),
-                TerminatorKind::Return => returned = true,
-                TerminatorKind::TailCall { .. } => {
-                    return self
-                        .inline_tail_returns(terminator)
-                        .map_or(InlineStep::Incomplete, InlineStep::TailReturns);
-                }
-                TerminatorKind::Assert { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(self, terminator, None).continues() {
-                        queue.push(*target);
-                    }
-                }
-                TerminatorKind::SwitchInt { discr, targets } => {
-                    if let Some(target) = super::mir_rules::forced_inline_switch_target(
-                        self,
-                        self.frame_body(),
-                        discr,
-                        targets,
-                    ) {
-                        queue.push(target);
-                        continue;
-                    }
-                    if mir_utils::switch_targets_unreachable(self.tcx, self.frame_body(), targets) {
-                        queue.push(targets.otherwise());
-                        continue;
-                    }
-                    let mut feasible = Vec::new();
-                    let mut seen_targets = FxHashSet::default();
-                    for target in targets
-                        .all_targets()
-                        .iter()
-                        .copied()
-                        .filter(|target| seen_targets.insert(*target))
-                    {
-                        let mut candidate = self.clone();
-                        if !crate::vm::mir_rules::exec_terminator(
-                            &mut candidate,
-                            terminator,
-                            Some(target),
-                        )
-                        .continues()
-                        {
-                            continue;
-                        }
-                        match candidate.inline_feasibility() {
-                            SatResult::Sat => feasible.push((target, candidate)),
-                            SatResult::Unknown => return InlineStep::Incomplete,
-                            SatResult::Unsat => {}
-                        }
-                    }
-                    if feasible.is_empty() {
-                        return InlineStep::Complete(false);
-                    }
-                    if feasible.len() > 1 {
-                        return InlineStep::Fork(
-                            feasible
-                                .into_iter()
-                                .map(|(target, state)| (state, target, 0, visited.clone()))
-                                .collect(),
-                        );
-                    }
-                    let (target, state) = feasible.pop().unwrap();
-                    *self = state;
-                    queue.push(target);
-                }
-                TerminatorKind::Call { target, .. } => {
-                    let viable =
-                        crate::vm::mir_rules::exec_terminator(self, terminator, None).continues();
-                    if !self.path_state.inline.pending_states.is_empty() {
-                        let Some(target) = target else {
-                            return InlineStep::Complete(false);
-                        };
-                        let mut states = std::mem::take(&mut self.path_state.inline.pending_states)
-                            .into_iter()
-                            .map(|state| (*state, *target, 0, visited.clone()))
-                            .collect::<Vec<_>>();
-                        if viable {
-                            states.push((self.clone(), *target, 0, visited));
-                        }
-                        return InlineStep::Fork(states);
-                    }
-                    if !viable {
-                        return InlineStep::Complete(false);
-                    }
-                    if let Some(target) = target {
-                        queue.push(*target);
-                    }
-                }
-                TerminatorKind::Drop { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(self, terminator, None).continues() {
-                        queue.push(*target);
-                    }
-                }
-                _ => {
-                    if !crate::vm::mir_rules::exec_terminator(self, terminator, None).continues() {
-                        return InlineStep::Complete(false);
-                    }
-                }
-            }
-        }
-        InlineStep::Complete(returned)
-    }
-
-    fn inline_execute_branches(
-        &mut self,
-        pre_uninit: &[AllocId],
-        mut pending: Vec<InlineWorkItem<'tcx>>,
-    ) -> Option<Vec<Self>> {
-        let array_limit = self.array_inline_visit_budget();
-        let visit_limit = array_limit.unwrap_or(1);
         let mut returns = Vec::new();
-        let mut mir_items = 0usize;
-        while let Some((mut state, block, start, mut visited)) = pending.pop() {
-            let visits = visited.entry(block).or_insert(0);
-            // A state that resumes inside a block has already counted this visit.
-            *visits += usize::from(start == 0);
-            if *visits > visit_limit {
-                if array_limit.is_some() {
-                    return None;
-                }
-                continue;
-            }
-            let bb_data = &state.frame_body().basic_blocks[block];
-            mir_items = mir_items.saturating_add(bb_data.statements.len() + 1);
-            if state.path_state.memory_events.is_some() && mir_items > MAX_INLINE_MIR_ITEMS {
+        let mut pending = vec![InlineWorkItem {
+            branch: None,
+            block: rustc_middle::mir::START_BLOCK,
+            resume_at_terminator: false,
+            visited: FxHashMap::default(),
+        }];
+        while let Some(mut item) = pending.pop() {
+            if crate::limit::verify_budget_expired() {
                 return None;
             }
-            for stmt in &bb_data.statements[start..] {
-                crate::vm::mir_rules::exec_statement(&mut state, stmt);
-            }
-            if !state.path_state.inline.pending_states.is_empty() {
-                let end = bb_data.statements.len();
-                pending.extend(
-                    state
-                        .into_alternatives()
-                        .into_iter()
-                        .map(|state| (state, block, end, visited.clone())),
-                );
-                continue;
-            }
-            let terminator = &bb_data.rapx_terminator();
-            match &terminator.kind {
-                TerminatorKind::Goto { target, .. } => pending.push((state, *target, 0, visited)),
-                TerminatorKind::TailCall { .. } => {
-                    returns.extend(state.inline_tail_returns(terminator)?)
-                }
-                TerminatorKind::Return => match state.inline_feasibility() {
-                    SatResult::Sat => returns.push(state),
-                    SatResult::Unknown => return None,
-                    SatResult::Unsat => {}
-                },
-                TerminatorKind::Assert { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
-                        .continues()
-                    {
-                        pending.push((state, *target, 0, visited));
+            let forked = item.branch.is_some();
+            let state = item.branch.as_deref_mut().unwrap_or(&mut *self);
+            let block = item.block;
+            let bb = &state.frame_body().basic_blocks[block];
+            if !item.resume_at_terminator {
+                let visits = item.visited.entry(block).or_insert(0);
+                *visits += 1;
+                if *visits > visit_limit {
+                    if array_limit.is_some() {
+                        return None;
                     }
+                    continue;
+                }
+                // Charge the block once, including when a statement forks.
+                mir_items = mir_items.saturating_add(bb.statements.len() + 1);
+                if state
+                    .policy
+                    .inline_budget
+                    .is_some_and(|budget| mir_items > budget.max_mir_items)
+                {
+                    return None;
+                }
+                for stmt in &bb.statements {
+                    crate::vm::mir_rules::exec_statement(state, stmt);
+                }
+                let alternatives = state.take_alternatives();
+                if !alternatives.is_empty() {
+                    let primary = item.branch.unwrap_or_else(|| Box::new(self.clone()));
+                    pending.extend(std::iter::once(primary).chain(alternatives).map(|branch| {
+                        InlineWorkItem {
+                            branch: Some(branch),
+                            block,
+                            resume_at_terminator: true,
+                            visited: item.visited.clone(),
+                        }
+                    }));
+                    continue;
+                }
+            }
+            item.resume_at_terminator = false;
+            let term = bb.rapx_terminator();
+            item.block = match &term.kind {
+                TerminatorKind::Goto { target, .. } => *target,
+                TerminatorKind::TailCall { .. } => {
+                    returns.extend(state.inline_tail_returns(term)?);
+                    continue;
+                }
+                TerminatorKind::Return => {
+                    // Only forked paths need a final feasibility check.
+                    if forked {
+                        match state.inline_feasibility() {
+                            SatResult::Sat => {}
+                            SatResult::Unknown => return None,
+                            SatResult::Unsat => continue,
+                        }
+                    }
+                    returns.push(item.branch.map_or_else(|| self.clone(), |state| *state));
+                    continue;
+                }
+                TerminatorKind::Assert { target, .. } | TerminatorKind::Drop { target, .. } => {
+                    if !crate::vm::mir_rules::exec_terminator(state, term, None).continues() {
+                        continue;
+                    }
+                    *target
                 }
                 TerminatorKind::SwitchInt { discr, targets } => {
                     if let Some(target) = super::mir_rules::forced_inline_switch_target(
-                        &state,
+                        state,
                         state.frame_body(),
                         discr,
                         targets,
                     ) {
-                        pending.push((state, target, 0, visited));
-                        continue;
-                    }
-                    if mir_utils::switch_targets_unreachable(state.tcx, state.frame_body(), targets)
-                    {
-                        pending.push((state, targets.otherwise(), 0, visited));
-                        continue;
-                    }
-                    let mut seen_targets = FxHashSet::default();
-                    for target in targets
-                        .all_targets()
-                        .iter()
-                        .copied()
-                        .filter(|target| seen_targets.insert(*target))
-                    {
-                        let mut candidate = state.clone();
-                        if !crate::vm::mir_rules::exec_terminator(
-                            &mut candidate,
-                            terminator,
-                            Some(target),
-                        )
-                        .continues()
+                        target
+                    } else if mir_utils::switch_targets_unreachable(
+                        state.tcx,
+                        state.frame_body(),
+                        targets,
+                    ) {
+                        targets.otherwise()
+                    } else {
+                        let mut feasible = state.feasible_inline_targets(term, targets)?;
+                        if forked
+                            && pre_uninit
+                                .iter()
+                                .any(|id| state.allocation_needs_write(*id))
                         {
-                            continue;
-                        }
-                        match candidate.inline_feasibility() {
-                            SatResult::Sat => pending.push((candidate, target, 0, visited.clone())),
-                            SatResult::Unknown => return None,
-                            SatResult::Unsat => {}
-                        }
-                    }
-                    if pre_uninit
-                        .iter()
-                        .any(|id| state.allocation_needs_write(*id))
-                    {
-                        let witness = state.find_uninit_witness(terminator, pre_uninit);
-                        if !witness.is_empty() {
-                            for id in witness {
-                                self.content_mut(id).facts.invalidated.invalidate_all();
+                            let witness = state.find_uninit_witness(term, pre_uninit);
+                            if !witness.is_empty() {
+                                for id in witness {
+                                    self.content_mut(id).facts.invalidated.invalidate_all();
+                                }
+                                return None;
                             }
-                            return None;
+                        }
+                        // A unique feasible successor still belongs to the common prefix.
+                        if !forked && let [(target, candidate)] = feasible.as_mut_slice() {
+                            std::mem::swap(state, candidate);
+                            *target
+                        } else {
+                            pending.extend(feasible.into_iter().map(|(block, state)| {
+                                InlineWorkItem {
+                                    branch: Some(Box::new(state)),
+                                    block,
+                                    resume_at_terminator: false,
+                                    visited: item.visited.clone(),
+                                }
+                            }));
+                            continue;
                         }
                     }
                 }
                 TerminatorKind::Call { target, .. } => {
                     let viable =
-                        crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
-                            .continues();
-                    if let Some(target) = target {
-                        for alternative in
-                            std::mem::take(&mut state.path_state.inline.pending_states)
-                        {
-                            pending.push((*alternative, *target, 0, visited.clone()));
-                        }
-                        if viable {
-                            pending.push((state, *target, 0, visited));
+                        crate::vm::mir_rules::exec_terminator(state, term, None).continues();
+                    let Some(target) = target else { continue };
+                    let alternatives = state.take_alternatives();
+                    if !alternatives.is_empty() {
+                        pending.extend(alternatives.into_iter().map(|branch| InlineWorkItem {
+                            branch: Some(branch),
+                            block: *target,
+                            resume_at_terminator: false,
+                            visited: item.visited.clone(),
+                        }));
+                        if !forked && viable {
+                            item.branch = Some(Box::new(state.clone()));
                         }
                     }
-                }
-                TerminatorKind::Drop { target, .. } => {
-                    if crate::vm::mir_rules::exec_terminator(&mut state, terminator, None)
-                        .continues()
-                    {
-                        pending.push((state, *target, 0, visited));
+                    if !viable {
+                        continue;
                     }
+                    *target
                 }
                 _ => {
-                    let _ = crate::vm::mir_rules::exec_terminator(&mut state, terminator, None);
+                    let _ = crate::vm::mir_rules::exec_terminator(state, term, None);
+                    continue;
                 }
-            }
+            };
+            pending.push(item);
         }
         Some(returns)
     }

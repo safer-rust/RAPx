@@ -1066,11 +1066,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 return;
             }
             let fields = &adt.non_enum_variant().fields;
-            if let Some((index, field)) = fields
-                .iter()
-                .enumerate()
-                .find(|(_, field)| field.name.as_str() == name)
-            {
+            if let Some(index) = super::layout::field_index(&adt, name) {
+                let field = &fields[rustc_abi::FieldIdx::from_usize(index)];
                 if mir_utils::field_ty(self.tcx, field, args) == value.ty {
                     path.push(index);
                     self.set_field_value(local, path, value);

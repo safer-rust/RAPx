@@ -45,20 +45,17 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Apply `step` to this state and to its pending alternatives. They are at
     /// the same program point, and `step` can add more of them.
     pub(crate) fn for_each_alternative(&mut self, mut step: impl FnMut(&mut Self)) {
-        let pending = std::mem::take(&mut self.path_state.inline.pending_states);
+        let pending = self.take_alternatives();
         step(self);
         for mut state in pending {
             step(&mut state);
-            let added = std::mem::take(&mut state.path_state.inline.pending_states);
-            let states = &mut self.path_state.inline.pending_states;
-            states.push(state);
-            states.extend(added);
+            self.add_alternative(state);
         }
     }
 
     /// This state and its pending alternatives as independent states.
     pub(crate) fn into_alternatives(mut self) -> Vec<Self> {
-        let pending = std::mem::take(&mut self.path_state.inline.pending_states);
+        let pending = self.take_alternatives();
         std::iter::once(self)
             .chain(pending.into_iter().map(|state| *state))
             .collect()
@@ -92,11 +89,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     true
                 } else {
                     let viable = state.execute_item(item, cleanup);
-                    next.extend(
-                        std::mem::take(&mut state.path_state.inline.pending_states)
-                            .into_iter()
-                            .map(|state| *state),
-                    );
+                    next.extend(state.take_alternatives().into_iter().map(|state| *state));
                     viable
                 };
                 if viable {
@@ -316,10 +309,9 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if let Some(first) = branches.pop() {
             *self = first;
-            self.path_state
-                .inline
-                .pending_states
-                .extend(branches.into_iter().map(Box::new));
+            for branch in branches {
+                self.add_alternative(Box::new(branch));
+            }
         } else {
             self.record_unsupported_effect("no feasible valued loop exit in the summary");
         }
@@ -596,13 +588,6 @@ impl<'tcx> VmExecutor<'tcx> {
                 })
             })
             .collect();
-        let saved_referents =
-            std::mem::replace(&mut self.path_state.inline.arg_referents, arg_referents);
-        let saved_referent_fields = std::mem::replace(
-            &mut self.path_state.inline.arg_referent_fields,
-            arg_referent_fields,
-        );
-        let saved_writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
         let callee_body = body.map_or_else(|| self.tcx.optimized_mir(callee), |body| body.body);
         let mut generic_layouts = Vec::new();
         for (index, source) in param_sources.iter().enumerate() {
@@ -692,7 +677,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
 
-        let frame = self.enter_frame(callee, body);
+        let mut saved = self.enter_call(callee, body, arg_referents, arg_referent_fields);
         for (ty, size, align) in generic_layouts {
             self.path_state
                 .constraints
@@ -708,11 +693,11 @@ impl<'tcx> VmExecutor<'tcx> {
 
         for (i, arg) in param_sources.iter().enumerate() {
             if let Some(v) = arg
-                .and_then(|local| self.frame_local_value(&frame, local))
+                .and_then(|local| self.frame_local_value(&saved.frame, local))
                 .cloned()
             {
                 let inner_uninit = arg
-                    .and_then(|local| frame.local_alloc.get(&local))
+                    .and_then(|local| saved.frame.local_alloc.get(&local))
                     .is_some_and(|id| self.content(*id).facts.inner_uninit);
                 let param = Local::from_usize(i + 1);
                 self.set_local(param, v);
@@ -761,31 +746,22 @@ impl<'tcx> VmExecutor<'tcx> {
         for (callee_param, fields, fv) in arg_fields {
             self.set_field_value(Local::from_usize(callee_param), fields, fv);
         }
-        self.path_state
-            .caller_frames
-            .push(super::state::SavedCallerFrame {
-                frame,
-                postcondition_args: args
-                    .iter()
-                    .enumerate()
-                    .map(|(index, arg)| match arg {
-                        CallArg::Local(local) => {
-                            crate::contract::place::CallArgBinding::Local(Local::from_usize(*local))
-                        }
-                        CallArg::Literal(_) => self
-                            .local_value(Local::from_usize(index + 1))
-                            .and_then(|value| {
-                                value.z3_term.simplify().to_string().parse::<u128>().ok()
-                            })
-                            .map(crate::contract::place::CallArgBinding::Literal)
-                            .unwrap_or(crate::contract::place::CallArgBinding::Unknown),
-                        _ => crate::contract::place::CallArgBinding::Unknown,
-                    })
-                    .collect(),
-                arg_referents: saved_referents,
-                arg_referent_fields: saved_referent_fields,
-                deferred_writes: saved_writes,
-            });
+        saved.postcondition_args = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| match arg {
+                CallArg::Local(local) => {
+                    crate::contract::place::CallArgBinding::Local(Local::from_usize(*local))
+                }
+                CallArg::Literal(_) => self
+                    .local_value(Local::from_usize(index + 1))
+                    .and_then(|value| value.z3_term.simplify().to_string().parse::<u128>().ok())
+                    .map(crate::contract::place::CallArgBinding::Literal)
+                    .unwrap_or(crate::contract::place::CallArgBinding::Unknown),
+                _ => crate::contract::place::CallArgBinding::Unknown,
+            })
+            .collect();
+        self.path_state.caller_frames.push(saved);
     }
 
     /// Exit an inlined callee: capture the callee's return value, restore the
@@ -795,77 +771,21 @@ impl<'tcx> VmExecutor<'tcx> {
         let align_source = crate::def_ids::other_api::is_slice_align_to(self.tcx, callee)
             .then(|| self.local_value(Local::from_usize(1)).cloned())
             .flatten();
-        self.recover_leaked_owner_shares(callee);
-        let ret = self.local_value(Local::from_usize(0)).cloned();
-        let ret_inner_uninit = self
-            .path_state
-            .current_frame
-            .local_alloc
-            .get(&Local::from_usize(0))
-            .is_some_and(|id| self.content(*id).facts.inner_uninit);
-        let ret_fields: Vec<(Vec<usize>, VmValue<'tcx>)> = self
-            .field_paths(Local::from_usize(0))
-            .into_iter()
-            .filter_map(|f| {
-                self.field_value(Local::from_usize(0), &f)
-                    .cloned()
-                    .map(|v| (f, v))
-            })
-            .collect();
-        let writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
-        let postcondition_args = match self.path_state.caller_frames.pop() {
-            Some(saved) => {
-                self.path_state.current_frame = saved.frame;
-                self.path_state.inline.arg_referents = saved.arg_referents;
-                self.path_state.inline.arg_referent_fields = saved.arg_referent_fields;
-                self.path_state.inline.deferred_field_writes = saved.deferred_writes;
-                Some(saved.postcondition_args)
-            }
-            None => {
-                self.path_state.inline.arg_referents.clear();
-                self.path_state.inline.arg_referent_fields.clear();
-                None
-            }
-        };
-        self.replay_deferred_writes(writes);
-        if let Some(mut v) = ret.clone() {
-            let dest_ty = self.frame_body().local_decls[Local::from_usize(dest)].ty;
-            v.ty = dest_ty;
-            self.set_local(Local::from_usize(dest), v);
-            self.record_raw_owner_return(Local::from_usize(dest), callee);
-            if ret_inner_uninit
-                && let Some(&dest_id) = self
-                    .path_state
-                    .current_frame
-                    .local_alloc
-                    .get(&Local::from_usize(dest))
-            {
-                self.content_mut(dest_id).facts.inner_uninit = true;
-            }
-            if let Some(dest_alloc_id) = self
-                .path_state
-                .current_frame
-                .local_alloc
-                .get(&Local::from_usize(dest))
-                .copied()
-            {
-                self.content_mut(dest_alloc_id).facts.init = true;
-            }
-        }
-        for (fields, fv) in ret_fields {
-            self.set_field_value(Local::from_usize(dest), fields, fv);
-        }
-        self.materialize_slice_ref_return(Local::from_usize(dest));
+        let dest = Local::from_usize(dest);
+        let saved = self.path_state.caller_frames.pop();
+        let postcondition_args = self.leave_call(saved, dest, |state| {
+            state.record_raw_owner_return(dest, callee);
+        });
         if self.execution_status() == super::outcome::ExecutionStatus::Complete
             && let Some(source) = align_source.as_ref()
         {
-            self.record_align_to_result_spans(callee, source, Local::from_usize(dest));
+            self.record_align_to_result_spans(callee, source, dest);
         }
         if let Some(args) = postcondition_args
-            && self.local_value(Local::from_usize(dest)).is_some()
+            && self.local_value(dest).is_some()
         {
             // An inlined callee keeps no generic arguments of its call.
-            self.assert_call_postconditions(callee, None, &args, Local::from_usize(dest));
+            self.assert_call_postconditions(callee, None, &args, dest);
         }
     }
 

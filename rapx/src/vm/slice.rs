@@ -225,13 +225,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let alloc_id = val.provenance_alloc_id()?;
-        let field_index = |name| {
-            adt_def
-                .non_enum_variant()
-                .fields
-                .iter()
-                .position(|field| field.name.as_str() == name)
-        };
+        let field_index = |name| super::layout::field_index(&adt_def, name);
         let values = &self.content(alloc_id).values;
         let start = values
             .get(&(val.ty, vec![field_index("start")?]))?
@@ -261,11 +255,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if let TyKind::Adt(adt, _) = ty.kind()
             && type_ids::is_std_vec(adt.did())
         {
-            let index = adt
-                .non_enum_variant()
-                .fields
-                .iter()
-                .position(|f| f.name.as_str() == "len")?;
+            let index = super::layout::field_index(&adt, "len")?;
             return self
                 .load_value(val.provenance_alloc_id()?, ty, &[index])
                 .map(|v| v.z3_term.clone());
@@ -843,7 +833,13 @@ impl<'tcx> VmExecutor<'tcx> {
             },
             _ => return None,
         };
-        Some(IndexInBound::check_range(self, start, end, len, allow_empty))
+        Some(IndexInBound::check_range(
+            self,
+            start,
+            end,
+            len,
+            allow_empty,
+        ))
     }
 
     pub(crate) fn index_contract_condition(
@@ -858,7 +854,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.index_in_bound(
                     ty,
                     index,
-                    &self.eval_index_contract_term(args.len, query.filter(|q| q.callee.is_some()))?,
+                    &self
+                        .eval_index_contract_term(args.len, query.filter(|q| q.callee.is_some()))?,
                 )
             }
             PropertyKind::IndicesDisjoint => {
@@ -930,7 +927,8 @@ impl<'tcx> VmExecutor<'tcx> {
             forall_const(
                 &[&index],
                 &[],
-                &IndicesInBound::check_member(self, &index, &prefix).implies(&index_in_bound(&index)?),
+                &IndicesInBound::check_member(self, &index, &prefix)
+                    .implies(&index_in_bound(&index)?),
             )
         };
         Some(prefix_ok & all_in_bounds)
@@ -1144,11 +1142,9 @@ impl<'tcx> VmExecutor<'tcx> {
     /// uninterpreted relation, with no additional axioms about index values.
     fn indices_disjoint(&self, left: &IndexValue, right: &IndexValue) -> Option<Bool> {
         match (left, right) {
-            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(IndicesDisjoint::check_ranges(
-                self,
-                (a, b.as_ref()),
-                (c, d.as_ref()),
-            )),
+            (IndexValue::Range(a, b), IndexValue::Range(c, d)) => Some(
+                IndicesDisjoint::check_ranges(self, (a, b.as_ref()), (c, d.as_ref())),
+            ),
             (
                 IndexValue::Slot {
                     allocation: a,
@@ -1164,7 +1160,10 @@ impl<'tcx> VmExecutor<'tcx> {
                     FuncDecl::new("index_overlap", &[&int, &int, &int, &int], &Sort::bool());
                 let overlap_forward = overlap.apply(&[a, i, b, j]).as_bool()?;
                 let overlap_reverse = overlap.apply(&[b, j, a, i]).as_bool()?;
-                Some(IndicesDisjoint::check_opaque(overlap_forward, overlap_reverse))
+                Some(IndicesDisjoint::check_opaque(
+                    overlap_forward,
+                    overlap_reverse,
+                ))
             }
             _ => None,
         }

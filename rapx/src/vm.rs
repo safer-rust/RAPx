@@ -52,7 +52,7 @@ use z3::ast::Int;
 
 use crate::{
     compat::{FxHashMap, FxHashSet},
-    vm::constructor_policy::ConstructorMirMode,
+    vm::session::ExecutionPolicy,
 };
 
 use self::{
@@ -76,8 +76,8 @@ pub(crate) struct VmExecutor<'tcx> {
     instantiated_target_body: Option<&'tcx Body<'tcx>>,
     /// Rust compiler type context.
     pub(crate) tcx: TyCtxt<'tcx>,
-    /// Policy for executing constructor MIR.
-    constructor_mir_mode: ConstructorMirMode,
+    /// Fixed execution policy shared by all paths of this target.
+    policy: ExecutionPolicy,
     /// Symbolic state cloned at path branches.
     path_state: VmState<'tcx>,
 }
@@ -128,7 +128,7 @@ impl<'tcx> VmExecutor<'tcx> {
         tcx: TyCtxt<'tcx>,
         target_def_id: DefId,
         instantiated_target_body: Option<&'tcx Body<'tcx>>,
-        constructor_mir_mode: ConstructorMirMode,
+        policy: ExecutionPolicy,
     ) -> Self {
         // All byte arrays use the same out-of-range sentinel for unwritten bytes.
         let mut constraints = Constraints::default();
@@ -139,7 +139,7 @@ impl<'tcx> VmExecutor<'tcx> {
             target_def_id,
             instantiated_target_body,
             tcx,
-            constructor_mir_mode,
+            policy,
             path_state: VmState {
                 current_frame: FrameState {
                     current_def_id: target_def_id,
@@ -157,7 +157,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 raw_owner_shares: Vec::new(),
                 value_copies: Vec::new(),
                 alias_hazard_allocs: FxHashSet::default(),
-                memory_events: None,
+                memory_events: policy.memory_events.then(RefCell::default),
                 method_result_cache: Vec::default(),
                 diagnostics: Diagnostics::default(),
             },

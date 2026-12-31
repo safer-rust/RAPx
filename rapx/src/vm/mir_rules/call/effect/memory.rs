@@ -254,11 +254,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     if !type_ids::is_std_arc_inner(self.tcx, adt.did()) {
                         return None;
                     }
-                    let field_index = adt
-                        .non_enum_variant()
-                        .fields
-                        .iter()
-                        .position(|field| field.name.as_str() == "strong")?;
+                    let field_index = crate::vm::layout::field_index(&adt, "strong")?;
                     if path != &[field_index] {
                         return None;
                     }

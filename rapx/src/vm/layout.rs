@@ -3,7 +3,7 @@ use super::{VmExecutor, state::AllocId};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::util::mir_utils;
-use rustc_middle::ty::{Ty, TyKind};
+use rustc_middle::ty::{AdtDef, Ty, TyKind};
 use z3::ast::{Ast, Bool, Int};
 
 /// Peel a slice type `[T]` to its element `T` (other types unchanged).
@@ -15,7 +15,45 @@ fn peel_slice_elem<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, ty: Ty<'tcx>) -> T
     }
 }
 
+/// Look up a field in declaration order, after the caller identifies the type.
+/// An enum requires a specific variant and cannot use this lookup.
+pub(super) fn field_index(adt: &AdtDef<'_>, name: &str) -> Option<usize> {
+    if adt.is_enum() {
+        return None;
+    }
+    adt.non_enum_variant()
+        .fields
+        .iter()
+        .position(|field| field.name.as_str() == name)
+}
+
 impl<'tcx> VmExecutor<'tcx> {
+    /// Resolve a named or numbered field path against a materialized header view.
+    pub(super) fn named_field_path(
+        &self,
+        mut ty: Ty<'tcx>,
+        fields: &[impl AsRef<str>],
+    ) -> Option<Vec<usize>> {
+        let mut path = Vec::with_capacity(fields.len());
+        for field in fields {
+            let field = field.as_ref();
+            let TyKind::Adt(adt, args) = ty.kind() else {
+                return None;
+            };
+            if adt.is_enum() {
+                return None;
+            }
+            let index = field
+                .parse::<usize>()
+                .ok()
+                .or_else(|| field_index(&adt, field))?;
+            let field_def = adt.non_enum_variant().fields.iter().nth(index)?;
+            path.push(index);
+            ty = mir_utils::field_ty(self.tcx, field_def, args);
+        }
+        Some(path)
+    }
+
     /// Map between memory order and byte significance. This mapping is its own inverse.
     pub(super) fn byte_index(&self, size: u64, offset: u64) -> u64 {
         match self.tcx.data_layout.endian {

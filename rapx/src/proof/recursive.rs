@@ -4,6 +4,8 @@
 mod ensures;
 mod induction;
 
+pub(crate) use ensures::declared_goals;
+
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use z3::{
@@ -225,28 +227,35 @@ fn candidates(arity: usize) -> Vec<Fact> {
     facts
 }
 
+/// Keep unsupported clauses in the total so they are still reported as unproved.
+#[derive(Default)]
+pub(crate) struct DeclaredGoals {
+    count: usize,
+    goals: Vec<Fact>,
+}
+
 pub(crate) fn infer(
     tcx: TyCtxt<'_>,
     id: DefId,
     ctfe: bool,
     inputs: &[Int],
     mut paths: Vec<ReturnPath>,
+    declared: DeclaredGoals,
 ) -> Option<Summary> {
-    let (count, declared) = ensures::collect(tcx, id, inputs);
     // An explicit promise may need ordinary bounds as auxiliary
     // invariants. Check both together and recheck after any elimination.
     let mut goals = candidates(inputs.len());
-    goals.extend(declared);
+    goals.extend(declared.goals);
     let proved = induction::infer(inputs, &mut paths, goals);
     let proved_count = proved
         .iter()
         .filter(|fact| matches!(fact, Fact::Declared { .. }))
         .count();
-    if proved_count < count {
+    if proved_count < declared.count {
         rap_warn!(
             "{}: {} recursive ensures clause(s) unproved",
             tcx.def_path_str(id),
-            count - proved_count
+            declared.count - proved_count
         );
     }
     // Complete, deterministic replay justifies congruence even if no

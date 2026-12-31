@@ -1,6 +1,6 @@
 //! Compile local numeric promises to induction goals. They never enter the
 //! caller's ordinary (trusted trait/foreign) postcondition lookup.
-use super::Fact;
+use super::{DeclaredGoals, Fact};
 use crate::contract::MirBase as _;
 use crate::contract::{
     BinOp, ContractExpr, Property, PropertyArg, PropertyKind, RustPredicate, attr::function_ensures,
@@ -10,13 +10,18 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use z3::ast::{Bool, Int};
 
-pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec<Fact>) {
+pub(crate) fn declared_goals(
+    tcx: TyCtxt<'_>,
+    id: DefId,
+    inputs: &[Int],
+    evaluate: impl Fn(DefId, &[Int]) -> Option<Bool>,
+) -> DeclaredGoals {
     let (clauses, diagnostics) = function_ensures(tcx, id);
     for error in diagnostics {
         rap_error!("{}", error.display(tcx));
     }
     if clauses.is_empty() {
-        return (0, Vec::new());
+        return DeclaredGoals::default();
     }
     // Match MIR numbering: return in slot zero and entry arguments in 1.. .
     let mut formals = vec![Int::fresh_const("post_result")];
@@ -35,7 +40,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec
                 && let Some(RustPredicate::Ensures { function }) =
                     RustPredicate::from_property(tcx, property)
             {
-                crate::vm::VmExecutor::recursive_postcondition(tcx, id, function, &formals)?
+                evaluate(function, &formals)?
             } else {
                 conjunction(&clause.properties, &formals, &mut defined)?
             };
@@ -46,7 +51,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>, id: DefId, inputs: &[Int]) -> (usize, Vec
             })
         })
         .collect();
-    (count, goals)
+    DeclaredGoals { count, goals }
 }
 
 fn conjunction(

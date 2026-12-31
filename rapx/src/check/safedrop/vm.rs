@@ -13,7 +13,7 @@ use crate::vm::{
     diagnostics::{Diagnostics, UNRESOLVED_POINTEE_DROP},
     outcome::{ExecutionOutcome, ExecutionStatus},
     prefix_cache::{PrefixItemKey, PrefixStateCache},
-    session::{CleanupPolicy, ExecutionPolicy, VmSession},
+    session::{CleanupPolicy, ExecutionPolicy, InlineBudget, VmSession},
     state::{AllocId, MemoryEvent, MemoryEventKind, VmValue},
 };
 use rustc_hir::def_id::DefId;
@@ -174,6 +174,10 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
             ExecutionPolicy {
                 constructors: ConstructorMirMode::InvariantFirst,
                 memory_events: true,
+                inline_budget: Some(InlineBudget {
+                    max_mir_items: crate::limit::MAX_INLINE_MIR_ITEMS,
+                    solver_timeout_ms: crate::limit::SAFEDROP_INLINE_TIMEOUT_MS,
+                }),
                 recursive_summaries: false,
             },
         );

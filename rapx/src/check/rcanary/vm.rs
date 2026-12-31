@@ -90,8 +90,7 @@ fn analyze_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Vec<Span>> {
             None,
             ExecutionPolicy {
                 constructors: ConstructorMirMode::Expand,
-                memory_events: false,
-                recursive_summaries: false,
+                ..ExecutionPolicy::default()
             },
         )
         .initial_states(&[]);

@@ -73,8 +73,7 @@ fn states_before_block<'tcx>(
             None,
             ExecutionPolicy {
                 constructors: ConstructorMirMode::Expand,
-                memory_events: false,
-                recursive_summaries: false,
+                ..ExecutionPolicy::default()
             },
         )
         .initial_states(&[]);

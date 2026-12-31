@@ -425,13 +425,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 ) {
                     let ty = self.frame_body().local_decls[dest].ty;
                     // Failed realloc returns null and leaves the original allocation live.
-                    let mut failure = self.clone();
-                    failure.path_state.inline.pending_states.clear();
+                    let mut failure = self.fork_current();
                     failure.set_local(dest, VmValue::new(self.int(0), ty));
-                    self.path_state
-                        .inline
-                        .pending_states
-                        .push(Box::new(failure));
+                    self.add_alternative(Box::new(failure));
 
                     let old = pointer.provenance_alloc_id().filter(|&id| {
                         let allocation = self.alloc(self.root_alloc(id));

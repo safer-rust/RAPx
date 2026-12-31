@@ -83,7 +83,7 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
 impl<'tcx> VmExecutor<'tcx> {
     /// Evaluate a Rust postcondition with fresh formal inputs, independently
     /// of the caller. Only closed expressions can be reused at recursive calls.
-    pub(crate) fn recursive_postcondition(
+    fn recursive_postcondition(
         tcx: TyCtxt<'tcx>,
         id: DefId,
         function: DefId,
@@ -165,7 +165,10 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let (inputs, paths) = replay::collect(tcx, id, body, body_of)?;
-        recursive::infer(tcx, id, ctfe, &inputs, paths)
+        let declared = recursive::declared_goals(tcx, id, &inputs, |function, formals| {
+            Self::recursive_postcondition(tcx, id, function, formals)
+        });
+        recursive::infer(tcx, id, ctfe, &inputs, paths, declared)
     }
 
     pub(crate) fn recursive_summaries(&self) -> Vec<Rc<Summary>> {

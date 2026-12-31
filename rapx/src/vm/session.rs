@@ -17,11 +17,19 @@ pub(crate) enum CleanupPolicy {
     RetainSelected,
 }
 
-/// Initialization choices, kept explicit rather than inferred from a checker.
+/// Limits for consumers that require bounded inline exploration.
 #[derive(Clone, Copy)]
+pub(crate) struct InlineBudget {
+    pub max_mir_items: usize,
+    pub solver_timeout_ms: u32,
+}
+
+/// A fixed execution policy. Recording events does not select an inline budget.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ExecutionPolicy {
     pub constructors: ConstructorMirMode,
     pub memory_events: bool,
+    pub inline_budget: Option<InlineBudget>,
     pub recursive_summaries: bool,
 }
 
@@ -30,6 +38,7 @@ impl ExecutionPolicy {
     pub(crate) const PROOF: Self = Self {
         constructors: ConstructorMirMode::Default,
         memory_events: false,
+        inline_budget: None,
         recursive_summaries: true,
     };
 }
@@ -80,11 +89,8 @@ impl<'tcx> VmSession<'tcx> {
     /// assumption modeling remains visible in the returned states' status.
     /// Every alternative of an assumed disjunction starts in its own state.
     pub(crate) fn initial_states(&self, entry_facts: &[Property<'tcx>]) -> Vec<VmExecutor<'tcx>> {
-        let mut state = VmExecutor::new(self.tcx, self.target, self.body, self.policy.constructors);
+        let mut state = VmExecutor::new(self.tcx, self.target, self.body, self.policy);
         state.path_state.constraints.recursive = self.recursive.clone();
-        if self.policy.memory_events {
-            state.enable_memory_events();
-        }
         state.init_parameters();
         // A checkpoint can query the constant address before executing the
         // assignment or call that mentions it.

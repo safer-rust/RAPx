@@ -96,8 +96,7 @@ fn zero_sized_or_access<'a, 'tcx>(disjuncts: &'a [Property<'tcx>]) -> Option<&'a
 }
 
 impl<'tcx> VmExecutor<'tcx> {
-    /// Assume a contract. A disjunction can leave alternatives of this state in
-    /// `pending_states`, and the caller must continue all of them.
+    /// Assume a contract. The caller must continue all alternatives of a disjunction.
     pub(crate) fn assert_contract_fact(&mut self, property: &Property<'tcx>) {
         if property.contract_kind() == ContractKind::Postcond {
             return;
@@ -177,12 +176,14 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let mut alternatives = Vec::new();
         for disjunct in others {
-            let mut state = self.clone();
+            let mut state = self.fork_current();
             state.assert_fact_inner(disjunct);
-            alternatives.extend(state.into_alternatives().into_iter().map(Box::new));
+            alternatives.push(Box::new(state));
         }
         self.assert_fact_inner(last);
-        self.path_state.inline.pending_states.extend(alternatives);
+        for branch in alternatives {
+            self.add_alternative(branch);
+        }
     }
 
     pub(crate) fn unwrap_condition(&self, value: &VmValue<'tcx>, variant: &str) -> Option<Bool> {
@@ -1214,9 +1215,16 @@ impl<'tcx> VmExecutor<'tcx> {
     fn set_init_for_value(&mut self, property: &Property<'tcx>, mut val: VmValue<'tcx>) {
         val.facts.init = true;
         self.set_contract_target_value(property, val.clone());
-        let Some((ty, count)) = property.memory_access(|arg| self.resolve_contract_count(arg)) else { return };
-        let Some(elem) = ty.or_else(|| mir_utils::pointee_ty(val.ty))
-            .or_else(|| self.transparent_wrapped_ptr_pointee(val.ty)) else { return };
+        let Some((ty, count)) = property.memory_access(|arg| self.resolve_contract_count(arg))
+        else {
+            return;
+        };
+        let Some(elem) = ty
+            .or_else(|| mir_utils::pointee_ty(val.ty))
+            .or_else(|| self.transparent_wrapped_ptr_pointee(val.ty))
+        else {
+            return;
+        };
         if crate::def_ids::strips_to_maybe_uninit(elem) {
             return;
         }
@@ -1298,11 +1306,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let ptr_ty = mir_utils::field_ty(self.tcx, ptr_field, args);
         let inner_ty = self.transparent_struct_ptr_pointee(ptr_ty)?;
         let inner_adt = inner_ty.ty_adt_def()?;
-        let strong_field = inner_adt
-            .non_enum_variant()
-            .fields
-            .iter()
-            .position(|field| field.name.as_str() == "strong")?;
+        let strong_field = super::layout::field_index(&inner_adt, "strong")?;
         let count_path = if is_rc {
             vec![strong_field, 0, 0]
         } else {
@@ -1341,34 +1345,6 @@ impl<'tcx> VmExecutor<'tcx> {
             .next()
             .is_none()
             .then_some((alloc_id, count.0, count.1, count.2))
-    }
-
-    /// Resolve a named or numbered field path against a materialized header view.
-    pub(super) fn named_field_path(
-        &self,
-        mut ty: Ty<'tcx>,
-        fields: &[impl AsRef<str>],
-    ) -> Option<Vec<usize>> {
-        let mut path = Vec::with_capacity(fields.len());
-        for field in fields {
-            let field = field.as_ref();
-            let TyKind::Adt(adt, args) = ty.kind() else {
-                return None;
-            };
-            if adt.is_enum() {
-                return None;
-            }
-            let index = field.parse::<usize>().ok().or_else(|| {
-                adt.non_enum_variant()
-                    .fields
-                    .iter()
-                    .position(|candidate| candidate.name.as_str() == field)
-            })?;
-            let field_def = adt.non_enum_variant().fields.iter().nth(index)?;
-            path.push(index);
-            ty = mir_utils::field_ty(self.tcx, field_def, args);
-        }
-        Some(path)
     }
 
     /// Locate the header type reached through an owner's raw pointer field.

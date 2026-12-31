@@ -440,7 +440,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let ctor_mode = callee
             .filter(|id| fn_info::get_type(self.tcx, *id) == FnKind::Constructor)
-            .map(|id| effective_constructor_mir_mode(self.tcx, id, self.constructor_mir_mode));
+            .map(|id| effective_constructor_mir_mode(self.tcx, id, self.policy.constructors));
         let force_constructor_mir = matches!(ctor_mode, Some(ConstructorMirMode::Expand))
             && callee.is_some_and(|id| self.tcx.is_mir_available(id));
         if !force_constructor_mir {

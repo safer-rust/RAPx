@@ -298,13 +298,8 @@ fn iterator_endpoints(ty: Ty<'_>) -> Option<(usize, usize)> {
     if !type_ids::is_std_vec_into_iter(adt.did()) {
         return None;
     }
-    let fields = &adt.non_enum_variant().fields;
-    let ptr = fields
-        .iter()
-        .position(|field| field.name.as_str() == "ptr")?;
-    let end = fields
-        .iter()
-        .position(|field| field.name.as_str() == "end")?;
+    let ptr = super::layout::field_index(&adt, "ptr")?;
+    let end = super::layout::field_index(&adt, "end")?;
     Some((ptr, end))
 }
 
@@ -333,14 +328,9 @@ impl SliceCursor {
             return None;
         };
         let (mut iter, count, mut fields) = if diagnostic_api::is_enumerate(tcx, def.did()) {
-            let fields = &def.non_enum_variant().fields;
-            let (index, field) = fields
-                .iter()
-                .enumerate()
-                .find(|(_, field)| field.name.as_str() == "iter")?;
-            let count = fields
-                .iter()
-                .position(|field| field.name.as_str() == "count")?;
+            let index = super::layout::field_index(&def, "iter")?;
+            let field = &def.non_enum_variant().fields[rustc_abi::FieldIdx::from_usize(index)];
+            let count = super::layout::field_index(&def, "count")?;
             (
                 mir_utils::field_ty(tcx, field, args),
                 Some(count),
