@@ -25,7 +25,6 @@ use std::{
 };
 
 use crate::def_ids::{
-    lang_api,
     other_api::{SizedTypeProperty, sized_type_property},
     type_ids,
 };
@@ -35,7 +34,7 @@ use rustc_abi::{BackendRepr, VariantIdx};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{Local, Operand, Place, ProjectionElem, Rvalue},
-    ty::{IntTy, Mutability, Ty, TyKind, UintTy},
+    ty::{Mutability, Ty, TyKind, UintTy},
 };
 use safety_tags::spec::NonOverlap;
 use z3::{
@@ -49,6 +48,16 @@ use super::state::{
     ValueSource, VmExecutor, VmValue,
 };
 use super::{ByteOrder, integer, value::InteriorMutabilityScope};
+
+/// A typed view rooted at a storage allocation. The field path is relative
+/// to that root, including any prefix supplied by a field borrow.
+pub(super) struct FieldLocation<'tcx> {
+    pub(super) id: AllocId,
+    pub(super) root: Ty<'tcx>,
+    reference: Option<Local>,
+    pub(super) path: Vec<usize>,
+    pub(super) variants: Vec<(usize, VariantIdx)>,
+}
 
 impl MemoryContent<'_> {
     /// Byte writes invalidate typed reads but retain unaffected bytes.
@@ -191,11 +200,20 @@ impl<'tcx> VmExecutor<'tcx> {
         ty: Ty<'tcx>,
     ) -> Option<(AllocId, Int)> {
         let size = self.known_size_of_ty(ty)?;
+        self.storage_index_at_offset(alloc_id, &(index * self.int(size)), size)
+    }
+
+    fn storage_index_at_offset(
+        &self,
+        alloc_id: AllocId,
+        offset: &Int,
+        size: u64,
+    ) -> Option<(AllocId, Int)> {
         if size == 0 {
             return None;
         }
         let stride = self.int(size);
-        let (root, offset) = self.storage_location(alloc_id, &(index * &stride));
+        let (root, offset) = self.storage_location(alloc_id, offset);
         self.path_implies(&offset.rem(&stride).eq(&self.int(0)))
             .then(|| (root, offset.div(&stride).simplify()))
     }
@@ -450,6 +468,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     _ => false,
                 }
         });
+        // A typed field can be a copy destination even when the allocation
+        // stores its enclosing aggregate. Resolve the same path as a store.
+        let field_target = concrete_count == Some(1)
+            && !allocated_target
+            && self.field_write_location(target, pointee_ty).is_some();
         let scratch_target_ty = target.provenance.as_ref().and_then(|prov| {
             let alloc = self.alloc(prov.alloc_id);
             let ty = alloc.element_ty.as_ty()?;
@@ -464,7 +487,8 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         });
         let scratch_target = scratch_target_ty.is_some();
-        if !local_target && !inline_target && !allocated_target && !scratch_target {
+        if !local_target && !inline_target && !allocated_target && !field_target && !scratch_target
+        {
             self.record_unsupported_effect("CopyMemory target unavailable");
             return;
         }
@@ -482,12 +506,18 @@ impl<'tcx> VmExecutor<'tcx> {
                     .as_ref()
                     .and_then(|prov| self.load_value(prov.alloc_id, pointee_ty, &[]).cloned())
             });
-        let Some(source_initialized) =
-            self.copy_source_initialized(source, source_value.as_ref(), pointee_ty, &count.z3_term)
-        else {
+        let Some(initialized_base) = self.copy_source_base_initialized(
+            source,
+            source_value.as_ref(),
+            pointee_ty,
+            &count.z3_term,
+        ) else {
             self.record_unsupported_effect("CopyMemory source initialization unavailable");
             return;
         };
+        let bytes = self.access_bytes(source, Some(pointee_ty), count.z3_term.clone());
+        let invalid = self.copied_invalid_ranges(source, &bytes);
+        let source_initialized = initialized_base && invalid.is_empty();
         let mut copied = if concrete_count == Some(1) {
             source_value.unwrap_or_else(|| VmValue::new(Int::fresh_const("copy_value"), pointee_ty))
         } else {
@@ -523,11 +553,22 @@ impl<'tcx> VmExecutor<'tcx> {
             self.write_through_pointer(target, Vec::new(), copied);
         }
         // An untyped copy may also copy uninitialized memory.
-        if !source_initialized {
+        if !initialized_base {
             self.mark_uninit_write(target, pointee_ty, &count.z3_term);
             return;
         }
         self.mark_init_write(target, pointee_ty, &count.z3_term);
+        if !invalid.is_empty() {
+            for range in invalid {
+                let mut at = target.clone();
+                at.z3_term = &target.z3_term + &range.start;
+                if let Some(prov) = &mut at.provenance {
+                    prov.offset = &prov.offset + &range.start;
+                }
+                self.mark_uninit_bytes(&at, pointee_ty, &(range.end - range.start));
+            }
+            return;
+        }
         if let Some(prov) = &target.provenance
             && matches!(self.alloc(prov.alloc_id).kind, AllocKind::External { .. })
             && prov.offset.simplify().as_u64() == Some(0)
@@ -537,10 +578,8 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Whether the `count` values of `ty` that a copy reads through `source` are
-    /// initialized, `None` when nothing is known about the payload of a
-    /// `MaybeUninit` slot. An untyped copy accepts either state.
-    fn copy_source_initialized(
+    /// Initialization before accounting for invalidated byte ranges.
+    fn copy_source_base_initialized(
         &self,
         source: &VmValue<'tcx>,
         value: Option<&VmValue<'tcx>>,
@@ -552,9 +591,6 @@ impl<'tcx> VmExecutor<'tcx> {
             return value_init.then_some(true);
         };
         let facts = &self.content(prov.alloc_id).facts;
-        if self.access_may_be_uninit(source, &self.access_bytes(source, Some(ty), count.clone())) {
-            return Some(false);
-        }
         let single = count.simplify().as_u64() == Some(1);
         if single && value_init || self.initialized_prefix_covers(prov, ty, count) {
             return Some(true);
@@ -568,14 +604,14 @@ impl<'tcx> VmExecutor<'tcx> {
             return Some(false);
         }
         // `MaybeUninit::new` stores its payload in the `ManuallyDrop` field.
-        let payload = self.load_value(prov.alloc_id, slot_ty, &[0])?;
+        let layout = self.maybe_uninit_layout(slot_ty)?;
+        let payload = self.load_value(prov.alloc_id, slot_ty, &layout.path[..1])?;
         (single
             && prov.offset.simplify().as_u64() == Some(0)
             && payload.facts.init
-            && matches!(payload.ty.kind_ref(), TyKind::Adt(def, args)
-                if lang_api::matches(self.tcx, def.did(), lang_api::LangItem::ManuallyDrop)
-                    && args.type_at(0) == ty))
-        .then_some(true)
+            && payload.ty == layout.wrapper
+            && layout.inner == ty)
+            .then_some(true)
     }
 
     /// Check a typed access against a guaranteed initialized prefix. Matching
@@ -911,16 +947,11 @@ impl<'tcx> VmExecutor<'tcx> {
         count: &Int,
     ) {
         let written = Int::mul(&[count, &self.size_sym(value_ty)]);
-        let roots: Vec<_> = (0..self.path_state.mem_units.len())
-            .map(AllocId)
-            .filter(|&id| {
-                self.alloc(id).parent.is_none() && self.write_may_reach(pointer, &written, id)
-            })
-            .collect();
-        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
-            if !roots.contains(&self.root_alloc(id)) {
-                continue;
-            }
+        self.mark_uninit_bytes(pointer, value_ty, &written);
+    }
+
+    fn mark_uninit_bytes(&mut self, pointer: &VmValue<'tcx>, value_ty: Ty<'tcx>, written: &Int) {
+        for id in self.prepare_write_views(pointer, written) {
             let mut storage_ty = self.alloc(id).element_ty.as_ty();
             while let Some(TyKind::Array(inner, _)) = storage_ty.map(|ty| ty.kind_ref()) {
                 storage_ty = Some(*inner);
@@ -931,10 +962,10 @@ impl<'tcx> VmExecutor<'tcx> {
                         && mir_utils::pointee_ty(pointer.ty) == Some(ty))
             });
             let permits_uninit = self.alloc(id).element_ty.as_ty().is_some_and(|ty| {
-                self.uninit_allowed_in(ty, &(&pointer.z3_term - &self.alloc(id).base), &written)
+                self.uninit_allowed_in(ty, &(&pointer.z3_term - &self.alloc(id).base), written)
             });
             if !declared_maybe_uninit && !permits_uninit {
-                self.invalidate_written_range(id, pointer, &written);
+                self.invalidate_written_range(id, pointer, written);
             }
         }
     }
@@ -965,10 +996,10 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         };
         let regions = match (&self.alloc(alloc_id).kind, &self.alloc(alloc_id).element_ty) {
-            (AllocKind::Object, ElementTy::Typed(ty)) => {
-                let ty = *ty;
-                vec![(self.alloc(alloc_id).base.clone(), self.size_sym(ty))]
-            }
+            (AllocKind::Object, _) => vec![(
+                self.alloc(alloc_id).base.clone(),
+                self.allocation_size(alloc_id).clone(),
+            )],
             (AllocKind::External { .. }, _) => self.bounded_regions(alloc_id),
             _ => Vec::new(),
         };
@@ -986,12 +1017,37 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Whether `bytes` written through `pointer` may change the storage `root`.
-    fn write_may_reach(&mut self, pointer: &VmValue<'tcx>, bytes: &Int, root: AllocId) -> bool {
-        pointer.provenance_alloc_id().is_some_and(|id| {
-            let written = self.root_alloc(id);
-            written == root || self.raw_write_may_reach(pointer, written, bytes, root)
-        })
+    /// Collect all views reached by a write. Other caller-provided roots
+    /// may alias the destination, but cannot reuse its precise update.
+    fn prepare_write_views(&mut self, pointer: &VmValue<'tcx>, bytes: &Int) -> Vec<AllocId> {
+        let Some(written) = pointer.provenance_alloc_id().map(|id| self.root_alloc(id)) else {
+            return Vec::new();
+        };
+        let ids = (0..self.path_state.mem_units.len()).map(AllocId);
+        let mut roots = vec![written];
+        for id in ids.clone() {
+            if id != written
+                && self.alloc(id).parent.is_none()
+                && self.raw_write_may_reach(pointer, written, bytes, id)
+            {
+                roots.push(id);
+            }
+        }
+        let mut views = Vec::new();
+        for id in ids {
+            let root = self.root_alloc(id);
+            if roots.contains(&root) {
+                if root != written {
+                    // A possible alias invalidates cached values and cast views.
+                    // Initialization is tracked separately by the write validity rules.
+                    let content = self.content_mut(id);
+                    content.invalidate_value_views();
+                    content.typed_facts.clear();
+                }
+                views.push(id);
+            }
+        }
+        views
     }
 
     /// Two raw pointers from the caller can point to the same memory, so
@@ -1122,6 +1178,9 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
         let pointer = &pointer;
+        if self.write_integer_subobject(pointer, &value) {
+            return true;
+        }
         if self.write_indexed_allocation(pointer, value.clone()) {
             return true;
         }
@@ -1129,6 +1188,209 @@ impl<'tcx> VmExecutor<'tcx> {
             return true;
         }
         self.write_reinterpreted_integer_allocation(pointer, value)
+    }
+
+    fn field_location_in_type(
+        &self,
+        mut ty: Ty<'tcx>,
+        fields: &[usize],
+    ) -> Option<(Ty<'tcx>, u64)> {
+        let mut offset = 0u64;
+        for &field in fields {
+            let (field_ty, field_offset) = match ty.kind_ref() {
+                TyKind::Array(inner, length) => {
+                    if field as u64 >= length.try_to_target_usize(self.tcx)? {
+                        return None;
+                    }
+                    (
+                        *inner,
+                        (field as u64).checked_mul(self.known_size_of_ty(*inner)?)?,
+                    )
+                }
+                _ => (
+                    *self.aggregate_field_tys(ty).get(field)?,
+                    self.field_offset_in_bytes(ty, field)?,
+                ),
+            };
+            offset = offset.checked_add(field_offset)?;
+            ty = field_ty;
+        }
+        Some((ty, offset))
+    }
+
+    /// A cast aggregate store may cover several integer elements. Only
+    /// serialize complete, non-overlapping field layouts without padding.
+    pub(super) fn write_integer_fields(
+        &mut self,
+        pointer: &VmValue<'tcx>,
+        ty: Ty<'tcx>,
+        fields: &[(Vec<usize>, VmValue<'tcx>)],
+        initialized: bool,
+    ) -> bool {
+        let Some(prov) = &pointer.provenance else {
+            return false;
+        };
+        let (id, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        let Some(root) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        if !root.is_integral() || mir_utils::pointee_ty(pointer.ty) != Some(ty) {
+            return false;
+        }
+        let mut parts = Vec::new();
+        for (path, field) in fields {
+            if field.ty.is_integral()
+                && let Some((actual, start)) = self.field_location_in_type(ty, path)
+                && actual == field.ty
+            {
+                parts.push((start, field));
+            }
+        }
+        parts.sort_unstable_by_key(|&(start, _)| start);
+        let covered = parts.iter().try_fold(0u64, |end, &(start, field)| {
+            (start == end).then_some(())?;
+            end.checked_add(self.known_size_of_ty(field.ty)?)
+        });
+        if initialized
+            && let Some(width) = covered
+            && width != 0
+            && width <= MAX_BYTE_STORES
+            && self.known_size_of_ty(ty) == Some(width)
+            && self.write_integer_range(id, &offset, width, &parts)
+        {
+            // The type applies only at the written address, never to the entire buffer.
+            self.content_mut(prov.alloc_id)
+                .typed_facts
+                .insert((prov.offset.clone(), ty));
+            return true;
+        }
+        // An unmodeled cast store must not leave earlier element values readable.
+        self.forget_memory_values(id);
+        offset.as_u64() != Some(0)
+    }
+
+    fn write_integer_subobject(&mut self, pointer: &VmValue<'tcx>, value: &VmValue<'tcx>) -> bool {
+        let Some(prov) = &pointer.provenance else {
+            return false;
+        };
+        if mir_utils::pointee_ty(pointer.ty) != Some(value.ty) || !value.ty.is_integral() {
+            return false;
+        }
+        let Some(width) = self.known_size_of_ty(value.ty) else {
+            return false;
+        };
+        let id = prov.alloc_id;
+        if self.alloc(id).element_ty.as_ty() == Some(value.ty)
+            && self.path_implies(&prov.offset.modulo(&self.int(width)).eq(self.int(0)))
+        {
+            return false;
+        }
+        if !self
+            .alloc(id)
+            .element_ty
+            .as_ty()
+            .is_some_and(|ty| ty.is_integral())
+            || (self.alloc(id).slice_len().is_none()
+                && !matches!(self.alloc(id).kind, AllocKind::Object))
+        {
+            return false;
+        }
+        if !value.facts.init || !self.write_integer_range(id, &prov.offset, width, &[(0, value)]) {
+            self.content_mut(id).invalidate_value_views();
+        }
+        true
+    }
+
+    /// Reconstruct each overlapping integer once, keeping untouched boundary bytes.
+    fn write_integer_range(
+        &mut self,
+        id: AllocId,
+        offset: &Int,
+        width: u64,
+        parts: &[(u64, &VmValue<'tcx>)],
+    ) -> bool {
+        let Some(root) = self.alloc(id).element_ty.as_ty() else {
+            return false;
+        };
+        let indexed = self.alloc(id).slice_len().is_some();
+        if !indexed && !matches!(self.alloc(id).kind, AllocKind::Object) {
+            return false;
+        }
+        let Some(storage) = self.integer_layout(root) else {
+            return false;
+        };
+        let size = u64::from(storage.bits) / 8;
+        let store = |state: &mut Self| {
+            for &(start, field) in parts {
+                state.write_integer_bytes(id, &(offset + state.int(start)), field);
+            }
+        };
+        let stride = self.int(size);
+        let within = offset.modulo(&stride).simplify();
+        let first = offset.div(&stride).simplify();
+        let count = within
+            .as_u64()
+            .map(|start| (start + width).div_ceil(size))
+            .or_else(|| {
+                self.path_implies(&(&within + self.int(width)).le(&stride))
+                    .then_some(1)
+            });
+        if !indexed && (count != Some(1) || !self.path_implies(&first.eq(self.int(0)))) {
+            return false;
+        }
+        let Some(count) = count else {
+            // The exact number of elements is unknown, but the byte store
+            // still has a precise symbolic address and width.
+            let last = (offset + self.int(width - 1)).div(&stride);
+            self.content_mut(id).values.clear();
+            self.invalidate_element_range(id, &first, &(last + self.int(1)));
+            store(self);
+            return true;
+        };
+        let end = &first + self.int(count);
+        for n in 0..count {
+            if n != 0 && n + 1 != count {
+                continue;
+            }
+            let index = (&first + self.int(n)).simplify();
+            let old = if indexed {
+                self.read_resolved_element(id, index.clone(), root)
+            } else {
+                self.load_value(id, root, &[]).cloned()
+            };
+            if let Some(old) = old.filter(|old| old.ty == root && old.facts.init) {
+                self.write_integer_bytes(id, &(&index * &stride), &old);
+            }
+        }
+        store(self);
+        // Keep initializers outside a concrete write. A repeat is safe
+        // only if each changed element has an explicit replacement.
+        let range = first.as_u64().zip(end.simplify().as_u64());
+        self.content_mut(id).values.retain(|(ty, path), _| {
+            let Some((start, stop)) = range else {
+                return false;
+            };
+            matches!(ty.kind_ref(), TyKind::Array(inner, _) if *inner == root)
+                && matches!(path.as_slice(), [i] if !(start..stop).contains(&(*i as u64)))
+        });
+        self.invalidate_element_range(id, &first, &end);
+        for n in 0..count {
+            let index = (&first + self.int(n)).simplify();
+            if let Some(term) = self.term_from_bytes(id, &(&index * &stride), root) {
+                let mut updated = VmValue::new(term, root);
+                updated.facts.init = true;
+                if indexed {
+                    self.content_mut(id).indexed_elements.push((index, updated));
+                } else {
+                    self.store_value(id, root, Vec::new(), updated);
+                }
+            } else {
+                self.content_mut(id)
+                    .values
+                    .retain(|(_, path), _| path.as_slice() != [ARRAY_INDEX_MAX]);
+            }
+        }
+        true
     }
 
     /// A typed whole-object write through a cast pointer replaces the start of
@@ -1192,32 +1454,35 @@ impl<'tcx> VmExecutor<'tcx> {
         content.invalidate_value_views();
     }
 
+    fn local_storage_ty(&self, alloc_id: AllocId) -> Option<Ty<'tcx>> {
+        self.local_allocations().find_map(|(local, id)| {
+            (id == alloc_id).then(|| self.frame_body().local_decls[local].ty)
+        })
+    }
+
+    fn field_write_location(
+        &self,
+        pointer: &VmValue<'tcx>,
+        pointee_ty: Ty<'tcx>,
+    ) -> Option<(Ty<'tcx>, Vec<usize>)> {
+        let provenance = pointer.provenance.as_ref()?;
+        let offset = provenance.offset.simplify().as_u64()?;
+        let root_ty = self
+            .local_storage_ty(provenance.alloc_id)
+            .or_else(|| self.alloc(provenance.alloc_id).element_ty.as_ty())?;
+        let path = self.field_path_at_offset(root_ty, offset, pointee_ty, false)?;
+        Some((root_ty, path))
+    }
+
     fn write_field_allocation(&mut self, pointer: &VmValue<'tcx>, value: VmValue<'tcx>) -> bool {
         let Some(provenance) = pointer.provenance.as_ref() else {
             return false;
         };
-        let Some(offset) = provenance.offset.simplify().as_u64() else {
-            return false;
-        };
-        let Some(pointee_ty) = mir_utils::pointee_ty(pointer.ty) else {
-            return false;
-        };
-        if value.ty != pointee_ty {
+        let pointee_ty = value.ty;
+        if mir_utils::pointee_ty(pointer.ty) != Some(pointee_ty) {
             return false;
         }
-        let local = self
-            .path_state
-            .current_frame
-            .local_alloc
-            .iter()
-            .find_map(|(local, alloc_id)| (*alloc_id == provenance.alloc_id).then_some(*local));
-        let Some(root_ty) = local
-            .map(|local| self.frame_body().local_decls[local].ty)
-            .or_else(|| self.alloc(provenance.alloc_id).element_ty.as_ty())
-        else {
-            return false;
-        };
-        let Some(path) = self.field_path_at_offset(root_ty, offset, pointee_ty, false) else {
+        let Some((root_ty, path)) = self.field_write_location(pointer, pointee_ty) else {
             return false;
         };
         self.clear_write_evidence(provenance.alloc_id);
@@ -1263,14 +1528,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let provenance = pointer.provenance.as_ref()?;
         let (alloc_id, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
         let offset = offset.as_u64()?;
-        let owner_ty = self
-            .path_state
-            .current_frame
-            .local_alloc
-            .iter()
-            .find_map(|(local, id)| {
-                (*id == alloc_id).then(|| self.frame_body().local_decls[*local].ty)
-            });
+        let owner_ty = self.local_storage_ty(alloc_id);
         let element_ty = self.alloc(alloc_id).element_ty.as_ty();
         if let Some(value) = owner_ty
             .or(element_ty)
@@ -1340,18 +1598,8 @@ impl<'tcx> VmExecutor<'tcx> {
             let stored = self.load_value(alloc_id, root_ty, &path[..prefix_len])?;
             let mut ty = stored.ty;
             for &field_index in &path[prefix_len..] {
-                let TyKind::Adt(adt, args) = ty.kind_ref() else {
-                    return None;
-                };
-                if !adt.repr().transparent() {
-                    return None;
-                }
-                let field = adt
-                    .non_enum_variant()
-                    .fields
-                    .get(rustc_abi::FieldIdx::from_usize(field_index))?;
-                let inner = mir_utils::field_ty(self.tcx, field, args);
-                if self.transparent_field_ty(ty) != Some(inner) {
+                let (index, inner) = self.transparent_field(ty)?;
+                if index != field_index {
                     return None;
                 }
                 ty = inner;
@@ -1433,70 +1681,52 @@ impl<'tcx> VmExecutor<'tcx> {
         view_ty
     }
 
-    fn field_path_at_offset(
-        &self,
-        ty: Ty<'tcx>,
-        offset: u64,
-        target_ty: Ty<'tcx>,
-        allow_maybe_uninit_inner: bool,
-    ) -> Option<Vec<usize>> {
-        // Resolve a concrete array element before looking for ADT or tuple fields.
+    /// Locate one component and the byte offset within it. Padding and
+    /// overlapping union views have no unique component.
+    fn field_containing_byte(&self, ty: Ty<'tcx>, offset: u64) -> Option<(usize, Ty<'tcx>, u64)> {
         if let TyKind::Array(element, length) = ty.kind_ref() {
             let size = self.known_size_of_ty(*element)?;
             let index = offset.checked_div(size)?;
-            if index >= length.try_to_target_usize(self.tcx)? {
-                return None;
-            }
-            let remainder = offset % size;
-            // Only reads may reuse a materialized T value at a MaybeUninit<T>
-            // element slot; writes still need byte-level initialization tracking.
-            let stored_inner = allow_maybe_uninit_inner
-                && matches!(element.kind_ref(), TyKind::Adt(adt, args)
-                if type_ids::is_maybe_uninit_type(adt.did()) && args.type_at(0) == target_ty);
-            let mut path = if remainder == 0 && (*element == target_ty || stored_inner) {
-                Vec::new()
-            } else {
-                self.field_path_at_offset(*element, remainder, target_ty, allow_maybe_uninit_inner)?
-            };
-            path.insert(0, index as usize);
-            return Some(path);
+            return (index < length.try_to_target_usize(self.tcx)?).then_some((
+                usize::try_from(index).ok()?,
+                *element,
+                offset % size,
+            ));
         }
-        let fields = match ty.kind_ref() {
-            TyKind::Adt(def, args) if !def.is_enum() && !def.is_union() => def
-                .non_enum_variant()
-                .fields
-                .iter()
-                .map(|field| mir_utils::field_ty(self.tcx, field, args))
-                .collect::<Vec<_>>(),
-            TyKind::Tuple(fields) => fields.iter().collect::<Vec<_>>(),
-            _ => return None,
-        };
-        let mut found = None;
-        for (index, field_ty) in fields.into_iter().enumerate() {
+        if matches!(ty.kind_ref(), TyKind::Adt(def, _) if !def.is_struct()) {
+            return None;
+        }
+        for (index, field) in self.aggregate_field_tys(ty).into_iter().enumerate() {
             let start = self.field_offset_in_bytes(ty, index)?;
-            let size = self.known_size_of_ty(field_ty)?;
-            if offset < start || offset - start >= size {
-                continue;
-            }
-            let nested = if offset == start && field_ty == target_ty {
-                Some(Vec::new())
-            } else {
-                self.field_path_at_offset(
-                    field_ty,
-                    offset - start,
-                    target_ty,
-                    allow_maybe_uninit_inner,
-                )
-            };
-            if let Some(mut nested) = nested {
-                nested.insert(0, index);
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(nested);
+            if offset >= start && offset - start < self.known_size_of_ty(field)? {
+                return Some((index, field, offset - start));
             }
         }
-        found
+        None
+    }
+
+    fn field_path_at_offset(
+        &self,
+        mut ty: Ty<'tcx>,
+        mut offset: u64,
+        target_ty: Ty<'tcx>,
+        allow_maybe_uninit_inner: bool,
+    ) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        loop {
+            let (index, field, relative) = self.field_containing_byte(ty, offset)?;
+            path.push(index);
+            // Reads may reuse T stored at a MaybeUninit<T> array slot.
+            let stored_inner = allow_maybe_uninit_inner
+                && matches!(ty.kind_ref(), TyKind::Array(..))
+                && matches!(field.kind_ref(), TyKind::Adt(adt, args)
+                    if type_ids::is_maybe_uninit_type(adt.did()) && args.type_at(0) == target_ty);
+            if relative == 0 && (field == target_ty || stored_inner) {
+                return Some(path);
+            }
+            ty = field;
+            offset = relative;
+        }
     }
 
     /// Find the array view and element index for a pointer into a known array.
@@ -1555,16 +1785,8 @@ impl<'tcx> VmExecutor<'tcx> {
         if element_size == 0 {
             return false;
         }
-        let index = match &provenance.offset_kind {
-            Some(super::state::OffsetKind::Element { index, stride })
-                if stride.simplify() == self.int(element_size).simplify() =>
-            {
-                Some(index.clone())
-            }
-            _ => provenance.offset.simplify().as_u64().and_then(|offset| {
-                (offset % element_size == 0).then(|| self.int(offset / element_size))
-            }),
-        };
+        let target =
+            self.storage_index_at_offset(provenance.alloc_id, &provenance.offset, element_size);
         let array_view = self
             .concrete_array_view(pointer)
             .map(|(_, ty, index)| (ty, index));
@@ -1577,12 +1799,11 @@ impl<'tcx> VmExecutor<'tcx> {
                         *ty == view_ty && path.first() != Some(&index)
                     })
             });
-        if element_size == 1 && matches!(pointee_ty.kind_ref(), TyKind::Uint(UintTy::U8)) {
-            self.byte_write(provenance.alloc_id, &provenance.offset, &value.z3_term);
-        } else if self
-            .content(self.root_alloc(provenance.alloc_id))
-            .byte_array
-            .is_some()
+        if !self.write_integer_bytes(provenance.alloc_id, &provenance.offset, &value)
+            && self
+                .content(self.root_alloc(provenance.alloc_id))
+                .byte_array
+                .is_some()
         {
             if element_size <= MAX_BYTE_STORES {
                 for byte in 0..element_size {
@@ -1595,8 +1816,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 content.clear_byte_writes();
             }
         }
-        if let Some(index) = index {
-            self.store_indexed_element(provenance.alloc_id, index, value.clone());
+        if let Some((id, index)) = target {
+            self.store_resolved_element(id, index, value.clone());
             if let Some((view_ty, index)) = array_view {
                 self.store_value(provenance.alloc_id, view_ty, vec![index], value);
             }
@@ -1622,30 +1843,8 @@ impl<'tcx> VmExecutor<'tcx> {
             self.record_unsupported("indexed assignment storage");
             return;
         };
-        let projected = (|| {
-            let mut ty = place.ty(self.frame_body(), self.tcx).ty;
-            let mut offset = 0u64;
-            for &field in fields {
-                let (field_ty, field_offset) = match ty.kind_ref() {
-                    TyKind::Array(inner, length) => {
-                        if field as u64 >= length.try_to_target_usize(self.tcx)? {
-                            return None;
-                        }
-                        (
-                            *inner,
-                            (field as u64).checked_mul(self.known_size_of_ty(*inner)?)?,
-                        )
-                    }
-                    _ => (
-                        *self.aggregate_field_tys(ty).get(field)?,
-                        self.field_offset_in_bytes(ty, field)?,
-                    ),
-                };
-                offset = offset.checked_add(field_offset)?;
-                ty = field_ty;
-            }
-            Some((ty, offset))
-        })();
+        let projected =
+            self.field_location_in_type(place.ty(self.frame_body(), self.tcx).ty, fields);
         let Some((ty, offset)) = projected else {
             self.forget_memory_values(alloc_id);
             return;
@@ -1723,41 +1922,30 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut field_path: Vec<usize> = Vec::new();
         let mut indexed = false;
         let mut view_ty = current_ty;
-        let mut option_variant: Option<VariantIdx> = None;
+        let mut enum_variant: Option<VariantIdx> = None;
 
         for proj in place.projection.iter() {
-            if let ProjectionElem::Index(local) = proj {
-                let elem_ty = match current_ty.kind_ref() {
-                    TyKind::Slice(e) | TyKind::Array(e, _) => *e,
-                    _ => return None,
-                };
-                let idx = self.local_value(local)?.z3_term.clone();
-                let scaled = Int::mul(&[&idx, &self.size_sym_read(elem_ty)]);
-                term = Int::add(&[&term, &scaled]);
-                if let Some(ref mut prov) = provenance {
-                    prov.offset = Int::add(&[&prov.offset, &scaled]);
+            let index = match proj {
+                ProjectionElem::Index(local) => Some(self.local_value(local)?.z3_term.clone()),
+                ProjectionElem::ConstantIndex {
+                    offset,
+                    from_end: false,
+                    ..
+                } => Some(self.int(offset)),
+                ProjectionElem::ConstantIndex { offset, .. } => {
+                    let len = match current_ty.kind_ref() {
+                        TyKind::Array(_, len) => self.const_len_term(len),
+                        TyKind::Slice(_) => self.len_from_value(self.local_value(place.local)?)?,
+                        _ => return None,
+                    };
+                    Some(len - self.int(offset))
                 }
-                current_ty = elem_ty;
-                indexed = true;
-                continue;
-            }
-            // `slice::first` uses a ConstantIndex projection to form its result reference.
-            if let ProjectionElem::ConstantIndex {
-                offset, from_end, ..
-            } = proj
-            {
-                let (elem_ty, len) = match current_ty.kind_ref() {
-                    TyKind::Array(elem, len) => (*elem, self.const_len_term(len)),
-                    TyKind::Slice(elem) => {
-                        (*elem, self.len_from_value(self.local_value(place.local)?)?)
-                    }
+                _ => None,
+            };
+            if let Some(index) = index {
+                let elem_ty = match current_ty.kind_ref() {
+                    TyKind::Array(elem, _) | TyKind::Slice(elem) => *elem,
                     _ => return None,
-                };
-                let index = self.int(offset);
-                let index = if from_end {
-                    Int::sub(&[&len, &index])
-                } else {
-                    index
                 };
                 let stride = self.size_sym_read(elem_ty);
                 let scaled = Int::mul(&[&index, &stride]);
@@ -1773,15 +1961,14 @@ impl<'tcx> VmExecutor<'tcx> {
                 ProjectionElem::Field(field_idx, _) => {
                     let fidx = field_idx.as_usize();
                     field_path.push(fidx);
-                    let field_off = if option_variant.is_some() {
-                        // Option's niche payload occupies the enum's storage.
-                        self.int(0)
+                    let field_off = if let Some(variant) = enum_variant {
+                        self.int(self.variant_field_offset(current_ty, variant, field_idx)?)
                     } else {
                         self.field_offset_term(current_ty, fidx)?
                     };
                     let field_ty = match current_ty.kind_ref() {
                         TyKind::Adt(adt, args) if adt.is_enum() => {
-                            let variant = option_variant.take()?;
+                            let variant = enum_variant.take()?;
                             let field = adt.variants()[variant]
                                 .fields
                                 .get(rustc_abi::FieldIdx::from_usize(fidx))?;
@@ -1872,19 +2059,10 @@ impl<'tcx> VmExecutor<'tcx> {
                     view_ty = current_ty;
                 }
                 ProjectionElem::Downcast(_, variant) => {
-                    let TyKind::Adt(adt, args) = current_ty.kind() else {
-                        return None;
-                    };
-                    if !crate::def_ids::lang_api::matches(
-                        self.tcx,
-                        adt.did(),
-                        crate::def_ids::lang_api::LangItem::Option,
-                    ) || !(matches!(args.type_at(0).kind(), TyKind::Ref(..))
-                        || matches!(args.type_at(0).kind(), TyKind::Adt(box_adt, _) if type_ids::is_std_box(box_adt.did())))
-                    {
+                    if !current_ty.is_enum() {
                         return None;
                     }
-                    option_variant = Some(variant);
+                    enum_variant = Some(variant);
                 }
                 _ => {
                     return None;
@@ -2130,18 +2308,17 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Whether the current path proves a byte at a concrete offset was written.
     pub(crate) fn is_byte_init(&self, alloc_id: AllocId, offset: usize) -> bool {
         let (alloc_id, offset) = self.storage_location(alloc_id, &self.int(offset as u64));
-        let content = self.content(alloc_id);
-        if offset
+        self.initialized_byte(alloc_id, &offset).is_some()
+    }
+
+    /// The uninitialized sentinel must never become a scalar, even for a symbolic offset.
+    pub(super) fn initialized_byte(&self, root: AllocId, offset: &Int) -> Option<Int> {
+        let content = self.content(root);
+        let value = array_read(content.byte_array.as_ref()?, offset);
+        let written = offset
             .as_u64()
-            .is_some_and(|offset| content.byte_written.contains(&(offset as usize)))
-        {
-            return true;
-        }
-        if content.byte_array.is_none() {
-            return false;
-        }
-        let v = self.byte_read(alloc_id, &offset);
-        self.path_implies(&v.eq(&self.uninit_byte()).not())
+            .is_some_and(|off| content.byte_written.contains(&(off as usize)));
+        (written || self.path_implies(&value.eq(&self.uninit_byte()).not())).then_some(value)
     }
 
     /// Enumerate `(offset, term)` pairs for the *written* bytes of an allocation,
@@ -2170,15 +2347,22 @@ impl<'tcx> VmExecutor<'tcx> {
             .collect()
     }
 
-    /// Copy the per-byte state (values + written-offset bound) of one allocation
-    /// to another, shifting by `src_offset` so `dst[i] = src[i + src_offset]`.
-    pub(crate) fn copy_byte_tracking(&mut self, src: AllocId, src_offset: usize, dst: AllocId) {
+    /// Rebase tracked bytes in the selected source range onto the destination.
+    pub(super) fn copy_byte_tracking(
+        &mut self,
+        src: AllocId,
+        start: u64,
+        len: Option<u64>,
+        dst: AllocId,
+    ) {
         if self.root_alloc(src) == self.root_alloc(dst) {
             return;
         }
         for (offset, value) in self.alloc_byte_values(src) {
-            if let Some(offset) = offset.checked_sub(src_offset) {
-                self.byte_write(dst, &self.int(offset as u64), &value);
+            if let Some(index) = (offset as u64).checked_sub(start)
+                && len.is_none_or(|size| index < size)
+            {
+                self.byte_write(dst, &self.int(index), &value);
             }
         }
     }
@@ -2270,6 +2454,20 @@ impl<'tcx> VmExecutor<'tcx> {
         None
     }
 
+    /// Record initialization before evaluating an aggregate, so its precise
+    /// byte stores replace the unknown bytes, never the other way around.
+    pub(super) fn mark_payload_write(&mut self, pointer: &VmValue<'tcx>, ty: Ty<'tcx>) {
+        if let Some(prov) = &pointer.provenance
+            && let Some(offset) = prov.offset.simplify().as_u64()
+            && let Some(size) = self.known_size_of_ty(ty)
+        {
+            let end = offset.saturating_add(size).min(MAX_INIT_BYTES);
+            for byte in offset..end {
+                self.mark_byte_init(prov.alloc_id, byte as usize);
+            }
+        }
+    }
+
     /// A typed write of a valid field preserves the parent's initialized prefix.
     pub(crate) fn write_through_pointer(
         &mut self,
@@ -2341,21 +2539,6 @@ impl<'tcx> VmExecutor<'tcx> {
         });
         if let Some(prov) = &pointer.provenance {
             self.clear_write_evidence(prov.alloc_id);
-            if !path.is_empty()
-                && path.iter().all(|field| *field == 0)
-                && value.facts.init
-                && matches!(mir_utils::pointee_ty(pointer.ty).map(|ty| ty.kind_ref()),
-                    Some(TyKind::Adt(def, args))
-                        if type_ids::is_maybe_uninit_type(def.did())
-                            && args.first().and_then(|arg| arg.as_type()) == Some(value.ty))
-                && let Some(offset) = prov.offset.simplify().as_u64()
-                && let Some(size) = self.known_size_of_ty(value.ty)
-            {
-                let end = offset.saturating_add(size).min(MAX_INIT_BYTES);
-                for byte in offset..end {
-                    self.mark_byte_init(prov.alloc_id, byte as usize);
-                }
-            }
         }
         if let Some((alloc_id, inner_ty)) = full_inner_write {
             // The allocation is shared across frames even when its stack slot
@@ -2375,10 +2558,8 @@ impl<'tcx> VmExecutor<'tcx> {
             && value.facts.init
             && let Some(prov) = &pointer.provenance
             && let Some(root_ty) = self.alloc(prov.alloc_id).element_ty.as_ty()
-            && let TyKind::Adt(def, args) = root_ty.kind_ref()
-            && type_ids::is_maybe_uninit_type(def.did())
-            && let Some(inner_ty) = args.first().and_then(|arg| arg.as_type())
-            && let TyKind::Array(element, length) = inner_ty.kind_ref()
+            && let Some(layout) = self.maybe_uninit_layout(root_ty)
+            && let TyKind::Array(element, length) = layout.inner.kind_ref()
             && *element == value.ty
             && mir_utils::pointee_ty(pointer.ty) == Some(value.ty)
             && let Some(count) = length.try_to_target_usize(self.tcx)
@@ -2396,12 +2577,9 @@ impl<'tcx> VmExecutor<'tcx> {
                 for byte in start..end {
                     self.mark_byte_init(prov.alloc_id, byte);
                 }
-                self.store_value(
-                    prov.alloc_id,
-                    root_ty,
-                    vec![0, start / size as usize],
-                    value,
-                );
+                let mut element_path = layout.path.to_vec();
+                element_path.push(start / size as usize);
+                self.store_value(prov.alloc_id, root_ty, element_path, value);
                 return true;
             }
         }
@@ -2418,6 +2596,17 @@ impl<'tcx> VmExecutor<'tcx> {
             self.clear_write_evidence(prov.alloc_id);
             self.store_value(prov.alloc_id, value.ty, Vec::new(), value);
             self.content_mut(prov.alloc_id).facts.init = true;
+            return true;
+        }
+        if let Some((id, ty, prefix, _)) = self.borrowed_variant_field(pointer)
+            && !pointer.facts.read_only
+            && !self.allocation_is_dead(id)
+            && let Some(inner) = mir_utils::pointee_ty(pointer.ty)
+            && mir_utils::projected_field_ty(self.tcx, inner, &path) == Some(value.ty)
+        {
+            let mut full = prefix.to_vec();
+            full.extend(path);
+            self.store_object_field(id, ty, &full, &value);
             return true;
         }
         let caller_referent = self
@@ -2470,10 +2659,25 @@ impl<'tcx> VmExecutor<'tcx> {
             let content = self.content_mut(prov.alloc_id);
             content.invalidate_value_views();
             content.facts.init = value.facts.init;
-            self.store_value(prov.alloc_id, value.ty, Vec::new(), value);
+            if value.ty.is_enum() {
+                self.store_object_field(prov.alloc_id, value.ty, &[], &value);
+            } else {
+                self.store_value(prov.alloc_id, value.ty, Vec::new(), value);
+            }
             return true;
         }
         if path.is_empty() && self.write_provenance_allocation(pointer, value.clone()) {
+            return true;
+        }
+        // External raw storage may have no array view. Preserve an integer
+        // store at its actual offset without assuming the rest is initialized.
+        if path.is_empty()
+            && value.facts.init
+            && let Some(prov) = &pointer.provenance
+            && matches!(self.alloc(prov.alloc_id).kind, AllocKind::External { .. })
+            && self.alloc(prov.alloc_id).element_ty.as_ty() == Some(value.ty)
+            && self.write_integer_bytes(prov.alloc_id, &prov.offset, &value)
+        {
             return true;
         }
         if let Some(local) = self.find_local_by_address(&pointer.z3_term) {
@@ -2501,24 +2705,17 @@ impl<'tcx> VmExecutor<'tcx> {
         fields: &[(Vec<usize>, VmValue<'tcx>)],
     ) -> bool {
         let ty = place.ty(self.frame_body(), self.tcx).ty;
-        let TyKind::Adt(def, args) = ty.kind_ref() else {
+        let Some(layout) = self.maybe_uninit_layout(ty) else {
             return false;
         };
-        if !type_ids::is_maybe_uninit_type(def.did()) {
-            return false;
-        }
-        let inner = args.type_at(0);
+        let inner = layout.inner;
         let initialized = fields.iter().any(|(path, field)| {
-            path.as_slice() == [0]
-                && field.facts.init
-                && matches!(field.ty.kind_ref(), TyKind::Adt(wrapper, args)
-                    if lang_api::matches(self.tcx, wrapper.did(), lang_api::LangItem::ManuallyDrop)
-                        && args.type_at(0) == inner)
+            path.as_slice() == &layout.path[..1] && field.facts.init && field.ty == layout.wrapper
         });
         if initialized
             && let Some((_, payload)) = fields
                 .iter()
-                .find(|(path, field)| path.as_slice() == [0, 0] && field.ty == inner)
+                .find(|(path, field)| *path == layout.path && field.ty == inner)
             && let Some(mut pointer) = self.address_of_place(place)
         {
             let mut payload = payload.clone();
@@ -2617,30 +2814,62 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
-    /// Store a direct field of a typed heap object even when its generic
-    /// layout has no concrete byte offsets.
-    pub(super) fn write_heap_field(
-        &mut self,
-        pointer: &VmValue<'tcx>,
-        path: &[usize],
+    /// Validate the exact downcasts carried by the borrow against the layout
+    /// of the original allocation. Overlapping offsets cannot identify variants.
+    fn borrowed_variant_field<'a>(
+        &self,
+        pointer: &'a VmValue<'tcx>,
+    ) -> Option<(AllocId, Ty<'tcx>, &'a [usize], &'a [(usize, VariantIdx)])> {
+        let ValueSource::FieldBorrow {
+            fields, variants, ..
+        } = &pointer.source
+        else {
+            return None;
+        };
+        if variants.is_empty() || !pointer.ty.is_ref() {
+            return None;
+        }
+        let prov = pointer.provenance.as_ref()?;
+        let root = self.alloc(prov.alloc_id).element_ty.as_ty()?;
+        let mut ty = root;
+        let mut offset = 0u64;
+        let mut selectors = variants.iter().copied().peekable();
+        for (depth, &index) in fields.iter().enumerate() {
+            if let Some((_, variant)) = selectors.next_if(|(at, _)| *at == depth) {
+                let TyKind::Adt(adt, args) = ty.kind_ref() else {
+                    return None;
+                };
+                let field = rustc_abi::FieldIdx::from_usize(index);
+                let def = adt.variants().get(variant)?.fields.get(field)?;
+                offset = offset.checked_add(self.variant_field_offset(ty, variant, field)?)?;
+                ty = mir_utils::field_ty(self.tcx, def, args);
+            } else {
+                offset = offset.checked_add(self.field_offset_in_bytes(ty, index)?)?;
+                ty = mir_utils::projected_field_ty(self.tcx, ty, &[index])?;
+            }
+        }
+        (selectors.next().is_none()
+            && prov.offset.simplify().as_u64() == Some(offset)
+            && mir_utils::pointee_ty(pointer.ty) == Some(ty))
+        .then_some((prov.alloc_id, root, fields, variants))
+    }
+
+    /// Stack writes can be deferred to a caller. Only use the immediate
+    /// object update for a typed heap field with no such owning frame.
+    pub(super) fn heap_field_location(
+        &self,
+        place: &Place<'tcx>,
         value: &VmValue<'tcx>,
-    ) -> bool {
-        let Some(prov) = &pointer.provenance else {
-            return false;
-        };
-        let id = prov.alloc_id;
-        let Some(ty) = self.alloc(id).element_ty.as_ty() else {
-            return false;
-        };
-        if prov.offset.simplify().as_u64() != Some(0)
-            || self.root_alloc(id) != id
-            || !matches!(self.alloc(id).kind, AllocKind::Object)
-            || self.allocation_is_dead(id)
-            || pointer.facts.read_only
-            || mir_utils::pointee_ty(pointer.ty) != Some(ty)
-            || mir_utils::projected_field_ty(self.tcx, ty, path) != Some(value.ty)
+    ) -> Option<FieldLocation<'tcx>> {
+        let location = self.resolve_place(place)?;
+        let id = location.id;
+        if self.root_alloc(id) != id
+            || self.local_value(place.local)?.facts.read_only
+            || !location.variants.is_empty()
+            || mir_utils::projected_field_ty(self.tcx, location.root, &location.path)
+                != Some(value.ty)
         {
-            return false;
+            return None;
         }
         let mut frames = std::iter::once(&self.path_state.current_frame).chain(
             self.path_state
@@ -2648,10 +2877,39 @@ impl<'tcx> VmExecutor<'tcx> {
                 .iter()
                 .map(|saved| &saved.frame),
         );
-        if frames.any(|frame| frame.local_alloc.values().any(|&slot| slot == id)) {
-            return false;
-        }
+        (!frames.any(|frame| frame.local_alloc.values().any(|&slot| slot == id)))
+            .then_some(location)
+    }
 
+    pub(super) fn store_object_field(
+        &mut self,
+        id: AllocId,
+        ty: Ty<'tcx>,
+        path: &[usize],
+        value: &VmValue<'tcx>,
+    ) {
+        self.update_object_field(id, ty, path, value, true);
+    }
+
+    /// Committing a tag keeps the payload just constructed. A replacement
+    /// discards descendants in every cached view of the object.
+    pub(super) fn write_location(
+        &mut self,
+        location: &FieldLocation<'tcx>,
+        value: &VmValue<'tcx>,
+        replace: bool,
+    ) {
+        self.update_object_field(location.id, location.root, &location.path, value, replace);
+    }
+
+    fn update_object_field(
+        &mut self,
+        id: AllocId,
+        ty: Ty<'tcx>,
+        path: &[usize],
+        value: &VmValue<'tcx>,
+        replace: bool,
+    ) {
         // Inline callers park their frame outside caller_frames, but their
         // materialized reference views still live in the shared memory state.
         let mut aliases = Vec::new();
@@ -2677,16 +2935,24 @@ impl<'tcx> VmExecutor<'tcx> {
             .values
             .retain(|(view, _), _| *view == ty);
         for (slot, view) in std::iter::once((id, ty)).chain(aliases) {
-            self.content_mut(slot)
-                .values
-                .retain(|(other, stored), _| *other != view || !stored.starts_with(path));
-            self.store_value(slot, view, path.to_vec(), value.clone());
+            if replace {
+                self.content_mut(slot).values.retain(|(other, stored), _| {
+                    *other != view || stored.is_empty() || !stored.starts_with(path)
+                });
+            }
+            // Replacing the object invalidates cached fields on its aliases,
+            // but the reference values themselves remain intact.
+            if slot == id || !path.is_empty() {
+                self.store_value(slot, view, path.to_vec(), value.clone());
+            }
         }
-        true
     }
 
-    pub(crate) fn indexed_element_target(&self, place: &Place<'tcx>) -> Option<(AllocId, Int)> {
-        let element_ty = place.ty(self.frame_body(), self.tcx).ty;
+    pub(super) fn indexed_target_at(
+        &self,
+        provenance: &Provenance,
+        element_ty: Ty<'tcx>,
+    ) -> Option<(AllocId, Int)> {
         if !matches!(
             element_ty.kind_ref(),
             TyKind::RawPtr(..)
@@ -2699,102 +2965,7 @@ impl<'tcx> VmExecutor<'tcx> {
         ) {
             return None;
         }
-        if !matches!(
-            place.projection.last()?.kind(),
-            ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
-        ) {
-            return None;
-        }
-        let mut current_ty = self.frame_body().local_decls[place.local].ty;
-        let mut fields = Vec::new();
-        let mut index = self.int(0);
-        let element_size = self.known_size_of_ty(element_ty)?;
-        if element_size == 0 {
-            return None;
-        }
-        let mut indexed = false;
-        for projection in place.projection.iter() {
-            match projection {
-                ProjectionElem::Field(field, field_ty) if !indexed => {
-                    fields.push(field.as_usize());
-                    current_ty = field_ty;
-                }
-                ProjectionElem::Deref => {
-                    current_ty = match current_ty.kind_ref() {
-                        TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => *inner,
-                        _ => return None,
-                    };
-                }
-                ProjectionElem::Downcast(..) => {}
-                ProjectionElem::Index(local) => {
-                    let inner = match current_ty.kind_ref() {
-                        TyKind::Array(inner, _) | TyKind::Slice(inner) => *inner,
-                        _ => return None,
-                    };
-                    let inner_size = self.known_size_of_ty(inner)?;
-                    if inner_size == 0 || inner_size % element_size != 0 {
-                        return None;
-                    }
-                    let term = self.local_value(local)?.z3_term.clone();
-                    let stride = self.int(inner_size / element_size);
-                    let step = Int::mul(&[&term, &stride]);
-                    index = Int::add(&[&index, &step]);
-                    current_ty = inner;
-                    indexed = true;
-                }
-                ProjectionElem::ConstantIndex {
-                    offset, from_end, ..
-                } => {
-                    let (inner, length) = match current_ty.kind_ref() {
-                        TyKind::Array(inner, length) => (*inner, Some(length)),
-                        TyKind::Slice(inner) => (*inner, None),
-                        _ => return None,
-                    };
-                    let inner_size = self.known_size_of_ty(inner)?;
-                    if inner_size == 0 || inner_size % element_size != 0 {
-                        return None;
-                    }
-                    let position = if from_end {
-                        length?.try_to_target_usize(self.tcx)?.checked_sub(offset)?
-                    } else {
-                        offset
-                    };
-                    let term = self.int(position);
-                    let stride = self.int(inner_size / element_size);
-                    let step = Int::mul(&[&term, &stride]);
-                    index = Int::add(&[&index, &step]);
-                    current_ty = inner;
-                    indexed = true;
-                }
-                _ => return None,
-            }
-        }
-        if current_ty != element_ty {
-            return None;
-        }
-        let alloc_id = if fields.is_empty() {
-            let local_ty = self.frame_body().local_decls[place.local].ty;
-            if matches!(local_ty.kind_ref(), TyKind::Array(..)) {
-                self.path_state
-                    .current_frame
-                    .local_alloc
-                    .get(&place.local)
-                    .copied()?
-            } else {
-                self.local_value(place.local)
-                    .and_then(|value| value.provenance_alloc_id())
-                    .or_else(|| {
-                        self.path_state
-                            .current_frame
-                            .local_alloc
-                            .get(&place.local)
-                            .copied()
-                    })?
-            }
-        } else {
-            self.field_value(place.local, &fields)?
-                .provenance_alloc_id()?
-        };
+        let alloc_id = provenance.alloc_id;
         let stored_ty = self.alloc(alloc_id).element_ty.as_ty()?;
         let mut stored_leaf_ty = stored_ty;
         while let TyKind::Array(inner, _) = stored_leaf_ty.kind_ref() {
@@ -2803,21 +2974,11 @@ impl<'tcx> VmExecutor<'tcx> {
         if stored_leaf_ty != element_ty {
             return None;
         }
-        let local_ty = self.frame_body().local_decls[place.local].ty;
-        if !matches!(local_ty.kind_ref(), TyKind::Array(..)) {
-            let value = if fields.is_empty() {
-                self.local_value(place.local)
-            } else {
-                self.field_value(place.local, &fields)
-            }?;
-            let offset = &value.provenance.as_ref()?.offset;
-            let stride = self.int(element_size);
-            if !self.path_implies(&offset.rem(&stride).eq(&self.int(0))) {
-                return None;
-            }
-            index += offset.div(&stride);
-        }
-        self.storage_index(alloc_id, &index, element_ty)
+        self.storage_index_at_offset(
+            alloc_id,
+            &provenance.offset,
+            self.known_size_of_ty(element_ty)?,
+        )
     }
 
     pub(crate) fn store_indexed_element(
@@ -2830,6 +2991,15 @@ impl<'tcx> VmExecutor<'tcx> {
             self.forget_memory_values(alloc_id);
             return;
         };
+        self.store_resolved_element(alloc_id, index, value);
+    }
+
+    pub(super) fn store_resolved_element(
+        &mut self,
+        alloc_id: AllocId,
+        index: Int,
+        value: VmValue<'tcx>,
+    ) {
         let retained = self
             .content(alloc_id)
             .indexed_elements
@@ -2855,33 +3025,47 @@ impl<'tcx> VmExecutor<'tcx> {
             return;
         };
         let end = Int::add(&[&base, &self.int(count)]);
+        self.invalidate_element_range(alloc_id, &base, &end);
+        for offset in 0..count {
+            let index = Int::add(&[&base, &self.int(offset)]);
+            self.content_mut(alloc_id)
+                .indexed_elements
+                .push((index, value.clone()));
+        }
+    }
+
+    pub(super) fn invalidate_element_range(&mut self, alloc_id: AllocId, base: &Int, end: &Int) {
         let retained = self
             .content(alloc_id)
             .indexed_elements
             .iter()
             .filter(|(index, _)| {
-                let outside = Bool::or(&[&index.lt(&base), &index.ge(&end)]);
+                let outside = Bool::or(&[&index.lt(base), &index.ge(end)]);
                 self.path_implies(&outside)
             })
             .cloned()
             .collect::<Vec<_>>();
-        let mut elements = retained;
-        for offset in 0..count {
-            let index = Int::add(&[&base, &self.int(offset)]);
-            elements.push((index, value.clone()));
-        }
         let content = self.content_mut(alloc_id);
         content.indexed_elements_modified = true;
-        content.indexed_elements = elements;
+        content.indexed_elements = retained;
     }
 
-    fn stored_indexed_value(
+    pub(super) fn stored_indexed_value(
         &self,
         alloc_id: AllocId,
         index: &Int,
         ty: Ty<'tcx>,
     ) -> Option<VmValue<'tcx>> {
         let (alloc_id, index) = self.storage_index(alloc_id, index, ty)?;
+        self.read_resolved_element(alloc_id, index, ty)
+    }
+
+    fn read_resolved_element(
+        &self,
+        alloc_id: AllocId,
+        index: Int,
+        ty: Ty<'tcx>,
+    ) -> Option<VmValue<'tcx>> {
         let elements = &self.content(alloc_id).indexed_elements;
         if let Some((_, value)) = elements
             .iter()
@@ -3111,6 +3295,32 @@ impl<'tcx> VmExecutor<'tcx> {
             _ => return None,
         };
         (initialized == size).then_some(size)
+    }
+
+    /// Query the current bytes after a write invalidated the old typed view.
+    pub(crate) fn initialized_integer_struct(&self, pointer: &VmValue<'tcx>, ty: Ty<'tcx>) -> bool {
+        let Some(prov) = &pointer.provenance else {
+            return false;
+        };
+        let (id, offset) = self.storage_location(prov.alloc_id, &prov.offset);
+        if !self
+            .alloc(id)
+            .element_ty
+            .as_ty()
+            .is_some_and(|t| t.is_integral())
+            || self.content(id).byte_array.is_none()
+        {
+            return false;
+        }
+        let Some(size) = self.integer_struct_size(ty) else {
+            return false;
+        };
+        size <= MAX_INIT_BYTES
+            && !self.access_may_be_uninit(pointer, &self.int(size))
+            && (0..size).all(|i| {
+                self.initialized_byte(id, &(&offset + self.int(i)).simplify())
+                    .is_some()
+            })
     }
 
     /// Check a byte view of an initialized scalar stored in its original slot.
@@ -3370,37 +3580,61 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Read the byte at `offset` within a `repr(C)`-style ADT from its
-    /// materialized scalar field values — the field→byte direction of the cast
-    /// cross-view materialization.  Returns `None` when `offset` does not land
-    /// inside a concrete scalar field (so the caller falls back to the base).
-    fn byte_from_field(&self, alloc_id: AllocId, ty: Ty<'tcx>, offset: usize) -> Option<Int> {
-        let TyKind::Adt(adt_def, substs) = ty.kind_ref() else {
-            return None;
+    fn integer_byte(&self, term: &Int, size: u64, offset: u64) -> Int {
+        let shift = self.byte_index(size, offset) * 8;
+        let divisor = integer::u128_term(1u128 << shift);
+        term.div(&divisor).modulo(&self.int(256)).simplify()
+    }
+
+    pub(super) fn write_integer_bytes(
+        &mut self,
+        id: AllocId,
+        offset: &Int,
+        value: &VmValue<'tcx>,
+    ) -> bool {
+        let Some(layout) = self.integer_layout(value.ty) else {
+            return false;
         };
-        if !adt_def.is_struct() {
-            return None;
+        let size = u64::from(layout.bits) / 8;
+        for i in 0..size {
+            let byte = self.integer_byte(&value.z3_term, size, i);
+            self.byte_write(id, &(offset + self.int(i)), &byte);
         }
-        let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty)?;
-        let variant = adt_def.non_enum_variant();
-        for (idx, field_def) in variant.fields.iter().enumerate() {
-            let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
-            let field_off = layout.fields.offset(idx).bytes() as usize;
-            let field_size = self.known_size_of_ty(field_ty)? as usize;
-            if offset >= field_off && offset < field_off + field_size {
-                let fv = self.load_value(alloc_id, ty, &[idx])?;
-                let shift = self.byte_index(field_size as u64, (offset - field_off) as u64) * 8;
-                // Fields wider than 8 bytes (e.g. `u128`) cannot be shifted by a
-                // `u64` divisor; fall back to the base rather than overflow.
-                if shift >= 64 {
+        true
+    }
+
+    /// Extract an integer byte without interpreting padding or pointer bits.
+    fn byte_from_field(&self, alloc_id: AllocId, mut offset: u64) -> Option<Int> {
+        let root = self.alloc(alloc_id).element_ty.as_ty()?;
+        let mut ty = root;
+        let mut path = Vec::new();
+        while !matches!(ty.kind_ref(), TyKind::Int(_) | TyKind::Uint(_)) {
+            let (index, field, relative) = self.field_containing_byte(ty, offset)?;
+            path.push(index);
+            ty = field;
+            offset = relative;
+        }
+        let value = self.load_value(alloc_id, root, &path).or_else(|| {
+            // Shared inputs can carry fields on the argument's stack slot.
+            let env = crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id());
+            if path.is_empty() || !root.is_freeze(self.tcx, env) {
+                return None;
+            }
+            self.frame_body().args_iter().find_map(|local| {
+                let arg = self.local_value(local)?;
+                let prov = arg.provenance.as_ref()?;
+                if prov.alloc_id != alloc_id || prov.offset.simplify().as_u64() != Some(0)
+                    || !matches!(arg.ty.kind_ref(), TyKind::Ref(_, inner, Mutability::Not) if *inner == root) {
                     return None;
                 }
-                let divisor = self.int(1u64 << shift);
-                let modulus = self.int(256);
-                return Some(fv.z3_term.div(&divisor).rem(&modulus));
-            }
+                self.field_value(local, &path)
+            })
+        })?;
+        let size = self.known_size_of_ty(ty)?;
+        if value.ty != ty || offset >= size || !value.facts.init {
+            return None;
         }
-        None
+        Some(self.integer_byte(&value.z3_term, size, offset))
     }
 
     /// Read a materialized array through its allocation, independent of the
@@ -3463,8 +3697,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 _ => {}
             }
         }
-        if has_downcast && let Some(payload) = self.read_enum_payload(place, place_ty) {
-            return Some(payload);
+        if has_downcast && let Some(location) = self.resolve_place(place) {
+            return self.read_location(&location, place_ty);
         }
         if index_count > 0 {
             if !field_path.is_empty() {
@@ -3522,67 +3756,111 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    fn read_enum_payload(&self, place: &Place<'tcx>, place_ty: Ty<'tcx>) -> Option<VmValue<'tcx>> {
-        if let [
-            prefix @ ..,
-            ProjectionElem::Downcast(_, variant),
-            ProjectionElem::Field(field, _),
-        ] = &place.projection[..]
-            && field.as_usize() == 0
-        {
-            let prefix = if matches!(prefix.first(), Some(ProjectionElem::Deref)) {
-                &prefix[1..]
+    /// Resolve ordinary field chains including nested downcasts. Indexed
+    /// and reinterpreted storage use the byte/index machinery instead.
+    pub(super) fn resolve_place(&self, place: &Place<'tcx>) -> Option<FieldLocation<'tcx>> {
+        let projection = mir_utils::field_projection(place)?;
+        let (id, root, mut path, mut variants) = if projection.indirect {
+            let pointer = self.local_value(place.local)?;
+            let prov = pointer.provenance.as_ref()?;
+            let root = self.alloc(prov.alloc_id).element_ty.as_ty()?;
+            let target = mir_utils::pointee_ty(pointer.ty)?;
+            let offset = prov.offset.simplify().as_u64()?;
+            if offset == 0 && root == target {
+                (prov.alloc_id, root, Vec::new(), Vec::new())
+            } else if let Some((id, ty, prefix, tags)) = self.borrowed_variant_field(pointer) {
+                (id, ty, prefix.to_vec(), tags.to_vec())
             } else {
-                prefix
-            };
-            if prefix
-                .iter()
-                .all(|projection| matches!(projection, ProjectionElem::Field(..)))
-            {
-                let fields = prefix
-                    .iter()
-                    .filter_map(|projection| match projection {
-                        ProjectionElem::Field(index, _) => Some(index.as_usize()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                let enum_value = if fields.is_empty() {
-                    self.local_value(place.local)
-                } else {
-                    self.field_value(place.local, &fields)
-                };
-                let mut payload_path = fields;
-                payload_path.push(0);
-                if let Some(payload) = enum_value.and_then(|value| {
-                    value
-                        .nonzero_payload(variant.as_usize(), field.as_usize())
-                        .or_else(|| {
-                            self.field_value(place.local, &payload_path)
-                                .filter(|field| field.ty == place_ty)
-                                .cloned()
-                        })
-                        .or_else(|| self.transparent_enum_payload_value(value, variant.as_usize()))
-                }) && payload.ty == place_ty
-                {
-                    return Some(payload);
-                }
+                let prefix = self.field_path_at_offset(root, offset, target, false)?;
+                (prov.alloc_id, root, prefix, Vec::new())
             }
+        } else {
+            (
+                self.local_alloc_id(place.local)?,
+                self.frame_body().local_decls[place.local].ty,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        if self.allocation_is_dead(id) || !matches!(self.alloc(id).kind, AllocKind::Object) {
+            return None;
         }
-        if place.projection.len() == 3
-            && matches!(place.projection[0].kind(), ProjectionElem::Deref)
-            && matches!(place.projection[1].kind(), ProjectionElem::Downcast(..))
-            && let ProjectionElem::Field(field, _) = place.projection[2].kind()
-            && let Some(pointer) = self.local_value(place.local)
-            && let Some(provenance) = &pointer.provenance
-            && provenance.offset.simplify().as_u64() == Some(0)
-            && let Some(pointee) = mir_utils::pointee_ty(pointer.ty)
-            && matches!(pointee.kind(), TyKind::Adt(def, _) if def.is_enum())
-            && self.alloc(provenance.alloc_id).element_ty.as_ty() == Some(pointee)
-            && let Some(value) = self.load_value(provenance.alloc_id, pointee, &[field.as_usize()])
-        {
-            return Some(value.clone());
+        let base = path.len();
+        variants.extend(
+            projection
+                .variants
+                .into_iter()
+                .map(|(depth, variant)| (base + depth, variant)),
+        );
+        path.extend(projection.fields);
+        Some(FieldLocation {
+            id,
+            root,
+            reference: (projection.indirect && base == 0).then_some(place.local),
+            path,
+            variants,
+        })
+    }
+
+    pub(super) fn read_location(
+        &self,
+        location: &FieldLocation<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> Option<VmValue<'tcx>> {
+        self.read_variant_path(&location.path, &location.variants, ty, |path| {
+            // Reference parameters can carry fields materialized from their
+            // contracts before the allocation has a corresponding typed slot.
+            self.load_value(location.id, location.root, path)
+                .or_else(|| {
+                    if path.is_empty() {
+                        return None;
+                    }
+                    self.field_value(location.reference?, path)
+                })
+        })
+    }
+
+    fn read_variant_path<'a>(
+        &self,
+        fields: &[usize],
+        variants: &[(usize, VariantIdx)],
+        place_ty: Ty<'tcx>,
+        read: impl Fn(&[usize]) -> Option<&'a VmValue<'tcx>>,
+    ) -> Option<VmValue<'tcx>>
+    where
+        'tcx: 'a,
+    {
+        let mut selected = None;
+        let mut variants = variants.iter().copied().peekable();
+        for (depth, &index) in fields.iter().enumerate() {
+            let variant = variants
+                .next_if(|(at, _)| *at == depth)
+                .map(|(_, variant)| variant);
+            let container = read(&fields[..depth]).or(selected.as_ref());
+            if let (Some(variant), Some(container)) = (variant, container)
+                && let Some(current) = container.discriminant()
+                && let Some(target) = self.variant_discriminant_term(container.ty, variant)
+                && current.eq(&target).simplify().as_bool() == Some(false)
+            {
+                return None;
+            }
+            selected = container.and_then(|value| {
+                value
+                    .input_payload(self.tcx, variant.map(|v| v.as_usize()), index)
+                    .or_else(|| {
+                        let variant = variant?.as_usize();
+                        value.nonzero_payload(variant, index).or_else(|| {
+                            (index == 0)
+                                .then(|| self.transparent_enum_payload_value(value, variant))
+                                .flatten()
+                        })
+                    })
+            });
         }
-        None
+        read(fields)
+            .filter(|v| v.ty == place_ty)
+            .cloned()
+            .or_else(|| selected.filter(|v| v.ty == place_ty))
     }
 
     fn read_dereference(
@@ -3627,15 +3905,9 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             // A dereference of a borrowed aggregate reads its stored value, not the
             // reference's address. Inlined generic MIR may retain generic ADT args.
-            if offset == Some(0)
-                && let ValueSource::FieldBorrow { fields, .. } = &pointer.source
-                && fields.as_slice() == [0]
-                && let Some(container_ty) = stored_ty
-                && matches!(container_ty.kind(), TyKind::Adt(adt, _) if crate::def_ids::lang_api::matches(self.tcx, adt.did(), crate::def_ids::lang_api::LangItem::Option))
-                && mir_utils::projected_field_ty(self.tcx, container_ty, fields) == Some(place_ty)
-                && let Some(value) = self.load_value(provenance.alloc_id, container_ty, fields)
-            {
-                return Some(value.clone());
+            if let Some((id, ty, path, variants)) = self.borrowed_variant_field(pointer) {
+                return self
+                    .read_variant_path(path, variants, place_ty, |p| self.load_value(id, ty, p));
             }
             if offset == Some(0)
                 && let Some(stored_ty) = stored_ty
@@ -3661,20 +3933,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 | TyKind::RawPtr(..)
         ) || matches!(place_ty.kind_ref(), TyKind::Adt(adt, _) if type_ids::is_std_nonnull(adt.did()))
         {
-            if let Some(provenance) = &pointer.provenance {
-                // Match a slice iterator's dereference with earlier indexed writes.
-                if let Some(size) = self.known_size_of_ty(place_ty)
-                    && size > 0
-                    && self.path_implies(&provenance.offset.rem(&self.int(size)).eq(&self.int(0)))
-                {
-                    let index = provenance.offset.div(&self.int(size));
-                    if let Some(value) = self
-                        .stored_indexed_value(provenance.alloc_id, &index, place_ty)
-                        .filter(|value| value.ty == place_ty)
-                    {
-                        return Some(value);
-                    }
-                }
+            if let Some(provenance) = &pointer.provenance
+                && let Some(size) = self.known_size_of_ty(place_ty)
+                && let Some((id, index)) =
+                    self.storage_index_at_offset(provenance.alloc_id, &provenance.offset, size)
+                && let Some(value) = self.read_resolved_element(id, index, place_ty)
+            {
+                return Some(value);
             }
             if let Some(value) = self.read_field_allocation(pointer, place_ty) {
                 return Some(value);
@@ -3688,6 +3953,11 @@ impl<'tcx> VmExecutor<'tcx> {
             if let Some(provenance) = &pointer.provenance
                 && let Some(value) =
                     self.shared_input_scalar(provenance.alloc_id, &provenance.offset, place_ty)
+            {
+                return Some(value);
+            }
+            if let Some(provenance) = &pointer.provenance
+                && let Some(value) = self.read_integer_view(provenance, place_ty)
             {
                 return Some(value);
             }
@@ -3706,11 +3976,6 @@ impl<'tcx> VmExecutor<'tcx> {
         field_path: &[usize],
         has_downcast: bool,
     ) -> Option<VmValue<'tcx>> {
-        // If we have a pure field path (only Field / Downcast projections),
-        // look up in the per-field value map first.  For `Option`/`ControlFlow`,
-        // the variant's data is stored under the same field index as the enum
-        // field (the discriminant is tracked separately, not in the field map),
-        // so `(x as Some).0` resolves to `x`'s field `[0]`.
         let is_pure_field = place.projection.iter().all(|p| {
             matches!(
                 p.kind(),
@@ -3734,6 +3999,15 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return Some(value.clone());
         }
+        if is_pure_field
+            && !has_downcast
+            && let Some(base) = self.local_value(place.local)
+            && matches!(base.source, ValueSource::EnumInput { .. })
+        {
+            return field_path.iter().try_fold(base.clone(), |value, &index| {
+                value.input_payload(self.tcx, None, index)
+            });
+        }
         if deref_field && let Some(value) = self.read_pointee_field(place, place_ty, field_path) {
             return Some(value);
         }
@@ -3746,28 +4020,13 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
         if is_pure_field && !has_downcast {
-            // Fallback: when the base local has provenance, propagate it
-            // to field accesses. This handles pointer-wrapper types (Box,
-            // Unique, NonNull) where accessing inner pointer fields yields
-            // the same provenance as the container.
+            // Only the pointer representation of a wrapper shares its address.
             if let Some(base_val) = self.local_value(place.local)
                 && let Some(ref prov) = base_val.provenance
-                && !matches!(
-                    place_ty.kind_ref(),
-                    TyKind::Int(_)
-                        | TyKind::Uint(_)
-                        | TyKind::Bool
-                        | TyKind::Char
-                        | TyKind::Float(_)
-                )
+                && self.pointer_representation_path(base_val.ty, field_path)
             {
-                let source = match (&base_val.source, base_val.ty.kind()) {
-                    // BoxRaw carries the slice metadata of the unsized Box.
-                    (ValueSource::SliceLen(_), TyKind::Adt(adt, _))
-                        if type_ids::is_std_box(adt.did()) && field_path == [0] =>
-                    {
-                        base_val.source.clone()
-                    }
+                let source = match &base_val.source {
+                    ValueSource::SliceLen(_) => base_val.source.clone(),
                     _ => ValueSource::None,
                 };
                 return Some(VmValue {
@@ -3822,11 +4081,26 @@ impl<'tcx> VmExecutor<'tcx> {
         place_ty: Ty<'tcx>,
         field_path: &[usize],
     ) -> Option<VmValue<'tcx>> {
-        if let Some(value) = self
-            .allocated_place_address(place)
-            .and_then(|address| self.read_field_allocation(&address, place_ty))
-        {
-            return Some(value);
+        if let Some(location) = self.resolve_place(place) {
+            let value = self.read_location(&location, place_ty);
+            if value.is_some() || !location.variants.is_empty() {
+                return value;
+            }
+        }
+        if let Some(address) = self.allocated_place_address(place) {
+            if let Some(value) = self.read_field_allocation(&address, place_ty) {
+                return Some(value);
+            }
+            if let Some(prov) = &address.provenance
+                && self
+                    .alloc(self.root_alloc(prov.alloc_id))
+                    .element_ty
+                    .as_ty()
+                    .is_some_and(|t| t.is_integral())
+                && let Some(value) = self.read_integer_view(prov, place_ty)
+            {
+                return Some(value);
+            }
         }
         // Resolve a Deref+Field access through the pointee allocation's
         // per-allocation field tracking (e.g. `(*leaf).len` → the
@@ -3917,7 +4191,12 @@ impl<'tcx> VmExecutor<'tcx> {
         place_ty: Ty<'tcx>,
         index_count: usize,
     ) -> Option<VmValue<'tcx>> {
-        let target = self.indexed_element_target(place);
+        let provenance = self
+            .allocated_place_address(place)
+            .and_then(|a| a.provenance);
+        let target = provenance
+            .as_ref()
+            .and_then(|p| self.indexed_target_at(p, place_ty));
         let modified = target
             .as_ref()
             .is_some_and(|(id, _)| self.content(*id).indexed_elements_modified);
@@ -3931,8 +4210,8 @@ impl<'tcx> VmExecutor<'tcx> {
             || index_count > 1
             || modified;
         if indexed_value {
-            if let Some((alloc_id, index)) = target
-                && let Some(value) = self.stored_indexed_value(alloc_id, &index, place_ty)
+            if let Some((alloc_id, index)) = &target
+                && let Some(value) = self.read_resolved_element(*alloc_id, index.clone(), place_ty)
             {
                 return Some(value);
             }
@@ -3970,6 +4249,7 @@ impl<'tcx> VmExecutor<'tcx> {
             };
             if let Some(index) = index
                 && let Some(value) = self.field_value(place.local, &[index as usize])
+                && value.ty == place_ty
             {
                 return Some(value.clone());
             }
@@ -4012,69 +4292,29 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
         }
-        if let ProjectionElem::Index(local) = proj {
-            if prefix_is_deref && let Some(ref prov) = base.provenance {
-                let alloc_id = prov.alloc_id;
-                // Resolve the stride from the declared array or slice type.
-                let decl_ty = self.frame_body().local_decls[place.local].ty;
-                let inner_ty = match decl_ty.kind_ref() {
-                    TyKind::Array(inner, _) | TyKind::Slice(inner) => Some(*inner),
-                    TyKind::Ref(_, inner, _) => match inner.kind_ref() {
-                        TyKind::Slice(e) => Some(*e),
-                        TyKind::Array(e, _)
-                            if matches!(
-                                e.kind_ref(),
-                                TyKind::Uint(UintTy::U8) | TyKind::Int(IntTy::I8)
-                            ) =>
-                        {
-                            Some(*e)
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let Some(inner_ty) = inner_ty else {
-                    let mut value = base.clone();
-                    if !prefix.is_empty() {
-                        value.ty = place_ty;
-                    }
-                    return Some(value);
-                };
-                let step = self.size_sym_read(inner_ty);
-                if let Some(index_val) = self.local_value(*local) {
-                    let scaled = Int::mul(&[&index_val.z3_term, &step]);
-                    let offset = Int::add(&[&prov.offset, &scaled]);
-                    if let Some(value) = self.read_indexed_byte(alloc_id, &offset, place_ty) {
-                        return Some(value);
-                    }
-                }
-            }
-            return Some(self.unknown_value_for_place(place));
+        if let Some(provenance) = provenance
+            && let Some(value) = self.read_integer_view(&provenance, place_ty)
+        {
+            return Some(value);
         }
-        None
+        Some(self.unknown_value_for_place(place))
     }
 
     /// Prefer written bytes, falling back to materialized scalar fields when the
     /// byte array still contains the uninitialized sentinel.
-    fn read_indexed_byte(
-        &self,
-        alloc_id: AllocId,
-        offset: &Int,
-        ty: Ty<'tcx>,
-    ) -> Option<VmValue<'tcx>> {
-        let layout = self.integer_layout(ty).filter(|layout| layout.bits == 8)?;
-        let concrete = offset.simplify().as_u64().map(|n| n as usize);
-        let byte = if self.content(self.root_alloc(alloc_id)).byte_array.is_some()
-            && concrete.is_none_or(|off| self.is_byte_init(alloc_id, off))
-        {
-            self.byte_read(alloc_id, offset)
-        } else {
-            self.byte_from_field(
-                alloc_id,
-                self.alloc(alloc_id).element_ty.as_ty()?,
-                concrete?,
-            )?
-        };
+    fn read_integer_view(&self, provenance: &Provenance, ty: Ty<'tcx>) -> Option<VmValue<'tcx>> {
+        let layout = self.integer_layout(ty)?;
+        let (id, offset) = self.storage_location(provenance.alloc_id, &provenance.offset);
+        if layout.bits > 8 {
+            let term = self.term_from_bytes(id, &offset, ty)?;
+            return Some(VmValue::new(term, ty));
+        }
+        let byte = self.initialized_byte(id, &offset).or_else(|| {
+            if self.content(id).indexed_elements_modified {
+                return None;
+            }
+            self.byte_from_field(id, offset.as_u64()?)
+        })?;
         Some(VmValue::new(layout.wrap(&byte).simplify(), ty))
     }
 

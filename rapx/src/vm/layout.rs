@@ -1,8 +1,15 @@
 //! Concrete target layouts and their symbolic constraints.
-use super::{VmExecutor, state::AllocId};
+use super::{
+    VmExecutor,
+    state::{AllocId, VmValue},
+};
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
+use crate::def_ids::{lang_api, type_ids};
 use crate::util::mir_utils;
+use crate::{compat::FxHashSet, limit::MAX_AGGREGATE_FIELD_WORK};
+use rustc_abi::{FieldIdx, VariantIdx, Variants};
+use rustc_middle::mir::Local;
 use rustc_middle::ty::{AdtDef, Ty, TyKind};
 use z3::ast::{Ast, Bool, Int};
 
@@ -17,7 +24,7 @@ fn peel_slice_elem<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, ty: Ty<'tcx>) -> T
 
 /// Look up a field in declaration order, after the caller identifies the type.
 /// An enum requires a specific variant and cannot use this lookup.
-pub(super) fn field_index(adt: &AdtDef<'_>, name: &str) -> Option<usize> {
+fn field_index(adt: &AdtDef<'_>, name: &str) -> Option<usize> {
     if adt.is_enum() {
         return None;
     }
@@ -27,7 +34,272 @@ pub(super) fn field_index(adt: &AdtDef<'_>, name: &str) -> Option<usize> {
         .position(|field| field.name.as_str() == name)
 }
 
+pub(super) fn iterator_endpoints(ty: Ty<'_>) -> Option<(usize, usize)> {
+    let TyKind::Adt(adt, _) = ty.peel_refs().kind() else {
+        return None;
+    };
+    let end_field = if type_ids::is_std_iter_or_itermut(adt.did()) {
+        "end_or_len"
+    } else if type_ids::is_std_vec_into_iter(adt.did()) {
+        "end"
+    } else {
+        return None;
+    };
+    let ptr = field_index(&adt, "ptr")?;
+    let end = field_index(&adt, end_field)?;
+    Some((ptr, end))
+}
+
+pub(super) fn enumerate_fields(adt: &AdtDef<'_>) -> Option<(usize, usize)> {
+    Some((field_index(adt, "iter")?, field_index(adt, "count")?))
+}
+
+pub(super) fn index_range_fields(adt: &AdtDef<'_>) -> Option<(usize, usize)> {
+    Some((field_index(adt, "start")?, field_index(adt, "end")?))
+}
+
+pub(super) fn strong_field(adt: &AdtDef<'_>) -> Option<usize> {
+    field_index(adt, "strong")
+}
+
+/// Matching fields consume path space and cannot be skipped on repeated types.
+pub(super) enum FieldVisit {
+    Skip,
+    Descend,
+    Match,
+    MatchAndDescend,
+}
+
+/// The active value of MaybeUninit<T> is stored inside ManuallyDrop<T>.
+pub(super) struct MaybeUninitLayout<'tcx> {
+    pub(super) wrapper: Ty<'tcx>,
+    pub(super) inner: Ty<'tcx>,
+    pub(super) path: [usize; 2],
+}
+
+/// Rust SIMD vectors have one array field, checked by simd_lane_type.
+fn simd_lane_path(lane: usize) -> [usize; 2] {
+    [0, lane]
+}
+
+/// Checked arithmetic in MIR and the corresponding intrinsics return (T, bool).
+pub(super) fn overflow_pair<'tcx>(ty: Ty<'tcx>, operand: Ty<'tcx>) -> bool {
+    matches!(ty.kind_ref(), TyKind::Tuple(fields) if fields.len() == 2 && fields[0] == operand && fields[1].is_bool())
+}
+
+pub(super) struct OptionLayout<'tcx> {
+    pub(super) none: Int,
+    pub(super) some: Int,
+    pub(super) variant: VariantIdx,
+    pub(super) field: FieldIdx,
+    pub(super) payload: Ty<'tcx>,
+}
+
+impl OptionLayout<'_> {
+    /// Enumerate wraps the item in an (index, item) pair.
+    pub(super) fn item_path(&self, enumerated: bool) -> Option<Vec<usize>> {
+        let mut path = vec![self.field.as_usize()];
+        if enumerated {
+            let TyKind::Tuple(fields) = self.payload.kind_ref() else {
+                return None;
+            };
+            if fields.len() != 2 || !fields[0].is_usize() {
+                return None;
+            }
+            path.push(1);
+        }
+        Some(path)
+    }
+}
+
 impl<'tcx> VmExecutor<'tcx> {
+    pub(super) fn option_layout(&self, ty: Ty<'tcx>) -> Option<OptionLayout<'tcx>> {
+        let (option, some, none) = lang_api::option_variants(self.tcx)?;
+        let TyKind::Adt(adt, args) = ty.kind_ref() else {
+            return None;
+        };
+        if *adt != option {
+            return None;
+        }
+        let mut fields = option.variant(some).fields.iter_enumerated();
+        let (index, field) = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(OptionLayout {
+            none: self.variant_discriminant_term(ty, none)?,
+            some: self.variant_discriminant_term(ty, some)?,
+            variant: some,
+            field: index,
+            payload: mir_utils::field_ty(self.tcx, field, *args),
+        })
+    }
+
+    pub(crate) fn simd_lane(&self, local: Local, lane: usize) -> Option<&VmValue<'tcx>> {
+        self.field_value(local, &simd_lane_path(lane))
+    }
+
+    pub(super) fn set_simd_lane(&mut self, local: Local, lane: usize, value: VmValue<'tcx>) {
+        self.set_field_value(local, simd_lane_path(lane).to_vec(), value);
+    }
+
+    pub(crate) fn simd_lane_type(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, usize)> {
+        let TyKind::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.repr().simd() {
+            return None;
+        }
+        let [array] = &def.non_enum_variant().fields.raw[..] else {
+            return None;
+        };
+        let field = mir_utils::field_ty(self.tcx, array, args);
+        let TyKind::Array(elem, len) = field.kind_ref() else {
+            return None;
+        };
+        let len = mir_utils::eval_array_len(self.tcx, len)? as usize;
+        Some((*elem, len))
+    }
+
+    /// Return the size of a struct fully covered by unrestricted integer
+    /// fields. Check nested types before peeling them, including scalar niches.
+    pub(super) fn integer_struct_size(&self, ty: Ty<'tcx>) -> Option<u64> {
+        if !matches!(ty.kind_ref(), TyKind::Adt(def, _) if def.is_struct()) {
+            return None;
+        }
+        let size = self.known_size_of_ty(ty)?;
+        let env = crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id());
+        if size == 0 || ty.needs_drop(self.tcx, env) {
+            return None;
+        }
+        let mut covered = 0;
+        self.visit_aggregate_fields(ty, |field, _| match field.kind_ref() {
+            TyKind::Int(_) | TyKind::Uint(_) => {
+                covered += self.known_size_of_ty(field)?;
+                Some(FieldVisit::Match)
+            }
+            TyKind::Tuple(_) => Some(FieldVisit::Descend),
+            TyKind::Adt(def, _) if def.is_struct() => {
+                let layout = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), field)?;
+                if layout.largest_niche.is_some()
+                    || layout.is_uninhabited()
+                    || crate::contract::attr::has_rapx_struct_invariant(self.tcx, def.did())
+                    || crate::contract::type_invariants::has_json_type_invariants(self.tcx, field)
+                {
+                    return None;
+                }
+                Some(FieldVisit::Descend)
+            }
+            _ => None,
+        })?;
+        (covered == size).then_some(size)
+    }
+
+    /// Visit inline fields in declaration order. The path
+    /// identifies the result but must not affect whether a subtree matches.
+    /// A failed visitor or exhausted work budget makes the search incomplete.
+    pub(super) fn visit_aggregate_fields(
+        &self,
+        root: Ty<'tcx>,
+        mut visit: impl FnMut(Ty<'tcx>, &[usize]) -> Option<FieldVisit>,
+    ) -> Option<()> {
+        let mut work = MAX_AGGREGATE_FIELD_WORK;
+        let mut matches = 0usize;
+        let mut empty = FxHashSet::default();
+        let mut stack = vec![(root, 0usize, matches)];
+        let mut path = Vec::new();
+        let mut active = FxHashSet::default();
+        while let Some((ty, next, before)) = stack.last_mut() {
+            let ty = *ty;
+            if *next == 0 {
+                work = work.checked_sub(1)?;
+                if crate::limit::verify_budget_expired() {
+                    return None;
+                }
+                let action = visit(ty, &path)?;
+                if matches!(action, FieldVisit::Match | FieldVisit::MatchAndDescend) {
+                    work = work.checked_sub(path.len())?;
+                    matches += 1;
+                }
+                if matches!(action, FieldVisit::Skip | FieldVisit::Match) {
+                    stack.pop();
+                    path.pop();
+                    continue;
+                }
+                // Only ancestors are active. Siblings may have identical types.
+                if !active.insert(ty) {
+                    return None;
+                }
+            }
+            let field = match ty.kind() {
+                TyKind::Adt(adt, args) if !adt.is_enum() => adt
+                    .non_enum_variant()
+                    .fields
+                    .get(FieldIdx::from_usize(*next))
+                    .map(|field| mir_utils::field_ty(self.tcx, field, args)),
+                TyKind::Tuple(fields) => fields.get(*next).copied(),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let index = *next;
+                *next += 1;
+                if empty.contains(&field) {
+                    work = work.checked_sub(1)?;
+                    continue;
+                }
+                path.push(index);
+                stack.push((field, 0, matches));
+            } else {
+                // Cache only misses. Matching siblings need distinct paths.
+                if matches == *before {
+                    empty.insert(ty);
+                }
+                active.remove(&ty);
+                stack.pop();
+                path.pop();
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn alloc_layout_fields(&self, ty: Ty<'tcx>) -> Option<(usize, usize)> {
+        let adt = ty.ty_adt_def()?;
+        if !type_ids::is_alloc_layout(self.tcx, adt.did()) {
+            return None;
+        }
+        Some((field_index(&adt, "size")?, field_index(&adt, "align")?))
+    }
+
+    pub(super) fn bound_variants(&self, value: &VmValue<'tcx>) -> Option<(Bool, Bool, Bool)> {
+        let def = value.ty.ty_adt_def()?;
+        if !type_ids::is_range_bound(def.did()) {
+            return None;
+        }
+        Some((
+            self.unwrap_condition(value, "Included")?,
+            self.unwrap_condition(value, "Excluded")?,
+            self.unwrap_condition(value, "Unbounded")?,
+        ))
+    }
+
+    pub(super) fn vec_len_field(ty: Ty<'tcx>) -> Option<usize> {
+        let adt = ty.ty_adt_def()?;
+        if !type_ids::is_std_vec(adt.did()) {
+            return None;
+        }
+        field_index(&adt, "len")
+    }
+
+    pub(super) fn vec_capacity_path(&self, ty: Ty<'tcx>) -> Option<Vec<usize>> {
+        let mut path = self.named_field_path(ty, &["buf", "inner", "cap"])?;
+        let cap = mir_utils::projected_field_ty(self.tcx, ty, &path)?;
+        let (index, field_ty) = self.transparent_field(cap)?;
+        path.push(index);
+        (field_ty == self.tcx.types.usize
+            || matches!(field_ty.kind_ref(), TyKind::Pat(inner, _) if *inner == self.tcx.types.usize))
+        .then_some(path)
+    }
+
     /// Resolve a named or numbered field path against a materialized header view.
     pub(super) fn named_field_path(
         &self,
@@ -60,6 +332,40 @@ impl<'tcx> VmExecutor<'tcx> {
             rustc_abi::Endian::Little => offset,
             rustc_abi::Endian::Big => size - 1 - offset,
         }
+    }
+
+    /// Enum fields use the selected variant's layout, not the tag layout.
+    pub(super) fn variant_field_offset(
+        &self,
+        ty: Ty<'tcx>,
+        variant: VariantIdx,
+        field: FieldIdx,
+    ) -> Option<u64> {
+        if let Some(layout) = mir_utils::layout_of_ty(self.tcx, self.current_def_id(), ty) {
+            return match &layout.variants {
+                Variants::Single { index }
+                    if *index == variant && field.as_usize() < layout.fields.count() =>
+                {
+                    Some(layout.fields.offset(field.as_usize()).bytes())
+                }
+                Variants::Multiple { variants, .. } => {
+                    Some(variants.get(variant)?.field_offsets.get(field)?.bytes())
+                }
+                _ => None,
+            };
+        }
+        // Generic references and Box can still have a known null niche.
+        let (option, some, _) = lang_api::option_variants(self.tcx)?;
+        let TyKind::Adt(adt, args) = ty.kind_ref() else {
+            return None;
+        };
+        if *adt != option || variant != some || field.as_usize() != 0 {
+            return None;
+        }
+        let inner = args.type_at(0);
+        (inner.is_ref()
+            || matches!(inner.kind_ref(), TyKind::Adt(def,_) if type_ids::is_std_box(def.did())))
+        .then_some(0)
     }
 
     /// A missing layout cannot establish that a field starts at byte zero.
@@ -251,6 +557,36 @@ impl<'tcx> VmExecutor<'tcx> {
             .collect()
     }
 
+    pub(super) fn maybe_uninit_layout(&self, ty: Ty<'tcx>) -> Option<MaybeUninitLayout<'tcx>> {
+        let TyKind::Adt(def, args) = ty.kind_ref() else {
+            return None;
+        };
+        if !type_ids::is_maybe_uninit_type(def.did()) {
+            return None;
+        }
+        let inner = args.type_at(0);
+        let (index, wrapper) =
+            def.non_enum_variant()
+                .fields
+                .iter()
+                .enumerate()
+                .find_map(|(index, field)| {
+                    let wrapper = mir_utils::field_ty(self.tcx, field, *args);
+                    let TyKind::Adt(adt, args) = wrapper.kind_ref() else {
+                        return None;
+                    };
+                    (lang_api::matches(self.tcx, adt.did(), lang_api::LangItem::ManuallyDrop)
+                        && args.type_at(0) == inner)
+                        .then_some((index, wrapper))
+                })?;
+        let (value, field_ty) = self.transparent_field(wrapper)?;
+        (field_ty == inner).then_some(MaybeUninitLayout {
+            wrapper,
+            inner,
+            path: [index, value],
+        })
+    }
+
     /// The field whose layout a generic `repr(transparent)` type has, such as
     /// `T` in `ManuallyDrop<T>`: its only field that is not a known ZST.
     pub(super) fn transparent_field_ty(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -264,9 +600,15 @@ impl<'tcx> VmExecutor<'tcx> {
         if def.is_enum() || !def.repr().transparent() {
             return None;
         }
-        let mut fields = def
-            .non_enum_variant()
-            .fields
+        let fields = &def.non_enum_variant().fields;
+        // A sole field is unambiguous even when T is zero-sized.
+        if fields.len() == 1 {
+            return Some((
+                0,
+                mir_utils::field_ty(self.tcx, fields.iter().next()?, args),
+            ));
+        }
+        let mut fields = fields
             .iter()
             .enumerate()
             .map(|(index, field)| (index, mir_utils::field_ty(self.tcx, field, args)))

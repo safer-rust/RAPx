@@ -8,7 +8,7 @@ use rustc_middle::{
     },
     ty::{TyKind, TypingEnv},
 };
-use z3::ast::{Ast, Bool, Int};
+use z3::ast::{Ast, Int};
 
 use super::super::state::{AllocKind, MemoryContent, Provenance, ValueSource, VmExecutor, VmValue};
 use super::eval_rvalue;
@@ -75,9 +75,7 @@ pub(crate) fn exec_set_discriminant<'tcx>(
         state.record_unsupported("SetDiscriminant non-enum target");
         return;
     };
-    let deref =
-        place.projection.len() == 1 && matches!(place.projection[0].kind(), ProjectionElem::Deref);
-    if (!place.projection.is_empty() && !deref) || !adt.is_enum() {
+    if !adt.is_enum() {
         state.record_unsupported("SetDiscriminant target");
         return;
     }
@@ -85,183 +83,99 @@ pub(crate) fn exec_set_discriminant<'tcx>(
         state.record_unsupported("SetDiscriminant value");
         return;
     };
-    let fields = &adt.variants()[variant_index].fields;
-    let target_alloc = if deref {
-        state
+    state.ensure_local_allocation(place.local);
+    let Some(location) = state.resolve_place(place) else {
+        state.record_unsupported("SetDiscriminant storage");
+        return;
+    };
+    if matches!(place.projection.first(), Some(ProjectionElem::Deref))
+        && !state
             .local_value(place.local)
-            .and_then(|value| value.provenance_alloc_id())
-    } else {
-        state
-            .path_state
-            .current_frame
-            .local_alloc
-            .get(&place.local)
-            .copied()
-    };
-    let payload_complete = fields.is_empty()
-        || target_alloc.is_some_and(|alloc_id| {
-            state.load_value(alloc_id, ty, &[]).is_some_and(|value| {
-                matches!(&value.source, ValueSource::PendingEnumVariant(pending)
-                if pending.eq(&term).simplify().as_bool() == Some(true))
-            }) && fields.iter().enumerate().all(|(index, _)| {
-                state
-                    .load_value(alloc_id, ty, &[index])
-                    .is_some_and(|value| value.facts.init)
-            })
-        });
-    if !payload_complete {
-        state.record_unsupported("SetDiscriminant incomplete payload");
-    }
-    let value_term = if fields.is_empty() {
-        term.clone()
-    } else {
-        Int::fresh_const("enum_value")
-    };
-    let mut value = VmValue::new(value_term, ty);
-    value.source = ValueSource::KnownDiscriminant(term);
-    value.facts.init = payload_complete;
-    if deref {
-        let Some(pointer) = state.local_value(place.local).cloned() else {
-            state.record_unsupported("SetDiscriminant pointer");
-            return;
-        };
-        if !pointer.facts.init || mir_utils::pointee_ty(pointer.ty) != Some(ty) {
-            state.record_unsupported("SetDiscriminant pointer");
-            return;
-        }
-        if !fields.is_empty() {
-            if !payload_complete {
-                state.record_unsupported("SetDiscriminant projected payload");
-                return;
-            }
-            if let Some(provenance) = &pointer.provenance
-                && provenance.offset.simplify().as_u64() == Some(0)
-                && state.alloc(provenance.alloc_id).element_ty.as_ty() == Some(ty)
-            {
-                let alloc_id = provenance.alloc_id;
-                state.clear_write_evidence(alloc_id);
-                state.store_value(alloc_id, ty, Vec::new(), value);
-                state.content_mut(alloc_id).facts.init = true;
-                return;
-            }
-            state.record_unsupported("SetDiscriminant pointer target");
-            return;
-        }
-        let deferred_before = state.path_state.inline.deferred_field_writes.len();
-        let referent = state.find_local_by_address(&pointer.z3_term);
-        let written = state.write_through_pointer(&pointer, Vec::new(), value.clone());
-        if written || state.path_state.inline.deferred_field_writes.len() != deferred_before {
-            if let Some(local) = referent
-                && let Some(&alloc_id) = state.path_state.current_frame.local_alloc.get(&local)
-            {
-                state.content_mut(alloc_id).facts.init = true;
-            }
-            return;
-        }
-        if let Some(provenance) = &pointer.provenance
-            && provenance.offset.simplify().as_u64() == Some(0)
-            && matches!(state.alloc(provenance.alloc_id).kind, AllocKind::Object)
-            && state.alloc(provenance.alloc_id).element_ty.as_ty() == Some(ty)
-        {
-            let alloc_id = provenance.alloc_id;
-            state.clear_write_evidence(alloc_id);
-            let content = state.content_mut(alloc_id);
-            content.values.clear();
-            content.indexed_elements.clear();
-            content.indexed_elements_modified = true;
-            content.clear_byte_writes();
-            content.facts.init = true;
-            state.store_value(alloc_id, ty, Vec::new(), value);
-            return;
-        }
-        state.record_unsupported("SetDiscriminant pointer target");
+            .is_some_and(|ptr| ptr.facts.init && !ptr.facts.read_only)
+    {
+        state.record_unsupported("SetDiscriminant pointer");
         return;
     }
-    if !payload_complete || fields.is_empty() {
-        state.invalidate_field_descendants(place.local, &[]);
+    let fields = &adt.variants()[variant_index].fields;
+    prepare_variant_path(state, place, &location);
+    let pending = state
+        .load_value(location.id, location.root, &location.path)
+        .is_some_and(|value| has_variant(value, &term));
+    let complete = fields.is_empty()
+        || pending
+            && fields.iter().enumerate().all(|(index, _)| {
+                let mut path = location.path.clone();
+                path.push(index);
+                state
+                    .load_value(location.id, location.root, &path)
+                    .is_some_and(|value| value.facts.init)
+            });
+    if !complete {
+        state.record_unsupported("SetDiscriminant incomplete payload");
     }
-    state.set_local(place.local, value);
-    let alloc_id = state.path_state.current_frame.local_alloc[&place.local];
-    state.content_mut(alloc_id).facts.init = payload_complete;
-    if !payload_complete {
-        state.content_mut(alloc_id).facts.invalidated.invalidate_all();
+    let mut value = VmValue::new(
+        if fields.is_empty() {
+            term.clone()
+        } else {
+            Int::fresh_const("enum_value")
+        },
+        ty,
+    );
+    value.source = ValueSource::KnownDiscriminant(term);
+    value.facts.init = complete;
+    state.write_location(&location, &value, !complete || fields.is_empty());
+    // A nested tag cannot establish initialization of its siblings.
+    if location.path.is_empty() {
+        let content = state.content_mut(location.id);
+        content.facts.init = complete;
+        if !complete {
+            content.facts.invalidated.invalidate_all();
+        }
     }
 }
 
-fn prepare_enum_field_write<'tcx>(
+fn has_variant(value: &VmValue<'_>, target: &Int) -> bool {
+    let tag = match &value.source {
+        ValueSource::PendingEnumVariant(tag) => Some(tag),
+        _ => value.discriminant(),
+    };
+    tag.is_some_and(|tag| tag.eq(target).simplify().as_bool() == Some(true))
+}
+
+/// Initialize each enclosing variant before writing any of its descendants.
+/// Walk from the root so a changed outer tag clears stale inner fields first.
+fn prepare_variant_path<'tcx>(
     state: &mut VmExecutor<'tcx>,
     place: &Place<'tcx>,
-    rvalue: &Rvalue<'tcx>,
-) -> Option<bool> {
-    let start = usize::from(
-        place
-            .projection
-            .first()
-            .is_some_and(|projection| matches!(projection.kind(), ProjectionElem::Deref)),
-    );
-    if place.projection.len() != start + 2 {
-        return None;
-    }
-    let ProjectionElem::Downcast(_, variant) = place.projection[start].kind() else {
-        return None;
-    };
-    let ProjectionElem::Field(..) = place.projection[start + 1].kind() else {
-        return None;
-    };
-    let ty = if start == 0 {
-        state.frame_body().local_decls[place.local].ty
-    } else {
-        mir_utils::pointee_ty(state.frame_body().local_decls[place.local].ty)?
-    };
-    if !matches!(ty.kind(), TyKind::Adt(adt, _) if adt.is_enum()) {
-        return None;
-    }
-    let alloc_id = if start == 0 {
-        state.ensure_local_allocation(place.local);
-        state.path_state.current_frame.local_alloc[&place.local]
-    } else {
-        state.local_value(place.local)?.provenance_alloc_id()?
-    };
-    let pending = state
-        .load_value(alloc_id, ty, &[])
-        .and_then(|value| match &value.source {
-            ValueSource::PendingEnumVariant(term) => Some(term.clone()),
-            _ => None,
-        });
-    let target = state.variant_discriminant_term(ty, variant)?;
-    if !pending
-        .as_ref()
-        .is_some_and(|term| term.eq(&target).simplify().as_bool() == Some(true))
-    {
-        let same_active = state
-            .load_value(alloc_id, ty, &[])
-            .and_then(VmValue::discriminant)
-            .is_some_and(|current| current.eq(&target).simplify().as_bool() == Some(true));
-        if pending.is_some() || !same_active {
-            state.invalidate_field_descendants(place.local, &[]);
-            if start == 1 {
-                state
-                    .content_mut(alloc_id)
-                    .values
-                    .retain(|(view_ty, path), _| *view_ty != ty || path.is_empty());
-            }
-        }
-        let mut marker = VmValue::new(state.alloc(alloc_id).base.clone(), ty);
-        marker.source = ValueSource::PendingEnumVariant(target);
-        state.store_value(alloc_id, ty, Vec::new(), marker);
-    }
-    let initialized = match rvalue {
-        Rvalue::Use(Operand::Constant(_), ..) => true,
-        Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..)
-            if source.projection.is_empty() =>
+    location: &crate::vm::memory::FieldLocation<'tcx>,
+) {
+    let count = place
+        .projection
+        .iter()
+        .filter(|p| matches!(p.kind(), ProjectionElem::Downcast(..)))
+        .count();
+    // Earlier selectors came from the pointer borrow and are already active.
+    let selectors = location.variants.iter().rev().take(count).rev();
+    let types = place.iter_projections().filter_map(|(prefix, elem)| {
+        matches!(elem, ProjectionElem::Downcast(..)).then_some(prefix)
+    });
+    for (&(depth, variant), prefix) in selectors.zip(types) {
+        let ty = prefix.ty(state.frame_body(), state.tcx).ty;
+        let Some(target) = state.variant_discriminant_term(ty, variant) else {
+            state.record_unsupported("variant field discriminant");
+            return;
+        };
+        let path = &location.path[..depth];
+        if state
+            .load_value(location.id, location.root, path)
+            .is_some_and(|v| has_variant(v, &target))
         {
-            state
-                .local_value(source.local)
-                .is_some_and(|value| value.facts.init)
+            continue;
         }
-        _ => false,
-    };
-    Some(initialized)
+        let mut marker = VmValue::new(Int::fresh_const("pending_enum"), ty);
+        marker.source = ValueSource::PendingEnumVariant(target);
+        state.store_object_field(location.id, location.root, path, &marker);
+    }
 }
 
 /// The place that an assignment copies, moves, or reborrows.
@@ -318,28 +232,25 @@ pub(crate) fn exec_assign<'tcx>(
 
 fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>) {
     let source_place = assigned_source(rvalue);
-    let uninit_source = source_place
-        .and_then(|source| {
-            state
-                .path_state
-                .current_frame
-                .local_alloc
-                .get(&source.local)
-        })
-        .is_some_and(|id| state.content(*id).facts.may_be_uninit());
-    let inner_uninit_source = source_place
-        .and_then(|source| {
-            state
-                .path_state
-                .current_frame
-                .local_alloc
-                .get(&source.local)
-        })
-        .is_some_and(|id| state.content(*id).facts.inner_uninit);
-    let inner_uninit_aggregate = matches!(rvalue, Rvalue::Aggregate(kind, _)
-        if matches!(kind.as_ref(), AggregateKind::Adt(did, _, _, _, Some(field))
-            if type_ids::is_maybe_uninit_type(*did)
-                && field.as_usize() == 0));
+    let source_facts = source_place
+        .and_then(|source| state.local_alloc_id(source.local))
+        .map(|id| &state.content(id).facts);
+    let uninit_source = source_facts.is_some_and(|facts| facts.may_be_uninit());
+    let inner_uninit_source = source_facts.is_some_and(|facts| facts.inner_uninit);
+    let (inner_uninit_aggregate, initialized_payload) = match rvalue {
+        Rvalue::Aggregate(kind, _)
+            if matches!(kind.as_ref(), AggregateKind::Adt(did, ..)
+            if type_ids::is_maybe_uninit_type(*did)) =>
+        {
+            let payload = state
+                .maybe_uninit_layout(place.ty(state.frame_body(), state.tcx).ty)
+                .filter(|layout| super::rvalue::active_field(kind) == Some(layout.path[0]))
+                .map(|layout| layout.inner);
+            (payload.is_none(), payload)
+        }
+        _ => (false, None),
+    };
+    let initialized = !uninit_source && !inner_uninit_source && !inner_uninit_aggregate;
     let mut source_fields = source_place
         .map(|source| {
             if source.projection.len() == 1
@@ -431,20 +342,23 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
             }
         })
         .unwrap_or_default();
-    // Transmuting a `MaybeUninit<T>` value to `T`, as `assume_init` does,
-    // unwraps it: its fields are one level down in the wrapper. In a generic
-    // callee the types of the cast are type parameters, so the source is
-    // recognized by the type of its value.
+    // Rebase fields from the active union member to the cast destination.
     if let Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, cast_ty) = rvalue
-        && matches!(state.value_of_operand(operand).ty.kind_ref(),
-            TyKind::Adt(def, _) if type_ids::is_maybe_uninit_type(def.did()))
+        && let Some(layout) = state.maybe_uninit_layout(state.value_of_operand(operand).ty)
         && !matches!(cast_ty.kind_ref(),
             TyKind::Adt(def, _) if type_ids::is_maybe_uninit_type(def.did()))
     {
+        let prefix = if *cast_ty == layout.wrapper {
+            &layout.path[..1]
+        } else {
+            &layout.path[..]
+        };
         source_fields = source_fields
             .into_iter()
-            .filter(|(path, _)| path.len() > 1 && path[0] == 0)
-            .map(|(path, value)| (path[1..].to_vec(), value))
+            .filter_map(|(path, value)| {
+                let suffix = path.strip_prefix(prefix)?;
+                (!suffix.is_empty()).then(|| (suffix.to_vec(), value))
+            })
             .collect();
     }
     if place.projection.is_empty() && source_place.is_none_or(|source| source.local != place.local)
@@ -478,9 +392,30 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
             ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
         )
     });
-    if indexed_place && let Rvalue::Aggregate(_, operands) = rvalue {
+    let indirect_store = matches!(place.projection.as_ref(), [ProjectionElem::Deref])
+        && match place.ty(state.frame_body(), state.tcx).ty.kind_ref() {
+            TyKind::Tuple(..) => true,
+            TyKind::Adt(def, _) => def.is_struct(),
+            _ => false,
+        };
+    if indirect_store && let Rvalue::Use(Operand::Constant(c), ..) = rvalue {
+        state.visit_const_fields(Vec::new(), &c.const_, |_, path, field| {
+            source_fields.push((path, field))
+        });
+    }
+    if (indexed_place || indirect_store)
+        && let Rvalue::Aggregate(kind, operands) = rvalue
+    {
         for (index, operand) in operands.iter().enumerate() {
+            let index = super::rvalue::active_field(kind).unwrap_or(index);
             source_fields.push((vec![index], state.value_of_operand(operand)));
+            if let Operand::Constant(c) = operand
+                && !c.const_.ty().is_primitive()
+            {
+                state.visit_const_fields(vec![index], &c.const_, |_, path, field| {
+                    source_fields.push((path, field))
+                });
+            }
             if let Some(source) = operand.place()
                 && source.projection.is_empty()
             {
@@ -492,6 +427,21 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                     }
                 }
             }
+        }
+    }
+    if initialized && let [ProjectionElem::Deref, fields @ ..] = &place.projection[..]
+        && let Some(pointer) = state.local_value(place.local).cloned()
+        && let Some(layout) = mir_utils::pointee_ty(pointer.ty)
+            .and_then(|ty| state.maybe_uninit_layout(ty))
+        && let Some(suffix) = layout.path.get(fields.len()..)
+        && fields.iter().zip(layout.path).all(|(proj, expected)| {
+            matches!(proj, ProjectionElem::Field(index, _) if index.as_usize() == expected)
+        })
+    {
+        if suffix.is_empty() || source_fields.iter().any(|(path, value)| {
+            path == suffix && value.ty == layout.inner && value.facts.init
+        }) {
+            state.mark_payload_write(&pointer, layout.inner);
         }
     }
     let mut value = eval_rvalue(state, place, rvalue);
@@ -509,12 +459,34 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
         state.record_memory_use(alloc_id, place.local);
     }
 
+    let indirect = matches!(place.projection.first(), Some(ProjectionElem::Deref));
     if !place.projection.is_empty() {
-        state.record_projected_store(place, &value);
+        // Resolve the full address once, including preceding pointer arithmetic.
+        let address = state.address_of_place(place);
+        let provenance = address.as_ref().and_then(|a| a.provenance.as_ref());
+        let indexed = matches!(
+            place.projection.last(),
+            Some(ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. })
+        );
+        if let Some(prov) = provenance {
+            state.record_projected_store(prov, indexed, &value);
+        }
         if !matches!(rvalue, Rvalue::Repeat(..))
             || super::rvalue::symbolic_repeat_target(state, place).is_none()
         {
-            state.record_indexed_store(place, &value);
+            state.record_indexed_store(place, provenance, indexed, &value);
+        }
+        if let Some(pointer) = address
+            && (indirect
+                || indexed_place
+                || matches!(place.projection.last(), Some(ProjectionElem::Field(..))))
+        {
+            let one = state.int(1);
+            if initialized {
+                state.mark_init_write(&pointer, pointer.ty, &one);
+            } else {
+                state.mark_uninit_write(&pointer, pointer.ty, &one);
+            }
         }
     }
     value.facts.init = true;
@@ -530,17 +502,55 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                 TyKind::Array(..) | TyKind::Adt(..) | TyKind::Tuple(..)
             ))
     {
-        if !uninit_source
-            && !inner_uninit_source
-            && !inner_uninit_aggregate
-            && state.write_indexed_maybe_uninit(place, &source_fields)
-        {
+        if initialized && state.write_indexed_maybe_uninit(place, &source_fields) {
             return;
         }
         state.write_projected_value(place, &[], value);
         source_fields.sort_by_key(|(path, _)| path.len());
         for (path, field) in source_fields {
             state.write_projected_value(place, &path, field);
+        }
+        return;
+    }
+
+    let projected = if place
+        .projection
+        .iter()
+        .any(|p| matches!(p.kind(), ProjectionElem::Downcast(..)))
+    {
+        let Some(location) = state.resolve_place(place) else {
+            state.record_unsupported("variant field storage");
+            return;
+        };
+        if location
+            .variants
+            .last()
+            .is_some_and(|(depth, _)| depth + 1 == location.path.len())
+        {
+            value.facts.init = match rvalue {
+                Rvalue::Use(Operand::Constant(_), ..) => true,
+                Rvalue::Use(Operand::Copy(source) | Operand::Move(source), ..) => {
+                    state.value_of_place(source).is_some_and(|v| v.facts.init)
+                }
+                _ => false,
+            };
+        }
+        prepare_variant_path(state, place, &location);
+        Some(location)
+    } else if indirect && matches!(place.projection.last(), Some(ProjectionElem::Field(..))) {
+        state.heap_field_location(place, &value)
+    } else {
+        None
+    };
+    if let Some(mut location) = projected {
+        state.clear_index_bounds(place.local);
+        state.write_location(&location, &value, true);
+        source_fields.sort_by_key(|(path, _)| path.len());
+        let depth = location.path.len();
+        for (path, field) in source_fields {
+            location.path.truncate(depth);
+            location.path.extend(path);
+            state.write_location(&location, &field, true);
         }
         return;
     }
@@ -577,19 +587,25 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
             let indexed = state.content(src).indexed_elements.clone();
             let indexed_modified = state.content(src).indexed_elements_modified;
             let prefix = state.content(src).copied_prefix.clone();
+            let payload = state.initialized_payload_ty(source.local);
             let dest_content = state.content_mut(dest);
+            if payload.is_some() {
+                dest_content.facts.written_pointee_ty = payload;
+            }
             dest_content.byte_array = bytes;
             dest_content.byte_written = written;
             dest_content.indexed_elements = indexed;
             dest_content.indexed_elements_modified = indexed_modified;
             dest_content.copied_prefix = prefix;
         }
-        if !uninit_source
-            && !inner_uninit_source
-            && !inner_uninit_aggregate
+        if initialized
             && let Some(&id) = state.path_state.current_frame.local_alloc.get(&place.local)
         {
-            state.content_mut(id).facts.init = true;
+            let facts = &mut state.content_mut(id).facts;
+            facts.init = true;
+            if initialized_payload.is_some() {
+                facts.written_pointee_ty = initialized_payload;
+            }
         }
         if uninit_source
             && let Some(id) = state.path_state.current_frame.local_alloc.get(&place.local)
@@ -657,9 +673,6 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
             })
             .collect();
         if !field_indices.is_empty() {
-            if let Some(initialized) = prepare_enum_field_write(state, place, rvalue) {
-                value.facts.init = initialized;
-            }
             state.clear_index_bounds(place.local);
             state.set_field_value(place.local, field_indices.clone(), value);
             for (path, field) in source_fields {
@@ -679,15 +692,6 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
         // pointer variable.
         let mut proj = place.projection.iter();
         if matches!(proj.next().map(|p| p.kind()), Some(ProjectionElem::Deref)) {
-            if let Some(pointer) = state.address_of_place(place) {
-                let value_ty = place.ty(state.frame_body(), state.tcx).ty;
-                let one = state.int(1);
-                if uninit_source || inner_uninit_source || inner_uninit_aggregate {
-                    state.mark_uninit_write(&pointer, value_ty, &one);
-                } else if value.facts.init {
-                    state.mark_init_write(&pointer, value_ty, &one);
-                }
-            }
             let field_indices: Vec<usize> = proj
                 .filter_map(|p| match p.kind() {
                     ProjectionElem::Field(idx, _) => Some(idx.as_usize()),
@@ -707,8 +711,29 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                                 | AllocKind::Allocator { .. }
                         ) && state.alloc(id).element_ty.as_ty() == Some(state.tcx.types.u8)
                     });
+                    if indirect_store
+                        && state.write_integer_fields(
+                            &pointed,
+                            written_ty,
+                            &source_fields,
+                            initialized,
+                        )
+                    {
+                        return;
+                    }
                     let wrote_object = state.write_through_pointer(&pointed, Vec::new(), value);
+                    let enum_target = pointed.provenance.as_ref().filter(|prov| {
+                        wrote_object
+                            && written_ty.is_enum()
+                            && prov.offset.simplify().as_u64() == Some(0)
+                            && state.alloc(prov.alloc_id).element_ty.as_ty() == Some(written_ty)
+                            && matches!(state.alloc(prov.alloc_id).kind, AllocKind::Object)
+                    });
                     for (path, field) in source_fields {
+                        if let Some(prov) = enum_target {
+                            state.store_object_field(prov.alloc_id, written_ty, &path, &field);
+                            continue;
+                        }
                         state.write_through_pointer(&pointed, path.clone(), field.clone());
                         if wrote_object && let Some(id) = byte_buffer {
                             state.store_value(id, written_ty, path, field);
@@ -731,14 +756,6 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                 }
                 return;
             } else {
-                let enum_field = place.projection.len() == 3
-                    && matches!(place.projection[1].kind(), ProjectionElem::Downcast(..))
-                    && matches!(place.projection[2].kind(), ProjectionElem::Field(..));
-                if enum_field {
-                    if let Some(initialized) = prepare_enum_field_write(state, place, rvalue) {
-                        value.facts.init = initialized;
-                    }
-                }
                 let has_local_field = state.field_value(place.local, &field_indices).is_some();
                 let pointed = state.local_value(place.local).cloned();
                 let mut writes = vec![(field_indices.clone(), value)];
@@ -748,30 +765,11 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
                     writes.push((full, field));
                 }
                 for (path, field) in writes {
-                    if matches!(
-                        &place.projection[..],
-                        [ProjectionElem::Deref, ProjectionElem::Field(..)]
-                    ) && let Some(pointer) = &pointed
-                        && state.write_heap_field(pointer, &path, &field)
-                    {
-                        continue;
-                    }
                     if has_local_field {
                         state.write_local_path(place.local, path.clone(), field.clone());
                     }
                     if let Some(pointed) = &pointed {
-                        if enum_field
-                            && let Some(provenance) = &pointed.provenance
-                            && provenance.offset.simplify().as_u64() == Some(0)
-                            && let Some(ty) = mir_utils::pointee_ty(pointed.ty)
-                            && state.alloc(provenance.alloc_id).element_ty.as_ty() == Some(ty)
-                        {
-                            state.clear_write_evidence(provenance.alloc_id);
-                            state.store_value(provenance.alloc_id, ty, path.clone(), field.clone());
-                            state.set_field_value(place.local, path, field);
-                        } else {
-                            state.write_through_pointer(pointed, path, field);
-                        }
+                        state.write_through_pointer(pointed, path, field);
                     }
                 }
             }
@@ -781,7 +779,10 @@ fn assign_rvalue<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>, rvalue
 
 pub(crate) fn exec_storage_live<'tcx>(state: &mut VmExecutor<'tcx>, local: Local) {
     // A new lifetime must not revive pointers into the ended allocation.
-    if state.local_alloc_id(local).is_some_and(|id| state.alloc(id).dead) {
+    if state
+        .local_alloc_id(local)
+        .is_some_and(|id| state.alloc(id).dead)
+    {
         state.path_state.current_frame.local_alloc.remove(&local);
     }
     state.ensure_local_allocation(local);
@@ -791,13 +792,7 @@ pub(crate) fn exec_storage_live<'tcx>(state: &mut VmExecutor<'tcx>, local: Local
 }
 
 pub(crate) fn exec_storage_dead<'tcx>(state: &mut VmExecutor<'tcx>, local: Local) {
-    if let Some(alloc_id) = state
-        .path_state
-        .current_frame
-        .local_alloc
-        .get(&local)
-        .copied()
-    {
+    if let Some(alloc_id) = state.local_alloc_id(local) {
         state.alloc_mut(alloc_id).dead = true;
     }
 }
@@ -805,28 +800,31 @@ pub(crate) fn exec_storage_dead<'tcx>(state: &mut VmExecutor<'tcx>, local: Local
 impl<'tcx> VmExecutor<'tcx> {
     /// Record byte-level values when assigning to a place with projections.
     /// This handles patterns like `buf[i] = 0u8` (nul-store) and `arr[i] = val`.
-    fn record_projected_store(&mut self, place: &Place<'tcx>, value: &VmValue<'tcx>) {
-        // Resolve the complete place, including the pointer's existing offset.
-        // Recomputing only field offsets loses preceding pointer arithmetic.
-        let Some(address) = self.address_of_place(place) else {
-            return;
-        };
-        let Some(provenance) = address.provenance else {
-            return;
-        };
-        self.invalidate_dropped_values(&provenance, value.ty, Some(1));
-        let Some(byte_offset) = provenance
-            .offset
-            .simplify()
-            .as_u64()
-            .and_then(|offset| usize::try_from(offset).ok())
-        else {
+    fn record_projected_store(
+        &mut self,
+        provenance: &Provenance,
+        indexed: bool,
+        value: &VmValue<'tcx>,
+    ) {
+        self.invalidate_dropped_values(provenance, value.ty, Some(1));
+        if indexed {
+            self.write_integer_bytes(provenance.alloc_id, &provenance.offset, value);
+        }
+        let Some(byte_offset) = provenance.offset.simplify().as_u64() else {
             return;
         };
         let alloc_id = provenance.alloc_id;
         let value_ty = value.ty;
         if self.known_size_of_ty(value_ty).is_some_and(|size| size > 0) {
-            self.content_mut(alloc_id).facts.init = true;
+            // A partial store cannot establish initialization of its siblings.
+            if byte_offset == 0
+                && self.alloc(alloc_id).element_ty.as_ty() == Some(value_ty)
+                && matches!(self.alloc(alloc_id).kind, AllocKind::Object)
+                && self.alloc(alloc_id).slice_len().is_none()
+                && value.facts.init
+            {
+                self.content_mut(alloc_id).facts.init = true;
+            }
             if byte_offset == 0
                 && self.alloc(alloc_id).element_ty.as_ty().is_some_and(|ty| {
                     matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(def, args)
@@ -842,14 +840,20 @@ impl<'tcx> VmExecutor<'tcx> {
                 rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::U8)
             );
 
-            if is_u8_write {
-                self.record_byte_value(alloc_id, byte_offset, value.z3_term.clone());
+            if !indexed && is_u8_write {
+                self.byte_write(alloc_id, &provenance.offset, &value.z3_term);
             }
         }
     }
 
     /// Track indexed element values skipped by `record_projected_store`.
-    fn record_indexed_store(&mut self, place: &Place<'tcx>, value: &VmValue<'tcx>) {
+    fn record_indexed_store(
+        &mut self,
+        place: &Place<'tcx>,
+        provenance: Option<&Provenance>,
+        indexed: bool,
+        value: &VmValue<'tcx>,
+    ) {
         let index_count = place
             .projection
             .iter()
@@ -869,19 +873,21 @@ impl<'tcx> VmExecutor<'tcx> {
             TyKind::Slice(..)
         );
         let pointer_value = matches!(value.ty.kind(), TyKind::RawPtr(..) | TyKind::Ref(..));
-        if let Some((alloc_id, index)) = self.indexed_element_target(place)
+        let array_ty = place.ty(self.frame_body(), self.tcx).ty;
+        if indexed
+            && let Some((alloc_id, index)) =
+                provenance.and_then(|p| self.indexed_target_at(p, array_ty))
             && (slice_root
                 || index_count > 1
                 || pointer_value
                 || self.content(alloc_id).indexed_elements_modified)
         {
-            self.store_indexed_element(alloc_id, index, value.clone());
+            self.store_resolved_element(alloc_id, index, value.clone());
             if index_count > 1 || pointer_value {
                 return;
             }
         }
-        let mut element_ty = place.ty(self.frame_body(), self.tcx).ty;
-        let array_ty = element_ty;
+        let mut element_ty = array_ty;
         let mut array_depth = 0;
         while let rustc_middle::ty::TyKind::Array(inner, _) = element_ty.kind_ref() {
             element_ty = *inner;
@@ -898,8 +904,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     | rustc_middle::ty::TyKind::Char
                     | rustc_middle::ty::TyKind::Float(..)
             )
-            && let Some(address) = self.address_of_place(place)
-            && let Some(provenance) = address.provenance
+            && let Some(provenance) = provenance
         {
             if let Some(element_size) = self.known_size_of_ty(element_ty).filter(|size| *size != 0)
             {
@@ -908,19 +913,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let start = offset.div(&self.int(element_size));
                 let count = self.size_sym(array_ty).div(self.int(element_size));
                 let end = Int::add(&[&start, &count]);
-                let retained = self
-                    .content(alloc_id)
-                    .indexed_elements
-                    .iter()
-                    .filter(|(index, _)| {
-                        let distinct = Bool::or(&[&index.lt(&start), &index.ge(&end)]);
-                        self.path_implies(&distinct)
-                    })
-                    .cloned()
-                    .collect();
-                let content = self.content_mut(alloc_id);
-                content.indexed_elements = retained;
-                content.indexed_elements_modified = true;
+                self.invalidate_element_range(alloc_id, &start, &end);
                 return;
             }
         }
@@ -936,13 +929,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .and_then(|v| v.z3_term.simplify().as_u64())
                 .and_then(|v| usize::try_from(v).ok());
             if let Some(index) = index {
-                if let Some(alloc_id) = self
-                    .path_state
-                    .current_frame
-                    .local_alloc
-                    .get(&place.local)
-                    .copied()
-                {
+                if let Some(alloc_id) = self.local_alloc_id(place.local) {
                     self.content_mut(alloc_id)
                         .values
                         .retain(|(ty, path), _| *ty != array_ty || path.first() != Some(&index));
@@ -986,45 +973,13 @@ impl<'tcx> VmExecutor<'tcx> {
                     }
                 } else {
                     self.path_state.diagnostics.mark_unsupported();
-                    if let Some(alloc_id) = self
-                        .path_state
-                        .current_frame
-                        .local_alloc
-                        .get(&place.local)
-                        .copied()
-                    {
+                    if let Some(alloc_id) = self.local_alloc_id(place.local) {
                         self.content_mut(alloc_id)
                             .values
                             .retain(|(ty, path), _| *ty != array_ty || path.is_empty());
                     }
                 }
             }
-        }
-        let is_u8 = matches!(
-            value.ty.kind(),
-            rustc_middle::ty::TyKind::Uint(rustc_middle::ty::UintTy::U8)
-        );
-        if !is_u8 {
-            return;
-        }
-        let has_index_with_concrete = place.projection.iter().any(|p| {
-            if let rustc_middle::mir::ProjectionElem::Index(local) = p {
-                self.local_value(local)
-                    .and_then(|v| v.z3_term.simplify().as_u64())
-                    .is_some()
-            } else {
-                false
-            }
-        });
-        if !has_index_with_concrete {
-            return;
-        }
-        if let Some(addr) = self.address_of_place(place)
-            && let Some(ref prov) = addr.provenance
-        {
-            let alloc_id = prov.alloc_id;
-            self.content_mut(alloc_id).facts.init = true;
-            self.byte_write(alloc_id, &prov.offset, &value.z3_term);
         }
     }
 }

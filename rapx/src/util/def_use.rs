@@ -100,7 +100,7 @@ impl PlaceKey {
 #[derive(Clone, Debug, Default)]
 pub struct RelevantPlaces {
     pub places: FxHashSet<PlaceKey>,
-    pub enum_payload_writes: FxHashSet<(rustc_hir::def_id::DefId, Local, usize)>,
+    pub enum_payload_writes: FxHashSet<(rustc_hir::def_id::DefId, PlaceKey, usize)>,
     pub locals: FxHashSet<Local>,
     pub saturated: FxHashSet<PlaceKey>,
     pub just_added: FxHashSet<PlaceKey>,

@@ -71,6 +71,20 @@ pub(crate) fn eval_ref<'tcx>(
     place: &Place<'tcx>,
 ) -> VmValue<'tcx> {
     let dest_ty = dest_place.ty(state.frame_body(), state.tcx).ty;
+    let projection = mir_utils::field_projection(place);
+    // A match guard reads the same scalar as the subsequent arm, even
+    // when two variants use identical field offsets.
+    let borrowed_integer = match dest_ty.kind_ref() {
+        TyKind::Ref(_, ty, rustc_hir::Mutability::Not)
+            if ty.is_integral() && projection.as_ref().is_some_and(|p| !p.variants.is_empty()) =>
+        {
+            state
+                .value_of_place(place)
+                .filter(|v| v.ty == *ty)
+                .map(|v| ValueSource::BorrowedInteger(v.z3_term))
+        }
+        _ => None,
+    };
     if let Some(addr) = state.address_of_place(place) {
         if place
             .projection
@@ -184,12 +198,7 @@ pub(crate) fn eval_ref<'tcx>(
                     if fields.is_empty() {
                         if has_deref {
                             match state.local_value(place.local).map(|value| &value.source) {
-                                Some(ValueSource::FieldBorrow { base, fields }) => {
-                                    ValueSource::FieldBorrow {
-                                        base: *base,
-                                        fields: fields.clone(),
-                                    }
-                                }
+                                Some(source @ ValueSource::FieldBorrow { .. }) => source.clone(),
                                 _ => ValueSource::None,
                             }
                         } else {
@@ -199,6 +208,7 @@ pub(crate) fn eval_ref<'tcx>(
                         ValueSource::FieldBorrow {
                             base: place.local,
                             fields,
+                            variants: projection.map(|p| p.variants).unwrap_or_default(),
                         }
                     }
                 }
@@ -211,6 +221,9 @@ pub(crate) fn eval_ref<'tcx>(
             && let Some(discriminant) = value.discriminant()
         {
             val.source = ValueSource::BorrowedDiscriminant(discriminant.clone());
+        }
+        if let Some(source) = borrowed_integer {
+            val.source = source;
         }
         let len = state.len_from_value(&val);
         state.restrict_shared_writes(dest_ty, &val.z3_term, len, &mut val.facts);
@@ -225,25 +238,7 @@ pub(crate) fn eval_ref<'tcx>(
             ..Default::default()
         };
         state.restrict_shared_writes(dest_ty, &term, None, &mut facts);
-        // MIR match guards borrow a downcast payload before the arm reads it.
-        // An opaque variant offset does not make that shared integer change.
-        let source = match dest_ty.kind_ref() {
-            TyKind::Ref(_, ty, rustc_hir::Mutability::Not)
-                if ty.is_integral()
-                    && place
-                        .projection
-                        .iter()
-                        .any(|p| matches!(p, ProjectionElem::Downcast(..))) =>
-            {
-                state
-                    .value_of_place(place)
-                    .filter(|value| value.ty == *ty)
-                    .map_or(ValueSource::None, |value| {
-                        ValueSource::BorrowedInteger(value.z3_term)
-                    })
-            }
-            _ => ValueSource::None,
-        };
+        let source = borrowed_integer.unwrap_or(ValueSource::None);
         VmValue {
             z3_term: term,
             ty: dest_ty,
@@ -366,16 +361,13 @@ pub(crate) fn eval_binary_op<'tcx>(
     ) {
         // Checked MIR arithmetic returns a machine result and a separate flag.
         // Neither field carries the operands' pointer or comparison metadata.
-        if let TyKind::Tuple(fields) = dest_ty.kind()
-            && fields.len() == 2
-            && fields[0] == lhs.ty
-            && fields[0] == rhs.ty
-            && fields[1] == state.tcx.types.bool
+        if lhs.ty == rhs.ty
+            && crate::vm::layout::overflow_pair(dest_ty, lhs.ty)
             && dest_place.projection.is_empty()
-            && let Some(layout) = state.integer_layout(fields[0])
+            && let Some(layout) = state.integer_layout(lhs.ty)
         {
             let result = binop_with_overflow(layout, op, &lhs.z3_term, &rhs.z3_term);
-            let mut value = VmValue::new(result.value, fields[0]);
+            let mut value = VmValue::new(result.value, lhs.ty);
             value.facts.init = true;
             if matches!(op, BinOp::AddWithOverflow | BinOp::SubWithOverflow)
                 && !matches!(&rhs.source, ValueSource::ExposedAddress { .. })
@@ -384,8 +376,10 @@ pub(crate) fn eval_binary_op<'tcx>(
                 value.source = lhs.source.clone();
             }
             state.set_field_value(dest_place.local, vec![0], value);
-            let mut overflow =
-                VmValue::new(result.overflow.ite(&state.int(1), &state.int(0)), fields[1]);
+            let mut overflow = VmValue::new(
+                result.overflow.ite(&state.int(1), &state.int(0)),
+                state.tcx.types.bool,
+            );
             overflow.facts.init = true;
             state.set_field_value(dest_place.local, vec![1], overflow);
             // Like ordinary tuples, the aggregate has a placeholder term;
@@ -636,19 +630,22 @@ pub(crate) fn eval_cast<'tcx>(
     let src_ty = src_val.ty;
     if matches!(kind, CastKind::Transmute)
         && src_ty.is_integral()
-        && let TyKind::Adt(option, args) = cast_ty.kind()
-        && crate::def_ids::diagnostic_api::is_option(state.tcx, option.did())
-        && let TyKind::Adt(nonzero, inner) = args.type_at(0).kind()
+        && let Some(option) = state.option_layout(cast_ty)
+        && let TyKind::Adt(nonzero, inner) = option.payload.kind()
         && crate::def_ids::diagnostic_api::is_nonzero(state.tcx, nonzero.did())
         && inner.type_at(0) == src_ty
     {
         // The standard Option<NonZero<T>> niche encodes None as zero and
         // stores the original integer unchanged on the Some branch.
         let zero = state.int(0);
-        let discriminant = src_val.z3_term.eq(&zero).ite(&zero, &state.int(1));
+        let discriminant = src_val.z3_term.eq(&zero).ite(&option.none, &option.some);
         let mut value = VmValue::new(src_val.z3_term, cast_ty);
         value.facts.init = src_val.facts.init;
-        value.source = ValueSource::NonZeroOption(discriminant);
+        value.source = ValueSource::NonZeroOption {
+            discriminant,
+            variant: option.variant,
+            field: option.field,
+        };
         return value;
     }
     // A const/mut cast with the same MIR pointee preserves the caller's
@@ -831,6 +828,13 @@ pub(crate) fn eval_cast<'tcx>(
     }
 }
 
+pub(super) fn active_field(kind: &AggregateKind<'_>) -> Option<usize> {
+    match kind {
+        AggregateKind::Adt(_, _, _, _, Some(field)) => Some(field.as_usize()),
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_aggregate<'tcx>(
     state: &mut VmExecutor<'tcx>,
     dest_place: &Place<'tcx>,
@@ -889,51 +893,13 @@ pub(crate) fn eval_aggregate<'tcx>(
         return VmValue::new(Int::fresh_const("aggregate"), dest_ty);
     }
 
-    // Preserve the operand's value and provenance when constructing a
-    // transparent ADT from one field, including NonNull and MaybeUninit.
-    if operands.len() == 1
-        && matches!(dest_ty.kind(), TyKind::Adt(adt, _) if adt.repr().transparent())
-    {
-        let operand = operands.iter().next().unwrap();
-        let field_val = state.value_of_operand(operand);
-        let dest_local = dest_place.local;
-        state.set_field_value(dest_local, vec![0], field_val.clone());
-        if let Some(source) = operand.place()
-            && source.projection.is_empty()
-        {
-            let nested = state
-                .field_paths(source.local)
-                .into_iter()
-                .filter_map(|path| {
-                    state
-                        .field_value(source.local, &path)
-                        .cloned()
-                        .map(|value| (path, value))
-                })
-                .collect::<Vec<_>>();
-            for (path, value) in nested {
-                let mut dest_path = vec![0];
-                dest_path.extend(path);
-                state.set_field_value(dest_local, dest_path, value);
-            }
-        }
-        if let Some(alloc_id) = state
-            .path_state
-            .current_frame
-            .local_alloc
-            .get(&dest_local)
-            .copied()
-        {
-            state.content_mut(alloc_id).facts.init = true;
-        }
-        return VmValue {
-            z3_term: field_val.z3_term,
-            ty: dest_ty,
-            provenance: field_val.provenance,
-            facts: field_val.facts,
-            source: ValueSource::None,
-        };
-    }
+    // A union operand is numbered by its active MIR field. For structs,
+    // the non-ZST field of a transparent wrapper need not be the first.
+    let active = active_field(kind);
+    let transparent = active
+        .or_else(|| state.transparent_field(dest_ty).map(|(i, _)| i))
+        .filter(|_| matches!(dest_ty.kind(), TyKind::Adt(def, _) if def.repr().transparent()));
+    let mut wrapped = None;
     let term = Int::fresh_const("aggregate");
     let dest_local = dest_place.local;
     let dest_prefix = if dest_place.projection.iter().all(|projection| {
@@ -967,6 +933,7 @@ pub(crate) fn eval_aggregate<'tcx>(
     let field_types = state.aggregate_field_tys(dest_ty);
     let is_byte_array = mir_utils::is_u8_array_or_slice(dest_ty);
     for (i, operand) in operands.iter().enumerate() {
+        let i = active.unwrap_or(i);
         let mut field_val = state.value_of_operand(operand);
         let field_ty_opt = match dest_ty.kind_ref() {
             TyKind::Array(elem, _) => Some(*elem),
@@ -979,6 +946,9 @@ pub(crate) fn eval_aggregate<'tcx>(
                 field_val.facts.in_bounds = true;
                 field_val.ty = field_ty;
             }
+        }
+        if transparent == Some(i) {
+            wrapped = Some(field_val.clone());
         }
         let field_term = field_val.z3_term.clone();
         let mut field_path = dest_prefix.clone();
@@ -1030,6 +1000,11 @@ pub(crate) fn eval_aggregate<'tcx>(
                 state.byte_write(alloc_id, &(&offset + state.int(byte)), &value);
             }
         }
+    }
+    if let Some(mut value) = wrapped {
+        value.ty = dest_ty;
+        value.source = ValueSource::None;
+        return value;
     }
     // Fat-pointer construction (inlined `from_raw_parts` /
     // `slice_from_raw_parts_mut`): the result's address and provenance are those
@@ -1104,9 +1079,8 @@ pub(crate) fn eval_discriminant<'tcx>(
     // `Some` iff the iterator was non-empty), reuse that term so
     // `switchInt(discriminant)` branches stay tied to the real condition instead
     // of a fresh unconstrained symbol.
-    let place_val = state
-        .value_of_place(place)
-        .or_else(|| state.local_value(place.local).cloned());
+    // An unresolved nested enum cannot inherit its parent's tag.
+    let place_val = state.value_of_place(place);
     let borrowed = match &place.projection[..] {
         [ProjectionElem::Deref] => state
             .local_value(place.local)
@@ -1128,7 +1102,7 @@ pub(crate) fn eval_discriminant<'tcx>(
     // discriminant term to the ADT value so that SwitchInt constraints propagate
     // to the stored value.
     if let Some(ref pv) = place_val
-        && !matches!(pv.source, ValueSource::KnownDiscriminant(_))
+        && pv.discriminant().is_none()
         && let rustc_middle::ty::TyKind::Adt(adt_def, _) = pv.ty.kind()
         && type_ids::is_std_ordering(adt_def.did())
         && adt_def.is_enum()

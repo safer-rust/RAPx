@@ -225,25 +225,11 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let alloc_id = val.provenance_alloc_id()?;
-        let field_index = |name| super::layout::field_index(&adt_def, name);
+        let (start_index, end_index) = super::layout::index_range_fields(&adt_def)?;
         let values = &self.content(alloc_id).values;
-        let start = values
-            .get(&(val.ty, vec![field_index("start")?]))?
-            .z3_term
-            .clone();
-        let end = values
-            .get(&(val.ty, vec![field_index("end")?]))?
-            .z3_term
-            .clone();
+        let start = values.get(&(val.ty, vec![start_index]))?.z3_term.clone();
+        let end = values.get(&(val.ty, vec![end_index]))?.z3_term.clone();
         Some(Int::sub(&[&end, &start]))
-    }
-
-    fn vec_len_field(ty: Ty<'tcx>) -> Option<usize> {
-        let adt = ty.ty_adt_def()?;
-        if !type_ids::is_std_vec(adt.did()) {
-            return None;
-        }
-        super::layout::field_index(&adt, "len")
     }
 
     /// Only a recognized header or slice pointer can supply length metadata.
@@ -473,23 +459,11 @@ impl<'tcx> VmExecutor<'tcx> {
             let mut path = path.to_vec();
             path.push(i);
             let field = self.field_value(local, &path)?;
-            let tag = field.discriminant()?;
-            let TyKind::Adt(adt, _) = field.ty.kind() else {
-                return None;
-            };
-            let variant = |name: &str| {
-                let (id, _) = adt
-                    .variants()
-                    .iter_enumerated()
-                    .find(|(_, v)| v.name.as_str() == name)?;
-                Some(tag.eq(self.variant_discriminant_term(field.ty, id)?))
-            };
-            let included = variant("Included")?;
-            let excluded = variant("Excluded")?;
+            let (included, excluded, unbounded) = self.bound_variants(field)?;
             path.push(0);
             let value = match self.field_value(local, &path) {
                 Some(v) => v.z3_term.clone(),
-                None if self.path_implies(&variant("Unbounded")?) => self.int(0),
+                None if self.path_implies(&unbounded) => self.int(0),
                 None => return None,
             };
             Some(slice::SliceBound {

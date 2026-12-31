@@ -90,8 +90,7 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
             d.ty == ty
                 || d.ty == tcx.types.bool
                 || d.ty.is_never()
-                || matches!(d.ty.kind(), TyKind::Tuple(fields)
-                if fields.len() == 2 && fields[0] == ty && fields[1] == tcx.types.bool)
+                || super::layout::overflow_pair(d.ty, ty)
         })
         .then_some(body)
 }

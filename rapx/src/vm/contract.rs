@@ -32,8 +32,9 @@ use crate::{
         type_invariants::get_type_invariants_from_json,
     },
     def_ids::{lang_api, type_ids},
-    limit::{ARRAY_LENGTH_LIMIT, MAX_FIELD_DEPTH},
+    limit::ARRAY_LENGTH_LIMIT,
     util::mir_utils,
+    vm::layout::FieldVisit,
     vm::{
         ByteOrder,
         liveness::fn_arg_ty,
@@ -1303,7 +1304,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let inner_ty = self.owner_header_ty(owner_ty)?;
         let inner_adt = inner_ty.ty_adt_def()?;
-        let strong_field = super::layout::field_index(&inner_adt, "strong")?;
+        let strong_field = super::layout::strong_field(&inner_adt)?;
         let mut count_path = vec![strong_field];
         if is_rc {
             // Rc materializes the scalar inside transparent wrappers. Arc
@@ -1405,9 +1406,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     .or_insert_with(|| self.container_ptr_field(field));
                 path.extend_from_slice(suffix.as_ref()?);
                 paths.push(path);
-                return Some(false);
+                return Some(FieldVisit::Match);
             }
-            Some(true)
+            Some(FieldVisit::Descend)
         })?;
         Some(paths)
     }
@@ -1507,6 +1508,9 @@ impl<'tcx> VmExecutor<'tcx> {
                         .field_value(local, &fields)
                         .cloned()
                         .or_else(|| container.nonzero_payload(*variant_index, *field_index))
+                        .or_else(|| {
+                            container.input_payload(self.tcx, Some(*variant_index), *field_index)
+                        })
                         .or_else(|| {
                             (*field_index == 0)
                                 .then(|| {
@@ -1709,41 +1713,37 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Establish the invariants of owned fields in a by-value input parameter.
     pub(crate) fn assert_nested_input_invariants(&mut self, local: Local, ty: Ty<'tcx>) {
-        self.assert_owned_field_invariants(local, ty, &mut Vec::new());
-    }
-
-    fn assert_owned_field_invariants(
-        &mut self,
-        local: Local,
-        ty: Ty<'tcx>,
-        fields: &mut Vec<usize>,
-    ) {
-        let TyKind::Adt(adt, args) = ty.kind() else {
-            return;
-        };
-        if fields.len() >= MAX_FIELD_DEPTH
-            || !adt.is_struct()
-            || lang_api::is_maybe_dangling_wrapper(self.tcx, adt.did())
-        {
-            return;
-        }
-        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
-            let field_ty = mir_utils::field_ty(self.tcx, field, args);
-            if !matches!(field_ty.kind(), TyKind::Adt(inner, _) if inner.is_struct()) {
-                continue;
+        let mut facts = Vec::new();
+        // Partial traversal only omits assumptions. Never descend through
+        // wrappers whose contents may already be dangling.
+        let _ = self.visit_aggregate_fields(ty, |field, path| {
+            let TyKind::Adt(adt, _) = field.kind() else {
+                return Some(FieldVisit::Skip);
+            };
+            if !adt.is_struct() {
+                return Some(FieldVisit::Skip);
             }
-            fields.push(index);
-            let invariants = get_type_invariants_from_json(
-                self.tcx,
-                field_ty,
-                PlaceBase::Local(local.as_usize()),
-            );
-            if invariants.is_empty() {
-                self.assert_owned_field_invariants(local, field_ty, fields);
-            } else {
-                self.assert_invariants_on_local_at(local, fields, invariants);
+            if !path.is_empty() {
+                let invariants = get_type_invariants_from_json(
+                    self.tcx,
+                    field,
+                    PlaceBase::Local(local.as_usize()),
+                );
+                if !invariants.is_empty() {
+                    facts.push((path.to_vec(), invariants));
+                    return Some(FieldVisit::Match);
+                }
             }
-            fields.pop();
+            Some(
+                if lang_api::is_maybe_dangling_wrapper(self.tcx, adt.did()) {
+                    FieldVisit::Skip
+                } else {
+                    FieldVisit::Descend
+                },
+            )
+        });
+        for (path, invariants) in facts {
+            self.assert_invariants_on_local_at(local, &path, invariants);
         }
     }
 
@@ -1772,23 +1772,22 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Whether this struct or one of its fields declares an initialized prefix.
-    pub(crate) fn contains_bounded_init_invariants(&self, ty: Ty<'tcx>, depth: usize) -> bool {
-        if depth >= MAX_FIELD_DEPTH {
-            return false;
-        }
-        if !self.bounded_init_invariants(ty).is_empty() {
-            return true;
-        }
-        let TyKind::Adt(adt, args) = ty.kind() else {
-            return false;
-        };
-        adt.is_struct()
-            && adt.non_enum_variant().fields.iter().any(|field| {
-                self.contains_bounded_init_invariants(
-                    mir_utils::field_ty(self.tcx, field, args),
-                    depth + 1,
-                )
-            })
+    pub(super) fn contains_bounded_init_invariants(&self, ty: Ty<'tcx>) -> bool {
+        let mut found = false;
+        let _ = self.visit_aggregate_fields(ty, |field, _| {
+            if !self.bounded_init_invariants(field).is_empty() {
+                found = true;
+                return None;
+            }
+            Some(
+                if matches!(field.kind(), TyKind::Adt(adt, _) if adt.is_struct()) {
+                    FieldVisit::Descend
+                } else {
+                    FieldVisit::Skip
+                },
+            )
+        });
+        found
     }
 
     pub(crate) fn assert_nested_bounded_init_invariants_for_value(
@@ -1796,7 +1795,29 @@ impl<'tcx> VmExecutor<'tcx> {
         local: Local,
         ty: Ty<'tcx>,
     ) {
-        self.assert_nested_bounded_init_invariants(local, ty, &mut Vec::new());
+        let mut facts = Vec::new();
+        let _ = self.visit_aggregate_fields(ty, |field, path| {
+            let nested = matches!(field.kind(), TyKind::Adt(adt, _) if adt.is_struct());
+            if !path.is_empty() {
+                let invariants = self.bounded_init_invariants(field);
+                if !invariants.is_empty() {
+                    facts.push((path.to_vec(), invariants));
+                    return Some(if nested {
+                        FieldVisit::MatchAndDescend
+                    } else {
+                        FieldVisit::Match
+                    });
+                }
+            }
+            Some(if nested {
+                FieldVisit::Descend
+            } else {
+                FieldVisit::Skip
+            })
+        });
+        for (path, invariants) in facts {
+            self.assert_invariants_on_local_at(local, &path, invariants);
+        }
     }
 
     /// The type of `local`, with the lifetimes of the signature if it is a
@@ -1840,33 +1861,6 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             rebind_property_place_at(&mut invariant, destination, fields);
             self.assert_contract_fact(&invariant);
-        }
-    }
-
-    fn assert_nested_bounded_init_invariants(
-        &mut self,
-        local: Local,
-        ty: Ty<'tcx>,
-        fields: &mut Vec<usize>,
-    ) {
-        if fields.len() >= MAX_FIELD_DEPTH {
-            return;
-        }
-        let TyKind::Adt(adt, args) = ty.kind() else {
-            return;
-        };
-        if !adt.is_struct() {
-            return;
-        }
-        for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
-            let field_ty = mir_utils::field_ty(self.tcx, field, args);
-            fields.push(index);
-            let invariants = self.bounded_init_invariants(field_ty);
-            if !invariants.is_empty() {
-                self.assert_invariants_on_local_at(local, fields, invariants);
-            }
-            self.assert_nested_bounded_init_invariants(local, field_ty, fields);
-            fields.pop();
         }
     }
 

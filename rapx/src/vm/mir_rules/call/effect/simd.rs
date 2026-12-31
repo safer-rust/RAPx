@@ -9,6 +9,23 @@ impl<'tcx> VmExecutor<'tcx> {
         caller_arg_locals: &[Option<Local>],
         dest: Local,
     ) {
+        let mask_is_zero = |mask_arg: usize| {
+            caller_arg_locals
+                .get(mask_arg)
+                .copied()
+                .flatten()
+                .zip(
+                    args.get(mask_arg)
+                        .and_then(|value| self.simd_lane_type(value.ty)),
+                )
+                .is_some_and(|(local, (_, len))| {
+                    (0..len).all(|lane| {
+                        self.simd_lane(local, lane)
+                            .and_then(|value| value.z3_term.simplify().as_u64())
+                            == Some(0)
+                    })
+                })
+        };
         match effect {
             CallEffect::SimdCompare {
                 lhs_arg,
@@ -46,8 +63,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 let lanes: Option<Vec<_>> = (0..len)
                     .map(|index| {
-                        let left = self.field_value(lhs_local, &[0, index])?.z3_term.clone();
-                        let right = self.field_value(rhs_local, &[0, index])?.z3_term.clone();
+                        let left = self.simd_lane(lhs_local, index)?.z3_term.clone();
+                        let right = self.simd_lane(rhs_local, index)?.z3_term.clone();
                         let condition = match op {
                             SimdCmpOp::Eq => left.eq(&right),
                             SimdCmpOp::Ne => left.eq(&right).not(),
@@ -74,7 +91,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 for (index, condition) in lanes.into_iter().enumerate() {
                     let mut value = VmValue::new(condition.ite(&true_value, &self.int(0)), elem_ty);
                     value.facts.init = true;
-                    self.set_field_value(dest, vec![0, index], value);
+                    self.set_simd_lane(dest, index, value);
                 }
             }
             CallEffect::SimdArithmetic {
@@ -108,8 +125,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 let lanes: Option<Vec<_>> = (0..len)
                     .map(|index| {
-                        let left = self.field_value(lhs_local, &[0, index])?.z3_term.clone();
-                        let right = self.field_value(rhs_local, &[0, index])?.z3_term.clone();
+                        let left = self.simd_lane(lhs_local, index)?.z3_term.clone();
+                        let right = self.simd_lane(rhs_local, index)?.z3_term.clone();
                         let raw = match op {
                             SimdArithOp::Add | SimdArithOp::SaturatingAdd => {
                                 Int::add(&[&left, &right])
@@ -144,7 +161,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 for (index, term) in lanes.into_iter().enumerate() {
                     let mut value = VmValue::new(term, elem_ty);
                     value.facts.init = true;
-                    self.set_field_value(dest, vec![0, index], value);
+                    self.set_simd_lane(dest, index, value);
                 }
             }
             CallEffect::SimdReduce {
@@ -181,7 +198,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 };
                 let lanes: Option<Vec<_>> = (0..len)
                     .map(|index| {
-                        self.field_value(local, &[0, index])
+                        self.simd_lane(local, index)
                             .map(|value| value.z3_term.clone())
                     })
                     .collect();
@@ -242,7 +259,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 for index in 0..len {
                     let mut value = input.clone();
                     value.ty = elem_ty;
-                    self.set_field_value(dest, vec![0, index], value);
+                    self.set_simd_lane(dest, index, value);
                 }
             }
             CallEffect::SimdExtract {
@@ -269,7 +286,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.set_opaque_return(dest);
                     return;
                 }
-                if let Some(mut value) = self.field_value(local, &[0, index as usize]).cloned() {
+                if let Some(mut value) = self.simd_lane(local, index as usize).cloned() {
                     value.ty = self.frame_body().local_decls[dest].ty;
                     self.set_local(dest, value);
                 } else {
@@ -311,7 +328,7 @@ impl<'tcx> VmExecutor<'tcx> {
                             value.ty = elem_ty;
                             Some(value)
                         } else {
-                            self.field_value(local, &[0, lane]).cloned()
+                            self.simd_lane(local, lane).cloned()
                         }
                     })
                     .collect();
@@ -320,26 +337,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     return;
                 };
                 for (lane, value) in lanes.into_iter().enumerate() {
-                    self.set_field_value(dest, vec![0, lane], value);
+                    self.set_simd_lane(dest, lane, value);
                 }
             }
             CallEffect::SimdHavocMemory { mask_arg, .. } => {
-                let mask_is_zero = caller_arg_locals
-                    .get(*mask_arg)
-                    .copied()
-                    .flatten()
-                    .zip(
-                        args.get(*mask_arg)
-                            .and_then(|value| self.simd_lane_type(value.ty)),
-                    )
-                    .is_some_and(|(local, (_, len))| {
-                        (0..len).all(|lane| {
-                            self.field_value(local, &[0, lane])
-                                .and_then(|value| value.z3_term.simplify().as_u64())
-                                == Some(0)
-                        })
-                    });
-                if !mask_is_zero {
+                if !mask_is_zero(*mask_arg) {
                     for index in 0..self.path_state.mem_units.len() {
                         self.forget_memory_values(AllocId(index));
                     }
@@ -349,22 +351,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 mask_arg,
                 fallback_arg,
             } => {
-                let mask_is_zero = caller_arg_locals
-                    .get(*mask_arg)
-                    .copied()
-                    .flatten()
-                    .zip(
-                        args.get(*mask_arg)
-                            .and_then(|value| self.simd_lane_type(value.ty)),
-                    )
-                    .is_some_and(|(local, (_, len))| {
-                        (0..len).all(|lane| {
-                            self.field_value(local, &[0, lane])
-                                .and_then(|value| value.z3_term.simplify().as_u64())
-                                == Some(0)
-                        })
-                    });
-                let copied = mask_is_zero
+                let copied = mask_is_zero(*mask_arg)
                     && caller_arg_locals
                         .get(*fallback_arg)
                         .copied()
@@ -386,19 +373,18 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.set_opaque_return(dest);
                     return;
                 };
+                let dest_ty = self.frame_body().local_decls[dest].ty;
                 if len == 0
-                    || len > 64
-                    || !matches!(
-                        self.frame_body().local_decls[dest].ty.kind(),
-                        TyKind::Uint(_)
-                    )
+                    || !self
+                        .integer_layout(dest_ty)
+                        .is_some_and(|layout| !layout.signed && len <= usize::from(layout.bits))
                 {
                     self.set_opaque_return(dest);
                     return;
                 }
                 let lanes: Option<Vec<_>> = (0..len)
                     .map(|index| {
-                        self.field_value(local, &[0, index])
+                        self.simd_lane(local, index)
                             .map(|value| value.z3_term.clone())
                     })
                     .collect();
@@ -413,13 +399,12 @@ impl<'tcx> VmExecutor<'tcx> {
                     } else {
                         len - 1 - index
                     };
-                    let weight = self.int(1_u64 << bit);
+                    let weight = crate::vm::u128_term(1_u128 << bit);
                     mask = Int::add(&[
                         &mask,
                         &lane.eq(&self.int(0)).not().ite(&weight, &self.int(0)),
                     ]);
                 }
-                let dest_ty = self.frame_body().local_decls[dest].ty;
                 self.set_local(dest, VmValue::new(mask, dest_ty));
             }
             _ => unreachable!("non-SIMD call effect"),

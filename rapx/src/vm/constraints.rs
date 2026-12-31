@@ -227,7 +227,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 | rustc_middle::ty::TyKind::Bool
                 | rustc_middle::ty::TyKind::Char
         ) {
-            if !integer::boost_known_nonnegative(&value.z3_term, 5) {
+            if !integer::boost_known_nonnegative(&value.z3_term) {
                 solver.assert(&value.z3_term.ge(&self.int(0)).simplify());
             }
         }

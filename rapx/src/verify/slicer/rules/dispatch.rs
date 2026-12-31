@@ -2,12 +2,12 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, NonDivergingIntrinsic, Operand, Place, ProjectionElem, Statement,
-    StatementKind, Terminator, TerminatorKind,
+    BasicBlock, Body, Local, NonDivergingIntrinsic, Operand, Place, Statement, StatementKind,
+    Terminator, TerminatorKind,
 };
 
 use crate::analysis::dataflow::{mir_effects::is_dead_cleanup, types::DataflowGraph};
-use crate::util::def_use::{RelevantPlaces, operand_uses};
+use crate::util::def_use::{PlaceKey, RelevantPlaces, operand_uses};
 
 use super::super::BackwardSlicer;
 use super::super::RelevantItem;
@@ -67,17 +67,14 @@ pub(super) fn apply_statement(ctx: &mut StatementContext<'_, '_>) {
             if !place.projection.is_empty() {
                 ctx.relevant.insert_mir_place(place);
             }
-            if (place.projection.is_empty()
-                || (place.projection.len() == 1
-                    && matches!(place.projection[0].kind(), ProjectionElem::Deref)))
-                && let rustc_middle::ty::TyKind::Adt(adt, _) =
-                    place.ty(ctx.body, ctx.slicer.tcx).ty.kind()
+            if let rustc_middle::ty::TyKind::Adt(adt, _) =
+                place.ty(ctx.body, ctx.slicer.tcx).ty.kind()
                 && adt.is_enum()
                 && !adt.variants()[*variant_index].fields.is_empty()
             {
                 ctx.relevant.enum_payload_writes.insert((
                     ctx.def_id,
-                    place.local,
+                    PlaceKey::from_mir_place(place),
                     variant_index.as_usize(),
                 ));
             }

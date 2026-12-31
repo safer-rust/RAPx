@@ -8,9 +8,7 @@ use crate::compat::TyKindRef as _;
 use crate::util::mir_utils::dep_callee_def_id;
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::{
-    mir::{
-        AssertKind, BinOp, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp,
-    },
+    mir::{AssertKind, Operand, ProjectionElem, TerminatorKind},
     ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 
@@ -100,32 +98,6 @@ fn readable(op: &Operand<'_>) -> bool {
     }
 }
 
-fn pure_value(rv: &Rvalue<'_>, post: bool) -> bool {
-    match rv {
-        Rvalue::Use(op, ..) | Rvalue::UnaryOp(UnOp::Not, op) => readable(op),
-        Rvalue::BinaryOp(op, operands) => {
-            (matches!(
-                op,
-                BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::Add
-                    | BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor
-            ) || (post && *op == BinOp::Rem))
-                && readable(&operands.0)
-                && readable(&operands.1)
-        }
-        _ => false,
-    }
-}
-
 /// Reject side effects, partial operations and recursion before a predicate
 /// can become an entry assumption. Helpers must obey the same restrictions.
 fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize, post: bool) -> bool {
@@ -154,13 +126,9 @@ fn supported(tcx: TyCtxt<'_>, id: DefId, depth: usize, remaining: &mut usize, po
         };
         *remaining = left;
         for stmt in &block.statements {
-            match &stmt.kind {
-                StatementKind::Assign(a) if a.0.projection.is_empty() && pure_value(&a.1, post) => {
-                }
-                StatementKind::StorageLive(_)
-                | StatementKind::StorageDead(_)
-                | StatementKind::Nop => {}
-                _ => return false,
+            if !crate::analysis::dataflow::mir_effects::pure_scalar_statement(stmt, post, readable)
+            {
+                return false;
             }
         }
         match &block.rapx_terminator().kind {

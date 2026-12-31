@@ -81,7 +81,7 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let factor = size.div(&word).simplify();
-        let n = quotient(count, &factor, 32)?;
+        let n = quotient(count, &factor)?;
         let offset = |bytes: &Int| {
             // Rewrite a signed pointer offset only if the unsigned value
             // fits isize. The whole slice fits in isize bytes.
@@ -94,7 +94,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 if term.decl().kind() == DeclKind::Mod {
                     let raw = term.nth_child(0)?.as_int()?;
-                    if let Some(units) = quotient(&raw, &factor, 32)
+                    if let Some(units) = quotient(&raw, &factor)
                         && self.path_implies(&(units.ge(0) & units.le(len)))
                     {
                         replacements.push((
@@ -118,8 +118,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 .simplify()
                 .substitute(&replacements.iter().map(|(a, b)| (a, b)).collect::<Vec<_>>())
                 .substitute(&[(&factor, &units), (&size, &(&units * &word))]);
-            let words = quotient(&normalized, &word, 32)?;
-            let index = quotient(&words, &units, 32)?;
+            let words = quotient(&normalized, &word)?;
+            let index = quotient(&words, &units)?;
             Some(index.substitute(&[(&units, &factor)]).simplify())
         };
         let a = offset(&src.offset)?;
@@ -153,7 +153,11 @@ impl<'tcx> VmExecutor<'tcx> {
 
 /// A successful division is exact over mathematical integers. Do not
 /// approximate an unrecognized expression using truncating division.
-pub(super) fn quotient(value: &Int, divisor: &Int, depth: usize) -> Option<Int> {
+pub(super) fn quotient(value: &Int, divisor: &Int) -> Option<Int> {
+    quotient_inner(value, divisor, crate::limit::EXACT_QUOTIENT_DEPTH)
+}
+
+fn quotient_inner(value: &Int, divisor: &Int, depth: usize) -> Option<Int> {
     if value == divisor {
         return Some(Int::from_i64(1));
     }
@@ -176,7 +180,7 @@ pub(super) fn quotient(value: &Int, divisor: &Int, depth: usize) -> Option<Int> 
     let mut terms = (0..value.num_children())
         .map(|i| value.nth_child(i)?.as_int())
         .collect::<Option<Vec<_>>>()?;
-    let div = |x: &Int| quotient(x, divisor, depth - 1);
+    let div = |x: &Int| quotient_inner(x, divisor, depth - 1);
     match value.decl().kind() {
         DeclKind::Add => Some(Int::add(
             &terms.iter().map(div).collect::<Option<Vec<_>>>()?,

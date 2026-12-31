@@ -88,6 +88,9 @@ pub(crate) const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
 pub(crate) const POINTER_SOURCE_DEPTH: usize = 5;
 pub(crate) const REBORROW_SOURCE_DEPTH: usize = 4;
 pub(crate) const AUTO_TRAIT_SOURCE_DEPTH: usize = 3;
+/// Recursion budgets for syntactic Z3 term simplification.
+pub(crate) const EXACT_QUOTIENT_DEPTH: usize = 32;
+pub(crate) const NONNEGATIVE_TERM_DEPTH: usize = 5;
 /// Per aggregate search, charge one unit per visited field and per index
 /// copied into a result. Bounds wide trees even when target timeouts are off.
 pub(crate) const MAX_AGGREGATE_FIELD_WORK: usize = 16_384;

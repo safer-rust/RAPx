@@ -13,6 +13,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Bool, Int};
 
+use super::layout::FieldVisit;
 use crate::compat::typing_env_post_analysis;
 use crate::contract::type_invariants::has_json_type_invariants;
 use crate::contract::{ContractExpr, Property, PropertyArg};
@@ -77,28 +78,103 @@ impl<'tcx> VmExecutor<'tcx> {
         scalars
     }
 
-    // Entry guards and subsequent MIR branches must read the same discriminant.
+    /// Materialize reachable inline fields without following pointers.
+    /// When the budget is exhausted, missing slots remain unknown.
     fn input_variant(&mut self, ty: Ty<'tcx>) -> ValueSource {
-        use crate::def_ids::diagnostic_api::{is_option, is_result};
-        if let Some(adt) = ty.ty_adt_def()
-            && (is_option(self.tcx, adt.did()) || is_result(self.tcx, adt.did()))
-        {
-            return self.symbolic_enum_source(ty);
+        use super::value::EnumInputNode;
+        if !ty.is_enum() {
+            return ValueSource::None;
         }
-        ValueSource::None
+        let mut pending = vec![(ty, None::<(usize, (Option<usize>, usize))>)];
+        let mut tree: Vec<EnumInputNode> = Vec::new();
+        let mut remaining = crate::limit::MAX_AGGREGATE_FIELD_WORK;
+        while let Some((ty, parent)) = pending.pop() {
+            if crate::limit::verify_budget_expired() {
+                break;
+            }
+            let aggregate = matches!(ty.kind_ref(), TyKind::Tuple(_))
+                || matches!(ty.kind_ref(),TyKind::Adt(adt,_) if adt.is_struct());
+            let index = tree.len();
+            let term = if ty.is_integral() || ty.is_bool() {
+                self.fresh_integer_input("enum_payload", ty)
+            } else if ty.is_enum() || aggregate {
+                Int::fresh_const("enum_input")
+            } else {
+                continue;
+            };
+            let tag = if ty.is_enum()
+                && ty
+                    .ty_adt_def()
+                    .is_some_and(|adt| !adt.variants().is_empty())
+            {
+                let ValueSource::KnownDiscriminant(tag) = self.symbolic_enum_source(ty) else {
+                    continue;
+                };
+                Some(tag)
+            } else {
+                None
+            };
+            if let Some((owner, key)) = parent {
+                tree[owner].fields.insert(key, index);
+            }
+            tree.push(EnumInputNode {
+                term,
+                tag,
+                fields: Default::default(),
+            });
+            if remaining == 0 {
+                continue;
+            }
+            if let TyKind::Adt(adt, args) = ty.kind_ref()
+                && adt.is_enum()
+            {
+                for (variant, def) in adt.variants().iter_enumerated() {
+                    for (field, def) in def.fields.iter_enumerated().take(remaining) {
+                        let key = (Some(variant.as_usize()), field.as_usize());
+                        pending
+                            .push((mir_utils::field_ty(self.tcx, def, args), Some((index, key))));
+                        remaining -= 1;
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            } else if aggregate {
+                for (field, ty) in self
+                    .aggregate_field_tys(ty)
+                    .into_iter()
+                    .enumerate()
+                    .take(remaining)
+                {
+                    pending.push((ty, Some((index, (None, field)))));
+                    remaining -= 1;
+                }
+            }
+        }
+        if tree.is_empty() {
+            return ValueSource::None;
+        }
+        ValueSource::EnumInput {
+            tree: tree.into(),
+            node: 0,
+        }
     }
 
-    /// Leave the payload opaque until a projection supplies more information.
+    pub(super) fn enum_input(&mut self, ty: Ty<'tcx>) -> VmValue<'tcx> {
+        let mut value = VmValue::new(Int::fresh_const("enum_input"), ty);
+        value.source = self.input_variant(ty);
+        value.facts.init = true;
+        value
+    }
+
     pub(crate) fn materialize_enum(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
-        let term = Int::fresh_const(&format!("param_{}", local.as_usize()));
-        let mut value = VmValue::new(term, ty);
-        value.source = self.input_variant(ty);
+        let value = self.enum_input(ty);
         self.set_local(local, value);
     }
 
-    /// Enum field paths omit the variant. Only populate a first field shared
-    /// by all data-carrying variants, and keep the tag independent of it.
+    /// An opaque result can share a reference slot only when every
+    /// data-carrying variant uses the same reference type at that index.
     pub(crate) fn materialize_abstract_enum(&mut self, local: Local) {
         let ty = self.frame_body().local_decls[local].ty;
         let TyKind::Adt(adt, args) = ty.kind() else {
@@ -107,9 +183,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if !adt.is_enum() {
             return;
         }
-        let mut value = VmValue::new(Int::fresh_const("enum_result"), ty);
-        value.source = self.symbolic_enum_source(ty);
-        self.set_local(local, value);
+        self.materialize_enum(local);
         let mut fields = adt
             .variants()
             .iter()
@@ -129,10 +203,6 @@ impl<'tcx> VmExecutor<'tcx> {
                     let payload = self.fresh_integer_input("enum_pointee", *inner);
                     self.store_value(id, *inner, vec![], VmValue::new(payload, *inner));
                 }
-            }
-            TyKind::Int(_) | TyKind::Uint(_) => {
-                let payload = self.fresh_integer_input("enum_payload", field);
-                self.set_field_value(local, vec![0], VmValue::new(payload, field));
             }
             _ => {}
         }
@@ -526,7 +596,7 @@ impl<'tcx> VmExecutor<'tcx> {
             if self.allocation_is_dead(alloc_id) || !self.content(alloc_id).facts.init {
                 continue;
             }
-            if !self.contains_bounded_init_invariants(pointee, 0) {
+            if !self.contains_bounded_init_invariants(pointee) {
                 continue;
             }
             let invariants = self.bounded_init_invariants(pointee);
@@ -577,24 +647,33 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// `prefix` locates the current aggregate within the local.
     fn materialize_fields_inner(&mut self, local: Local, prefix: Vec<usize>, ty: Ty<'tcx>) {
-        if prefix.len() >= MAX_FIELD_DEPTH
-            || !matches!(ty.kind(), TyKind::Adt(..) | TyKind::Tuple(_))
-        {
+        let mut leaves = Vec::new();
+        let complete = self.visit_aggregate_fields(ty, |field, path| {
+            let aggregate = matches!(field.kind(), TyKind::Tuple(_))
+                || matches!(field.kind(), TyKind::Adt(adt, _) if !adt.is_enum());
+            if path.is_empty() {
+                return Some(if aggregate {
+                    FieldVisit::Descend
+                } else {
+                    FieldVisit::Skip
+                });
+            }
+            if aggregate && self.transparent_wrapped_ptr_pointee(field).is_none() {
+                return Some(FieldVisit::Descend);
+            }
+            let mut full = prefix.clone();
+            full.extend_from_slice(path);
+            leaves.push((full, field));
+            Some(FieldVisit::Match)
+        });
+        if complete.is_none() {
+            self.record_unsupported_effect("incomplete aggregate field materialization");
             return;
         }
-        for (idx, field_ty) in self.aggregate_field_tys(ty).into_iter().enumerate() {
-            let mut path = prefix.clone();
-            path.push(idx);
-            if self.init_ptr_field(local, path.clone(), field_ty) {
-                continue;
+        for (path, field) in leaves {
+            if !self.init_ptr_field(local, path.clone(), field) {
+                self.materialize_symbolic_field(local, path, field, "field");
             }
-            if matches!(field_ty.kind(), TyKind::Tuple(_))
-                || matches!(field_ty.kind(), TyKind::Adt(inner, _) if !inner.is_enum())
-            {
-                self.materialize_fields_inner(local, path, field_ty);
-                continue;
-            }
-            self.materialize_symbolic_field(local, path, field_ty, "field");
         }
     }
 
@@ -606,13 +685,17 @@ impl<'tcx> VmExecutor<'tcx> {
         if adt.is_enum() {
             return;
         }
+        let shared = matches!(
+            self.frame_body().local_decls[local].ty.kind_ref(),
+            TyKind::Ref(_, _, Mutability::Not)
+        );
         let has_json_invariants = has_json_type_invariants(self.tcx, pointee_ty);
         for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
             let field_ty = mir_utils::field_ty(self.tcx, field, args);
             if self.init_ptr_field(local, vec![index], field_ty) {
                 continue;
             }
-            if (has_json_invariants || self.contains_bounded_init_invariants(field_ty, 0))
+            if (has_json_invariants || self.contains_bounded_init_invariants(field_ty))
                 && matches!(field_ty.kind(), TyKind::Adt(..))
             {
                 // Keep nested owner fields addressable by the pointee's contracts.
@@ -625,6 +708,30 @@ impl<'tcx> VmExecutor<'tcx> {
             if field_ty.is_primitive() || field_ty.is_enum() {
                 let name = format!("ref_field_{}_{}", local.as_usize(), index);
                 self.materialize_symbolic_field(local, vec![index], field_ty, &name);
+            } else if shared && matches!(field_ty.kind_ref(), TyKind::Adt(..) | TyKind::Tuple(..)) {
+                // Keep nested integer reads stable across typed and byte views.
+                // Do not follow pointers or interpret union storage.
+                let env = typing_env_post_analysis(self.tcx, self.current_def_id());
+                if !field_ty.is_freeze(self.tcx, env) {
+                    continue;
+                }
+                let mut fields = Vec::new();
+                let _ = self.visit_aggregate_fields(field_ty, |ty, path| {
+                    Some(match ty.kind_ref() {
+                        TyKind::Tuple(_) => FieldVisit::Descend,
+                        TyKind::Adt(def, _) if def.is_struct() => FieldVisit::Descend,
+                        TyKind::Int(_) | TyKind::Uint(_) => {
+                            let mut full = vec![index];
+                            full.extend_from_slice(path);
+                            fields.push((full, ty));
+                            FieldVisit::Match
+                        }
+                        _ => FieldVisit::Skip,
+                    })
+                });
+                for (path, ty) in fields {
+                    self.materialize_symbolic_field(local, path, ty, "ref_field");
+                }
             }
         }
     }
@@ -654,24 +761,22 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Rebuild a target-endian scalar from initialized bytes, or return `None` for gaps.
-    pub(crate) fn term_from_bytes(
+    pub(super) fn term_from_bytes(
         &self,
         alloc_id: AllocId,
-        offset: usize,
-        size: usize,
+        offset: &Int,
+        ty: Ty<'tcx>,
     ) -> Option<Int> {
+        let size = self.known_size_of_ty(ty)?;
         let mut term = self.int(0);
         let radix = self.int(256);
         for j in (0..size).rev() {
-            let index = self.byte_index(size as u64, j as u64);
-            let off = offset + index as usize;
-            if !self.is_byte_init(alloc_id, off) {
-                return None;
-            }
-            let b = self.byte_read(alloc_id, &self.int(off as u64));
+            let index = self.byte_index(size, j);
+            let (root, offset) = self.storage_location(alloc_id, &(offset + self.int(index)));
+            let b = self.initialized_byte(root, &offset)?;
             term = Int::add(&[&Int::mul(&[&term, &radix]), &b]);
         }
-        Some(term)
+        Some(self.wrap_integer_term(ty, &term).simplify())
     }
 
     /// Materialize pointee fields in an allocation, including nested ADTs.
@@ -749,10 +854,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     | TyKind::Bool
                     | TyKind::Char => {
                         // Reuse bytes written through another view when available.
-                        let term = self
-                            .known_size_of_ty(field_ty)
-                            .and_then(|size| {
-                                self.term_from_bytes(alloc_id, field_off?, size as usize)
+                        let term = field_off
+                            .and_then(|off| {
+                                self.term_from_bytes(alloc_id, &self.int(off as u64), field_ty)
                             })
                             .unwrap_or_else(|| Int::fresh_const(&format!("pointee_field_{idx}")));
                         VmValue::new(term, field_ty)
@@ -992,7 +1096,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if src_alloc_id == ref_alloc_id {
             return; // same allocation, bytes already there
         }
-        self.copy_byte_tracking(src_alloc_id, 0, ref_alloc_id);
+        self.copy_byte_tracking(src_alloc_id, 0, None, ref_alloc_id);
     }
 
     /// Return the per-field types for an aggregate's operands.
@@ -1017,69 +1121,54 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    pub(super) fn vec_capacity_path(&self, ty: Ty<'tcx>) -> Option<Vec<usize>> {
-        let path = self.named_field_path(ty, &["buf", "inner", "cap", "0"])?;
-        let field_ty = mir_utils::projected_field_ty(self.tcx, ty, &path)?;
-        (field_ty == self.tcx.types.usize
-            || matches!(field_ty.kind_ref(), TyKind::Pat(inner, _) if *inner == self.tcx.types.usize))
-        .then_some(path)
-    }
-
     /// Materialize the Vec returned by the no-MIR slice-to-Vec call effect.
-    /// `ptr.ty` is the element type; its provenance identifies the backing buffer.
-    pub(crate) fn materialize_vec_fields(&mut self, local: Local, ptr: VmValue<'tcx>, len: Int) {
-        let elem_size = self.size_sym(ptr.ty);
+    pub(super) fn materialize_vec_result(
+        &mut self,
+        local: Local,
+        buffer: AllocId,
+        base: Int,
+        element: Ty<'tcx>,
+        len: Int,
+        capacity: Int,
+    ) {
         let ty = self.frame_body().local_decls[local].ty;
-        let ptr_path = self
-            .container_ptr_field(ty)
-            .expect("materialize_vec_fields: container has no owning pointer field");
-        self.set_field_value(local, ptr_path, ptr);
-        self.materialize_scalar_field_by_name(
+        self.alloc_mut(buffer).owning = Some(base.clone());
+        // The header lives on the stack, its pointer refers to the buffer.
+        let pointer = |ty, id| VmValue {
+            z3_term: base.clone(),
+            ty,
+            provenance: Some(Provenance {
+                alloc_id: id,
+                offset: Int::from_u64(0),
+                offset_kind: None,
+            }),
+            facts: ValueFacts {
+                non_null: true,
+                init: true,
+                in_bounds: true,
+                ..ValueFacts::default()
+            },
+            source: ValueSource::None,
+        };
+        self.ensure_local_allocation(local);
+        let slot = self.path_state.current_frame.local_alloc[&local];
+        self.set_local(local, pointer(ty, slot));
+        let (Some(ptr_path), Some(len_index)) =
+            (self.container_ptr_field(ty), Self::vec_len_field(ty))
+        else {
+            self.record_unsupported_effect("unresolved Vec fields");
+            return;
+        };
+        self.set_field_value(local, ptr_path, pointer(element, buffer));
+        self.set_field_value(
             local,
-            "len",
-            VmValue::new(len.clone(), self.tcx.types.usize),
+            vec![len_index],
+            VmValue::new(len, self.tcx.types.usize),
         );
-        self.push_path_constraint(len.ge(&self.int(0)));
         if let Some(path) = self.vec_capacity_path(ty)
             && let Some(field_ty) = mir_utils::projected_field_ty(self.tcx, ty, &path)
         {
-            let cap = elem_size.eq(0).ite(&self.int(0), &len);
-            self.set_field_value(local, path, VmValue::new(cap, field_ty));
-        }
-        self.push_path_constraint(Int::mul(&[&len, &elem_size]).le(&self.isize_max()));
-    }
-
-    /// Store a modeled scalar in its actual ADT field, descending through single-field wrappers.
-    pub(crate) fn materialize_scalar_field_by_name(
-        &mut self,
-        local: Local,
-        name: &str,
-        value: VmValue<'tcx>,
-    ) {
-        let mut ty = self.frame_body().local_decls[local].ty;
-        let mut path = Vec::new();
-        for _ in 0..MAX_FIELD_DEPTH {
-            let TyKind::Adt(adt, args) = ty.kind() else {
-                return;
-            };
-            if !adt.is_struct() {
-                return;
-            }
-            let fields = &adt.non_enum_variant().fields;
-            if let Some(index) = super::layout::field_index(&adt, name) {
-                let field = &fields[rustc_abi::FieldIdx::from_usize(index)];
-                if mir_utils::field_ty(self.tcx, field, args) == value.ty {
-                    path.push(index);
-                    self.set_field_value(local, path, value);
-                }
-                return;
-            }
-            if fields.len() != 1 {
-                return;
-            }
-            let field = fields.iter().next().unwrap();
-            ty = mir_utils::field_ty(self.tcx, field, args);
-            path.push(0);
+            self.set_field_value(local, path, VmValue::new(capacity, field_ty));
         }
     }
 
@@ -1109,17 +1198,15 @@ impl<'tcx> VmExecutor<'tcx> {
         if let MirConst::Unevaluated(uneval, _) = constant
             && sized_type_property(self.tcx, uneval.def) == Some(SizedTypeProperty::Layout)
             && !uneval.args.is_empty()
-            && let TyKind::Adt(layout_def, layout_args) = constant.ty().kind()
+            && let Some((size, align)) = self.alloc_layout_fields(constant.ty())
         {
             let ty = uneval.args.type_at(0);
-            for (index, field) in layout_def.non_enum_variant().fields.iter().enumerate() {
-                let term = match field.name.as_str() {
-                    "size" => self.size_sym(ty),
-                    "align" => self.align_sym(ty),
-                    _ => continue,
-                };
-                let field_ty = mir_utils::field_ty(self.tcx, field, layout_args);
-                self.set_field_value(local, vec![index], VmValue::new(term, field_ty));
+            for (index, term) in [(size, self.size_sym(ty)), (align, self.align_sym(ty))] {
+                if let Some(field_ty) =
+                    mir_utils::projected_field_ty(self.tcx, constant.ty(), &[index])
+                {
+                    self.set_field_value(local, vec![index], VmValue::new(term, field_ty));
+                }
             }
             return;
         }
@@ -1133,24 +1220,43 @@ impl<'tcx> VmExecutor<'tcx> {
         prefix: Vec<usize>,
         constant: &MirConst<'tcx>,
     ) {
-        if prefix.len() >= MAX_FIELD_DEPTH {
-            return;
-        }
-        let Some((_variant, fields)) = mir_utils::const_destructure(self.tcx, constant) else {
-            return;
-        };
-        for (idx, (field_val, field_ty)) in fields.iter().enumerate() {
-            let term = self.const_field_term(field_val, *field_ty);
-            let mut path = prefix.clone();
-            path.push(idx);
-            self.set_field_value(local, path.clone(), VmValue::new(term, *field_ty));
-            let nested_aggregate = match field_ty.kind() {
-                TyKind::Tuple(..) => true,
-                TyKind::Adt(adt, _) => !adt.is_enum() && !adt.is_union(),
-                _ => false,
+        self.visit_const_fields(prefix, constant, |state, path, value| {
+            state.set_field_value(local, path, value);
+        });
+    }
+
+    pub(super) fn visit_const_fields(
+        &mut self,
+        prefix: Vec<usize>,
+        constant: &MirConst<'tcx>,
+        mut visit: impl FnMut(&mut Self, Vec<usize>, VmValue<'tcx>),
+    ) {
+        // Constant values can differ at every occurrence of the same type.
+        // Destructure each active variant and charge for every stored path.
+        let mut work = crate::limit::MAX_AGGREGATE_FIELD_WORK;
+        let mut pending = vec![(prefix, *constant)];
+        while let Some((prefix, constant)) = pending.pop() {
+            if crate::limit::verify_budget_expired() {
+                return;
+            }
+            let Some((_, fields)) = mir_utils::const_destructure(self.tcx, &constant) else {
+                continue;
             };
-            if nested_aggregate {
-                self.materialize_const_fields(local, path, &MirConst::Val(*field_val, *field_ty));
+            for (index, (value, ty)) in fields.into_iter().enumerate() {
+                let Some(remaining) = work.checked_sub(prefix.len() + 1) else {
+                    self.record_unsupported_effect("incomplete constant field materialization");
+                    return;
+                };
+                work = remaining;
+                let mut path = prefix.clone();
+                path.push(index);
+                let term = self.const_field_term(&value, ty);
+                visit(self, path.clone(), VmValue::new(term, ty));
+                if matches!(ty.kind(), TyKind::Tuple(..))
+                    || matches!(ty.kind(), TyKind::Adt(adt, _) if adt.is_struct())
+                {
+                    pending.push((path, MirConst::Val(value, ty)));
+                }
             }
         }
     }

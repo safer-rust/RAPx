@@ -238,6 +238,23 @@ impl PropertyChecker {
                 element_width: vm_state.known_size_of_ty(expected_ty),
             })
         };
+        let symbolic_range = || {
+            let offset = &value.provenance.as_ref()?.offset;
+            let fits = Allocated::check_subrange(
+                vm_state,
+                &vm_state.int(0),
+                size.as_ref()?,
+                offset,
+                bytes.as_ref()?,
+            );
+            if vm_state.path_implies(&fits) {
+                Some(true)
+            } else if vm_state.path_implies(&fits.not()) {
+                Some(false)
+            } else {
+                None
+            }
+        };
         CheckResult::from_evidence(Typed::check(TypedEvidence {
             expected: expected_ty,
             sequence_element: match expected_ty.kind_ref() {
@@ -251,23 +268,7 @@ impl PropertyChecker {
             count,
             offset,
             extent,
-            symbolic_range: &|| {
-                let offset = &value.provenance.as_ref()?.offset;
-                let fits = Allocated::check_subrange(
-                    vm_state,
-                    &vm_state.int(0),
-                    size.as_ref()?,
-                    offset,
-                    bytes.as_ref()?,
-                );
-                if vm_state.path_implies(&fits) {
-                    Some(true)
-                } else if vm_state.path_implies(&fits.not()) {
-                    Some(false)
-                } else {
-                    None
-                }
-            },
+            symbolic_range: &symbolic_range,
             recorded: &|| {
                 count_expr.is_none()
                     && allocation.is_some_and(|id| {
@@ -281,7 +282,13 @@ impl PropertyChecker {
             },
             stored: &stored,
             fields: &fields,
-            all_bits_valid: &|| Self::all_bit_patterns_valid(expected_ty),
+            all_bits_valid: &|| {
+                Self::all_bit_patterns_valid(expected_ty)
+                    || (count == ElementCount::One
+                        && property.for_each().is_none()
+                        && vm_state.initialized_integer_struct(&value, expected_ty)
+                        && symbolic_range() == Some(true))
+            },
             aligned: &|| {
                 vm_state
                     .known_align_of_ty(expected_ty)
@@ -396,7 +403,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = safety_tags::spec::NoPaddingArgs::from_property(property).map(|args| args.t) else {
+        let Some(ty) = safety_tags::spec::NoPaddingArgs::from_property(property).map(|args| args.t)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let ty = vm_state.instantiate_callsite_ty(query, ty);

@@ -1,8 +1,9 @@
 //! Pointer fields, transparent wrappers, and provenance-preserving arithmetic.
 
+use super::layout::FieldVisit;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_abi::VariantIdx;
 use rustc_middle::{
     mir::{BinOp, Local},
     ty::{Ty, TyKind},
@@ -11,10 +12,8 @@ use z3::ast::{Ast, Bool, Int};
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 use crate::{
-    compat::FxHashSet,
     contract::{PropertyKind, type_invariants::has_owner_ptr_invariant},
     def_ids::type_ids,
-    limit::MAX_AGGREGATE_FIELD_WORK,
     util::mir_utils,
 };
 
@@ -156,26 +155,50 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
+    /// Follow only representation-preserving projections. The pointer in
+    /// Box is an owning field even when the allocator is not zero-sized.
+    pub(super) fn pointer_representation_path(&self, mut ty: Ty<'tcx>, path: &[usize]) -> bool {
+        for &index in path {
+            if matches!(ty.kind(), TyKind::Adt(def, _) if type_ids::is_std_box(def.did())) {
+                let Some(pointer) = self.container_ptr_field(ty) else {
+                    return false;
+                };
+                if pointer.first() != Some(&index) {
+                    return false;
+                }
+                let Some(field) = mir_utils::projected_field_ty(self.tcx, ty, &[index]) else {
+                    return false;
+                };
+                ty = field;
+            } else if let Some((field, inner)) = self.transparent_field(ty)
+                && index == field
+            {
+                ty = inner;
+            } else {
+                return false;
+            }
+        }
+        while let Some(inner) = self.transparent_field_ty(ty) {
+            ty = inner;
+        }
+        if let TyKind::Pat(inner, _) = ty.kind_ref() {
+            ty = *inner;
+        }
+        matches!(ty.kind(), TyKind::RawPtr(..) | TyKind::Ref(..))
+    }
+
     /// Return the pointee of a direct raw-pointer field in a transparent struct.
     pub(crate) fn transparent_struct_ptr_pointee(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let TyKind::Adt(adt, args) = ty.kind_ref() else {
-            return None;
+        let (_, field_ty) = self.transparent_field(ty)?;
+        // Newer toolchains represent NonNull's pointer as a pattern type.
+        let field_ty = match field_ty.kind_ref() {
+            TyKind::Pat(inner, _) => *inner,
+            _ => field_ty,
         };
-        if adt.is_enum() || !adt.repr().transparent() {
-            return None;
+        match field_ty.kind_ref() {
+            TyKind::RawPtr(pointee, _) => Some(*pointee),
+            _ => None,
         }
-        adt.non_enum_variant().fields.iter().find_map(|field| {
-            let field_ty = mir_utils::field_ty(self.tcx, field, *args);
-            match field_ty.kind_ref() {
-                TyKind::RawPtr(pointee, _) => Some(*pointee),
-                // Newer toolchains represent NonNull's pointer as a pattern type.
-                TyKind::Pat(inner, _) => match inner.kind_ref() {
-                    TyKind::RawPtr(pointee, _) => Some(*pointee),
-                    _ => None,
-                },
-                _ => None,
-            }
-        })
     }
 
     /// Return the variant and pointee when exactly one enum variant contains
@@ -266,8 +289,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     || self.transparent_wrapped_ptr_pointee(field).is_some());
             if pointer {
                 paths.push(path.to_vec());
+                return Some(FieldVisit::Match);
             }
-            Some(!pointer)
+            Some(FieldVisit::Descend)
         });
         if complete.is_some() {
             Ok(paths)
@@ -311,70 +335,6 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
         None
-    }
-
-    /// Match by type, returning false from the visitor at each match. The path
-    /// identifies the result but must not affect whether a subtree matches.
-    /// A failed visitor or exhausted work budget makes the search incomplete.
-    pub(super) fn visit_aggregate_fields(
-        &self,
-        root: Ty<'tcx>,
-        mut descend: impl FnMut(Ty<'tcx>, &[usize]) -> Option<bool>,
-    ) -> Option<()> {
-        let mut work = MAX_AGGREGATE_FIELD_WORK;
-        let mut matches = 0usize;
-        let mut empty = FxHashSet::default();
-        let mut stack = vec![(root, 0usize, matches)];
-        let mut path = Vec::new();
-        let mut active = FxHashSet::default();
-        while let Some((ty, next, before)) = stack.last_mut() {
-            let ty = *ty;
-            if *next == 0 {
-                work = work.checked_sub(1)?;
-                if crate::limit::verify_budget_expired() {
-                    return None;
-                }
-                if !descend(ty, &path)? {
-                    work = work.checked_sub(path.len())?;
-                    matches += 1;
-                    stack.pop();
-                    path.pop();
-                    continue;
-                }
-                // Only ancestors are active. Siblings may have identical types.
-                if !active.insert(ty) {
-                    return None;
-                }
-            }
-            let field = match ty.kind() {
-                TyKind::Adt(adt, args) if !adt.is_enum() => adt
-                    .non_enum_variant()
-                    .fields
-                    .get(FieldIdx::from_usize(*next))
-                    .map(|field| mir_utils::field_ty(self.tcx, field, args)),
-                TyKind::Tuple(fields) => fields.get(*next).copied(),
-                _ => None,
-            };
-            if let Some(field) = field {
-                let index = *next;
-                *next += 1;
-                if empty.contains(&field) {
-                    work = work.checked_sub(1)?;
-                    continue;
-                }
-                path.push(index);
-                stack.push((field, 0, matches));
-            } else {
-                // Cache only misses. Matching siblings need distinct paths.
-                if matches == *before {
-                    empty.insert(ty);
-                }
-                active.remove(&ty);
-                stack.pop();
-                path.pop();
-            }
-        }
-        Some(())
     }
 
     /// Return the allocation referenced by a container's unique pointer field.

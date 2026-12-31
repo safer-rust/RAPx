@@ -19,8 +19,8 @@ use rustc_middle::ty::AliasConstKind;
 use rustc_middle::{
     mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range},
     mir::{
-        BasicBlock, Body, ConstValue, Local, Location, Operand, Place, Rvalue, StatementKind,
-        SwitchTargets, TerminatorKind, UnwindAction,
+        BasicBlock, Body, ConstValue, Local, Location, Operand, Place, ProjectionElem, Rvalue,
+        StatementKind, SwitchTargets, TerminatorKind, UnwindAction,
         visit::{MutatingUseContext, PlaceContext, Visitor},
     },
     ty::{
@@ -35,6 +35,41 @@ use std::collections::HashSet;
 
 use super::def_use::PlaceKey;
 use super::resolve;
+
+/// Each downcast selects a variant of the aggregate at the corresponding
+/// field depth. A dereference is allowed only at the root of this storage view.
+pub(crate) struct FieldProjection {
+    pub indirect: bool,
+    pub fields: Vec<usize>,
+    pub variants: Vec<(usize, VariantIdx)>,
+}
+
+pub(crate) fn field_projection(place: &Place<'_>) -> Option<FieldProjection> {
+    let (indirect, projection) = match &place.projection[..] {
+        [ProjectionElem::Deref, rest @ ..] => (true, rest),
+        rest => (false, rest),
+    };
+    let mut fields = Vec::new();
+    let mut variants = Vec::new();
+    for elem in projection {
+        match elem {
+            ProjectionElem::Downcast(_, variant) => variants.push((fields.len(), *variant)),
+            ProjectionElem::Field(index, _) => fields.push(index.as_usize()),
+            _ => return None,
+        }
+    }
+    if variants
+        .last()
+        .is_some_and(|(depth, _)| *depth >= fields.len())
+    {
+        return None;
+    }
+    Some(FieldProjection {
+        indirect,
+        fields,
+        variants,
+    })
+}
 
 pub(crate) fn pointee_ty<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     match ty.kind_ref() {
@@ -1288,7 +1323,8 @@ pub(crate) fn projected_field_ty<'tcx>(
             TyKind::Adt(adt, args) => {
                 let variant = if adt.is_enum() {
                     adt.variants().iter().find(|variant| {
-                        matches!(variant.name.as_str(), "Some" | "Ok")
+                        (lang_api::matches(tcx, variant.def_id, LangItem::OptionSome)
+                            || lang_api::matches(tcx, variant.def_id, LangItem::ResultOk))
                             && variant.fields.len() > index
                     })?
                 } else {

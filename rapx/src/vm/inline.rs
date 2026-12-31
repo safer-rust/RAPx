@@ -235,7 +235,7 @@ impl<'tcx> VmExecutor<'tcx> {
         if pointer_query(self.tcx, method) {
             return state.pointer_query_result(method);
         }
-        self.contract_returns(state, method, false)
+        self.scalar_returns(state, false)
     }
 
     pub(crate) fn eval_rust_predicate(
@@ -298,12 +298,12 @@ impl<'tcx> VmExecutor<'tcx> {
             state.ensure_local_allocation(local);
             state.set_local(local, value);
         }
-        self.contract_returns(state, predicate, true)
+        self.scalar_returns(state, true)
     }
 
-    fn contract_returns(&self, state: Self, method: DefId, predicate: bool) -> Option<Int> {
+    pub(super) fn scalar_returns(&self, state: Self, predicate: bool) -> Option<Int> {
         let baseline = state.path_state.constraints.assertions.len();
-        let body = self.tcx.optimized_mir(method);
+        let body = state.frame_body();
         let mut pending = vec![(state, BasicBlock::from_usize(0), FxHashSet::default())];
         let mut returns = Vec::new();
         let mut explored = 0;
@@ -424,11 +424,13 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let guards: Vec<&Bool> = returns.iter().map(|(guard, _)| guard).collect();
         let coverage = Bool::or(&guards);
-        let solver = Solver::new();
-        self.assert_all(&solver);
-        solver.assert(&coverage.not());
-        if crate::solver::check(&solver) != SatResult::Unsat {
-            return None;
+        if coverage.simplify().as_bool() != Some(true) {
+            let solver = Solver::new();
+            self.assert_all(&solver);
+            solver.assert(&coverage.not());
+            if crate::solver::check(&solver) != SatResult::Unsat {
+                return None;
+            }
         }
         let mut result = None;
         for (guard, term) in returns.into_iter().rev() {
@@ -599,7 +601,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .enumerate()
             .map(|(index, (value, referent))| {
                 referent.map(|_| match &value.source {
-                    super::state::ValueSource::FieldBorrow { base, fields }
+                    super::state::ValueSource::FieldBorrow { base, fields, .. }
                         if caller_arg_locals.get(index).copied().flatten() != Some(*base) =>
                     {
                         fields.clone()
@@ -633,10 +635,16 @@ impl<'tcx> VmExecutor<'tcx> {
             let callee_local = Local::from_usize(i + 1);
             self.ensure_local_allocation(callee_local);
             let mut arg_val = arg_val.clone();
-            if let super::state::ValueSource::FieldBorrow { base, fields } = &mut arg_val.source {
+            if let super::state::ValueSource::FieldBorrow {
+                base,
+                fields,
+                variants,
+            } = &mut arg_val.source
+            {
                 // The caller projection is already saved in arg_referent_fields.
                 // Subsequent reborrows start at the callee parameter.
                 fields.clear();
+                variants.clear();
                 *base = callee_local;
             }
             if normalized_args.is_none()

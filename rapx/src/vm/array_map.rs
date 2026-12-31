@@ -2,7 +2,7 @@
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
-    mir::{BinOp, Body, Local, Operand, Place, Rvalue, START_BLOCK, StatementKind, TerminatorKind},
+    mir::{Body, Local, Operand, Place, TerminatorKind},
     ty::{EarlyBinder, Instance, Ty, TyCtxt, TyKind},
 };
 use z3::ast::Int;
@@ -15,13 +15,15 @@ use super::{
 use crate::compat::TyKindRef as _;
 use crate::compat::{MirTerminatorExt as _, Spanned};
 
-/// Unit inputs and a read-only callback yield the same scalar at every index.
+/// Replay a pure scalar callback once per distinct materialized array slot.
 /// Path composition keeps the call intact only when the VM can use this model.
 pub(crate) struct ArrayMapSummary<'tcx> {
     closure: DefId,
     typing_owner: DefId,
     body: Body<'tcx>,
     receiver: Option<Local>,
+    source: Option<Local>,
+    length: Option<u64>,
 }
 
 impl<'tcx> ArrayMapSummary<'tcx> {
@@ -44,13 +46,20 @@ impl<'tcx> ArrayMapSummary<'tcx> {
         let TyKind::Array(output, output_len) = dest_ty.kind_ref() else {
             return None;
         };
-        if !input.is_unit()
-            || len != output_len
-            || !scalar(*output)
-            || len.try_to_target_usize(tcx).is_some()
-        {
+        let length = len.try_to_target_usize(tcx);
+        if len != output_len || !scalar(*output) {
             return None;
         }
+        let source = if input.is_unit() {
+            None
+        } else {
+            if !scalar(*input)
+                || length.is_some_and(|n| n > crate::limit::MAX_EXPANDED_INDEX_PREFIX)
+            {
+                return None;
+            }
+            Some(array.node.place()?.as_local()?)
+        };
         let TyKind::Closure(closure, args) = callback.node.ty(caller, tcx).kind_ref() else {
             return None;
         };
@@ -75,34 +84,33 @@ impl<'tcx> ArrayMapSummary<'tcx> {
                 EarlyBinder::bind(tcx, tcx.optimized_mir(*closure).clone()),
             )
             .ok()?;
-        let block = &body.basic_blocks[START_BLOCK];
-        if body.basic_blocks.len() != 1
-            || body.arg_count != 2
-            || !matches!(block.rapx_terminator().kind, TerminatorKind::Return)
+        let readable = |op: &Operand<'tcx>| {
+            let ty = op.ty(&body, tcx);
+            ty.is_unit() || read_only_scalar(ty)
+        };
+        if body.arg_count != 2
             || !matches!(
                 body.local_decls[Local::from_usize(1)].ty.kind_ref(),
                 TyKind::Ref(..)
             )
-            || body.local_decls[Local::from_usize(0)].ty != *output
+            || body.local_decls[Local::from_usize(2)].ty != *input
+            || body.return_ty() != *output
             || !body
                 .local_decls
                 .iter()
                 .enumerate()
                 .all(|(i, decl)| i == 1 || decl.ty.is_unit() || read_only_scalar(decl.ty))
-            || !block.statements.iter().all(|stmt| match &stmt.kind {
-                StatementKind::Assign(assign) => {
-                    let (dest, value) = &**assign;
-                    dest.as_local().is_some()
-                        && matches!(
-                            value,
-                            Rvalue::Use(..)
-                                | Rvalue::BinaryOp(BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor, _)
-                        )
+            || rustc_data_structures::graph::is_cyclic(&body.basic_blocks)
+            || !body.basic_blocks.iter().all(|block| {
+                block.statements.iter().all(|stmt| {
+                    crate::analysis::dataflow::mir_effects::pure_scalar_statement(
+                        stmt, false, readable,
+                    )
+                }) && match &block.rapx_terminator().kind {
+                    TerminatorKind::Return | TerminatorKind::Goto { .. } => true,
+                    TerminatorKind::SwitchInt { discr, .. } => readable(discr),
+                    _ => false,
                 }
-                StatementKind::StorageLive(_)
-                | StatementKind::StorageDead(_)
-                | StatementKind::Nop => true,
-                _ => false,
             })
         {
             return None;
@@ -113,15 +121,19 @@ impl<'tcx> ArrayMapSummary<'tcx> {
             typing_owner,
             body,
             receiver,
+            source,
+            length,
         })
     }
 
     pub(crate) fn apply(self, vm: &mut VmExecutor<'tcx>, dest: Local) -> Option<()> {
+        let inputs = self.inputs(vm)?;
         let Self {
             closure,
             typing_owner,
             body,
             receiver,
+            ..
         } = self;
         let dest_ty = vm.frame_body().local_decls[dest].ty;
         let mut state = vm.clone();
@@ -134,30 +146,85 @@ impl<'tcx> ArrayMapSummary<'tcx> {
             None
         };
         let body = vm.tcx.arena.alloc(body);
-        let caller = state.enter_frame(closure, Some(InstantiatedBody { body, typing_owner }));
+        state.enter_frame(closure, Some(InstantiatedBody { body, typing_owner }));
         if let Some(receiver) = receiver {
             state.set_local(Local::from_usize(1), receiver);
         }
-        state.set_local(
-            Local::from_usize(2),
-            VmValue::new(state.int(0), vm.tcx.types.unit),
-        );
-        for stmt in &body.basic_blocks[START_BLOCK].statements {
-            crate::vm::mir_rules::exec_statement(&mut state, stmt);
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs {
+            let mut call = state.clone();
+            call.set_local(Local::from_usize(2), input);
+            let term = vm.scalar_returns(call, false)?;
+            let mut element = VmValue::new(term, body.return_ty());
+            element.facts.init = true;
+            outputs.push((index, element));
         }
-        if state.path_state.diagnostics.is_unsupported() {
-            return None;
-        }
-        let element = state.local_value(Local::from_usize(0))?.clone();
-        state.path_state.current_frame = caller;
-        state.invalidate_indexed_array(dest);
-        state.set_local(
+        // Publish only after every callback path has been accounted for.
+        vm.ensure_local_allocation(dest);
+        let id = vm.local_alloc_id(dest)?;
+        let content = vm.content_mut(id);
+        content.forget_values();
+        content.indexed_elements_modified = false;
+        content.facts.init = true;
+        vm.set_local(
             dest,
             VmValue::new(Int::fresh_const("mapped_array"), dest_ty),
         );
-        state.set_field_value(dest, vec![ARRAY_INDEX_MAX], element);
-        *vm = state;
+        for (index, element) in outputs {
+            if index != ARRAY_INDEX_MAX && element.ty == vm.tcx.types.u8 {
+                vm.record_byte_value(id, index, element.z3_term.clone());
+            }
+            vm.set_field_value(dest, vec![index], element);
+        }
         Some(())
+    }
+
+    fn inputs(&self, vm: &VmExecutor<'tcx>) -> Option<Vec<(usize, VmValue<'tcx>)>> {
+        if self.length == Some(0) {
+            return Some(Vec::new());
+        }
+        let Some(local) = self.source else {
+            return Some(vec![(
+                ARRAY_INDEX_MAX,
+                VmValue::new(vm.int(0), vm.tcx.types.unit),
+            )]);
+        };
+        let id = vm.local_alloc_id(local)?;
+        let ty = self.body.local_decls[Local::from_usize(2)].ty;
+        let paths = vm.field_paths(local);
+        // A repeat initializer stops describing every element after an indexed write.
+        if !vm.content(id).indexed_elements_modified
+            && paths.len() == 1
+            && paths[0] == [ARRAY_INDEX_MAX]
+        {
+            return Some(vec![(
+                ARRAY_INDEX_MAX,
+                vm.field_value(local, &[ARRAY_INDEX_MAX])?.clone(),
+            )]);
+        }
+        // Symbolic array parameters may only have a materialized prefix.
+        // Never use one of these slots as a default for the rest of the array.
+        let indices = if let Some(len) = self.length {
+            (0..len).collect::<Vec<_>>()
+        } else {
+            paths
+                .iter()
+                .filter_map(|path| match path.as_slice() {
+                    [index] if *index != ARRAY_INDEX_MAX => Some(*index as u64),
+                    _ => None,
+                })
+                .collect()
+        };
+        if indices.is_empty() || indices.len() as u64 > crate::limit::MAX_EXPANDED_INDEX_PREFIX {
+            return None;
+        }
+        indices
+            .into_iter()
+            .map(|i| {
+                let value = vm.stored_indexed_value(id, &vm.int(i), ty)?;
+                Some((i as usize, value))
+            })
+            .collect()
     }
 }
 

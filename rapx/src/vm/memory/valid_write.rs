@@ -15,10 +15,8 @@ impl<'tcx> VmExecutor<'tcx> {
         count: &Int,
     ) {
         let bytes = Int::mul(&[count, &self.size_sym(value.ty)]);
-        for id in (0..self.path_state.mem_units.len()).map(AllocId) {
-            if self.write_may_reach(pointer, &bytes, self.root_alloc(id))
-                && !self.stays_valid(id, pointer, Some(value.ty), Some(value), count)
-            {
+        for id in self.prepare_write_views(pointer, &bytes) {
+            if !self.stays_valid(id, pointer, Some(value.ty), Some(value), count) {
                 self.invalidate_written_range(id, pointer, &bytes);
             }
         }

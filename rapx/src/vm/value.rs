@@ -1,5 +1,6 @@
 //! Symbolic values, provenance, and facts carried by a VM value.
 
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BinOp, Local},
@@ -152,14 +153,62 @@ impl<'tcx> VmValue<'tcx> {
     /// Symbolic enum discriminant, if known.
     pub(crate) fn discriminant(&self) -> Option<&Int> {
         match &self.source {
-            ValueSource::KnownDiscriminant(d) | ValueSource::NonZeroOption(d) => Some(d),
+            ValueSource::EnumInput { tree, node } => tree[*node].tag.as_ref(),
+            ValueSource::KnownDiscriminant(d)
+            | ValueSource::NonZeroOption {
+                discriminant: d, ..
+            } => Some(d),
             _ => None,
         }
     }
 
+    /// Select an immutable input slot. Mutable writes take precedence over
+    /// these slots in the allocation's active view.
+    pub(super) fn input_payload(
+        &self,
+        tcx: rustc_middle::ty::TyCtxt<'tcx>,
+        variant: Option<usize>,
+        field: usize,
+    ) -> Option<Self> {
+        let ValueSource::EnumInput { tree, node } = &self.source else {
+            return None;
+        };
+        let &child = tree[*node].fields.get(&(variant, field))?;
+        let ty = if let Some(index) = variant {
+            let rustc_middle::ty::TyKind::Adt(adt, args) = self.ty.kind() else {
+                return None;
+            };
+            let def = adt
+                .variants()
+                .get(VariantIdx::from_usize(index))?
+                .fields
+                .get(FieldIdx::from_usize(field))?;
+            crate::util::mir_utils::field_ty(tcx, def, args)
+        } else {
+            crate::util::mir_utils::projected_field_ty(tcx, self.ty, &[field])?
+        };
+        let mut value = Self::new(tree[child].term.clone(), ty);
+        if !tree[child].fields.is_empty() || tree[child].tag.is_some() {
+            value.source = ValueSource::EnumInput {
+                tree: tree.clone(),
+                node: child,
+            };
+        }
+        value.facts.init = true;
+        Some(value)
+    }
+
     /// Read the payload of a scalar represented as `Option<NonZero<T>>`.
     pub(crate) fn nonzero_payload(&self, variant: usize, field: usize) -> Option<Self> {
-        if variant != 1 || field != 0 || !matches!(self.source, ValueSource::NonZeroOption(_)) {
+        let ValueSource::NonZeroOption {
+            variant: some,
+            field: payload,
+            ..
+        } = &self.source
+        else {
+            return None;
+        };
+        if variant != some.as_usize() || field != payload.as_usize() {
             return None;
         }
         let rustc_middle::ty::TyKind::Adt(_, args) = self.ty.kind() else {
@@ -177,6 +226,15 @@ impl<'tcx> VmValue<'tcx> {
             _ => None,
         }
     }
+}
+
+/// Flat input tree shared by copies. Each edge identifies the variant
+/// (absent for tuples and structs) as well as the declaration field index.
+#[derive(Debug)]
+pub(crate) struct EnumInputNode {
+    pub(super) term: Int,
+    pub(super) tag: Option<Int>,
+    pub(super) fields: crate::compat::FxHashMap<(Option<usize>, usize), usize>,
 }
 
 /// The extra semantics attached to a value, beyond its term/type/provenance.
@@ -214,11 +272,23 @@ pub(crate) enum ValueSource {
         provenance: Provenance,
     },
     /// Borrow of a field path rooted at a caller local.
-    FieldBorrow { base: Local, fields: Vec<usize> },
+    FieldBorrow {
+        base: Local,
+        fields: Vec<usize>,
+        variants: Vec<(usize, VariantIdx)>,
+    },
     /// A known enum discriminant.
     KnownDiscriminant(Int),
+    EnumInput {
+        tree: std::rc::Rc<Vec<EnumInputNode>>,
+        node: usize,
+    },
     /// A zero-niche Option with its original scalar value still in `z3_term`.
-    NonZeroOption(Int),
+    NonZeroOption {
+        discriminant: Int,
+        variant: rustc_abi::VariantIdx,
+        field: rustc_abi::FieldIdx,
+    },
     /// Variant whose payload fields are being written before `SetDiscriminant`.
     PendingEnumVariant(Int),
     /// A comparison result (`Eq`/`Ne`/`Le`/`Lt`/`Ge`/`Gt`): the operands and

@@ -155,8 +155,11 @@ impl IntLayout {
 /// Recognize nonnegative Z3 integer terms without a solver query.
 /// Covers nonnegative literals, unsigned BV-to-Int conversions, modulo by a
 /// positive literal, and sums, products, or branches built from such terms.
-/// `depth` bounds recursion; callers omit a redundant `value >= 0` constraint.
-pub(crate) fn boost_known_nonnegative(value: &Int, depth: usize) -> bool {
+pub(super) fn boost_known_nonnegative(value: &Int) -> bool {
+    nonnegative_term(value, crate::limit::NONNEGATIVE_TERM_DEPTH)
+}
+
+fn nonnegative_term(value: &Int, depth: usize) -> bool {
     if depth == 0 {
         return false;
     }
@@ -175,12 +178,11 @@ pub(crate) fn boost_known_nonnegative(value: &Int, depth: usize) -> bool {
                 .or_else(|| divisor.to_string().parse().ok())
                 .is_some_and(|divisor| divisor > 0)
         }),
-        DeclKind::Add | DeclKind::Mul => (0..value.num_children()).all(|index| {
-            child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))
-        }),
-        DeclKind::Ite => [1, 2].into_iter().all(|index| {
-            child(index).is_some_and(|term| boost_known_nonnegative(&term, depth - 1))
-        }),
+        DeclKind::Add | DeclKind::Mul => (0..value.num_children())
+            .all(|index| child(index).is_some_and(|term| nonnegative_term(&term, depth - 1))),
+        DeclKind::Ite => [1, 2]
+            .into_iter()
+            .all(|index| child(index).is_some_and(|term| nonnegative_term(&term, depth - 1))),
         _ => false,
     }
 }

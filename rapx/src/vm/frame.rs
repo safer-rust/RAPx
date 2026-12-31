@@ -237,6 +237,10 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Vec<crate::contract::place::CallArgBinding>> {
         let inline = &mut self.path_state.inline;
         if let Some(saved) = saved {
+            // End the callee's stack storage, leaving pointer referents untouched.
+            for id in self.path_state.current_frame.local_alloc.values() {
+                self.path_state.mem_units[id.0].allocation.dead = true;
+            }
             self.path_state.current_frame = saved.frame;
             inline.arg_referents = saved.arg_referents;
             inline.arg_referent_fields = saved.arg_referent_fields;
@@ -264,6 +268,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.recover_leaked_owner_shares(self.current_def_id());
         let result = rustc_middle::mir::RETURN_PLACE;
         let ret = self.local_value(result).cloned();
+        let payload = self.initialized_payload_ty(result);
         let inner_uninit = self
             .local_alloc_id(result)
             .is_some_and(|id| self.content(id).facts.inner_uninit);
@@ -283,6 +288,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 let facts = &mut self.content_mut(id).facts;
                 if inner_uninit {
                     facts.inner_uninit = true;
+                } else if payload.is_some() {
+                    facts.written_pointee_ty = payload;
                 }
                 facts.init = true;
             }
@@ -292,6 +299,18 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         self.materialize_slice_ref_return(dest);
         args
+    }
+
+    /// Only transfer evidence for the actual payload type of a live slot.
+    pub(crate) fn initialized_payload_ty(&self, local: Local) -> Option<Ty<'tcx>> {
+        let id = self.local_alloc_id(local)?;
+        let facts = &self.content(id).facts;
+        let written = facts.written_pointee_ty?;
+        if self.allocation_is_dead(id) || facts.inner_uninit || facts.may_be_uninit() {
+            return None;
+        }
+        let layout = self.maybe_uninit_layout(self.frame_body().local_decls[local].ty)?;
+        (layout.inner == written).then_some(written)
     }
 
     /// Look up the whole value bound to a MIR local (its `path == []` slot in
@@ -307,10 +326,14 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn set_local(&mut self, local: Local, value: VmValue<'tcx>) {
         self.ensure_local_allocation(local);
         let alloc_id = self.path_state.current_frame.local_alloc[&local];
+        let view_ty = self.frame_body().local_decls[local].ty;
         let content = self.content_mut(alloc_id);
         content.facts.invalidated.clear();
         content.dropped_values.clear();
-        let view_ty = self.frame_body().local_decls[local].ty;
+        // A scalar store at offset zero may only cover the first array element.
+        if view_ty == value.ty && view_ty.is_primitive() {
+            content.facts.init = value.facts.init;
+        }
         if matches!(view_ty.kind(), TyKind::Adt(def, _)
             if type_ids::is_maybe_uninit_type(def.did()))
         {
@@ -548,12 +571,11 @@ impl<'tcx> VmExecutor<'tcx> {
         value: VmValue<'tcx>,
     ) {
         let written_ty = value.ty;
-        let written_inner = matches!(self.frame_body().local_decls[local].ty.kind(), TyKind::Adt(def, args)
-            if type_ids::is_maybe_uninit_type(def.did())
-                && args.first().and_then(|arg| arg.as_type()) == Some(value.ty))
-            && !path.is_empty()
-            && path.iter().all(|field| *field == 0)
-            && value.facts.init;
+        let written_inner = !path.is_empty()
+            && value.facts.init
+            && self
+                .maybe_uninit_layout(self.frame_body().local_decls[local].ty)
+                .is_some_and(|layout| path == layout.path && value.ty == layout.inner);
         if !path.is_empty() {
             self.clear_index_bounds(local);
         }

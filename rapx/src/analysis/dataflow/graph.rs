@@ -74,6 +74,8 @@ pub struct DataflowEdge {
 
 #[derive(Clone, Debug)]
 pub struct DataflowNode {
+    /// A reference or raw pointer was formed from this local or a projection.
+    pub(crate) address_taken: bool,
     pub ops: Vec<NodeOp>,
     pub span: Span,
     pub seq: usize,
@@ -84,6 +86,7 @@ pub struct DataflowNode {
 impl DataflowNode {
     pub fn new() -> Self {
         Self {
+            address_taken: false,
             ops: vec![NodeOp::Nop],
             span: DUMMY_SP,
             seq: 0,

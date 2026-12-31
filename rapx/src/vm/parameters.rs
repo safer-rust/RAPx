@@ -17,25 +17,21 @@ impl<'tcx> VmExecutor<'tcx> {
     /// For a valid Layout, rounding the size up to its alignment fits in
     /// isize. For power-of-two a this is equivalent to size <= 2^(bits-1) - a.
     fn constrain_layout(&mut self, local: Local, ty: Ty<'tcx>) {
-        if !ty
-            .ty_adt_def()
-            .is_some_and(|adt| crate::def_ids::type_ids::is_alloc_layout(self.tcx, adt.did()))
-        {
+        let Some((size, align)) = self.alloc_layout_fields(ty) else {
             return;
-        }
-        let field = |name| {
-            let path = self.named_field_path(ty, &[name])?;
+        };
+        let field = |index| {
             let mut leaves = self
                 .field_paths(local)
                 .into_iter()
-                .filter(|p| p.starts_with(&path));
+                .filter(|p| p.first() == Some(&index));
             let first = leaves.next()?;
             if leaves.next().is_some() {
                 return None;
             }
             Some(self.field_value(local, &first)?.z3_term.clone())
         };
-        let (Some(size), Some(align)) = (field("size"), field("align")) else {
+        let (Some(size), Some(align)) = (field(size), field(align)) else {
             return;
         };
         let bits = self.tcx.data_layout.pointer_size().bits();
@@ -355,6 +351,10 @@ impl<'tcx> VmExecutor<'tcx> {
             self.store_value(alloc_id, pointee_ty, Vec::new(), value);
         }
 
+        if pointee_ty.is_enum() {
+            let value = self.enum_input(pointee_ty);
+            self.store_value(alloc_id, pointee_ty, Vec::new(), value);
+        }
         self.materialize_referent_fields(local, pointee_ty);
         if has_json_type_invariants(self.tcx, pointee_ty) {
             // The referent's declared initialized prefix also applies through a reference.

@@ -470,87 +470,37 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             CallEffect::ReturnVecFromSlice => {
-                self.ensure_local_allocation(dest);
                 let dest_ty = self.frame_body().local_decls[dest].ty;
-                let elem_ty =
-                    crate::analysis::dataflow::call_summary::effects::vec_elem_ty(dest_ty);
-                let heap_align = elem_ty
-                    .map(|ty| self.align_sym(ty))
-                    .unwrap_or_else(|| self.int(1));
-                let known_len = args
+                let Some(elem_ty) =
+                    crate::analysis::dataflow::call_summary::effects::vec_elem_ty(dest_ty)
+                else {
+                    self.set_opaque_return(dest);
+                    return;
+                };
+                let heap_align = self.align_sym(elem_ty);
+                let len = args
                     .first()
-                    .and_then(|v| v.provenance.as_ref())
-                    .and_then(|p| {
-                        let alloc = self.alloc(p.alloc_id);
-                        if let Some(slice_len) = alloc.slice_len().cloned() {
-                            return Some(slice_len);
-                        }
-                        let source_ty = alloc.element_ty.as_ty()?;
-                        let array_ty = match source_ty.kind() {
-                            TyKind::Adt(def, args) if type_ids::is_maybe_uninit_type(def.did()) => {
-                                args.first()?.as_type()?
-                            }
-                            _ => source_ty,
-                        };
-                        let TyKind::Array(_, count) = array_ty.kind_ref() else {
-                            return None;
-                        };
-                        Some(self.const_len_term(count))
-                    })
-                    .or_else(|| {
-                        let TyKind::Adt(box_def, box_args) = args.first()?.ty.kind() else {
-                            return None;
-                        };
-                        if !type_ids::is_std_box(box_def.did()) {
-                            return None;
-                        }
-                        let mut source_ty = box_args.first()?.as_type()?;
-                        if let TyKind::Adt(def, args) = source_ty.kind()
-                            && type_ids::is_maybe_uninit_type(def.did())
-                        {
-                            source_ty = args.first()?.as_type()?;
-                        }
-                        let TyKind::Array(_, count) = source_ty.kind_ref() else {
-                            return None;
-                        };
-                        Some(self.const_len_term(count))
-                    });
-                let size = known_len
-                    .as_ref()
-                    .zip(elem_ty)
-                    .map(|(len, ty)| len * self.size_sym(ty));
-                let (alloc_id, base) = self.allocate_external(size, heap_align, elem_ty);
-                if let Some(len) = &known_len {
-                    self.alloc_mut(alloc_id).set_slice_len(len.clone());
-                }
-                if let Some(box_alloc) = args.first().and_then(|v| v.provenance_alloc_id()) {
-                    self.copy_byte_tracking(box_alloc, 0, alloc_id);
-                }
-                if let Some(ptr_field) =
-                    self.set_external_container_result(dest, alloc_id, base, elem_ty)
+                    .and_then(|source| self.vec_source_len(source))
+                    .unwrap_or_else(|| Int::fresh_const("vec_len"));
+                let stride = self.size_sym(elem_ty);
+                let capacity = Int::fresh_const("vec_capacity");
+                let bytes = &capacity * &stride;
+                self.push_path_constraint(len.ge(0));
+                self.push_path_constraint(stride.eq(0).ite(&capacity.eq(0), &capacity.ge(&len)));
+                self.push_path_constraint(bytes.le(self.isize_max()));
+                let (alloc_id, base) =
+                    self.allocate_external(Some(bytes), heap_align, Some(elem_ty));
+                self.alloc_mut(alloc_id).set_slice_len(len.clone());
+                if let Some(source) = args.first().and_then(|v| v.provenance.as_ref())
+                    && let Some(start) = source.offset.simplify().as_u64()
+                    && let Some(size) = (&len * &stride).simplify().as_u64()
                 {
-                    let len_term = known_len.clone().unwrap_or_else(|| {
-                        Int::fresh_const(&format!("vec_len_{}", dest.as_usize()))
-                    });
-                    self.materialize_vec_fields(dest, ptr_field, len_term);
+                    self.copy_byte_tracking(source.alloc_id, start, Some(size), alloc_id);
                 }
+                self.content_mut(alloc_id).copied_prefix = Some((elem_ty, len.clone()));
+                self.materialize_vec_result(dest, alloc_id, base, elem_ty, len, capacity);
             }
         }
-    }
-
-    pub(crate) fn simd_lane_type(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, usize)> {
-        let TyKind::Adt(def, args) = ty.kind() else {
-            return None;
-        };
-        if !def.repr().simd() {
-            return None;
-        }
-        let field = mir_utils::field_ty(self.tcx, def.non_enum_variant().fields.raw.first()?, args);
-        let TyKind::Array(elem, len) = field.kind_ref() else {
-            return None;
-        };
-        let len = mir_utils::eval_array_len(self.tcx, len)? as usize;
-        Some((*elem, len))
     }
 
     fn set_opaque_simd_result(&mut self, dest: Local) {
@@ -568,7 +518,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             let mut value = VmValue::new(term, elem_ty);
             value.facts.init = true;
-            self.set_field_value(dest, vec![0, index], value);
+            self.set_simd_lane(dest, index, value);
         }
     }
 
@@ -578,73 +528,52 @@ impl<'tcx> VmExecutor<'tcx> {
             return false;
         };
         let lanes: Option<Vec<_>> = (0..len)
-            .map(|index| self.field_value(source, &[0, index]).cloned())
+            .map(|index| self.simd_lane(source, index).cloned())
             .collect();
         let Some(lanes) = lanes else {
             return false;
         };
         for (index, value) in lanes.into_iter().enumerate() {
-            self.set_field_value(dest, vec![0, index], value);
+            self.set_simd_lane(dest, index, value);
         }
         true
     }
 
-    fn set_external_container_result(
-        &mut self,
-        dest: Local,
-        alloc_id: AllocId,
-        base: Int,
-        elem_ty: Option<Ty<'tcx>>,
-    ) -> Option<VmValue<'tcx>> {
-        let dest_ty = self.frame_body().local_decls[dest].ty;
-        let dest_alloc_id = self
-            .path_state
-            .current_frame
-            .local_alloc
-            .get(&dest)
-            .copied();
-        self.alloc_mut(alloc_id).owning = Some(base.clone());
-        self.content_mut(alloc_id).facts.init = true;
-        self.set_local(
-            dest,
-            VmValue {
-                z3_term: base.clone(),
-                ty: dest_ty,
-                provenance: dest_alloc_id.map(|stack_id| Provenance {
-                    alloc_id: stack_id,
-                    offset: self.int(0),
-                    offset_kind: None,
-                }),
-                facts: ValueFacts {
-                    non_null: true,
-                    init: true,
-                    in_bounds: true,
-                    ..ValueFacts::default()
-                },
-                source: ValueSource::None,
-            },
-        );
-        let TyKind::Adt(adt_def, _) = dest_ty.kind() else {
+    /// Prefer slice metadata over the backing allocation's extent. A
+    /// conversion can also receive a boxed or wrapped fixed-size array.
+    fn vec_source_len(&self, source: &VmValue<'tcx>) -> Option<Int> {
+        if let Some(len) = source.slice_metadata_len() {
+            return Some(len.clone());
+        }
+        let array_len = |mut ty: Ty<'tcx>| {
+            if let TyKind::Adt(def, args) = ty.kind()
+                && type_ids::is_maybe_uninit_type(def.did())
+            {
+                ty = args.first()?.as_type()?;
+            }
+            let TyKind::Array(_, count) = ty.kind_ref() else {
+                return None;
+            };
+            Some(self.const_len_term(count))
+        };
+        if let Some(prov) = &source.provenance
+            && prov.offset.simplify().as_u64() == Some(0)
+        {
+            let alloc = self.alloc(prov.alloc_id);
+            if let Some(len) = alloc
+                .slice_len()
+                .cloned()
+                .or_else(|| array_len(alloc.element_ty.as_ty()?))
+            {
+                return Some(len);
+            }
+        }
+        let TyKind::Adt(def, args) = source.ty.kind() else {
             return None;
         };
-        if !type_ids::is_std_vec(adt_def.did()) {
+        if !type_ids::is_std_box(def.did()) {
             return None;
         }
-        Some(VmValue {
-            z3_term: base,
-            ty: elem_ty.unwrap_or(dest_ty),
-            provenance: Some(Provenance {
-                alloc_id,
-                offset: self.int(0),
-                offset_kind: None,
-            }),
-            facts: ValueFacts {
-                non_null: true,
-                init: true,
-                in_bounds: true,
-                ..ValueFacts::default()
-            },
-            source: ValueSource::None,
-        })
+        array_len(args.first()?.as_type()?)
     }
 }

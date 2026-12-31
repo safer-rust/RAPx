@@ -4,7 +4,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{BasicBlock, Body, Operand, Place, ProjectionElem, Rvalue};
 
 use crate::analysis::dataflow::types::DataflowGraph;
-use crate::util::def_use::{RelevantPlaces, operand_uses};
+use crate::util::def_use::{PlaceKey, RelevantPlaces, operand_uses};
 use crate::util::mir_utils;
 
 use super::super::BackwardSlicer;
@@ -29,23 +29,20 @@ impl<'tcx> BackwardSlicer<'tcx> {
         if place.projection.is_empty() {
             relevant
                 .enum_payload_writes
-                .retain(|(owner, local, _)| *owner != def_id || *local != place.local);
+                .retain(|(owner, key, _)| *owner != def_id || key.local() != Some(place.local));
         }
-        let enum_field_start = usize::from(
-            place
-                .projection
-                .first()
-                .is_some_and(|projection| matches!(projection.kind(), ProjectionElem::Deref)),
-        );
-        if place.projection.len() == enum_field_start + 2
-            && let ProjectionElem::Downcast(_, variant) = place.projection[enum_field_start].kind()
-            && matches!(place.projection[enum_field_start + 1].kind(), ProjectionElem::Field(..))
-            && (relevant
-                .enum_payload_writes
-                .contains(&(def_id, place.local, variant.as_usize()))
-                || (enum_field_start == 1
-                    && mir_utils::pointee_ty(body.local_decls[place.local].ty)
-                        .is_some_and(|ty| matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(def, _) if def.is_enum()))))
+        // A tag commits every field of this variant, even when the
+        // checkpoint reads just one. An indirect write may use another alias.
+        if let Some(projection) = mir_utils::field_projection(place)
+            && let Some(&(depth, variant)) = projection.variants.last()
+            && depth + 1 == projection.fields.len()
+            && (projection.indirect || {
+                let mut parent = PlaceKey::from_mir_place(place);
+                parent.fields.truncate(depth);
+                relevant
+                    .enum_payload_writes
+                    .contains(&(def_id, parent, variant.as_usize()))
+            })
         {
             let uses = collect_assignment_uses(rvalue, block, stmt_index, flow, &defs);
             items.push(RelevantItem::Statement {
@@ -88,13 +85,13 @@ impl<'tcx> BackwardSlicer<'tcx> {
                 Rvalue::Ref(_, _, src_place) | Rvalue::RawPtr(_, src_place) => src_place
                     .projection
                     .iter()
-                    .any(|p| matches!(p.kind(), rustc_middle::mir::ProjectionElem::Deref)),
+                    .any(|p| matches!(p.kind(), ProjectionElem::Deref)),
                 Rvalue::Use(operand, ..) => {
                     let is_projected = match operand {
                         Operand::Copy(p) | Operand::Move(p) => p
                             .projection
                             .iter()
-                            .any(|e| matches!(e.kind(), rustc_middle::mir::ProjectionElem::Deref)),
+                            .any(|e| matches!(e.kind(), ProjectionElem::Deref)),
                         _ => false,
                     };
                     dest_is_ptr || is_projected
@@ -116,11 +113,28 @@ impl<'tcx> BackwardSlicer<'tcx> {
         let is_pointee_write = place
             .projection
             .first()
-            .is_some_and(|p| matches!(p.kind(), rustc_middle::mir::ProjectionElem::Deref));
+            .is_some_and(|p| matches!(p.kind(), ProjectionElem::Deref));
 
-        if defs.intersects(relevant) || is_provenance_carrier || is_byte_write || is_pointee_write {
+        // A pointer captured before a projected store can observe the new bytes.
+        let indexed_write = place.projection.iter().any(|p| {
+            matches!(
+                p.kind(),
+                ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
+            )
+        });
+        if defs.intersects(relevant)
+            || is_provenance_carrier
+            || is_byte_write
+            || is_pointee_write
+            || (!place.projection.is_empty() && flow.node(place.local).address_taken)
+        {
             let mut uses = collect_assignment_uses(rvalue, block, stmt_index, flow, &defs);
-            if is_pointee_write {
+            for projection in place.projection.iter() {
+                if let ProjectionElem::Index(index) = projection {
+                    uses.insert_local(index);
+                }
+            }
+            if is_pointee_write || indexed_write {
                 uses.insert_local(place.local);
             }
             items.push(RelevantItem::Statement {
@@ -135,10 +149,6 @@ impl<'tcx> BackwardSlicer<'tcx> {
             // in the walk, skip it unless the assignment reads its own target.
             let already_seen: crate::compat::FxHashSet<crate::util::def_use::PlaceKey> =
                 relevant.places.clone();
-            let indexed_write = place
-                .projection
-                .iter()
-                .any(|p| matches!(p.kind(), rustc_middle::mir::ProjectionElem::Index(_)));
             if !indexed_write {
                 relevant.remove_all(&defs);
             }
@@ -197,7 +207,7 @@ fn collect_assignment_uses<'tcx>(
     if let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = rvalue {
         uses.insert_local(place.local);
         for projection in place.projection.iter() {
-            if let rustc_middle::mir::ProjectionElem::Index(index) = projection {
+            if let ProjectionElem::Index(index) = projection {
                 uses.insert_local(index);
             }
         }

@@ -282,6 +282,9 @@ impl<'tcx> VmExecutor<'tcx> {
                                 .cloned()
                         })
                         .or_else(|| {
+                            enum_value.input_payload(self.tcx, Some(*variant_index), *field_index)
+                        })
+                        .or_else(|| {
                             self.transparent_enum_payload_value(enum_value, *variant_index)
                         })?;
                     if position + 1 == place.projections.len() {
@@ -351,14 +354,8 @@ impl<'tcx> VmExecutor<'tcx> {
             TyKind::Ref(_, inner, _) => *inner,
             _ => return None,
         };
-        let TyKind::Adt(adt, _) = struct_ty.kind() else {
-            return None;
-        };
-        if !adt.is_struct()
-            || !adt.repr().transparent()
-            || adt.non_enum_variant().fields.len() != 1
-            || fields != [0]
-        {
+        let (index, field_ty) = self.transparent_field(struct_ty)?;
+        if fields != [index] {
             return None;
         }
         let pointee = self.transparent_struct_ptr_pointee(struct_ty)?;
@@ -369,7 +366,6 @@ impl<'tcx> VmExecutor<'tcx> {
         {
             return None;
         }
-        let field_ty = mir_utils::projected_field_ty(self.tcx, struct_ty, &fields)?;
         Some(VmValue {
             z3_term: base_value.z3_term.clone(),
             ty: field_ty,

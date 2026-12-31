@@ -86,19 +86,11 @@ impl<'tcx> VmExecutor<'tcx> {
             } => {
                 if let (Some(lhs), Some(rhs)) = (args.get(*lhs_arg), args.get(*rhs_arg)) {
                     let dest_ty = self.frame_body().local_decls[dest].ty;
-                    let TyKind::Tuple(fields) = dest_ty.kind() else {
-                        self.record_unsupported("overflow arithmetic result type");
-                        return;
-                    };
-                    if fields.len() != 2
-                        || fields[0] != lhs.ty
-                        || fields[0] != rhs.ty
-                        || fields[1] != self.tcx.types.bool
-                    {
+                    if lhs.ty != rhs.ty || !crate::vm::layout::overflow_pair(dest_ty, lhs.ty) {
                         self.record_unsupported("overflow arithmetic tuple fields");
                         return;
                     }
-                    let Some(layout) = self.integer_layout(fields[0]) else {
+                    let Some(layout) = self.integer_layout(lhs.ty) else {
                         self.record_unsupported("overflow arithmetic operand type");
                         return;
                     };
@@ -118,11 +110,11 @@ impl<'tcx> VmExecutor<'tcx> {
                     let mut root = VmValue::new(Int::fresh_const("overflow_tuple"), dest_ty);
                     root.facts.init = true;
                     self.write_local_path(dest, Vec::new(), root);
-                    let mut value = VmValue::new(result.value, fields[0]);
+                    let mut value = VmValue::new(result.value, lhs.ty);
                     value.facts.init = true;
                     self.set_field_value(dest, vec![0], value);
                     let overflow_term = result.overflow.ite(&self.int(1), &self.int(0));
-                    let mut overflow = VmValue::new(overflow_term, fields[1]);
+                    let mut overflow = VmValue::new(overflow_term, self.tcx.types.bool);
                     overflow.facts.init = true;
                     self.set_field_value(dest, vec![1], overflow);
                     self.content_mut(alloc_id).facts.init = true;

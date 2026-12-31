@@ -157,7 +157,8 @@ impl PropertyChecker {
             Some(CheckRequest::Null(args)) => (args.p.expr(), None),
             _ => return CheckResult::Unknown(UnknownReason::Unimplemented),
         };
-        let Some(value) = target.and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        let Some(value) =
+            target.and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -658,11 +659,9 @@ impl PropertyChecker {
         if single_element && let Some(req_ty) = required_ty {
             let val_pointee = mir_utils::pointee_ty(value.ty);
             if val_pointee.is_some_and(|ty| {
-                (maybe_uninit_inner(ty) == Some(req_ty)
-                    || maybe_uninit_inner(req_ty) == Some(ty))
+                (maybe_uninit_inner(ty) == Some(req_ty) || maybe_uninit_inner(req_ty) == Some(ty))
                     && vm_state.has_bounded_object_span(alloc_id, &value, ty)
-            })
-            {
+            }) {
                 return CheckResult::ProvedByRule;
             }
         }
@@ -792,8 +791,18 @@ impl PropertyChecker {
         });
 
         if Self::ty_is_maybe_uninit(value.ty)
-            && let Some(Operand::Copy(place) | Operand::Move(place)) = query.args.first()
+            && let Some(target) = property.target_place()
+            && target.projections.is_empty()
+            && let PlaceBase::Arg(index) = target.base
+            && let Some(Operand::Copy(place) | Operand::Move(place)) = query.args.get(index)
         {
+            if place.projection.is_empty()
+                && let Some(payload) = vm_state.initialized_payload_ty(place.local)
+                && requested_ty == Some(payload)
+                && count.as_u64() == Some(1)
+            {
+                return CheckResult::ProvedByRule;
+            }
             let all_bytes_written = || {
                 let Some(id) = vm_state.local_alloc_id(place.local) else {
                     return false;
@@ -857,9 +866,10 @@ impl PropertyChecker {
             if let Some((parent_ty, prefix)) = &vm_state.content(id).copied_prefix
                 && let Some((field_ty, parent)) =
                     super::typed::projected_field_source(vm_state, query, property, *parent_ty)
-                && parent.provenance.as_ref().is_some_and(|p| {
-                    p.alloc_id == id && p.offset.simplify().as_u64() == Some(0)
-                })
+                && parent
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|p| p.alloc_id == id && p.offset.simplify().as_u64() == Some(0))
                 && requested_ty == Some(field_ty)
                 && vm_state.path_implies(&count.le(1))
                 && vm_state.path_implies(&prefix.ge(1))

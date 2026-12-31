@@ -6,7 +6,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::{
     middle::codegen_fn_attrs::CodegenFnAttrFlags,
     mir::{
-        BasicBlock, Body, BorrowKind, CastKind, ConstOperand, Local, Location,
+        BasicBlock, BinOp, Body, BorrowKind, CastKind, ConstOperand, Local, Location,
         NonDivergingIntrinsic, Operand, Place, ProjectionElem, RETURN_PLACE, RawPtrKind, Rvalue,
         START_BLOCK, Statement, StatementKind, Terminator, TerminatorKind, UnOp, UnwindAction,
         visit::Visitor,
@@ -20,6 +20,45 @@ use crate::{
     def_ids::{diagnostic_api, intrinsic_api, lang_api, other_api, type_ids},
     util::mir_utils,
 };
+
+/// Only scalar operations with local destinations. Callers decide which
+/// operands are readable and whether they can prove remainder defined.
+pub(crate) fn pure_scalar_statement<'tcx>(
+    stmt: &Statement<'tcx>,
+    allow_remainder: bool,
+    readable: impl Fn(&Operand<'tcx>) -> bool,
+) -> bool {
+    let rv = match &stmt.kind {
+        StatementKind::Assign(a) if a.0.projection.is_empty() => &a.1,
+        StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {
+            return true;
+        }
+        _ => return false,
+    };
+    match rv {
+        Rvalue::Use(op, ..) | Rvalue::UnaryOp(UnOp::Not, op) => readable(op),
+        Rvalue::BinaryOp(op, operands) => {
+            (matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+            ) || (allow_remainder && *op == BinOp::Rem))
+                && readable(&operands.0)
+                && readable(&operands.1)
+        }
+        _ => false,
+    }
+}
 
 /// Where a standard write API guarantees an initialized pointee on normal
 /// return. The VM still executes the call; consumers use this only to relate

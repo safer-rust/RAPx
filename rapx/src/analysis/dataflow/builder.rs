@@ -149,6 +149,7 @@ impl DataflowGraph {
                     self.nodes[dst].ops[seq] = NodeOp::Repeat;
                 }
                 Rvalue::Ref(_, borrow_kind, place) => {
+                    self.nodes[place.local].address_taken = true;
                     let op = match borrow_kind {
                         BorrowKind::Shared => EdgeOp::Immut,
                         BorrowKind::Mut { .. } => EdgeOp::Mut,
@@ -219,6 +220,7 @@ impl DataflowGraph {
                     self.nodes[dst].ops[seq] = NodeOp::CopyForDeref;
                 }
                 Rvalue::RawPtr(_, place) => {
+                    self.nodes[place.local].address_taken = true;
                     let src = self.parse_place(place, block, stmt_idx);
                     self.add_node_edge(src, dst, EdgeOp::Nop, block, stmt_idx);
                     self.nodes[dst].ops[seq] = NodeOp::RawPtr;

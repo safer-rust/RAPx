@@ -7,6 +7,7 @@ use rustc_middle::{
 };
 use z3::ast::{Ast, Int};
 
+use super::layout::iterator_endpoints;
 use super::state::{
     AllocBoundFact, AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue,
 };
@@ -312,22 +313,6 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 }
 
-fn iterator_endpoints(ty: Ty<'_>) -> Option<(usize, usize)> {
-    let TyKind::Adt(adt, _) = ty.peel_refs().kind() else {
-        return None;
-    };
-    let end_field = if type_ids::is_std_iter_or_itermut(adt.did()) {
-        "end_or_len"
-    } else if type_ids::is_std_vec_into_iter(adt.did()) {
-        "end"
-    } else {
-        return None;
-    };
-    let ptr = super::layout::field_index(&adt, "ptr")?;
-    let end = super::layout::field_index(&adt, end_field)?;
-    Some((ptr, end))
-}
-
 /// An iterator whose traversal state can be generalized at a loop header.
 pub(crate) struct SliceCursor {
     pub(crate) local: Local,
@@ -353,9 +338,8 @@ impl SliceCursor {
             return None;
         };
         let (mut iter, count, mut fields) = if diagnostic_api::is_enumerate(tcx, def.did()) {
-            let index = super::layout::field_index(&def, "iter")?;
+            let (index, count) = super::layout::enumerate_fields(&def)?;
             let field = &def.non_enum_variant().fields[rustc_abi::FieldIdx::from_usize(index)];
-            let count = super::layout::field_index(&def, "count")?;
             (
                 mir_utils::field_ty(tcx, field, args),
                 Some(count),
@@ -507,18 +491,20 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(discriminant) = after.local_value(result).and_then(VmValue::discriminant) else {
             return false;
         };
-        if after.path_implies(&discriminant.eq(0)) {
+        let ty = after.frame_body().local_decls[result].ty;
+        let Some(layout) = after.option_layout(ty) else {
+            return false;
+        };
+        if after.path_implies(&discriminant.eq(&layout.none)) {
             after.path_implies(&(old_ptr.eq(&old_end) & new_ptr.eq(&old_ptr)))
                 && old_count
                     .zip(new_count)
                     .is_none_or(|(old, new)| after.path_implies(&new.z3_term.eq(&old.z3_term)))
-        } else if after.path_implies(&discriminant.eq(1)) {
-            let payload_path: &[usize] = if cursor.count.is_some() {
-                &[0, 1]
-            } else {
-                &[0]
+        } else if after.path_implies(&discriminant.eq(&layout.some)) {
+            let Some(payload_path) = layout.item_path(cursor.count.is_some()) else {
+                return false;
             };
-            let Some(payload) = after.field_value(result, payload_path) else {
+            let Some(payload) = after.field_value(result, &payload_path) else {
                 return false;
             };
             let Some(provenance) = payload.provenance.as_ref() else {

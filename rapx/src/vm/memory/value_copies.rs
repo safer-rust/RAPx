@@ -9,7 +9,7 @@ use super::whole_copy::quotient;
 use super::*;
 use crate::{
     contract::{Property, PropertyKind, attr::get_call_requires_from_annotation},
-    util::name::short_fn_name,
+    def_ids::lang_api,
 };
 use rustc_middle::ty::{ClauseKind, GenericArg};
 
@@ -318,7 +318,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.size_sym(stored);
         let unit = self.value_extent(stored, count).1;
         let bytes = (count * self.size_sym(ty)).simplify();
-        if let Some(len) = quotient(&bytes, &unit, 32) {
+        if let Some(len) = quotient(&bytes, &unit) {
             return Some((len, unit));
         }
         if !self.path_state.value_copies.is_empty() {
@@ -381,7 +381,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .any(|(clause, _)| {
                 matches!(clause.kind().skip_binder(), ClauseKind::Trait(bound)
                 if bound.self_ty() == ty
-                    && short_fn_name(self.tcx, bound.def_id()) == "TrivialClone")
+                    && lang_api::matches(self.tcx, bound.def_id(), lang_api::LangItem::TrivialClone))
             })
             || get_call_requires_from_annotation(self.tcx, self.target_def_id)
                 .properties
@@ -412,7 +412,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .as_ref()
             .and_then(|prov| {
                 let (root, offset) = self.storage_location(prov.alloc_id, &prov.offset);
-                let start = quotient(&offset, unit, 32)?;
+                let start = quotient(&offset, unit)?;
                 Some(ValuePlace::Memory { root, start })
             })
             .unwrap_or(ValuePlace::Unknown)
@@ -481,7 +481,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 && !self.has_alias_hazard(id)
                 && !self.local_allocations().any(|(_, local)| local == id)
             {
-                let size = quotient(&self.alloc(id).size, &unit, 32)?;
+                let size = quotient(&self.alloc(id).size, &unit)?;
                 others.push((
                     self.value_origin(self.int(2 * id.0 as u64), other.clone(), end),
                     other.ge(&self.int(0)) & other.lt(&size),

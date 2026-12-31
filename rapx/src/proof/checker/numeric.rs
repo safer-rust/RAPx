@@ -188,7 +188,7 @@ impl PropertyChecker {
         };
         let mut invalid = Vec::with_capacity(len);
         for index in 0..len {
-            let Some(lane) = vm_state.field_value(place.local, &[0, index]) else {
+            let Some(lane) = vm_state.simd_lane(place.local, index) else {
                 return CheckResult::Unknown(UnknownReason::Unimplemented);
             };
             invalid.push(ValidNum::mask_lane(vm_state, &lane.z3_term, &all_ones).not());

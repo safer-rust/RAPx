@@ -599,7 +599,7 @@ impl<'tcx> VmExecutor<'tcx> {
                         _ => {}
                     }
                     match value.map(|value| &value.source) {
-                        Some(ValueSource::FieldBorrow { base, fields })
+                        Some(ValueSource::FieldBorrow { base, fields, .. })
                             if *source != Some(*base) =>
                         {
                             fields.clone()

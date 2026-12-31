@@ -106,6 +106,36 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
+    /// Snapshot invalid bytes relative to the copy start before a possibly
+    /// overlapping destination write. Unknown extent taints the entire copy.
+    pub(super) fn copied_invalid_ranges(
+        &self,
+        source: &VmValue<'tcx>,
+        bytes: &Int,
+    ) -> Vec<Range<Int>> {
+        let mut result = Vec::new();
+        let Some(id) = source.provenance_alloc_id() else {
+            return result;
+        };
+        let root = self.root_alloc(id);
+        for view in std::iter::once(id).chain((root != id).then_some(root)) {
+            let Some(ranges) = &self.content(view).facts.invalidated.0 else {
+                return vec![self.int(0)..bytes.clone()];
+            };
+            let offset = &source.z3_term - &self.alloc(view).base;
+            for range in ranges {
+                let start = &range.start - &offset;
+                let end = &range.end - &offset;
+                let start = start.ge(0).ite(&start, &self.int(0)).simplify();
+                let end = end.le(bytes).ite(&end, bytes).simplify();
+                if !self.path_implies(&end.le(&start)) {
+                    result.push(start..end);
+                }
+            }
+        }
+        result
+    }
+
     pub(super) fn invalidate_written_range(
         &mut self,
         id: AllocId,
