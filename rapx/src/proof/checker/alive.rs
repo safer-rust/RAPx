@@ -31,7 +31,15 @@ impl PropertyChecker {
         };
         let (pointer, lifetime) = match args {
             AliveArgs::Storage(a) => (a.p, None),
-            AliveArgs::Lifetime(a) => (a.p, Some(a.lifetime)),
+            AliveArgs::Lifetime(a) => {
+                if let Some(expr) = a.n
+                    && let Some(n) = self.resolve_operand_term(vm_state, query, expr)
+                    && vm_state.path_implies(&n.eq(vm_state.int(0)))
+                {
+                    return CheckResult::ProvedByRule;
+                }
+                (a.p, Some(a.lifetime))
+            }
         };
         let Some(value) = pointer
             .expr()
@@ -42,6 +50,9 @@ impl PropertyChecker {
         // `Alive` on a struct does not implicitly target one of its pointer fields.
         if matches!(value.ty.kind(), TyKind::Adt(..)) {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        }
+        if lifetime.is_none() && self.empty_slice_storage(vm_state, &value) {
+            return CheckResult::ProvedByRule;
         }
         let allocation = vm_state.allocation(&value);
         let live = Alive::check(

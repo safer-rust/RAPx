@@ -320,10 +320,33 @@ impl PropertyChecker {
             return true;
         }
         let resolved = vm_state.instantiate_callsite_ty(query, ty);
-        if resolved != ty {
-            return self.is_concrete_zst(vm_state, resolved);
-        }
-        false
+        self.is_concrete_zst(vm_state, resolved)
+            || vm_state.contract_type_size(resolved).is_some_and(|size| {
+                size.as_u64().map_or_else(
+                    || vm_state.path_implies(&size.eq(vm_state.int(0))),
+                    |n| n == 0,
+                )
+            })
+    }
+
+    // Empty slice references have no backing storage obligation. Their
+    // address must still pass the independent NonNull and Align checks.
+    pub(super) fn empty_slice_storage<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        value: &VmValue<'tcx>,
+    ) -> bool {
+        let TyKind::Ref(_, target, _) = value.ty.kind() else {
+            return false;
+        };
+        let TyKind::Slice(elem) = target.kind_ref() else {
+            return false;
+        };
+        vm.contract_type_size(*elem)
+            .is_some_and(|size| vm.path_implies(&size.eq(vm.int(0))))
+            || vm
+                .len_from_value(value)
+                .is_some_and(|len| vm.path_implies(&len.eq(vm.int(0))))
     }
 
     pub(super) fn is_concrete_zst<'tcx>(&self, vm_state: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> bool {

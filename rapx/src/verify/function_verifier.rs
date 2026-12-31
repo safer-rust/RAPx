@@ -827,50 +827,10 @@ fn type_invariant_subject(property: &Property<'_>) -> Option<Local> {
 
 /// The MIR locals that the places of a property are rooted at.
 fn property_roots(property: &Property<'_>) -> FxHashSet<Local> {
-    fn collect_expr(expr: &ContractExpr<'_>, roots: &mut FxHashSet<Local>) {
-        match expr {
-            ContractExpr::Place(place) => {
-                roots.insert(place.base.to_local());
-            }
-            ContractExpr::Len(inner, _) | ContractExpr::IsEmpty(inner, _) => {
-                collect_expr(inner, roots);
-            }
-            ContractExpr::IndexAccess { slice, index } => {
-                collect_expr(slice, roots);
-                collect_expr(index, roots);
-            }
-            ContractExpr::Binary { lhs, rhs, .. } => {
-                collect_expr(lhs, roots);
-                collect_expr(rhs, roots);
-            }
-            ContractExpr::Unary { expr, .. } => collect_expr(expr, roots),
-            ContractExpr::If {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                collect_expr(&cond.lhs, roots);
-                collect_expr(&cond.rhs, roots);
-                collect_expr(then_expr, roots);
-                collect_expr(else_expr, roots);
-            }
-            _ => {}
-        }
-    }
-
     let mut roots = FxHashSet::default();
-    for arg in property.args() {
-        match arg {
-            PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => collect_expr(expr, &mut roots),
-            PropertyArg::Predicates(predicates) => {
-                for predicate in predicates {
-                    collect_expr(&predicate.lhs, &mut roots);
-                    collect_expr(&predicate.rhs, &mut roots);
-                }
-            }
-            _ => {}
-        }
-    }
+    safety_tags::ir::map_property_places(&mut property.clone(), &mut |place| {
+        roots.insert(place.base.to_local());
+    });
     roots
 }
 

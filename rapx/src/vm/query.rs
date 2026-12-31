@@ -145,6 +145,24 @@ impl<'tcx> VmExecutor<'tcx> {
             .collect()
     }
 
+    /// A symbolic struct layout must still fit every known field.
+    pub(crate) fn contract_size_possible(&self, ty: Ty<'tcx>, bytes: u64) -> bool {
+        if let Some(actual) = self.known_size_of_ty(ty) {
+            return actual == bytes;
+        }
+        let TyKind::Adt(adt, args) = ty.kind_ref() else {
+            return true;
+        };
+        !adt.is_struct()
+            || safety_tags::spec::Size::check_fields(
+                bytes,
+                adt.non_enum_variant()
+                    .fields
+                    .iter()
+                    .map(|field| self.known_size_of_ty(mir_utils::field_ty(self.tcx, field, args))),
+            )
+    }
+
     /// Exact size of a type, without substituting an element size for a DST
     /// or a default byte width when layout information is unavailable.
     pub(crate) fn contract_type_size(&self, ty: Ty<'tcx>) -> Option<Int> {

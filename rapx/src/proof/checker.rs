@@ -56,6 +56,7 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         }
         SliceOffset => PropertyChecker::check_slice_offset,
         Init => PropertyChecker::check_init,
+        Uninit => PropertyChecker::check_uninit,
         Typed => PropertyChecker::check_typed,
         Alias => PropertyChecker::check_alias,
         PropertyKind::WriteAccess => PropertyChecker::check_writable,
@@ -351,6 +352,9 @@ impl PropertyChecker {
             if let Some(result) = self.check_numeric_disjunction(vm_state, query, property) {
                 return result;
             }
+        }
+        if let Some(result) = self.check_guarded_disjunction(vm_state, query, property, &results) {
+            return result;
         }
         CheckResult::disjunction_with_guards(property.disjuncts().iter().zip(results).map(
             |(disjunct, result)| {

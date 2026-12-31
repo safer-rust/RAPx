@@ -160,36 +160,40 @@ pub(crate) fn has_owner_ptr_invariant<'tcx>(
     {
         return true;
     }
-    let key = public_def_path(tcx, adt.did());
-    let Some(entries) = get_std_type_invariants().get(&key) else {
-        return false;
-    };
-    entries.iter().any(|entry| {
-        invariants::owner_field(entry, kind)
-            .and_then(|arg| {
-                let mut field_ty = ty;
-                arg.split('.')
-                    .map(|name| {
-                        let TyKind::Adt(adt, substs) = field_ty.kind_ref() else {
-                            return None;
-                        };
-                        if adt.is_enum() {
-                            return None;
-                        }
-                        let field = adt.non_enum_variant().fields.iter().enumerate().find(
-                            |(index, field)| {
-                                name.parse::<usize>().ok() == Some(*index)
-                                    || field.name.as_str() == name
-                            },
-                        )?;
-                        field_ty = mir_utils::field_ty(tcx, field.1, substs);
-                        Some(field.0)
-                    })
-                    .collect::<Option<Vec<_>>>()
-            })
-            .as_deref()
-            == Some(path)
-    })
+    std_owner_paths(tcx, ty, kind).any(|field| field == path)
+}
+
+// Both transfer analysis and the VM need the field storing a container's
+// backing pointer, even when allocation depends on the element layout.
+pub(crate) fn std_owner_paths<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    kind: PropertyKind,
+) -> impl Iterator<Item = Vec<usize>> {
+    ty.ty_adt_def()
+        .into_iter()
+        .flat_map(move |adt| invariants::owner_fields(&public_def_path(tcx, adt.did()), kind))
+        .filter_map(move |arg| {
+            let mut field_ty = ty;
+            arg.split('.')
+                .map(|name| {
+                    let TyKind::Adt(adt, substs) = field_ty.kind_ref() else {
+                        return None;
+                    };
+                    if adt.is_enum() {
+                        return None;
+                    }
+                    let (index, field) = adt.non_enum_variant().fields.iter().enumerate().find(
+                        |(index, field)| {
+                            name.parse::<usize>().ok() == Some(*index)
+                                || field.name.as_str() == name
+                        },
+                    )?;
+                    field_ty = mir_utils::field_ty(tcx, field, substs);
+                    Some(index)
+                })
+                .collect()
+        })
 }
 
 /// Instantiate JSON type invariants for a value, without a function signature.
@@ -230,21 +234,10 @@ fn collect_type_invariants<'tcx>(
         return Vec::new();
     }
     let (type_path, elem_ty) = type_path_key(tcx, ty);
-    let zst_vec = ty
-        .peel_refs()
-        .ty_adt_def()
-        .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
-        && elem_ty
-            .and_then(|elem| {
-                ty.peel_refs()
-                    .ty_adt_def()
-                    .and_then(|adt| mir_utils::layout_of_ty(tcx, adt.did(), elem))
-            })
-            .is_some_and(|layout| layout.size.bytes() == 0);
     invariants::bind_templates(
         &type_path,
         root == PlaceBase::Return && ty.is_ref(),
-        zst_vec,
+        false, // Layout guards are evaluated in the template.
         |use_element| InvariantScope {
             tcx,
             ty,

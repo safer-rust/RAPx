@@ -164,3 +164,19 @@ unsound_weak_tests! {
         | "unsound_symbolic_odd_even_zero"
         | "unsound_loop_odd_even_zero" => "Init",
 }
+
+#[test]
+fn uninit_hazard() {
+    let output = run_with_args("verify_units/init/uninit_hazard", CMD_VERIFY_TARGETED);
+    for (function, result, verdict) in [
+        ("invalid_integer", "UNSOUND", "Failed"),
+        ("overwritten_integer", "UNSOUND", "Failed"),
+        ("valid_storage", "SOUND", "Proved"),
+        ("valid_unit", "SOUND", "Proved"),
+        ("generic_value", "UNKNOWN", "Unknown"),
+    ] {
+        assert_function_result(&output, function, result);
+        let block = extract_block_after(&output, &format!("function: {function}"));
+        assert_contain(block, &format!("[hazard] Uninit | {verdict}"));
+    }
+}

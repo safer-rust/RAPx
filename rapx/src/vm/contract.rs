@@ -69,33 +69,6 @@ pub(crate) fn call_arg_binding<'tcx>(
     }
 }
 
-/// The `Size(T, 0) || Deref(p, T, n)` part of an expanded `ValidPtr`. Its memory
-/// facts cover `n * size_of::<T>()` bytes, so they also hold for a zero-sized `T`.
-fn zero_sized_or_access<'a, 'tcx>(disjuncts: &'a [Property<'tcx>]) -> Option<&'a Property<'tcx>> {
-    let [size, access] = disjuncts else {
-        return None;
-    };
-    let Property::Atom(size) = size else {
-        return None;
-    };
-    let (
-        PropertyKind::Size,
-        [
-            PropertyArg::Ty(ty),
-            PropertyArg::Expr(ContractExpr::Const(0)),
-        ],
-    ) = (size.kind, size.args.as_slice())
-    else {
-        return None;
-    };
-    let mut same_type = true;
-    access.visit_atoms(&mut |atom| {
-        same_type &= matches!(atom.kind, PropertyKind::Allocated | PropertyKind::InBound)
-            && matches!(atom.args.get(1), Some(PropertyArg::Ty(accessed)) if accessed == ty);
-    });
-    same_type.then_some(access)
-}
-
 impl<'tcx> VmExecutor<'tcx> {
     /// Assume a contract. The caller must continue all alternatives of a disjunction.
     pub(crate) fn assert_contract_fact(&mut self, property: &Property<'tcx>) {
@@ -152,10 +125,6 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.push_path_constraint(formula);
                     return;
                 }
-                if let Some(access) = zero_sized_or_access(&or.disjuncts) {
-                    self.assert_fact_inner(access);
-                    return;
-                }
                 self.assume_one_of(&or.disjuncts);
             }
         }
@@ -165,20 +134,48 @@ impl<'tcx> VmExecutor<'tcx> {
     /// formula. Such facts live in the memory model, which cannot store "one of
     /// these", so every alternative gets its own state.
     fn assume_one_of(&mut self, disjuncts: &[Property<'tcx>]) {
-        // A disjunct that already holds makes the assumption trivial.
-        if disjuncts.iter().any(|disjunct| {
-            self.contract_formula(disjunct)
-                .is_some_and(|formula| formula.simplify().as_bool() == Some(true))
-        }) {
-            return;
-        }
         let Some((last, others)) = disjuncts.split_last() else {
             return;
         };
         let mut alternatives = Vec::new();
         for disjunct in others {
+            // A symbolic layout may first occur in a guard. Intern its
+            // size before the read-only formula lookup.
+            if let Some(SizeArgs::Bytes(args)) = SizeArgs::from_property(disjunct)
+                && !matches!(
+                    args.t.kind(),
+                    TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
+                )
+            {
+                self.size_sym(args.t);
+            }
+            let formula = self.contract_formula(disjunct);
+            match formula
+                .as_ref()
+                .and_then(|guard| guard.simplify().as_bool())
+            {
+                Some(false) => continue,
+                Some(true) => {
+                    for branch in alternatives {
+                        self.add_alternative(branch);
+                    }
+                    return;
+                }
+                None => {}
+            }
             let mut state = self.fork_current();
-            state.assert_fact_inner(disjunct);
+            // Numeric guards partition the layout and count cases. Pointer
+            // alternatives also need the memory facts recorded by assertion.
+            if matches!(
+                disjunct.kind(),
+                Some(PropertyKind::Size | PropertyKind::ValidNum)
+            ) && let Some(guard) = formula
+            {
+                state.push_path_constraint(guard.clone());
+                self.push_path_constraint(guard.not());
+            } else {
+                state.assert_fact_inner(disjunct);
+            }
             alternatives.push(Box::new(state));
         }
         self.assert_fact_inner(last);
@@ -250,8 +247,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 let SizeArgs::Bytes(args) = SizeArgs::from_property(property)? else {
                     return None;
                 };
-                let actual = self.contract_type_size(args.t)?;
                 let expected = self.eval_contract_expr_simple(args.bytes)?;
+                if let Some(bytes) = expected.simplify().as_u64()
+                    && !self.contract_size_possible(args.t, bytes)
+                {
+                    return Some(Bool::from_bool(false));
+                }
+                let actual = self.contract_type_size(args.t)?;
                 Some(Size::bytes(self, &actual, &expected))
             }
             Property::Atom(_) => self.index_contract_condition(property, None),
@@ -465,7 +467,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.record_for_each_owning(property);
             }
             PropertyKind::Alive => {
-                if let Some(id) = self.contract_alloc_id_field_aware(property) {
+                if property.args().get(2).is_none_or(|arg| {
+                    self.resolve_contract_count(arg)
+                        .is_some_and(|n| self.path_implies(&n.eq(self.int(0)).not()))
+                }) && let Some(id) = self.contract_alloc_id_field_aware(property)
+                {
                     // The region is bound at parse time (`bind_alive_regions`):
                     // struct invariants against the struct, function `requires`
                     // against the function.
@@ -503,6 +509,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 self.record_for_each_allocated(property);
             }
             PropertyKind::Typed => {
+                // A range establishes a fact about its first element only when nonempty.
+                if !self.nonempty_contract_range(property) {
+                    return;
+                }
                 if let Some(val) = self.contract_target_value(property)
                     && let Some(expected_ty) = property
                         .try_type_arg_at(1)
@@ -510,7 +520,6 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     if let Some(alloc_id) = val.provenance_alloc_id() {
                         if property.for_each().is_none()
-                            && property.args().len() <= 2
                             && let Some(prov) = &val.provenance
                         {
                             self.content_mut(alloc_id)
@@ -859,6 +868,14 @@ impl<'tcx> VmExecutor<'tcx> {
         Some((ty?, count))
     }
 
+    // An omitted count denotes a single object.
+    fn nonempty_contract_range(&self, property: &Property<'tcx>) -> bool {
+        property.args().get(2).is_none_or(|n| {
+            self.resolve_contract_count(n)
+                .is_some_and(|count| self.path_implies(&count.gt(self.int(0))))
+        })
+    }
+
     fn resolve_contract_count(&self, arg: &PropertyArg<'tcx>) -> Option<Int> {
         match arg {
             PropertyArg::Expr(expr) | PropertyArg::ForEach(expr) => {
@@ -1161,7 +1178,7 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             ContractExpr::Len(inner, _) => {
                 let val = self.eval_pointee_expr_value(alloc_id, view_ty, inner)?;
-                self.len_from_value(&val)
+                self.contract_len(&val)
             }
             _ => None,
         }
@@ -1617,10 +1634,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }) {
                     return Some(term);
                 }
-                if self.is_local_adt_receiver(&val) {
-                    return None;
-                }
-                self.len_from_value(&val)
+                self.contract_len(&val)
             }
             ContractExpr::MethodCall {
                 receiver,
@@ -1657,9 +1671,16 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    pub(crate) fn is_local_adt_receiver(&self, value: &VmValue<'tcx>) -> bool {
+    pub(super) fn contract_len(&self, value: &VmValue<'tcx>) -> Option<Int> {
         let ty = mir_utils::pointee_ty(value.ty).unwrap_or(value.ty);
-        matches!(ty.kind(), TyKind::Adt(adt, _) if adt.did().as_local().is_some())
+        // SIMD layout may include padding after the last lane.
+        if let Some((_, lanes)) = self.simd_lane_type(ty) {
+            return Some(self.int(lanes as u64));
+        }
+        if matches!(ty.kind(), TyKind::Adt(adt, _) if adt.did().as_local().is_some()) {
+            return None;
+        }
+        self.len_from_value(value)
     }
 
     /// A binary contract operator. Assumed facts and checked obligations both

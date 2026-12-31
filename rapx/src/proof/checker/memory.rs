@@ -543,6 +543,13 @@ impl PropertyChecker {
         let Some(count) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
+        if self.empty_slice_storage(vm_state, &value)
+            && required_ty.is_some_and(|ty| matches!(value.ty.kind(), TyKind::Ref(_, target, _) if matches!(target.kind_ref(), TyKind::Slice(elem) if *elem == ty)))
+            && (vm_state.path_implies(&count.eq(vm_state.int(0)))
+                || self.is_zst_type(vm_state, query, ty))
+        {
+            return CheckResult::ProvedByRule;
+        }
         let Some(alloc_id) = allocation else {
             if value.facts.dangling {
                 return CheckResult::Failed;
@@ -755,7 +762,9 @@ impl PropertyChecker {
         let Some((contract_ty, count)) = self.memory_access(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if count.as_u64() == Some(0) {
+        if vm_state.path_implies(&count.eq(vm_state.int(0)))
+            || self.is_zst_type(vm_state, query, contract_ty)
+        {
             return CheckResult::ProvedByRule;
         }
 

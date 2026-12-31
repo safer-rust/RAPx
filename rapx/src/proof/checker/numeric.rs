@@ -46,6 +46,49 @@ impl PropertyChecker {
         self.smt_check(&solver, &matches.not())
     }
 
+    // When a numeric alternative is false, the remaining obligation
+    // must hold under that same valuation. Recheck with a fresh cache.
+    pub(super) fn check_guarded_disjunction<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        results: &[CheckResult],
+    ) -> Option<CheckResult> {
+        let mut guards = Vec::new();
+        let mut obligation = None;
+        for (branch, result) in property.disjuncts().iter().zip(results) {
+            if branch.contract_kind() != safety_tags::ContractKind::Precond {
+                return None;
+            }
+            if let Some(args) = ValidNumArgs::from_property(branch) {
+                let terms = args
+                    .condition
+                    .iter()
+                    .map(|pred| self.numeric_condition(vm, Some(query), pred))
+                    .collect::<Option<Vec<_>>>()?;
+                guards.push(ValidNum::all(terms)?);
+            } else if branch.kind() == Some(PropertyKind::Size)
+                && matches!(result, CheckResult::Failed)
+            {
+                continue;
+            } else if obligation.replace(branch).is_some() {
+                return None;
+            }
+        }
+        let obligation = obligation?;
+        if guards.is_empty() {
+            return None;
+        }
+        let condition = Bool::or(&guards);
+        if vm.path_implies(&condition) {
+            return Some(CheckResult::ProvedBySmt);
+        }
+        let mut remaining = vm.clone();
+        remaining.push_path_constraint(condition.not());
+        Some(self.check_inner(&remaining, query, obligation, &Default::default()))
+    }
+
     /// A boolean return guard and its conclusion must hold on the same model.
     /// Checking the alternatives separately can lose their correlation.
     pub(super) fn check_numeric_disjunction<'tcx>(

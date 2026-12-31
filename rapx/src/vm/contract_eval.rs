@@ -343,10 +343,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     return Some(term);
                 }
-                if self.is_local_adt_receiver(&val) {
-                    return None;
-                }
-                self.len_from_value(&val)
+                self.contract_len(&val)
             }
             ContractExpr::MethodCall {
                 receiver,

@@ -1,4 +1,4 @@
-//! Checkers for `Typed` and `Size`.
+//! Checkers for type validity and layout.
 //!
 //! `Typed` matches an allocation's `element_ty` (or a field at the provenance
 //! offset) against the expected type; `Size` checks `sized`/`unsized`/exact
@@ -15,7 +15,7 @@ use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
-use rustc_middle::ty::{Ty, TyKind};
+use rustc_middle::ty::{Ty, TyKind, TypeVisitableExt, layout::ValidityRequirement};
 use safety_tags::spec::{
     Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, SizeArgs, StoredType, StructField,
     StructFields, Typed, TypedEvidence,
@@ -151,10 +151,13 @@ impl PropertyChecker {
         if allocation.is_some() && access.is_none() {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let (count, bytes) = match access {
+        let (count, bytes) = match &access {
             Some((ty, n)) => {
-                let (count, n) = resolve_count(vm_state, &n);
-                (count, Some(vm_state.access_bytes(&value, ty, n).simplify()))
+                let (count, n) = resolve_count(vm_state, n);
+                (
+                    count,
+                    Some(vm_state.access_bytes(&value, *ty, n).simplify()),
+                )
             }
             None => (ElementCount::Unknown, None),
         };
@@ -270,15 +273,18 @@ impl PropertyChecker {
             extent,
             symbolic_range: &symbolic_range,
             recorded: &|| {
-                count_expr.is_none()
-                    && allocation.is_some_and(|id| {
-                        value.provenance.as_ref().is_some_and(|prov| {
-                            vm_state
-                                .content(id)
-                                .typed_facts
-                                .contains(&(prov.offset.clone(), expected_ty))
-                        })
-                    })
+                value.provenance.as_ref().is_some_and(|prov| {
+                    // A later guard may establish coverage of a symbolic Init range.
+                    (count_expr.is_none()
+                        && vm_state
+                            .content(prov.alloc_id)
+                            .typed_facts
+                            .contains(&(prov.offset.clone(), expected_ty)))
+                        || (property.for_each().is_none()
+                            && access.as_ref().is_some_and(|(_, n)| {
+                                vm_state.initialized_prefix_covers(prov, expected_ty, n)
+                            }))
+                })
             },
             stored: &stored,
             fields: &fields,
@@ -304,6 +310,34 @@ impl PropertyChecker {
 
     pub(super) fn ty_is_maybe_uninit(ty: Ty<'_>) -> bool {
         crate::def_ids::strips_to_maybe_uninit(ty)
+    }
+
+    pub(super) fn check_uninit<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> CheckResult {
+        let Some(args) = safety_tags::spec::UninitArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        };
+        CheckResult::from_evidence(args.check(|ty| {
+            let ty = vm.instantiate_callsite_ty(query, *ty);
+            if self.is_generic_ty(ty) || ty.has_escaping_bound_vars() {
+                return None;
+            }
+            let env = crate::compat::typing_env_post_analysis(vm.tcx, query.caller);
+            // Check the actual uninitialized representation. The intrinsic's
+            // mitigation may fill bytes with 0x01 and accept invalid values.
+            mir_utils::catch_panic(|| {
+                vm.tcx.check_validity_requirement((
+                    ValidityRequirement::Uninit,
+                    env.as_query_input(ty),
+                ))
+            })
+            .ok()?
+            .ok()
+        }))
     }
 
     pub(super) fn check_size<'tcx>(
@@ -345,22 +379,8 @@ impl PropertyChecker {
                 let Some(expected) = self.resolve_operand_term(vm_state, query, a.bytes) else {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 };
-                // A cached symbolic layout must still fit every known field.
-                // Rule out impossible sizes before sending a disjunction to SMT.
-                if let TyKind::Adt(adt, args) = resolved_ty.kind_ref()
-                    && adt.is_struct()
-                    && let Some(bytes) = expected.simplify().as_u64()
-                    && vm_state.known_size_of_ty(resolved_ty).is_none()
-                    && !Size::check_fields(
-                        bytes,
-                        adt.non_enum_variant().fields.iter().map(|field| {
-                            vm_state.known_size_of_ty(mir_utils::field_ty(
-                                vm_state.tcx,
-                                field,
-                                args,
-                            ))
-                        }),
-                    )
+                if let Some(bytes) = expected.simplify().as_u64()
+                    && !vm_state.contract_size_possible(resolved_ty, bytes)
                 {
                     return CheckResult::Failed;
                 }

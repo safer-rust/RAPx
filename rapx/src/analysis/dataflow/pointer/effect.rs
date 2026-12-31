@@ -7,7 +7,7 @@ use crate::analysis::dataflow::{call_read, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
 use crate::contract::MirBase as _;
 use crate::contract::attr::instantiated_invariants;
-use crate::contract::type_invariants::get_type_invariants_from_json;
+use crate::contract::type_invariants::std_owner_paths;
 use crate::contract::{ContractKind, PropertyKind};
 use crate::def_ids::type_ids;
 use crate::util::mir_utils;
@@ -128,13 +128,11 @@ fn ownership_transfer_source_arg(tcx: TyCtxt<'_>, callee: DefId) -> Option<usize
     let ty::Adt(adt, _) = output.kind() else {
         return None;
     };
-    let mut invariants =
-        get_type_invariants_from_json(tcx, output, crate::contract::PlaceBase::Return);
-    invariants.extend(instantiated_invariants(tcx, callee, output));
-    let mut paths: Vec<_> = invariants
+    let mut paths: Vec<_> = instantiated_invariants(tcx, callee, output)
         .iter()
         .filter(|invariant| invariant.kind() == Some(PropertyKind::Owning))
         .filter_map(|invariant| invariant.target_place()?.plain_field_path())
+        .chain(std_owner_paths(tcx, output, PropertyKind::Owning))
         .collect();
     if type_ids::is_std_rc(adt.did()) || type_ids::is_std_arc(adt.did()) {
         paths.push(vec![0]);

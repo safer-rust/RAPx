@@ -2,14 +2,14 @@
 #[test]
 fn alive_sound_01() {
     let output = run_with_args("verify_units/alive/alive_sound_01", CMD_VERIFY_TARGETED);
-    assert_contain(&output, "function: SliceHost::<'a, T>::get");
+    assert_function_result(&output, "SliceHost::<'a, T>::get", "SOUND");
     assert_contain(&output, "Alive | Proved");
 }
 
 #[test]
 fn alive_sound_02() {
     let output = run_with_args("verify_units/alive/alive_sound_02", CMD_VERIFY_TARGETED);
-    assert_contain(&output, "function: MutSliceHost::<'a, T>::get_mut");
+    assert_function_result(&output, "MutSliceHost::<'a, T>::get_mut", "SOUND");
     assert_contain(&output, "Alive | Proved");
 }
 
