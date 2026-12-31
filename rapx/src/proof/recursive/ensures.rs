@@ -10,7 +10,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use z3::ast::{Bool, Int};
 
-pub(crate) fn declared_goals(
+pub(super) fn declared_goals(
     tcx: TyCtxt<'_>,
     id: DefId,
     inputs: &[Int],

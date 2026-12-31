@@ -3739,7 +3739,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         if is_pure_field || deref_field {
             if let Some(base_val) = self.local_value(place.local)
-                && self.is_len_field_read(base_val.ty, field_path)
+                && Self::is_len_field_read(base_val.ty, field_path)
                 && let Some(len) = self.len_from_value(base_val)
             {
                 return Some(VmValue::new(len, place_ty));
@@ -4076,44 +4076,6 @@ impl<'tcx> VmExecutor<'tcx> {
             )?
         };
         Some(VmValue::new(layout.wrap(&byte).simplify(), ty))
-    }
-
-    /// Whether `field_path` selects a length field.
-    fn is_len_field_read(&self, ty: Ty<'tcx>, field_path: &[usize]) -> bool {
-        if field_path.is_empty() {
-            return false;
-        }
-        let mut view_ty = match ty.kind_ref() {
-            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => match inner.kind_ref() {
-                TyKind::Slice(_) | TyKind::Str => {
-                    return field_path == [1];
-                }
-                TyKind::Adt(..) => *inner,
-                _ => return false,
-            },
-            TyKind::Adt(..) => ty,
-            _ => return false,
-        };
-        for (index, &field_idx) in field_path.iter().enumerate() {
-            let TyKind::Adt(adt, substs) = view_ty.kind_ref() else {
-                return false;
-            };
-            if !adt.is_struct() {
-                return false;
-            }
-            let Some(field) = adt
-                .non_enum_variant()
-                .fields
-                .get(rustc_abi::FieldIdx::from_usize(field_idx))
-            else {
-                return false;
-            };
-            if index + 1 == field_path.len() {
-                return field.name.as_str() == "len";
-            }
-            view_ty = mir_utils::field_ty(self.tcx, field, substs);
-        }
-        false
     }
 
     /// Create an unknown value for a place.

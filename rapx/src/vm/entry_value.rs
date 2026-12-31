@@ -57,7 +57,14 @@ impl<'tcx> VmExecutor<'tcx> {
                     && mir_utils::closed_trait_types(self.tcx, owner).is_some_and(|types| {
                         let env = typing_env_post_analysis(self.tcx, caller);
                         types.into_iter().all(|item| {
-                            let ok = prove_snapshot(self.tcx, env, method, item).is_some();
+                            let ok = prove_snapshot(
+                                self.tcx,
+                                env,
+                                method,
+                                item,
+                                self.policy.recursive_summaries,
+                            )
+                            .is_some();
                             rap_debug!(
                                 "{} for {item}: return = mem(self)@fn_entry proved={ok}",
                                 self.tcx.def_path_str(method)
@@ -97,6 +104,7 @@ pub(crate) fn prove_snapshot<'tcx>(
     env: TypingEnv<'tcx>,
     method: DefId,
     ty: Ty<'tcx>,
+    recursive_summaries: Option<super::recursive::Infer>,
 ) -> Option<()> {
     if tcx.generics_of(method).count() != 1 || mir_utils::ty_has_type_param(ty) {
         return None;
@@ -151,7 +159,10 @@ pub(crate) fn prove_snapshot<'tcx>(
         tcx,
         def_id,
         Some(tcx.arena.alloc(body)),
-        ExecutionPolicy::PROOF,
+        ExecutionPolicy {
+            recursive_summaries,
+            ..Default::default()
+        },
     );
     let Ok([mut state]) = <[_; 1]>::try_from(session.initial_states(&[])) else {
         return None;

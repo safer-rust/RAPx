@@ -13,7 +13,7 @@ use crate::vm::{
     VmExecutor,
     outcome::ExecutionOutcome,
     prefix_cache::{PrefixItemKey as GoalItemKey, PrefixStateCache, item_keys},
-    session::{CleanupPolicy, ExecutionPolicy, VmSession},
+    session::{CleanupPolicy, VmSession},
 };
 
 use crate::vm::RelevantItem;
@@ -73,7 +73,7 @@ impl<'tcx> VmCache<'tcx> {
     ) -> Self {
         Self {
             budget,
-            session: VmSession::new(tcx, target, body, ExecutionPolicy::PROOF),
+            session: VmSession::new(tcx, target, body, crate::proof::execution_policy()),
             prefixes: PrefixStateCache::new(),
             states: FxHashMap::default(),
         }

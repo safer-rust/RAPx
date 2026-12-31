@@ -4,7 +4,11 @@
 mod ensures;
 mod induction;
 
-pub(crate) use ensures::declared_goals;
+use crate::vm::{
+    VmExecutor,
+    recursive::{ReturnPath, Summary},
+};
+use std::rc::Rc;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
@@ -80,34 +84,20 @@ fn argument_remainders(args: &[Int], result: &Int, constraints: &mut Vec<Bool>) 
 
 /// Verified templates. The VM can cache and apply them without handling
 /// individual candidate kinds or unproved hypotheses.
-pub(crate) struct Summary {
+struct VerifiedSummary {
     function: FuncDecl,
     facts: Vec<Fact>,
     inputs: Vec<Int>,
     paths: Vec<ReturnPath>,
 }
 
-impl Summary {
-    pub(crate) fn arity(&self) -> usize {
-        self.function.arity()
-    }
-
+impl VerifiedSummary {
     fn application(&self, args: &[Int]) -> Int {
         let actuals: Vec<_> = args.iter().map(|a| a as &dyn Ast).collect();
         self.function
             .apply(&actuals)
             .as_int()
             .expect("integer summary")
-    }
-
-    /// Restrict this application to finite executions. These constraints
-    /// can confirm a counterexample but must never be used to prove safety.
-    fn witness(&self, args: &[Int], result: &Int) -> Option<Bool> {
-        if args.len() != self.arity() || self.application(args) != *result {
-            return None;
-        }
-        let mut budget = crate::limit::PATH_LIMIT;
-        Some(self.unfold(args, result, crate::limit::MAX_INLINE_DEPTH, &mut budget))
     }
 
     fn unfold(&self, args: &[Int], result: &Int, depth: usize, budget: &mut usize) -> Bool {
@@ -139,8 +129,24 @@ impl Summary {
         }
         Bool::or(&alternatives)
     }
+}
 
-    pub(crate) fn constraints(&self, args: &[Int], result: &Int) -> Vec<Bool> {
+impl Summary for VerifiedSummary {
+    fn arity(&self) -> usize {
+        self.function.arity()
+    }
+
+    /// Restrict this application to finite executions. These constraints
+    /// can confirm a counterexample but must never be used to prove safety.
+    fn witness(&self, args: &[Int], result: &Int) -> Option<Bool> {
+        if args.len() != self.arity() || self.application(args) != *result {
+            return None;
+        }
+        let mut budget = crate::limit::PATH_LIMIT;
+        Some(self.unfold(args, result, crate::limit::MAX_INLINE_DEPTH, &mut budget))
+    }
+
+    fn constraints(&self, args: &[Int], result: &Int) -> Vec<Bool> {
         // Replay accepts only deterministic scalar computations. Equal inputs
         // must give equal results even when the proved facts are incomplete.
         let value = self.application(args);
@@ -170,7 +176,7 @@ impl Summary {
 
 /// A model of necessary postconditions may choose an impossible return value.
 /// Only use bounded replay to confirm a failing query.
-pub(crate) fn confirm_witness(solver: &Solver, summaries: &[std::rc::Rc<Summary>]) -> bool {
+pub(crate) fn confirm_witness(solver: &Solver, summaries: &[Rc<dyn Summary>]) -> bool {
     if summaries.is_empty() {
         return true;
     }
@@ -207,13 +213,6 @@ pub(crate) fn confirm_witness(solver: &Solver, summaries: &[std::rc::Rc<Summary>
     confirmed
 }
 
-pub(crate) struct ReturnPath {
-    pub(crate) conditions: Vec<Bool>,
-    pub(crate) calls: Vec<(Vec<Int>, Int)>,
-    pub(crate) result: Int,
-    pub(crate) remainders: Vec<(Int, Int, Int)>,
-}
-
 fn candidates(arity: usize) -> Vec<Fact> {
     let mut facts = vec![Fact::Zero, Fact::Positive, Fact::ZeroIffInputsZero];
     for i in 0..arity {
@@ -229,7 +228,7 @@ fn candidates(arity: usize) -> Vec<Fact> {
 
 /// Keep unsupported clauses in the total so they are still reported as unproved.
 #[derive(Default)]
-pub(crate) struct DeclaredGoals {
+struct DeclaredGoals {
     count: usize,
     goals: Vec<Fact>,
 }
@@ -240,8 +239,10 @@ pub(crate) fn infer(
     ctfe: bool,
     inputs: &[Int],
     mut paths: Vec<ReturnPath>,
-    declared: DeclaredGoals,
-) -> Option<Summary> {
+) -> Option<Rc<dyn Summary>> {
+    let declared = ensures::declared_goals(tcx, id, inputs, |function, formals| {
+        VmExecutor::recursive_postcondition(tcx, id, function, formals)
+    });
     // An explicit promise may need ordinary bounds as auxiliary
     // invariants. Check both together and recheck after any elimination.
     let mut goals = candidates(inputs.len());
@@ -263,11 +264,11 @@ pub(crate) fn infer(
     (!crate::limit::verify_budget_expired()).then(|| {
         let sort = Sort::int();
         let name = format!("recursive_{}_{ctfe}", id.index.as_u32());
-        Summary {
+        Rc::new(VerifiedSummary {
             function: FuncDecl::new(name, &vec![&sort; inputs.len()], &sort),
             facts: proved,
             inputs: inputs.to_vec(),
             paths,
-        }
+        }) as Rc<dyn Summary>
     })
 }

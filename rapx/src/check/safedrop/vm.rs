@@ -178,7 +178,7 @@ pub(crate) fn analyze<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, paths: &PathTree) 
                     max_mir_items: crate::limit::MAX_INLINE_MIR_ITEMS,
                     solver_timeout_ms: crate::limit::SAFEDROP_INLINE_TIMEOUT_MS,
                 }),
-                recursive_summaries: false,
+                recursive_summaries: None,
             },
         );
         let body = tcx.optimized_mir(def_id);
@@ -279,6 +279,7 @@ fn record_dangling_exit<'tcx>(
             // Aggregate provenance describes its storage; inspect declared owner fields instead.
             TyKind::Adt(..) if local_idx == 0 => state
                 .container_ptr_fields(ty)
+                .unwrap_or_else(|partial| partial)
                 .into_iter()
                 .filter(|path| state.pointer_ownership_at_path(ty, path).is_some())
                 .filter_map(|path| {

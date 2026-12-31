@@ -19,7 +19,7 @@ enum Argument<'tcx> {
 }
 
 struct ConstCall<'tcx> {
-    summary: Rc<Summary>,
+    summary: Rc<dyn Summary>,
     args: Vec<Argument<'tcx>>,
 }
 
@@ -34,7 +34,7 @@ impl<'tcx> ConstCall<'tcx> {
             })
             .collect();
         vm.constrain_integer_input(&value.z3_term, value.ty);
-        vm.apply_summary(&self.summary, &terms, &value.z3_term);
+        vm.apply_summary(self.summary.as_ref(), &terms, &value.z3_term);
     }
 }
 

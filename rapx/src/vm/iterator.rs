@@ -42,7 +42,10 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some(elem_ty) = args.iter().find_map(|arg| arg.as_type()) else {
             return;
         };
-        let Some(mut start) = self.field_value(local, &[0]).cloned() else {
+        let Some((ptr_index, end_index)) = iterator_endpoints(ty) else {
+            return;
+        };
+        let Some(mut start) = self.field_value(local, &[ptr_index]).cloned() else {
             return;
         };
         let Some(start_prov) = start.provenance.as_mut() else {
@@ -52,7 +55,7 @@ impl<'tcx> VmExecutor<'tcx> {
             .non_enum_variant()
             .fields
             .iter()
-            .nth(1)
+            .nth(end_index)
             .map(|field| mir_utils::field_ty(self.tcx, field, args))
         else {
             return;
@@ -68,7 +71,7 @@ impl<'tcx> VmExecutor<'tcx> {
             index: self.int(0),
             stride: size.clone(),
         });
-        self.set_field_value(local, vec![0], start.clone());
+        self.set_field_value(local, vec![ptr_index], start.clone());
         let byte_len = Int::mul(&[&len, &size]);
         self.push_path_constraint(byte_len.le(&self.isize_max()));
         let end_addr = Int::add(&[&start.z3_term, &byte_len]);
@@ -76,7 +79,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let end_offset = Int::add(&[&offset, &byte_len]);
         self.set_field_value(
             local,
-            vec![1],
+            vec![end_index],
             VmValue {
                 z3_term: end_addr,
                 ty: end_ty,
@@ -112,15 +115,17 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Read the slice cursor's `end_or_len` representation.
     pub(crate) fn std_slice_iter_len(&self, local: Local) -> Option<Int> {
-        let TyKind::Adt(adt, args) = self.local_value(local)?.ty.peel_refs().kind() else {
+        let ty = self.local_value(local)?.ty;
+        let TyKind::Adt(adt, args) = ty.peel_refs().kind() else {
             return None;
         };
         if !type_ids::is_std_iter_or_itermut(adt.did()) {
             return None;
         }
         let elem_ty = args.iter().find_map(|arg| arg.as_type())?;
-        let ptr = self.field_value(local, &[0])?;
-        let end = self.field_value(local, &[1])?;
+        let (ptr_index, end_index) = iterator_endpoints(ty)?;
+        let ptr = self.field_value(local, &[ptr_index])?;
+        let end = self.field_value(local, &[end_index])?;
         let size = self.size_sym_read(elem_ty);
         if size.simplify().as_u64() == Some(0) {
             return Some(end.z3_term.clone());
@@ -226,7 +231,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut range = None;
         let local_ty = self.frame_body().local_decls[local].ty;
         'candidate: for path in self.field_paths(local) {
-            if path.last() != Some(&1) {
+            if path.is_empty() {
                 continue;
             }
             let mut order = ByteOrder::Forward;
@@ -236,10 +241,23 @@ impl<'tcx> VmExecutor<'tcx> {
                 else {
                     continue 'candidate;
                 };
-                let TyKind::Adt(adapter, _) = adapter_ty.peel_refs().kind() else {
+                let TyKind::Adt(adapter, args) = adapter_ty.peel_refs().kind() else {
                     continue 'candidate;
                 };
-                if path[depth] != 0 {
+                // Only follow the unique wrapped iterator, not an adapter's metadata.
+                let Some(inner) = args.types().next() else {
+                    continue 'candidate;
+                };
+                if adapter.is_enum() {
+                    continue 'candidate;
+                }
+                let mut fields = adapter
+                    .non_enum_variant()
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| mir_utils::field_ty(self.tcx, f, args) == inner);
+                if fields.next().map(|(i, _)| i) != Some(path[depth]) || fields.next().is_some() {
                     continue 'candidate;
                 }
                 if type_ids::is_std_reverse_iter_adapter(adapter.did()) {
@@ -261,6 +279,12 @@ impl<'tcx> VmExecutor<'tcx> {
             {
                 continue;
             }
+            let Some((ptr, end)) = iterator_endpoints(owner_ty) else {
+                continue;
+            };
+            if path.last() != Some(&end) {
+                continue;
+            }
             let Some(v) = self.field_value(local, &path) else {
                 continue;
             };
@@ -268,7 +292,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 continue;
             };
             let mut start_path = path.clone();
-            *start_path.last_mut()? = 0;
+            *start_path.last_mut()? = ptr;
             let Some(start) = self
                 .field_value(local, &start_path)
                 .and_then(|v| v.provenance.as_ref())
@@ -292,14 +316,15 @@ fn iterator_endpoints(ty: Ty<'_>) -> Option<(usize, usize)> {
     let TyKind::Adt(adt, _) = ty.peel_refs().kind() else {
         return None;
     };
-    if type_ids::is_std_iter_or_itermut(adt.did()) {
-        return Some((0, 1));
-    }
-    if !type_ids::is_std_vec_into_iter(adt.did()) {
+    let end_field = if type_ids::is_std_iter_or_itermut(adt.did()) {
+        "end_or_len"
+    } else if type_ids::is_std_vec_into_iter(adt.did()) {
+        "end"
+    } else {
         return None;
-    }
+    };
     let ptr = super::layout::field_index(&adt, "ptr")?;
-    let end = super::layout::field_index(&adt, "end")?;
+    let end = super::layout::field_index(&adt, end_field)?;
     Some((ptr, end))
 }
 
@@ -367,6 +392,12 @@ impl SliceCursor {
             let mut inner = None;
             for (index, field) in wrapper_fields.iter().enumerate() {
                 let field_ty = mir_utils::field_ty(tcx, field, args);
+                if field_ty
+                    .ty_adt_def()
+                    .is_some_and(type_ids::is_phantom_marker)
+                {
+                    continue;
+                }
                 if field_ty.is_bool() || field_ty.is_integral() {
                     let mut path = fields.clone();
                     path.push(index);

@@ -732,6 +732,9 @@ impl<'tcx> VmExecutor<'tcx> {
         leaked_box: Option<AllocId>,
     ) {
         self.for_each_alternative(|state| {
+            if state.inline_truncated() {
+                return;
+            }
             state.finish_call_state(
                 site,
                 prior_result,

@@ -254,6 +254,10 @@ impl<'tcx> VmExecutor<'tcx> {
     /// The field whose layout a generic `repr(transparent)` type has, such as
     /// `T` in `ManuallyDrop<T>`: its only field that is not a known ZST.
     pub(super) fn transparent_field_ty(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.transparent_field(ty).map(|(_, ty)| ty)
+    }
+
+    pub(super) fn transparent_field(&self, ty: Ty<'tcx>) -> Option<(usize, Ty<'tcx>)> {
         let TyKind::Adt(def, args) = ty.kind_ref() else {
             return None;
         };
@@ -264,8 +268,9 @@ impl<'tcx> VmExecutor<'tcx> {
             .non_enum_variant()
             .fields
             .iter()
-            .map(|field| mir_utils::field_ty(self.tcx, field, args))
-            .filter(|field_ty| self.known_size_of_ty(*field_ty) != Some(0));
+            .enumerate()
+            .map(|(index, field)| (index, mir_utils::field_ty(self.tcx, field, args)))
+            .filter(|(_, field_ty)| self.known_size_of_ty(*field_ty) != Some(0));
         let field_ty = fields.next()?;
         fields.next().is_none().then_some(field_ty)
     }

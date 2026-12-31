@@ -2,7 +2,7 @@
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use rustc_abi::VariantIdx;
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_middle::{
     mir::{BinOp, Local},
     ty::{Ty, TyKind},
@@ -11,9 +11,10 @@ use z3::ast::{Ast, Bool, Int};
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 use crate::{
+    compat::FxHashSet,
     contract::{PropertyKind, type_invariants::has_owner_ptr_invariant},
     def_ids::type_ids,
-    limit::MAX_FIELD_DEPTH,
+    limit::MAX_AGGREGATE_FIELD_WORK,
     util::mir_utils,
 };
 
@@ -243,7 +244,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Select a unique declared ownership pointer, or a unique pointer field.
     pub(crate) fn container_ptr_field(&self, ty: Ty<'tcx>) -> Option<Vec<usize>> {
-        let mut paths = self.container_ptr_fields(ty);
+        let mut paths = self.container_ptr_fields(ty).ok()?;
         let mut owned = paths
             .iter()
             .filter(|path| self.pointer_ownership_at_path(ty, path).is_some());
@@ -253,11 +254,34 @@ impl<'tcx> VmExecutor<'tcx> {
         (paths.len() == 1).then(|| paths.pop().unwrap())
     }
 
-    /// Enumerate pointer fields so callers can choose by ownership or provenance.
-    pub(crate) fn container_ptr_fields(&self, ty: Ty<'tcx>) -> Vec<Vec<usize>> {
+    /// A partial list can still provide positive evidence of dangling pointers.
+    pub(crate) fn container_ptr_fields(
+        &self,
+        ty: Ty<'tcx>,
+    ) -> Result<Vec<Vec<usize>>, Vec<Vec<usize>>> {
         let mut paths = Vec::new();
-        self.collect_container_ptr_fields(ty, Vec::new(), 0, &mut paths);
-        paths
+        let complete = self.visit_aggregate_fields(ty, |field, path| {
+            let pointer = !path.is_empty()
+                && (matches!(field.kind(), TyKind::RawPtr(..))
+                    || self.transparent_wrapped_ptr_pointee(field).is_some());
+            if pointer {
+                paths.push(path.to_vec());
+            }
+            Some(!pointer)
+        });
+        if complete.is_some() {
+            Ok(paths)
+        } else {
+            Err(paths)
+        }
+    }
+
+    /// Moves and drops require a complete list to model all ownership changes.
+    pub(super) fn pointer_fields_for_effect(&mut self, ty: Ty<'tcx>) -> Vec<Vec<usize>> {
+        self.container_ptr_fields(ty).unwrap_or_else(|partial| {
+            self.record_unsupported_effect("incomplete aggregate pointer search");
+            partial
+        })
     }
 
     /// Find the nested owner declared by `Owning`, or a shared Rc/Arc owner.
@@ -266,8 +290,16 @@ impl<'tcx> VmExecutor<'tcx> {
         ty: Ty<'tcx>,
         path: &[usize],
     ) -> Option<(Ty<'tcx>, bool)> {
-        for prefix_len in (0..path.len()).rev() {
-            let owner_ty = mir_utils::projected_field_ty(self.tcx, ty, &path[..prefix_len])?;
+        // Resolve each prefix once, then search from the innermost owner.
+        let mut parents = Vec::with_capacity(path.len());
+        let mut parent = ty;
+        for &index in path {
+            parents.push(parent);
+            if parents.len() < path.len() {
+                parent = mir_utils::projected_field_ty(self.tcx, parent, &[index])?;
+            }
+        }
+        for (prefix_len, owner_ty) in parents.into_iter().enumerate().rev() {
             let field = &path[prefix_len..];
             if has_owner_ptr_invariant(self.tcx, owner_ty, field, PropertyKind::Owning) {
                 return Some((owner_ty, true));
@@ -281,34 +313,68 @@ impl<'tcx> VmExecutor<'tcx> {
         None
     }
 
-    fn collect_container_ptr_fields(
+    /// Match by type, returning false from the visitor at each match. The path
+    /// identifies the result but must not affect whether a subtree matches.
+    /// A failed visitor or exhausted work budget makes the search incomplete.
+    pub(super) fn visit_aggregate_fields(
         &self,
-        ty: Ty<'tcx>,
-        prefix: Vec<usize>,
-        depth: usize,
-        paths: &mut Vec<Vec<usize>>,
-    ) {
-        if depth >= MAX_FIELD_DEPTH {
-            return;
-        }
-        let TyKind::Adt(adt, substs) = ty.kind() else {
-            return;
-        };
-        if adt.is_enum() {
-            return;
-        }
-        for (idx, field_def) in adt.non_enum_variant().fields.iter().enumerate() {
-            let field_ty = mir_utils::field_ty(self.tcx, field_def, substs);
-            let mut path = prefix.clone();
-            path.push(idx);
-            let holds_pointer = matches!(field_ty.kind(), TyKind::RawPtr(..))
-                || self.transparent_wrapped_ptr_pointee(field_ty).is_some();
-            if holds_pointer {
-                paths.push(path);
-                continue;
+        root: Ty<'tcx>,
+        mut descend: impl FnMut(Ty<'tcx>, &[usize]) -> Option<bool>,
+    ) -> Option<()> {
+        let mut work = MAX_AGGREGATE_FIELD_WORK;
+        let mut matches = 0usize;
+        let mut empty = FxHashSet::default();
+        let mut stack = vec![(root, 0usize, matches)];
+        let mut path = Vec::new();
+        let mut active = FxHashSet::default();
+        while let Some((ty, next, before)) = stack.last_mut() {
+            let ty = *ty;
+            if *next == 0 {
+                work = work.checked_sub(1)?;
+                if crate::limit::verify_budget_expired() {
+                    return None;
+                }
+                if !descend(ty, &path)? {
+                    work = work.checked_sub(path.len())?;
+                    matches += 1;
+                    stack.pop();
+                    path.pop();
+                    continue;
+                }
+                // Only ancestors are active. Siblings may have identical types.
+                if !active.insert(ty) {
+                    return None;
+                }
             }
-            self.collect_container_ptr_fields(field_ty, path, depth + 1, paths);
+            let field = match ty.kind() {
+                TyKind::Adt(adt, args) if !adt.is_enum() => adt
+                    .non_enum_variant()
+                    .fields
+                    .get(FieldIdx::from_usize(*next))
+                    .map(|field| mir_utils::field_ty(self.tcx, field, args)),
+                TyKind::Tuple(fields) => fields.get(*next).copied(),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let index = *next;
+                *next += 1;
+                if empty.contains(&field) {
+                    work = work.checked_sub(1)?;
+                    continue;
+                }
+                path.push(index);
+                stack.push((field, 0, matches));
+            } else {
+                // Cache only misses. Matching siblings need distinct paths.
+                if matches == *before {
+                    empty.insert(ty);
+                }
+                active.remove(&ty);
+                stack.pop();
+                path.pop();
+            }
         }
+        Some(())
     }
 
     /// Return the allocation referenced by a container's unique pointer field.

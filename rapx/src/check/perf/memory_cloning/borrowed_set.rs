@@ -17,7 +17,7 @@ use crate::{
     def_ids::other_api::{self, BorrowedStringSetApi as Api},
     solver::with_solver_context,
     util::resolve,
-    vm::session::{ExecutionPolicy, VmSession},
+    vm::session::VmSession,
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -229,7 +229,8 @@ pub(super) fn prove<'tcx>(
     }
 
     with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
-        let states = VmSession::new(tcx, caller, None, ExecutionPolicy::PROOF).initial_states(&[]);
+        let states =
+            VmSession::new(tcx, caller, None, crate::proof::execution_policy()).initial_states(&[]);
         let Ok([vm]) = <[_; 1]>::try_from(states) else {
             return None;
         };

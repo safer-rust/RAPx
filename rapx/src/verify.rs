@@ -798,9 +798,15 @@ impl<'tcx> VerifyDriver<'tcx> {
                 let ty = self.tcx.type_of(id).skip_binder();
                 let env = crate::compat::typing_env_post_analysis(self.tcx, id);
                 summary.emit_trait_result(
-                    crate::vm::entry_value::prove_snapshot(self.tcx, env, method, ty)
-                        .map(|_| ())
-                        .ok_or("entry value equality not proved"),
+                    crate::vm::entry_value::prove_snapshot(
+                        self.tcx,
+                        env,
+                        method,
+                        ty,
+                        crate::proof::execution_policy().recursive_summaries,
+                    )
+                    .map(|_| ())
+                    .ok_or("entry value equality not proved"),
                 );
             }
             let mut checked_methods = FxHashSet::default();

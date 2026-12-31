@@ -14,3 +14,10 @@ pub(crate) mod recursive;
 pub(crate) mod replay;
 pub(crate) mod result;
 pub(crate) mod segment;
+
+pub(crate) fn execution_policy() -> crate::vm::session::ExecutionPolicy {
+    crate::vm::session::ExecutionPolicy {
+        recursive_summaries: Some(recursive::infer),
+        ..Default::default()
+    }
+}

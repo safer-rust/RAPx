@@ -19,12 +19,28 @@ use crate::{
     analysis::callgraph::has_static_cycle,
     compat::{FxHashMap, MirTerminatorExt as _},
     limit::verify_budget_expired,
-    proof::recursive::{self, ReturnPath, Summary},
 };
+
+pub(crate) struct ReturnPath {
+    pub(crate) conditions: Vec<Bool>,
+    pub(crate) calls: Vec<(Vec<Int>, Int)>,
+    pub(crate) result: Int,
+    pub(crate) remainders: Vec<(Int, Int, Int)>,
+}
+
+/// An opaque proved summary. Witnesses may only confirm counterexamples.
+pub(crate) trait Summary {
+    fn arity(&self) -> usize;
+    fn constraints(&self, args: &[Int], result: &Int) -> Vec<Bool>;
+    fn witness(&self, args: &[Int], result: &Int) -> Option<Bool>;
+}
+
+pub(crate) type Infer =
+    fn(TyCtxt<'_>, DefId, bool, &[Int], Vec<ReturnPath>) -> Option<Rc<dyn Summary>>;
 
 /// Cache both proved summaries and misses across paths in one Z3 session.
 /// Inference starts with fresh inputs and never assumes caller constraints.
-type Entries = FxHashMap<(DefId, bool), Option<Rc<Summary>>>;
+type Entries = FxHashMap<(DefId, bool), Option<Rc<dyn Summary>>>;
 pub(super) type SummaryCache = Rc<RefCell<Entries>>;
 
 fn bookkeeping(stmt: &Statement<'_>) -> bool {
@@ -83,7 +99,7 @@ fn scalar_body<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<&'tcx B
 impl<'tcx> VmExecutor<'tcx> {
     /// Evaluate a Rust postcondition with fresh formal inputs, independently
     /// of the caller. Only closed expressions can be reused at recursive calls.
-    fn recursive_postcondition(
+    pub(crate) fn recursive_postcondition(
         tcx: TyCtxt<'tcx>,
         id: DefId,
         function: DefId,
@@ -124,17 +140,23 @@ impl<'tcx> VmExecutor<'tcx> {
         id: DefId,
         ctfe: bool,
         arity: usize,
-    ) -> Option<Rc<Summary>> {
+    ) -> Option<Rc<dyn Summary>> {
+        let infer = self.policy.recursive_summaries?;
         cache
             .borrow_mut()
             .entry((id, ctfe))
-            .or_insert_with(|| Self::infer_recursive(self.tcx, id, ctfe).map(Rc::new))
+            .or_insert_with(|| Self::infer_recursive(self.tcx, id, ctfe, infer))
             .as_ref()
             .filter(|s| s.arity() == arity)
             .cloned()
     }
 
-    fn infer_recursive(tcx: TyCtxt<'tcx>, id: DefId, ctfe: bool) -> Option<Summary> {
+    fn infer_recursive(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        ctfe: bool,
+        infer: Infer,
+    ) -> Option<Rc<dyn Summary>> {
         let body = scalar_body(tcx, id, ctfe)?;
         // Inline an unconditional tail forwarder so its callee's proved
         // postconditions are available even when both belong to one cycle.
@@ -165,20 +187,17 @@ impl<'tcx> VmExecutor<'tcx> {
             return None;
         }
         let (inputs, paths) = replay::collect(tcx, id, body, body_of)?;
-        let declared = recursive::declared_goals(tcx, id, &inputs, |function, formals| {
-            Self::recursive_postcondition(tcx, id, function, formals)
-        });
-        recursive::infer(tcx, id, ctfe, &inputs, paths, declared)
+        infer(tcx, id, ctfe, &inputs, paths)
     }
 
-    pub(crate) fn recursive_summaries(&self) -> Vec<Rc<Summary>> {
+    pub(crate) fn recursive_summaries(&self) -> Vec<Rc<dyn Summary>> {
         let Some(cache) = &self.path_state.constraints.recursive else {
             return Vec::new();
         };
         cache.borrow().values().flatten().cloned().collect()
     }
 
-    fn apply_summary(&mut self, summary: &Summary, args: &[Int], result: &Int) {
+    fn apply_summary(&mut self, summary: &dyn Summary, args: &[Int], result: &Int) {
         for constraint in summary.constraints(args, result) {
             self.push_path_constraint(constraint);
         }
@@ -207,7 +226,7 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let args: Vec<_> = values.iter().map(|v| v.z3_term.clone()).collect();
         let result = self.fresh_integer_input("recursive_return", ty);
-        self.apply_summary(&summary, &args, &result);
+        self.apply_summary(summary.as_ref(), &args, &result);
         self.set_local(dest, VmValue::new(result, ty));
         true
     }

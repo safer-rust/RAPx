@@ -67,8 +67,7 @@ pub(crate) const HINTED_CALLEE_BLOCK_LIMIT: usize = 128;
 
 /// Maximum nested calls inspected for writes to caller arguments.
 pub(crate) const CALL_WRITE_DEPTH: usize = 4;
-/// Maximum aggregate depth inspected for owner pointers or pointer-free bit patterns.
-pub(crate) const OWNER_POINTER_DEPTH: usize = 4;
+/// Maximum aggregate depth inspected for pointer-free bit patterns.
 pub(crate) const POINTER_FREE_DEPTH: usize = 8;
 /// Reference indirections followed when reading constant bytes.
 pub(crate) const CONST_BYTES_DEPTH: usize = 4;
@@ -89,6 +88,9 @@ pub(crate) const MAX_EXPANDED_INDEX_PREFIX: u64 = 64;
 pub(crate) const POINTER_SOURCE_DEPTH: usize = 5;
 pub(crate) const REBORROW_SOURCE_DEPTH: usize = 4;
 pub(crate) const AUTO_TRAIT_SOURCE_DEPTH: usize = 3;
+/// Per aggregate search, charge one unit per visited field and per index
+/// copied into a result. Bounds wide trees even when target timeouts are off.
+pub(crate) const MAX_AGGREGATE_FIELD_WORK: usize = 16_384;
 /// Field nesting inspected for interior mutability.
 pub(crate) const UNSAFE_CELL_DEPTH: usize = 4;
 /// Block visits for exact contract evaluation and uninitialized witness search.
@@ -98,7 +100,7 @@ pub(crate) const UNINIT_WITNESS_VISITS: usize = 512;
 /// Recursion depth bound for runtime MIR inlining; this caps Rust stack nesting.
 pub(crate) const MAX_INLINE_DEPTH: usize = 10;
 
-/// Fallback block visits when an instantiated array's length cannot be recovered.
+/// Default per-path block visits for dynamic inlining. Known arrays may raise this budget.
 pub(crate) const MAX_INLINE_BLOCK_VISITS: usize = 8;
 
 /// Maximum MIR items replayed in one SafeDrop inlined callee.
@@ -161,7 +163,7 @@ pub(crate) const MIN_DATAFLOW_REPEAT: usize = 2;
 /// Hard cap on the number of values a single points-to path may materialize.
 pub(crate) const MAX_VALUES_PER_PATH: usize = 1000;
 
-/// Maximum nested field depth in points-to analysis and VM pointer-field scans.
+/// Maximum nested field depth in points-to analysis and VM materialization.
 pub(crate) const MAX_FIELD_DEPTH: usize = 5;
 
 /// Recursion cap on nested dereferences while building a points-to graph.

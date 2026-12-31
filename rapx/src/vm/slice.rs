@@ -238,6 +238,29 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(Int::sub(&[&end, &start]))
     }
 
+    fn vec_len_field(ty: Ty<'tcx>) -> Option<usize> {
+        let adt = ty.ty_adt_def()?;
+        if !type_ids::is_std_vec(adt.did()) {
+            return None;
+        }
+        super::layout::field_index(&adt, "len")
+    }
+
+    /// Only a recognized header or slice pointer can supply length metadata.
+    pub(super) fn is_len_field_read(ty: Ty<'tcx>, path: &[usize]) -> bool {
+        let [index] = path else { return false };
+        let ty = match ty.kind_ref() {
+            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => {
+                if matches!(inner.kind(), TyKind::Slice(_) | TyKind::Str) {
+                    return *index == 1;
+                }
+                *inner
+            }
+            _ => ty,
+        };
+        Self::vec_len_field(ty) == Some(*index)
+    }
+
     /// Resolve range length or slice length from metadata and backing storage.
     pub(crate) fn len_from_value(&self, val: &VmValue<'tcx>) -> Option<Int> {
         if let ValueSource::SliceLen(len) = &val.source {
@@ -252,10 +275,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         // A Vec's initialized length is stored in its header, independently
         // of the allocation backing its spare capacity.
-        if let TyKind::Adt(adt, _) = ty.kind()
-            && type_ids::is_std_vec(adt.did())
-        {
-            let index = super::layout::field_index(&adt, "len")?;
+        if let Some(index) = Self::vec_len_field(ty) {
             return self
                 .load_value(val.provenance_alloc_id()?, ty, &[index])
                 .map(|v| v.z3_term.clone());

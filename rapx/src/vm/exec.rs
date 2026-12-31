@@ -72,18 +72,39 @@ impl<'tcx> VmExecutor<'tcx> {
         Self::execute_items_with_budget(states, items, cleanup, None)
     }
 
-    /// The caller must discard this outcome if the verification budget expired.
+    /// Preserve earlier diagnostics, but do not let a prefix stand in for
+    /// the requested endpoint when a target's time budget runs out.
+    pub(crate) fn stop_for_timeout(&mut self) {
+        if self.execution_status().can_continue() {
+            self.record_unsupported_effect("target time budget exhausted during replay");
+        }
+    }
+
+    /// Completed endpoints survive a timeout alongside stopped prefixes.
     pub(crate) fn execute_items_with_budget(
         mut states: Vec<Self>,
         items: &[RelevantItem<'tcx>],
         cleanup: CleanupPolicy,
         budget: Option<TargetTimeBudget>,
     ) -> ExecutionOutcome<'tcx> {
-        for item in items {
-            let mut next = Vec::new();
-            for mut state in states {
+        for (index, item) in items.iter().enumerate() {
+            let mut next: Vec<Self> = Vec::new();
+            let mut pending = states.into_iter();
+            while let Some(mut state) = pending.next() {
                 if budget.is_some_and(TargetTimeBudget::expired) {
-                    return ExecutionOutcome::new(Vec::new());
+                    // Siblings already processed on the final item reached the
+                    // endpoint. All other states still have work outstanding.
+                    let completed = if index + 1 == items.len() {
+                        next.len()
+                    } else {
+                        0
+                    };
+                    next.push(state);
+                    next.extend(pending);
+                    for unfinished in &mut next[completed..] {
+                        unfinished.stop_for_timeout();
+                    }
+                    return ExecutionOutcome::new(next);
                 }
                 let viable = if !state.execution_status().can_continue() {
                     true

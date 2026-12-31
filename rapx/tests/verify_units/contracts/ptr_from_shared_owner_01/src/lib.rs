@@ -76,7 +76,10 @@ pub fn reused_raw_with_other_share(owner: &Rc<u8>) {
 }
 
 struct CustomHeader<T> { strong: usize, value: T }
-struct CustomRc<T> { ptr: *mut CustomHeader<T> }
+// The owner pointer sits behind nested struct and tuple fields.
+struct Layer<T>(T);
+type Nested<T> = Layer<Layer<Layer<T>>>;
+struct CustomRc<T> { inner: (usize, Nested<Nested<*mut CustomHeader<T>>>) }
 
 impl<T> CustomRc<T> {
     #[rapx::requires(ValidNum(strong_ref_count(ptr, strong) > rc_owner_count(ptr, CustomRc)))]

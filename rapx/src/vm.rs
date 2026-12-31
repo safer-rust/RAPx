@@ -28,7 +28,7 @@ mod query;
 pub(crate) mod query_context;
 mod range_exchange;
 mod received;
-mod recursive;
+pub(crate) mod recursive;
 mod relevant_item;
 pub(crate) mod session;
 mod slice;

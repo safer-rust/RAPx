@@ -133,13 +133,13 @@ impl<'a> Iterator for Forward<'a> {
     }
 }
 
-struct ForwardBranch<'a>(std::slice::IterMut<'a, MaybeUninit<u32>>);
+struct ForwardBranch<'a>(std::marker::PhantomData<u32>, std::slice::IterMut<'a, MaybeUninit<u32>>);
 
 impl<'a> Iterator for ForwardBranch<'a> {
     type Item = &'a mut MaybeUninit<u32>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.0.next();
+        let next = self.1.next();
         if next.is_none() {
             return None;
         }
@@ -150,7 +150,7 @@ impl<'a> Iterator for ForwardBranch<'a> {
 #[rapx::verify]
 pub fn initialize_branch_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
-    for (_i, slot) in ForwardBranch(buf.iter_mut()).enumerate() {
+    for (_i, slot) in ForwardBranch(std::marker::PhantomData, buf.iter_mut()).enumerate() {
         slot.write(42);
     }
     unsafe { require_initialized(buf) };

@@ -244,7 +244,7 @@ pub(crate) fn exec_drop<'tcx>(state: &mut VmExecutor<'tcx>, place: &Place<'tcx>)
         };
         if let Some((header, ty, source)) = owner {
             let drops_vec_buffer = consuming_param && is_vec(ty);
-            for path in state.container_ptr_fields(ty) {
+            for path in state.pointer_fields_for_effect(ty) {
                 let Some((owner_ty, owning)) = state.pointer_ownership_at_path(ty, &path) else {
                     continue;
                 };

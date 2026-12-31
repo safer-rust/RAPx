@@ -142,7 +142,8 @@ impl<'tcx> ConditionalReplay<'tcx> {
         let mut index = 0;
         while index < items.len() {
             if budget.expired() {
-                return Vec::new();
+                // The ordinary replay below marks the unprocessed suffix.
+                break;
             }
             let Some(call) = states
                 .first()
@@ -159,9 +160,13 @@ impl<'tcx> ConditionalReplay<'tcx> {
             )
             .into_states();
             let mut next = Vec::new();
-            for state in states {
+            for mut state in states {
                 if budget.expired() {
-                    return Vec::new();
+                    state.stop_for_timeout();
+                }
+                if !state.execution_status().can_continue() {
+                    next.push(state);
+                    continue;
                 }
                 let facts = match call.destination {
                     Some(_) => self.proved_facts(&state, &call),
@@ -176,12 +181,11 @@ impl<'tcx> ConditionalReplay<'tcx> {
                 )
                 .into_states();
                 let mut after = self.run(after, &items[index + 1..call.end], cleanup, budget);
-                if budget.expired() {
-                    return Vec::new();
-                }
-                if let Some(destination) = call.destination {
+                if !budget.expired()
+                    && let Some(destination) = call.destination
+                {
                     for state in &mut after {
-                        if state.diagnostics().is_unsupported() {
+                        if !state.execution_status().can_continue() {
                             continue;
                         }
                         // A fact that cannot be bound is left out, as one

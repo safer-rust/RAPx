@@ -4,8 +4,8 @@ use crate::compat::TyKindRef as _;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
-        BasicBlock, BinOp, Body, Local, Operand, Place, Rvalue, StatementKind, SwitchTargets,
-        Terminator, TerminatorKind,
+        BasicBlock, BinOp, Local, Operand, Place, Rvalue, StatementKind, SwitchTargets, Terminator,
+        TerminatorKind,
     },
     ty::{EarlyBinder, Instance, Ty, TyKind},
 };
@@ -38,6 +38,9 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     fn inline_feasibility(&self) -> SatResult {
+        if crate::limit::verify_budget_expired() {
+            return SatResult::Unknown;
+        }
         let solver = Solver::new();
         if let Some(budget) = self.policy.inline_budget {
             let mut params = Params::new();
@@ -80,38 +83,23 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    fn instantiated_array_length(
-        &self,
-        generic: &Body<'tcx>,
-        instance: &Body<'tcx>,
-    ) -> Option<usize> {
-        generic
+    fn inline_visit_budget(&self) -> usize {
+        let Some(instance) = self.instantiated_target_body else {
+            return MAX_INLINE_BLOCK_VISITS;
+        };
+        self.tcx
+            .optimized_mir(self.target_def_id)
             .local_decls
             .iter()
             .zip(instance.local_decls.iter())
             .filter(|(original, _)| mir_utils::has_symbolic_array_length(original.ty))
             .filter_map(|(_, concrete)| self.concrete_array_length(concrete.ty))
             .max()
+            .map_or(MAX_INLINE_BLOCK_VISITS, |length| {
+                length.saturating_add(1).max(MAX_INLINE_BLOCK_VISITS)
+            })
     }
 
-    fn array_inline_visit_budget(&self) -> Option<usize> {
-        let instance = self.instantiated_target_body?;
-        let generic = self.tcx.optimized_mir(self.target_def_id);
-        if !generic
-            .local_decls
-            .iter()
-            .any(|decl| mir_utils::has_symbolic_array_length(decl.ty))
-        {
-            return None;
-        }
-        // Array length only raises the fallback budget; other loops in a callee may run longer.
-        Some(
-            self.instantiated_array_length(generic, instance)
-                .map_or(MAX_INLINE_BLOCK_VISITS, |length| {
-                    length.saturating_add(1).max(MAX_INLINE_BLOCK_VISITS)
-                }),
-        )
-    }
     // Preserve pointer provenance for every argument, including non-receiver fields.
     pub(super) fn contract_method_args(
         &self,
@@ -731,16 +719,16 @@ impl<'tcx> VmExecutor<'tcx> {
             && let Some(states) = returns.as_mut()
         {
             for state in states {
-                if state.local_value(Local::from_usize(0)).is_none() {
+                if !state.inline_truncated() && state.local_value(Local::from_usize(0)).is_none() {
                     let term = Int::fresh_const("zst_return");
                     state.set_local(Local::from_usize(0), VmValue::new(term, return_ty));
                 }
             }
         }
         if returns.as_ref().is_none_or(|states| {
-            states
-                .iter()
-                .any(|state| state.local_value(Local::from_usize(0)).is_none())
+            states.iter().any(|state| {
+                !state.inline_truncated() && state.local_value(Local::from_usize(0)).is_none()
+            })
         }) {
             let witnessed: Vec<_> = self
                 .path_state
@@ -812,6 +800,10 @@ impl<'tcx> VmExecutor<'tcx> {
             *self = before_inline;
             return false;
         }
+        // Keep a returning branch primary for callers that process its effects first.
+        if let Some(i) = completed.iter().position(|state| !state.inline_truncated()) {
+            completed.swap(0, i);
+        }
         *self = completed.remove(0);
         for branch in completed {
             self.add_alternative(Box::new(branch));
@@ -846,31 +838,40 @@ impl<'tcx> VmExecutor<'tcx> {
         self.set_local(local, unknown);
     }
 
+    // Only Unsat rules out a path. Keep unknown paths as stopped states
+    // so they block coverage without discarding sibling counterexamples.
+    fn retain_inline_path(&mut self) -> bool {
+        if self.inline_truncated() {
+            return true;
+        }
+        match self.inline_feasibility() {
+            SatResult::Sat => true,
+            SatResult::Unsat => false,
+            SatResult::Unknown => {
+                self.path_state.inline.inline_truncated = true;
+                true
+            }
+        }
+    }
+
     // TailCall writes directly to RETURN_PLACE. There is no successor block
     // to collect the callee's primary or alternative return states.
-    fn inline_tail_returns(&mut self, term: &Terminator<'tcx>) -> Option<Vec<Self>> {
+    fn inline_tail_returns(&mut self, term: &Terminator<'tcx>) -> Vec<Self> {
         let viable = crate::vm::mir_rules::exec_terminator(self, term, None).continues();
         let alternatives = self.take_alternatives();
-        let mut returns = Vec::new();
-        for state in viable
+        viable
             .then(|| self.clone())
             .into_iter()
             .chain(alternatives.into_iter().map(|state| *state))
-        {
-            match state.inline_feasibility() {
-                SatResult::Sat => returns.push(state),
-                SatResult::Unknown => return None,
-                SatResult::Unsat => {}
-            }
-        }
-        Some(returns)
+            .filter_map(|mut state| state.retain_inline_path().then_some(state))
+            .collect()
     }
 
     fn feasible_inline_targets(
         &self,
         term: &Terminator<'tcx>,
         targets: &SwitchTargets,
-    ) -> Option<Vec<(BasicBlock, Self)>> {
+    ) -> Vec<(BasicBlock, Self)> {
         let mut feasible = Vec::new();
         let mut seen = FxHashSet::default();
         for target in targets
@@ -885,18 +886,15 @@ impl<'tcx> VmExecutor<'tcx> {
             {
                 continue;
             }
-            match candidate.inline_feasibility() {
-                SatResult::Sat => feasible.push((target, candidate)),
-                SatResult::Unknown => return None,
-                SatResult::Unsat => {}
+            if candidate.retain_inline_path() {
+                feasible.push((target, candidate));
             }
         }
-        Some(feasible)
+        feasible
     }
 
     fn inline_execute_body(&mut self, pre_uninit: &[AllocId]) -> Option<Vec<Self>> {
-        let array_limit = self.array_inline_visit_budget();
-        let visit_limit = array_limit.unwrap_or(1);
+        let visit_limit = self.inline_visit_budget();
         let mut mir_items = 0usize;
         let mut returns = Vec::new();
         let mut pending = vec![InlineWorkItem {
@@ -906,31 +904,31 @@ impl<'tcx> VmExecutor<'tcx> {
             visited: FxHashMap::default(),
         }];
         while let Some(mut item) = pending.pop() {
-            if crate::limit::verify_budget_expired() {
-                return None;
-            }
             let forked = item.branch.is_some();
             let state = item.branch.as_deref_mut().unwrap_or(&mut *self);
             let block = item.block;
             let bb = &state.frame_body().basic_blocks[block];
-            if !item.resume_at_terminator {
+            let mut stopped = state.inline_truncated() || crate::limit::verify_budget_expired();
+            if !stopped && !item.resume_at_terminator {
                 let visits = item.visited.entry(block).or_insert(0);
                 *visits += 1;
-                if *visits > visit_limit {
-                    if array_limit.is_some() {
-                        return None;
-                    }
-                    continue;
+                stopped = *visits > visit_limit;
+                if !stopped {
+                    // Charge each executed block once, even if a statement forks.
+                    mir_items = mir_items.saturating_add(bb.statements.len() + 1);
                 }
-                // Charge the block once, including when a statement forks.
-                mir_items = mir_items.saturating_add(bb.statements.len() + 1);
-                if state
+            }
+            if stopped
+                || state
                     .policy
                     .inline_budget
                     .is_some_and(|budget| mir_items > budget.max_mir_items)
-                {
-                    return None;
-                }
+            {
+                state.path_state.inline.inline_truncated = true;
+                returns.push(item.branch.map_or_else(|| self.clone(), |state| *state));
+                continue;
+            }
+            if !item.resume_at_terminator {
                 for stmt in &bb.statements {
                     crate::vm::mir_rules::exec_statement(state, stmt);
                 }
@@ -953,17 +951,13 @@ impl<'tcx> VmExecutor<'tcx> {
             item.block = match &term.kind {
                 TerminatorKind::Goto { target, .. } => *target,
                 TerminatorKind::TailCall { .. } => {
-                    returns.extend(state.inline_tail_returns(term)?);
+                    returns.extend(state.inline_tail_returns(term));
                     continue;
                 }
                 TerminatorKind::Return => {
                     // Only forked paths need a final feasibility check.
-                    if forked {
-                        match state.inline_feasibility() {
-                            SatResult::Sat => {}
-                            SatResult::Unknown => return None,
-                            SatResult::Unsat => continue,
-                        }
+                    if forked && !state.retain_inline_path() {
+                        continue;
                     }
                     returns.push(item.branch.map_or_else(|| self.clone(), |state| *state));
                     continue;
@@ -989,7 +983,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     ) {
                         targets.otherwise()
                     } else {
-                        let mut feasible = state.feasible_inline_targets(term, targets)?;
+                        let mut feasible = state.feasible_inline_targets(term, targets);
                         if forked
                             && pre_uninit
                                 .iter()

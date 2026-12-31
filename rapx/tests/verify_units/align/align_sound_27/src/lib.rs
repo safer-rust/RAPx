@@ -14,6 +14,10 @@ pub fn cast_words<T>(words: &[u64]) {
 
 #[rapx::verify]
 pub fn cast_words_mut<T>(words: &mut [u64]) {
-    const { assert!(align_of::<T>() <= align_of::<u64>() && size_of::<T>() != 0) };
+    const {
+        let storage = align_of::<u64>();
+        let required = align_of::<T>();
+        assert!(storage >= required && size_of::<T>() != 0);
+    }
     unsafe { require_align(words.as_mut_ptr().cast::<T>()) }
 }

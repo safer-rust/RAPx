@@ -15,7 +15,7 @@ pub(crate) enum ExecutionStatus {
     InlineFallback,
     /// Unsupported MIR or effects stopped replay. Diagnostics retain the cause.
     Unsupported,
-    /// An inline execution budget stopped replay.
+    /// An inline budget or inconclusive feasibility check stopped replay.
     InlineTruncated,
 }
 

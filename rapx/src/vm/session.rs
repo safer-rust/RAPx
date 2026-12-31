@@ -30,17 +30,7 @@ pub(crate) struct ExecutionPolicy {
     pub constructors: ConstructorMirMode,
     pub memory_events: bool,
     pub inline_budget: Option<InlineBudget>,
-    pub recursive_summaries: bool,
-}
-
-impl ExecutionPolicy {
-    /// Numerical proofs can replace pure recursive calls with proven facts.
-    pub(crate) const PROOF: Self = Self {
-        constructors: ConstructorMirMode::Default,
-        memory_events: false,
-        inline_budget: None,
-        recursive_summaries: true,
-    };
+    pub recursive_summaries: Option<super::recursive::Infer>,
 }
 
 /// One target and Z3 context. Caches associated with a session must never be
@@ -77,7 +67,7 @@ impl<'tcx> VmSession<'tcx> {
             target,
             body,
             policy,
-            recursive: policy.recursive_summaries.then(SummaryCache::default),
+            recursive: policy.recursive_summaries.map(|_| SummaryCache::default()),
             mutable_statics: statics.definitions,
             snapshot_inputs: target.as_local().is_some_and(|id| {
                 crate::util::mir_utils::has_contract_attr(tcx, id, "rust_ensures")

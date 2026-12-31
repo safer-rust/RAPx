@@ -231,6 +231,24 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    fn restore_caller(
+        &mut self,
+        saved: Option<SavedCallerFrame<'tcx>>,
+    ) -> Option<Vec<crate::contract::place::CallArgBinding>> {
+        let inline = &mut self.path_state.inline;
+        if let Some(saved) = saved {
+            self.path_state.current_frame = saved.frame;
+            inline.arg_referents = saved.arg_referents;
+            inline.arg_referent_fields = saved.arg_referent_fields;
+            inline.deferred_field_writes = saved.deferred_writes;
+            Some(saved.postcondition_args)
+        } else {
+            inline.arg_referents.clear();
+            inline.arg_referent_fields.clear();
+            None
+        }
+    }
+
     /// Capture the result before switching frames. Replay writes in the caller
     /// before assigning the destination, which may alias a modified argument.
     pub(super) fn leave_call(
@@ -239,6 +257,10 @@ impl<'tcx> VmExecutor<'tcx> {
         dest: Local,
         on_return: impl FnOnce(&mut Self),
     ) -> Option<Vec<crate::contract::place::CallArgBinding>> {
+        // Truncated calls have no return value or completed write-back.
+        if self.inline_truncated() {
+            return self.restore_caller(saved);
+        }
         self.recover_leaked_owner_shares(self.current_def_id());
         let result = rustc_middle::mir::RETURN_PLACE;
         let ret = self.local_value(result).cloned();
@@ -250,19 +272,8 @@ impl<'tcx> VmExecutor<'tcx> {
             .into_iter()
             .filter_map(|path| self.field_value(result, &path).cloned().map(|v| (path, v)))
             .collect();
-        let inline = &mut self.path_state.inline;
-        let writes = std::mem::take(&mut inline.deferred_field_writes);
-        let args = if let Some(saved) = saved {
-            self.path_state.current_frame = saved.frame;
-            inline.arg_referents = saved.arg_referents;
-            inline.arg_referent_fields = saved.arg_referent_fields;
-            inline.deferred_field_writes = saved.deferred_writes;
-            Some(saved.postcondition_args)
-        } else {
-            inline.arg_referents.clear();
-            inline.arg_referent_fields.clear();
-            None
-        };
+        let writes = std::mem::take(&mut self.path_state.inline.deferred_field_writes);
+        let args = self.restore_caller(saved);
         self.replay_deferred_writes(writes);
         if let Some(mut value) = ret {
             value.ty = self.frame_body().local_decls[dest].ty;
@@ -487,7 +498,7 @@ impl<'tcx> VmExecutor<'tcx> {
             })
             .and_then(|_| self.owner_ptr_field(local))
             .and_then(VmValue::provenance_alloc_id);
-        for path in self.container_ptr_fields(ty) {
+        for path in self.pointer_fields_for_effect(ty) {
             if self.pointer_ownership_at_path(ty, &path).is_none() {
                 continue;
             }

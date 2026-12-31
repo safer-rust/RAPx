@@ -20,7 +20,7 @@ use safety_tags::strings::{CStrInput, Utf8Input};
 use z3::ast::{Ast, Bool, Int};
 
 use crate::{
-    compat::{FxHashSet, GenericArgsRef},
+    compat::{FxHashMap, FxHashSet, GenericArgsRef},
     contract::{
         BinOp, ContractExpr, ContractKind, ContractPlace, ContractProjection, PlaceBase, Property,
         PropertyArg, PropertyKind, UnaryOp,
@@ -1295,23 +1295,26 @@ impl<'tcx> VmExecutor<'tcx> {
         pointer: &VmValue<'tcx>,
         owner_ty: Ty<'tcx>,
     ) -> Option<(AllocId, Ty<'tcx>, Vec<usize>, Int)> {
-        let TyKind::Adt(owner, args) = owner_ty.peel_refs().kind() else {
-            return None;
-        };
+        let owner_ty = owner_ty.peel_refs();
+        let owner = owner_ty.ty_adt_def()?;
         let is_rc = type_ids::is_std_rc(owner.did());
         if !is_rc && !type_ids::is_std_arc(owner.did()) {
             return None;
         }
-        let ptr_field = owner.non_enum_variant().fields.iter().next()?;
-        let ptr_ty = mir_utils::field_ty(self.tcx, ptr_field, args);
-        let inner_ty = self.transparent_struct_ptr_pointee(ptr_ty)?;
+        let inner_ty = self.owner_header_ty(owner_ty)?;
         let inner_adt = inner_ty.ty_adt_def()?;
         let strong_field = super::layout::field_index(&inner_adt, "strong")?;
-        let count_path = if is_rc {
-            vec![strong_field, 0, 0]
-        } else {
-            vec![strong_field]
-        };
+        let mut count_path = vec![strong_field];
+        if is_rc {
+            // Rc materializes the scalar inside transparent wrappers. Arc
+            // operations model the atomic field itself.
+            let mut ty = mir_utils::projected_field_ty(self.tcx, inner_ty, &count_path)?;
+            while ty != self.tcx.types.usize {
+                let (index, inner) = self.transparent_field(ty)?;
+                count_path.push(index);
+                ty = inner;
+            }
+        }
         let alloc_id = self.root_alloc(pointer.provenance_alloc_id()?);
         if self.alloc(alloc_id).dead {
             return None;
@@ -1348,14 +1351,9 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Locate the header type reached through an owner's raw pointer field.
-    fn owner_header_ty(&self, mut ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        for index in self.container_ptr_field(ty)? {
-            let TyKind::Adt(adt, args) = ty.kind() else {
-                return None;
-            };
-            let field = adt.non_enum_variant().fields.iter().nth(index)?;
-            ty = mir_utils::field_ty(self.tcx, field, args);
-        }
+    fn owner_header_ty(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let path = self.container_ptr_field(ty)?;
+        let ty = mir_utils::projected_field_ty(self.tcx, ty, &path)?;
         self.transparent_struct_ptr_pointee(ty)
             .or_else(|| mir_utils::pointee_ty(ty))
     }
@@ -1396,48 +1394,22 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Locate owner pointer fields inside a local or a struct field of that local.
-    fn owner_ptr_paths(
-        &self,
-        ty: Ty<'tcx>,
-        owner: DefId,
-        prefix: Vec<usize>,
-        depth: usize,
-        out: &mut Vec<Vec<usize>>,
-    ) {
-        if ty.ty_adt_def().is_some_and(|adt| adt.did() == owner) {
-            if let Some(mut path) = self.container_ptr_field(ty) {
-                let mut full = prefix;
-                full.append(&mut path);
-                out.push(full);
+    fn owner_ptr_paths(&self, ty: Ty<'tcx>, owner: DefId) -> Option<Vec<Vec<usize>>> {
+        let mut paths = Vec::new();
+        let mut suffixes = FxHashMap::default();
+        self.visit_aggregate_fields(ty, |field, prefix| {
+            if field.ty_adt_def().is_some_and(|adt| adt.did() == owner) {
+                let mut path = prefix.to_vec();
+                let suffix = suffixes
+                    .entry(field)
+                    .or_insert_with(|| self.container_ptr_field(field));
+                path.extend_from_slice(suffix.as_ref()?);
+                paths.push(path);
+                return Some(false);
             }
-            return;
-        }
-        if depth >= crate::limit::OWNER_POINTER_DEPTH {
-            return;
-        }
-        match ty.kind() {
-            TyKind::Adt(adt, args) if !adt.is_enum() => {
-                for (index, field) in adt.non_enum_variant().fields.iter().enumerate() {
-                    let mut path = prefix.clone();
-                    path.push(index);
-                    self.owner_ptr_paths(
-                        mir_utils::field_ty(self.tcx, field, args),
-                        owner,
-                        path,
-                        depth + 1,
-                        out,
-                    );
-                }
-            }
-            TyKind::Tuple(fields) => {
-                for (index, field) in fields.iter().enumerate() {
-                    let mut path = prefix.clone();
-                    path.push(index);
-                    self.owner_ptr_paths(field, owner, path, depth + 1, out);
-                }
-            }
-            _ => {}
-        }
+            Some(true)
+        })?;
+        Some(paths)
     }
 
     /// Count materialized owner slots in the caller and its inlined frames.
@@ -1456,9 +1428,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     continue;
                 }
                 let ty = self.frame_local_ty(frame, local);
-                let mut paths = Vec::new();
-                self.owner_ptr_paths(ty, owner, Vec::new(), 0, &mut paths);
-                for path in paths {
+                for path in self.owner_ptr_paths(ty, owner)? {
                     let Some(value) = self.load_value(slot, ty, &path) else {
                         continue;
                     };
