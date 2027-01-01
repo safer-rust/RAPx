@@ -286,7 +286,7 @@ impl<'tcx> VmExecutor<'tcx> {
                             Some(size)
                         }
                     });
-                    self.apply_pointer_add(dest, base, offset, stride, false);
+                    self.apply_pointer_add(dest, base, offset, stride);
                 }
             }
             CallEffect::ReturnPtrOffsetFrom { ptr_arg, base_arg } => {

@@ -82,13 +82,23 @@ unsound_tests_multi! {
         "unsound_non_zst_dangling_not_allocated" => "ValidPtr",
         "unsound_one_past_requires_one_element" => "ValidPtr",
     ],
-    // A division by a constant must not hide the path after its zero check.
-    validptr_unsound_12: "verify_units/validptr/validptr_unsound_12" => [
-        "unsound_halves_after_constant_division" => "ValidPtr",
-        "unsound_remainder_by_constant" => "ValidPtr",
-        "unsound_inline_const_divisor" => "ValidPtr",
-        "unsound_early_return_before_division" => "ValidPtr",
-    ],
+}
+
+// A division by a constant must not hide the path after its zero check.
+#[test]
+fn validptr_unsound_12() {
+    let output = run_with_args("verify_units/validptr/validptr_unsound_12", CMD_VERIFY_TARGETED);
+    for function in [
+        "unsound_halves_after_constant_division",
+        "unsound_inline_const_divisor",
+        "unsound_early_return_before_division",
+    ] {
+        assert_unproved_exclusive(&output, function, &["ValidPtr"]);
+    }
+    // len + len % 3 + 1 can also exceed isize::MAX.
+    let remainder = "unsound_remainder_by_constant";
+    assert_unproved_exclusive(&output, remainder, &["ValidPtr", "ValidNum"]);
+    assert_unproved(&output, remainder, "ValidNum");
 }
 
 unsound_weak_tests! {

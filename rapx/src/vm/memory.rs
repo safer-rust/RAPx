@@ -3495,7 +3495,6 @@ impl<'tcx> VmExecutor<'tcx> {
                             facts: ValueFacts {
                                 non_null: byte_offset == 0,
                                 init: true,
-                                in_bounds: byte_offset == 0,
                                 ..Default::default()
                             },
                             source: ValueSource::None,

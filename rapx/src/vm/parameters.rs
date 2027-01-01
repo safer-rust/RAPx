@@ -272,7 +272,6 @@ impl<'tcx> VmExecutor<'tcx> {
         let mut facts = ValueFacts {
             non_null: true,
             init: initialized,
-            in_bounds: true,
             ..Default::default()
         };
 
@@ -343,6 +342,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 source: ValueSource::None,
             },
         );
+        self.record_pointee_bound(local);
         // Repeated reads of a scalar referent must observe the same initial value.
         if matches!(
             pointee_ty.kind_ref(),

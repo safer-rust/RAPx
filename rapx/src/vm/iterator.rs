@@ -557,7 +557,6 @@ impl<'tcx> VmExecutor<'tcx> {
             self.push_path_constraint(index.le(&storage.end - &storage.start));
             let displacement = &index * &stride;
             ptr.z3_term += &displacement;
-            ptr.facts.in_bounds = false;
             let provenance = ptr.provenance.as_mut()?;
             provenance.offset += displacement;
             provenance.offset_kind = Some(OffsetKind::Element {
@@ -599,7 +598,6 @@ impl<'tcx> VmExecutor<'tcx> {
         let displacement = &index * &stride;
         self.push_path_constraint((&start + &displacement).le(&end));
         ptr.z3_term += &displacement;
-        ptr.facts.in_bounds = false;
         let provenance = ptr.provenance.as_mut()?;
         let actual_index = &index + provenance.offset.div(&stride);
         provenance.offset += displacement;

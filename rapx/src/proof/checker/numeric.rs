@@ -163,9 +163,6 @@ impl PropertyChecker {
         }
         if let Some(args) = ValidNumArgs::from_property(property) {
             let predicates = args.condition;
-            if self.all_predicates_are_slice_size_invariant(vm_state, query, predicates) {
-                return CheckResult::ProvedByRule;
-            }
             for pred in predicates {
                 match self.eval_numeric_predicate(vm_state, &solver, Some(query), pred) {
                     Some(r) if !r.is_proved() => return r,

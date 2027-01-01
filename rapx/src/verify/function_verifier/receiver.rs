@@ -163,7 +163,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             return None;
         }
         // A partial replay (including an omitted exit) proves nothing here.
-        let mut results = verifier.verify_invariants(budget);
+        let mut results = verifier.verify_invariants(budget)?;
         if budget.expired()
             || results.iter().any(|r| !r.result.is_proved())
             || results.len() != verifier.path_tree.to_vecs().len() * target.invariants.len()

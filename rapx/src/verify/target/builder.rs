@@ -7,6 +7,8 @@ use crate::analysis::dataflow::{
     call_write, pointer_copy,
 };
 use crate::analysis::safety_flow::{is_drop_impl, is_unsafe_fn};
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, MirTerminatorExt as _};
 use crate::contract::{
     self, ContractExpr, ContractKind, ContractPlace, MirBase as _, NumericPredicate, PlaceBase,
@@ -16,7 +18,11 @@ use crate::contract::{
     type_invariants::build_type_invariants_for_fn_params,
 };
 use crate::def_ids::{diagnostic_api, intrinsic_api, other_api};
-use crate::util::{fn_info::get_adt_def_id_by_adt_method, mir_utils::has_contract_attr, resolve};
+use crate::util::{
+    fn_info::{FnKind, get_adt_def_id_by_adt_method, get_type},
+    mir_utils::has_contract_attr,
+    resolve,
+};
 use crate::verify::{
     checkpoint::{Checkpoint, CheckpointKind, Checkpoints},
     path::CalleeBodies,
@@ -24,7 +30,7 @@ use crate::verify::{
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BinOp, Body, NonDivergingIntrinsic, Operand, Rvalue, StatementKind, TerminatorKind},
-    ty::{EarlyBinder, Instance, InstanceKind, Ty, TyCtxt, TyKind},
+    ty::{EarlyBinder, Instance, InstanceKind, Mutability, Ty, TyCtxt, TyKind},
 };
 use std::collections::{HashMap, HashSet};
 
@@ -460,15 +466,41 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             );
         }
 
-        // Methods inherit struct invariants as entry facts.
-        if crate::util::fn_info::get_type(self.tcx, def_id) == crate::util::fn_info::FnKind::Method
-        {
-            caller_requires.extend(struct_invariants.clone());
+        let kind = get_type(self.tcx, def_id);
+        if kind == FnKind::Method {
+            caller_requires.extend(struct_invariants.iter().cloned());
         }
-
-        // Destructors may dismantle struct invariants.
+        // Destructors may dismantle the receiver's invariants.
         if is_drop_impl(self.tcx, def_id) {
             struct_invariants.clear();
+        }
+
+        // A mutable argument and a returned struct have independent exit
+        // obligations, even when the receiver was consumed. The receiver
+        // and constructor result are already bound above.
+        let mir = body.unwrap_or_else(|| self.tcx.optimized_mir(def_id));
+        let mut bind_subject = |ty, base| {
+            for invariant in contract::attr::instantiated_invariants(self.tcx, def_id, ty) {
+                let Some(mut invariant) = invariant.strip_hazards() else {
+                    continue;
+                };
+                safety_tags::ir::map_property_places(&mut invariant, &mut |place| {
+                    place.base = base
+                });
+                if !matches!(base, PlaceBase::Return) {
+                    caller_requires.push(invariant.clone());
+                }
+                struct_invariants.push(invariant);
+            }
+        };
+        for local in mir.args_iter().skip(usize::from(kind == FnKind::Method)) {
+            let ty = mir.local_decls[local].ty;
+            if let TyKind::Ref(_, inner, Mutability::Mut) = ty.kind_ref() {
+                bind_subject(*inner, PlaceBase::Local(local.as_usize()));
+            }
+        }
+        if kind != FnKind::Constructor {
+            bind_subject(mir.return_ty(), PlaceBase::Return);
         }
 
         let mut target = FunctionTarget {

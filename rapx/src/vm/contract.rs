@@ -446,7 +446,7 @@ impl<'tcx> VmExecutor<'tcx> {
                                 .len_from_value(&base)
                                 .is_some_and(|len| self.path_implies(&index.z3_term.lt(&len)));
                         if indexed_in_bounds {
-                            self.record_bounded_result_span(dest);
+                            self.record_pointee_bound(dest);
                         }
                     } else {
                         self.record_unsupported("SliceOffset index");
@@ -619,7 +619,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    pub(crate) fn record_bounded_result_span(&mut self, destination: Local) {
+    pub(crate) fn record_pointee_bound(&mut self, destination: Local) {
         if let Some(result) = self.local_value(destination)
             && let Some(alloc_id) = result.provenance_alloc_id()
             && let Some(pointee) = mir_utils::pointee_ty(result.ty)
@@ -712,7 +712,6 @@ impl<'tcx> VmExecutor<'tcx> {
         });
         value.facts.non_null = true;
         value.facts.init = true;
-        value.facts.in_bounds = true;
         id
     }
 
@@ -1046,46 +1045,46 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     fn assert_in_bound_single(&mut self, property: &Property<'tcx>) {
-        // Record the index fact before updating the target, even for a return place.
-        let access = property.index_access_bases().and_then(|(slice, index)| {
-            let (slice_local, index_local) = (slice.to_local(), index.to_local());
-            let slice = self.local_value(slice_local)?;
-            let len = self.len_from_value(slice)?;
-            let mut index = self.local_value(index_local).cloned()?;
-            index
+        if let Some((slice, index)) = property.index_access_bases() {
+            let (slice, index) = (slice.to_local(), index.to_local());
+            let Some(base) = self.local_value(slice) else {
+                return;
+            };
+            let Some(len) = self.len_from_value(base) else {
+                return;
+            };
+            let Some(mut value) = self.local_value(index).cloned() else {
+                return;
+            };
+            value
                 .facts
                 .index_bounds
                 .get_or_insert_with(|| Box::new(Vec::new()))
                 .push(IndexBoundFact {
-                    slice_addr: slice.z3_term.clone(),
+                    slice_addr: base.z3_term.clone(),
                     slice_len: len.clone(),
-                    index_term: index.z3_term.clone(),
+                    index_term: value.z3_term.clone(),
                 });
-            self.set_local(index_local, index);
-            Some((slice_local, index_local, len))
-        });
-
-        let ty = property.try_type_arg_at(1);
-        if let Some(mut val) = self.contract_target_value(property) {
-            if let (Some(alloc_id), Some(ty)) = (val.provenance_alloc_id(), ty)
-                && let Some(span) = self.bounded_span(&val, ty)
+            if slice != rustc_middle::mir::RETURN_PLACE
+                && let Some(selection) =
+                    self.slice_selection_at(value.ty, &value.z3_term, index, &[], &len)
             {
-                self.alloc_mut(alloc_id).record_bound(span);
+                self.push_path_constraint(InBound::check_slice(self, &selection, &len));
             }
-            val.facts.in_bounds = true;
-            self.set_contract_target_value(property, val);
+            self.set_local(index, value);
+            return;
         }
-        if let Some((slice, index, len)) = access
-            && slice != rustc_middle::mir::RETURN_PLACE
-            && let Some(value) = self.local_value(index)
-            && let Some(selection) =
-                self.slice_selection_at(value.ty, &value.z3_term, index, &[], &len)
-        {
-            self.push_path_constraint(InBound::check_slice(self, &selection, &len));
-        }
-        // A typed pointer bound also guarantees the backing allocation's byte range.
-        if ty.is_some() {
+        // Materialize the allocation before recording an object at its address.
+        if property.try_type_arg_at(1).is_some() {
             self.assert_allocated_fact(property);
+        }
+        if self.nonempty_contract_range(property)
+            && let Some(value) = self.contract_target_value(property)
+            && let Some(id) = value.provenance_alloc_id()
+            && let Some(ty) = value.access_ty(property.try_type_arg_at(1))
+            && let Some(span) = self.bounded_span(&value, ty)
+        {
+            self.alloc_mut(id).record_bound(span);
         }
     }
 

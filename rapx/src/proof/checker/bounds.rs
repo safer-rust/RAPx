@@ -8,9 +8,7 @@
 use crate::compat::TyKindRef as _;
 use crate::contract::MirBase as _;
 use crate::contract::type_invariants::{HeldReference, held_references, must_not_overlap};
-use crate::contract::{
-    BinOp, ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, PropertyKind, RelOp,
-};
+use crate::contract::{ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, PropertyKind};
 use crate::def_ids::type_ids;
 use crate::proof::alias::references_overlap;
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -18,8 +16,8 @@ use crate::util::{def_use::PlaceKey, mir_utils};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{
-    mir::{Local, Operand, Rvalue, StatementKind},
-    ty::{Ty, TyKind},
+    mir::{Operand, Rvalue, StatementKind},
+    ty::TyKind,
 };
 use safety_tags::formula::MemoryLogic;
 use safety_tags::spec::{InBound, InBoundArgs, NonOverlap, NonOverlapArgs, SliceResult};
@@ -200,33 +198,6 @@ impl PropertyChecker {
         let Some(value) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if let Some(PropertyArg::Ty(ty)) = property.args().get(1)
-            && matches!(
-                ty.kind(),
-                TyKind::Alias(..) | TyKind::Slice(..) | TyKind::Str
-            )
-        {
-            let concrete_ty = if matches!(ty.kind(), TyKind::Alias(..)) {
-                mir_utils::pointee_ty(value.ty).unwrap_or(*ty)
-            } else {
-                *ty
-            };
-            if let Some(alloc_id) = vm_state.allocation(&value)
-                && vm_state.has_bounded_object_span(alloc_id, &value, concrete_ty)
-            {
-                return CheckResult::ProvedByRule;
-            }
-            // A concrete `[E]` is measured by its own length below, as for any
-            // other slice access. A projection or `str` has no such length
-            // there, so its postcondition is only proved by a bounded span.
-            if property.contract_kind() == ContractKind::Postcond
-                && !matches!(concrete_ty.kind(), TyKind::Slice(_))
-            {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            }
-        }
-        // A slice access covers its whole length, not one element.
-        let slice_len = vm_state.unsized_slice_len(&value, property.try_type_arg_at(1));
         let pointer_sub =
             query.callee.and_then(|callee| {
                 crate::analysis::dataflow::pointer_offset::pointer_offset_direction(
@@ -244,20 +215,25 @@ impl PropertyChecker {
         let Some(count_term) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        // A single-element fact does not cover a larger access, an entire slice,
-        // or the element before the pointer.
-        if count_term.as_u64() == Some(0)
-            || (value.facts.in_bounds
-                && !pointer_sub
-                && slice_len.is_none()
-                && count_term.simplify().as_u64() == Some(1))
-        {
+        if count_term.as_u64() == Some(0) {
             return CheckResult::ProvedByRule;
         }
-        let access = vm_state.access_bytes(&value, required_ty, count_term.clone());
         let Some(alloc_id) = vm_state.allocation(&value) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
+        if !pointer_sub && vm_state.has_bounded_access(&value, required_ty, &count_term) {
+            return CheckResult::ProvedByRule;
+        }
+        // Unresolved projections and strings need an explicit object bound.
+        let accessed = value.access_ty(required_ty);
+        if property.contract_kind() == ContractKind::Postcond
+            && required_ty.is_some_and(|ty| matches!(ty.kind(), TyKind::Alias(..) | TyKind::Str))
+            && !accessed.is_some_and(|ty| matches!(ty.kind(), TyKind::Slice(_)))
+        {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        }
+        let slice_len = vm_state.unsized_slice_len(&value, required_ty);
+        let access = vm_state.access_bytes(&value, required_ty, count_term.clone());
         let alloc = vm_state.alloc(alloc_id);
         // Element-level bounds fast-path: when the allocation materializes a
         // slice length and the pointer was derived by element-strided arithmetic
@@ -269,12 +245,12 @@ impl PropertyChecker {
         // byte-range proof below handles that direction.
         // A `[E]` access is counted in `E` elements: its count is scaled by
         // its length below.
-        let matching_element_ty = required_ty
+        let matching_element_ty = accessed
             .map(|ty| match ty.kind_ref() {
                 TyKind::Slice(elem) => *elem,
                 _ => ty,
             })
-            .is_none_or(|ty| Some(ty) == alloc.element_ty.as_ty());
+            .is_some_and(|ty| Some(ty) == alloc.element_ty.as_ty());
         if !pointer_sub
             && matching_element_ty
             && let (Some(len), Some(k)) = (
@@ -633,150 +609,6 @@ impl PropertyChecker {
         vm_state.assert_overlap_query(&solver);
         solver.assert(&Bool::or(&overlaps.iter().collect::<Vec<_>>()));
         crate::proof::query::check_violation(&solver, || CheckResult::Failed)
-    }
-
-    pub(super) fn all_predicates_are_slice_size_invariant<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        predicates: &[crate::contract::NumericPredicate<'tcx>],
-    ) -> bool {
-        !predicates.is_empty()
-            && predicates
-                .iter()
-                .all(|p| self.predicate_is_slice_size_invariant(vm_state, query, p))
-    }
-
-    pub(super) fn predicate_is_slice_size_invariant<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        pred: &crate::contract::NumericPredicate<'tcx>,
-    ) -> bool {
-        let ContractExpr::Const(bound) = &pred.rhs else {
-            return false;
-        };
-        // A slice may occupy exactly isize::MAX bytes on the analysis target.
-        let maximum = vm_state.isize_max();
-        let limit = Int::from_u128(*bound);
-        let implied = match pred.op {
-            RelOp::Le => maximum.le(limit),
-            RelOp::Lt => maximum.lt(limit),
-            _ => return false,
-        };
-        if implied.simplify().as_bool() != Some(true) {
-            return false;
-        }
-        let ContractExpr::Binary {
-            op: BinOp::Mul,
-            lhs,
-            rhs,
-        } = &pred.lhs
-        else {
-            return false;
-        };
-        let (size_ty, count_expr) = match (lhs.as_ref(), rhs.as_ref()) {
-            (ContractExpr::SizeOf(ty), count) => (*ty, count),
-            (count, ContractExpr::SizeOf(ty)) => (*ty, count),
-            _ => return false,
-        };
-        // The size invariant of `[T]` names the slice's own length. Like a
-        // count passed with a pointer, a slice that points into an allocation
-        // of known size fits in it, and no allocation is larger than
-        // `isize::MAX` bytes. Its range is checked where the slice is made,
-        // as at `from_raw_parts`.
-        if let ContractExpr::Len(slice, _) = count_expr {
-            return vm_state
-                .eval_contract_expr_to_value(Some(query), slice)
-                .and_then(|value| value.provenance_alloc_id())
-                .and_then(|id| vm_state.alloc(vm_state.root_alloc(id)).known_extent())
-                .is_some();
-        }
-        let resolved_ty = vm_state.instantiate_callsite_ty(query, size_ty);
-        self.count_derives_from_slice_param(vm_state, query, count_expr, resolved_ty)
-    }
-
-    pub(super) fn count_derives_from_slice_param<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        count_expr: &ContractExpr<'tcx>,
-        elem_ty: Ty<'tcx>,
-    ) -> bool {
-        let ContractExpr::Place(cp) = count_expr else {
-            return false;
-        };
-        if !cp.projections.is_empty() {
-            return false;
-        }
-        // A bound contract names the argument directly; an unbound one names
-        // the callee's parameter local.
-        let arg_idx = match cp.base {
-            PlaceBase::Arg(index) => index,
-            _ => {
-                let Some(local) = cp.local_base() else {
-                    return false;
-                };
-                if local == 0 {
-                    return false;
-                }
-                let Some(callee) = query.callee else {
-                    return false;
-                };
-                let Some(arg_idx) =
-                    mir_utils::callee_param_index_for_local(vm_state.tcx, callee, local)
-                else {
-                    return false;
-                };
-                arg_idx
-            }
-        };
-        if matches!(query.args.get(arg_idx), Some(Operand::Constant(_))) {
-            return false;
-        }
-        let body = vm_state.frame_body();
-        let has_slice_param = (1..=body.arg_count).any(|i| {
-            let param_ty = body.local_decls[Local::from_usize(i)].ty;
-            self.is_slice_ref_with_elem(param_ty, elem_ty, vm_state)
-        });
-        if has_slice_param {
-            return true;
-        }
-        if let Some(op) = query.args.first() {
-            let target_val = vm_state.value_of_operand(op);
-            if target_val.provenance.is_some() {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(super) fn is_slice_ref_with_elem<'tcx>(
-        &self,
-        ty: Ty<'tcx>,
-        elem_ty: Ty<'tcx>,
-        vm_state: &VmExecutor<'tcx>,
-    ) -> bool {
-        let rustc_middle::ty::TyKind::Ref(_, inner, _) = ty.kind() else {
-            return false;
-        };
-        match inner.kind_ref() {
-            rustc_middle::ty::TyKind::Slice(slice_elem) => {
-                self.same_erased_ty(vm_state, *slice_elem, elem_ty)
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn same_erased_ty<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        a: Ty<'tcx>,
-        b: Ty<'tcx>,
-    ) -> bool {
-        vm_state
-            .known_size_of_ty(a)
-            .is_some_and(|size| size > 0 && vm_state.known_size_of_ty(b) == Some(size))
     }
 }
 

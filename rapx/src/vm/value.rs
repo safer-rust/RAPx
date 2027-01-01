@@ -76,8 +76,6 @@ pub(crate) struct ValueFacts {
     pub received: bool,
     /// The value is known to be initialized.
     pub init: bool,
-    /// The pointer is known to stay within its allocation.
-    pub in_bounds: bool,
     /// Slice bounds established for this index value by `InBound` contracts.
     pub index_bounds: Option<Box<Vec<IndexBoundFact>>>,
     /// Known divisor `n` for which `z3_term % n == 0`, possibly symbolic.
@@ -140,6 +138,15 @@ impl<'tcx> VmValue<'tcx> {
     /// Convenience: extract the `AllocId` from provenance, if any.
     pub(crate) fn provenance_alloc_id(&self) -> Option<AllocId> {
         self.provenance.as_ref().map(|p| p.alloc_id)
+    }
+
+    /// Explicit access types take precedence over the pointer's own type.
+    /// An unresolved projection can be supplied by the concrete pointee.
+    pub(crate) fn access_ty(&self, required: Option<Ty<'tcx>>) -> Option<Ty<'tcx>> {
+        required
+            .filter(|ty| !matches!(ty.kind(), rustc_middle::ty::TyKind::Alias(..)))
+            .or_else(|| crate::util::mir_utils::pointee_ty(self.ty))
+            .or(required)
     }
 
     /// Length stored on this slice value.

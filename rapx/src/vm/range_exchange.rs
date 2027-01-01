@@ -184,7 +184,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.set_local(before, VmValue::new(left * &factor, ty));
         self.set_local(after, VmValue::new(right * &factor, ty));
         let delta = VmValue::new((&position - &index) * factor, self.tcx.types.isize);
-        self.apply_pointer_add(cursor, &base, &delta, stride, false);
+        self.apply_pointer_add(cursor, &base, &delta, stride);
         Ok(())
     }
 

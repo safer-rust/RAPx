@@ -1,7 +1,7 @@
 //! Concrete target layouts and their symbolic constraints.
 use super::{
     VmExecutor,
-    state::{AllocId, VmValue},
+    state::{AllocBoundFact, AllocId, VmValue},
 };
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -548,13 +548,29 @@ impl<'tcx> VmExecutor<'tcx> {
     /// Only size bounds (`ValidNum`) need it, and adding it to every path
     /// condition slows down unrelated nonlinear queries.
     pub(crate) fn size_upper_bounds(&self) -> Vec<Bool> {
-        self.path_state
+        let max = self.isize_max();
+        let mut bounds: Vec<_> = self
+            .path_state
             .constraints
             .term_caches
             .sizes
             .values()
-            .map(|s| s.le(&self.isize_max()))
-            .collect()
+            .map(|s| s.le(&max))
+            .collect();
+        // A bounded slice object fits in one allocation. Use the length
+        // recorded for that exact view, which can differ from its parent's.
+        for unit in &self.path_state.mem_units {
+            for span in &unit.allocation.bounds {
+                if let AllocBoundFact::Object {
+                    ty, len: Some(len), ..
+                } = span
+                    && let TyKind::Slice(elem) = ty.kind_ref()
+                {
+                    bounds.push((len * self.size_sym_read(*elem)).le(&max));
+                }
+            }
+        }
+        bounds
     }
 
     pub(super) fn maybe_uninit_layout(&self, ty: Ty<'tcx>) -> Option<MaybeUninitLayout<'tcx>> {

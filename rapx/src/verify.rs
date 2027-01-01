@@ -268,6 +268,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         limits.timed_out |= budget.expired();
 
         // Recheck collected invariants at function exits after checkpoint verification.
+        let mut missing_exit = false;
         let complete_coverage_only = exits == ExitVerification::CompleteCoverageOnly;
         if let Some(results) = array_exit {
             all_results.extend(results);
@@ -300,11 +301,12 @@ impl<'tcx> VerifyDriver<'tcx> {
                     // The concrete replay checks exits when symbolic coverage is incomplete.
                     limits.merge(exit_limits);
                 } else {
-                    let invariants = verifier.verify_invariants(budget);
+                    let mut invariants = verifier.verify_invariants(budget);
                     if matches!(self.config.postfix_repeat, PostfixRepeat::Auto)
                         && !budget.expired()
                         && invariants
                             .iter()
+                            .flatten()
                             .any(|result| FunctionVerifier::needs_exchange_fallback(&result.result))
                     {
                         let mut bounded = (*self.config).clone();
@@ -318,17 +320,17 @@ impl<'tcx> VerifyDriver<'tcx> {
                             &proofs,
                         );
                         limits.merge(fallback.limits());
-                        all_results.extend(fallback.verify_invariants(budget));
+                        invariants = fallback.verify_invariants(budget);
                     } else {
                         limits.merge(verifier.limits());
-                        all_results.extend(invariants);
                     }
+                    missing_exit = invariants.is_none();
+                    all_results.extend(invariants.into_iter().flatten());
                 }
             }
             limits.timed_out = budget.expired();
         }
 
-        let mut has_exit_obligations = !target.invariants.is_empty();
         // Explicit function postconditions are exit obligations even if the
         // body contains no unsafe checkpoints. Do not assume them at entry.
         if !limits.timed_out {
@@ -353,7 +355,6 @@ impl<'tcx> VerifyDriver<'tcx> {
                 });
             }
             if !clauses.is_empty() {
-                has_exit_obligations = true;
                 progress.set_phase("checking postconditions");
                 let verifier = FunctionVerifier::new(
                     self.tcx,
@@ -363,7 +364,9 @@ impl<'tcx> VerifyDriver<'tcx> {
                     budget,
                     &proofs,
                 );
-                all_results.extend(verifier.verify_postconditions(&clauses, budget));
+                let checked = verifier.verify_postconditions(&clauses, budget);
+                missing_exit |= checked.is_empty();
+                all_results.extend(checked);
                 limits.merge(verifier.limits());
                 limits.timed_out |= budget.expired();
             }
@@ -377,13 +380,12 @@ impl<'tcx> VerifyDriver<'tcx> {
                     .values()
                     .flatten()
                     .any(|clause| !clause.properties.is_empty()));
-        let no_normal_return =
-            empty && !pending && has_exit_obligations && target.only_unreachable_returns(self.tcx);
+        let no_normal_return = missing_exit && target.only_unreachable_returns(self.tcx);
         FunctionResults {
             results: all_results,
             generic_failures: Vec::new(),
             missing_attempts: usize::from(
-                pending || (empty && has_exit_obligations && !no_normal_return),
+                pending || (missing_exit && !limits.timed_out && !no_normal_return),
             ),
             no_normal_return,
             missing_target_contract: false,

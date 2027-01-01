@@ -26,9 +26,6 @@ impl fmt::Display for ValueFacts {
         if self.init {
             flags.push("init");
         }
-        if self.in_bounds {
-            flags.push("in_bounds");
-        }
         write!(f, "{}", flags.join("|"))
     }
 }

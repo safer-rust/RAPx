@@ -112,13 +112,6 @@ pub(crate) fn eval_ref<'tcx>(
             false
         };
         let is_slice_ref_from_raw = is_slice_ref && is_raw_ptr_source && has_deref;
-        let src_in_bounds = if is_slice_ref_from_raw {
-            addr.provenance.is_some()
-        } else {
-            state
-                .local_value(place.local)
-                .is_some_and(|v| v.facts.in_bounds)
-        };
         // An empty slice (`&[]` from `align_to`'s `offset > len` / ZST branch)
         // is built as `&*dangling`: the dangling raw pointer (`NonNull::dangling`)
         // is aligned to the *element* type, but its provenance here may reuse
@@ -161,7 +154,6 @@ pub(crate) fn eval_ref<'tcx>(
                 read_only: addr.facts.read_only,
                 interior_mutability_scopes: addr.facts.interior_mutability_scopes,
                 init: true,
-                in_bounds: src_in_bounds,
                 index_bounds: None,
                 align_n: slice_elem_align.or(ref_align).or(alloc_align),
                 dangling: false,
@@ -274,9 +266,6 @@ pub(crate) fn eval_raw_ptr<'tcx>(
                 .and_then(|value| value.facts.align_n.clone())
         })
         .flatten();
-        let source_in_bounds = state
-            .local_value(place.local)
-            .is_some_and(|v| v.facts.in_bounds);
         VmValue {
             z3_term: addr.z3_term,
             ty: dest_ty,
@@ -285,7 +274,6 @@ pub(crate) fn eval_raw_ptr<'tcx>(
                 non_null: true,
                 read_only: addr.facts.read_only,
                 interior_mutability_scopes: addr.facts.interior_mutability_scopes,
-                in_bounds: source_in_bounds,
                 into_raw_id: if addr.facts.read_only {
                     None
                 } else {
@@ -349,7 +337,7 @@ pub(crate) fn eval_binary_op<'tcx>(
                 Some(s)
             }
         });
-        state.apply_pointer_add(dest_place.local, &lhs, &rhs, stride, false);
+        state.apply_pointer_add(dest_place.local, &lhs, &rhs, stride);
         return state
             .local_value(dest_place.local)
             .cloned()
@@ -774,11 +762,6 @@ pub(crate) fn eval_cast<'tcx>(
             dangling: src_val.facts.dangling || numeric_transmute,
             received: false,
             init: src_val.facts.init,
-            // A cast to a different pointee type may need more bytes than the
-            // source element, so its element-bound fact does not transfer.
-            in_bounds: src_val.facts.in_bounds
-                && mir_utils::pointee_ty(src_ty)
-                    .is_some_and(|src| mir_utils::pointee_ty(cast_ty) == Some(src)),
             index_bounds: None,
             into_raw_id: src_val.facts.into_raw_id,
             read_by: src_val.facts.read_by,
@@ -943,7 +926,6 @@ pub(crate) fn eval_aggregate<'tcx>(
             let src_is_ref = matches!(field_val.ty.kind(), rustc_middle::ty::TyKind::Ref(..));
             let dst_is_raw = matches!(field_ty.kind(), rustc_middle::ty::TyKind::RawPtr(..));
             if dst_is_raw && (src_is_ref || field_val.facts.non_null) {
-                field_val.facts.in_bounds = true;
                 field_val.ty = field_ty;
             }
         }
@@ -1230,7 +1212,6 @@ pub(crate) fn eval_thread_local_ref<'tcx>(
         facts: ValueFacts {
             non_null: true,
             init: true,
-            in_bounds: true,
             ..Default::default()
         },
         source: ValueSource::None,

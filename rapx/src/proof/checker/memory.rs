@@ -1,7 +1,7 @@
 //! Checkers for memory-shape properties: `Align`, `NonNull`, `Allocated`, and `Init`.
 //!
 //! These consume the VM's provenance/invariant facts (e.g. `align_n`,
-//! `in_bounds`, `non_null`) with fast paths, falling back to SMT over
+//! `non_null`) with fast paths, falling back to SMT over
 //! `value.z3_term` and allocation base/size.
 
 use crate::analysis::dataflow::call_write;
@@ -164,7 +164,6 @@ impl PropertyChecker {
         };
         if predicate == AddressPredicate::NON_ZERO
             && (value.facts.non_null
-                || value.facts.in_bounds
                 || value
                     .provenance
                     .as_ref()
@@ -583,24 +582,7 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        if let Some(required_ty) = required_ty.map(|ty| {
-            if matches!(ty.kind(), TyKind::Alias(..)) {
-                mir_utils::pointee_ty(value.ty).unwrap_or(ty)
-            } else {
-                ty
-            }
-        }) && count.simplify().as_u64() == Some(1)
-            && vm_state.has_bounded_object_span(alloc_id, &value, required_ty)
-        {
-            return CheckResult::ProvedByRule;
-        }
-
-        if let (Some(req_ty), Some(slice_ty)) = (required_ty, mir_utils::pointee_ty(value.ty))
-            && matches!(slice_ty.kind_ref(), TyKind::Slice(elem) if *elem == req_ty)
-            && let Some(len) = vm_state.len_from_value(&value)
-            && vm_state.has_bounded_object_span(alloc_id, &value, slice_ty)
-            && vm_state.path_implies(&count.le(&len))
-        {
+        if vm_state.has_bounded_access(&value, required_ty, &count) {
             return CheckResult::ProvedByRule;
         }
 

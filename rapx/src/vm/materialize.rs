@@ -1145,7 +1145,6 @@ impl<'tcx> VmExecutor<'tcx> {
             facts: ValueFacts {
                 non_null: true,
                 init: true,
-                in_bounds: true,
                 ..ValueFacts::default()
             },
             source: ValueSource::None,

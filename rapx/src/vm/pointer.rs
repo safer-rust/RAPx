@@ -449,7 +449,6 @@ impl<'tcx> VmExecutor<'tcx> {
         base: &VmValue<'tcx>,
         offset: &VmValue<'tcx>,
         stride: Option<u64>,
-        dereferenceable: bool,
     ) {
         // `sub` lowers `intrinsics::unchecked_sub(0, n)` to a unary negation `-n`
         // (`eval_binary_op` folds `0 - x` to `-x`).  Recover the positive count
@@ -537,7 +536,6 @@ impl<'tcx> VmExecutor<'tcx> {
                 interior_mutability_scopes: base.facts.interior_mutability_scopes.clone(),
                 dangling: base.facts.dangling,
                 received: false,
-                in_bounds: dereferenceable,
                 index_bounds: None,
                 align_n,
                 init: base.facts.init,

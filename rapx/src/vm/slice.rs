@@ -198,7 +198,6 @@ impl<'tcx> VmExecutor<'tcx> {
             offset_kind: None,
         });
         result.facts.non_null = true;
-        result.facts.in_bounds = true;
         result.facts.align_n = Some(align);
         self.set_local(dest, result);
     }
@@ -391,7 +390,7 @@ impl<'tcx> VmExecutor<'tcx> {
             ));
         }
         let offset = VmValue::new(start, self.tcx.types.usize);
-        self.apply_pointer_add(dest, base, &offset, None, base.facts.in_bounds);
+        self.apply_pointer_add(dest, base, &offset, None);
         // A call may already have a symbolic result. Bind it to the same
         // relation checked at return. An opaque placeholder may only have an
         // address, in which case the materialized value supplies the metadata.

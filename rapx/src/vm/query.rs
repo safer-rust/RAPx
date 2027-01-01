@@ -403,6 +403,30 @@ impl<'tcx> VmExecutor<'tcx> {
             .is_some_and(|span| self.alloc(alloc_id).bounds.contains(&span))
     }
 
+    /// Match a forward access against a recorded object or a prefix of a
+    /// recorded slice. The allocation's lifetime is checked separately.
+    pub(crate) fn has_bounded_access(
+        &self,
+        value: &VmValue<'tcx>,
+        required: Option<Ty<'tcx>>,
+        count: &Int,
+    ) -> bool {
+        let (Some(id), Some(ty)) = (value.provenance_alloc_id(), value.access_ty(required)) else {
+            return false;
+        };
+        if count.simplify().as_u64() == Some(1) && self.has_bounded_object_span(id, value, ty) {
+            return true;
+        }
+        if let Some(slice) = mir_utils::pointee_ty(value.ty)
+            && matches!(slice.kind_ref(), TyKind::Slice(elem) if *elem == ty)
+            && self.has_bounded_object_span(id, value, slice)
+            && let Some(len) = self.len_from_value(value)
+        {
+            return self.path_implies(&(count.ge(0) & count.le(&len)));
+        }
+        false
+    }
+
     pub(crate) fn has_bounded_range(&self, alloc_id: AllocId, address: &Int, bytes: &Int) -> bool {
         let ranges = &self.alloc(alloc_id).bounds;
         if ranges.is_empty() {
@@ -564,9 +588,7 @@ impl<'tcx> VmExecutor<'tcx> {
         value: &VmValue<'tcx>,
         required_ty: Option<Ty<'tcx>>,
     ) -> Option<Int> {
-        let accessed = required_ty
-            .filter(|ty| !matches!(ty.kind(), TyKind::Alias(..)))
-            .or_else(|| mir_utils::pointee_ty(value.ty))?;
+        let accessed = value.access_ty(required_ty)?;
         if !matches!(accessed.kind(), TyKind::Slice(_) | TyKind::Str) {
             return None;
         }
@@ -586,9 +608,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Int {
         // A known zero-size access remains empty even through a cast.
         // Only unresolved projections need the checked pointer's pointee type.
-        let elem_ty = required_ty
-            .filter(|ty| !matches!(ty.kind(), TyKind::Alias(..)))
-            .or_else(|| mir_utils::pointee_ty(value.ty));
+        let elem_ty = value.access_ty(required_ty);
         let elem_size = elem_ty
             .map(|ty| self.size_sym_read(ty))
             .unwrap_or_else(|| Int::fresh_const("unknown_access_size"));

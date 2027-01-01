@@ -460,11 +460,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         }
     }
 
-    /// Recheck all collected invariants at exits.
+    /// None means no eligible exit was reached. An empty result at a reached
+    /// exit means all invariant subjects were consumed on the way there.
     pub(crate) fn verify_invariants(
         &self,
         budget: TargetTimeBudget,
-    ) -> Vec<PropertyCheckResult<'tcx>> {
+    ) -> Option<Vec<PropertyCheckResult<'tcx>>> {
         let is_constructor = get_type(self.tcx, self.target.def_id) == FnKind::Constructor;
         let entry_facts: Vec<Property<'tcx>> = self
             .target
@@ -514,13 +515,15 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 .filter(|property| !matches!(property.kind(), Some(PropertyKind::Unknown)))
                 .cloned()
                 .collect();
-            results.extend(self.check_exit_properties(
+            if let Some(checked) = self.check_exit_properties(
                 &ensures,
                 &entry_facts,
                 false,
                 ExitKind::Postcondition,
                 budget,
-            ));
+            ) {
+                results.extend(checked);
+            }
         }
         results
     }
@@ -533,10 +536,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         check_unwind: bool,
         kind: ExitKind,
         budget: TargetTimeBudget,
-    ) -> Vec<PropertyCheckResult<'tcx>> {
+    ) -> Option<Vec<PropertyCheckResult<'tcx>>> {
         let mut results = Vec::new();
+        let mut reached_exit = false;
         if budget.expired() {
-            return results;
+            return Some(results);
         }
         with_solver_context(Some(crate::limit::Z3_TIMEOUT_MS), || {
             let mut cache = VmCache::new(self.tcx, self.target.def_id, self.target.body, budget);
@@ -584,8 +588,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 let mut groups: IndexMap<Vec<usize>, FxHashSet<Vec<usize>>> = IndexMap::new();
                 for path in &all_paths {
                     if budget.expired() {
-                        return results;
+                        return Some(results);
                     }
+                    reached_exit |= !eligible.is_empty();
                     let indices: Vec<_> = eligible
                         .iter()
                         .copied()
@@ -612,7 +617,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 }
                 for (indices, paths) in groups {
                     if budget.expired() {
-                        return results;
+                        return Some(results);
                     }
                     let selected: Vec<_> = indices
                         .iter()
@@ -634,7 +639,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         budget,
                     );
                     if budget.expired() {
-                        return results;
+                        return Some(results);
                     }
                     for (path, goal) in check_tree.to_vecs().into_iter().zip(goals) {
                         goals_by_path[path_indices[&path]] = Some(goal);
@@ -642,7 +647,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 }
                 for (path_index, path) in all_paths.iter().enumerate() {
                     if budget.expired() {
-                        return results;
+                        return Some(results);
                     }
                     let indices = &properties_by_path[path_index];
                     let selected: Vec<_> = indices
@@ -680,8 +685,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                                 .and_then(|results| results.get(slot))
                                 .cloned();
                             slot += 1;
-                            let Some(result) = result else { continue };
-                            result
+                            result.unwrap_or(CheckResult::Unknown(UnknownReason::Unimplemented))
                         };
                         results.push(PropertyCheckResult {
                             checkpoint,
@@ -695,7 +699,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     }
                 }
             }
-            results
+            reached_exit.then_some(results)
         })
     }
 
