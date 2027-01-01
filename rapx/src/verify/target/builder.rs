@@ -74,13 +74,8 @@ pub(super) fn safe_predicate_calls<'tcx>(
 }
 
 fn writable_property<'tcx>(source: usize, count: Option<usize>) -> Property<'tcx> {
-    let args = std::iter::once(source)
-        .chain(count)
-        .map(|index| PropertyArg::Expr(ContractExpr::Place(ContractPlace::arg(index))))
-        .collect();
-    let mut property = Property::new_atom(PropertyKind::WriteAccess, args);
-    property.set_contract_kind(ContractKind::Hazard);
-    property
+    let arg = |index| PropertyArg::Expr(ContractExpr::Place(ContractPlace::arg(index)));
+    contract::writable(arg(source), count.map(arg))
 }
 
 /// An explicit hazard can be guarded, for example by a Copy alternative.

@@ -1,8 +1,7 @@
 //! Checkers for type validity and layout.
 //!
 //! `Typed` matches an allocation's `element_ty` (or a field at the provenance
-//! offset) against the expected type; `Size` checks `sized`/`unsized`/exact
-//! size assertions.
+//! offset) against the expected type. `Size` checks an exact byte count.
 
 use super::util::{MemoryAccess, maybe_uninit_inner};
 use crate::analysis::dataflow::call_write;
@@ -17,7 +16,7 @@ use crate::vm::state::VmExecutor;
 use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind, TypeVisitableExt, layout::ValidityRequirement};
 use safety_tags::spec::{
-    Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, SizeArgs, StoredType, StructField,
+    Allocated, ElementCount, FieldWrapper, PayloadAccess, SizeArgs, StoredType, StructField,
     StructFields, Typed, TypedEvidence,
 };
 use z3::{
@@ -324,71 +323,43 @@ impl PropertyChecker {
         let Some(declared) = SizeArgs::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let ty = match &declared {
-            SizeArgs::Sizedness(a) => a.t,
-            SizeArgs::Bytes(a) => a.t,
+        let resolved_ty = vm_state.instantiate_callsite_ty(query, declared.t);
+        let Some(expected) = self.resolve_operand_term(vm_state, query, declared.bytes) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        // Resolve a generic `T` to the call-site concrete type (e.g. `Box<i32>`
-        // for `drop_in_place::<Box<i32>>`), so `Size(T, 0)` is decided rather
-        // than left `Unknown` and dragged through `ValidPtr`'s `Size || Deref`.
-        let resolved_ty = vm_state.instantiate_callsite_ty(query, ty);
+        if let Some(bytes) = expected.simplify().as_u64()
+            && !vm_state.contract_size_possible(resolved_ty, bytes)
+        {
+            return CheckResult::Failed;
+        }
+        let Some(actual) = vm_state.contract_type_size(resolved_ty) else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        let equal = actual.eq(&expected);
+        if let Some(matches) = equal.simplify().as_bool() {
+            return if matches {
+                CheckResult::ProvedByRule
+            } else {
+                CheckResult::Failed
+            };
+        }
 
-        match declared {
-            SizeArgs::Sizedness(a) => {
-                let bytes = if self.is_generic_ty(resolved_ty) {
-                    None
-                } else {
-                    vm_state.known_size_of_ty(resolved_ty)
-                };
-                let dynamic = matches!(
-                    resolved_ty.kind(),
-                    TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
-                );
-                match Size::check_keyword(a.sizedness, bytes, dynamic) {
-                    Some(true) => CheckResult::ProvedByRule,
-                    Some(false) => CheckResult::Failed,
-                    None => CheckResult::Unknown(UnknownReason::Unimplemented),
-                }
-            }
-            SizeArgs::Bytes(a) => {
-                let Some(expected) = self.resolve_operand_term(vm_state, query, a.bytes) else {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                };
-                if let Some(bytes) = expected.simplify().as_u64()
-                    && !vm_state.contract_size_possible(resolved_ty, bytes)
-                {
-                    return CheckResult::Failed;
-                }
-                let Some(actual) = vm_state.contract_type_size(resolved_ty) else {
-                    return CheckResult::Unknown(UnknownReason::Unimplemented);
-                };
-                let equal = Size::bytes(vm_state, &actual, &expected);
-                if let Some(matches) = equal.simplify().as_bool() {
-                    return if matches {
-                        CheckResult::ProvedByRule
-                    } else {
-                        CheckResult::Failed
-                    };
-                }
-
-                // A symbolic size may satisfy both branches. Only a forced
-                // mismatch rules out this alternative of a guarded contract.
-                let solver = Solver::new();
-                vm_state.assert_all(&solver);
-                solver.push();
-                solver.assert(&equal.not());
-                let proved = crate::solver::check(&solver);
-                solver.pop(1).expect("solver scope was pushed");
-                if proved == SatResult::Unsat {
-                    return CheckResult::ProvedBySmt;
-                }
-                solver.assert(&equal);
-                match crate::solver::check(&solver) {
-                    SatResult::Unsat => CheckResult::Failed,
-                    SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
-                    SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-                }
-            }
+        // A symbolic size may satisfy both branches. Only a forced
+        // mismatch rules out this alternative of a guarded contract.
+        let solver = Solver::new();
+        vm_state.assert_all(&solver);
+        solver.push();
+        solver.assert(&equal.not());
+        let proved = crate::solver::check(&solver);
+        solver.pop(1).expect("solver scope was pushed");
+        if proved == SatResult::Unsat {
+            return CheckResult::ProvedBySmt;
+        }
+        solver.assert(&equal);
+        match crate::solver::check(&solver) {
+            SatResult::Unsat => CheckResult::Failed,
+            SatResult::Sat => CheckResult::Unknown(UnknownReason::Unimplemented),
+            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
         }
     }
 

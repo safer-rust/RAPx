@@ -3,7 +3,7 @@
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{ContractExpr, ContractProjection, PlaceBase};
+use crate::contract::{BinOp, ContractExpr, ContractProjection, PlaceBase, UnaryOp};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use rustc_hir::def_id::DefId;
@@ -33,9 +33,9 @@ impl<'tcx> VmExecutor<'tcx> {
     pub(crate) fn eval_user_numeric_contract_tree(
         &self,
         expr: &ContractExpr<'tcx>,
-        query: &QueryContext<'tcx>,
+        query: Option<&QueryContext<'tcx>>,
     ) -> Option<Int> {
-        self.eval_contract_tree_with_arithmetic(expr, Some(query), true)
+        self.eval_contract_tree_with_arithmetic(expr, query, true)
     }
 
     fn eval_contract_tree_with_arithmetic(
@@ -51,24 +51,55 @@ impl<'tcx> VmExecutor<'tcx> {
                     self.eval_contract_tree_with_arithmetic(lhs, query, machine_arithmetic)?;
                 let right =
                     self.eval_contract_tree_with_arithmetic(rhs, query, machine_arithmetic)?;
-                let raw = self.contract_binary_term(*op, &left, &right)?;
-                if machine_arithmetic
-                    && matches!(
-                        op,
-                        crate::contract::BinOp::Add
-                            | crate::contract::BinOp::Sub
-                            | crate::contract::BinOp::Mul
-                    )
-                    && let Some(layout) = self.contract_binary_layout(lhs, rhs, query)
-                {
-                    Some(layout.wrap(&raw).simplify())
-                } else {
-                    Some(raw)
+                if machine_arithmetic {
+                    let layout = self.contract_binary_layout(lhs, rhs, query);
+                    match (op, layout) {
+                        (BinOp::Div | BinOp::Rem, None | Some(IntLayout { signed: true, .. })) => {
+                            // Rust truncates toward zero. Both operators panic on
+                            // MIN / -1 or a zero divisor, even in release builds.
+                            if !self.path_implies(&right.eq(self.int(0)).not()) {
+                                return None;
+                            }
+                            if let Some(ty) = layout
+                                && !self.path_implies(
+                                    &left
+                                        .eq(ty.min())
+                                        .implies(&right.eq(Int::from_i64(-1)).not()),
+                                )
+                            {
+                                return None;
+                            }
+                            let (quotient, remainder) =
+                                super::integer::signed_div_rem(&left, &right);
+                            return Some(if *op == BinOp::Div {
+                                quotient
+                            } else {
+                                remainder
+                            });
+                        }
+                        (BinOp::Add | BinOp::Sub | BinOp::Mul, Some(layout)) => {
+                            let raw = self.contract_binary_term(*op, &left, &right)?;
+                            return Some(layout.wrap(&raw).simplify());
+                        }
+                        _ => {}
+                    }
                 }
+                self.contract_binary_term(*op, &left, &right)
             }
             ContractExpr::Unary { op, expr } => {
                 let value =
                     self.eval_contract_tree_with_arithmetic(expr, query, machine_arithmetic)?;
+                if machine_arithmetic
+                    && let Some(layout) = self.contract_expr_integer_layout(expr, query)
+                {
+                    return Some(
+                        match op {
+                            UnaryOp::Not => layout.bitnot(&value),
+                            UnaryOp::Neg => layout.wrap(&self.contract_unary_term(*op, &value)),
+                        }
+                        .simplify(),
+                    );
+                }
                 Some(self.contract_unary_term(*op, &value))
             }
             ContractExpr::If {
@@ -93,20 +124,22 @@ impl<'tcx> VmExecutor<'tcx> {
                         machine_arithmetic,
                     ),
                     None => {
-                        let then_value = self.eval_contract_tree_with_arithmetic(
-                            then_expr,
-                            query,
-                            machine_arithmetic,
-                        )?;
-                        let else_value = self.eval_contract_tree_with_arithmetic(
-                            else_expr,
-                            query,
-                            machine_arithmetic,
-                        )?;
+                        let evaluate = |guard, branch| {
+                            let mut state = self.clone();
+                            state.push_path_constraint(guard);
+                            state.eval_contract_tree_with_arithmetic(
+                                branch,
+                                query,
+                                machine_arithmetic,
+                            )
+                        };
+                        let then_value = evaluate(condition.clone(), then_expr)?;
+                        let else_value = evaluate(condition.not(), else_expr)?;
                         Some(condition.ite(&then_value, &else_value))
                     }
                 }
             }
+            _ if machine_arithmetic && query.is_none() => self.eval_contract_expr_simple_leaf(expr),
             _ => self.eval_contract_expr_check_leaf(query, expr),
         }
     }
@@ -139,6 +172,9 @@ impl<'tcx> VmExecutor<'tcx> {
                     None => self.bound_contract_place_value(place),
                 }?;
                 self.integer_layout(value.ty)
+            }
+            ContractExpr::SizeOf(_) | ContractExpr::AlignOf(_) | ContractExpr::Len(..) => {
+                self.integer_layout(self.tcx.types.usize)
             }
             ContractExpr::Binary { lhs, rhs, .. } => self.contract_binary_layout(lhs, rhs, query),
             ContractExpr::Unary { expr, .. } => self.contract_expr_integer_layout(expr, query),

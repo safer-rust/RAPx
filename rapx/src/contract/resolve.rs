@@ -222,6 +222,9 @@ pub(crate) fn parse_type<'tcx>(
     expr: &Expr,
     sp: &str,
 ) -> Option<Ty<'tcx>> {
+    if matches!(expr, Expr::Tuple(tuple) if tuple.elems.is_empty()) {
+        return Some(tcx.types.unit);
+    }
     if let Some(target) = safety_tags::bind::projection_arg(expr, "pointee") {
         return place::pointee(tcx, def_id, target);
     }
@@ -260,6 +263,9 @@ pub(crate) fn parse_type<'tcx>(
     }
     if let Expr::Verbatim(ts) = expr {
         let syn_ty = syn::parse2::<syn::Type>(ts.clone()).ok();
+        if matches!(&syn_ty, Some(syn::Type::Tuple(tuple)) if tuple.elems.is_empty()) {
+            return Some(tcx.types.unit);
+        }
         // A slice type `[T]` (e.g. `ValidTransmute([u8], str)`): resolve the
         // element type and rebuild it as `TyKind::Slice`.
         if let Some(syn::Type::Slice(slice)) = &syn_ty {

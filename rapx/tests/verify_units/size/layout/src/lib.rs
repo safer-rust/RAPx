@@ -1,4 +1,5 @@
-#![feature(register_tool)]
+#![feature(register_tool, core_intrinsics)]
+#![allow(internal_features)]
 #![register_tool(rapx)]
 
 #[rapx::requires(Size(u32, n))]
@@ -203,4 +204,24 @@ unsafe fn below_limit<T>(n: usize) {
 pub fn strict_slice_limit(bytes: &[u8]) {
     // The largest valid byte slice can have exactly isize::MAX elements.
     unsafe { below_limit::<u8>(bytes.len()) }
+}
+
+// The public wrapper panics for (), before it reaches the intrinsic.
+#[rapx::verify]
+pub fn public_zst_offset(p: &()) -> isize {
+    let p = core::ptr::from_ref(p);
+    unsafe { p.offset_from(p) }
+}
+
+#[rapx::verify]
+pub fn intrinsic_zst_offset(p: &()) -> isize {
+    let p = core::ptr::from_ref(p);
+    unsafe { core::intrinsics::ptr_offset_from(p, p) }
+}
+
+#[rapx::verify]
+#[rapx::requires(NonZST(T))]
+pub unsafe fn intrinsic_non_zst_offset<T>(p: &T) -> isize {
+    let p = core::ptr::from_ref(p);
+    unsafe { core::intrinsics::ptr_offset_from(p, p) }
 }

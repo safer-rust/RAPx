@@ -134,4 +134,19 @@ fn validnum_conjunction() {
     assert_function_result(&output, "below", "UNSOUND");
     assert_function_result(&output, "above", "UNSOUND");
     assert_function_result(&output, "excluded_by_last_condition", "UNSOUND");
+    for name in ["add_wrap", "sub_wrap", "mul_wrap", "neg_overflow", "intermediate_overflow", "guarded_round_trip"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    assert_function_result(&output, "wrap_breaks_order", "UNSOUND");
+}
+
+#[test]
+fn validnum_release_semantics() {
+    let output = run_with_args("verify_units/validnum/semantics", CMD_VERIFY_TARGETED);
+    for name in ["signed_div_rem", "bitnot", "short_circuit"] {
+        assert_function_result(&output, name, "SOUND");
+    }
+    for name in ["wrong_remainder", "assume_wrap"] {
+        assert_function_result(&output, name, "UNSOUND");
+    }
 }

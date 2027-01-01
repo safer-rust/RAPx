@@ -1,9 +1,9 @@
-//! Checkers for `Alias` and `Owning` properties.
+//! Checkers for aliasing, write permissions and ownership.
 
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::Property;
+use crate::contract::{Property, PropertyArg};
 use crate::def_ids::type_ids;
 use crate::proof::alias::{VmAliasResult, check_alias_vm};
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -32,11 +32,26 @@ impl PropertyChecker {
         let Some(value) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let count = property
-            .args()
-            .get(1)
-            .and_then(|arg| self.resolve_arg_term(vm_state, query, arg));
-        CheckResult::from_evidence(vm_state.permits_write(&value, count.as_ref(), query.caller))
+        let (ty, count) = match property.args() {
+            [_, PropertyArg::Ty(ty), rest @ ..] => {
+                (Some(vm_state.instantiate_callsite_ty(query, *ty)), rest)
+            }
+            [_, rest @ ..] => (None, rest),
+            _ => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+        };
+        let count = match count {
+            [] => None,
+            [arg] => {
+                let Some(n) = self.resolve_arg_term(vm_state, query, arg) else {
+                    return CheckResult::Unknown(UnknownReason::Unimplemented);
+                };
+                Some(n)
+            }
+            _ => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+        };
+        CheckResult::from_evidence(
+            vm_state.permits_write_as(&value, ty, count.as_ref(), query.caller),
+        )
     }
 
     /// Prove that a raw pointer came from an owner of the declared type on this path.

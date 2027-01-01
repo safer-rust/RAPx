@@ -354,12 +354,22 @@ impl<'tcx> VmExecutor<'tcx> {
         count: Option<&Int>,
         caller: DefId,
     ) -> Option<bool> {
-        use safety_tags::spec::WriteAccess as Writable;
+        self.permits_write_as(pointer, None, count, caller)
+    }
+
+    pub(crate) fn permits_write_as(
+        &self,
+        pointer: &VmValue<'tcx>,
+        element: Option<Ty<'tcx>>,
+        count: Option<&Int>,
+        caller: DefId,
+    ) -> Option<bool> {
+        use safety_tags::spec::Writable;
         let is_zero = |term: &Int| self.path_implies(&term.eq(&self.int(0)));
         if count.is_some_and(is_zero) {
             return Some(true);
         }
-        let pointee = mir_utils::pointee_ty(pointer.ty);
+        let pointee = element.or_else(|| mir_utils::pointee_ty(pointer.ty));
         let layout_size = |ty| {
             mir_utils::layout_of_ty(self.tcx, caller, ty)
                 .filter(|layout| layout.is_sized())

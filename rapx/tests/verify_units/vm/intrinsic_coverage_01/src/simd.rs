@@ -81,6 +81,13 @@ pub fn more_simd_intrinsics(value: i8) {
 pub fn simd_reduce_invalid_mask_unsound() {
     let invalid = I8x16([1; 16]);
     let _ = unsafe { intrinsics::simd::simd_reduce_all(invalid) };
+    let _ = unsafe { intrinsics::simd::simd_reduce_any(invalid) };
+}
+
+#[rapx::verify]
+pub fn simd_reduce_unsigned_mask() {
+    let mask = U32x16([u32::MAX; 16]);
+    let _ = unsafe { intrinsics::simd::simd_reduce_any(mask) };
 }
 
 #[rapx::verify]

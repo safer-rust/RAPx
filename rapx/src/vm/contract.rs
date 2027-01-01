@@ -3,6 +3,7 @@
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::MirBase as _;
+use crate::solver::numeric::address_condition;
 use rustc_abi::VariantIdx;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -13,8 +14,8 @@ use safety_tags::formula;
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
 use safety_tags::spec::{
-    InBound, Init, NonOverlapArgs, Size, SizeArgs, UnwrapArgs, ValidCStringArgs, ValidNum,
-    ValidNumArgs, ValidStringArgs,
+    InBound, Init, NonOverlapArgs, SizeArgs, UnwrapArgs, ValidCStringArgs, ValidNum, ValidNumArgs,
+    ValidStringArgs,
 };
 use safety_tags::strings::{CStrInput, Utf8Input};
 use z3::ast::{Ast, Bool, Int};
@@ -141,7 +142,7 @@ impl<'tcx> VmExecutor<'tcx> {
         for disjunct in others {
             // A symbolic layout may first occur in a guard. Intern its
             // size before the read-only formula lookup.
-            if let Some(SizeArgs::Bytes(args)) = SizeArgs::from_property(disjunct)
+            if let Some(args) = SizeArgs::from_property(disjunct)
                 && !matches!(
                     args.t.kind(),
                     TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
@@ -217,9 +218,11 @@ impl<'tcx> VmExecutor<'tcx> {
                 let alignment = property
                     .try_type_arg_at(1)
                     .map(|ty| self.align_sym_read(ty));
-                atom.kind
-                    .addr_predicate()?
-                    .evaluate(self, &value.z3_term, alignment.as_ref())
+                address_condition(
+                    atom.kind.addr_predicate()?,
+                    &value.z3_term,
+                    alignment.as_ref(),
+                )
             }
             Property::Atom(atom) if atom.kind == PropertyKind::Unreachable => {
                 Some(safety_tags::spec::Unreachable::condition(self))
@@ -232,7 +235,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let terms = ValidNumArgs::from_property(property)?
                     .condition
                     .iter()
-                    .map(|p| self.eval_predicate_as_bool(p))
+                    .map(|p| self.eval_validnum_fact(p))
                     .collect::<Option<Vec<_>>>()?;
                 ValidNum::all(terms)
             }
@@ -244,9 +247,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     return None;
                 }
-                let SizeArgs::Bytes(args) = SizeArgs::from_property(property)? else {
-                    return None;
-                };
+                let args = SizeArgs::from_property(property)?;
                 let expected = self.eval_contract_expr_simple(args.bytes)?;
                 if let Some(bytes) = expected.simplify().as_u64()
                     && !self.contract_size_possible(args.t, bytes)
@@ -254,26 +255,47 @@ impl<'tcx> VmExecutor<'tcx> {
                     return Some(Bool::from_bool(false));
                 }
                 let actual = self.contract_type_size(args.t)?;
-                Some(Size::bytes(self, &actual, &expected))
+                Some(actual.eq(&expected))
             }
             Property::Atom(_) => self.index_contract_condition(property, None),
-            Property::And(and) => {
-                let terms = and
-                    .conjuncts
-                    .iter()
-                    .map(|p| self.contract_formula(p))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(Bool::and(&terms))
-            }
-            Property::Or(or) => {
-                let terms = or
-                    .disjuncts
-                    .iter()
-                    .map(|p| self.contract_formula(p))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(Bool::or(&terms))
+            Property::And(_) | Property::Or(_) => {
+                self.guarded_formula(property, &Self::contract_formula)
             }
         }
+    }
+
+    /// Evaluate each branch only under the path that reaches it. Constraints
+    /// used to establish definedness (e.g. a nonzero divisor) stay local.
+    pub(crate) fn guarded_formula(
+        &self,
+        property: &Property<'tcx>,
+        atom: &impl Fn(&Self, &Property<'tcx>) -> Option<Bool>,
+    ) -> Option<Bool> {
+        let (branches, conjunction) = match property {
+            Property::Atom(_) => return atom(self, property),
+            Property::And(and) => (&and.conjuncts, true),
+            Property::Or(or) => (&or.disjuncts, false),
+        };
+        let mut state = self.clone();
+        let mut terms = Vec::new();
+        for branch in branches {
+            let term = state.guarded_formula(branch, atom)?;
+            let guard = if conjunction {
+                term.clone()
+            } else {
+                term.not()
+            };
+            terms.push(term);
+            if guard.simplify().as_bool() == Some(false) {
+                break;
+            }
+            state.push_path_constraint(guard);
+        }
+        Some(if conjunction {
+            Bool::and(&terms)
+        } else {
+            Bool::or(&terms)
+        })
     }
 
     /// Assert a postcondition of a call. Unlike an entry fact, which sets up
@@ -611,7 +633,7 @@ impl<'tcx> VmExecutor<'tcx> {
             PropertyKind::ValidNum => {
                 if let Some(args) = ValidNumArgs::from_property(property) {
                     for pred in args.condition {
-                        if let Some(condition) = self.eval_predicate_as_bool(pred) {
+                        if let Some(condition) = self.eval_validnum_fact(pred) {
                             self.push_path_constraint(condition);
                         }
                     }
@@ -886,13 +908,20 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Evaluate a numeric predicate to a Z3 Bool for path-condition assertion.
+    /// Loop invariants express mathematical bounds, including no-overflow
+    /// obligations such as `left + right <= usize::MAX`.
     pub(crate) fn eval_predicate_as_bool(
         &self,
         pred: &crate::contract::NumericPredicate<'tcx>,
     ) -> Option<Bool> {
         let lhs = self.eval_contract_expr_simple(&pred.lhs)?;
         let rhs = self.eval_contract_expr_simple(&pred.rhs)?;
+        Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
+    }
+
+    fn eval_validnum_fact(&self, pred: &crate::contract::NumericPredicate<'tcx>) -> Option<Bool> {
+        let lhs = self.eval_user_numeric_contract_tree(&pred.lhs, None)?;
+        let rhs = self.eval_user_numeric_contract_tree(&pred.rhs, None)?;
         Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
     }
 
@@ -919,7 +948,8 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             _ if property.for_each().is_none() => {
                 let alignment = property.try_type_arg_at(1).map(|ty| self.align_sym(ty));
-                if let Some(condition) = predicate.evaluate(self, &val.z3_term, alignment.as_ref())
+                if let Some(condition) =
+                    address_condition(predicate, &val.z3_term, alignment.as_ref())
                 {
                     self.push_path_constraint(condition);
                 }
@@ -1221,7 +1251,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 // used for that case.)
                 if align_u64.is_some()
                     && let Some(condition) =
-                        AddressPredicate::ALIGNED.evaluate(self, &val.z3_term, Some(&align))
+                        address_condition(AddressPredicate::ALIGNED, &val.z3_term, Some(&align))
                 {
                     self.push_path_constraint(condition);
                 }
@@ -1557,7 +1587,7 @@ impl<'tcx> VmExecutor<'tcx> {
         self.eval_contract_fact_tree(expr)
     }
 
-    fn eval_contract_expr_simple_leaf(&self, expr: &ContractExpr<'tcx>) -> Option<Int> {
+    pub(super) fn eval_contract_expr_simple_leaf(&self, expr: &ContractExpr<'tcx>) -> Option<Int> {
         match expr {
             ContractExpr::Memory { op, ptr } => {
                 let ContractExpr::Place(place) = ptr.as_ref() else {

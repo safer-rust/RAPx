@@ -11,7 +11,7 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::Operand;
-use safety_tags::spec::{UnwrapArgs, ValidNum, ValidNumArgs};
+use safety_tags::spec::{UnwrapArgs, ValidNum, ValidNumArgs, ValidSimdMask};
 use z3::{
     SatResult, Solver, Tactic,
     ast::{Ast, Bool, Int},
@@ -36,6 +36,39 @@ impl PropertyChecker {
         let solver = Solver::new();
         vm.assert_all(&solver);
         crate::proof::query::check_negated(&solver, &matches.not())
+    }
+
+    pub(super) fn check_numeric_boolean<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> Option<CheckResult> {
+        if crate::def_ids::is_std_api(vm.tcx, query.callee?) {
+            return None;
+        }
+        let mut numeric = true;
+        property.visit_atoms(&mut |atom| {
+            numeric &= atom.kind == PropertyKind::ValidNum
+                && atom.contract_kind == safety_tags::ContractKind::Precond;
+        });
+        if !numeric {
+            return None;
+        }
+        let Some(condition) = vm.guarded_formula(property, &|state, branch| {
+            self.numeric_guard(state, query, branch)
+        }) else {
+            return Some(CheckResult::Unknown(UnknownReason::Unimplemented));
+        };
+        let solver = Solver::new();
+        vm.assert_all(&solver);
+        for bound in vm.size_upper_bounds() {
+            solver.assert(&bound);
+        }
+        Some(crate::proof::query::check_negated(
+            &solver,
+            &condition.not(),
+        ))
     }
 
     // When a numeric alternative is false, the remaining obligation
@@ -121,17 +154,8 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        // The library contract names Arg_0 so backward slicing keeps the
-        // vector construction; the actual requirement is lane mask validity.
-        use intrinsic_api::Intrinsic;
-        let intrinsic = intrinsic_api::identify(vm_state.tcx, query.callee);
-        if matches!(
-            intrinsic,
-            Some(Intrinsic::SimdReduceAll | Intrinsic::SimdReduceAny)
-        ) {
-            return self.check_simd_reduction_mask(vm_state, query);
-        }
-        if intrinsic == Some(Intrinsic::FloatToIntUnchecked)
+        if intrinsic_api::identify(vm_state.tcx, query.callee)
+            == Some(intrinsic_api::Intrinsic::FloatToIntUnchecked)
             && let (Some(input), Some(dest)) = (query.args.first(), query.destination)
             && call_summary::constant_float_to_int(
                 vm_state.tcx,
@@ -160,33 +184,24 @@ impl PropertyChecker {
             }
             return CheckResult::ProvedByRule;
         }
-        let Some(value) = self.target_value(vm_state, query, property) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        if let Some(layout) = property
-            .try_type_arg_at(1)
-            .and_then(|ty| vm_state.integer_layout(ty))
-        {
-            solver.assert(&layout.in_range(&value.z3_term).not());
-            return crate::proof::query::check_violation(&solver);
-        }
-        CheckResult::ProvedByRule
+        CheckResult::Unknown(UnknownReason::UnsupportedProperty)
     }
 
     /// The mask reductions are defined only for lanes equal to zero or all ones.
-    fn check_simd_reduction_mask<'tcx>(
+    pub(super) fn check_simd_mask<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(Operand::Copy(place) | Operand::Move(place)) = query.args.first() else {
+        let Some(local) = property
+            .target_place()
+            .and_then(|place| vm_state.contract_place_local(place, Some(query)))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if !place.projection.is_empty() {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
         let Some((elem_ty, len)) =
-            vm_state.simd_lane_type(vm_state.frame_body().local_decls[place.local].ty)
+            vm_state.simd_lane_type(vm_state.frame_body().local_decls[local].ty)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -198,18 +213,18 @@ impl PropertyChecker {
         } else {
             layout.max()
         };
-        let mut invalid = Vec::with_capacity(len);
-        for index in 0..len {
-            let Some(lane) = vm_state.simd_lane(place.local, index) else {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            };
-            invalid.push(ValidNum::mask_lane(vm_state, &lane.z3_term, &all_ones).not());
-        }
+        let Some(valid) = (0..len)
+            .map(|i| vm_state.simd_lane(local, i).map(|v| v.z3_term.clone()))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|lanes| {
+                ValidSimdMask::check_lanes(&lanes, &vm_state.int(0), &all_ones, |a, b| a.eq(b))
+            })
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
         let solver = Solver::new();
         vm_state.assert_all(&solver);
-        let invalid_lanes: Vec<_> = invalid.iter().collect();
-        solver.assert(&Bool::or(&invalid_lanes));
-        crate::proof::query::check_violation(&solver)
+        crate::proof::query::check_negated(&solver, &valid.not())
     }
 
     /// If `expr` is a `SliceIndex` range parameter (e.g. `..n`), return its
@@ -339,7 +354,7 @@ impl PropertyChecker {
                     .callee
                     .is_some_and(|callee| !crate::def_ids::is_std_api(vm_state.tcx, callee)) =>
             {
-                vm_state.eval_user_numeric_contract_tree(expr, query)
+                vm_state.eval_user_numeric_contract_tree(expr, Some(query))
             }
             _ => self.eval_contract_expr(vm_state, query, expr),
         }

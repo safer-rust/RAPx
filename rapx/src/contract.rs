@@ -55,6 +55,20 @@ impl MirBase for PlaceBase {
     }
 }
 
+/// Writable used the internal name WriteAccess in safety-tags 0.12.3.
+pub(crate) const WRITABLE: PropertyKind = PropertyKind::WriteAccess;
+
+/// Direct stores and call effects share the same write-permission obligation.
+pub(crate) fn writable<'tcx>(
+    target: PropertyArg<'tcx>,
+    count: Option<PropertyArg<'tcx>>,
+) -> Property<'tcx> {
+    let args = std::iter::once(target).chain(count).collect();
+    let mut property = Property::new_atom(WRITABLE, args);
+    property.set_contract_kind(ContractKind::Hazard);
+    property
+}
+
 /// The checkpoint and its induction proof must agree on the accessed range.
 pub(crate) fn raw_ptr_deref_requirements<'tcx>(
     place: ContractPlace,
@@ -81,9 +95,7 @@ pub(crate) fn raw_ptr_deref_requirements<'tcx>(
         Property::new_atom(PropertyKind::Align, vec![target.clone(), ty.clone()]),
     ]);
     if access == RawPtrAccess::Write {
-        let mut writable = Property::new_atom(PropertyKind::WriteAccess, vec![target.clone()]);
-        writable.set_contract_kind(ContractKind::Hazard);
-        properties.push(writable);
+        properties.push(writable(target.clone(), None));
     }
     if is_ref {
         let mut alias = Property::new_atom(PropertyKind::Alias, vec![target.clone()]);

@@ -39,6 +39,10 @@ unsound_tests_multi! {
 #[test]
 fn size_contract_layout() {
     let output = run_with_args("verify_units/size/layout", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "public_zst_offset", "SOUND");
+    assert_function_result(&output, "intrinsic_non_zst_offset", "SOUND");
+    assert_function_result(&output, "intrinsic_zst_offset", "UNSOUND");
+    assert_contain(extract_block_after(&output, "function: intrinsic_zst_offset"), "NonZST | Failed");
     assert_function_result(&output, "exact_size", "SOUND");
     assert_function_result(&output, "union_field_bound", "SOUND");
     assert_function_result(&output, "tuple_field_read", "SOUND");

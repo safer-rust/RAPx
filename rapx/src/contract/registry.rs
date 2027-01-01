@@ -47,8 +47,8 @@ impl<'tcx> ContractRegistry<'tcx> {
         })
     }
 
-    /// Prefer the declaration, including any diagnostics. An explicit empty
-    /// library entry is distinct from a missing contract.
+    /// Prefer the declaration, including any diagnostics. Empty library entries
+    /// carry an unknown obligation so the call keeps its checkpoint.
     pub(crate) fn direct_requires(&mut self, id: DefId) -> Option<CollectedProperties<'tcx>> {
         let mut requirements = self.requires(id).clone();
         if requirements.is_empty() {
@@ -374,6 +374,9 @@ fn parse_json_contracts<'tcx>(
     def_id: DefId,
     entries: &[JsonProperty],
 ) -> Vec<Property<'tcx>> {
+    if entries.is_empty() {
+        return vec![Property::new_simple(PropertyKind::Unknown)];
+    }
     let (param_names, _) = parse_signature(tcx, def_id);
     let names = json::parameter_names(&param_names);
 

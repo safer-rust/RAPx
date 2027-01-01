@@ -59,14 +59,13 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         Uninit => PropertyChecker::check_uninit,
         Typed => PropertyChecker::check_typed,
         Alias => PropertyChecker::check_alias,
-        PropertyKind::WriteAccess => PropertyChecker::check_writable,
+        crate::contract::WRITABLE => PropertyChecker::check_writable,
         Owning => PropertyChecker::check_owning,
         PtrFrom => PropertyChecker::check_ptr_from,
         Alive => PropertyChecker::check_alive,
         NonOverlap => PropertyChecker::check_non_overlap,
-        NonVolatile => {
-            |_, _, _, _| CheckResult::from_evidence(safety_tags::spec::NonVolatile::check_nothing())
-        }
+        // RAPx assumes nonvolatile memory until the VM tracks volatile accesses.
+        NonVolatile => |_, _, _, _| CheckResult::ProvedByRule,
         Opened => PropertyChecker::check_opened,
         Pinned => PropertyChecker::check_pinned,
         Unwrap => PropertyChecker::check_unwrap,
@@ -79,6 +78,7 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
             )
         },
         ValidNum => PropertyChecker::check_valid_num,
+        ValidSimdMask => PropertyChecker::check_simd_mask,
         ValidString => PropertyChecker::check_valid_string,
         ValidCString => PropertyChecker::check_valid_cstr,
         ValidTransmute => PropertyChecker::check_valid_transmute,
@@ -187,6 +187,11 @@ impl PropertyChecker {
         }
         if self.is_invariant_of_received_reference(vm_state, property) {
             return CheckResult::ProvedByRule;
+        }
+        if matches!(property, Property::Or(_) | Property::And(_))
+            && let Some(result) = self.check_numeric_boolean(vm_state, query, property)
+        {
+            return result;
         }
         match property {
             Property::Or(_) => self.check_or(vm_state, query, property, cache),

@@ -178,10 +178,20 @@ fn intrinsic_coverage_01() {
     let more_simd = extract_block_after(&output, "function: simd::more_simd_intrinsics");
     assert_contain(more_simd, "simd_reduce_add_unordered");
     let invalid_mask = extract_block_after(&output, "function: simd::simd_reduce_invalid_mask_unsound");
-    assert_contain(invalid_mask, "ValidNum | Failed");
+    assert_eq!(invalid_mask.matches("ValidSimdMask | Failed").count(), 2, "{invalid_mask}");
+    let unsigned_mask = extract_block_after(&output, "function: simd::simd_reduce_unsigned_mask");
+    assert_contain(unsigned_mask, "ValidSimdMask | Proved");
     assert_contain(invalid_mask, "result: UNSOUND");
     let reduction_flow = extract_block_after(&output, "function: simd::simd_reduce_add_flow");
-    assert_contain(reduction_flow, "result: SOUND");
+    // Published catalogs before the empty-list migration used a numeric condition.
+    let reduction = "core::intrinsics::simd::simd_reduce_add_ordered";
+    if safety_tags::json::requirements(reduction).unwrap().is_empty() {
+        assert_contain(reduction_flow, &format!("Unknown (missing safety contract: {reduction} "));
+        assert_contain(reduction_flow, "result: UNKNOWN (1 unproved)");
+    } else {
+        assert_contain(reduction_flow, "result: SOUND");
+    }
+    assert_contain(reduction_flow.rsplit("-> need_nonzero").next().unwrap(), "ValidNum | Proved");
     let reduction_zero = extract_block_after(&output, "function: simd::simd_reduce_add_zero_unsound");
     assert_contain(reduction_zero, "ValidNum | Failed");
     assert_contain(reduction_zero, "result: UNSOUND");
@@ -217,7 +227,13 @@ fn intrinsic_coverage_01() {
         let final_checkpoint = block.rsplit("-> need_nonzero").next().unwrap();
         assert_contain(final_checkpoint, outcome);
         if matches!(name, "simd::simd_add_flow" | "simd::simd_insert_flow" | "simd::simd_dyn_insert_flow") {
-            assert_not_contain(block, "missing safety contract");
+            let splat = "core::intrinsics::simd::simd_splat";
+            if safety_tags::json::requirements(splat).unwrap().is_empty() {
+                assert_contain(block, &format!("Unknown (missing safety contract: {splat} "));
+                assert_contain(block, "result: UNKNOWN");
+            } else {
+                assert_not_contain(block, "missing safety contract");
+            }
             assert_not_contain(block, "unmodeled intrinsic");
         }
         if matches!(name, "memory::volatile_copy_flow" | "memory::volatile_copy_nonoverlapping_flow") {

@@ -647,7 +647,7 @@ impl<'tcx> VmExecutor<'tcx> {
         })
     }
 
-    fn index_contract_local(
+    pub(crate) fn contract_place_local(
         &self,
         place: &ContractPlace,
         query: Option<&QueryContext<'tcx>>,
@@ -679,7 +679,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let PropertyArg::Expr(ContractExpr::Place(place)) = arg else {
             return None;
         };
-        let local = self.index_contract_local(place, query)?;
+        let local = self.contract_place_local(place, query)?;
         let value = self.local_value(local)?;
         let TyKind::Ref(_, ty, _) = value.ty.kind_ref() else {
             return None;
@@ -1071,7 +1071,7 @@ impl<'tcx> VmExecutor<'tcx> {
         place: &ContractPlace,
         query: Option<&QueryContext<'tcx>>,
     ) -> Option<IndexArray<'tcx>> {
-        let local = self.index_contract_local(place, query)?;
+        let local = self.contract_place_local(place, query)?;
         let ty = self.frame_body().local_decls[local].ty;
         let (array_ty, storage) = match ty.kind_ref() {
             TyKind::Array(element, _) if matches!(element.kind(), TyKind::Param(_)) => {

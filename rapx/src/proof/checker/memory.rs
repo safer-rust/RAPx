@@ -11,6 +11,7 @@ use crate::contract::{
     ContractExpr, PlaceBase, Property, PropertyKind, type_invariants::has_owner_ptr_invariant,
 };
 use crate::proof::result::{CheckResult, UnknownReason};
+use crate::solver::numeric::address_condition;
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, ValueSource, VmExecutor, VmValue};
@@ -174,8 +175,7 @@ impl PropertyChecker {
             // term. Asserting derived facts from it would prove its own premise.
             let local = Solver::new();
             vm_state.assert_path_constraints(&local);
-            let condition = predicate
-                .evaluate(vm_state, &value.z3_term, None)
+            let condition = address_condition(predicate, &value.z3_term, None)
                 .expect("address comparisons need no layout");
             return crate::proof::query::check_negated(&local, &condition.not());
         }
@@ -374,8 +374,7 @@ impl PropertyChecker {
             }
             _ => value.z3_term.clone(),
         };
-        let condition = predicate
-            .evaluate(vm_state, &operand, Some(align_term))
+        let condition = address_condition(predicate, &operand, Some(align_term))
             .expect("remainder has a resolved alignment");
         local.assert(condition.not());
         let r = match crate::solver::check(&local) {

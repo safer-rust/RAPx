@@ -27,9 +27,6 @@ impl formula::Logic for VmExecutor<'_> {
     fn constant(&self, value: u64) -> Option<Int> {
         Some(self.int(value))
     }
-    fn remainder(&self, address: &Int, alignment: &Int) -> Option<Int> {
-        Some(address.rem(alignment))
-    }
     fn utf8_valid(&self, bytes: &[Int]) -> Option<Self::Bool> {
         Some(safety_tags::strings::valid_utf8(self, bytes))
     }

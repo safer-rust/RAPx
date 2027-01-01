@@ -93,19 +93,12 @@ fn insert_bounds_into_path(path: &str, param_bounds: &FxHashMap<String, Vec<Stri
     result
 }
 
-// The internal WriteAccess kind is displayed as Writable.
-const WRITABLE: &str = "Writable";
-
 pub(super) fn fmt_checkpoint_property<'tcx>(
     property: &Property<'tcx>,
     names: &ReportNames<'tcx>,
 ) -> String {
     if property.kind().is_none() {
         return formula(property, names, usize::MAX);
-    }
-    if property.kind() == Some(PropertyKind::WriteAccess) {
-        let args = property.report_args(|e| e.render(names), |a| a.render(names));
-        return format!("{WRITABLE}({})", args.join(", "));
     }
     property.display_for_report(names)
 }
@@ -567,9 +560,6 @@ fn formula<'tcx>(property: &Property<'tcx>, names: &ReportNames<'tcx>, limit: us
             let args = property.report_args(|e| e.render(names), |arg| names.argument(arg));
             // A nested atom is one whole term. Only shorten its argument
             // list when the atom itself exceeds the full line budget.
-            if atom.kind == PropertyKind::WriteAccess {
-                return formula_group(WRITABLE, &args, limit, |arg, _| arg.clone());
-            }
             if args.is_empty() {
                 return format!("{:?}()", atom.kind);
             }
@@ -703,7 +693,8 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
                 (Some(_), _) | (_, None) => detailed(),
                 (_, Some(_)) if ambiguous => detailed(),
                 (_, Some(PropertyKind::LoopEntryRangeEq)) => "mem equality".to_string(),
-                (_, Some(PropertyKind::WriteAccess)) => WRITABLE.to_string(),
+                // The 0.12.3 catalog still calls this kind WriteAccess.
+                (_, Some(crate::contract::WRITABLE)) => "Writable".to_string(),
                 (_, Some(PropertyKind::NonOverlapPrefix)) => "NonOverlap".to_string(),
                 (_, Some(kind)) => format!("{kind:?}"),
             };

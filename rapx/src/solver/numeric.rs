@@ -1,6 +1,7 @@
 //! Pure integer operations shared by contract evaluation and recursive inference.
 
 use crate::contract::{BinOp, RelOp};
+use safety_tags::predicate::{AddressPredicate, Comparison};
 use z3::{
     DeclKind,
     ast::{Ast, BV, Bool, Int},
@@ -16,6 +17,26 @@ pub(crate) fn arithmetic(op: BinOp, left: &Int, right: &Int) -> Option<Int> {
         BinOp::Max => Some(left.ge(right).ite(left, right)),
         _ => None,
     }
+}
+
+/// Translate the same address predicate for assumptions and proof obligations.
+pub(crate) fn address_condition(
+    predicate: AddressPredicate,
+    address: &Int,
+    alignment: Option<&Int>,
+) -> Option<Bool> {
+    let remainder;
+    let (lhs, comparison) = match predicate {
+        AddressPredicate::Address(cmp) => (address, cmp),
+        AddressPredicate::Remainder(cmp) => {
+            remainder = address.rem(alignment?);
+            (&remainder, cmp)
+        }
+    };
+    Some(match comparison {
+        Comparison::Eq(n) => lhs.eq(Int::from_u64(n)),
+        Comparison::Ne(n) => lhs.eq(Int::from_u64(n)).not(),
+    })
 }
 
 pub(crate) fn compare(op: RelOp, left: &Int, right: &Int) -> Bool {
