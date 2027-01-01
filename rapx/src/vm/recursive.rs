@@ -189,12 +189,17 @@ impl<'tcx> VmExecutor<'tcx> {
         infer(tcx, id, ctfe, &inputs, paths)
     }
 
-    pub(crate) fn has_recursive_summaries(&self) -> bool {
-        self.path_state
-            .constraints
-            .recursive
-            .as_ref()
-            .is_some_and(|cache| cache.borrow().values().any(Option::is_some))
+    /// Only inspect the guard when this path actually applied a summary.
+    pub(crate) fn uses_recursive_result(&self, guard: impl FnOnce() -> Option<Bool>) -> bool {
+        let results = &self.path_state.constraints.term_caches.recursive_results;
+        !results.is_empty()
+            && guard().is_some_and(|guard| {
+                crate::solver::ground_terms(&[guard]).is_some_and(|terms| {
+                    results
+                        .iter()
+                        .any(|result| terms.contains(&z3::ast::Dynamic::from_ast(result)))
+                })
+            })
     }
 
     pub(crate) fn recursive_summaries(&self) -> Vec<Rc<dyn Summary>> {
@@ -205,6 +210,11 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     fn apply_summary(&mut self, summary: &dyn Summary, args: &[Int], result: &Int) {
+        self.path_state
+            .constraints
+            .term_caches
+            .recursive_results
+            .insert(result.clone());
         for constraint in summary.constraints(args, result) {
             self.push_path_constraint(constraint);
         }

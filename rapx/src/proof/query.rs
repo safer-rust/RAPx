@@ -37,16 +37,25 @@ pub(crate) fn unsupported_reason(diagnostics: &Diagnostics) -> UnknownReason {
     }
 }
 
+/// The caller has asserted the violation. Numeric summaries require a
+/// separate witness check before a satisfiable model can refute a property.
+pub(super) fn check_violation(
+    solver: &Solver,
+    on_sat: impl FnOnce() -> CheckResult,
+) -> CheckResult {
+    match crate::solver::check(solver) {
+        SatResult::Unsat => CheckResult::ProvedBySmt,
+        SatResult::Sat => on_sat(),
+        SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
+    }
+}
+
 /// Prove a negated obligation impossible, preserving the caller's solver scope.
 /// A satisfiable query is a possible violation, not a concrete execution trace.
 pub(crate) fn check_negated(solver: &Solver, negated: &Bool) -> CheckResult {
     solver.push();
     solver.assert(negated);
-    let result = match crate::solver::check(solver) {
-        SatResult::Unsat => CheckResult::ProvedBySmt,
-        SatResult::Sat => CheckResult::Failed,
-        SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
-    };
+    let result = check_violation(solver, || CheckResult::Failed);
     solver.pop(1).expect("solver scope was pushed");
     result
 }

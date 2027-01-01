@@ -166,9 +166,12 @@ fn check_with_fallback(solver: &Solver, fallback: impl FnOnce(&Solver) -> SatRes
 
 /// Collect ground applications once. A binder prevents ground-only optimizations.
 pub(crate) fn referenced_terms(solver: &Solver) -> Option<FxHashSet<Dynamic>> {
+    ground_terms(&solver.get_assertions())
+}
+
+pub(crate) fn ground_terms(assertions: &[Bool]) -> Option<FxHashSet<Dynamic>> {
     let mut seen = FxHashSet::default();
-    let mut pending: Vec<_> = solver
-        .get_assertions()
+    let mut pending: Vec<_> = assertions
         .iter()
         .map(|term| Dynamic::from_ast(term))
         .collect();

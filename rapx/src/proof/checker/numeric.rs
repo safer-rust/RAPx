@@ -61,13 +61,8 @@ impl PropertyChecker {
             if branch.contract_kind() != safety_tags::ContractKind::Precond {
                 return None;
             }
-            if let Some(args) = ValidNumArgs::from_property(branch) {
-                let terms = args
-                    .condition
-                    .iter()
-                    .map(|pred| self.numeric_condition(vm, Some(query), pred))
-                    .collect::<Option<Vec<_>>>()?;
-                guards.push(ValidNum::all(terms)?);
+            if branch.kind() == Some(PropertyKind::ValidNum) {
+                guards.push(self.numeric_guard(vm, query, branch)?);
             } else if branch.kind() == Some(PropertyKind::Size)
                 && matches!(result, CheckResult::Failed)
             {
@@ -127,11 +122,9 @@ impl PropertyChecker {
         let parts: Vec<_> = disjuncts.iter().collect();
         let condition = Bool::or(&parts);
         solver.assert(&condition.not());
-        Some(match crate::solver::check(&solver) {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => numeric_violation(vm_state, &solver),
-            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-        })
+        Some(crate::proof::query::check_violation(&solver, || {
+            numeric_violation(vm_state, &solver)
+        }))
     }
 
     pub(super) fn check_valid_num<'tcx>(
@@ -191,15 +184,10 @@ impl PropertyChecker {
             .try_type_arg_at(1)
             .and_then(|ty| vm_state.integer_layout(ty))
         {
-            solver.push();
             solver.assert(&layout.in_range(&value.z3_term).not());
-            let result = match crate::solver::check(&solver) {
-                SatResult::Unsat => CheckResult::ProvedBySmt,
-                SatResult::Sat => numeric_violation(vm_state, &solver),
-                _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-            };
-            solver.pop(1).expect("solver scope was pushed");
-            return result;
+            return crate::proof::query::check_violation(&solver, || {
+                numeric_violation(vm_state, &solver)
+            });
         }
         CheckResult::ProvedByRule
     }
@@ -240,11 +228,7 @@ impl PropertyChecker {
         vm_state.assert_all(&solver);
         let invalid_lanes: Vec<_> = invalid.iter().collect();
         solver.assert(&Bool::or(&invalid_lanes));
-        match crate::solver::check(&solver) {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => numeric_violation(vm_state, &solver),
-            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-        }
+        crate::proof::query::check_violation(&solver, || numeric_violation(vm_state, &solver))
     }
 
     /// If `expr` is a `SliceIndex` range parameter (e.g. `..n`), return its
@@ -272,6 +256,20 @@ impl PropertyChecker {
         let op = op?;
         let end = self.extract_range_end(vm_state, op)?;
         Some(end.z3_term.clone())
+    }
+
+    pub(super) fn numeric_guard<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+    ) -> Option<Bool> {
+        let predicates = ValidNumArgs::from_property(property)?.condition;
+        let terms = predicates
+            .iter()
+            .map(|pred| self.numeric_condition(vm, Some(query), pred))
+            .collect::<Option<Vec<_>>>()?;
+        ValidNum::all(terms)
     }
 
     fn numeric_condition<'tcx>(

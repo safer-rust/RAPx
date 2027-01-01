@@ -7,6 +7,9 @@
 //! concatenating field paths, which the escape/encapsulation analysis uses to
 //! find *which* struct field a view came from.
 
+mod cache;
+pub(crate) use cache::{Cache, local_callsites};
+
 use super::pointer_effect::pointer_result_source_arg;
 use crate::analysis::dataflow::pointer_flow::returned_raw_pointer_arg;
 use crate::analysis::dataflow::pointer_offset::PointerOffsetDirection;
@@ -83,6 +86,8 @@ pub(crate) struct AliasTree {
 }
 
 impl AliasTree {
+    const RETURN_DEPTH: usize = 5;
+
     /// Build the derivation forest for `def_id` by scanning its MIR.
     ///
     /// Parameters and owned results are roots; every `target =
@@ -90,8 +95,8 @@ impl AliasTree {
     /// a new (or shared) tag for `target`. `StorageDead`/moves are *not* applied
     /// here — the forest is a static, block-order approximation used only for
     /// field-path resolution.
-    pub(crate) fn build<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Self {
-        Self::build_with_return_depth(tcx, def_id, 5, None)
+    pub(crate) fn build<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> std::sync::Arc<Self> {
+        cache::whole_tree(tcx, def_id)
     }
 
     pub(crate) fn build_on_path(
@@ -100,7 +105,7 @@ impl AliasTree {
         path: &[BasicBlock],
         bindings: &mir_utils::LocalBindings,
     ) -> Self {
-        Self::build_with_return_depth(tcx, def_id, 5, Some((path, bindings)))
+        Self::build_with_return_depth(tcx, def_id, Self::RETURN_DEPTH, Some((path, bindings)))
     }
 
     fn build_with_return_depth<'tcx>(

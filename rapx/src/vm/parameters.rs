@@ -154,6 +154,13 @@ impl<'tcx> VmExecutor<'tcx> {
                 if Self::is_bound_pair(ty) {
                     self.materialize_bound_pair(local, ty);
                 }
+                // A by-value generic parameter supplies one initialized T.
+                // Its representation can contain padding or uninitialized fields.
+                if matches!(ty.kind_ref(), TyKind::Param(_))
+                    && let Some(id) = self.local_alloc_id(local)
+                {
+                    self.content_mut(id).copied_prefix = Some((ty, self.int(1)));
+                }
                 self.mark_received(local);
                 // Constrain this parameter and its materialized scalar fields.
                 let mut values = Vec::new();

@@ -4,7 +4,7 @@
 //! offset) against the expected type; `Size` checks `sized`/`unsized`/exact
 //! size assertions.
 
-use super::util::maybe_uninit_inner;
+use super::util::{MemoryAccess, maybe_uninit_inner};
 use crate::analysis::dataflow::call_write;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -125,17 +125,14 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::TypedArgs::from_property(property) else {
+        let Some(MemoryAccess {
+            ty,
+            count: requested,
+        }) = self.memory_access(vm_state, query, property)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let (pointer, ty, count_expr) = match args {
-            safety_tags::spec::TypedArgs::Pointer(a) => (a.p, None, None),
-            safety_tags::spec::TypedArgs::Elements(a) => (a.p, Some(a.t), a.n),
-        };
-        let Some(value) = pointer
-            .expr()
-            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
-        else {
+        let Some(value) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let value_elem_ty = match value.ty.kind_ref() {
@@ -147,17 +144,13 @@ impl PropertyChecker {
             .provenance
             .as_ref()
             .and_then(|prov| prov.offset.simplify().as_u64());
-        let access = self.memory_access(vm_state, query, property);
-        if allocation.is_some() && access.is_none() {
+        if allocation.is_some() && requested.is_none() {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
-        let (count, bytes) = match &access {
-            Some((ty, n)) => {
+        let (count, bytes) = match &requested {
+            Some(n) => {
                 let (count, n) = resolve_count(vm_state, n);
-                (
-                    count,
-                    Some(vm_state.access_bytes(&value, *ty, n).simplify()),
-                )
+                (count, Some(vm_state.access_bytes(&value, ty, n).simplify()))
             }
             None => (ElementCount::Unknown, None),
         };
@@ -166,46 +159,32 @@ impl PropertyChecker {
             .as_ref()
             .and_then(Int::as_u64)
             .zip(bytes.as_ref().and_then(Int::as_u64));
-        let expected = ty.unwrap_or(value_elem_ty);
+        let expected_ty = ty.unwrap_or(value_elem_ty);
         let is_write_target =
             call_write::write_target_arg(vm_state.tcx, query.callee).is_some_and(|arg| {
                 property
                     .target_place()
                     .is_some_and(|place| place.base == PlaceBase::Arg(arg))
             });
-        let expected_ty = vm_state.instantiate_callsite_ty(query, expected);
 
         let stored = || {
             let id = allocation?;
             let ty = vm_state.alloc(id).element_ty.as_ty()?;
-            let stored_ty = self.resolve_ty_params(vm_state, query, ty);
-            let ty = if matches!(stored_ty.kind(), TyKind::Param(_)) {
-                vm_state.instantiate_callsite_ty(query, stored_ty)
-            } else {
-                stored_ty
-            };
             let content = vm_state.content(id);
             let written = content.facts.written_pointee_ty;
-            // Reads describe the stored slot. Writes use the instantiated target.
-            let (slot, access) = if is_write_target {
-                (
-                    ty,
-                    PayloadAccess::Write {
-                        raw_pointer: matches!(value.ty.kind(), TyKind::RawPtr(..)),
-                    },
-                )
+            let access = if is_write_target {
+                PayloadAccess::Write {
+                    raw_pointer: matches!(value.ty.kind(), TyKind::RawPtr(..)),
+                }
             } else {
-                (
-                    stored_ty,
-                    PayloadAccess::Read {
-                        uninitialized: content.facts.inner_uninit,
-                    },
-                )
+                PayloadAccess::Read {
+                    uninitialized: content.facts.inner_uninit,
+                }
             };
             Some(StoredType {
                 ty,
                 aggregate: matches!(ty.kind(), TyKind::Adt(..) | TyKind::Tuple(_)),
-                payload: maybe_uninit_inner(slot),
+                payload: maybe_uninit_inner(ty),
                 access,
                 written,
                 pointer_target: match ty.kind_ref() {
@@ -275,13 +254,13 @@ impl PropertyChecker {
             recorded: &|| {
                 value.provenance.as_ref().is_some_and(|prov| {
                     // A later guard may establish coverage of a symbolic Init range.
-                    (count_expr.is_none()
+                    (property.args().get(2).is_none()
                         && vm_state
                             .content(prov.alloc_id)
                             .typed_facts
                             .contains(&(prov.offset.clone(), expected_ty)))
                         || (property.for_each().is_none()
-                            && access.as_ref().is_some_and(|(_, n)| {
+                            && requested.as_ref().is_some_and(|n| {
                                 vm_state.initialized_prefix_covers(prov, expected_ty, n)
                             }))
                 })

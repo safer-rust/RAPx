@@ -28,7 +28,10 @@ use z3::{
     ast::{Ast, Bool, Int},
 };
 
-use super::{PropertyChecker, util::variant_conditions};
+use super::{
+    PropertyChecker,
+    util::{MemoryAccess, variant_conditions},
+};
 
 /// A mismatch is conclusive if a feasible input admits no matching output.
 /// The caller owns the scope for the fixed input constraints.
@@ -183,7 +186,14 @@ impl PropertyChecker {
             return self.check_in_bound_slice(vm_state, &solver, query, property);
         }
 
-        if self.zst_guard(vm_state, query, property) {
+        let Some(MemoryAccess {
+            ty: required_ty,
+            count,
+        }) = self.memory_access(vm_state, query, property)
+        else {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        };
+        if self.is_zst_type(vm_state, required_ty) {
             return CheckResult::ProvedByRule;
         }
 
@@ -231,7 +241,7 @@ impl PropertyChecker {
         if !pointer_sub && self.count_is_offset_of(vm_state, query, property, &value) {
             return CheckResult::ProvedByRule;
         }
-        let Some((required_ty, count_term)) = self.memory_access(vm_state, query, property) else {
+        let Some(count_term) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         // A single-element fact does not cover a larger access, an entire slice,
@@ -562,11 +572,7 @@ impl PropertyChecker {
             }
         }
         solver.assert(&overlap);
-        match crate::solver::check(&solver) {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => CheckResult::Failed,
-            _ => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-        }
+        crate::proof::query::check_violation(&solver, || CheckResult::Failed)
     }
 
     /// `NonOverlap` with one argument: an array of indices, or a tuple or an
@@ -626,11 +632,7 @@ impl PropertyChecker {
         let solver = Solver::new();
         vm_state.assert_overlap_query(&solver);
         solver.assert(&Bool::or(&overlaps.iter().collect::<Vec<_>>()));
-        match crate::solver::check(&solver) {
-            SatResult::Unsat => CheckResult::ProvedBySmt,
-            SatResult::Sat => CheckResult::Failed,
-            SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&solver)),
-        }
+        crate::proof::query::check_violation(&solver, || CheckResult::Failed)
     }
 
     pub(super) fn all_predicates_are_slice_size_invariant<'tcx>(
@@ -735,7 +737,7 @@ impl PropertyChecker {
         let body = vm_state.frame_body();
         let has_slice_param = (1..=body.arg_count).any(|i| {
             let param_ty = body.local_decls[Local::from_usize(i)].ty;
-            self.is_slice_ref_with_elem(param_ty, elem_ty, vm_state, query)
+            self.is_slice_ref_with_elem(param_ty, elem_ty, vm_state)
         });
         if has_slice_param {
             return true;
@@ -754,15 +756,13 @@ impl PropertyChecker {
         ty: Ty<'tcx>,
         elem_ty: Ty<'tcx>,
         vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
     ) -> bool {
         let rustc_middle::ty::TyKind::Ref(_, inner, _) = ty.kind() else {
             return false;
         };
         match inner.kind_ref() {
             rustc_middle::ty::TyKind::Slice(slice_elem) => {
-                let resolved = vm_state.instantiate_callsite_ty(query, *slice_elem);
-                self.same_erased_ty(vm_state, resolved, elem_ty)
+                self.same_erased_ty(vm_state, *slice_elem, elem_ty)
             }
             _ => false,
         }

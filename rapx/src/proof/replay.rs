@@ -25,6 +25,16 @@ pub(crate) struct ProofGoal<'tcx> {
     pub(crate) entry_facts: Vec<Property<'tcx>>,
 }
 
+impl<'tcx> ProofGoal<'tcx> {
+    /// The same MIR under different entry assumptions must never share states.
+    pub(crate) fn key(&self) -> Vec<GoalItemKey<'tcx>> {
+        let mut key = Vec::with_capacity(self.items.len() + 1);
+        key.push(GoalItemKey::EntryFacts(self.entry_facts.clone()));
+        key.extend(item_keys(&self.items));
+        key
+    }
+}
+
 /// Symbolic states shared by properties that retain the same MIR and entry facts.
 pub(crate) struct VmCache<'tcx> {
     pub(crate) budget: TargetTimeBudget,
@@ -103,9 +113,7 @@ impl<'tcx> VmCache<'tcx> {
         boundaries: impl FnOnce(&[RelevantItem<'tcx>], Vec<usize>) -> Vec<usize>,
         execute: impl FnMut(Vec<VmExecutor<'tcx>>, &[RelevantItem<'tcx>]) -> ExecutionOutcome<'tcx>,
     ) -> &CachedGoal<'tcx> {
-        // Keep entry facts in the cache key; the remaining keys correspond to MIR items.
-        let mut key = vec![GoalItemKey::EntryFacts(goal.entry_facts.clone())];
-        key.extend(item_keys(&goal.items));
+        let key = goal.key();
         if self.states.contains_key(&key) {
             return self.states.get(&key).unwrap();
         }
@@ -124,7 +132,8 @@ impl<'tcx> VmCache<'tcx> {
             || session.initial_states(&goal.entry_facts),
             execute,
         );
-        self.states.insert(key.clone(), CachedGoal::new(outcome));
-        self.states.get(&key).unwrap()
+        self.states
+            .entry(key)
+            .or_insert_with(|| CachedGoal::new(outcome))
     }
 }

@@ -47,6 +47,8 @@ pub(crate) struct Constraints<'tcx> {
 /// independent — they share only the path-scoped, monotonic lifetime.
 #[derive(Default, Clone)]
 pub(crate) struct TermCaches<'tcx> {
+    /// Return terms bound to proved recursive summaries on this path.
+    pub(super) recursive_results: FxHashSet<Int>,
     /// Shared symbolic `sizeof_T` term for each generic type.
     pub(crate) sizes: FxHashMap<Ty<'tcx>, Int>,
     /// Positive size terms already proved on this path. Assertions only accumulate.

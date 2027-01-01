@@ -4,7 +4,7 @@ use super::conditional_ensures;
 use crate::compat::FxHashMap;
 use crate::proof::loops::LoopProofStatuses;
 use crate::proof::replay::{CachedGoal, ProofGoal, VmCache as SharedCache};
-use crate::vm::prefix_cache::{PrefixItemKey, item_keys};
+use crate::vm::prefix_cache::PrefixItemKey;
 use crate::vm::session::CleanupPolicy;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
@@ -51,9 +51,7 @@ impl<'tcx> VmCache<'tcx> {
         goal: &ProofGoal<'tcx>,
         replay: impl FnOnce(&mut Self) -> Option<CachedGoal<'tcx>>,
     ) -> Option<&CachedGoal<'tcx>> {
-        let mut items = vec![PrefixItemKey::EntryFacts(goal.entry_facts.clone())];
-        items.extend(item_keys(&goal.items));
-        let key = (header, items);
+        let key = (header, goal.key());
         if !self.ranges.contains_key(&key) {
             if self.ranges.len() >= crate::limit::VM_CACHE_MAX_ENTRIES {
                 self.ranges.clear();

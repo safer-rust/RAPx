@@ -17,7 +17,7 @@ use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{
     mir::{Operand, Rvalue, StatementKind},
-    ty::{GenericArg, GenericArgKind, Ty, TyKind},
+    ty::{Ty, TyKind},
 };
 use z3::{
     SatResult, Solver,
@@ -93,6 +93,12 @@ fn expr_has_absent_variant<'tcx>(
         ContractExpr::If { .. } => false,
         _ => false,
     }
+}
+
+/// A missing count can still allow a ZST or layout-only proof.
+pub(super) struct MemoryAccess<'tcx> {
+    pub(super) ty: Option<Ty<'tcx>>,
+    pub(super) count: Option<Int>,
 }
 
 impl PropertyChecker {
@@ -277,47 +283,30 @@ impl PropertyChecker {
         }
     }
 
+    /// Instantiate the contract type once. VM values and storage facts already use caller types.
     pub(super) fn memory_access<'tcx>(
         &self,
         vm: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
-    ) -> Option<(Option<Ty<'tcx>>, Int)> {
-        let (ty, count) = property.memory_access(|arg| self.resolve_arg_term(vm, query, arg))?;
-        Some((ty.map(|t| vm.instantiate_callsite_ty(query, t)), count))
+    ) -> Option<MemoryAccess<'tcx>> {
+        let (ty, count) =
+            property.memory_access(|arg| Some(self.resolve_arg_term(vm, query, arg)))?;
+        Some(MemoryAccess {
+            ty: ty.map(|t| vm.instantiate_callsite_ty(query, t)),
+            count,
+        })
     }
 
-    pub(super) fn zst_guard<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        property: &Property<'tcx>,
-    ) -> bool {
-        let required_ty = property.try_type_arg_at(1);
-        self.is_zst_type(vm_state, query, required_ty)
-    }
-
-    pub(super) fn is_zst_type<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        ty: Option<Ty<'tcx>>,
-    ) -> bool {
-        let ty = match ty {
-            Some(t) => t,
-            None => return false,
-        };
-        if self.is_concrete_zst(vm_state, ty) {
-            return true;
-        }
-        let resolved = vm_state.instantiate_callsite_ty(query, ty);
-        self.is_concrete_zst(vm_state, resolved)
-            || vm_state.contract_type_size(resolved).is_some_and(|size| {
-                size.as_u64().map_or_else(
-                    || vm_state.path_implies(&size.eq(vm_state.int(0))),
-                    |n| n == 0,
-                )
-            })
+    /// The type is already in the caller's generic context.
+    pub(super) fn is_zst_type<'tcx>(&self, vm: &VmExecutor<'tcx>, ty: Option<Ty<'tcx>>) -> bool {
+        ty.is_some_and(|ty| {
+            self.is_concrete_zst(vm, ty)
+                || vm.contract_type_size(ty).is_some_and(|size| {
+                    size.as_u64()
+                        .map_or_else(|| vm.path_implies(&size.eq(vm.int(0))), |n| n == 0)
+                })
+        })
     }
 
     // Empty slice references have no backing storage obligation. Their
@@ -350,45 +339,6 @@ impl PropertyChecker {
             ty.kind_ref(),
             TyKind::Param(_) | TyKind::Alias(..) | TyKind::Error(_)
         )
-    }
-
-    pub(super) fn resolve_ty_params<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        ty: Ty<'tcx>,
-    ) -> Ty<'tcx> {
-        match ty.kind_ref() {
-            TyKind::Param(_) => vm_state.instantiate_callsite_ty(query, ty),
-            TyKind::Adt(adt_def, substs) => {
-                let mut changed = false;
-                let resolved_substs: Vec<_> = substs
-                    .iter()
-                    .map(|arg| match arg.kind() {
-                        GenericArgKind::Type(t) => {
-                            let resolved = self.resolve_ty_params(vm_state, query, t);
-                            if resolved != t {
-                                changed = true;
-                                GenericArg::from(resolved)
-                            } else {
-                                arg
-                            }
-                        }
-                        _ => arg,
-                    })
-                    .collect();
-                if changed {
-                    Ty::new_adt(
-                        vm_state.tcx,
-                        *adt_def,
-                        vm_state.tcx.mk_args(&resolved_substs),
-                    )
-                } else {
-                    ty
-                }
-            }
-            _ => ty,
-        }
     }
 
     pub(super) fn eval_contract_expr<'tcx>(

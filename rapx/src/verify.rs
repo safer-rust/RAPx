@@ -694,6 +694,18 @@ impl<'tcx> VerifyDriver<'tcx> {
     }
 }
 
+#[derive(Default)]
+struct MirCaches {
+    traversal: crate::vm::traversal::Cache,
+    aliases: crate::analysis::dataflow::alias_tree::Cache,
+}
+
+impl MirCaches {
+    fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
+        self.aliases.enter(|| self.traversal.enter(run))
+    }
+}
+
 impl<'tcx> Analysis for VerifyDriver<'tcx> {
     fn run(&mut self) {
         self.run_with_jobs(1);
@@ -708,11 +720,11 @@ impl<'tcx> VerifyDriver<'tcx> {
     /// level. Earlier rounds use fewer loop unrollings; later rounds incrementally
     /// add deeper paths.
     pub(crate) fn run_with_jobs(&mut self, jobs: usize) {
-        let cache = crate::vm::traversal::Cache::default();
+        let cache = MirCaches::default();
         cache.enter(|| self.verify_with_cache(jobs, &cache));
     }
 
-    fn verify_with_cache(&mut self, jobs: usize, cache: &crate::vm::traversal::Cache) {
+    fn verify_with_cache(&mut self, jobs: usize, cache: &MirCaches) {
         let dashboard = Dashboard::start("verify", self.tcx);
         rap_debug!("[rapx::verify] Collecting verification targets");
         let mut collector = VerifyProgress::run("target collection", None, |_| {

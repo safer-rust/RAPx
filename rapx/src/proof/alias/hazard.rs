@@ -4,7 +4,7 @@ use super::access::{
     SliceByteRange, place_is_raw_access_to_any_origin, slice_parts, terminator_writes_origin,
 };
 use super::slice::is_raw_slice_call;
-use crate::analysis::dataflow::alias_tree::AliasTree;
+use crate::analysis::dataflow::alias_tree::{AliasTree, local_callsites};
 use crate::analysis::dataflow::call_summary::{VerifierCallSemantics, pointer_semantics};
 use crate::analysis::dataflow::origin::resolve_mir_place_tree;
 use crate::analysis::dataflow::pointer_effect::{HazardKind, raw_pointer_view_from_mir};
@@ -23,19 +23,10 @@ use crate::util::mir_utils::{
     blocks_reachable_after_call, operand_mir_place, operand_place, rvalue_any_place_matching,
 };
 use crate::vm::query_context::QueryContext;
-use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{BasicBlock, Local, Operand, Place, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{TyCtxt, TyKind};
 use std::collections::HashSet;
-
-#[derive(Clone, Debug)]
-struct LocalCallsite<'tcx> {
-    pub caller: DefId,
-    pub block: BasicBlock,
-    pub args: Vec<Operand<'tcx>>,
-    pub destination: Local,
-}
 
 /// Return the 0-based argument index for `origin` when it is a direct, whole
 /// raw-pointer parameter (no field projections, no local-copy tracing).
@@ -406,22 +397,32 @@ pub(super) fn private_fn_callsite_delegation(
     if is_externally_reachable(tcx, caller) {
         return None;
     }
-    for site in local_callsites(tcx, caller) {
-        let tree = AliasTree::build(tcx, site.caller);
-        let mut origins = callsite_arg_origins(&tree, &site.args, param_index);
+    for (caller, block) in local_callsites(tcx, caller) {
+        let term = tcx.optimized_mir(caller).basic_blocks[block].rapx_terminator();
+        let TerminatorKind::Call {
+            args, destination, ..
+        } = &term.kind
+        else {
+            continue;
+        };
+        let Some(arg) = args.get(param_index) else {
+            continue;
+        };
+        let tree = AliasTree::build(tcx, caller);
+        let mut origins = callsite_arg_origins(&tree, &arg.node);
         if origins.is_empty() {
             continue;
         }
-        let extra = find_as_ptr_receivers(tcx, site.caller, &origins, &tree, false);
+        let extra = find_as_ptr_receivers(tcx, caller, &origins, &tree, false);
         for place in extra {
             if !origins.contains(&place) {
                 origins.push(place);
             }
         }
         let view = ViewSite {
-            caller: site.caller,
-            call_block: site.block,
-            view: site.destination,
+            caller,
+            call_block: block,
+            view: destination.local,
             kind,
             strict_call_escape: true,
             has_view_length: false,
@@ -429,63 +430,14 @@ pub(super) fn private_fn_callsite_delegation(
         if let Some(reason) = local_hazard_violation(tcx, view, &origins, &tree) {
             return Some(format!(
                 "call site `{}` conflicts with the returned view: {reason}",
-                tcx.def_path_str(site.caller)
+                tcx.def_path_str(caller)
             ));
         }
     }
     None
 }
 
-fn local_callsites(tcx: TyCtxt<'_>, callee: DefId) -> Vec<LocalCallsite<'_>> {
-    let mut sites = Vec::new();
-    for def_id in tcx.mir_keys(()) {
-        let def_id = def_id.to_def_id();
-        if def_id == callee {
-            continue;
-        }
-        if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
-            continue;
-        }
-        if !tcx.is_mir_available(def_id) {
-            continue;
-        }
-        let body = tcx.optimized_mir(def_id);
-        for (block, data) in body.basic_blocks.iter_enumerated() {
-            let terminator = &data.rapx_terminator();
-            let TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                ..
-            } = &terminator.kind
-            else {
-                continue;
-            };
-            let Some(target) = mir_utils::dep_callee_def_id(func) else {
-                continue;
-            };
-            if target != callee {
-                continue;
-            }
-            sites.push(LocalCallsite {
-                caller: def_id,
-                block,
-                args: args.iter().map(|arg| arg.node.clone()).collect(),
-                destination: destination.local,
-            });
-        }
-    }
-    sites
-}
-
-fn callsite_arg_origins(
-    tree: &AliasTree,
-    args: &[Operand<'_>],
-    param_index: usize,
-) -> Vec<PlaceKey> {
-    let Some(arg) = args.get(param_index) else {
-        return Vec::new();
-    };
+fn callsite_arg_origins(tree: &AliasTree, arg: &Operand<'_>) -> Vec<PlaceKey> {
     let Some(place) = (match arg {
         Operand::Copy(place) | Operand::Move(place) => Some(PlaceKey::from_mir_place(place)),
         _ => None,

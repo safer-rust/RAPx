@@ -8,7 +8,7 @@ use crate::analysis::dataflow::call_write;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
 use crate::contract::{
-    PlaceBase, Property, PropertyKind, type_invariants::has_owner_ptr_invariant,
+    ContractExpr, PlaceBase, Property, PropertyKind, type_invariants::has_owner_ptr_invariant,
 };
 use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -22,14 +22,14 @@ use rustc_middle::{
 };
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
-use safety_tags::spec::{Allocated, AllocatedArgs, CheckRequest, Init};
+use safety_tags::spec::{Allocated, CheckRequest, Init};
 use z3::{
     DeclKind, SatResult, Solver,
     ast::{Ast, Int},
 };
 
 use super::PropertyChecker;
-use super::util::maybe_uninit_inner;
+use super::util::{MemoryAccess, maybe_uninit_inner};
 
 /// Prove divisibility from the expression tree of a pointer offset.
 /// Unknown forms return false, so they continue to the SMT check.
@@ -501,21 +501,14 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = AllocatedArgs::from_property(property) else {
+        let Some(MemoryAccess {
+            ty: required_ty,
+            count: Some(count),
+        }) = self.memory_access(vm_state, query, property)
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let (target, ty, n, default_count) = match args {
-            AllocatedArgs::Pointer(a) => (a.p, None, None, 1),
-            AllocatedArgs::Elements(a) => (a.p, Some(a.t), a.n, a.n_default),
-            AllocatedArgs::Allocator(a) => (a.p, Some(a.t), a.n, a.n_default),
-        };
-        let Some(pointer) = target.expr() else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        if ty.is_none() && matches!(pointer, crate::contract::ContractExpr::IndexAccess { .. }) {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        }
-        let Some(value) = vm_state.callsite_contract_target_expr(&query.args, pointer) else {
+        let Some(value) = self.target_value(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         // Ordinary pointer accesses use the pointed-to allocation. The
@@ -553,18 +546,11 @@ impl PropertyChecker {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
 
-        let required_ty = ty.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
-        let count = match n {
-            Some(expr) => self.eval_contract_expr(vm_state, Some(query), expr),
-            None => Some(vm_state.int(default_count)),
-        };
-        let Some(count) = count else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
+        let zst = std::cell::LazyCell::new(|| self.is_zst_type(vm_state, required_ty));
         if self.empty_slice_storage(vm_state, &value)
             && required_ty.is_some_and(|ty| matches!(value.ty.kind(), TyKind::Ref(_, target, _) if matches!(target.kind_ref(), TyKind::Slice(elem) if *elem == ty)))
             && (vm_state.path_implies(&count.eq(vm_state.int(0)))
-                || self.is_zst_type(vm_state, query, ty))
+                || *zst)
         {
             return CheckResult::ProvedByRule;
         }
@@ -593,10 +579,7 @@ impl PropertyChecker {
             return CheckResult::Failed;
         }
 
-        if count.as_u64() == Some(0)
-            || self.zst_guard(vm_state, query, property)
-            || self.is_concrete_zst(vm_state, value.ty)
-        {
+        if count.as_u64() == Some(0) || *zst || self.is_concrete_zst(vm_state, value.ty) {
             return CheckResult::ProvedByRule;
         }
 
@@ -626,8 +609,7 @@ impl PropertyChecker {
         // (whose provenance names the container allocation) satisfies
         // `Allocated(cur, T, n)`.
         if let Some((t, n)) = &vm_state.content(alloc_id).element_facts.allocated {
-            let resolved_t = vm_state.instantiate_callsite_ty(query, *t);
-            if Some(resolved_t) == required_ty {
+            if Some(*t) == required_ty {
                 let count_ok = matches!((n.simplify().as_u64(), count.simplify().as_u64()),
                     (Some(available), Some(requested)) if available >= requested);
                 if count_ok {
@@ -748,37 +730,84 @@ impl PropertyChecker {
         })
     }
 
+    /// An observed uninitialized access is a failure even when other inline
+    /// branches have not been explored.
+    pub(super) fn uninit_access<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        value: Option<&VmValue<'tcx>>,
+        access: Option<&MemoryAccess<'tcx>>,
+    ) -> bool {
+        if value.and_then(VmValue::provenance_alloc_id).is_none() {
+            let arg = match property.args().first().and_then(|arg| arg.expr()) {
+                Some(ContractExpr::Place(place)) => match place.base {
+                    PlaceBase::Arg(index) => Some(index),
+                    _ => None,
+                },
+                Some(ContractExpr::Const(index)) => usize::try_from(*index).ok(),
+                _ => None,
+            };
+            if arg
+                .and_then(|index| query.args.get(index))
+                .and_then(|arg| arg.place())
+                .and_then(|place| vm_state.local_alloc_id(place.local))
+                .is_some_and(|id| vm_state.content(id).facts.may_be_uninit())
+            {
+                return true;
+            }
+        }
+        let (Some(value), Some(access)) = (value, access) else {
+            return false;
+        };
+        access.count.as_ref().is_some_and(|count| {
+            vm_state.access_may_be_uninit(
+                value,
+                &vm_state.access_bytes(value, access.ty, count.clone()),
+            )
+        })
+    }
+
     pub(super) fn check_init<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::InitArgs::from_property(property) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        let (pointer, ty) = match args {
-            safety_tags::spec::InitArgs::Pointer(a) => (a.p, None),
-            safety_tags::spec::InitArgs::Elements(a) => (a.p, Some(a.t)),
-        };
-        if self.is_zst_type(vm_state, query, ty) {
-            return CheckResult::ProvedByRule;
+        let access = self.memory_access(vm_state, query, property);
+        let value = self.target_value(vm_state, query, property);
+        if self.uninit_access(vm_state, query, property, value.as_ref(), access.as_ref()) {
+            return CheckResult::Failed;
         }
-        let Some(value) = pointer
-            .expr()
-            .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
+        let Some(MemoryAccess {
+            ty: contract_ty,
+            count,
+        }) = access
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if self.is_concrete_zst(vm_state, value.ty) {
+        if let (Some(value), Some(count)) = (&value, &count) {
+            // A return must not give the caller the same value twice.
+            if query.callee.is_none()
+                && query.args.is_empty()
+                && let Some(ty) = contract_ty
+            {
+                match vm_state.shares_a_value(value, ty, count) {
+                    Some(false) => {}
+                    Some(true) => return CheckResult::Failed,
+                    None => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+                }
+            }
+        }
+        if self.is_zst_type(vm_state, contract_ty) {
             return CheckResult::ProvedByRule;
         }
-
-        let Some((contract_ty, count)) = self.memory_access(vm_state, query, property) else {
+        let (Some(value), Some(count)) = (value, count) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let empty = count.eq(vm_state.int(0)).simplify();
-        if empty.as_bool() == Some(true) || self.is_zst_type(vm_state, query, contract_ty) {
+        if empty.as_bool() == Some(true) || self.is_concrete_zst(vm_state, value.ty) {
             return CheckResult::ProvedByRule;
         }
 
@@ -851,10 +880,9 @@ impl PropertyChecker {
                 let TyKind::Adt(_, args) = value.ty.kind() else {
                     return false;
                 };
-                let Some(inner) = args.first().and_then(|arg| arg.as_type()) else {
+                let Some(ty) = args.first().and_then(|arg| arg.as_type()) else {
                     return false;
                 };
-                let ty = vm_state.instantiate_callsite_ty(query, inner);
                 if requested_ty != Some(ty) {
                     return false;
                 }

@@ -2,7 +2,7 @@
 //! Resolve contract operands, collect MIR and VM facts, and discharge symbolic
 //! formulas. Keep reusable decisions over those facts in `safety_tags::spec`.
 
-use crate::contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind};
+use crate::contract::{Property, PropertyArg, PropertyKind};
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::outcome::ExecutionStatus;
@@ -226,20 +226,9 @@ impl PropertyChecker {
                         query.block.as_usize(),
                     )));
                 }
-                let target_arg = property.args().first().and_then(|arg| match arg {
-                    PropertyArg::Expr(ContractExpr::Place(place))
-                    | PropertyArg::ForEach(ContractExpr::Place(place)) => match place.base {
-                        PlaceBase::Arg(index) => Some(index),
-                        _ => None,
-                    },
-                    PropertyArg::Expr(ContractExpr::Const(index))
-                    | PropertyArg::ForEach(ContractExpr::Const(index)) => {
-                        usize::try_from(*index).ok()
-                    }
-                    _ => None,
-                });
-                let target_alloc_id = self
-                    .target_value(vm_state, query, property)
+                let target = self.target_value(vm_state, query, property);
+                let target_alloc_id = target
+                    .as_ref()
                     .and_then(|value| value.provenance_alloc_id());
                 if target_alloc_id.is_some_and(|id| {
                     vm_state
@@ -250,44 +239,20 @@ impl PropertyChecker {
                         "unresolved function variable call may free allocation".to_string(),
                     ]));
                 }
-                if atom.kind == PropertyKind::Init
-                    && (self
-                        .target_value(vm_state, query, property)
-                        .is_some_and(|value| {
-                            self.memory_access(vm_state, query, property).is_some_and(
-                                |(ty, count)| {
-                                    vm_state.access_may_be_uninit(
-                                        &value,
-                                        &vm_state.access_bytes(&value, ty, count),
-                                    )
-                                },
-                            )
-                        })
-                        || (target_alloc_id.is_none()
-                            && target_arg
-                                .and_then(|index| query.args.get(index))
-                                .and_then(|arg| arg.place())
-                                .and_then(|place| vm_state.local_alloc_id(place.local))
-                                .is_some_and(|id| vm_state.content(id).facts.may_be_uninit())))
+                let incomplete = vm_state.diagnostics().has_incomplete_inline_branch();
+                if incomplete
+                    && atom.kind == PropertyKind::Init
+                    && self.uninit_access(
+                        vm_state,
+                        query,
+                        property,
+                        target.as_ref(),
+                        self.memory_access(vm_state, query, property).as_ref(),
+                    )
                 {
                     return CheckResult::Failed;
                 }
-                // The caller must not get one value in two places.
-                if atom.kind == PropertyKind::Init
-                    && query.callee.is_none()
-                    && query.args.is_empty()
-                    && let Some(target) = self.target_value(vm_state, query, property)
-                    && let Some((Some(ty), count)) = self.memory_access(vm_state, query, property)
-                {
-                    match vm_state.shares_a_value(&target, ty, &count) {
-                        Some(false) => {}
-                        Some(true) => return CheckResult::Failed,
-                        None => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
-                    }
-                }
-                if vm_state.diagnostics().has_incomplete_inline_branch()
-                    && (query.callee.is_some() || !query.args.is_empty())
-                {
+                if incomplete && (query.callee.is_some() || !query.args.is_empty()) {
                     return CheckResult::Unknown(UnknownReason::IncompleteInline);
                 }
                 let result = if let Some(predicate) = atom.kind.addr_predicate() {
@@ -299,9 +264,7 @@ impl PropertyChecker {
                     crate::rap_debug!("property rule: {:?}", atom.kind);
                     check(self, vm_state, query, property)
                 };
-                if vm_state.diagnostics().has_incomplete_inline_branch()
-                    && result == CheckResult::Failed
-                {
+                if incomplete && result == CheckResult::Failed {
                     CheckResult::Unknown(UnknownReason::IncompleteInline)
                 } else {
                     result
@@ -321,9 +284,9 @@ impl PropertyChecker {
         // Try memory facts before symbolic null checks or numeric guards
         // that may require replaying a recursive counterexample.
         let mut order: Vec<_> = (0..disjuncts.len()).collect();
-        let recursive = vm_state.has_recursive_summaries();
-        order.sort_by_key(|&index| match disjuncts[index].kind() {
-            Some(PropertyKind::ValidNum) => recursive,
+        order.sort_by_cached_key(|&index| match disjuncts[index].kind() {
+            Some(PropertyKind::ValidNum) => vm_state
+                .uses_recursive_result(|| self.numeric_guard(vm_state, query, &disjuncts[index])),
             Some(PropertyKind::Null) => self
                 .target_value(vm_state, query, &disjuncts[index])
                 .is_none_or(|value| value.z3_term.simplify().as_u64().is_none()),
