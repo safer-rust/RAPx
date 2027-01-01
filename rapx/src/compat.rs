@@ -72,6 +72,12 @@ pub(crate) fn infer_types_equal<'tcx>(
     }
 }
 
+/// Both rustc spellings of the fully monomorphized environment use this constructor.
+#[inline]
+pub(crate) fn monomorphized_env<'tcx>() -> TypingEnv<'tcx> {
+    TypingEnv::new(ty::ParamEnv::empty(), ty::TypingMode::Codegen)
+}
+
 /// Post-analysis typing environment across rustc nightly API versions.
 #[inline]
 pub fn typing_env_post_analysis<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> TypingEnv<'tcx> {

@@ -34,3 +34,9 @@ pub fn unsound_nonnull_as_mut(x: &mut u32) {
     let mut p = NonNull::from(&*x);
     unsafe { *p.as_mut() = 1 }
 }
+
+#[rapx::verify]
+pub fn unbounded_nonnull<'a, 'b>(input: &'a mut u32) -> &'b mut u32 {
+    let mut ptr = NonNull::from(input);
+    unsafe { ptr.as_mut() }
+}

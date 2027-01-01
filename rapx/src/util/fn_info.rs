@@ -2,6 +2,7 @@
 use crate::compat::TyKindRef as _;
 use crate::{compat::GenericArgsRef, util::mir_utils};
 use rustc_hir::def_id::DefId;
+use rustc_middle::mir::Local;
 use rustc_middle::ty::{self, AssocKind, Mutability, Ty, TyCtxt, TyKind};
 use rustc_span::Symbol;
 
@@ -130,4 +131,86 @@ pub fn is_externally_reachable(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
         return true;
     };
     tcx.effective_visibilities(()).is_reachable(local)
+}
+
+pub(crate) fn impls_for_struct(tcx: TyCtxt<'_>, struct_def_id: DefId) -> Vec<DefId> {
+    let mut impls = tcx.inherent_impls(struct_def_id).to_vec();
+
+    for item_id in tcx.hir_crate_items(()).free_items() {
+        let item = tcx.hir_item(item_id);
+        let rustc_hir::ItemKind::Impl(impl_details) = &item.kind else {
+            continue;
+        };
+        let rustc_hir::TyKind::Path(rustc_hir::QPath::Resolved(_, path)) =
+            &impl_details.self_ty.kind
+        else {
+            continue;
+        };
+        let rustc_hir::def::Res::Def(_, def_id) = path.res else {
+            continue;
+        };
+        if def_id != struct_def_id {
+            continue;
+        }
+        let impl_def_id = item_id.owner_id.to_def_id();
+        if !impls.contains(&impl_def_id) {
+            impls.push(impl_def_id);
+        }
+    }
+
+    impls
+}
+
+/// Collect the free functions in the struct's own module that take a
+/// `&Struct` / `&mut Struct` parameter. Rust privacy is module-scoped, so only
+/// those can reach a private raw field. Each entry pairs the function with the
+/// parameter locals that carry the struct reference.
+pub(crate) fn free_fns_for_struct(
+    tcx: TyCtxt<'_>,
+    struct_def_id: DefId,
+) -> Vec<(DefId, Vec<Local>)> {
+    let Some(struct_local) = struct_def_id.as_local() else {
+        return Vec::new();
+    };
+    let struct_module = tcx.parent_module_from_def_id(struct_local);
+    let mut fns = Vec::new();
+    for item_id in tcx.hir_crate_items(()).free_items() {
+        let item = tcx.hir_item(item_id);
+        let rustc_hir::ItemKind::Fn { .. } = &item.kind else {
+            continue;
+        };
+        let fn_def_id = item_id.owner_id.to_def_id();
+        let Some(fn_local) = fn_def_id.as_local() else {
+            continue;
+        };
+        if tcx.parent_module_from_def_id(fn_local) != struct_module {
+            continue;
+        }
+        if !tcx.is_mir_available(fn_def_id) {
+            continue;
+        }
+        let param_locals = struct_ref_param_locals(tcx, fn_def_id, struct_def_id);
+        if !param_locals.is_empty() {
+            fns.push((fn_def_id, param_locals));
+        }
+    }
+    fns
+}
+
+/// Return the parameter locals of `def_id` whose type is a `&Struct` /
+/// `&mut Struct` reference to `struct_def_id`.
+fn struct_ref_param_locals(tcx: TyCtxt<'_>, def_id: DefId, struct_def_id: DefId) -> Vec<Local> {
+    let body = tcx.optimized_mir(def_id);
+    (1..=body.arg_count)
+        .filter_map(|i| {
+            let local = Local::from_usize(i);
+            match body.local_decls[local].ty.kind() {
+                TyKind::Ref(_, pointee, _) => match pointee.kind() {
+                    TyKind::Adt(adt_def, _) => (adt_def.did() == struct_def_id).then_some(local),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .collect()
 }

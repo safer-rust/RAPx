@@ -2,9 +2,7 @@
 
 use crate::analysis::dataflow::alias_tree::AliasTree;
 use crate::analysis::dataflow::call_summary::VerifierCallSemantics;
-use crate::analysis::dataflow::mir_effects::call_uses_only_argument_storage;
 use crate::analysis::dataflow::origin::resolve_mir_place_tree;
-use crate::analysis::dataflow::pointer_effect::pointer_result_source_arg;
 use crate::analysis::dataflow::{call_write, pointer_copy};
 use crate::compat::MirTerminatorExt as _;
 use crate::util::def_use::PlaceKey;
@@ -221,33 +219,4 @@ pub(super) fn call_write_conflict<'tcx>(
         .into_iter()
         .filter_map(|(index, size)| classify_arg(index, Some(size)))
         .max()
-}
-
-pub(super) fn view_call_source<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    caller: DefId,
-    body: &Body<'tcx>,
-    terminator: &TerminatorKind<'tcx>,
-    is_view: impl Fn(Local) -> bool,
-) -> Option<Local> {
-    let TerminatorKind::Call { func, args, .. } = terminator else {
-        return None;
-    };
-    let local_arg = |arg: &Operand<'tcx>| operand_mir_place(arg).and_then(|place| place.as_local());
-    if !args
-        .iter()
-        .any(|arg| local_arg(&arg.node).is_some_and(&is_view))
-    {
-        return None;
-    }
-    let callee = mir_utils::dep_callee_def_id(func)?;
-    let index = pointer_result_source_arg(tcx, callee)?;
-    let source = local_arg(&args.get(index)?.node)?;
-    (is_view(source)
-        && args.iter().enumerate().all(|(arg_index, arg)| {
-            let ty = arg.node.ty(body, tcx);
-            arg_index == index || ty.is_integral() || ty.is_bool()
-        })
-        && call_uses_only_argument_storage(tcx, caller, func, args, true))
-    .then_some(source)
 }

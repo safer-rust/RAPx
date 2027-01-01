@@ -70,10 +70,10 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         Opened => PropertyChecker::check_opened,
         Pinned => PropertyChecker::check_pinned,
         Unwrap => PropertyChecker::check_unwrap,
-        Unreachable => |checker, vm, _, _| {
+        Unreachable => |_, vm, _, _| {
             let solver = z3::Solver::new();
             vm.assert_all(&solver);
-            checker.smt_check(
+            crate::proof::query::check_negated(
                 &solver,
                 &safety_tags::spec::Unreachable::condition(vm).not(),
             )
@@ -132,11 +132,7 @@ impl PropertyChecker {
         } else {
             let reachability = z3::Solver::new();
             vm_state.assert_path_constraints(&reachability);
-            let result = crate::solver::check(&reachability);
-            if result != z3::SatResult::Unknown {
-                cache.reachability.set(Some(result));
-            }
-            result
+            cache.reachability(&reachability)
         };
         if reachable == z3::SatResult::Unsat {
             CheckResult::ProvedBySmt
@@ -167,7 +163,7 @@ impl PropertyChecker {
             };
             let solver = z3::Solver::new();
             vm_state.assert_all(&solver);
-            return self.smt_check(&solver, &condition.not());
+            return crate::proof::query::check_negated(&solver, &condition.not());
         }
         // Entry bytes cannot prove that a later mutation preserves their validity.
         if property.contract_kind() == safety_tags::ContractKind::Hazard
@@ -178,8 +174,7 @@ impl PropertyChecker {
         {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         }
-        // A variant payload is vacuous when another variant is proved; `iter()`
-        // uses its existing no-allocation rule.
+        // Only absent payloads and proved-empty iteration domains are vacuous.
         if self.is_vacuous_projected_property(vm_state, query, property, cache) {
             return CheckResult::ProvedByRule;
         }

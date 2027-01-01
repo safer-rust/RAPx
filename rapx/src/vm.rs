@@ -20,6 +20,7 @@ pub(crate) mod materialize;
 pub(crate) mod memory;
 pub(crate) mod method_cache;
 mod mir_rules;
+pub(crate) mod origin;
 pub(crate) mod outcome;
 pub(crate) mod parameters;
 mod pointer;

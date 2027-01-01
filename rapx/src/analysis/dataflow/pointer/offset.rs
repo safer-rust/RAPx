@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::{
     mir::{BinOp, Body, Local, Operand, Rvalue, StatementKind, SwitchTargets, TerminatorKind},
-    ty::{TyCtxt, TypingEnv},
+    ty::TyCtxt,
 };
 
 use crate::{
@@ -384,7 +384,11 @@ fn is_zero_constant<'tcx>(tcx: TyCtxt<'tcx>, operand: &Operand<'tcx>) -> bool {
         return false;
     };
     c.const_
-        .eval(tcx, TypingEnv::fully_monomorphized(), rustc_span::DUMMY_SP)
+        .eval(
+            tcx,
+            crate::compat::monomorphized_env(),
+            rustc_span::DUMMY_SP,
+        )
         .ok()
         .and_then(|value| value.try_to_scalar_int())
         .is_some_and(|scalar| scalar.to_bits(scalar.size()) == 0)

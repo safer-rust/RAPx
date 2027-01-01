@@ -28,9 +28,6 @@ sound_tests! {
     inbound_sound_06: "verify_units/inbound/inbound_sound_06" => "sound_scc_loop_index_guard" => "LIKELY SOUND (with loop bound)",
     inbound_std_sound_02: "verify_units/inbound/inbound_std_sound_02" => "sound_std_copy_nonoverlapping",
     inbound_sound_11: "verify_units/inbound/inbound_sound_11" => "sound_vec_from_raw_parts_inbound",
-    // `index - 1` is in bounds when `index >= 1` and `InBound(data, index)`
-    // records the numeric `index < len` bound.
-    inbound_sound_12: "verify_units/inbound/inbound_derived_index_01" => "derived_index_minus_one",
 }
 
 sound_tests_multi! {
@@ -219,4 +216,16 @@ unsound_tests_multi! {
         "unsound_zst_flat_len" => "ValidNum",
         "unsound_flat_len_wrong_count" => "ValidNum",
     ],
+}
+
+#[test]
+fn inbound_sound_12() {
+    let output = run_with_args("verify_units/inbound/inbound_derived_index_01", CMD_VERIFY_TARGETED);
+    assert_function_result(&output, "derived_index_minus_one", "SOUND");
+    assert_function_result(&output, "unknown_element_bounds", "UNKNOWN");
+    assert_function_result(&output, "empty_element_bounds", "SOUND");
+    assert_contain(
+        extract_block_after(&output, "function: unknown_element_bounds"),
+        "InBound | Unknown",
+    );
 }

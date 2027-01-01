@@ -5,9 +5,10 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use crate::contract::Property;
 use crate::def_ids::type_ids;
-use crate::proof::alias::{VmAliasResult, VmOriginKind, check_alias_vm};
+use crate::proof::alias::{VmAliasResult, check_alias_vm};
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
+use crate::vm::origin::VmOriginKind;
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, VmExecutor, VmValue};
 use rustc_middle::{
@@ -96,7 +97,10 @@ impl PropertyChecker {
         };
         match check_alias_vm(vm_state, query, target) {
             VmAliasResult::Proved => CheckResult::ProvedByRule,
-            VmAliasResult::Failed(_msg) => CheckResult::Failed,
+            VmAliasResult::Failed(reason) => {
+                crate::rap_debug!("Alias conflict: {reason}");
+                CheckResult::Failed
+            }
             VmAliasResult::Unknown => CheckResult::Unknown(UnknownReason::Unimplemented),
         }
     }
@@ -206,7 +210,7 @@ impl PropertyChecker {
                 Origin::RawOrShared
             }
             Some(VmOriginKind::MutRef) => Origin::MutableBorrow,
-            Some(VmOriginKind::Owned(def_id)) => Origin::Owner {
+            Some(VmOriginKind::Adt(def_id)) => Origin::Owner {
                 standard: type_ids::is_std_box(def_id)
                     || type_ids::is_std_vec(def_id)
                     || type_ids::is_std_cstring(def_id),

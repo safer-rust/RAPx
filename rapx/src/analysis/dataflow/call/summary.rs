@@ -7,7 +7,7 @@ pub(crate) mod trait_method;
 
 use rustc_middle::{
     mir::Operand,
-    ty::{FloatTy, Ty, TyCtxt, TyKind, TypingEnv},
+    ty::{FloatTy, Ty, TyCtxt, TyKind},
 };
 use rustc_span::DUMMY_SP;
 
@@ -24,7 +24,7 @@ pub(crate) fn constant_float_to_int<'tcx>(
     };
     let scalar = constant
         .const_
-        .eval(tcx, TypingEnv::fully_monomorphized(), DUMMY_SP)
+        .eval(tcx, crate::compat::monomorphized_env(), DUMMY_SP)
         .ok()?
         .try_to_scalar_int()?;
     let value = match constant.const_.ty().kind() {
@@ -33,7 +33,7 @@ pub(crate) fn constant_float_to_int<'tcx>(
         _ => return None,
     };
     let width = (tcx
-        .layout_of(TypingEnv::fully_monomorphized().as_query_input(dest_ty))
+        .layout_of(crate::compat::monomorphized_env().as_query_input(dest_ty))
         .ok()?
         .size
         .bytes()

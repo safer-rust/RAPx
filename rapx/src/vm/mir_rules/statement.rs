@@ -6,7 +6,7 @@ use rustc_middle::{
         AggregateKind, CopyNonOverlapping, Local, Operand, Place, ProjectionElem, Rvalue,
         Statement, StatementKind,
     },
-    ty::{TyKind, TypingEnv},
+    ty::TyKind,
 };
 use z3::ast::{Ast, Int};
 
@@ -36,7 +36,7 @@ pub(crate) fn refine_contract_method_const<'tcx>(
     };
     let Ok(value) = constant.const_.eval(
         state.tcx,
-        TypingEnv::fully_monomorphized(),
+        crate::compat::monomorphized_env(),
         rustc_span::DUMMY_SP,
     ) else {
         return;

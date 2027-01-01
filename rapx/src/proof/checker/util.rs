@@ -1,8 +1,6 @@
 //! Shared helpers for the property checkers.
 //!
-//! Argument/place resolution (`target_value`, `eval_contract_expr`), the
-//! `smt_check` "negate and prove" primitive, and size/byte-width utilities used
-//! by every checker family.
+//! Resolve contract operands and compute sizes and byte ranges.
 
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -107,7 +105,7 @@ impl PropertyChecker {
         vm_state.callsite_contract_target_value(&query.args, property)
     }
 
-    /// An enum payload is vacuous for another variant; `iter()` keeps its element rule.
+    /// Only absent variant payloads and empty iteration domains are vacuous.
     pub(crate) fn is_vacuous_projected_property<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -127,21 +125,18 @@ impl PropertyChecker {
         }) {
             return true;
         }
-        let Some(
-            PropertyArg::Expr(ContractExpr::Place(cp))
-            | PropertyArg::ForEach(ContractExpr::Place(cp)),
-        ) = property.args().first()
-        else {
-            return false;
+        let iterates_place = match property.args().first() {
+            Some(PropertyArg::ForEach(ContractExpr::Place(_))) => true,
+            Some(PropertyArg::Expr(ContractExpr::Place(cp))) => {
+                cp.projections.contains(&ContractProjection::ForEach)
+            }
+            _ => false,
         };
-        if cp
-            .projections
-            .iter()
-            .any(|p| matches!(p, ContractProjection::ForEach))
-        {
+        if iterates_place {
             return self
                 .target_value(vm_state, query, property)
-                .is_none_or(|value| value.provenance.is_none());
+                .and_then(|value| vm_state.len_from_value(&value))
+                .is_some_and(|len| vm_state.path_implies(&len.eq(vm_state.int(0))));
         }
         false
     }
@@ -166,10 +161,6 @@ impl PropertyChecker {
                         && get_type_invariants_from_json(tcx, ty, place.base).contains(&invariant)
                 })
         })
-    }
-
-    pub(super) fn smt_check(&self, solver: &Solver, condition: &Bool) -> CheckResult {
-        crate::proof::query::check_negated(solver, condition)
     }
 
     /// A field is contained in its enclosing layout even when the container

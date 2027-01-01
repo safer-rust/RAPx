@@ -7,7 +7,7 @@ use rustc_middle::{
         interpret::{GlobalAlloc, Scalar},
         visit::{MutatingUseContext, PlaceContext, Visitor},
     },
-    ty::{TyCtxt, TyKind, TypingEnv},
+    ty::{TyCtxt, TyKind},
 };
 use std::collections::HashMap;
 
@@ -119,7 +119,7 @@ pub(crate) fn static_pointer<'tcx>(
     let scalar = match constant.const_ {
         Const::Unevaluated(..) => constant
             .const_
-            .eval(tcx, TypingEnv::fully_monomorphized(), constant.span)
+            .eval(tcx, crate::compat::monomorphized_env(), constant.span)
             .ok()?
             .try_to_scalar()?,
         _ => constant.const_.try_to_scalar()?,

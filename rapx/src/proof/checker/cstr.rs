@@ -199,7 +199,7 @@ impl PropertyChecker {
         match valid.as_bool() {
             Some(true) => Some(CheckResult::ProvedByRule),
             Some(false) => Some(CheckResult::Failed),
-            None => Some(self.smt_check(solver, &valid.not())),
+            None => Some(crate::proof::query::check_negated(solver, &valid.not())),
         }
     }
 }

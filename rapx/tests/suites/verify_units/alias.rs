@@ -91,6 +91,8 @@ sound_tests_multi! {
 fn alias_sound_22() {
     let output = run_with_args("verify_units/alias/alias_sound_22", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "reborrow_nonnull", "SOUND");
+    assert_function_result(&output, "unrelated_return", "SOUND");
+    assert_function_result(&output, "mutable_reborrow", "SOUND");
     let block = extract_block_after(&output, "function: reborrow_nonnull");
     assert_eq!(block.matches("unsafe checkpoint: ").count(), 1);
     assert_contain(block, "[hazard] Ptr2Ref | Proved");
@@ -183,13 +185,17 @@ sound_tests_multi! {
     ],
 }
 
-unsound_tests_multi! {
-    alias_unsound_33: "verify_units/alias/alias_unsound_33" => [
-        "unsound_first" => "Alias",
-        "unsound_whole_slice" => "Alias",
-        "unsound_element" => "Alias",
-        "unsound_nonnull_as_mut" => "Ptr2Ref",
-    ],
+#[test]
+fn alias_unsound_33() {
+    let output = run_with_args("verify_units/alias/alias_unsound_33", CMD_VERIFY_TARGETED);
+    for name in ["unsound_first", "unsound_whole_slice", "unsound_element"] {
+        assert_unproved_exclusive(&output, name, &["Alias"]);
+    }
+    assert_unproved_exclusive(&output, "unsound_nonnull_as_mut", &["Ptr2Ref"]);
+    assert_unproved_exclusive(&output, "unbounded_nonnull", &["Ptr2Ref", "Alive"]);
+    let block = extract_block_after(&output, "function: unbounded_nonnull");
+    assert_contain(&block, "[hazard] Ptr2Ref | Failed");
+    assert_contain(&block, "Alive | Failed");
 }
 
 #[test]
@@ -415,6 +421,9 @@ fn alias_reference_views() {
         "null_ref",
         "null_mut",
         "valid_mut",
+        "unrelated_return",
+        "replaced_view",
+        "disjoint_branches",
         "shared_then_unique",
         "unique_then_shared",
         "reborrow_shared",
@@ -422,7 +431,7 @@ fn alias_reference_views() {
     ] {
         assert_function_result(&output, name, "SOUND");
     }
-    for name in ["alias_ref", "alias_mut"] {
+    for name in ["alias_ref", "alias_mut", "same_branch"] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
         assert_contain(block, "any(Null(self), Ptr2Ref(self, T)) | Failed");

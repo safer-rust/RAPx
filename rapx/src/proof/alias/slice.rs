@@ -4,11 +4,11 @@ pub(crate) use super::access::SliceWriteOverlap;
 mod slice_places;
 use super::access::{
     SliceByteRange, call_write_conflict, place_is_raw_access_to_origin, slice_parts,
-    view_call_source,
 };
 use crate::analysis::dataflow::alias_tree::AliasTree;
 use crate::analysis::dataflow::mir_effects::call_avoids_referent_access;
 use crate::analysis::dataflow::origin::resolve_mir_place_tree;
+use crate::analysis::dataflow::pointer_view::view_call_source;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;

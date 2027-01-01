@@ -141,7 +141,7 @@ impl PropertyChecker {
         }
         let solver = Solver::new();
         vm_state.assert_path_constraints(&solver);
-        self.smt_check(&solver, &base.eq(&vm_state.int(0)))
+        crate::proof::query::check_negated(&solver, &base.eq(&vm_state.int(0)))
     }
 
     fn check_external_liveness<'tcx>(

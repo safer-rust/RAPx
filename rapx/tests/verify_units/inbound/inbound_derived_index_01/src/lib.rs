@@ -13,3 +13,20 @@ pub unsafe fn derived_index_minus_one(data: &[u32], index: usize) -> u32 {
         0
     }
 }
+
+#[rapx::requires(InBound(iter(xs), u32, 2))]
+unsafe fn require_element_bounds(xs: &[*const u32]) {
+    let _ = xs;
+}
+
+#[rapx::verify]
+pub fn unknown_element_bounds(xs: &[*const u32]) {
+    unsafe { require_element_bounds(xs) }
+}
+
+#[rapx::verify]
+pub fn empty_element_bounds(xs: &[*const u32]) {
+    if xs.is_empty() {
+        unsafe { require_element_bounds(xs) }
+    }
+}

@@ -157,3 +157,129 @@ fn terminator_uses_place<'tcx>(
         _ => false,
     }
 }
+
+/// A later use must refer to the current binding. Stop at a whole-local
+/// definition and kill a call result only on the normal edge.
+pub(crate) fn used_after(
+    body: &rustc_middle::mir::Body<'_>,
+    start: BasicBlock,
+    statement: Option<usize>,
+    locals: &HashSet<Local>,
+) -> bool {
+    let guards = std::cell::LazyCell::new(|| switch_guards(body, start));
+    for &local in locals {
+        let mut seen = HashSet::new();
+        let mut stack = vec![(start, statement.map(|i| i + 1))];
+        'visit: while let Some((block, from)) = stack.pop() {
+            let data = &body.basic_blocks[block];
+            let term = data.rapx_terminator();
+            if let Some(from) = from {
+                if !seen.insert((block, from)) {
+                    continue;
+                }
+                let Some(rest) = data.statements.get(from..) else {
+                    return true;
+                };
+                for stmt in rest {
+                    if statement_uses_any_local(stmt, |l| l == local) {
+                        return true;
+                    }
+                    match &stmt.kind {
+                        StatementKind::Assign(a) if a.0.as_local() == Some(local) => {
+                            continue 'visit;
+                        }
+                        StatementKind::StorageDead(l) | StatementKind::StorageLive(l)
+                            if *l == local =>
+                        {
+                            continue 'visit;
+                        }
+                        _ => {}
+                    }
+                }
+                if terminator_uses_any_local(&term.kind, |l| l == local) {
+                    return true;
+                }
+            }
+            if matches!(term.kind, TerminatorKind::SwitchInt { .. })
+                && let Some(&next) = guards.get(&block)
+            {
+                stack.push((next, Some(0)));
+                continue;
+            }
+            for next in term.successors() {
+                if let TerminatorKind::Call {
+                    target: Some(t),
+                    destination,
+                    ..
+                } = &term.kind
+                    && *t == next
+                    && destination.as_local() == Some(local)
+                {
+                    continue;
+                }
+                stack.push((next, Some(0)));
+            }
+        }
+    }
+    false
+}
+
+/// A switch edge dominating the access fixes the outcome of a later
+/// identical test of the same immutable input, even through MIR copies.
+fn switch_guards(
+    body: &rustc_middle::mir::Body<'_>,
+    access: BasicBlock,
+) -> std::collections::HashMap<BasicBlock, BasicBlock> {
+    use super::pointer_flow::{LocalSource, local_source};
+    let bindings = crate::util::mir_utils::LocalBindings::collect(body);
+    let input = |mut local: Local| {
+        for _ in 0..body.local_decls.len() {
+            if !bindings.is_stable(local, &[]) {
+                return None;
+            }
+            if (1..=body.arg_count).contains(&local.as_usize()) {
+                return Some(local);
+            }
+            let LocalSource::Copy(src) = local_source(body, local)? else {
+                return None;
+            };
+            local = src;
+        }
+        None
+    };
+    let mut fixed = std::collections::HashMap::new();
+    let mut switches = Vec::new();
+    let dom = body.basic_blocks.dominators();
+    for (bb, data) in rustc_middle::mir::traversal::reverse_postorder(body) {
+        let TerminatorKind::SwitchInt { discr, targets } = &data.rapx_terminator().kind else {
+            continue;
+        };
+        let Some(arg) = discr.place().and_then(|p| p.as_local()).and_then(input) else {
+            continue;
+        };
+        let key = (
+            arg,
+            targets.iter().map(|(value, _)| value).collect::<Vec<_>>(),
+        );
+        switches.push((bb, key.clone(), targets));
+        for (i, &arm) in targets.all_targets().iter().enumerate() {
+            if arm != START_BLOCK
+                && body.basic_blocks.predecessors()[arm].as_slice() == [bb]
+                && dom.dominates(arm, access)
+                && targets
+                    .all_targets()
+                    .iter()
+                    .filter(|&&bb| bb == arm)
+                    .count()
+                    == 1
+            {
+                fixed.insert(key, i);
+                break;
+            }
+        }
+    }
+    switches
+        .into_iter()
+        .filter_map(|(bb, key, targets)| Some((bb, targets.all_targets()[*fixed.get(&key)?])))
+        .collect()
+}

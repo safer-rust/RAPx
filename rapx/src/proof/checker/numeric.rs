@@ -43,7 +43,7 @@ impl PropertyChecker {
         };
         let solver = Solver::new();
         vm.assert_all(&solver);
-        self.smt_check(&solver, &matches.not())
+        crate::proof::query::check_negated(&solver, &matches.not())
     }
 
     // When a numeric alternative is false, the remaining obligation

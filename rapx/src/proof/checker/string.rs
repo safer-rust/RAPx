@@ -58,7 +58,7 @@ impl PropertyChecker {
 
         // Inconsistent VM constraints would make every counterexample query unsatisfiable.
         match crate::solver::check(solver) {
-            SatResult::Sat => self.smt_check(solver, &valid.not()),
+            SatResult::Sat => crate::proof::query::check_negated(solver, &valid.not()),
             SatResult::Unsat => CheckResult::Unknown(UnknownReason::Unimplemented),
             SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
         }

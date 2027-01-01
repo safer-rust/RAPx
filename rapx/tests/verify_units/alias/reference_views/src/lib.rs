@@ -117,3 +117,46 @@ unsafe extern "C" {
 pub fn ffi_borrow(x: &u32) {
     unsafe { opaque_borrow(x) };
 }
+
+#[inline(never)]
+fn second<'a>(_: Option<&'a u32>, other: &'a u32) -> &'a u32 {
+    other
+}
+
+#[rapx::verify]
+pub fn unrelated_return(x: &mut u32, y: &u32) -> u32 {
+    let p = x as *mut u32;
+    let r = second(unsafe { p.as_ref() }, y);
+    unsafe { *p = 2 };
+    *r
+}
+
+#[rapx::verify]
+pub fn replaced_view(x: &mut u32, y: &u32) -> u32 {
+    let p = x as *mut u32;
+    let mut r = unsafe { p.as_ref() }.unwrap();
+    let old = *r;
+    r = y;
+    unsafe { *p = 2 };
+    old ^ *r
+}
+
+#[rapx::verify]
+pub fn disjoint_branches(x: &mut u32, write: bool) -> u32 {
+    let p = x as *mut u32;
+    let r = unsafe { p.as_ref() }.unwrap();
+    if write {
+        unsafe { *p = 2 };
+    }
+    if write { 0 } else { *r }
+}
+
+#[rapx::verify]
+pub fn same_branch(x: &mut u32, write: bool) -> u32 {
+    let p = x as *mut u32;
+    let r = unsafe { p.as_ref() }.unwrap();
+    if write {
+        unsafe { *p = 2 };
+    }
+    if write { *r } else { 0 }
+}

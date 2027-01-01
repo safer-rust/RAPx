@@ -162,6 +162,31 @@ impl LoopProofStatus {
 }
 
 impl<'tcx> LoopPlan<'tcx> {
+    fn with_iteration(
+        mut self,
+        graph: &PathGraph<'tcx>,
+        header: BasicBlock,
+        prefix: FxHashMap<usize, FxHashSet<usize>>,
+        effect: LoopStepEffect<'tcx>,
+    ) -> (PathGraph<'tcx>, Self) {
+        let mut iteration = graph.clone();
+        for (block, successors) in prefix {
+            iteration.cfg_block_mut(block).next = successors;
+        }
+        iteration.refresh_scc();
+        self.entry = Some(LoopContractStep {
+            target: LoopProofTarget {
+                def_id: graph.def_id(),
+                header,
+            },
+            frame_entry: 0,
+            kind: LoopAnnotationKind::Invariant,
+            proved: true,
+            effect,
+        });
+        (iteration, self)
+    }
+
     pub(crate) fn prepare(
         graph: &PathGraph<'tcx>,
         annotations: &LoopAnnotations<'tcx>,
@@ -223,35 +248,24 @@ impl<'tcx> LoopPlan<'tcx> {
                 .filter(|fact| fact.kind() == Some(PropertyKind::ValidNum))
                 .cloned()
                 .collect();
-            let mut abstract_graph = graph.clone();
-            for (block, successors) in prefix {
-                abstract_graph.cfg_block_mut(block).next = successors;
-            }
-            abstract_graph.refresh_scc();
-            let entry = LoopContractStep {
-                target: LoopProofTarget {
-                    def_id: graph.def_id(),
-                    header,
-                },
-                frame_entry: 0,
-                kind: LoopAnnotationKind::Invariant,
-                proved: true,
-                effect: LoopStepEffect::Facts {
-                    havoc,
-                    buffers: Vec::new(),
-                    facts,
-                    range_start: Some(iterator),
-                    valued_exits: Vec::new(),
-                },
-            };
-            return Some((
-                abstract_graph,
+            return Some(
                 Self {
-                    entry: Some(entry),
                     preserve_entry: true,
                     ..Self::default()
-                },
-            ));
+                }
+                .with_iteration(
+                    graph,
+                    header,
+                    prefix,
+                    LoopStepEffect::Facts {
+                        havoc,
+                        buffers: Vec::new(),
+                        facts,
+                        range_start: Some(iterator),
+                        valued_exits: Vec::new(),
+                    },
+                ),
+            );
         }
         if matches!(
             loop_checkpoint,
@@ -355,36 +369,25 @@ impl<'tcx> LoopPlan<'tcx> {
                         .filter_map(|(local, decl)| scalar_value(decl.ty).then_some(local))
                         .collect()
                 };
-                let mut abstract_graph = graph.clone();
-                for (block, successors) in prefix {
-                    abstract_graph.cfg_block_mut(block).next = successors;
-                }
-                let entry = LoopContractStep {
-                    target: LoopProofTarget {
-                        def_id: graph.def_id(),
-                        header,
-                    },
-                    frame_entry: 0,
-                    kind: LoopAnnotationKind::Invariant,
-                    proved: true,
-                    effect: LoopStepEffect::Facts {
-                        havoc,
-                        buffers,
-                        facts,
-                        range_start: None,
-                        valued_exits: Vec::new(),
-                    },
-                };
-                abstract_graph.refresh_scc();
-                return Some((
-                    abstract_graph,
+                return Some(
                     Self {
-                        entry: Some(entry),
                         preserve_entry,
                         project_continuation,
                         ..Self::default()
-                    },
-                ));
+                    }
+                    .with_iteration(
+                        graph,
+                        header,
+                        prefix,
+                        LoopStepEffect::Facts {
+                            havoc,
+                            buffers,
+                            facts,
+                            range_start: None,
+                            valued_exits: Vec::new(),
+                        },
+                    ),
+                );
             }
         }
 

@@ -90,8 +90,7 @@ impl PropertyChecker {
         // postcondition to the state whose return value we are checking.
         let mut state = vm_state.clone();
         let stride = state.pointer_stride_term(dest, base, None);
-        let Some(condition) =
-            vm_state.slice_offset_condition(actual, base, &start, &stride, shape)
+        let Some(condition) = vm_state.slice_offset_condition(actual, base, &start, &stride, shape)
         else {
             return unknown();
         };
@@ -170,12 +169,16 @@ impl PropertyChecker {
         if let Some(bound) = property.index_array_bound() {
             return self.check_index_contract(vm_state, query, &bound);
         }
+        // The container's bounds say nothing about the pointees of its elements.
         if property.for_each().is_some() {
-            return CheckResult::ProvedByRule;
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         }
         vm_state.assert_symbolic_index_bounds(&solver);
 
-        if matches!(InBoundArgs::from_property(property), Some(InBoundArgs::Slice(_))) {
+        if matches!(
+            InBoundArgs::from_property(property),
+            Some(InBoundArgs::Slice(_))
+        ) {
             vm_state.assert_all(&solver);
             return self.check_in_bound_slice(vm_state, &solver, query, property);
         }
@@ -287,7 +290,7 @@ impl PropertyChecker {
                 solver.assert(&size.gt(&vm_state.int(0)));
             }
             vm_state.assert_query_constraints(&solver);
-            return self.smt_check(&solver, &valid.not());
+            return crate::proof::query::check_negated(&solver, &valid.not());
         }
 
         if let Some(size) = Self::field_size(vm_state, &value) {
@@ -295,7 +298,7 @@ impl PropertyChecker {
             // The pointer addresses the start of its field.
             let start = vm_state.int(0);
             let valid = Self::walk_in_bound(vm_state, &start, &size, &start, &access, pointer_sub);
-            return self.smt_check(&solver, &valid.not());
+            return crate::proof::query::check_negated(&solver, &valid.not());
         }
 
         let valid = vm_state.allocation(&value).and_then(|allocation| {

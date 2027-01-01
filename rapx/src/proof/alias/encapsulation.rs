@@ -1,4 +1,5 @@
 //! Check whether other methods can invalidate a view into a struct field.
+use crate::util::fn_info::{free_fns_for_struct, impls_for_struct};
 
 use super::access::{place_is_raw_access_to_origin, terminator_writes_origin};
 use crate::analysis::dataflow::alias_tree::AliasTree;
@@ -81,9 +82,6 @@ pub(super) fn escaped_self_field_violation(
         if is_unsafe_fn(tcx, fn_def_id) {
             continue;
         }
-        if !tcx.is_mir_available(fn_def_id) {
-            continue;
-        }
         for param_local in param_locals {
             if let Some(reason) =
                 check_fn_against_field(tcx, fn_def_id, origin, current_self, param_local)
@@ -97,9 +95,8 @@ pub(super) fn escaped_self_field_violation(
 
 /// Check whether `item` (a struct method or a same-module free function) writes
 /// or exposes the raw field `origin` through the borrow carried by `self_local`.
-/// A shared current borrow (`&self`) is not invalidated by a mutable item borrow
-/// (`&mut self`), and a mutable/mutable pair is likewise fine; any other
-/// combination is a violation. Returns the violation description, or `None`.
+/// A shared receiver excludes a competing mutable receiver. For two mutable
+/// receivers, writes still matter but returning a pointer alone is permitted.
 fn check_fn_against_field(
     tcx: TyCtxt<'_>,
     item: DefId,
@@ -107,37 +104,26 @@ fn check_fn_against_field(
     current_self: Option<ty::Mutability>,
     self_local: Local,
 ) -> Option<String> {
-    let item_self = self_borrow_mutability(tcx, item, self_local);
-    if method_writes_self_field(tcx, item, self_local, origin.field_index) {
-        if current_self.is_none() || item_self.is_none() {
-            return None;
-        }
-        if let (Some(ty::Mutability::Not), Some(ty::Mutability::Mut)) = (current_self, item_self) {
-            return None;
-        }
-        return Some(format!(
-            "safe fn `{}` writes through raw field `{}`",
-            tcx.def_path_str(item),
-            origin.field_name
-        ));
+    let item_self = self_borrow_mutability(tcx, item, self_local)?;
+    let current_self = current_self?;
+    if current_self == ty::Mutability::Not && item_self == ty::Mutability::Mut {
+        return None;
     }
-    if method_exposes_self_field(tcx, item, self_local, origin.field_index) {
-        if current_self.is_none() || item_self.is_none() {
-            return None;
-        }
-        if let (Some(ty::Mutability::Not), Some(ty::Mutability::Mut)) = (current_self, item_self) {
-            return None;
-        }
-        if let (Some(ty::Mutability::Mut), Some(ty::Mutability::Mut)) = (current_self, item_self) {
-            return None;
-        }
-        return Some(format!(
-            "safe fn `{}` exposes raw field `{}`",
-            tcx.def_path_str(item),
-            origin.field_name
-        ));
-    }
-    None
+    let tree = AliasTree::build(tcx, item);
+    let action = if method_writes_self_field(tcx, item, self_local, origin.field_index, &tree) {
+        "writes through"
+    } else if item_self == ty::Mutability::Not
+        && method_exposes_self_field(tcx, item, self_local, origin.field_index, &tree)
+    {
+        "exposes"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "safe fn `{}` {action} raw field `{}`",
+        tcx.def_path_str(item),
+        origin.field_name
+    ))
 }
 
 fn public_raw_field(tcx: TyCtxt<'_>, origin: &FieldOrigin) -> bool {
@@ -148,82 +134,6 @@ fn public_raw_field(tcx: TyCtxt<'_>, origin: &FieldOrigin) -> bool {
     field.vis.is_public()
 }
 
-fn impls_for_struct(tcx: TyCtxt<'_>, struct_def_id: DefId) -> Vec<DefId> {
-    let mut impls = tcx.inherent_impls(struct_def_id).to_vec();
-
-    for item_id in tcx.hir_crate_items(()).free_items() {
-        let item = tcx.hir_item(item_id);
-        let rustc_hir::ItemKind::Impl(impl_details) = &item.kind else {
-            continue;
-        };
-        let rustc_hir::TyKind::Path(rustc_hir::QPath::Resolved(_, path)) =
-            &impl_details.self_ty.kind
-        else {
-            continue;
-        };
-        let rustc_hir::def::Res::Def(_, def_id) = path.res else {
-            continue;
-        };
-        if def_id != struct_def_id {
-            continue;
-        }
-        let impl_def_id = item_id.owner_id.to_def_id();
-        if !impls.contains(&impl_def_id) {
-            impls.push(impl_def_id);
-        }
-    }
-
-    impls
-}
-
-/// Collect the free functions in the struct's own module that take a
-/// `&Struct` / `&mut Struct` parameter. Rust privacy is module-scoped, so only
-/// those can reach a private raw field. Each entry pairs the function with the
-/// parameter locals that carry the struct reference.
-fn free_fns_for_struct(tcx: TyCtxt<'_>, struct_def_id: DefId) -> Vec<(DefId, Vec<Local>)> {
-    let Some(struct_local) = struct_def_id.as_local() else {
-        return Vec::new();
-    };
-    let struct_module = tcx.parent_module_from_def_id(struct_local);
-    let mut fns = Vec::new();
-    for item_id in tcx.hir_crate_items(()).free_items() {
-        let item = tcx.hir_item(item_id);
-        let rustc_hir::ItemKind::Fn { .. } = &item.kind else {
-            continue;
-        };
-        let fn_def_id = item_id.owner_id.to_def_id();
-        let Some(fn_local) = fn_def_id.as_local() else {
-            continue;
-        };
-        if tcx.parent_module_from_def_id(fn_local) != struct_module {
-            continue;
-        }
-        let param_locals = struct_ref_param_locals(tcx, fn_def_id, struct_def_id);
-        if !param_locals.is_empty() {
-            fns.push((fn_def_id, param_locals));
-        }
-    }
-    fns
-}
-
-/// Return the parameter locals of `def_id` whose type is a `&Struct` /
-/// `&mut Struct` reference to `struct_def_id`.
-fn struct_ref_param_locals(tcx: TyCtxt<'_>, def_id: DefId, struct_def_id: DefId) -> Vec<Local> {
-    let body = tcx.optimized_mir(def_id);
-    (1..=body.arg_count)
-        .filter_map(|i| {
-            let local = Local::from_usize(i);
-            match body.local_decls[local].ty.kind() {
-                TyKind::Ref(_, pointee, _) => match pointee.kind() {
-                    TyKind::Adt(adt_def, _) => (adt_def.did() == struct_def_id).then_some(local),
-                    _ => None,
-                },
-                _ => None,
-            }
-        })
-        .collect()
-}
-
 /// Whether `method` writes through the raw field `field_index` of the struct
 /// borrowed via `self_local` (`_1` for a method, any parameter for a free fn).
 fn method_writes_self_field(
@@ -231,9 +141,9 @@ fn method_writes_self_field(
     method: DefId,
     self_local: Local,
     field_index: usize,
+    tree: &AliasTree,
 ) -> bool {
     let body = tcx.optimized_mir(method);
-    let tree = AliasTree::build(tcx, method);
     let origin = self_field_key(self_local, field_index);
 
     for block in body.basic_blocks.iter() {
@@ -242,7 +152,7 @@ fn method_writes_self_field(
                 continue;
             };
             let (target, _) = assign.as_ref();
-            if place_is_raw_access_to_origin(target, &origin, &tree, &body.local_decls)
+            if place_is_raw_access_to_origin(target, &origin, tree, &body.local_decls)
                 || place_raw_accesses_self_field(tcx, method, target, self_local, field_index)
             {
                 return true;
@@ -255,7 +165,7 @@ fn method_writes_self_field(
             method,
             &terminator.kind,
             std::slice::from_ref(&origin),
-            &tree,
+            tree,
             &HashSet::new(),
         ) {
             return true;
@@ -356,20 +266,15 @@ fn method_exposes_self_field(
     method: DefId,
     self_local: Local,
     field_index: usize,
+    tree: &AliasTree,
 ) -> bool {
     let body = tcx.optimized_mir(method);
-
-    let self_ty = body.local_decls[self_local].ty;
-    if !matches!(self_ty.kind(), TyKind::Ref(_, _, _)) {
-        return false;
-    }
 
     let ret_ty = body.local_decls[Local::from_usize(0)].ty;
     if !mir_utils::type_contains_raw_ptr(tcx, ret_ty) {
         return false;
     }
 
-    let tree = AliasTree::build(tcx, method);
     let origin = self_field_key(self_local, field_index);
 
     for block in body.basic_blocks.iter() {
@@ -378,7 +283,7 @@ fn method_exposes_self_field(
                 continue;
             };
             let (target, rvalue) = assign.as_ref();
-            if target.local.as_usize() == 0 && rvalue_mentions_origin(rvalue, &origin, &tree) {
+            if target.local.as_usize() == 0 && rvalue_mentions_origin(rvalue, &origin, tree) {
                 return true;
             }
         }

@@ -11,3 +11,15 @@ pub(crate) struct PropertyCache {
     /// False includes an inconclusive proof; it never discharges a property.
     pub(crate) absent_variants: RefCell<FxHashMap<Bool, bool>>,
 }
+
+impl PropertyCache {
+    pub(super) fn reachability(&self, solver: &z3::Solver) -> z3::SatResult {
+        self.reachability.get().unwrap_or_else(|| {
+            let result = crate::solver::check(solver);
+            if result != z3::SatResult::Unknown {
+                self.reachability.set(Some(result));
+            }
+            result
+        })
+    }
+}

@@ -8,7 +8,6 @@ use crate::util::def_use::{PlaceBaseKey, PlaceKey};
 use crate::util::mir_utils;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Place};
-use rustc_middle::ty;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 
 /// Identity of a struct field that a place resolves to.
@@ -89,48 +88,6 @@ pub fn resolve_any_field_origin<'tcx>(
     resolve_field_origin_inner(tcx, self_ty, fields)
 }
 
-pub(crate) fn is_origin_a_reference(tcx: TyCtxt<'_>, caller: DefId, origin: &PlaceKey) -> bool {
-    let body = tcx.optimized_mir(caller);
-    let PlaceBaseKey::Local(mut local) = origin.base else {
-        return false;
-    };
-    if let ty::Ref(..) = body.local_decls[Local::from_usize(local)].ty.kind() {
-        return true;
-    }
-    let (resolved, _) =
-        AliasTree::build(tcx, caller).resolve_local_to_root(Local::from_usize(local));
-    if resolved >= 1 && resolved <= body.arg_count {
-        local = resolved;
-    }
-    matches!(
-        body.local_decls[Local::from_usize(local)].ty.kind(),
-        ty::Ref(..)
-    )
-}
-
-/// Resolve `origin` to a parameter MIR local, tracing through local-copy origins
-/// when the base is not itself a parameter.
-///
-/// Returns a 1-based MIR local index (usable directly with `Local::from_usize`),
-/// or `None` when the origin does not trace back to a parameter.
-pub(crate) fn resolve_param_origin(
-    tcx: TyCtxt<'_>,
-    caller: DefId,
-    origin: &PlaceKey,
-) -> Option<usize> {
-    let body = tcx.optimized_mir(caller);
-    if let PlaceBaseKey::Local(local) = origin.base {
-        if local >= 1 && local <= body.arg_count {
-            return Some(local);
-        }
-        let (resolved, _fields) =
-            AliasTree::build(tcx, caller).resolve_local_to_root(Local::from_usize(local));
-        if resolved >= 1 && resolved <= body.arg_count {
-            return Some(resolved);
-        }
-    }
-    None
-}
 pub(crate) fn self_field_origin(
     tcx: TyCtxt<'_>,
     caller: DefId,
@@ -178,4 +135,37 @@ pub(crate) fn resolve_via_tree(
         return (local.as_usize(), fields.to_vec());
     }
     tree.resolve_local_to_root(local)
+}
+
+/// Close a set of origins under overlapping pointer projections.
+pub(crate) fn expand_origin_aliases(tree: &AliasTree, origins: &mut Vec<PlaceKey>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for node in &tree.nodes {
+            let local_key = PlaceKey {
+                base: PlaceBaseKey::Local(node.local.as_usize()),
+                fields: Vec::new(),
+            };
+            let (root, fields) = tree.resolve_local_to_root(node.local);
+            let alias = PlaceKey::from_origin(root, fields);
+            let related = origins.iter().any(|origin| {
+                local_key.overlaps(origin)
+                    || origin.overlaps(&local_key)
+                    || alias.overlaps(origin)
+                    || origin.overlaps(&alias)
+            });
+            if !related {
+                continue;
+            }
+            if !origins.contains(&local_key) {
+                origins.push(local_key);
+                changed = true;
+            }
+            if !origins.contains(&alias) {
+                origins.push(alias);
+                changed = true;
+            }
+        }
+    }
 }

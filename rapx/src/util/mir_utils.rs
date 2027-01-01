@@ -3,7 +3,7 @@ use crate::analysis::dataflow::closure;
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::compat::{FxHashMap, GenericArgsRef};
+use crate::compat::{FxHashMap, GenericArgsRef, monomorphized_env};
 use crate::def_ids::{
     intrinsic_api,
     lang_api::{self, LangItem},
@@ -26,7 +26,6 @@ use rustc_middle::{
     ty::{
         ConstKind, FieldDef, GenericArgKind, GenericArgs, GenericParamDefKind, Instance,
         PseudoCanonicalInput, ScalarInt, Ty, TyCtxt, TyKind, TypeFlags, TypeVisitableExt,
-        TypingEnv,
     },
 };
 use rustc_span::{DUMMY_SP, Symbol};
@@ -802,8 +801,7 @@ pub(crate) fn resolve_const_item_value<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> O
             instance,
             promoted: None,
         };
-        let Ok(val) = tcx.const_eval_global_id(TypingEnv::fully_monomorphized(), cid, DUMMY_SP)
-        else {
+        let Ok(val) = tcx.const_eval_global_id(monomorphized_env(), cid, DUMMY_SP) else {
             continue;
         };
         let Some(scalar) = val.try_to_scalar_int() else {
@@ -1092,9 +1090,7 @@ pub(crate) fn const_destructure<'tcx>(
         TyKind::Adt(adt_def, _) if !adt_def.is_union() => {}
         _ => return None,
     }
-    let val = constant
-        .eval(tcx, TypingEnv::fully_monomorphized(), DUMMY_SP)
-        .ok()?;
+    let val = constant.eval(tcx, monomorphized_env(), DUMMY_SP).ok()?;
     let destructured = tcx.try_destructure_mir_constant_for_user_output(val, ty)?;
     Some((
         destructured.variant.map(|v| v.as_u32() as u64),
@@ -1151,7 +1147,7 @@ pub(crate) fn eval_array_len<'tcx>(
         instance,
         promoted: None,
     };
-    if let Ok(val) = tcx.const_eval_global_id(TypingEnv::fully_monomorphized(), cid, DUMMY_SP)
+    if let Ok(val) = tcx.const_eval_global_id(monomorphized_env(), cid, DUMMY_SP)
         && let Some(scalar) = val.try_to_scalar_int()
     {
         return Some(scalar.to_target_usize(tcx));
@@ -1197,7 +1193,7 @@ pub fn const_operand_bytes<'tcx>(tcx: TyCtxt<'tcx>, operand: &Operand<'tcx>) -> 
     }
 
     // Evaluate the MIR constant to get a ConstValue
-    let typing_env = TypingEnv::fully_monomorphized();
+    let typing_env = monomorphized_env();
     let value = constant
         .const_
         .eval(tcx, typing_env, rustc_span::DUMMY_SP)
@@ -1231,22 +1227,8 @@ pub fn is_u8_array_or_slice(ty: Ty<'_>) -> bool {
     }
 }
 
-/// Inspect references in tuples, arrays and ADT type arguments without
-/// recursing into potentially recursive ADT definitions.
-pub fn type_contains_reference(ty: Ty<'_>) -> bool {
-    match ty.kind_ref() {
-        TyKind::Ref(..) => true,
-        TyKind::Tuple(fields) => fields.iter().any(type_contains_reference),
-        TyKind::Array(element, _) | TyKind::Slice(element) => type_contains_reference(*element),
-        TyKind::Adt(_, substs) => substs.types().any(type_contains_reference),
-        _ => false,
-    }
-}
-
-/// Whether a type transitively contains a raw pointer, recursing through tuple
-/// elements and `Adt` fields. Unlike [`type_contains_reference`], this does not
-/// match references — a method returning `&*self.raw` re-borrows the pointee
-/// (safe) rather than leaking the raw pointer value itself (unsafe).
+/// Whether a type contains a raw pointer through tuples or ADT fields.
+/// A reference to the pointee does not itself expose the raw pointer.
 pub fn type_contains_raw_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     match ty.kind() {
         TyKind::RawPtr(_, _) => true,
@@ -1429,7 +1411,7 @@ fn rvalue_const_bytes<'tcx>(tcx: TyCtxt<'tcx>, rvalue: &Rvalue<'tcx>) -> Option<
     };
     let value = constant
         .const_
-        .eval(tcx, TypingEnv::fully_monomorphized(), DUMMY_SP)
+        .eval(tcx, monomorphized_env(), DUMMY_SP)
         .ok()?;
     const_value_bytes(tcx, value, constant.const_.ty(), 0)
 }

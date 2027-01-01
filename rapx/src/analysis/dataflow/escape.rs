@@ -1,6 +1,8 @@
 //! Trace a value into the return place, including aggregate fields.
 
-use crate::analysis::dataflow::liveness::terminator_uses_any_local;
+use crate::analysis::dataflow::{
+    call_read, liveness::terminator_uses_any_local, pointer_view::view_derived_locals,
+};
 use crate::compat::MirTerminatorExt as _;
 use crate::util::mir_utils::operand_mir_place;
 use rustc_abi::{FIRST_VARIANT, FieldIdx, VariantIdx};
@@ -35,6 +37,8 @@ pub(crate) fn destination_return_paths(
     };
     let mut returns = Vec::new();
     let body = tcx.optimized_mir(caller);
+    let addresses =
+        std::cell::LazyCell::new(|| view_derived_locals(tcx, caller, body, destination));
     // A temporary may have the return type but only control a branch.
     // Follow value flow to _0, including copies across out-of-order blocks.
     // Each entry is a local that holds the view and where it is stored in it.
@@ -67,11 +71,28 @@ pub(crate) fn destination_return_paths(
             // Conservatively allow calls to forward views through pointers
             // and aggregates. A scalar observation cannot carry the borrow.
             if let TerminatorKind::Call {
-                destination: out, ..
+                destination: out,
+                func,
+                args,
+                ..
             } = term
                 && terminator_uses_any_local(term, |used| used == local)
                 && !out.ty(&body.local_decls, tcx).ty.is_primitive()
             {
+                // A load through a derived address returns the pointee, not
+                // this borrow. Reading a slot containing the borrow can still
+                // forward it, so require an actual address derivation.
+                if let Some(source) = crate::util::mir_utils::dep_callee_def_id(func)
+                    .and_then(|id| call_read::read_source_arg(tcx, id))
+                    && args
+                        .get(source)
+                        .and_then(|arg| operand_mir_place(&arg.node))
+                        .and_then(|p| p.as_local())
+                        == Some(local)
+                    && addresses.contains(&local)
+                {
+                    continue;
+                }
                 enqueue((out.local, field_path(out)));
             }
         }

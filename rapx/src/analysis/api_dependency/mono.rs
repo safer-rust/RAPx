@@ -13,7 +13,7 @@ use crate::def_ids::lang_api::{self, LangItem};
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
 use rustc_infer::traits::{ImplSource, Obligation, ObligationCause};
-use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
 use rustc_type_ir::InferCtxtLike;
@@ -589,7 +589,7 @@ pub fn get_impls<'tcx>(
                 .trait_ref;
 
             let res = tcx.codegen_select_candidate(
-                TypingEnv::fully_monomorphized().as_query_input(trait_ref),
+                crate::compat::monomorphized_env().as_query_input(trait_ref),
             );
             if let Ok(source) = res {
                 match source {

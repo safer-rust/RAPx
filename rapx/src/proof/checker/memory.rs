@@ -180,7 +180,7 @@ impl PropertyChecker {
             let condition = predicate
                 .evaluate(vm_state, &value.z3_term, None)
                 .expect("address comparisons need no layout");
-            return self.smt_check(&local, &condition.not());
+            return crate::proof::query::check_negated(&local, &condition.not());
         }
 
         // Even a zero-sized type can require alignment greater than one.
@@ -563,9 +563,6 @@ impl PropertyChecker {
                     vm_state.tcx.def_path_str(def_id)
                 )]));
             }
-            if value.z3_term.to_string().contains("const_") {
-                return CheckResult::Failed;
-            }
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
 
@@ -655,7 +652,7 @@ impl PropertyChecker {
                 );
                 let solver = Solver::new();
                 vm_state.assert_all(&solver);
-                return self.smt_check(&solver, &covered.not());
+                return crate::proof::query::check_negated(&solver, &covered.not());
             }
         }
 
@@ -680,7 +677,7 @@ impl PropertyChecker {
             vm_state.assert_all(&solver);
             let zero = vm_state.int(0);
             let covered = Allocated::check_subrange(vm_state, &zero, &size, &zero, &access);
-            return self.smt_check(&solver, &covered.not());
+            return crate::proof::query::check_negated(&solver, &covered.not());
         }
 
         if let (Some(off), Some(size_val), Some(access_val)) = (
