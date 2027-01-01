@@ -464,30 +464,30 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 .into_iter()
                 .map(|entry| self.callee_paths(entry))
                 .collect::<Vec<_>>();
-            let mut next_paths = Vec::new();
-            // A bounded round should cover earlier branch choices before
-            // spending its remaining slots on suffixes of the same prefix.
-            'choices: for group in &choices {
-                for choice in group.iter() {
-                    for prefix in &paths {
-                        if next_paths.len() >= self.limit {
-                            self.truncated = true;
-                            break 'choices;
-                        }
-                        let mut full = prefix.clone();
-                        full.extend(choice);
-                        next_paths.push(full);
-                    }
+            let suffixes: Vec<_> = choices.iter().flat_map(|group| group.iter()).collect();
+            // The caller reaches the call even if no callee path returns.
+            if suffixes.is_empty() {
+                if !keep_call_prefix {
+                    paths.clear();
                 }
-            }
-            // The caller reached the call even if no callee path returns.
-            if keep_call_prefix && next_paths.is_empty() {
                 break;
             }
-            paths = next_paths;
-            if paths.is_empty() {
-                break;
-            }
+            let count = paths.len().saturating_mul(suffixes.len());
+            let limited = count > self.limit;
+            self.truncated |= limited;
+            // Stagger suffixes only when the full product would exceed the budget.
+            paths = (0..count.min(self.limit))
+                .map(|i| {
+                    let round = i / paths.len();
+                    let prefix = i % paths.len();
+                    let suffix = if limited {
+                        (prefix + round) % suffixes.len()
+                    } else {
+                        round
+                    };
+                    [paths[prefix].as_slice(), suffixes[suffix]].concat()
+                })
+                .collect();
         }
         paths
     }

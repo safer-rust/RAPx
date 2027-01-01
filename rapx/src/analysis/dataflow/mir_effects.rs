@@ -72,22 +72,27 @@ pub(crate) enum InitializedWriteLocation {
     PointerArg(usize),
 }
 
-/// These standard iterators move out each element once. After exhaustion
+/// Normal-return effects of private, owning iterators. After exhaustion
 /// their drop glue cannot call an element destructor or a custom allocator.
-fn owned_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let TyKind::Adt(adt, args) = ty.kind() else {
-        return false;
-    };
-    type_ids::is_array_into_iter(tcx, adt.did())
-        || (type_ids::is_std_vec_into_iter(adt.did())
-            && type_ids::is_global_allocator(tcx, args.type_at(1)))
-}
-
-/// Normal-return effects only. The caller must prove the iterator is private.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnedIteratorCall {
     IntoIter,
-    Next,
+    /// Static capacity, if known. This is not a remaining item count.
+    Next(Option<u64>),
+}
+
+fn owned_next<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<OwnedIteratorCall> {
+    let TyKind::Adt(adt, args) = ty.kind() else {
+        return None;
+    };
+    if type_ids::is_array_into_iter(tcx, adt.did()) {
+        return Some(OwnedIteratorCall::Next(
+            args.const_at(1).try_to_target_usize(tcx),
+        ));
+    }
+    (type_ids::is_std_vec_into_iter(adt.did())
+        && type_ids::is_global_allocator(tcx, args.type_at(1)))
+    .then_some(OwnedIteratorCall::Next(None))
 }
 
 pub(crate) fn owned_iterator_call<'tcx>(
@@ -103,7 +108,7 @@ pub(crate) fn owned_iterator_call<'tcx>(
         let TyKind::Ref(_, iter, rustc_middle::ty::Mutability::Mut) = ty.kind_ref() else {
             return None;
         };
-        return owned_iterator(tcx, *iter).then_some(OwnedIteratorCall::Next);
+        return owned_next(tcx, *iter);
     }
     if !lang_api::matches(tcx, callee, lang_api::LangItem::IntoIterIntoIter) {
         return None;
@@ -117,7 +122,7 @@ pub(crate) fn owned_iterator_call<'tcx>(
             matches!(args.type_at(0).kind(), TyKind::Slice(_))
                 && type_ids::is_global_allocator(tcx, args.type_at(1))
         }
-        _ => owned_iterator(tcx, ty),
+        _ => owned_next(tcx, ty).is_some(),
     };
     supported.then_some(OwnedIteratorCall::IntoIter)
 }

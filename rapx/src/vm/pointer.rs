@@ -8,7 +8,10 @@ use rustc_middle::{
     mir::{BinOp, Local},
     ty::{Ty, TyKind},
 };
-use z3::ast::{Ast, Bool, Int};
+use z3::{
+    SatResult, Solver,
+    ast::{Ast, Bool, Int},
+};
 
 use super::state::{AllocId, OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
 use crate::{
@@ -18,6 +21,50 @@ use crate::{
 };
 
 impl<'tcx> VmExecutor<'tcx> {
+    fn live_box_bases(&self) -> impl Iterator<Item = &Int> {
+        // Only simultaneously live, non-ZST boxes have distinct bases.
+        // External objects can alias even when their allocation IDs differ.
+        self.path_state
+            .mem_units
+            .iter()
+            .map(|unit| &unit.allocation)
+            .filter(|a| a.fresh_box && !a.dead && !a.function_var_may_free && !a.drop_may_free)
+            .map(|a| &a.base)
+    }
+
+    /// Resolve exact allocation bases before asking SMT about expressions
+    /// such as offsets. A nonempty live box also cannot have a null base.
+    pub(super) fn same_address(&self, a: &Int, b: &Int) -> Option<bool> {
+        if a == b {
+            return Some(true);
+        }
+        let known = |p: &Int| p.as_u64() == Some(0) || self.live_box_bases().any(|base| base == p);
+        if known(a) && known(b) {
+            return Some(false);
+        }
+        self.decided(a.eq(b))
+    }
+
+    pub(super) fn decided(&self, condition: Bool) -> Option<bool> {
+        if let Some(value) = condition.simplify().as_bool() {
+            return Some(value);
+        }
+        let solver = Solver::new();
+        self.assert_all(&solver);
+        let live: Vec<_> = self.live_box_bases().collect();
+        if live.len() > 1 {
+            solver.assert(Int::distinct(&live));
+        }
+        solver.push();
+        solver.assert(&condition);
+        if crate::solver::check(&solver) == SatResult::Unsat {
+            return Some(false);
+        }
+        solver.pop(1).ok()?;
+        solver.assert(condition.not());
+        (crate::solver::check(&solver) == SatResult::Unsat).then_some(true)
+    }
+
     /// Pointee size, using a concrete allocation type when the pointer is generic.
     fn pointer_element_size(&self, ptr: &VmValue<'tcx>) -> Option<Int> {
         let pointee = mir_utils::pointee_ty(ptr.ty)?;

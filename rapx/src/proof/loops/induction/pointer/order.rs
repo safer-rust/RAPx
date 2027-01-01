@@ -233,7 +233,8 @@ fn only_clears<'tcx>(
                 {
                     continue;
                 }
-                if owned_iterator_call(tcx, body, func, args) == Some(OwnedIteratorCall::Next) {
+                if let Some(OwnedIteratorCall::Next(_)) = owned_iterator_call(tcx, body, func, args)
+                {
                     continue;
                 }
                 if tcx.inherent_impl_of_assoc(callee).is_some_and(|id| {

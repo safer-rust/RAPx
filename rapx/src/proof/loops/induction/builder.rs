@@ -61,8 +61,10 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         else {
             return None;
         };
-        if owned_iterator_call(tcx, body, func, args)? != OwnedIteratorCall::Next
-            || reentered_from_outside(self.graph, header)
+        if !matches!(
+            owned_iterator_call(tcx, body, func, args)?,
+            OwnedIteratorCall::Next(_)
+        ) || reentered_from_outside(self.graph, header)
         {
             return None;
         }

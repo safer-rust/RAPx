@@ -9,10 +9,7 @@ use crate::{
     util::def_use::RelevantPlaces,
     verify::{slicer::bind_callsite_roots, target::FunctionTarget},
 };
-use rustc_middle::{
-    mir::TerminatorKind,
-    ty::{TyCtxt, TyKind},
-};
+use rustc_middle::{mir::TerminatorKind, ty::TyCtxt};
 
 /// Estimate the extra backedges needed to reach exhaustion. An array
 /// iterator may already be partly consumed, so its capacity is only a hint.
@@ -23,31 +20,19 @@ pub(in crate::verify) fn array_exit_repeat<'tcx>(
     let body = target
         .body
         .unwrap_or_else(|| tcx.optimized_mir(target.def_id));
-    target
-        .loop_annotations
-        .keys()
-        .filter_map(|&header| {
-            let TerminatorKind::Call { func, args, .. } =
-                &body.basic_blocks[header].rapx_terminator().kind
-            else {
-                return None;
-            };
-            if owned_iterator_call(tcx, body, func, args)? != OwnedIteratorCall::Next {
-                return None;
-            }
-            let ty = args.first()?.node.ty(&body.local_decls, tcx).peel_refs();
-            let TyKind::Adt(adt, generics) = ty.kind() else {
-                return None;
-            };
-            if !crate::def_ids::type_ids::is_array_into_iter(tcx, adt.did()) {
-                return None;
-            }
-            let len = generics.const_at(1).try_to_target_usize(tcx)?;
-            let repeat = usize::try_from(len).ok()?.saturating_sub(1);
-            (repeat <= crate::limit::MAX_AUTO_REPEAT).then_some(repeat)
-        })
-        .max()
-        .unwrap_or(0)
+    let mut repeat = 0;
+    for &header in target.loop_annotations.keys() {
+        if let TerminatorKind::Call { func, args, .. } =
+            &body.basic_blocks[header].rapx_terminator().kind
+            && let Some(OwnedIteratorCall::Next(Some(len))) =
+                owned_iterator_call(tcx, body, func, args)
+            && let Ok(extra) = usize::try_from(len.saturating_sub(1))
+            && extra <= crate::limit::MAX_AUTO_REPEAT
+        {
+            repeat = repeat.max(extra);
+        }
+    }
+    repeat
 }
 
 pub(in crate::verify) fn repeat_for_target<'tcx>(
