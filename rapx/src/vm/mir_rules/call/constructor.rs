@@ -122,9 +122,15 @@ impl<'tcx> VmExecutor<'tcx> {
                     None => self.size_sym(pointee_ty),
                 };
                 let align = self.align_sym(pointee_ty);
+                // A generic aggregate can have a positive lower bound even
+                // when its exact layout is unknown. ZST addresses may coincide.
+                let non_zst = match layout_size {
+                    Some(bytes) => bytes > 0,
+                    None => self.path_implies(&size.gt(0)),
+                };
                 let allocation = self.alloc_mut(heap_id);
                 allocation.kind = AllocKind::Object;
-                allocation.fresh_box = layout_size.is_some_and(|n| n > 0);
+                allocation.fresh_box = non_zst;
                 allocation.set_known_size(size);
                 allocation.align = align;
                 match operand {

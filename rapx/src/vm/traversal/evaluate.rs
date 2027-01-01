@@ -22,10 +22,7 @@ use rustc_middle::{
     mir::{Body, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind},
     ty::{TyCtxt, TyKind},
 };
-use z3::{
-    SatResult, Solver,
-    ast::{Ast, Bool, Int},
-};
+use z3::ast::{Ast, Int};
 
 pub(crate) fn pointer_query<'tcx>(tcx: TyCtxt<'tcx>, method: DefId) -> bool {
     if !method.is_local() || !tcx.is_mir_available(method) {
@@ -144,35 +141,6 @@ impl QueryCall {
 }
 
 impl<'tcx> VmExecutor<'tcx> {
-    fn decided(&self, condition: Bool) -> Option<bool> {
-        if let Some(value) = condition.simplify().as_bool() {
-            return Some(value);
-        }
-        let solver = Solver::new();
-        self.assert_all(&solver);
-        // Only simultaneously live, non-ZST boxes have distinct bases.
-        // External objects can alias even when their allocation IDs differ.
-        let live: Vec<_> = self
-            .path_state
-            .mem_units
-            .iter()
-            .map(|unit| &unit.allocation)
-            .filter(|a| a.fresh_box && !a.dead && !a.function_var_may_free && !a.drop_may_free)
-            .map(|a| &a.base)
-            .collect();
-        if live.len() > 1 {
-            solver.assert(Int::distinct(&live));
-        }
-        solver.push();
-        solver.assert(&condition);
-        if crate::solver::check(&solver) == SatResult::Unsat {
-            return Some(false);
-        }
-        solver.pop(1).ok()?;
-        solver.assert(condition.not());
-        (crate::solver::check(&solver) == SatResult::Unsat).then_some(true)
-    }
-
     fn query_read(&self, ptr: &VmValue<'tcx>, field: usize) -> Option<VmValue<'tcx>> {
         let TyKind::RawPtr(ty, _) = ptr.ty.kind_ref() else {
             return None;
@@ -186,7 +154,7 @@ impl<'tcx> VmExecutor<'tcx> {
             || alloc.function_var_may_free
             || alloc.drop_may_free
             || prov.offset.simplify().as_u64() != Some(0)
-            || !self.decided(ptr.z3_term.eq(&alloc.base))?
+            || !self.same_address(&ptr.z3_term, &alloc.base)?
         {
             return None;
         }
@@ -240,10 +208,10 @@ impl<'tcx> VmExecutor<'tcx> {
             let test = |t, fields: &FxHashMap<usize, VmValue<'tcx>>| match t {
                 Test::Bool(b) => Some(b),
                 Test::Equal(a, b, eq) => {
-                    Some(self.decided(term(a, fields)?.eq(term(b, fields)?))? == eq)
+                    Some(self.same_address(&term(a, fields)?, &term(b, fields)?)? == eq)
                 }
             };
-            if self.decided(cursor.z3_term.eq(0))? {
+            if self.same_address(&cursor.z3_term, &Int::from_u64(0))? {
                 return test(s.post, &fields);
             }
             for &action in &s.actions {
@@ -258,7 +226,7 @@ impl<'tcx> VmExecutor<'tcx> {
                     }
                     Action::Visit { on_repeat } => {
                         for address in &seen {
-                            if self.decided(cursor.z3_term.eq(address))? {
+                            if self.same_address(&cursor.z3_term, address)? {
                                 return Some(on_repeat);
                             }
                         }
@@ -368,13 +336,15 @@ impl<'tcx> VmExecutor<'tcx> {
                             block = *next;
                             continue;
                         }
-                        QueryCall::IsNull(arg) => self.decided(values.get(&arg)?.z3_term.eq(0))?,
+                        QueryCall::IsNull(arg) => {
+                            self.same_address(&values.get(&arg)?.z3_term, &Int::from_u64(0))?
+                        }
                         QueryCall::Insert(set, ptr) => {
                             let addresses = sets.get_mut(borrows.get(&set)?)?;
                             let addr = &values.get(&ptr)?.z3_term;
                             let mut fresh = true;
                             for old in addresses.iter() {
-                                if self.decided(addr.eq(old))? {
+                                if self.same_address(addr, old)? {
                                     fresh = false;
                                     break;
                                 }

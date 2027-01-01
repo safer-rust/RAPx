@@ -6,7 +6,11 @@ use z3::{
     ast::{Ast, Bool, Dynamic, Int},
 };
 
-use super::{VmExecutor, integer, state::Allocation, value::VmValue};
+use super::{
+    VmExecutor, integer,
+    state::Allocation,
+    value::{Provenance, VmValue},
+};
 use crate::compat::{FxHashMap, FxHashSet};
 
 /// Accumulated solver state for the current path.
@@ -152,6 +156,15 @@ impl<'tcx> VmExecutor<'tcx> {
                 assert_address(solver, alloc, &zero, align);
             }
         }
+    }
+
+    /// Assert only this address's provenance. Facts from other values may
+    /// depend on the access currently being checked.
+    pub(crate) fn assert_pointer_address(&self, solver: &Solver, address: &Int, prov: &Provenance) {
+        let alloc = self.alloc(prov.alloc_id);
+        solver.assert(address.eq(&alloc.base + &prov.offset));
+        solver.assert(alloc.base.ge(0));
+        assert_address(solver, alloc, &self.int(0), alloc.align.simplify().as_u64());
     }
 
     fn assert_locals(&self, solver: &Solver) {

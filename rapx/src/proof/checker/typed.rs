@@ -277,7 +277,7 @@ impl PropertyChecker {
             aligned: &|| {
                 vm_state
                     .known_align_of_ty(expected_ty)
-                    .is_some_and(|align| Self::value_aligned_to(vm_state, &value, align))
+                    .is_some_and(|align| self.value_aligned_to(vm_state, &value, align))
             },
             sizes: &|| {
                 vm_state

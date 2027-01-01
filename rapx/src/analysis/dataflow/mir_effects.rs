@@ -72,40 +72,59 @@ pub(crate) enum InitializedWriteLocation {
     PointerArg(usize),
 }
 
-/// Standard owned-Vec iterator calls whose normal-return effects are modeled
-/// by the VM as an ownership transfer or a cursor advance. A caller must
-/// still establish that the owned value is private to its proof.
+/// Normal-return effects of private, owning iterators. After exhaustion
+/// their drop glue cannot call an element destructor or a custom allocator.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnedVecIteratorCall {
+pub(crate) enum OwnedIteratorCall {
     IntoIter,
-    Next,
+    /// Static capacity, if known. This is not a remaining item count.
+    Next(Option<u64>),
 }
 
-pub(crate) fn owned_vec_iterator_call<'tcx>(
+fn owned_next<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<OwnedIteratorCall> {
+    let TyKind::Adt(adt, args) = ty.kind() else {
+        return None;
+    };
+    if type_ids::is_array_into_iter(tcx, adt.did()) {
+        return Some(OwnedIteratorCall::Next(
+            args.const_at(1).try_to_target_usize(tcx),
+        ));
+    }
+    (type_ids::is_std_vec_into_iter(adt.did())
+        && type_ids::is_global_allocator(tcx, args.type_at(1)))
+    .then_some(OwnedIteratorCall::Next(None))
+}
+
+pub(crate) fn owned_iterator_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     func: &Operand<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
-) -> Option<OwnedVecIteratorCall> {
+) -> Option<OwnedIteratorCall> {
     let (callee, _) = func.const_fn_def()?;
     let [receiver] = args else { return None };
     let ty = receiver.node.ty(&body.local_decls, tcx);
-    if lang_api::matches(tcx, callee, lang_api::LangItem::IntoIterIntoIter)
-        && ty
-            .ty_adt_def()
-            .is_some_and(|adt| type_ids::is_std_vec(adt.did()))
-    {
-        Some(OwnedVecIteratorCall::IntoIter)
-    } else if lang_api::is_iterator_next(tcx, callee)
-        && ty
-            .peel_refs()
-            .ty_adt_def()
-            .is_some_and(|adt| type_ids::is_std_vec_into_iter(adt.did()))
-    {
-        Some(OwnedVecIteratorCall::Next)
-    } else {
-        None
+    if lang_api::is_iterator_next(tcx, callee) {
+        let TyKind::Ref(_, iter, rustc_middle::ty::Mutability::Mut) = ty.kind_ref() else {
+            return None;
+        };
+        return owned_next(tcx, *iter);
     }
+    if !lang_api::matches(tcx, callee, lang_api::LangItem::IntoIterIntoIter) {
+        return None;
+    }
+    let supported = match ty.kind() {
+        TyKind::Array(..) => true,
+        TyKind::Adt(adt, args) if type_ids::is_std_vec(adt.did()) => {
+            type_ids::is_global_allocator(tcx, args.type_at(1))
+        }
+        TyKind::Adt(adt, args) if type_ids::is_std_box(adt.did()) => {
+            matches!(args.type_at(0).kind(), TyKind::Slice(_))
+                && type_ids::is_global_allocator(tcx, args.type_at(1))
+        }
+        _ => owned_next(tcx, ty).is_some(),
+    };
+    supported.then_some(OwnedIteratorCall::IntoIter)
 }
 
 pub(crate) fn is_std_slice_iterator_next<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> bool {

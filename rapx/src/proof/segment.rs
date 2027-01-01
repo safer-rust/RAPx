@@ -97,7 +97,7 @@ fn preserves_segment<'tcx>(
     }
     // An insertion through another endpoint can preserve plain acyclicity
     // even when the traversal does not tell us where that endpoint lies.
-    if shape.tail.is_some() || shape.fields.len() != 1 || body.arg_count != 2 || budget.expired() {
+    if shape.tail.is_some() || shape.fields.len() != 1 || budget.expired() {
         return false;
     }
     let TyKind::Adt(container, args) = owner.kind() else {

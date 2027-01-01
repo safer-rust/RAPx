@@ -11,6 +11,8 @@ use super::{
     LoopProofTarget, LoopRegion, LoopStepEffect, PathGraph, binding_is_live, numeric_fact,
     scalar_value, slice_bounds, supported_facts,
 };
+#[cfg(not(rapx_ty_kind_ref))]
+use crate::compat::TyKindRef as _;
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::def_ids::{diagnostic_api, lang_api, other_api};
 use rustc_middle::mir::{AggregateKind, CastKind};
@@ -39,16 +41,19 @@ pub(crate) fn prove_accesses<'tcx>(
     // The plan keeps every exit and continuation. Only checkpoints in
     // this single-entry SCC are eligible, so no loop result slot is needed.
     let origins = SliceOrigins::collect(graph)?;
-    if !scalar_storage_is_private(body)
-        || !body.args_iter().all(|arg| {
-            let ty = body.local_decls[arg].ty;
-            (is_mut_slice(body, arg) && binding_is_live(body, arg))
-                || scalar_value(ty)
-                || matches!(ty.kind(), TyKind::Param(_))
-        })
-    {
+    if !scalar_storage_is_private(body) {
         return None;
     }
+    // Check non-scalar inputs against actual FnMut receiver types once
+    // all blocks have been visited, independently of MIR block order.
+    let mut callback_inputs: FxHashSet<_> = body
+        .args_iter()
+        .filter(|&arg| {
+            !((is_mut_slice(body, arg) && binding_is_live(body, arg))
+                || scalar_value(body.local_decls[arg].ty))
+        })
+        .collect();
+    let mut callbacks = FxHashSet::default();
     if offsets
         .iter()
         .chain(borrows.iter().map(|(block, _)| block))
@@ -85,9 +90,10 @@ pub(crate) fn prove_accesses<'tcx>(
             }
             match &assign.1 {
                 Rvalue::Ref(_, _, place) if place.as_local().is_some() => {
-                    if !matches!(body.local_decls[place.local].ty.kind(), TyKind::Param(_)) {
+                    if !body.args_iter().any(|arg| arg == place.local) {
                         return None;
                     }
+                    callback_inputs.insert(place.local);
                 }
                 Rvalue::Ref(_, _, place)
                     if matches!(&place.projection[..], [ProjectionElem::Deref]) =>
@@ -178,12 +184,13 @@ pub(crate) fn prove_accesses<'tcx>(
                         return None;
                     };
                     let callback_ty = body.local_decls[callback.node.place()?.as_local()?].ty;
-                    if !body.local_decls[dest].ty.is_bool()
-                        || !matches!(callback_ty.kind(), TyKind::Ref(_, inner, Mutability::Mut)
-                            if matches!(inner.kind(), TyKind::Param(_)))
-                    {
+                    let TyKind::Ref(_, inner, Mutability::Mut) = callback_ty.kind_ref() else {
+                        return None;
+                    };
+                    if !body.local_decls[dest].ty.is_bool() {
                         return None;
                     }
+                    callbacks.insert(*inner);
                     for &field in origins.tuple(arguments.node.place()?.as_local()?)? {
                         raw.insert(origins.borrowed_pointer(body, field)?);
                     }
@@ -196,11 +203,7 @@ pub(crate) fn prove_accesses<'tcx>(
                 }
             }
             TerminatorKind::Drop { place, .. }
-                if !inside
-                    && place.as_local().is_some_and(|l| {
-                        l.as_usize() <= body.arg_count
-                            && matches!(body.local_decls[l].ty.kind(), TyKind::Param(_))
-                    }) => {}
+                if !inside && callback_inputs.contains(&place.as_local()?) => {}
             TerminatorKind::SwitchInt { discr, .. } if private_operand(body, discr) => {}
             TerminatorKind::Return
             | TerminatorKind::UnwindResume
@@ -212,7 +215,10 @@ pub(crate) fn prove_accesses<'tcx>(
     // A loop-carried pointer would require pointer induction of its own.
     // Every element borrow and add must trace through fresh copies and
     // offsets to an unmodified input base on each iteration.
-    if bases.is_empty()
+    if callback_inputs
+        .iter()
+        .any(|&arg| !callbacks.contains(&body.local_decls[arg].ty))
+        || bases.is_empty()
         || !written.is_disjoint(&bases)
         || !written.is_subset(&temporary)
         || !offsets.is_empty()

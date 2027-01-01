@@ -19,6 +19,10 @@ pub(crate) fn vec_def_id(tcx: TyCtxt<'_>) -> Option<DefId> {
     tcx.get_diagnostic_item(sym::Vec)
 }
 
+pub(crate) fn is_array_into_iter(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(rustc_span::Symbol::intern("ArrayIntoIter"), did)
+}
+
 pub(crate) fn is_global_allocator(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
     ty.ty_adt_def()
         .is_some_and(|adt| Some(adt.did()) == tcx.lang_items().global_alloc_ty())

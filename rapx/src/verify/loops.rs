@@ -20,7 +20,7 @@ use crate::{
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::{mir::BasicBlock, ty::TyCtxt};
-pub(super) use unrolling::repeat_for_target;
+pub(super) use unrolling::{array_exit_repeat, repeat_for_target};
 
 pub(super) fn verify_loop_contracts<'tcx>(
     tcx: TyCtxt<'tcx>,

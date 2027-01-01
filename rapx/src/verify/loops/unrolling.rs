@@ -1,11 +1,39 @@
-//! Bind checkpoint properties to MIR locals before computing repeat hints.
+//! Estimate repeat counts for checkpoint and exit verification.
+use crate::compat::MirTerminatorExt as _;
 use crate::{
-    analysis::dataflow::loop_sensitivity::{LoopSensitivityAnalyzer, SafetySink},
+    analysis::dataflow::{
+        loop_sensitivity::{LoopSensitivityAnalyzer, SafetySink},
+        mir_effects::{OwnedIteratorCall, owned_iterator_call},
+    },
     contract::Property,
     util::def_use::RelevantPlaces,
     verify::{slicer::bind_callsite_roots, target::FunctionTarget},
 };
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::{mir::TerminatorKind, ty::TyCtxt};
+
+/// Estimate the extra backedges needed to reach exhaustion. An array
+/// iterator may already be partly consumed, so its capacity is only a hint.
+pub(in crate::verify) fn array_exit_repeat<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target: &FunctionTarget<'tcx>,
+) -> usize {
+    let body = target
+        .body
+        .unwrap_or_else(|| tcx.optimized_mir(target.def_id));
+    let mut repeat = 0;
+    for &header in target.loop_annotations.keys() {
+        if let TerminatorKind::Call { func, args, .. } =
+            &body.basic_blocks[header].rapx_terminator().kind
+            && let Some(OwnedIteratorCall::Next(Some(len))) =
+                owned_iterator_call(tcx, body, func, args)
+            && let Ok(extra) = usize::try_from(len.saturating_sub(1))
+            && extra <= crate::limit::MAX_AUTO_REPEAT
+        {
+            repeat = repeat.max(extra);
+        }
+    }
+    repeat
+}
 
 pub(in crate::verify) fn repeat_for_target<'tcx>(
     tcx: TyCtxt<'tcx>,

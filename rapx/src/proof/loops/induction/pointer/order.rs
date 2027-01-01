@@ -5,7 +5,7 @@
 mod raw;
 
 use super::*;
-use crate::analysis::dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call};
+use crate::analysis::dataflow::mir_effects::{OwnedIteratorCall, owned_iterator_call};
 use crate::compat::FxHashMap;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -233,8 +233,7 @@ fn only_clears<'tcx>(
                 {
                     continue;
                 }
-                if owned_vec_iterator_call(tcx, body, func, args)
-                    == Some(OwnedVecIteratorCall::Next)
+                if let Some(OwnedIteratorCall::Next(_)) = owned_iterator_call(tcx, body, func, args)
                 {
                     continue;
                 }

@@ -13,6 +13,17 @@ pub(crate) struct PropertyCache {
 }
 
 impl PropertyCache {
+    pub(crate) fn is_unreachable(&self, vm_state: &crate::vm::VmExecutor<'_>) -> bool {
+        let reachable = if let Some(result) = self.reachability.get() {
+            result
+        } else {
+            let reachability = z3::Solver::new();
+            vm_state.assert_path_constraints(&reachability);
+            self.reachability(&reachability)
+        };
+        reachable == z3::SatResult::Unsat
+    }
+
     pub(super) fn reachability(&self, solver: &z3::Solver) -> z3::SatResult {
         self.reachability.get().unwrap_or_else(|| {
             let result = crate::solver::check(solver);

@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use super::{array, *};
+use super::*;
 use crate::def_ids::other_api;
 
 pub(in crate::proof::loops::induction) fn prove_memory<'tcx>(
@@ -168,35 +168,19 @@ fn iteration(
 ) -> Option<BasicBlock> {
     let body = graph.cfg.body();
     let tcx = graph.tcx();
-    let (_, _, option, dispatch) = array::call(body, header)?;
-    if !body.local_decls[option]
-        .ty
-        .ty_adt_def()
-        .is_some_and(|def| crate::def_ids::diagnostic_api::is_option(tcx, def.did()))
-    {
-        return None;
-    }
-    let TerminatorKind::SwitchInt { discr, targets } =
-        &body.basic_blocks[dispatch].rapx_terminator().kind
-    else {
-        return None;
-    };
-    let disc = discr.place()?.as_local()?;
-    let (disc_at, Rvalue::Discriminant(source)) = assignment(body, disc)? else {
-        return None;
-    };
-    if disc_at.block != dispatch || source.as_local() != Some(option) {
-        return None;
-    }
-    let none = targets.target_for_value(0);
-    let some = targets.target_for_value(1);
+    let IteratorDispatch {
+        item: option,
+        tag: disc,
+        tag_at: disc_at,
+        some,
+        none,
+        otherwise,
+    } = iterator_dispatch(graph, header)?;
+    let dispatch = disc_at.block;
     let region = LoopRegion::new(graph, header)?;
-    if none == some
-        || region.blocks.contains(&none.as_usize())
+    if region.blocks.contains(&none.as_usize())
         || !matches!(
-            body.basic_blocks[targets.otherwise()]
-                .rapx_terminator()
-                .kind,
+            body.basic_blocks[otherwise].rapx_terminator().kind,
             TerminatorKind::Unreachable
         )
     {
@@ -255,10 +239,9 @@ fn iteration(
                     };
                     Some(Value::Loaded(step.read(*base)))
                 }
-                [
-                    ProjectionElem::Downcast(_, variant),
-                    ProjectionElem::Field(field, _),
-                ] if place.local == option && variant.as_usize() == 1 && field.as_usize() == 0 => {
+                projection
+                    if place.local == option && mir_utils::is_some_payload(tcx, projection) =>
+                {
                     Some(Value::Index)
                 }
                 _ => None,
@@ -326,7 +309,7 @@ fn iteration(
         match &data.rapx_terminator().kind {
             TerminatorKind::Goto { target, .. } => block = *target,
             TerminatorKind::Call { unwind, .. } if !matches!(unwind, UnwindAction::Cleanup(_)) => {
-                let (id, args, dest, next) = array::call(body, block)?;
+                let (id, args, dest, next) = call(body, block)?;
                 let [left, right] = args else { return None };
                 let left = get(step, &left.node, &values)?;
                 let right = get(step, &right.node, &values)?;

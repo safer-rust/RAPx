@@ -100,6 +100,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         budget: TargetTimeBudget,
         proofs: &LoopProofStatuses,
     ) -> Self {
+        let allow_repeat = if matches!(config.postfix_repeat, PostfixRepeat::Auto) {
+            allow_repeat.max(super::loops::array_exit_repeat(tcx, target))
+        } else {
+            allow_repeat
+        };
         let mut inliner = PathInliner::new_with_body(
             tcx,
             config,
@@ -590,7 +595,6 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     if budget.expired() {
                         return Some(results);
                     }
-                    reached_exit |= !eligible.is_empty();
                     let indices: Vec<_> = eligible
                         .iter()
                         .copied()
@@ -657,7 +661,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         .collect();
                     let properties: Vec<_> =
                         selected.iter().map(|&index| &invariants[index]).collect();
-                    let checked = goals_by_path[path_index].take().map(|goal| {
+                    let checked = if let Some(goal) = goals_by_path[path_index].take() {
                         self.check_exit_goal(
                             &mut cache,
                             &tree,
@@ -666,7 +670,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                             entry_facts,
                             goal,
                         )
-                    });
+                    } else {
+                        Some(Vec::new())
+                    };
+                    let Some(checked) = checked else { continue };
+                    reached_exit |= !eligible.is_empty();
                     let body = self.slicer.body_for(self.target.def_id);
                     let path_desc = super::path::describe_caller_path(
                         &tree,
@@ -680,10 +688,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         let result = if stable[property_index] {
                             CheckResult::ProvedByRule
                         } else {
-                            let result = checked
-                                .as_ref()
-                                .and_then(|results| results.get(slot))
-                                .cloned();
+                            let result = checked.get(slot).cloned();
                             slot += 1;
                             result.unwrap_or(CheckResult::Unknown(UnknownReason::Unimplemented))
                         };

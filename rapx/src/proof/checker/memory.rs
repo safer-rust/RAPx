@@ -10,7 +10,6 @@ use crate::compat::TyKindRef as _;
 use crate::contract::{
     ContractExpr, PlaceBase, Property, PropertyKind, type_invariants::has_owner_ptr_invariant,
 };
-use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
@@ -30,6 +29,11 @@ use z3::{
 
 use super::PropertyChecker;
 use super::util::{MemoryAccess, maybe_uninit_inner};
+
+// Limit expression walks independently of the solver fallback. Rewriting
+// rebuilds terms, so give it a smaller budget than divisibility checks.
+const DIVISIBILITY_DEPTH: usize = 24;
+const RESIDUE_REWRITE_DEPTH: usize = 16;
 
 /// Prove divisibility from the expression tree of a pointer offset.
 /// Unknown forms return false, so they continue to the SMT check.
@@ -162,13 +166,7 @@ impl PropertyChecker {
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if predicate == AddressPredicate::NON_ZERO
-            && (value.facts.non_null
-                || value
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|prov| !vm_state.alloc(prov.alloc_id).is_raw_storage()))
-        {
+        if predicate == AddressPredicate::NON_ZERO && vm_state.known_non_null(&value) {
             return CheckResult::ProvedByRule;
         }
         if matches!(predicate, AddressPredicate::Address(_)) {
@@ -321,7 +319,7 @@ impl PropertyChecker {
                     && vm_state
                         .known_align_of_ty(local_ty)
                         .is_some_and(|align| align >= required)
-                    && multiple_of(&prov.offset, required, 24)
+                    && multiple_of(&prov.offset, required, DIVISIBILITY_DEPTH)
                 {
                     return CheckResult::ProvedByRule;
                 }
@@ -343,17 +341,7 @@ impl PropertyChecker {
                 };
             }
         }
-        if let Some(ref prov) = value.provenance {
-            let alloc = vm_state.alloc(prov.alloc_id);
-            if let (Some(alloc_align_u64), Some(align_u64)) =
-                (alloc.align.simplify().as_u64(), align.simplify().as_u64())
-                && alloc_align_u64 < align_u64
-                && let Some(off) = prov.offset.as_u64()
-                && off % align_u64 != 0
-            {
-                return CheckResult::Failed;
-            }
-        }
+        // A weaker base alignment cannot decide the final residue.
         self.check_remainder(vm_state, value, align, AddressPredicate::ALIGNED)
     }
 
@@ -365,28 +353,15 @@ impl PropertyChecker {
         predicate: AddressPredicate,
     ) -> CheckResult {
         let local = Solver::new();
-        local.push();
-        if let Some(ref prov) = value.provenance {
-            let alloc = vm_state.alloc(prov.alloc_id);
-            local.assert(&value.z3_term.eq(&Int::add(&[&alloc.base, &prov.offset])));
-            local.assert(&alloc.base.eq(&vm_state.int(0)).not());
-            local.assert(&alloc.base.ge(&vm_state.int(0)));
-            if alloc.align.simplify().as_u64() != Some(1) {
-                local.assert(&alloc.base.rem(&alloc.align).eq(&vm_state.int(0)));
-            }
+        if let Some(prov) = &value.provenance {
+            vm_state.assert_pointer_address(&local, &value.z3_term, prov);
         }
         if let ValueSource::ExposedAddress {
             address,
             provenance,
         } = &value.source
         {
-            let alloc = vm_state.alloc(provenance.alloc_id);
-            local.assert(&address.eq(&Int::add(&[&alloc.base, &provenance.offset])));
-            local.assert(&alloc.base.ge(&vm_state.int(0)));
-            local.assert(&alloc.base.eq(&vm_state.int(0)).not());
-            if alloc.align.simplify().as_u64() != Some(1) {
-                local.assert(&alloc.base.rem(&alloc.align).eq(&vm_state.int(0)));
-            }
+            vm_state.assert_pointer_address(&local, address, provenance);
         }
         if let Some(known_align) = value.facts.align_n.as_ref() {
             local.assert(&value.z3_term.rem(known_align).eq(&vm_state.int(0)));
@@ -394,7 +369,8 @@ impl PropertyChecker {
         vm_state.assert_path_constraints(&local);
         let operand = match align_term.simplify().as_u64() {
             Some(required) if required.is_power_of_two() => {
-                alignment_operand(&value.z3_term.simplify(), required, 16).simplify()
+                alignment_operand(&value.z3_term.simplify(), required, RESIDUE_REWRITE_DEPTH)
+                    .simplify()
             }
             _ => value.z3_term.clone(),
         };
@@ -415,7 +391,6 @@ impl PropertyChecker {
             z3::SatResult::Unsat => CheckResult::ProvedBySmt,
             z3::SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(&local)),
         };
-        local.pop(1).expect("solver scope was pushed");
         if matches!(r, CheckResult::Failed) {
             rap_debug!(
                 "align=Failed vterm={} align_n={:?} off={}",
@@ -432,6 +407,7 @@ impl PropertyChecker {
     }
 
     pub(super) fn value_aligned_to<'tcx>(
+        &self,
         vm_state: &VmExecutor<'tcx>,
         value: &VmValue<'tcx>,
         align: u64,
@@ -449,22 +425,13 @@ impl PropertyChecker {
         {
             return true;
         }
-        let solver = Solver::new();
-        solver.push();
-        if let Some(ref prov) = value.provenance {
-            let alloc = vm_state.alloc(prov.alloc_id);
-            solver.assert(&value.z3_term.eq(&Int::add(&[&alloc.base, &prov.offset])));
-            solver.assert(&alloc.base.ge(&vm_state.int(0)));
-            if alloc.align.simplify().as_u64() != Some(1) {
-                solver.assert(&alloc.base.rem(&alloc.align).eq(&vm_state.int(0)));
-            }
-        }
-        vm_state.assert_path_constraints(&solver);
-        let align_term = vm_state.int(align);
-        solver.assert(&value.z3_term.rem(&align_term).eq(&vm_state.int(0)).not());
-        let r = crate::solver::check(&solver) == SatResult::Unsat;
-        solver.pop(1).expect("solver scope was pushed");
-        r
+        self.check_remainder(
+            vm_state,
+            value,
+            &vm_state.int(align),
+            AddressPredicate::ALIGNED,
+        )
+        .is_proved()
     }
 
     pub(super) fn check_allocated<'tcx>(
@@ -762,19 +729,10 @@ impl PropertyChecker {
             if !matches!(ty.kind(), TyKind::Param(_)) {
                 return Some(ty);
             }
-            if let TyKind::Adt(def, args) = value.ty.kind()
-                && type_ids::is_maybe_uninit_type(def.did())
-            {
-                return args.first().and_then(|arg| arg.as_type());
-            }
-            mir_utils::pointee_ty(value.ty)
-                .and_then(|pointee| match pointee.kind_ref() {
-                    TyKind::Adt(def, args) if type_ids::is_maybe_uninit_type(def.did()) => {
-                        args.first().and_then(|arg| arg.as_type())
-                    }
-                    // The count of the contract is in elements.
-                    TyKind::Slice(element) => Some(*element),
-                    _ => Some(pointee),
+            maybe_uninit_inner(value.ty)
+                .or_else(|| {
+                    mir_utils::pointee_ty(value.ty)
+                        .map(|pointee| maybe_uninit_inner(pointee).unwrap_or(pointee))
                 })
                 .or(Some(ty))
         });

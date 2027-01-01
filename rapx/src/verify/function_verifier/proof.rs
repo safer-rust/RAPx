@@ -1177,7 +1177,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         properties: &[&Property<'tcx>],
         entry_facts: &[Property<'tcx>],
         goal: SlicedPath<'tcx>,
-    ) -> Vec<CheckResult> {
+    ) -> Option<Vec<CheckResult>> {
         let budget = cache.budget;
         let def_id = self.target.def_id;
         let query = QueryContext {
@@ -1196,29 +1196,45 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             .iter()
             .any(|item| matches!(item, RelevantItem::LoopContract(_)));
         let tcx = self.tcx;
-        let check = |cached: &CachedGoal<'tcx>| -> Vec<CheckResult> {
+        let check = |cached: &CachedGoal<'tcx>| -> Option<Vec<CheckResult>> {
             if budget.expired() {
-                return Vec::new();
+                return Some(Vec::new());
             }
-            properties
-                .iter()
-                .map_while(|property| {
-                    Self::check_cached_states(cached, &query, property, budget)
-                        .map(|result| Self::loop_summary_result(result, abstract_path))
+            // An impossible early exit proves nothing about the returns beyond
+            // the unrolling bound. Keep unsupported and inconclusive paths.
+            if self.path_tree.is_loop_bounded()
+                && cached.iter().all(|(state, checks)| {
+                    state.execution_status() == crate::vm::outcome::ExecutionStatus::Complete
+                        && checks.is_unreachable(state)
                 })
-                .collect()
+            {
+                return None;
+            }
+            Some(
+                properties
+                    .iter()
+                    .map_while(|property| {
+                        Self::check_cached_states(cached, &query, property, budget)
+                            .map(|result| Self::loop_summary_result(result, abstract_path))
+                    })
+                    .collect(),
+            )
         };
-        let results = check(cache.states_for(goal.clone()));
+        let results = check(cache.states_for(goal.clone()))?;
         // As at checkpoints, conditional `ensures` are only replayed when a
         // property is left unproved.
         if budget.expired()
             || results.iter().all(CheckResult::is_proved)
             || !conditional_ensures::has_conditional_call(tcx, &goal.items)
         {
-            return results;
+            return Some(results);
         }
         let rechecked = check(cache.conditional_states_for(goal));
-        if budget.expired() { results } else { rechecked }
+        if budget.expired() {
+            Some(results)
+        } else {
+            rechecked
+        }
     }
 
     fn loop_summary_result(result: CheckResult, abstract_path: bool) -> CheckResult {

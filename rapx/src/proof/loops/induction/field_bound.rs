@@ -414,15 +414,14 @@ fn path_preserves_bound<'tcx>(
                             if source.local == root
                                 && matches!(&source.projection[..], [
                                     ProjectionElem::Deref, ProjectionElem::Field(field, _),
-                                    ProjectionElem::Downcast(_, variant), ProjectionElem::Field(payload, _)
-                                ] if field.as_usize() == field_index && variant.as_usize() == 1
-                                    && payload.as_usize() == 0))
+                                    payload @ ..
+                                ] if field.as_usize() == field_index && mir_utils::is_some_payload(tcx, payload)))
                     {
                         Some(LocalValue::EntryLinkPayload)
                     } else if copied_entry_link.is_some() {
                         copied_entry_link
                     } else if matches!(value, Rvalue::Aggregate(kind, ops) if ops.is_empty()
-                        && matches!(&**kind, AggregateKind::Adt(_, v, ..) if v.as_usize() == 0))
+                        && matches!(&**kind, AggregateKind::Adt(_, v, ..) if Some(*v) == crate::def_ids::lang_api::option_variants(tcx).map(|(_, _, none)| none)))
                         && mir_utils::option_nonnull_target(tcx, body.local_decls[dest.local].ty)
                             .is_some_and(|node| node.is_sized(tcx, env))
                     {
