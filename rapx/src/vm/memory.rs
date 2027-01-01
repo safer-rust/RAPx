@@ -614,8 +614,18 @@ impl<'tcx> VmExecutor<'tcx> {
             .then_some(true)
     }
 
+    /// `count` values of `ty` as elements that are not arrays themselves.
+    fn array_elements(&self, mut ty: Ty<'tcx>, mut count: Int) -> (Ty<'tcx>, Int) {
+        while let TyKind::Array(element, len) = ty.kind_ref() {
+            count = Int::mul(&[&count, &self.const_len_term(len)]);
+            ty = *element;
+        }
+        (ty, count)
+    }
+
     /// Check a typed access against a guaranteed initialized prefix. Matching
     /// element types avoids treating padding in initialized values as initialized bytes.
+    /// An array is as many elements as its length on both sides.
     pub(crate) fn initialized_prefix_covers(
         &self,
         prov: &Provenance,
@@ -625,9 +635,12 @@ impl<'tcx> VmExecutor<'tcx> {
         let Some((prefix_ty, len)) = &self.content(prov.alloc_id).copied_prefix else {
             return false;
         };
-        if *prefix_ty != ty {
+        let (prefix_ty, len) = &self.array_elements(*prefix_ty, len.clone());
+        let (ty, count) = &self.array_elements(ty, count.clone());
+        if prefix_ty != ty {
             return false;
         }
+        let ty = *ty;
         let stride = self.size_sym_read(ty).simplify();
         let offset = prov.offset.simplify();
         // The allocator-copy summary can describe a byte count derived from

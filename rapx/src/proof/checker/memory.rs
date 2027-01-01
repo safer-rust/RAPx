@@ -493,6 +493,9 @@ impl PropertyChecker {
         {
             return CheckResult::ProvedByRule;
         }
+        if self.accesses_empty_slice(vm_state, &value, required_ty) {
+            return CheckResult::ProvedByRule;
+        }
         let Some(alloc_id) = allocation else {
             if value.facts.dangling {
                 return CheckResult::Failed;
@@ -791,7 +794,15 @@ impl PropertyChecker {
             }
             if let Some(prov) = &value.provenance {
                 if let Some(ty) = requested_ty {
-                    if vm_state.initialized_prefix_covers(prov, ty, &count) {
+                    // A slice is as many elements as its pointer says.
+                    let (element, elements) =
+                        match (ty.kind_ref(), vm_state.unsized_slice_len(&value, Some(ty))) {
+                            (TyKind::Slice(element), Some(len)) => {
+                                (*element, Int::mul(&[&count, &len]))
+                            }
+                            _ => (ty, count.clone()),
+                        };
+                    if vm_state.initialized_prefix_covers(prov, element, &elements) {
                         return CheckResult::ProvedByRule;
                     }
                     // Other type views of a byte prefix still require Typed.
