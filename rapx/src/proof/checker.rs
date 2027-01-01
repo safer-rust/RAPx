@@ -116,6 +116,13 @@ impl PropertyChecker {
             ));
         }
 
+        let enriched = vm_state
+            .with_recursive_const_args(&query.args)
+            .map(|state| (state, PropertyCache::default()));
+        let (vm_state, cache) = enriched
+            .as_ref()
+            .map_or((vm_state, cache), |(state, cache)| (state, cache));
+
         // InlineFallback preserves the verifier's abstract-result semantics;
         // individual property rules must still establish their obligations.
         let result = if vm_state.execution_status() == ExecutionStatus::InlineTruncated {
@@ -136,6 +143,13 @@ impl PropertyChecker {
                 "unconstrained result of safe trait method {}",
                 vm_state.tcx.def_path_str(method)
             )]))
+        } else if result == CheckResult::Failed
+            && !crate::proof::recursive::confirm_failure(vm_state, |replay| {
+                self.check_inner(replay, query, property, &PropertyCache::default())
+                    == CheckResult::Failed
+            })
+        {
+            CheckResult::Unknown(UnknownReason::IncompleteInline)
         } else {
             result
         }
@@ -296,8 +310,7 @@ impl PropertyChecker {
         cache: &PropertyCache,
     ) -> CheckResult {
         let disjuncts = property.disjuncts();
-        // Try memory facts before symbolic null checks or numeric guards
-        // that may require replaying a recursive counterexample.
+        // Try memory facts before symbolic guards involving recursive results.
         let mut order: Vec<_> = (0..disjuncts.len()).collect();
         order.sort_by_cached_key(|&index| match disjuncts[index].kind() {
             Some(PropertyKind::ValidNum) => vm_state

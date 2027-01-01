@@ -413,7 +413,7 @@ impl PropertyChecker {
             }
         }
         solver.assert(&overlap);
-        crate::proof::query::check_violation(&solver, || CheckResult::Failed)
+        crate::proof::query::check_violation(&solver)
     }
 
     /// `NonOverlap` with one argument: an array of indices, or a tuple or an
@@ -473,7 +473,7 @@ impl PropertyChecker {
         let solver = Solver::new();
         vm_state.assert_overlap_query(&solver);
         solver.assert(&Bool::or(&overlaps.iter().collect::<Vec<_>>()));
-        crate::proof::query::check_violation(&solver, || CheckResult::Failed)
+        crate::proof::query::check_violation(&solver)
     }
 }
 

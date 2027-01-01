@@ -731,8 +731,13 @@ impl PropertyChecker {
             }
             maybe_uninit_inner(value.ty)
                 .or_else(|| {
-                    mir_utils::pointee_ty(value.ty)
-                        .map(|pointee| maybe_uninit_inner(pointee).unwrap_or(pointee))
+                    mir_utils::pointee_ty(value.ty).map(|pointee| match pointee.kind_ref() {
+                        // Init already counts elements when the contract names
+                        // the element type. Recovering the container here
+                        // would multiply the count by its length twice.
+                        TyKind::Slice(elem) | TyKind::Array(elem, _) if *elem == ty => ty,
+                        _ => maybe_uninit_inner(pointee).unwrap_or(pointee),
+                    })
                 })
                 .or(Some(ty))
         });

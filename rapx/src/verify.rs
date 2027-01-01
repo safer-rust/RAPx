@@ -375,8 +375,8 @@ impl<'tcx> VerifyDriver<'tcx> {
                     budget,
                     &proofs,
                 );
-                let checked = verifier.verify_postconditions(&clauses, budget);
-                missing_exit |= checked.is_empty();
+                let (checked, uncovered) = verifier.verify_postconditions(&clauses, budget);
+                missing_exit |= uncovered != 0;
                 all_results.extend(checked);
                 limits.merge(verifier.limits());
                 limits.timed_out |= budget.expired();
@@ -885,6 +885,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 let mut limits = VerificationLimits::default();
                 let budget = TargetTimeBudget::new(self.config.target_timeout);
                 let proofs = LoopProofStatuses::default();
+                let mut uncovered = 0;
                 run_rounds(max_repeat, budget, |repeat| {
                     let verifier = FunctionVerifier::new(
                         self.tcx,
@@ -894,8 +895,11 @@ impl<'tcx> VerifyDriver<'tcx> {
                         budget,
                         &proofs,
                     );
+                    let (checked, missing) =
+                        budget.run(|| verifier.verify_postconditions(&clauses, budget));
+                    uncovered = missing;
+                    results.extend(checked);
                     limits.merge(verifier.limits());
-                    results.extend(budget.run(|| verifier.verify_postconditions(&clauses, budget)));
                     false
                 });
                 limits.timed_out |= budget.expired();
@@ -903,7 +907,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     self.tcx,
                     &self.tcx.def_path_str(item.def_id),
                     &results,
-                    verdict::Assessment::new(&results, limits, 0),
+                    verdict::Assessment::new(&results, limits, uncovered),
                     &mut summary,
                 );
             }

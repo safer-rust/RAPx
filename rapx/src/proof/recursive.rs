@@ -8,7 +8,7 @@ use crate::vm::{
     VmExecutor,
     recursive::{ReturnPath, Summary},
 };
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
@@ -89,6 +89,7 @@ struct VerifiedSummary {
     facts: Vec<Fact>,
     inputs: Vec<Int>,
     paths: Vec<ReturnPath>,
+    unique_result: OnceCell<bool>,
 }
 
 impl VerifiedSummary {
@@ -98,6 +99,23 @@ impl VerifiedSummary {
             .apply(&actuals)
             .as_int()
             .expect("integer summary")
+    }
+
+    // Complete MIR replay and strict descent establish existence on valid
+    // inputs. Check uniqueness using only the surviving inductive facts,
+    // without the function symbol whose congruence would make this vacuous.
+    fn determines_result(&self) -> bool {
+        *self.unique_result.get_or_init(|| {
+            let solver = Solver::new();
+            let left = Int::fresh_const("summary_left");
+            let right = Int::fresh_const("summary_right");
+            for fact in &self.facts {
+                solver.assert(fact.instantiate(&self.inputs, &left));
+                solver.assert(fact.instantiate(&self.inputs, &right));
+            }
+            solver.assert(left.ne(&right));
+            crate::solver::check_range_probe(&solver) == SatResult::Unsat
+        })
     }
 
     fn unfold(&self, args: &[Int], result: &Int, depth: usize, budget: &mut usize) -> Bool {
@@ -136,11 +154,19 @@ impl Summary for VerifiedSummary {
         self.function.arity()
     }
 
-    /// Restrict this application to finite executions. These constraints
-    /// can confirm a counterexample but must never be used to prove safety.
+    /// Only incomplete summaries need a bounded execution witness.
     fn witness(&self, args: &[Int], result: &Int) -> Option<Bool> {
         if args.len() != self.arity() || self.application(args) != *result {
             return None;
+        }
+        if self.determines_result() {
+            return Some(Bool::and(
+                &self
+                    .facts
+                    .iter()
+                    .map(|fact| fact.instantiate(args, result))
+                    .collect::<Vec<_>>(),
+            ));
         }
         let mut budget = crate::limit::PATH_LIMIT;
         Some(self.unfold(args, result, crate::limit::MAX_INLINE_DEPTH, &mut budget))
@@ -176,11 +202,17 @@ impl Summary for VerifiedSummary {
 
 /// A model of necessary postconditions may choose an impossible return value.
 /// Only use bounded replay to confirm a failing query.
-pub(crate) fn confirm_witness(solver: &Solver, summaries: &[Rc<dyn Summary>]) -> bool {
+pub(super) fn confirm_failure<'tcx>(
+    vm: &VmExecutor<'tcx>,
+    recheck: impl FnOnce(&VmExecutor<'tcx>) -> bool,
+) -> bool {
+    let summaries = vm.recursive_summaries();
     if summaries.is_empty() {
         return true;
     }
-    let Some(terms) = crate::solver::referenced_terms(solver) else {
+    let solver = Solver::new();
+    vm.assert_all(&solver);
+    let Some(terms) = crate::solver::referenced_terms(&solver) else {
         return false;
     };
     let mut witnesses = Vec::new();
@@ -206,11 +238,16 @@ pub(crate) fn confirm_witness(solver: &Solver, summaries: &[Rc<dyn Summary>]) ->
     if witnesses.is_empty() {
         return true;
     }
-    solver.push();
-    solver.assert(Bool::and(&witnesses));
-    let confirmed = crate::solver::check(solver) == SatResult::Sat;
-    solver.pop(1).expect("recursive witness scope was pushed");
-    confirmed
+    // Rule-based failures need a feasible path. A feasible path alone
+    // does not establish that the same property can still fail.
+    let condition = Bool::and(&witnesses);
+    solver.assert(&condition);
+    if crate::solver::check(&solver) != SatResult::Sat {
+        return false;
+    }
+    let mut replay = vm.clone();
+    replay.push_path_constraint(condition);
+    recheck(&replay)
 }
 
 fn candidates(arity: usize) -> Vec<Fact> {
@@ -269,6 +306,7 @@ pub(crate) fn infer(
             facts: proved,
             inputs: inputs.to_vec(),
             paths,
+            unique_result: OnceCell::new(),
         }) as Rc<dyn Summary>
     })
 }

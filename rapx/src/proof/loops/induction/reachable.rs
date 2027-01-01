@@ -346,9 +346,10 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             let Some(goals) = self.evidence.get(&header) else {
                 continue;
             };
-            if !goals
-                .iter()
-                .any(|(fact, e)| !e.proved() && fact.kind() != Some(PropertyKind::ValidNum))
+            if goals.values().any(|e| e.refuted())
+                || !goals
+                    .iter()
+                    .any(|(fact, e)| !e.proved() && fact.kind() != Some(PropertyKind::ValidNum))
             {
                 continue;
             }

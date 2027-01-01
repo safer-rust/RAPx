@@ -37,15 +37,11 @@ pub(crate) fn unsupported_reason(diagnostics: &Diagnostics) -> UnknownReason {
     }
 }
 
-/// The caller has asserted the violation. Numeric summaries require a
-/// separate witness check before a satisfiable model can refute a property.
-pub(super) fn check_violation(
-    solver: &Solver,
-    on_sat: impl FnOnce() -> CheckResult,
-) -> CheckResult {
+/// The caller has asserted the violation. SAT yields a candidate failure.
+pub(super) fn check_violation(solver: &Solver) -> CheckResult {
     match crate::solver::check(solver) {
         SatResult::Unsat => CheckResult::ProvedBySmt,
-        SatResult::Sat => on_sat(),
+        SatResult::Sat => CheckResult::Failed,
         SatResult::Unknown => CheckResult::Unknown(UnknownReason::from_solver(solver)),
     }
 }
@@ -55,7 +51,7 @@ pub(super) fn check_violation(
 pub(crate) fn check_negated(solver: &Solver, negated: &Bool) -> CheckResult {
     solver.push();
     solver.assert(negated);
-    let result = check_violation(solver, || CheckResult::Failed);
+    let result = check_violation(solver);
     solver.pop(1).expect("solver scope was pushed");
     result
 }

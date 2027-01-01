@@ -304,14 +304,16 @@ pub(crate) fn prove_with_return<'tcx>(
             .evidence
             .values()
             .any(|goals| goals.values().any(|goal| !goal.proved()))
-        && !verifier
+    {
+        // A joint proof replaces evidence for all headers. Keep existing
+        // refutations and retry only unrelated headers individually.
+        if !verifier
             .evidence
             .values()
             .any(|goals| goals.values().any(ClauseEvidence::refuted))
-    {
-        if let Some((proved, evidence)) = verifier
-            .prove_reachable_loop_invariants(annotations, export)
-            .or_else(|| verifier.attempt(|v| v.prove_nested_scalars(annotations)))
+            && let Some((proved, evidence)) = verifier
+                .prove_reachable_loop_invariants(annotations, export)
+                .or_else(|| verifier.attempt(|v| v.prove_nested_scalars(annotations)))
         {
             verifier.evidence.extend(evidence);
             statuses.extend(proved);
@@ -321,7 +323,11 @@ pub(crate) fn prove_with_return<'tcx>(
         let pending: Vec<_> = verifier
             .evidence
             .iter()
-            .filter(|(_, goals)| annotations.len() > 1 && goals.values().any(|goal| !goal.proved()))
+            .filter(|(_, goals)| {
+                annotations.len() > 1
+                    && !goals.values().any(ClauseEvidence::refuted)
+                    && goals.values().any(|goal| !goal.proved())
+            })
             .map(|(&header, _)| header)
             .collect();
         for header in pending {

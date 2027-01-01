@@ -496,7 +496,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         &self,
         clauses: &[EnsuresClause<'tcx>],
         budget: TargetTimeBudget,
-    ) -> Vec<PropertyCheckResult<'tcx>> {
+    ) -> (Vec<PropertyCheckResult<'tcx>>, usize) {
         let mut groups: Vec<(&[Property<'tcx>], Vec<Property<'tcx>>)> = Vec::new();
         for clause in clauses {
             match groups
@@ -508,6 +508,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             }
         }
         let mut results = Vec::new();
+        let mut uncovered = 0;
         for (premise, ensures) in groups {
             if budget.expired() {
                 break;
@@ -526,11 +527,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 false,
                 ExitKind::Postcondition,
                 budget,
-            ) {
+            ) && !checked.is_empty()
+            {
                 results.extend(checked);
+            } else {
+                uncovered += 1;
             }
         }
-        results
+        (results, uncovered)
     }
 
     /// Check exit properties together when they share the same eligible paths.
