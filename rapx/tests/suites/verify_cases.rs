@@ -65,7 +65,8 @@ fn linked_list_rawptr() {
     assert_not_contain(push, "Or | Proved (x2)");
     assert_eq!(push.matches("[unwind]").count(), 1);
     assert_not_contain(push, "loop induction");
-    assert_contain(push, "[hazard] Writable | Proved");
+    assert_contain(push, "Writable | Proved");
+    assert_not_contain(push, "[hazard] Writable");
     assert_not_contain(push, "[hazard] Alias");
     let from_vec = extract_block_after(&output, "function: LinkedList::<T>::from_vec");
     assert_contain(from_vec, "exhausted, accumulator moved to return");

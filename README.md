@@ -49,7 +49,7 @@ replaces whole terms. Failed and unknown formulas remain unabridged.
 
 ### Write permission
 
-RAPx generates `[hazard] Writable` for raw pointer writes and calls that
+RAPx checks the `Writable` precondition at raw pointer writes and calls that
 require write permission. It checks the pointer's recorded read-only flag
 and the byte ranges allowed by each enclosing shared borrow. Zero-byte
 writes pass. A known restriction takes precedence over an unresolved range.

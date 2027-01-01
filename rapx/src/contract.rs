@@ -55,18 +55,13 @@ impl MirBase for PlaceBase {
     }
 }
 
-/// Writable used the internal name WriteAccess in safety-tags 0.12.3.
-pub(crate) const WRITABLE: PropertyKind = PropertyKind::WriteAccess;
-
-/// Direct stores and call effects share the same write-permission obligation.
+/// Require write permission at the store or call checkpoint.
 pub(crate) fn writable<'tcx>(
     target: PropertyArg<'tcx>,
     count: Option<PropertyArg<'tcx>>,
 ) -> Property<'tcx> {
     let args = std::iter::once(target).chain(count).collect();
-    let mut property = Property::new_atom(WRITABLE, args);
-    property.set_contract_kind(ContractKind::Hazard);
-    property
+    Property::new_atom(PropertyKind::Writable, args)
 }
 
 /// The checkpoint and its induction proof must agree on the accessed range.

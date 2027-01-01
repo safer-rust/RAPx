@@ -3,7 +3,7 @@
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
-use crate::contract::{Property, PropertyArg};
+use crate::contract::Property;
 use crate::def_ids::type_ids;
 use crate::proof::alias::{VmAliasResult, check_alias_vm};
 use crate::proof::result::{CheckResult, UnknownReason};
@@ -17,7 +17,7 @@ use rustc_middle::{
 };
 
 use safety_tags::ownership::{Origin, Ownership, Storage};
-use safety_tags::spec::{Owning, PtrFrom};
+use safety_tags::spec::{Owning, PtrFrom, WritableArgs};
 
 use super::PropertyChecker;
 
@@ -29,29 +29,32 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(value) = self.target_value(vm_state, query, property) else {
+        let Some(args) = WritableArgs::from_property(property) else {
+            return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
+        };
+        let Some(value) = args
+            .p
+            .expr()
+            .and_then(|expr| vm_state.callsite_contract_target_expr(&query.args, expr))
+        else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        let (ty, count) = match property.args() {
-            [_, PropertyArg::Ty(ty), rest @ ..] => {
-                (Some(vm_state.instantiate_callsite_ty(query, *ty)), rest)
-            }
-            [_, rest @ ..] => (None, rest),
-            _ => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
-        };
-        let count = match count {
-            [] => None,
-            [arg] => {
-                let Some(n) = self.resolve_arg_term(vm_state, query, arg) else {
+        let ty = args.t.map(|ty| vm_state.instantiate_callsite_ty(query, ty));
+        let count = match args.n {
+            Some(expr) => {
+                let Some(n) = self.resolve_operand_term(vm_state, query, expr) else {
                     return CheckResult::Unknown(UnknownReason::Unimplemented);
                 };
-                Some(n)
+                n
             }
-            _ => return CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+            None => vm_state.int(args.n_default),
         };
-        CheckResult::from_evidence(
-            vm_state.permits_write_as(&value, ty, count.as_ref(), query.caller),
-        )
+        CheckResult::from_evidence(vm_state.permits_write_as(
+            &value,
+            ty,
+            Some(&count),
+            query.caller,
+        ))
     }
 
     /// Prove that a raw pointer came from an owner of the declared type on this path.

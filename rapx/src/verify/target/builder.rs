@@ -152,8 +152,8 @@ fn unchecked_binop_requirement<'tcx>(tcx: TyCtxt<'tcx>, op: BinOp, ty: Ty<'tcx>)
     )
 }
 
-/// Derive call-site hazards without granting them as entry assumptions.
-fn call_hazards<'tcx>(
+/// Attach inferred write preconditions and alias hazards only to the call checkpoint.
+fn implicit_call_checks<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
     callee: DefId,
@@ -407,7 +407,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
                         TerminatorKind::Call { func, args, .. }
                         | TerminatorKind::TailCall { func, args, .. },
                         Some(callee),
-                    ) => call_hazards(self.tcx, def_id, callee, func, args.len(), requires),
+                    ) => implicit_call_checks(self.tcx, def_id, callee, func, args.len(), requires),
                     _ => Vec::new(),
                 },
             };

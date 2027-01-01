@@ -464,9 +464,10 @@ fn alias_reference_views() {
 fn alias_unsound_23() {
     let output = run_with_args("verify_units/alias/alias_unsound_23", CMD_VERIFY_TARGETED);
     let cell = extract_block_after(&output, "function: sound_write_through_unsafe_cell");
-    assert_contain(cell, "[hazard] Writable | Proved");
+    assert_not_contain(&output, "[hazard] Writable");
+    assert_contain(cell, "Writable | Proved");
     let shared = extract_block_after(&output, "function: unsound_direct_write_through_shared");
-    assert_contain(shared, "[hazard] Writable | Failed");
+    assert_contain(shared, "Writable | Failed");
     assert_function_result(&output, "sound_write_through_mut", "SOUND");
     assert_function_result(&output, "sound_write_through_unsafe_cell", "SOUND");
     assert_function_result(&output, "sound_write_through_cell", "SOUND");
@@ -490,15 +491,15 @@ fn alias_unsound_23() {
     ] {
         let block = extract_block_after(&output, &format!("function: {name}"));
         assert_contain(block, &format!("[hazard] Alias | {result}"));
-        assert_not_contain(block, "[hazard] Writable");
+        assert_not_contain(block, "Writable |");
     }
-    for (name, hazard) in [
-        ("unchecked_view_from_shared", "Alias"),
+    for (name, obligation) in [
+        ("unchecked_view_from_shared", "[hazard] Alias"),
         ("write_other_through_shared", "Writable"),
     ] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
-        assert_contain(block, &format!("[hazard] {hazard} | Failed"));
-        assert_not_contain(block, "[hazard] Writable | Proved");
+        assert_contain(block, &format!("{obligation} | Failed"));
+        assert_not_contain(block, "Writable | Proved");
     }
 }

@@ -59,7 +59,7 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
         Uninit => PropertyChecker::check_uninit,
         Typed => PropertyChecker::check_typed,
         Alias => PropertyChecker::check_alias,
-        crate::contract::WRITABLE => PropertyChecker::check_writable,
+        Writable => PropertyChecker::check_writable,
         Owning => PropertyChecker::check_owning,
         PtrFrom => PropertyChecker::check_ptr_from,
         Alive => PropertyChecker::check_alive,

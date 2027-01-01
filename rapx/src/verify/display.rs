@@ -693,8 +693,6 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
                 (Some(_), _) | (_, None) => detailed(),
                 (_, Some(_)) if ambiguous => detailed(),
                 (_, Some(PropertyKind::LoopEntryRangeEq)) => "mem equality".to_string(),
-                // The 0.12.3 catalog still calls this kind WriteAccess.
-                (_, Some(crate::contract::WRITABLE)) => "Writable".to_string(),
                 (_, Some(PropertyKind::NonOverlapPrefix)) => "NonOverlap".to_string(),
                 (_, Some(kind)) => format!("{kind:?}"),
             };
