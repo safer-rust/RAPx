@@ -4,19 +4,15 @@
 //! or replace it with a fresh allocation, and may install fresh links in old
 //! nodes. No pointer from the input payload may become an endpoint.
 
-use super::{
-    LoopVerifier, entry_paths_to,
-    pointer::{is_some_payload, link_payload_field, option_edges},
-    reentered_from_outside,
-};
+use super::{LoopVerifier, entry_paths_to, pointer::link_payload_field, reentered_from_outside};
 use crate::{
     analysis::{
-        dataflow::mir_effects::{OwnedVecIteratorCall, owned_vec_iterator_call},
+        dataflow::mir_effects::{OwnedIteratorCall, owned_iterator_call},
         path::graph::PathGraph,
     },
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
     contract::{ContractExpr, PlaceBase, Property, PropertyArg, PropertyKind, RelOp},
-    def_ids::{other_api, type_ids},
+    def_ids::other_api,
     proof::result::CheckResult,
     proof::segment::insert::append_effect,
     util::mir_utils,
@@ -65,16 +61,32 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
         else {
             return None;
         };
-        if owned_vec_iterator_call(tcx, body, func, args)? != OwnedVecIteratorCall::Next
+        if owned_iterator_call(tcx, body, func, args)? != OwnedIteratorCall::Next
             || reentered_from_outside(self.graph, header)
         {
             return None;
         }
         let paths = self.iteration_paths(header, &[], None)?;
-        let [path] = paths.as_slice() else {
-            return None;
-        };
-        let (iter, receiver, call, writes) = builder_step(tcx, header, body, path)?;
+        // Every backedge must advance the same iterator and apply the same
+        // method instance to the same accumulator. A snapshot must hold on
+        // all paths, while a write on any path invalidates a stable bound.
+        let mut steps = paths
+            .iter()
+            .map(|path| builder_step(tcx, header, body, path));
+        let (iter, receiver, call, mut writes) = steps.next()??;
+        for step in steps {
+            let (source, dest, method, effects) = step?;
+            if source != iter
+                || dest != receiver
+                || method.const_fn_def()? != call.const_fn_def()?
+            {
+                return None;
+            }
+            writes.locals.extend(effects.locals);
+            writes
+                .snapshots
+                .retain(|local, field| effects.snapshots.get(local) == Some(field));
+        }
         let ty = body.local_decls[receiver].ty;
         let TyKind::Adt(adt, args) = ty.kind() else {
             return None;
@@ -300,7 +312,7 @@ fn identity_call<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<DefId>
 }
 
 /// The only live objects at the header are the result of a nullary
-/// constructor and the input Vec's owning iterator. Track their origins
+/// constructor and the input's owning iterator. Track their origins
 /// through moves and reject intervening writes, calls or alternative paths.
 fn builder_init<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -331,7 +343,9 @@ fn builder_init<'tcx>(
                     match &a.1 {
                         Rvalue::Use(Operand::Constant(_), ..)
                             if body.local_decls[dst].ty.is_bool() => {}
-                        Rvalue::Use(Operand::Move(p), ..) if p.as_local() == Some(source) => {
+                        Rvalue::Use(Operand::Move(p) | Operand::Copy(p), ..)
+                            if p.as_local() == Some(source) =>
+                        {
                             source = dst
                         }
                         _ => return None,
@@ -360,8 +374,8 @@ fn builder_init<'tcx>(
                     init = Some(id);
                 } else if !converted
                     && dst != receiver
-                    && owned_vec_iterator_call(tcx, body, func, args)
-                        == Some(OwnedVecIteratorCall::IntoIter)
+                    && owned_iterator_call(tcx, body, func, args)
+                        == Some(OwnedIteratorCall::IntoIter)
                     && args[0].node.place()?.as_local() == Some(source)
                 {
                     source = dst;
@@ -391,7 +405,7 @@ fn builder_step<'a, 'tcx>(
     let mut next_result = None;
     let mut tag = None;
     let mut some = false;
-    let mut item = None;
+    let mut items = FxHashSet::default();
     let mut iterator = None;
     let mut call: Option<(Local, &Operand<'tcx>)> = None;
     for edge in path.windows(2) {
@@ -439,15 +453,22 @@ fn builder_step<'a, 'tcx>(
                     };
                     snapshots.insert(dst, field);
                 }
-                Rvalue::Use(op, ..) if item.is_some() && op.place()?.as_local() == item => {
-                    item = Some(dst)
+                Rvalue::Use(op, ..)
+                    if op
+                        .place()
+                        .and_then(|p| p.as_local())
+                        .is_some_and(|src| items.contains(&src)) =>
+                {
+                    items.insert(dst);
                 }
                 Rvalue::Use(op, ..) if some => {
                     let p = op.place()?;
-                    if Some(p.local) != next_result || !is_some_payload(tcx, &p) {
+                    if Some(p.local) != next_result
+                        || !mir_utils::is_some_payload(tcx, &p.projection)
+                    {
                         return None;
                     }
-                    item = Some(dst);
+                    items.insert(dst);
                 }
                 _ => return None,
             }
@@ -456,10 +477,13 @@ fn builder_step<'a, 'tcx>(
             TerminatorKind::Goto { .. } => {}
             TerminatorKind::SwitchInt { discr, targets, .. }
                 if Some(discr.place()?.as_local()?) == tag
-                    && option_edges(tcx, targets)?.0 == next =>
+                    && mir_utils::option_edges(tcx, targets)?.0 == next =>
             {
                 some = true
             }
+            // A branch on the yielded scalar does not change either object.
+            TerminatorKind::SwitchInt { discr, .. }
+                if some && items.contains(&discr.place()?.as_local()?) => {}
             TerminatorKind::Call {
                 func,
                 args,
@@ -477,7 +501,7 @@ fn builder_step<'a, 'tcx>(
                     next_result = Some(dest);
                 } else if some
                     && args.len() == 2
-                    && Some(args[1].node.place()?.as_local()?) == item
+                    && items.contains(&args[1].node.place()?.as_local()?)
                     && body.local_decls[dest].ty.is_unit()
                     && call.is_none()
                 {
@@ -512,7 +536,7 @@ fn builder_step<'a, 'tcx>(
 }
 
 /// Transport the accumulator facts through the exhausted iterator's None edge.
-/// An empty global Vec iterator drops no elements and frees only its buffer.
+/// The checked owning iterator has no remaining elements to drop.
 /// The accumulator is created independently of the iterator storage.
 pub(crate) fn direct_return<'tcx>(
     graph: &PathGraph<'tcx>,
@@ -527,12 +551,6 @@ pub(crate) fn direct_return<'tcx>(
         receiver,
     } = proof;
     let body = graph.cfg.body();
-    let TyKind::Adt(_, args) = body.local_decls[iter].ty.kind() else {
-        return None;
-    };
-    if !type_ids::is_global_allocator(graph.tcx(), args.types().nth(1)?) {
-        return None;
-    }
     // builder_step already checked the borrow, next call and Some backedge.
     let TerminatorKind::Call {
         target: Some(branch),
@@ -554,7 +572,7 @@ pub(crate) fn direct_return<'tcx>(
     }) {
         return None;
     }
-    let (_, mut block) = option_edges(graph.tcx(), targets)?;
+    let (_, mut block) = mir_utils::option_edges(graph.tcx(), targets)?;
     let mut previous = *branch;
     let mut dropped = false;
     let mut moved = false;

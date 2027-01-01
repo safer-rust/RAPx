@@ -39,10 +39,21 @@ unsound_tests_multi! {
         "unsound_branch_may_select_null" => "Allocated",
         "unsound_adjacent_stack_objects_do_not_merge" => "Allocated",
     ],
-    allocated_unsound_13: "verify_units/allocated/allocated_unsound_13" => [
-        "unsound_chunks_one_too_many" => "ValidPtr",
-        "unsound_chunks_start_late" => "ValidPtr",
-    ],
+}
+
+#[test]
+fn allocated_unsound_13() {
+    let output = run_with_args(
+        "verify_units/allocated/allocated_unsound_13",
+        CMD_VERIFY_TARGETED,
+    );
+    assert_unproved_exclusive(&output, "unsound_chunks_one_too_many", &["ValidPtr"]);
+    // An empty slice can start at the last aligned u32 address.
+    // Advancing one element then wraps to null, even for a zero-length view.
+    let name = "unsound_chunks_start_late";
+    assert_unproved_exclusive(&output, name, &["ValidPtr", "NonNull"]);
+    let block = extract_block_after(&output, &format!("function: {name}"));
+    assert_contain(block, "NonNull | Failed");
 }
 
 unsound_weak_tests! {

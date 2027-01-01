@@ -201,6 +201,17 @@ impl<'tcx> VerifyDriver<'tcx> {
             })
         };
 
+        // Checkpoint rounds cannot derive a missing array induction proof.
+        // Only loop-free targets can forward a callee's array result.
+        if exits == ExitVerification::DeferredToConcreteLengths
+            && !target.loop_annotations.is_empty()
+            && proofs
+                .values()
+                .all(|proof| proof.reference_array_return.is_none())
+        {
+            return FunctionResults::default();
+        }
+
         let mut limits = VerificationLimits {
             timed_out: budget.expired(),
             ..VerificationLimits::default()
@@ -480,7 +491,7 @@ impl<'tcx> VerifyDriver<'tcx> {
         }
         let mut tried_generic = false;
         let mut attempts = attempts.into_iter();
-        while let Some(FunctionAttempt { target, kind }) = attempts.next() {
+        'attempts: while let Some(FunctionAttempt { target, kind }) = attempts.next() {
             let budget = TargetTimeBudget::new(self.config.target_timeout);
             let mut proved = false;
             let contract_first = matches!(kind, FunctionAttemptKind::ContractFirst);
@@ -642,10 +653,21 @@ impl<'tcx> VerifyDriver<'tcx> {
                             self.config.target_timeout
                         );
                     }
+                    // A concrete failure fixes the verdict. Keep explicit
+                    // length sweeps exhaustive and speculative failures local.
+                    let counterexample = self.config.array_length_limit.is_none()
+                        && matches!(kind, FunctionAttemptKind::ArrayLength { .. })
+                        && verdict
+                            .results
+                            .iter()
+                            .any(|row| row.required_soundness() == Some(report::Soundness::Failed));
                     entry.results.extend(verdict.results);
                     entry.missing_attempts += verdict.missing_attempts;
                     entry.no_normal_return |= verdict.no_normal_return;
                     entry.limits.merge(verdict.limits);
+                    if counterexample {
+                        break 'attempts;
+                    }
                     if entry.limits.timed_out {
                         break;
                     }

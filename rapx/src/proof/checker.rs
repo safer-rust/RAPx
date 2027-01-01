@@ -127,14 +127,7 @@ impl PropertyChecker {
         if result.is_proved() {
             return result;
         }
-        let reachable = if let Some(result) = cache.reachability.get() {
-            result
-        } else {
-            let reachability = z3::Solver::new();
-            vm_state.assert_path_constraints(&reachability);
-            cache.reachability(&reachability)
-        };
-        if reachable == z3::SatResult::Unsat {
+        if cache.is_unreachable(vm_state) {
             CheckResult::ProvedBySmt
         } else if result == CheckResult::Failed
             && let Some(method) = vm_state.diagnostics().abstract_trait_call

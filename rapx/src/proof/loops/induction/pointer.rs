@@ -834,21 +834,6 @@ pub(super) fn is_link_fact<'tcx>(fact: &Property<'tcx>, node: Ty<'tcx>) -> bool 
     }
 }
 
-pub(super) fn option_edges(
-    tcx: TyCtxt<'_>,
-    targets: &rustc_middle::mir::SwitchTargets,
-) -> Option<(BasicBlock, BasicBlock)> {
-    let (adt, some, none) = lang_api::option_variants(tcx)?;
-    let edge = |variant| targets.target_for_value(adt.discriminant_for_variant(tcx, variant).val);
-    let edges = (edge(some), edge(none));
-    (edges.0 != edges.1).then_some(edges)
-}
-
-pub(super) fn is_some_payload(tcx: TyCtxt<'_>, place: &Place<'_>) -> bool {
-    matches!(&place.projection[..], [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
-        if Some(*v) == lang_api::option_variants(tcx).map(|(_, some,_)| some) && i.as_usize() == 0)
-}
-
 fn some_payload(tcx: TyCtxt<'_>, projections: &[ContractProjection]) -> bool {
     matches!(projections, [ContractProjection::Downcast {variant_index,field_index:0,..}]
         if Some(*variant_index) == lang_api::option_variants(tcx).map(|(_, some,_)| some.as_usize()))
@@ -880,7 +865,7 @@ fn cursor_view_slot(
     };
     let some = BasicBlock::from_usize(*branch);
     let tag = discr.place()?.as_local()?;
-    if option_edges(graph.tcx(), targets)?.0 != some || exposed.contains(&tag) {
+    if mir_utils::option_edges(graph.tcx(), targets)?.0 != some || exposed.contains(&tag) {
         return None;
     }
     let [tag_stmt] = header.statements.as_slice() else {
@@ -924,7 +909,7 @@ fn cursor_view_slot(
     };
     if slot.as_usize() <= body.arg_count
         || payload.local != root
-        || !is_some_payload(graph.tcx(), payload)
+        || !mir_utils::is_some_payload(graph.tcx(), &payload.projection)
         || borrow.0.as_local() != Some(tmp)
         || !matches!(&borrow.1, Rvalue::Ref(_, BorrowKind::Shared, p) if p.as_local() == Some(slot))
     {

@@ -217,13 +217,14 @@ pub(crate) fn exec_assign<'tcx>(
     }
     // Reading the pointee can leave alternatives, which all perform the assignment.
     state.for_each_alternative(|state| {
-        // The invariants of a borrowed struct (`ValidNum(len <= CAPACITY)` on
-        // `&LeafNode`) resolve their field places through the new reference, so
-        // they are assumed once it is stored.
-        let borrows_known_place = place.projection.is_empty()
-            && matches!(rvalue, Rvalue::Ref(_, _, source) if state.address_of_place(source).is_some());
+        // Borrowing a whole local preserves its current facts. Reasserting
+        // its declared invariants could hide writes and fork every disjunction.
+        // A projection may expose a pointee for the first time.
+        let borrows_projection = place.projection.is_empty()
+            && matches!(rvalue, Rvalue::Ref(_, _, source)
+                if !source.projection.is_empty() && state.address_of_place(source).is_some());
         assign_rvalue(state, place, rvalue);
-        if borrows_known_place {
+        if borrows_projection {
             let ty = state.frame_body().local_decls[place.local].ty;
             state.assert_pointee_struct_invariants(ty, place.local);
         }

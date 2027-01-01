@@ -134,8 +134,8 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
 
         let header = target.header.as_usize();
         let entries = self.entry_paths(target.header)?;
-        let (_, _, _, dispatch) = array::call(body, target.header)?;
-        let (_, args, _, _) = array::call(body, proof.write)?;
+        let (_, _, _, dispatch) = call(body, target.header)?;
+        let (_, args, _, _) = call(body, proof.write)?;
         let [_, value] = args else { return None };
         let write = proof.write.as_usize();
         let mut prefixes = FxHashSet::default();
@@ -527,7 +527,7 @@ fn initialized_array_return_block(
 ) -> Option<BasicBlock> {
     let body = graph.cfg.body();
     let tcx = graph.tcx();
-    let (_, _, mut carrier, mut block) = array::call(body, checkpoint)?;
+    let (_, _, mut carrier, mut block) = call(body, checkpoint)?;
     if body.basic_blocks.predecessors()[block].as_slice() != [checkpoint] {
         return None;
     }

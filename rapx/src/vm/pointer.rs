@@ -434,7 +434,25 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
-    /// Apply pointer arithmetic with an element or byte stride and preserve provenance.
+    // Provenance alone does not rule out a wrapped address of zero.
+    pub(crate) fn known_non_null(&self, value: &VmValue<'tcx>) -> bool {
+        value.facts.non_null
+            || value.provenance.as_ref().is_some_and(|prov| {
+                prov.offset.as_u64() == Some(0) && !self.alloc(prov.alloc_id).is_raw_storage()
+            })
+    }
+
+    pub(crate) fn apply_wrapping_offset(
+        &mut self,
+        dest: Local,
+        base: &VmValue<'tcx>,
+        offset: &VmValue<'tcx>,
+    ) {
+        let stride = mir_utils::pointee_ty(base.ty).and_then(|ty| self.known_size_of_ty(ty));
+        self.pointer_offset(dest, base, offset, stride, true);
+    }
+
+    /// In-bounds pointer arithmetic with an element or byte stride.
     pub(crate) fn apply_pointer_add(
         &mut self,
         dest: Local,
@@ -442,13 +460,24 @@ impl<'tcx> VmExecutor<'tcx> {
         offset: &VmValue<'tcx>,
         stride: Option<u64>,
     ) {
+        self.pointer_offset(dest, base, offset, stride, false);
+    }
+
+    fn pointer_offset(
+        &mut self,
+        dest: Local,
+        base: &VmValue<'tcx>,
+        offset: &VmValue<'tcx>,
+        stride: Option<u64>,
+        wrapping: bool,
+    ) {
         // `sub` lowers `intrinsics::unchecked_sub(0, n)` to a unary negation `-n`
         // (`eval_binary_op` folds `0 - x` to `-x`).  Recover the positive count
         // and model the result as `base - count*stride` (a negated product) so a
         // later `+ count*stride` in `Allocated`'s byte-coverage query cancels
         // linearly, instead of `base + (-count)*stride` whose `(-count)*stride`
         // product Z3's nonlinear solver cannot factor out.
-        let (offset_term, subtract) = if offset.z3_term.num_children() == 1
+        let (offset_term, subtract) = if offset.z3_term.decl().kind() == z3::DeclKind::Uminus
             && let Some(positive) = offset.z3_term.nth_child(0).and_then(|c| c.as_int())
         {
             (positive, true)
@@ -471,7 +500,35 @@ impl<'tcx> VmExecutor<'tcx> {
         } else {
             safety_tags::formula::element_address(self, &base.z3_term, &offset_term, &stride_term)
         };
-        let element_offset = if stride == Some(1) {
+        // A wrapping offset keeps the allocation identity but can leave
+        // its range. Keep the displacement consistent with the machine address.
+        // A displacement proved inside the allocation (including one past)
+        // cannot wrap. Keep its element index for subsequent bounds checks.
+        let wraps = wrapping
+            && adjusted_offset.simplify().as_u64() != Some(0)
+            && !base.provenance.as_ref().is_some_and(|prov| {
+                let alloc = self.alloc(prov.alloc_id);
+                let end = combine(&prov.offset, &adjusted_offset);
+                !alloc.is_raw_storage()
+                    && alloc
+                        .known_extent()
+                        .is_some_and(|size| self.path_implies(&(end.ge(0) & end.le(size))))
+            });
+        let new_term = if wraps {
+            let address = self
+                .integer_layout(self.tcx.types.usize)
+                .expect("supported pointer width");
+            // Preserve the input address domain through modular arithmetic,
+            // including a later offset that returns to the original pointer.
+            self.push_path_constraint(address.in_range(&base.z3_term));
+            if self.known_non_null(base) {
+                self.push_path_constraint(base.z3_term.ne(0));
+            }
+            address.wrap(&new_term).simplify()
+        } else {
+            new_term
+        };
+        let element_offset = if wraps || stride == Some(1) {
             None
         } else {
             match base.provenance.as_ref().and_then(|p| match &p.offset_kind {
@@ -507,7 +564,11 @@ impl<'tcx> VmExecutor<'tcx> {
         };
         let adjusted_provenance = base.provenance.as_ref().map(|prov| Provenance {
             alloc_id: prov.alloc_id,
-            offset: combine(&prov.offset, &adjusted_offset),
+            offset: if wraps {
+                (&new_term - &self.alloc(prov.alloc_id).base).simplify()
+            } else {
+                combine(&prov.offset, &adjusted_offset)
+            },
             offset_kind,
         });
         let align_n = self.compute_pointer_add_align(base, offset, &stride_term);
@@ -516,7 +577,7 @@ impl<'tcx> VmExecutor<'tcx> {
             ty: self.frame_body().local_decls[dest].ty,
             provenance: adjusted_provenance,
             facts: ValueFacts {
-                non_null: base.facts.non_null,
+                non_null: !wraps && self.known_non_null(base),
                 read_only: base.facts.read_only,
                 interior_mutability_scopes: base.facts.interior_mutability_scopes.clone(),
                 dangling: base.facts.dangling,

@@ -274,19 +274,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 offset_arg,
             } => {
                 if let (Some(base), Some(offset)) = (args.get(*base_arg), args.get(*offset_arg)) {
-                    let stride = mir_utils::pointee_ty(base.ty).and_then(|pointee| {
-                        let (_, size) = mir_utils::type_layout(
-                            self.tcx,
-                            self.path_state.current_frame.current_def_id,
-                            pointee,
-                        )?;
-                        if size == 0 && mir_utils::ty_has_type_param(pointee) {
-                            None
-                        } else {
-                            Some(size)
-                        }
-                    });
-                    self.apply_pointer_add(dest, base, offset, stride);
+                    self.apply_wrapping_offset(dest, base, offset);
                 }
             }
             CallEffect::ReturnPtrOffsetFrom { ptr_arg, base_arg } => {

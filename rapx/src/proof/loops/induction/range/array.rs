@@ -126,29 +126,17 @@ pub(super) fn prove<'tcx>(
         ],
     );
 
-    let (_, _, item, dispatch) = call(body, header)?;
-    let TyKind::Adt(option, _) = body.local_decls[item].ty.kind() else {
-        return None;
-    };
-    if !crate::def_ids::diagnostic_api::is_option(tcx, option.did()) {
-        return None;
-    }
-    let dispatch_data = &body.basic_blocks[dispatch];
-    let TerminatorKind::SwitchInt { discr, targets } = &dispatch_data.rapx_terminator().kind else {
-        return None;
-    };
-    let discr = discr.place()?.as_local()?;
-    let (discr_loc, Rvalue::Discriminant(source)) = assignment(body, discr)? else {
-        return None;
-    };
-    if discr_loc.block != dispatch || source.as_local() != Some(item) {
-        return None;
-    }
-    let none = targets.target_for_value(0);
-    let some = targets.target_for_value(1);
+    let IteratorDispatch {
+        item,
+        tag: discr,
+        tag_at: discr_loc,
+        some,
+        none,
+        ..
+    } = iterator_dispatch(graph, header)?;
+    let dispatch = discr_loc.block;
     let region = LoopRegion::new(graph, header)?;
-    if none == some
-        || region.blocks.contains(&none.as_usize())
+    if region.blocks.contains(&none.as_usize())
         || !region.blocks.contains(&some.as_usize())
         || !region.blocks.iter().all(|&block| {
             graph.cfg_block(block).next.iter().all(|next| {
@@ -372,13 +360,13 @@ fn trace_write<'tcx>(
             (&operands.0, &operands.1, loc)
         } else {
             let (add, args) = defining_call(body, access)?;
-            let [base, index] = args else { return None };
+            let (base, index) = offset_operands(tcx, body, args)?;
             if !address_operation(tcx, call(body, add)?.0, AddressOperation::Offset, 4)
                 || !returns_before(body, add, write_at)
             {
                 return None;
             }
-            (&base.node, &index.node, terminator(body, add))
+            (base, index, terminator(body, add))
         };
     uses.locals.insert(access);
     uses.locations.insert(offset_at);
@@ -405,10 +393,9 @@ fn trace_write<'tcx>(
                 index = source.local;
                 use_at = loc;
             }
-            [
-                ProjectionElem::Downcast(_, variant),
-                ProjectionElem::Field(field, _),
-            ] if source.local == item && variant.as_usize() == 1 && field.as_usize() == 0 => break,
+            projection if source.local == item && mir_utils::is_some_payload(tcx, projection) => {
+                break;
+            }
             _ => return None,
         }
     }
@@ -494,6 +481,22 @@ enum AddressValue {
     Offset,
 }
 
+// The pointer and its element count can appear in either argument order.
+fn offset_operands<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    args: Args<'a, 'tcx>,
+) -> Option<(&'a Operand<'tcx>, &'a Operand<'tcx>)> {
+    let [a, b] = args else { return None };
+    let (base, count) = if a.node.ty(body, tcx).is_raw_ptr() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (base.node.ty(body, tcx).is_raw_ptr() && count.node.ty(body, tcx).is_integral())
+        .then_some((&base.node, &count.node))
+}
+
 /// Prove that a straight-line helper implements an address operation. Calls
 /// must themselves implement a known address operation, with matching stride.
 fn address_operation(tcx: TyCtxt<'_>, callee: DefId, op: AddressOperation, depth: usize) -> bool {
@@ -511,33 +514,31 @@ fn address_operation(tcx: TyCtxt<'_>, callee: DefId, op: AddressOperation, depth
         return false;
     }
     let body = tcx.optimized_mir(callee);
-    let Some(base) = body.args_iter().next() else {
-        return false;
-    };
-    let base_ty = body.local_decls[base].ty;
-    let count = Local::from_usize(2);
-    let signature_matches = match op {
-        AddressOperation::Offset => {
-            body.arg_count == 2
-                && base_ty.is_raw_ptr()
-                && base_ty == body.return_ty()
-                && body.local_decls[count].ty.is_usize()
-        }
-        AddressOperation::Cast => body.arg_count == 1 && base_ty.is_raw_ptr(),
-        AddressOperation::Storage => {
-            body.arg_count == 1 && matches!(base_ty.kind_ref(), TyKind::Ref(_, _, Mutability::Mut))
-        }
-    };
-    if !signature_matches || !body.return_ty().is_raw_ptr() {
+    if !body.return_ty().is_raw_ptr() {
         return false;
     }
     use crate::compat::FxHashMap;
     use rustc_middle::mir::{BinOp, CastKind, RETURN_PLACE, START_BLOCK};
     let mut values = FxHashMap::default();
-    values.insert(base, AddressValue::Base);
-    if op == AddressOperation::Offset {
-        values.insert(count, AddressValue::Count);
+    for arg in body.args_iter() {
+        let ty = body.local_decls[arg].ty;
+        let role = match op {
+            AddressOperation::Offset if ty.is_usize() => AddressValue::Count,
+            AddressOperation::Offset if ty == body.return_ty() => AddressValue::Base,
+            AddressOperation::Cast if ty.is_raw_ptr() => AddressValue::Base,
+            AddressOperation::Storage
+                if matches!(ty.kind_ref(), TyKind::Ref(_, _, Mutability::Mut)) =>
+            {
+                AddressValue::Base
+            }
+            _ => return false,
+        };
+        if values.values().any(|other| *other == role) {
+            return false;
+        }
+        values.insert(arg, role);
     }
+    let base_ty = body.return_ty();
     let operand = |values: &FxHashMap<Local, AddressValue>, op: &Operand<'_>| {
         values.get(&op.place()?.as_local()?).copied()
     };
@@ -620,20 +621,16 @@ fn address_operation(tcx: TyCtxt<'_>, callee: DefId, op: AddressOperation, depth
                     return false;
                 };
                 let result = match &args[..] {
-                    [source, count]
-                        if op == AddressOperation::Offset
-                            && source.node.ty(body, tcx) == base_ty
-                            && count.node.ty(body, tcx).is_usize()
-                            && operand(&values, &source.node) == Some(AddressValue::Base)
-                            && operand(&values, &count.node) == Some(AddressValue::Count)
-                            && address_operation(
-                                tcx,
-                                callee,
-                                AddressOperation::Offset,
-                                depth - 1,
-                            ) =>
-                    {
-                        Some(AddressValue::Offset)
+                    [_, _] if op == AddressOperation::Offset => {
+                        let Some((source, count)) = offset_operands(tcx, body, args) else {
+                            return false;
+                        };
+                        (source.ty(body, tcx) == base_ty
+                            && count.ty(body, tcx).is_usize()
+                            && operand(&values, source) == Some(AddressValue::Base)
+                            && operand(&values, count) == Some(AddressValue::Count)
+                            && address_operation(tcx, callee, AddressOperation::Offset, depth - 1))
+                        .then_some(AddressValue::Offset)
                     }
                     [source] => {
                         let nested = if source.node.ty(body, tcx).is_ref() {
@@ -674,30 +671,6 @@ pub(super) fn trace_copies(
         uses.locations.insert(loc);
     }
     Some((local, use_at))
-}
-
-type Args<'a, 'tcx> = &'a [crate::compat::Spanned<Operand<'tcx>>];
-
-pub(super) fn call<'a, 'tcx>(
-    body: &'a Body<'tcx>,
-    block: BasicBlock,
-) -> Option<(DefId, Args<'a, 'tcx>, Local, BasicBlock)> {
-    let TerminatorKind::Call {
-        func,
-        args,
-        destination,
-        target: Some(target),
-        ..
-    } = &body.basic_blocks[block].rapx_terminator().kind
-    else {
-        return None;
-    };
-    Some((
-        func.const_fn_def()?.0,
-        args,
-        destination.as_local()?,
-        *target,
-    ))
 }
 
 pub(super) fn defining_call<'a, 'tcx>(

@@ -322,21 +322,7 @@ pub(crate) fn eval_binary_op<'tcx>(
     // with the same stride/provenance/align precision as pointer addition
     // effect, so inlined pointer arithmetic keeps `ValidPtr`/`Align` dischargeable.
     if op == BinOp::Offset {
-        // Use the base pointer's pointee type. Its allocation may contain a
-        // different type after a pointer cast, so that type cannot supply the stride.
-        let pointee = mir_utils::pointee_ty(lhs.ty);
-        let stride = pointee.and_then(|p| {
-            let (_, s) = mir_utils::type_layout(
-                state.tcx,
-                state.path_state.current_frame.current_def_id,
-                p,
-            )?;
-            if s == 0 && mir_utils::ty_has_type_param(p) {
-                None
-            } else {
-                Some(s)
-            }
-        });
+        let stride = mir_utils::pointee_ty(lhs.ty).and_then(|ty| state.known_size_of_ty(ty));
         state.apply_pointer_add(dest_place.local, &lhs, &rhs, stride);
         return state
             .local_value(dest_place.local)

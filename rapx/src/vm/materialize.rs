@@ -550,7 +550,7 @@ impl<'tcx> VmExecutor<'tcx> {
         } else {
             None
         };
-        let (alloc_id, _) = self.allocate_external(size, self.int(1), Some(pointee));
+        let (alloc_id, base) = self.allocate_external(size, self.int(1), Some(pointee));
         if let Some(len) = tail_len {
             self.alloc_mut(alloc_id).set_slice_len(len);
         }
@@ -562,7 +562,7 @@ impl<'tcx> VmExecutor<'tcx> {
             self.assert_alloc_pointee_invariants(alloc_id, pointee);
         }
         let value = VmValue {
-            z3_term: Int::fresh_const("pointer_field"),
+            z3_term: base,
             ty: field_ty,
             provenance: Some(Provenance {
                 alloc_id,

@@ -3,14 +3,14 @@
 use crate::{
     analysis::path::{graph::PathGraph, prefix::entry_paths_to},
     compat::{FxHashMap, FxHashSet, MirTerminatorExt as _},
-    def_ids::{diagnostic_api, other_api},
+    def_ids::{diagnostic_api, lang_api, other_api},
     limit::TargetTimeBudget,
     util::mir_utils::{self, deref_field},
 };
 use rustc_middle::{
     mir::{
-        AggregateKind, BasicBlock, BinOp, Body, BorrowKind, Local, Operand, Place, ProjectionElem,
-        Rvalue, StatementKind, TerminatorKind,
+        AggregateKind, BasicBlock, BinOp, Body, BorrowKind, Operand, Place, ProjectionElem, Rvalue,
+        StatementKind, TerminatorKind,
     },
     ty::{Ty, TyCtxt},
 };
@@ -51,8 +51,7 @@ pub(in crate::proof) fn only_inserts<'tcx>(
     limit: usize,
     budget: TargetTimeBudget,
 ) -> Option<()> {
-    if body.arg_count != 2
-        || body.local_decls[Local::from_usize(1)].ty.peel_refs() != owner
+    if body.local_decls[body.args_iter().next()?].ty.peel_refs() != owner
         || !body.return_ty().is_unit()
     {
         return None;
@@ -84,7 +83,11 @@ pub(in crate::proof) fn only_inserts<'tcx>(
             // The null constructor before Box::new has an unwind edge
             // that drops the payload before the node is allocated.
             TerminatorKind::Drop { place, .. }
-                if raw && data.is_cleanup && place.as_local() == body.args_iter().nth(1) => {}
+                if raw
+                    && data.is_cleanup
+                    && place
+                        .as_local()
+                        .is_some_and(|l| body.args_iter().skip(1).any(|arg| arg == l)) => {}
             _ => return None,
         }
     }
@@ -109,7 +112,7 @@ pub(in crate::proof) fn append_effect<'tcx>(
     let mut locals = FxHashMap::default();
     // Payloads can be concrete or generic. Only an aggregate whose links
     // were checked below can serve as a new node.
-    locals.insert(args.next()?, Other);
+    locals.extend(args.map(|arg| (arg, Other)));
     let mut tested = None;
     let mut present = None;
     let mut count = None;
@@ -202,8 +205,8 @@ pub(in crate::proof) fn append_effect<'tcx>(
                     } else if p.local == root
                         && (rule.is_none() || !published)
                         && matches!(&p.projection[..],
-                        [ProjectionElem::Deref, ProjectionElem::Field(f,_), ProjectionElem::Downcast(_,v), ProjectionElem::Field(k,_)]
-                        if Some(f.as_usize()) == present && v.as_usize() == 1 && k.as_usize() == 0)
+                        [ProjectionElem::Deref, ProjectionElem::Field(f,_), payload @ ..]
+                        if Some(f.as_usize()) == present && mir_utils::is_some_payload(tcx, payload))
                     {
                         Old
                     } else {
@@ -215,12 +218,13 @@ pub(in crate::proof) fn append_effect<'tcx>(
                         return None;
                     };
                     if mir_utils::option_nonnull_target(tcx, dst_ty).is_some() {
-                        if variant.as_usize() == 1
+                        let (_, some, none) = lang_api::option_variants(tcx)?;
+                        if *variant == some
                             && ops.len() == 1
                             && locals.get(&ops.iter().next()?.place()?.as_local()?) == Some(&Fresh)
                         {
                             Link
-                        } else if variant.as_usize() == 0 && ops.is_empty() {
+                        } else if *variant == none && ops.is_empty() {
                             EmptyLink
                         } else {
                             return None;
@@ -290,9 +294,7 @@ pub(in crate::proof) fn append_effect<'tcx>(
             TerminatorKind::SwitchInt { discr, targets, .. }
                 if locals.get(&discr.place()?.as_local()?) == Some(&Tag) =>
             {
-                if Some(targets.target_for_value(1)) == next
-                    && Some(targets.target_for_value(0)) != next
-                {
+                if !raw && Some(mir_utils::option_edges(tcx, targets)?.0) == next {
                     present = tested;
                 }
             }

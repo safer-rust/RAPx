@@ -1620,6 +1620,24 @@ fn rvalue_is_nonzero(rvalue: &Rvalue<'_>) -> bool {
     }
 }
 
+pub(crate) fn option_edges(
+    tcx: TyCtxt<'_>,
+    targets: &rustc_middle::mir::SwitchTargets,
+) -> Option<(BasicBlock, BasicBlock)> {
+    let (adt, some, none) = lang_api::option_variants(tcx)?;
+    let edge = |variant| targets.target_for_value(adt.discriminant_for_variant(tcx, variant).val);
+    let edges = (edge(some), edge(none));
+    (edges.0 != edges.1).then_some(edges)
+}
+
+pub(crate) fn is_some_payload(
+    tcx: TyCtxt<'_>,
+    projection: &[ProjectionElem<Local, Ty<'_>>],
+) -> bool {
+    matches!(projection, [ProjectionElem::Downcast(_, v), ProjectionElem::Field(i,_)]
+        if Some(*v) == lang_api::option_variants(tcx).map(|(_, some,_)| some) && i.as_usize() == 0)
+}
+
 /// Resolve the pointee of an `Option<NonNull<T>>` link.
 pub(crate) fn option_nonnull_target<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let TyKind::Adt(option, args) = ty.kind() else {

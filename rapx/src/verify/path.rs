@@ -465,12 +465,14 @@ impl<'g, 'tcx> PathComposer<'g, 'tcx> {
                 .map(|entry| self.callee_paths(entry))
                 .collect::<Vec<_>>();
             let mut next_paths = Vec::new();
-            'prefixes: for prefix in &paths {
-                for group in &choices {
-                    for choice in group.iter() {
+            // A bounded round should cover earlier branch choices before
+            // spending its remaining slots on suffixes of the same prefix.
+            'choices: for group in &choices {
+                for choice in group.iter() {
+                    for prefix in &paths {
                         if next_paths.len() >= self.limit {
                             self.truncated = true;
-                            break 'prefixes;
+                            break 'choices;
                         }
                         let mut full = prefix.clone();
                         full.extend(choice);

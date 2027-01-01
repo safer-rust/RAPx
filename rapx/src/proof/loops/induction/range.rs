@@ -31,6 +31,7 @@ use crate::{
         query::{PredicateProof, prove_predicate},
         replay::ProofGoal,
     },
+    util::mir_utils,
     vm::{LoopProofTarget, VmExecutor, state::VmValue},
 };
 
@@ -384,24 +385,14 @@ pub(super) fn unused_range_control(
 ) -> Option<FxHashSet<Location>> {
     let mut private = RangeIterator::recognize(graph, header)?.private;
     let body = graph.cfg.body();
-    let (_, _, item, dispatch) = array::call(body, header)?;
-    let data = &body.basic_blocks[dispatch];
-    let TerminatorKind::SwitchInt { discr, .. } = &data.rapx_terminator().kind else {
-        return None;
-    };
-    let discr = discr.place()?.as_local()?;
-    let (write, Rvalue::Discriminant(option)) = assignment(body, discr)? else {
-        return None;
-    };
-    if write.block != dispatch || option.as_local() != Some(item) {
-        return None;
-    }
-    private.locals.extend([item, discr]);
-    private.locations.insert(write);
-    private.locations.insert(Location {
-        block: dispatch,
-        statement_index: data.statements.len(),
-    });
+    let IteratorDispatch {
+        item, tag, tag_at, ..
+    } = iterator_dispatch(graph, header)?;
+    private.locals.extend([item, tag]);
+    private.locations.insert(tag_at);
+    private
+        .locations
+        .insert(array::terminator(body, tag_at.block));
     private.visit_body(body);
     if private.escapes {
         return None;
@@ -419,6 +410,71 @@ pub(super) fn unused_range_control(
         }
     }
     Some(private.locations)
+}
+
+type Args<'a, 'tcx> = &'a [crate::compat::Spanned<Operand<'tcx>>];
+
+fn call<'a, 'tcx>(
+    body: &'a Body<'tcx>,
+    block: BasicBlock,
+) -> Option<(rustc_hir::def_id::DefId, Args<'a, 'tcx>, Local, BasicBlock)> {
+    let TerminatorKind::Call {
+        func,
+        args,
+        destination,
+        target: Some(target),
+        ..
+    } = &body.basic_blocks[block].rapx_terminator().kind
+    else {
+        return None;
+    };
+    Some((
+        func.const_fn_def()?.0,
+        args,
+        destination.as_local()?,
+        *target,
+    ))
+}
+
+// Range proofs require the discriminant of the exact next() result.
+struct IteratorDispatch {
+    item: Local,
+    tag: Local,
+    tag_at: Location,
+    some: BasicBlock,
+    none: BasicBlock,
+    otherwise: BasicBlock,
+}
+
+fn iterator_dispatch(graph: &PathGraph<'_>, header: BasicBlock) -> Option<IteratorDispatch> {
+    let body = graph.cfg.body();
+    let tcx = graph.tcx();
+    let (_, _, item, dispatch) = call(body, header)?;
+    let option = body.local_decls[item].ty.ty_adt_def()?;
+    if !crate::def_ids::diagnostic_api::is_option(tcx, option.did()) {
+        return None;
+    }
+    let TerminatorKind::SwitchInt { discr, targets, .. } =
+        &body.basic_blocks[dispatch].rapx_terminator().kind
+    else {
+        return None;
+    };
+    let tag = discr.place()?.as_local()?;
+    let (tag_at, Rvalue::Discriminant(source)) = assignment(body, tag)? else {
+        return None;
+    };
+    if tag_at.block != dispatch || source.as_local() != Some(item) {
+        return None;
+    }
+    let (some, none) = mir_utils::option_edges(tcx, targets)?;
+    Some(IteratorDispatch {
+        item,
+        tag,
+        tag_at,
+        some,
+        none,
+        otherwise: targets.otherwise(),
+    })
 }
 
 fn assignment<'a, 'tcx>(

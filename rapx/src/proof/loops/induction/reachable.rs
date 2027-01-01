@@ -13,7 +13,7 @@ use z3::{SatResult, Solver, ast::Int};
 
 use crate::analysis::dataflow::mir_effects::{
     InitializedWriteLocation, call_preserves_storage_on_return, initialized_write_location,
-    owned_vec_iterator_call,
+    owned_iterator_call,
 };
 #[cfg(not(rapx_ty_kind_ref))]
 use crate::compat::TyKindRef as _;
@@ -297,7 +297,7 @@ impl<'tcx> PendingInitWrite<'tcx> {
 impl<'tcx> LoopVerifier<'_, 'tcx> {
     /// Replay scalar entry prefixes only when normal calls have checked
     /// effects. In particular, VM drop replay does not execute arbitrary
-    /// destructors. Owned Vec iteration changes only the cursor and its item.
+    /// destructors. Owned iteration changes only the cursor and its item.
     pub(super) fn numeric_entry_items(&self, path: &[usize]) -> Option<Vec<RelevantItem<'tcx>>> {
         let body = self.graph.cfg.body();
         let tcx = self.graph.tcx();
@@ -309,7 +309,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
             if call_preserves_storage_on_return(tcx, self.graph.def_id(), func) {
                 continue;
             }
-            if owned_vec_iterator_call(tcx, body, func, args).is_none() {
+            if owned_iterator_call(tcx, body, func, args).is_none() {
                 log::debug!("cannot replay numeric entry call with unchecked effects: {func:?}");
                 return None;
             }
