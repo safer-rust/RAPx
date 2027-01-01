@@ -12,7 +12,7 @@ use crate::contract::{
 use crate::def_ids::type_ids;
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::def_use::PlaceKey;
+use crate::util::{def_use::PlaceKey, mir_utils};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{AllocId, VmExecutor, VmValue};
 use rustc_middle::ty::{Ty, TyKind};
@@ -290,14 +290,14 @@ impl PropertyChecker {
         })
     }
 
-    // Empty slice references have no backing storage obligation. Their
+    // Empty slices have no backing storage obligation. Their
     // address must still pass the independent NonNull and Align checks.
     pub(super) fn empty_slice_storage<'tcx>(
         &self,
         vm: &VmExecutor<'tcx>,
         value: &VmValue<'tcx>,
     ) -> bool {
-        let TyKind::Ref(_, target, _) = value.ty.kind() else {
+        let Some(target) = mir_utils::pointee_ty(value.ty) else {
             return false;
         };
         let TyKind::Slice(elem) = target.kind_ref() else {
@@ -308,6 +308,17 @@ impl PropertyChecker {
             || vm
                 .len_from_value(value)
                 .is_some_and(|len| vm.path_implies(&len.eq(vm.int(0))))
+    }
+
+    /// Whether the access is to a whole slice, and this slice is empty.
+    pub(super) fn accesses_empty_slice<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        value: &VmValue<'tcx>,
+        required: Option<Ty<'tcx>>,
+    ) -> bool {
+        value.access_ty(required) == mir_utils::pointee_ty(value.ty)
+            && self.empty_slice_storage(vm, value)
     }
 
     pub(super) fn is_concrete_zst<'tcx>(&self, vm_state: &VmExecutor<'tcx>, ty: Ty<'tcx>) -> bool {

@@ -205,7 +205,9 @@ impl PropertyChecker {
         let Some(count_term) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if count_term.as_u64() == Some(0) {
+        if count_term.as_u64() == Some(0)
+            || self.accesses_empty_slice(vm_state, &value, required_ty)
+        {
             return CheckResult::ProvedByRule;
         }
         let Some(alloc_id) = vm_state.allocation(&value) else {

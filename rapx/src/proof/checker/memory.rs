@@ -526,6 +526,9 @@ impl PropertyChecker {
         {
             return CheckResult::ProvedByRule;
         }
+        if self.accesses_empty_slice(vm_state, &value, required_ty) {
+            return CheckResult::ProvedByRule;
+        }
         let Some(alloc_id) = allocation else {
             if value.facts.dangling {
                 return CheckResult::Failed;
@@ -765,10 +768,12 @@ impl PropertyChecker {
                 return args.first().and_then(|arg| arg.as_type());
             }
             mir_utils::pointee_ty(value.ty)
-                .and_then(|pointee| match pointee.kind() {
+                .and_then(|pointee| match pointee.kind_ref() {
                     TyKind::Adt(def, args) if type_ids::is_maybe_uninit_type(def.did()) => {
                         args.first().and_then(|arg| arg.as_type())
                     }
+                    // The count of the contract is in elements.
+                    TyKind::Slice(element) => Some(*element),
                     _ => Some(pointee),
                 })
                 .or(Some(ty))
@@ -831,7 +836,15 @@ impl PropertyChecker {
             }
             if let Some(prov) = &value.provenance {
                 if let Some(ty) = requested_ty {
-                    if vm_state.initialized_prefix_covers(prov, ty, &count) {
+                    // A slice is as many elements as its pointer says.
+                    let (element, elements) =
+                        match (ty.kind_ref(), vm_state.unsized_slice_len(&value, Some(ty))) {
+                            (TyKind::Slice(element), Some(len)) => {
+                                (*element, Int::mul(&[&count, &len]))
+                            }
+                            _ => (ty, count.clone()),
+                        };
+                    if vm_state.initialized_prefix_covers(prov, element, &elements) {
                         return CheckResult::ProvedByRule;
                     }
                     // Other type views of a byte prefix still require Typed.

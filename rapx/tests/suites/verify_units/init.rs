@@ -41,6 +41,12 @@ sound_tests_multi! {
         "sound_copy_with_alias_contract",
         "sound_copy_shared_iterators",
     ],
+    init_std_sound_13: "verify_units/init/init_std_sound_13" => [
+        "sound_view_as_slice",
+        "sound_view_tail_as_slice",
+        "sound_view_as_array",
+        "sound_view_arrays_as_elements",
+    ],
 }
 
 #[test]
@@ -117,6 +123,12 @@ unsound_tests_multi! {
         "unsound_call_before_write_back" => "Init",
         "unsound_duplicate_mutable_references" => "Init",
         "unsound_copy_with_clone_contract" => "Init",
+    ],
+    init_std_unsound_25: "verify_units/init/init_std_unsound_25" => [
+        "unsound_view_as_slice" => "Init",
+        "unsound_view_tail_as_slice" => "Init",
+        "unsound_view_as_array" => "Init",
+        "unsound_view_arrays_as_elements" => "Init",
     ],
 }
 
