@@ -335,27 +335,34 @@ pub(super) fn emit_verify_summary<'tcx>(
     tcx: TyCtxt<'tcx>,
     target_path: &str,
     results: &FunctionResults<'tcx>,
-    verdict: FunctionVerdict,
     summary: &mut VerificationSummary,
 ) {
     rap_info!("============================================================");
     rap_info!("[rapx::verify] function: {target_path}");
     rap_info!("============================================================");
-    match verdict {
+    if !results.generic_failures.is_empty() {
+        rap_warn!("  --- failures recorded before the generic attempt timed out ---");
+        rap_warn!("  These findings are unconfirmed for concrete instances.");
+        emit_checkpoints(tcx, &results.generic_failures);
+    }
+    match results.verdict() {
         FunctionVerdict::MissingContract => {
             summary.unknown += 1;
             rap_warn!("  result: UNKNOWN (missing target safety contract)");
+        }
+        FunctionVerdict::MissingResults => {
+            summary.unknown += 1;
+            rap_warn!("  result: UNKNOWN (no verification results for pending obligations)");
+        }
+        FunctionVerdict::NoNormalReturn => {
+            summary.sound += 1;
+            rap_info!("  result: SOUND (no reachable normal return)");
         }
         FunctionVerdict::NoProperties => {
             summary.sound += 1;
             rap_info!("  result: SOUND (no properties to check)");
         }
         FunctionVerdict::Checked(assessment) => {
-            if !results.generic_failures.is_empty() {
-                rap_warn!("  --- failures recorded before the generic attempt timed out ---");
-                rap_warn!("  These findings are unconfirmed for concrete instances.");
-                emit_checkpoints(tcx, &results.generic_failures);
-            }
             emit_results_and_verdict(tcx, target_path, &results.results, assessment, summary);
         }
     }

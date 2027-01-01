@@ -388,16 +388,6 @@ impl<'tcx> Visitor<'tcx> for VerifyTargetCollector<'tcx> {
 
         let def_id = id.to_def_id();
 
-        if let rustc_hir::def::DefKind::Fn = self.tcx.def_kind(def_id) {
-            let fn_sig = self.tcx.fn_sig(def_id).skip_binder();
-            if matches!(
-                fn_sig.output().skip_binder().kind(),
-                rustc_type_ir::TyKind::Never
-            ) {
-                return;
-            }
-        }
-
         let rust_contract = matches!(self.config.mode, VerifyMode::Scan)
             && (has_contract_attr(self.tcx, id, "rust_requires")
                 || has_contract_attr(self.tcx, id, "rust_ensures"));

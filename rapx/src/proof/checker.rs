@@ -318,14 +318,16 @@ impl PropertyChecker {
         cache: &PropertyCache,
     ) -> CheckResult {
         let disjuncts = property.disjuncts();
-        // One proved alternative is enough. `Null` of a symbolic address always
-        // needs the solver, so try the alternatives that memory facts can prove first.
+        // Try memory facts before symbolic null checks or numeric guards
+        // that may require replaying a recursive counterexample.
         let mut order: Vec<_> = (0..disjuncts.len()).collect();
-        order.sort_by_key(|&index| {
-            disjuncts[index].kind() == Some(PropertyKind::Null)
-                && self
-                    .target_value(vm_state, query, &disjuncts[index])
-                    .is_none_or(|value| value.z3_term.simplify().as_u64().is_none())
+        let recursive = vm_state.has_recursive_summaries();
+        order.sort_by_key(|&index| match disjuncts[index].kind() {
+            Some(PropertyKind::ValidNum) => recursive,
+            Some(PropertyKind::Null) => self
+                .target_value(vm_state, query, &disjuncts[index])
+                .is_none_or(|value| value.z3_term.simplify().as_u64().is_none()),
+            _ => false,
         });
         let mut results = vec![CheckResult::Failed; disjuncts.len()];
         for index in order {

@@ -24,12 +24,6 @@ pub fn deep_run() {
 }
 
 fn check_members(ws_metadata: &Metadata) {
-    // Force clean even if `RAPX_CLEAN` is false, because rapx is in control of
-    // caches for all packages and there should be no cache.
-    let ws_root = &ws_metadata.workspace_root;
-    rap_info!("Cleaning Cargo workspace before recursive analysis: {ws_root}");
-    super::cargo_clean(ws_root, true);
-
     for pkg_folder in get_member_folders(ws_metadata) {
         super::cargo_check(pkg_folder);
     }

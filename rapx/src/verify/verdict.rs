@@ -8,28 +8,34 @@ use crate::contract::ContractKind;
 pub(super) enum FunctionVerdict {
     MissingContract,
     NoProperties,
+    NoNormalReturn,
+    MissingResults,
     Checked(Assessment),
 }
 
 impl FunctionResults<'_> {
-    pub(super) fn verdict(&self) -> Option<FunctionVerdict> {
+    pub(super) fn verdict(&self) -> FunctionVerdict {
         if self.missing_target_contract {
-            return Some(FunctionVerdict::MissingContract);
+            return FunctionVerdict::MissingContract;
         }
-        if self.results.is_empty()
-            && self.generic_failures.is_empty()
-            && !self.limits.has_coverage_limit()
-            && !self.limits.assumed_loop_contract
-            && !self.limits.timed_out
-        {
-            // No report was produced for a target with pending obligations.
-            return (!self.has_obligations).then_some(FunctionVerdict::NoProperties);
+        if self.results.is_empty() && !self.limits.timed_out && !self.limits.assumed_loop_contract {
+            if self.missing_attempts > 0 || !self.generic_failures.is_empty() {
+                return FunctionVerdict::MissingResults;
+            }
+            if !self.limits.has_coverage_limit() {
+                return if self.no_normal_return {
+                    FunctionVerdict::NoNormalReturn
+                } else {
+                    FunctionVerdict::NoProperties
+                };
+            }
         }
         // Failures from a timed-out generic attempt are diagnostic only.
-        Some(FunctionVerdict::Checked(Assessment::new(
+        FunctionVerdict::Checked(Assessment::new(
             &self.results,
             self.limits,
-        )))
+            self.missing_attempts,
+        ))
     }
 }
 
@@ -55,27 +61,19 @@ impl PropertyCheckResult<'_> {
 }
 
 impl Assessment {
-    pub(super) fn new(results: &[PropertyCheckResult<'_>], limits: VerificationLimits) -> Self {
-        Self::aggregate(
-            results
-                .iter()
-                .map(|row| (&row.obligation, row.required_soundness())),
-            limits,
-        )
-    }
-
-    fn aggregate<'a>(
-        rows: impl Iterator<Item = (&'a Obligation, Option<Soundness>)>,
+    pub(super) fn new(
+        results: &[PropertyCheckResult<'_>],
         limits: VerificationLimits,
+        mut unknown: usize,
     ) -> Self {
         let mut loop_proof = None;
         let mut has_other = false;
-        let (mut failed, mut unknown) = (0, 0);
-        for (obligation, required) in rows {
-            let status = required.unwrap_or(Soundness::Sound);
+        let mut failed = 0;
+        for row in results {
+            let status = row.required_soundness().unwrap_or(Soundness::Sound);
             unknown += usize::from(status == Soundness::Unknown);
             failed += usize::from(status == Soundness::Failed);
-            if matches!(obligation, Obligation::Loop(_)) {
+            if matches!(row.obligation, Obligation::Loop(_)) {
                 let proof = loop_proof.get_or_insert(Soundness::Sound);
                 *proof = proof.join(status);
             } else {

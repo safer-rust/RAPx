@@ -18,7 +18,7 @@ use crate::vm::state::{AllocId, AllocKind, OffsetKind, ValueSource, VmExecutor, 
 use rustc_hash::FxHashSet;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
-    ty::TyKind,
+    ty::{Ty, TyKind},
 };
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
@@ -257,29 +257,48 @@ impl PropertyChecker {
         } else {
             value.facts.align_n.clone()
         };
-        if let Some(known_align) = effective_align_n {
-            if let (Some(known_u64), Some(align_u64)) =
-                (known_align.simplify().as_u64(), align.simplify().as_u64())
-                && known_u64 >= align_u64
-            {
-                return CheckResult::ProvedByRule;
-            }
-            let solver = Solver::new();
-            solver.push();
-            vm_state.assert_all(&solver);
-            solver.assert(&known_align.lt(&align));
-            let r = crate::solver::check(&solver);
-            solver.pop(1).expect("solver scope was pushed");
-            // `align_n` is only a *lower bound* on the value's alignment: even
-            // when `align_n >= align` is satisfiable (not implied), the pointer
-            // may still be `align`-aligned through a separate path condition
-            // (e.g. `ptr.align_offset(align)` guarantees
-            // `(ptr + off*elem) % align == 0`).  Fall through to the full
-            // modulo query rather than reporting `Failed` prematurely.
-            if matches!(r, SatResult::Unsat) {
-                return CheckResult::ProvedBySmt;
-            }
+        let direct = || self.check_pointer_alignment(vm_state, &value, &align);
+        let Some(known_align) = effective_align_n else {
+            return direct();
+        };
+        if let (Some(known), Some(required)) =
+            (known_align.simplify().as_u64(), align.simplify().as_u64())
+        {
+            return if known >= required {
+                CheckResult::ProvedByRule
+            } else {
+                direct()
+            };
         }
+
+        // A lower bound is sufficient, but the address may be aligned even
+        // when the bound is too weak. Try the address before an expensive retry.
+        let check_bound = |check: fn(&Solver) -> SatResult| {
+            let solver = Solver::new();
+            vm_state.assert_all(&solver);
+            solver.assert(known_align.lt(&align));
+            check(&solver)
+        };
+        let probe = check_bound(crate::solver::check_range_probe);
+        if probe == SatResult::Unsat {
+            return CheckResult::ProvedBySmt;
+        }
+        let result = direct();
+        if !result.is_proved()
+            && probe == SatResult::Unknown
+            && check_bound(crate::solver::check) == SatResult::Unsat
+        {
+            return CheckResult::ProvedBySmt;
+        }
+        result
+    }
+
+    fn check_pointer_alignment<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        value: &VmValue<'tcx>,
+        align: &Int,
+    ) -> CheckResult {
         if let Some(prov) = &value.provenance
             && let Some(aligned_ty) = vm_state.content(prov.alloc_id).element_facts.aligned_ty
         {
@@ -301,8 +320,7 @@ impl PropertyChecker {
                 && alloc.align.simplify().as_u64().is_none()
                 && let Some(required) = align.simplify().as_u64()
                 && required.is_power_of_two()
-                && vm_state
-                    .path_implies(&(alloc.align.ge(&align) & prov.offset.modulo(&align).eq(0)))
+                && vm_state.path_implies(&(alloc.align.ge(align) & prov.offset.modulo(align).eq(0)))
             {
                 return CheckResult::ProvedByRule;
             }
@@ -364,7 +382,7 @@ impl PropertyChecker {
                 return CheckResult::Failed;
             }
         }
-        self.check_remainder(vm_state, &value, &align, predicate)
+        self.check_remainder(vm_state, value, align, AddressPredicate::ALIGNED)
     }
 
     fn check_remainder<'tcx>(
@@ -759,12 +777,29 @@ impl PropertyChecker {
         let Some((contract_ty, count)) = self.memory_access(vm_state, query, property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        if vm_state.path_implies(&count.eq(vm_state.int(0)))
-            || self.is_zst_type(vm_state, query, contract_ty)
-        {
+        let empty = count.eq(vm_state.int(0)).simplify();
+        if empty.as_bool() == Some(true) || self.is_zst_type(vm_state, query, contract_ty) {
             return CheckResult::ProvedByRule;
         }
 
+        // Only prove a symbolic count is zero when the storage facts
+        // alone do not establish initialization for the requested range.
+        let result = self.check_init_storage(vm_state, query, property, value, contract_ty, count);
+        if !result.is_proved() && empty.as_bool().is_none() && vm_state.path_implies(&empty) {
+            return CheckResult::ProvedBySmt;
+        }
+        result
+    }
+
+    fn check_init_storage<'tcx>(
+        &self,
+        vm_state: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        value: VmValue<'tcx>,
+        contract_ty: Option<Ty<'tcx>>,
+        count: Int,
+    ) -> CheckResult {
         if let Some(mut payload_ty) = contract_ty {
             // MaybeUninit accepts uninitialized contents. Arrays and slices
             // of it do too, while reading a pointer still needs a valid value.

@@ -1,7 +1,12 @@
 use crate::{args, menu::Launch, report::Report};
 use cargo_metadata::camino::Utf8Path;
 use rapx::util::{dashboard::LauncherHeader, log::rap_error_and_exit};
-use std::{env, io, process::Command};
+use std::{
+    env,
+    fs::{self, File},
+    io,
+    process::Command,
+};
 
 mod workspace;
 pub(crate) use workspace::{Discovery, discover_for_menu};
@@ -30,19 +35,19 @@ fn cargo_check(dir: &Utf8Path) {
 
 fn run_check(dir: &Utf8Path) -> io::Result<()> {
     let [rap_args, cargo_args] = args::rap_and_cargo_args();
-    let mut cmd = prepare_check(dir, rap_args, cargo_args);
+    let mut build = prepare_check(dir, rap_args, cargo_args)?;
+    let cmd = &mut build.command;
     if args::dashboard_requested() {
         if needs_line_progress(cargo_args) {
             cmd.env("RAPX_PROGRESS_LINE_ONLY", "1");
         } else if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-            configure_dashboard(&mut cmd, false, true);
+            configure_dashboard(cmd, false, true);
         }
     }
     if !cmd.status()?.success() {
         return Err(io::Error::other("Finished with non-zero exit code."));
     }
-    finish_check(dir);
-    Ok(())
+    build.finish()
 }
 
 fn needs_line_progress(cargo_args: &[String]) -> bool {
@@ -89,14 +94,15 @@ pub(crate) fn run_launch(launch: Launch, launcher: Option<&LauncherHeader>) -> i
     if let Some(target) = &build_target {
         cargo_args.extend(["--target".to_owned(), target.clone()]);
     }
-    let mut cmd = prepare_check(&directory, &rap_args, &cargo_args);
+    let mut build = prepare_check(&directory, &rap_args, &cargo_args)?;
+    let cmd = &mut build.command;
     let serial = matches!(command, "check" | "verify");
     let fullscreen = launcher.is_some();
     if fullscreen || serial {
-        configure_dashboard(&mut cmd, fullscreen, serial);
+        configure_dashboard(cmd, fullscreen, serial);
     }
     let report = Report::run(
-        &mut cmd,
+        cmd,
         directory.as_std_path(),
         command,
         &package_scope,
@@ -104,29 +110,116 @@ pub(crate) fn run_launch(launch: Launch, launcher: Option<&LauncherHeader>) -> i
         launcher,
     )?;
     if report.succeeded() {
-        finish_check(&directory);
+        build.finish()?;
     }
     Ok(report)
 }
 
-fn prepare_check(dir: &Utf8Path, rap_args: &[String], cargo_args: &[String]) -> Command {
-    // always clean before check due to outdated except `RAPX_CLEAN` is false
-    if args::rap_clean() {
-        rap_info!("Cleaning Cargo workspace before analysis: {dir}");
-    }
-    cargo_clean(dir, args::rap_clean());
+struct AnalysisBuild {
+    command: Command,
+    clean: Command,
+    // Serialize the entire clean/check pair, including interactive launches.
+    _lock: File,
+}
 
+impl AnalysisBuild {
+    fn refresh(&mut self) -> io::Result<()> {
+        let output = self.clean.output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Failed to refresh RAPx workspace artifacts: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if args::rap_clean() {
+            self.refresh()?;
+        }
+        Ok(())
+    }
+}
+
+fn prepare_check(
+    dir: &Utf8Path,
+    rap_args: &[String],
+    cargo_args: &[String],
+) -> io::Result<AnalysisBuild> {
     rap_trace!("cargo check in package folder {dir}");
 
     rap_trace!("rap_args={rap_args:?}\tcargo_args={cargo_args:?}");
 
-    /* Here we prepare the cargo command as cargo check, which is similar to build, but much faster */
     let mut cmd = Command::new("cargo");
     cmd.current_dir(dir).arg("check");
-    super::build_scripts::configure(&mut cmd, super::build_scripts::collect(dir, cargo_args));
+    let mut clean = Command::new("cargo");
+    clean
+        .current_dir(dir)
+        .args(["clean", "--workspace", "--release"]);
+    let mut metadata_args = Vec::new();
+    let mut root = None;
+    let mut args = cargo_args.iter();
+    while let Some(arg) = args.next() {
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        match name {
+            "--target-dir" | "--target" | "--manifest-path" | "-m" | "--config" => {
+                let value = inline
+                    .or_else(|| args.next().map(String::as_str))
+                    .ok_or_else(|| io::Error::other(format!("missing {name} value")))?;
+                if name == "--target-dir" {
+                    root = Some(dir.join(value));
+                    continue;
+                }
+                cmd.args([name, value]);
+                clean.args([name, value]);
+                if name != "--target" {
+                    metadata_args.extend([name.to_owned(), value.to_owned()]);
+                }
+            }
+            "--offline" | "--locked" | "--frozen" => {
+                cmd.arg(arg);
+                clean.arg(arg);
+                metadata_args.push(arg.clone());
+            }
+            _ => {
+                cmd.arg(arg);
+            }
+        }
+    }
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .current_dir(dir)
+        .no_deps()
+        .other_options(metadata_args)
+        .exec()
+        .map_err(io::Error::other)?;
+    super::build_scripts::configure(&mut cmd, &metadata);
 
-    /* set the target as a filter for phase_rustc_rap */
-    cmd.args(cargo_args);
+    // Cargo can replay diagnostics without running the wrapper, even for a
+    // newly selected package previously built as a dependency. Refresh only
+    // workspace members in a private cache, leaving normal builds untouched.
+    let root = root.unwrap_or(metadata.target_directory);
+    let cache = std::path::absolute(root.join("rapx-analysis"))?;
+    fs::create_dir_all(&cache)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join(".lock"))?;
+    lock.lock()?;
+    let cache = cache.join("target");
+    // A command-line build.build-dir overrides the environment. Keep both
+    // final and intermediate artifacts inside the same locked directory.
+    let build_dir = format!("build.build-dir={}", serde_json::to_string(&cache)?);
+    for command in [&mut cmd, &mut clean] {
+        command
+            .arg("--target-dir")
+            .arg(&cache)
+            .arg("--config")
+            .arg(&build_dir);
+    }
     if !cargo_args.iter().any(|arg| arg == "--release") {
         cmd.arg("--release");
     }
@@ -156,49 +249,13 @@ fn prepare_check(dir: &Utf8Path, rap_args: &[String], cargo_args: &[String]) -> 
     rap_trace!("Command is: {:?}.", cmd);
 
     rap_info!("Running cargo check for analysis: {dir}");
-    cmd
-}
-
-fn finish_check(dir: &Utf8Path) {
-    // Run `cargo clean` again to avoid polluting
-    // the output of `cargo check`
-    if args::rap_clean() {
-        rap_info!("Cleaning Cargo workspace after analysis: {dir}");
-    }
-    cargo_clean(dir, args::rap_clean());
-}
-
-fn cargo_clean(dir: &Utf8Path, really: bool) {
-    if really {
-        rap_trace!("cargo clean in package folder {dir}");
-        let mut clean = Command::new("cargo");
-        clean
-            .arg("clean")
-            .arg("--workspace")
-            .arg("--release")
-            .current_dir(dir);
-        let out = clean.output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            _ => {
-                let mut clean = Command::new("cargo");
-                clean.arg("clean").arg("--release").current_dir(dir);
-                let out = clean.output();
-                match out {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        rap_debug!(
-                            "cargo clean non-zero exit: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        );
-                    }
-                    Err(err) => {
-                        rap_error_and_exit(format!("`cargo clean` exits unexpectedly:\n{err}"));
-                    }
-                }
-            }
-        }
-    }
+    let mut build = AnalysisBuild {
+        command: cmd,
+        clean,
+        _lock: lock,
+    };
+    build.refresh()?;
+    Ok(build)
 }
 
 /// Just like running a cargo check in a folder.

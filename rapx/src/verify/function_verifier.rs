@@ -746,6 +746,20 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     }
 }
 
+impl<'tcx> FunctionTarget<'tcx> {
+    // A missing exit path in a bounded search does not establish divergence.
+    pub(super) fn only_unreachable_returns(&self, tcx: TyCtxt<'tcx>) -> bool {
+        if !self.invariants.iter().all(targets_return_value)
+            && get_type(tcx, self.def_id) != FnKind::Constructor
+        {
+            return false;
+        }
+        let body = self.body.unwrap_or_else(|| tcx.optimized_mir(self.def_id));
+        !rustc_middle::mir::traversal::reverse_postorder(body)
+            .any(|(_, block)| matches!(block.rapx_terminator().kind, TerminatorKind::Return))
+    }
+}
+
 /// Any place rooted at `_0` counts, not only the first argument: the
 /// `ValidNum` of `[T]` starts with `size_of(T)`.
 fn targets_return_value(property: &Property<'_>) -> bool {

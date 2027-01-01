@@ -189,6 +189,14 @@ impl<'tcx> VmExecutor<'tcx> {
         infer(tcx, id, ctfe, &inputs, paths)
     }
 
+    pub(crate) fn has_recursive_summaries(&self) -> bool {
+        self.path_state
+            .constraints
+            .recursive
+            .as_ref()
+            .is_some_and(|cache| cache.borrow().values().any(Option::is_some))
+    }
+
     pub(crate) fn recursive_summaries(&self) -> Vec<Rc<dyn Summary>> {
         let Some(cache) = &self.path_state.constraints.recursive else {
             return Vec::new();

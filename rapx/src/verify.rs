@@ -70,7 +70,8 @@ pub(crate) struct VerifyDriver<'tcx> {
 struct FunctionResults<'tcx> {
     results: Vec<PropertyCheckResult<'tcx>>,
     generic_failures: Vec<PropertyCheckResult<'tcx>>,
-    has_obligations: bool,
+    missing_attempts: usize,
+    no_normal_return: bool,
     missing_target_contract: bool,
     certified_array_return: bool,
     limits: VerificationLimits,
@@ -327,6 +328,7 @@ impl<'tcx> VerifyDriver<'tcx> {
             limits.timed_out = budget.expired();
         }
 
+        let mut has_exit_obligations = !target.invariants.is_empty();
         // Explicit function postconditions are exit obligations even if the
         // body contains no unsafe checkpoints. Do not assume them at entry.
         if !limits.timed_out {
@@ -351,6 +353,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                 });
             }
             if !clauses.is_empty() {
+                has_exit_obligations = true;
                 progress.set_phase("checking postconditions");
                 let verifier = FunctionVerifier::new(
                     self.tcx,
@@ -366,18 +369,23 @@ impl<'tcx> VerifyDriver<'tcx> {
             }
         }
 
-        let no_obligations = all_results.is_empty()
-            && target.checkpoints.iter().all(|ckpt| {
-                ckpt.callee.is_some() && target.properties_for_callsite(ckpt).is_empty()
-            })
-            && target.raw_ptr_deref_checks.is_empty()
-            && target.static_mut_checks.is_empty()
-            && target.invariants.is_empty();
-
+        let empty = all_results.is_empty() && !limits.timed_out && !limits.assumed_loop_contract;
+        let pending = empty
+            && (target.has_checkable_checkpoint()
+                || target
+                    .loop_annotations
+                    .values()
+                    .flatten()
+                    .any(|clause| !clause.properties.is_empty()));
+        let no_normal_return =
+            empty && !pending && has_exit_obligations && target.only_unreachable_returns(self.tcx);
         FunctionResults {
             results: all_results,
             generic_failures: Vec::new(),
-            has_obligations: !no_obligations,
+            missing_attempts: usize::from(
+                pending || (empty && has_exit_obligations && !no_normal_return),
+            ),
+            no_normal_return,
             missing_target_contract: false,
             certified_array_return,
             limits,
@@ -633,7 +641,8 @@ impl<'tcx> VerifyDriver<'tcx> {
                         );
                     }
                     entry.results.extend(verdict.results);
-                    entry.has_obligations |= verdict.has_obligations;
+                    entry.missing_attempts += verdict.missing_attempts;
+                    entry.no_normal_return |= verdict.no_normal_return;
                     entry.limits.merge(verdict.limits);
                     if entry.limits.timed_out {
                         break;
@@ -774,10 +783,8 @@ impl<'tcx> VerifyDriver<'tcx> {
         });
         for def_id in ordered {
             let results = function_results.remove(&def_id).unwrap();
-            if let Some(verdict) = results.verdict() {
-                let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
-                emit_verify_summary(self.tcx, &target_path, &results, verdict, &mut summary);
-            }
+            let target_path = fmt_fn_path_with_bounds(self.tcx, def_id);
+            emit_verify_summary(self.tcx, &target_path, &results, &mut summary);
         }
 
         let marker_verifier = MarkerTraitVerifier::new(self.tcx);
@@ -860,7 +867,7 @@ impl<'tcx> VerifyDriver<'tcx> {
                     self.tcx,
                     &self.tcx.def_path_str(item.def_id),
                     &results,
-                    verdict::Assessment::new(&results, limits),
+                    verdict::Assessment::new(&results, limits, 0),
                     &mut summary,
                 );
             }
